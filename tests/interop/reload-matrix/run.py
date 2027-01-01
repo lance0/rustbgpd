@@ -122,23 +122,43 @@ def exercise(module, case):
             d.stop()
 
 
+def verify_inventory(rows):
+    expected = set(inventory())
+    missing = sorted(expected - rows.keys())
+    extra = sorted(rows.keys() - expected)
+    if missing or extra:
+        parts = []
+        if missing:
+            parts.append('missing settings: ' + ', '.join(missing))
+        if extra:
+            parts.append('not in matrix: ' + ', '.join(extra))
+        raise SystemExit('reload matrix inventory mismatch: ' + '; '.join(parts))
+    return expected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--module', choices=MODULES)
     parser.add_argument('--filter', default='')
     parser.add_argument('--seed', type=int, default=8212)
+    parser.add_argument('--inventory-only', action='store_true',
+                        help='check the doc inventory against the cases without starting daemons')
     args = parser.parse_args()
+    if args.inventory_only and args.module:
+        parser.error('--inventory-only checks all modules; omit --module')
     counts, rows = Counter(), {}
     for name in ([args.module] if args.module else MODULES):
         module = importlib.import_module(name)
         for case in module.cases():
             assert case.name not in rows, case.name
             rows[case.name] = module, case
+    if args.inventory_only:
+        verify_inventory(rows)
+        print('MATRIX', len(rows), 'settings')
+        return 0
     work = list(rows.values())
     if not args.module:
-        expected = set(inventory())
-        assert expected == rows.keys(), (f'uncovered: {sorted(expected - rows.keys())}; '
-                                         f'not in matrix: {sorted(rows.keys() - expected)}')
+        expected = verify_inventory(rows)
         print('MATRIX', len(expected), 'settings')
         work.extend((None, c) for c in mixes({k: c for k, (_, c) in rows.items()}, args.seed))
         bad = [dict(peer=p) for p in (

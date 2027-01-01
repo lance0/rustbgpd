@@ -13,10 +13,15 @@ import subprocess
 import sys
 import time
 
-import grpc
-import tomli_w
-import rustbgpd_pb2 as pb
-import rustbgpd_pb2_grpc as stubs
+try:
+    import grpc
+    import tomli_w
+    import rustbgpd_pb2 as pb
+    import rustbgpd_pb2_grpc as stubs
+except ImportError:  # --inventory-only runs with the standard library alone
+    if "--inventory-only" not in sys.argv:
+        raise
+    grpc = tomli_w = pb = stubs = None
 
 HERE = Path(__file__).resolve().parent
 BIN = Path(os.getenv('BIN', HERE.parents[2] / 'target' / os.getenv('PROFILE', 'debug')))
@@ -200,7 +205,7 @@ class Daemon:
         assert ('v4' in families) != n.get('disable_ipv4_unicast', False), families
         assert caps['restart'] == (n.get('gr_restart_time', 120) if n.get('graceful_restart', True) else None), caps
         assert bool(caps['add_path']) == bool(n.get('add_path', {}).get('receive')), caps
-        assert (asn, rid, caps['hold']) == (g['asn'], g['router_id'], n.get('hold_time', 90)), caps
+        assert (asn, rid, caps['hold']) == (n.get('local_asn', g['asn']), g['router_id'], n.get('hold_time', 90)), caps
         s.sendall(wire.msg(4))
         assert frame(s) == (4, b'')
         until(lambda: self.state(i).state == pb.SESSION_STATE_ESTABLISHED)

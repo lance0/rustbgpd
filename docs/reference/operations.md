@@ -124,11 +124,15 @@ daemon remains available. That is different from failure after durable staging
 and runtime mutation have begun. A failed rename is `NotPublished`, with the
 old file still authoritative. It returns cleanly only after complete
 acknowledged compensation; an unrestorable session identity instead fences as
-`KnownDivergence`. Directory fsync failing after rename is
+`KnownDivergence`. A config-file directory fsync failing after rename is
 `PublicationAmbiguous`: the complete candidate is visible and adopted, no
-rollback is attempted, and restart decides durability. A read-only bind-mounted
-config *file* in an otherwise writable directory can stage successfully but
-fails replacement as `NotPublished`.
+rollback is attempted, and restart decides durability. The same fence reason
+also covers a commit-confirm journal publication or locator-removal sync
+failure, where the old config file may remain untouched; check the
+commit-confirm locator and the boot result before deciding which config is live
+(see the [fence reasons](../how-to/settlement-watchdog.md#the-fence-reasons)).
+A read-only bind-mounted config *file* in an otherwise writable directory can
+stage successfully but fails replacement as `NotPublished`.
 
 A recovery-fenced owner immediately makes `/readyz` fail, closes admission for
 new persisted mutations, and retains ownership until process death. Detected
@@ -615,19 +619,24 @@ timer expired and the daemon restored the pre-commit snapshot).
 `auto_revert_failed` and `abort_failed` mean the daemon could not restore
 that snapshot. The transaction then stays pending and the
 mutation fence stays closed (the revert journal is retained, so a mutation
-accepted on top of the inconsistency would be clobbered by a boot revert);
-resolve it by retrying the abort, confirming the candidate, or restarting the
-daemon to boot-revert. Session churn is not one of the causes: abort and timer
-rollback restore the recorded pre-commit snapshot without checking a runtime
-snapshot token, so peers flapping, dynamic peers arriving or expiring, or an
-operator disabling a neighbor inside the window cannot make the rollback fail.
+accepted on top of the inconsistency would be clobbered by a boot revert).
+A failed abort leaves the original timer armed. The candidate can still
+revert at that deadline without a retry. Check `rbgp config status`. If it
+says recovery is required, neither retrying nor confirming will work. Check
+the locator and boot result after the supervisor restarts the daemon.
+Otherwise, retry the abort, confirm the candidate or restart to boot-revert.
+Session churn is not one of the causes: abort and
+timer rollback restore the recorded pre-commit snapshot without checking a
+runtime snapshot token, so peers flapping, dynamic peers arriving or expiring,
+or an operator disabling a neighbor inside the window cannot make the rollback fail.
 A dynamic peer connected at the address of a static neighbor that the rollback
 puts back is disconnected, its routes go, and the static neighbor takes over,
 disabled or drained if the operator had set that on the dynamic peer. Such a
 disable also ends a restart countdown saved when the neighbor was deleted.
 If the rollback replaces a disabled dynamic peer and then fails on another
-neighbor, its router can reconnect enabled until you retry the abort; the retry
-puts the static neighbor back disabled.
+neighbor, its router can reconnect enabled until the abort is retried or the
+daemon restarts and boot-reverts; a successful retry puts the static neighbor
+back disabled.
 (A caller's own Plan→Apply token does go stale on those events; re-plan.)
 Losing Route Refresh inside the window does not block it either: the rollback
 restores the prior import policy and applies it to the routes that the session
@@ -835,8 +844,8 @@ apply and gNMI Set), manual rollback or abort. Everyone with `sensitive_read`
 access can see the label even after that principal leaves the configuration.
 Boot, SIGHUP, timeout rollback and boot revert show `none (local or automatic)`
 (JSON `""`), never the original committer. `unknown` (JSON `null`) means
-unavailable: an older daemon or row, an unreadable row, a non-transaction
-write, or a label over 4 KiB. The daemon warns and omits oversized labels
+unavailable: an older daemon or row, an unreadable row, or a label over
+4 KiB. The daemon warns and omits oversized labels
 rather than truncating them. Use the `grpc_authz` log for individual calls,
 including requests that did not produce a new snapshot.
 A boot row records what the daemon loaded, not who wrote the file. If a
@@ -5035,8 +5044,10 @@ series at Down; a session flap retains its counters.
 `BgpConfigRollback` includes `outcome="failure"`: an operator abort or timer-driven
 auto-revert attempted rollback but could not complete.
 `GetConfigTransactionStatus` / `rbgp config status` reports the still-pending
-transaction with status `abort_failed` or `auto_revert_failed` and fixed retry
-guidance. For the cause, check the failed `rbgp config abort` response or,
+transaction with status `abort_failed` or `auto_revert_failed` and human
+advice; while a rollback has fenced the daemon, that advice says supervised
+recovery is required and a retry or confirm will not help. For the cause,
+check the failed `rbgp config abort` response or,
 for auto-revert, the daemon log. The daemon also tries to mark the failure in
 the retained v3 journal for boot diagnostics, without storing the error text. The counter
 intentionally omits `confirm_id`, candidate content, peer labels, and free-form
@@ -5799,7 +5810,7 @@ prefix-limit breach, makes `pre_upgrade.ok` false even when all three
 
 | Check | Evidence | Red when |
 |-------|----------|----------|
-| `upgrade.transaction` | `GetConfigTransactionStatus`, the same RPC as `rbgp config status` | A confirmed transaction is applying (wait and recheck), awaiting confirmation (`rbgp config confirm <id>` or `rbgp config abort <id>` before the deadline), overdue (wait for rollback), rollback-failed (retry abort, confirm, or restart to boot-revert), or ambiguous (restart to boot-revert); the RPC is denied, unimplemented, or fails. The detail quotes the daemon's status text, which names the coordinator wait after ten minutes overdue. Green only for an empty "none" record or a terminal `confirmed` / `aborted` / `auto_reverted` outcome |
+| `upgrade.transaction` | `GetConfigTransactionStatus`, the same RPC as `rbgp config status` | A confirmed transaction is applying (wait and recheck), awaiting confirmation (`rbgp config confirm <id>` or `rbgp config abort <id>` before the deadline), overdue (wait for rollback), rollback-failed (follow the status advice: retry abort or confirm when it applies, otherwise restart to boot-revert), or ambiguous (restart to boot-revert); the RPC is denied, unimplemented, or fails. The detail quotes the daemon's status text, which names the coordinator wait after ten minutes overdue. Green only for an empty "none" record or a terminal `confirmed` / `aborted` / `auto_reverted` outcome |
 | `upgrade.settlement` | `bgp_runtime_config_settlement_active` from the metrics doctor already collects; the daemon emits it only while an owner is live or recovery-fenced | any series is `1` (wait for the transaction, neighbor or FIB change, or SIGHUP reload to settle; a `fence_reason` other than `none` means an exit-70 restart is coming); the metrics RPC failed |
 | `upgrade.posture` | `CONFIG` and the daemon's effective config, both resolved with the `config_epoch` omitted-versus-explicit rules | the effective epoch/posture pair differs (restarting on the file changes RFC 8212 behavior: keep it only with explicit policy on every eBGP direction, or restore the live tuple after the stop: `pin-legacy` writes `(1, false)`, `prepare-secure` writes `(2, true)`; other tuples require setting `config_epoch` and `[global] ebgp_requires_policy` explicitly. Repeat candidate `--check --strict` after any rewrite); doctor cannot read `CONFIG`, parse its TOML or resolve its posture; the effective config is unavailable |
 

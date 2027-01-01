@@ -4360,3 +4360,100 @@ fn check_new_neighbor_rollback_refusal(lab: &Lab) {
         }
     }
 }
+
+/// A file edit blocks the timeout undo without disturbing the session.
+#[test]
+fn a_file_edit_blocks_the_timeout_undo_until_restored() {
+    let (policy, _daemon) = effective_trial(47, "3");
+    let lab = &policy.lab;
+    let applied = std::fs::read(&lab.config_path).unwrap();
+    let edited = [applied.as_slice(), b"\n# waiting edit\n"].concat();
+    std::fs::write(&lab.config_path, &edited).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = rbgp_json(&lab.grpc_addr, &["--json", "config", "status"]);
+        if status["confirmation"]["status"] == "auto_revert_failed" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no failed auto-revert: {status}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read(&lab.config_path).unwrap(), edited);
+    check_original_session(&policy);
+    std::fs::write(&lab.config_path, applied).unwrap();
+    let aborted = rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "policy"]);
+    assert_eq!(aborted["confirmation"]["status"], "aborted", "{aborted}");
+    lab.assert_no_v3_authority("abort after restoring the applied bytes");
+    check_original_session(&policy);
+    check_inheritance_restored(lab);
+}
+
+/// Rollback while a confirmed transaction waits reports the pending
+/// transaction before history or external-source errors.
+#[test]
+fn a_pending_transaction_is_named_before_rollback_history_errors() {
+    use rustbgpd_api::proto;
+
+    let sources = SourcesLab::new(|toml| toml.replace("metric = 200", "metric = 201"));
+    let lab = &sources.lab;
+    let _daemon = lab.spawn("daemon.stderr.log");
+    let _ = lab.history_with(1);
+    let applied = sources.apply(&["--confirm-id", "fib", "--confirm-timeout", "600"]);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(lab.effective()["fib_tables"][0]["metric"], 201);
+    assert_eq!(
+        lab.history_with(2)["entries"].as_array().map(Vec::len),
+        Some(2)
+    );
+
+    let dataset = lab.dir.join("v1/customers.list");
+    std::fs::write(&dataset, "64602\n").unwrap();
+    let state = || {
+        let files = [
+            &lab.config_path,
+            &lab.locator_path,
+            &lab.metadata_path,
+            &lab.raw_path,
+        ];
+        (
+            lab.effective(),
+            lab.history_with(2),
+            files.map(|path| std::fs::read(path).unwrap()),
+        )
+    };
+    let before = state();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for index in [1, 9] {
+        let status = runtime.block_on(async {
+            proto::config_service_client::ConfigServiceClient::connect(lab.grpc_addr.clone())
+                .await
+                .unwrap()
+                .rollback_config_transaction(proto::RollbackConfigTransactionRequest {
+                    index,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+        });
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+        assert!(status.message().contains("\"fib\""), "{status:?}");
+        assert!(
+            status.message().contains("awaiting confirmation"),
+            "{status:?}"
+        );
+        let details = String::from_utf8_lossy(status.details()).into_owned();
+        assert!(details.contains("CONFIG_TRANSACTION_PENDING"), "{status:?}");
+        assert!(!details.contains("CONFIG_OPERATOR_REQUIRED"), "{status:?}");
+        assert!(!details.contains("CONFIG_INVALID_REQUEST"), "{status:?}");
+        assert_eq!(state(), before, "rollback index {index}");
+    }
+
+    std::fs::write(&dataset, "64601\n").unwrap();
+    let abort = rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "fib"]);
+    assert_eq!(abort["confirmation"]["status"], "aborted", "{abort}");
+    lab.assert_no_v3_authority("abort after refused rollback");
+    assert_eq!(lab.effective()["fib_tables"][0]["metric"], 200);
+}

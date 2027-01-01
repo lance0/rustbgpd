@@ -6143,6 +6143,11 @@ remote_asn = 65010
         proto::ConfigTransactionConfirmationStatus::AbortFailed as i32
     );
     assert_eq!(confirmation.confirm_id, "deploy-1");
+    assert_eq!(
+        status.human_text,
+        "Abort rollback failed; the transaction is still pending: retry abort, confirm, or restart to boot-revert from the retained journal.\n"
+    );
+    assert_eq!(confirmation.human_text, status.human_text.trim_end());
     assert_config_transaction_lifecycle_metric(&controller, "abort", "failure", 1.0);
     assert_config_transaction_lifecycle_metric(&controller, "abort", "success", 0.0);
     // The fence must stay closed: the unconfirmed candidate is still
@@ -6587,6 +6592,11 @@ remote_asn = 65010
         proto::ConfigTransactionConfirmationStatus::AutoRevertFailed as i32
     );
     assert_eq!(confirmation.confirm_id, "deploy-1");
+    assert_eq!(
+        status.human_text,
+        "Automatic rollback failed; the transaction is still pending: retry abort, confirm, or restart to boot-revert from the retained journal.\n"
+    );
+    assert_eq!(confirmation.human_text, status.human_text.trim_end());
     assert_config_transaction_lifecycle_metric(&controller, "auto_revert", "failure", 1.0);
     assert_config_transaction_lifecycle_metric(&controller, "auto_revert", "success", 0.0);
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &candidate_toml);
@@ -7432,10 +7442,16 @@ async fn confirmed_abort_whose_restore_fails_partway_fences() {
         "{error:?}"
     );
     let status = edit.controller.status().await.expect("status must succeed");
+    let confirmation = status.confirmation.unwrap();
     assert_eq!(
-        proto::ConfigTransactionConfirmationStatus::try_from(status.confirmation.unwrap().status),
+        proto::ConfigTransactionConfirmationStatus::try_from(confirmation.status),
         Ok(proto::ConfigTransactionConfirmationStatus::AbortFailed)
     );
+    assert_eq!(
+        status.human_text,
+        "Abort rollback failed; recovery is required. Config mutations are fenced. Retrying abort or confirming will not help. Check the journal locator and the recovery result after restart.\n"
+    );
+    assert_eq!(confirmation.human_text, status.human_text.trim_end());
     edit.controller
         .reject_if_pending("test mutation")
         .await
@@ -17637,4 +17653,79 @@ fn local_address_same_source_edit_resets_in_transaction() {
             "ApplyConfigTransaction resets static neighbors when explicit local_address presence changes"
         );
     }
+}
+
+/// A rollback request while a confirmed transaction owns the fence reports
+/// the pending transaction before reading history or its external sources.
+/// The controller has no history directory here: before, that storage error
+/// won over the pending refusal.
+#[tokio::test]
+async fn rollback_in_confirm_window_prefers_pending_over_history_errors() {
+    let (controller, _snapshot, ack_task) =
+        confirmed_dynamic_controller(base_toml(""), dynamic_candidate_toml()).await;
+    for index in [1, 9] {
+        let error = controller
+            .clone()
+            .rollback(proto::RollbackConfigTransactionRequest {
+                index,
+                ..Default::default()
+            })
+            .await
+            .expect_err("a rollback while a confirmed transaction is pending must be refused");
+        assert!(
+            matches!(
+                &error,
+                ConfigTransactionApplyError::Refused(ConfigErrorReason::Pending, message)
+                    if message.contains("\"deploy-1\"") && message.contains("awaiting confirmation")
+            ),
+            "{index}: {error:?}"
+        );
+    }
+    controller
+        .reject_if_pending("test mutation")
+        .await
+        .expect_err("the pending transaction must still own the fence");
+    ack_task.abort();
+}
+
+/// A timeout auto-revert whose restore fails partway fences for supervised
+/// recovery, and status names recovery instead of offering retry or confirm.
+#[tokio::test(start_paused = true)]
+async fn auto_revert_partway_restore_fences_status_to_recovery() {
+    let edit = confirmed_import_edit(1, false, true).await;
+    {
+        let mut state = edit.controller.state.lock().await;
+        state
+            .pending
+            .as_mut()
+            .expect("confirmed apply must be pending")
+            .deadline = tokio::time::Instant::now();
+    }
+    let wait = auto_revert_wait(&edit.controller, "deploy-1").await;
+    let error = edit
+        .controller
+        .clone()
+        .auto_revert(wait)
+        .await
+        .expect_err("a partway restore cannot complete the auto-revert");
+    assert_eq!(
+        error.fence_reason(),
+        Some(RuntimeConfigFenceReason::KnownDivergence),
+        "{error:?}"
+    );
+    let status = edit.controller.status().await.expect("status must succeed");
+    let confirmation = status.confirmation.unwrap();
+    assert_eq!(
+        proto::ConfigTransactionConfirmationStatus::try_from(confirmation.status),
+        Ok(proto::ConfigTransactionConfirmationStatus::AutoRevertFailed)
+    );
+    assert_eq!(
+        status.human_text,
+        "Automatic rollback failed; recovery is required. Config mutations are fenced. Retrying abort or confirming will not help. Check the journal locator and the recovery result after restart.\n"
+    );
+    assert_eq!(confirmation.human_text, status.human_text.trim_end());
+    edit.controller
+        .reject_if_pending("test mutation")
+        .await
+        .expect_err("a fenced transaction must keep the mutation fence closed");
 }

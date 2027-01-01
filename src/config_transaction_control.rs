@@ -141,12 +141,11 @@ struct PendingConfirmedTransaction {
     deadline_unix_seconds: u64,
     committed_sections: Vec<String>,
     runtime_snapshot_token: String,
-    /// LAN-277: set when an abort or timeout auto-revert rollback FAILED. The
-    /// transaction stays pending (fence closed, journal retained) because the
-    /// runtime/disk/journal are in a three-way inconsistency the daemon could
-    /// not repair; the operator resolves it by retrying abort, confirming the
-    /// candidate, or restarting (boot revert from the retained journal).
-    rollback_failed: Option<proto::ConfigTransactionConfirmationStatus>,
+    /// Failed undo and the reason mutations are fenced, if recovery is required.
+    rollback_failed: Option<(
+        proto::ConfigTransactionConfirmationStatus,
+        Option<RuntimeConfigFenceReason>,
+    )>,
     /// Overdue warnings issued while the timed-out auto-revert queues for the
     /// runtime-config coordinator (non-zero = overdue). In-memory only: it is
     /// cleared once the revert owns the coordinator or the deadline is reset,
@@ -1782,6 +1781,7 @@ impl ConfigTransactionController {
                 self.mark_pending_rollback_failed(
                     &confirm_id,
                     proto::ConfigTransactionConfirmationStatus::AbortFailed,
+                    error.fence_reason(),
                 )
                 .await;
                 self.metrics
@@ -1840,15 +1840,22 @@ impl ConfigTransactionController {
     ) -> Result<proto::ConfigTransactionStatusResponse, ConfigTransactionApplyError> {
         let state = self.state.lock().await;
         if let Some(pending) = &state.pending {
-            if let Some(status) = pending.rollback_failed {
-                let human_text = if status
-                    == proto::ConfigTransactionConfirmationStatus::AbortFailed
-                {
-                    "Abort rollback failed; the transaction is still pending: retry abort, confirm, or restart to boot-revert from the retained journal."
+            if let Some((status, fence)) = pending.rollback_failed {
+                let failed = if status == proto::ConfigTransactionConfirmationStatus::AbortFailed {
+                    "Abort rollback failed"
                 } else {
-                    "Automatic rollback failed; the transaction is still pending: retry abort, confirm, or restart to boot-revert from the retained journal."
+                    "Automatic rollback failed"
                 };
-                let mut confirmation = pending_confirmation_proto(pending, human_text);
+                let human_text = if fence.is_some() {
+                    format!(
+                        "{failed}; recovery is required. Config mutations are fenced. Retrying abort or confirming will not help. Check the journal locator and the recovery result after restart."
+                    )
+                } else {
+                    format!(
+                        "{failed}; the transaction is still pending: retry abort, confirm, or restart to boot-revert from the retained journal."
+                    )
+                };
+                let mut confirmation = pending_confirmation_proto(pending, &human_text);
                 confirmation.status = status.into();
                 return Ok(proto::ConfigTransactionStatusResponse {
                     confirmation: Some(confirmation),
@@ -2010,7 +2017,6 @@ impl ConfigTransactionController {
         request: proto::RollbackConfigTransactionRequest,
         context: OwnedRuntimeConfigRequestContext,
     ) -> Result<proto::ConfigTransactionApplyResponse, ConfigTransactionApplyError> {
-        self.history_dir()?;
         if request.index == 0 {
             return Err(ConfigTransactionApplyError::InvalidArgument(
                 "rollback index must be >= 1: index 0 is the newest config-history row".to_string(),
@@ -2029,6 +2035,12 @@ impl ConfigTransactionController {
             "config rollback task did not complete",
             move |controller, progress| async move {
                 let self_ = controller;
+                // Refuse while another confirmed transaction owns the fence
+                // before reading history or loading its external sources: the
+                // pending refusal is the actionable error, not a source error.
+                self_
+                    .reject_if_pending("ConfigService.RollbackConfigTransaction")
+                    .await?;
                 // Resolve the entry under the coordinator lock so a concurrent
                 // commit cannot shift indexes between resolution and apply.
                 let index = request.index;
@@ -2378,6 +2390,7 @@ impl ConfigTransactionController {
                             .mark_pending_rollback_failed(
                                 &confirm_id,
                                 proto::ConfigTransactionConfirmationStatus::AutoRevertFailed,
+                                error.fence_reason(),
                             )
                             .await;
                         controller
@@ -2725,12 +2738,13 @@ impl ConfigTransactionController {
         &self,
         confirm_id: &str,
         status: proto::ConfigTransactionConfirmationStatus,
+        fence: Option<RuntimeConfigFenceReason>,
     ) {
         let mut state = self.state.lock().await;
         if let Some(pending) = state.pending.as_mut()
             && pending.confirm_id == confirm_id
         {
-            pending.rollback_failed = Some(status);
+            pending.rollback_failed = Some((status, fence));
             // Persist the failure into the retained on-disk journal so a
             // later boot's revert diagnostics can say "a rollback already
             // failed; the pre-restart state was uncertain" instead of the

@@ -1123,7 +1123,7 @@ status and history reads return a code and message only. Besides
 | `INVALID_ARGUMENT` | diff | The candidate does not load. |
 | `INVALID_ARGUMENT` `CONFIG_INVALID_REQUEST` | plan, apply | Both reject an invalid candidate or request. Only apply requires a nonempty `expected_runtime_snapshot_token` and checks confirmation settings. |
 | `FAILED_PRECONDITION` `CONFIG_REPLAN_REQUIRED` | plan, apply | The running configuration or the plan changed since the token was issued. Read it again and plan again. |
-| `FAILED_PRECONDITION` `CONFIG_TRANSACTION_PENDING` | apply, confirm, abort, rollback | Another confirmed transaction waits or is being applied. |
+| `FAILED_PRECONDITION` `CONFIG_TRANSACTION_PENDING` | apply, confirm, abort, rollback | Another confirmed transaction waits or is being applied. For rollback, this check precedes reading history or source files. |
 | `FAILED_PRECONDITION` `CONFIG_NO_PENDING_TRANSACTION` | confirm, abort | Nothing waits. `GetConfigTransactionStatus` says how the last one ended. |
 | `FAILED_PRECONDITION` `CONFIG_OPERATOR_REQUIRED` | apply, confirm, abort, rollback | The daemon cannot make this change in its present state. The message names what to fix. |
 | `UNAVAILABLE` `CONFIG_RETRY_LATER` | plan, apply, confirm, abort, rollback | The peer manager, the RIB or the persistence queue was busy, or the daemon is stopping. Retry. |
@@ -1132,7 +1132,7 @@ status and history reads return a code and message only. Besides
 | `DEADLINE_EXCEEDED` or `INTERNAL` `CONFIG_OUTCOME_UNKNOWN` | `StreamApplyConfigTransaction` | The daemon had already taken the plan token, and the apply can still commit. Read the status first. |
 | `RESOURCE_EXHAUSTED` `CONFIG_RETRY_LATER` | streamed plan and apply | Another operator uses the slot. Retry. |
 | `RESOURCE_EXHAUSTED` `CONFIG_INVALID_REQUEST` | streamed plan and apply | A chunk is over 1 MiB or the candidate over 384 MiB. |
-| `INTERNAL` `CONFIG_OPERATOR_REQUIRED` | plan, apply, confirm, abort, rollback | The daemon log has the fault. After a failed abort, the status is `ABORT_FAILED` and the candidate stays live. |
+| `INTERNAL` `CONFIG_OPERATOR_REQUIRED` | plan, apply, confirm, abort, rollback | The daemon log has the fault. After a failed abort, the status is `ABORT_FAILED`; the candidate stays live unless a rollback fence requires supervised recovery (the status's human advice says which). |
 
 **Lost reply:** check running state before retrying. For a confirmed change,
 also check `GetConfigTransactionStatus`. It is not a receipt for ordinary
@@ -1383,6 +1383,10 @@ An empty `confirm_id` requests an ordinary commit. For commit-confirmed:
 - If another persisted change [gets its turn](operations.md#when-config-changes-overlap)
   while confirmation is pending, it fails with `FAILED_PRECONDITION`.
 
+A pending transaction is checked first: `RollbackConfigTransaction` refuses
+with `CONFIG_TRANSACTION_PENDING` before it reads history or source files, so
+that refusal wins over any error those reads would return.
+
 If the timer expires first, the daemon re-applies the
 pre-commit runtime snapshot through the same transaction executor and persists
 the rollback. The confirm window is durable. Before commit, the v3 writer
@@ -1407,11 +1411,13 @@ with rustbgpd v0.64.0, or delete only after proving it terminal and intended.
 Status reports pending/terminal state.
 A failed abort/auto-revert rollback is not terminal: the transaction stays
 pending with an `ABORT_FAILED`/`AUTO_REVERT_FAILED` status and the mutation
-fence stays closed until the abort is retried successfully, the candidate is
-confirmed, or a restart boot-reverts from the retained journal. A gNMI
-`CommitSetRollbackDuration` re-arms the automatic rollback: status returns to
-`PENDING` at the new deadline, and a retry that fails again reports the failed
-status again.
+fence stays closed. A failed abort leaves the original timer armed. Automatic
+rollback can still revert the candidate at that deadline without a retry.
+Check `human_text`: if recovery is required, neither abort nor confirm can
+succeed. Otherwise you can retry the abort, confirm the candidate or restart
+to boot-revert. A gNMI `CommitSetRollbackDuration` re-arms the automatic
+rollback: status returns to `PENDING` at the new deadline, and a retry that
+fails again reports the failed status again.
 
 If a dynamic neighbor connects at a deleted static neighbor's address, the
 latest drain, disable or enable you apply there also takes effect when a
@@ -1428,8 +1434,9 @@ Reset) once the prior chain is installed, and the peer resends its routes under
 it. The rollback still succeeds, and the abort's `human_text` and the status
 record name each reset peer. A restore that fails partway is never undone back
 to the candidate; it fences the daemon for supervised recovery (exit 70, then a
-boot revert from the retained journal) instead of reporting `ABORT_FAILED` or
-`AUTO_REVERT_FAILED`.
+boot revert from the retained journal). The machine status may still show
+`ABORT_FAILED` or `AUTO_REVERT_FAILED` while that fence is active; its human
+advice says recovery is required and that retrying or confirming will not help.
 
 Abort and timer rollback do not depend on the runtime snapshot token. The
 token is a Plan→Apply change detector for callers: it covers the runtime config
@@ -1475,8 +1482,8 @@ runtime mutation. Ordinary unconfirmed Apply remains available.
 | `..._CONFIRMED` | Made permanent by `ConfirmConfigTransaction`. |
 | `..._ABORTED` | Rolled back by `AbortConfigTransaction`. |
 | `..._AUTO_REVERTED` | Timer expired; the pre-commit snapshot was re-applied. |
-| `..._AUTO_REVERT_FAILED` | Timer expired but the rollback re-apply failed; manual correction required. |
-| `..._ABORT_FAILED` | Abort requested but the rollback re-apply failed; manual correction required. |
+| `..._AUTO_REVERT_FAILED` | Timer expired but the rollback re-apply failed. The status human advice says whether a retry can help or supervised recovery is required. |
+| `..._ABORT_FAILED` | Abort requested but the rollback re-apply failed. The status human advice says whether a retry or confirm can help or supervised recovery is required. |
 
 (Each value is prefixed `CONFIG_TRANSACTION_CONFIRMATION_STATUS_` in the proto.)
 

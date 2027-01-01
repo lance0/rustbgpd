@@ -1016,6 +1016,35 @@ fn a_member_pinned_against_a_group_edit_in_the_same_file_counts_its_resets() {
     ));
     // The group step moves the pinned member to 60, its own edit back to 90.
     assert_eq!(diff.session_reset_entries(), 3);
+    let text = format_config_diff(&diff);
+    assert!(text.contains("10.0.0.2 resets at the group step"), "{text}");
+    assert!(text.contains("session reset: group applies before member override"));
+    let json = config_diff_json_value(&diff);
+    let pin = &json["reload_applied"]["neighbors"]["changed"][0];
+    assert_eq!(pin["address"], "10.0.0.2");
+    assert_eq!(pin["changes"][0]["impact"], "session_reset");
+}
+
+#[test]
+fn explicit_inherited_timer_beside_a_description_is_not_a_reload_reset() {
+    let prior = rs(RS_TOML);
+    let mut next = prior.clone();
+    next.neighbors[0].hold_time = Some(90);
+    next.neighbors[0].description = Some("new label".into());
+    let mut diff = diff_config(&prior, &next);
+    assert_eq!(diff.sighup_route, SighupReloadRoute::Generation);
+    assert_eq!(diff.session_reset_entries(), 0);
+    let text = format_config_diff(&diff);
+    assert!(
+        text.contains("hold_time: (unset) → 90  [configuration only]"),
+        "{text}"
+    );
+    let json = config_diff_json_value(&diff);
+    let changes = &json["reload_applied"]["neighbors"]["changed"][0]["changes"];
+    assert_eq!(changes[0]["impact"], "hot_applied");
+    assert_eq!(changes[1]["impact"], "config_only");
+    diff.expect_transaction_resets();
+    assert_eq!(diff.session_reset_entries(), 1);
 }
 
 #[test]
@@ -1085,7 +1114,12 @@ fn group_edit_counts_the_sessions_that_reset() {
             .replace("remote_asn = 65004", &format!("remote_asn = 65004\n{auth}")));
         let mut diff = diff_config(&prior, &next);
         let resets = |diff: &ConfigDiff| {
-            config_diff_json_value(diff)["summary"]["sessions_will_reset"].clone()
+            let summary = &config_diff_json_value(diff)["summary"];
+            assert_eq!(
+                summary["dynamic_ranges_with_resets"],
+                usize::from(diff.applied_by_transaction || fields.contains("discard"))
+            );
+            summary["sessions_will_reset"].clone()
         };
         let reload = resets(&diff);
         if auth.is_empty() {
@@ -1094,8 +1128,7 @@ fn group_edit_counts_the_sessions_that_reset() {
             let replaced = (actions.iter())
                 .filter(|action| action.kind == ReloadPeerActionKind::Replace)
                 .count();
-            let purged = usize::from(fields.contains("discard"));
-            assert_eq!(reload, replaced + purged, "{}", format_config_diff(&diff));
+            assert_eq!(reload, replaced, "{}", format_config_diff(&diff));
         } else {
             assert!(matches!(
                 diff.sighup_route,
@@ -1105,19 +1138,40 @@ fn group_edit_counts_the_sessions_that_reset() {
         diff.expect_transaction_resets();
         (reload, resets(&diff))
     };
-    assert_eq!(count("", ""), (0.into(), 3.into()));
-    assert_eq!(count("slow_peer_duration = 73", ""), (1.into(), 3.into()));
-    assert_eq!(count("min_hold_time = 30", ""), (1.into(), 3.into()));
+    assert_eq!(count("", ""), (0.into(), 2.into()));
+    assert_eq!(count("slow_peer_duration = 73", ""), (1.into(), 2.into()));
+    assert_eq!(count("min_hold_time = 30", ""), (1.into(), 2.into()));
     assert_eq!(
         count("discard_path_attributes = [8]", ""),
-        (3.into(), 3.into())
+        (2.into(), 2.into())
     );
     // The authentication edit resets its own neighbor. On that route a group
     // edit rebuilds every static member, or none, also one that overrides the
     // changed field.
     let auth = "ttl_security = true";
-    assert_eq!(count("", auth), (1.into(), 4.into()));
-    assert_eq!(count("min_hold_time = 30", auth), (3.into(), 4.into()));
+    assert_eq!(count("", auth), (1.into(), 3.into()));
+    assert_eq!(count("min_hold_time = 30", auth), (3.into(), 3.into()));
+}
+
+#[test]
+fn a_dynamic_range_is_not_one_session() {
+    let mut prior = rs(&format!(
+        "{RS_TOML}\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\npeer_group = \"members\"\n"
+    ));
+    prior.neighbors.clear();
+    let mut next = prior.clone();
+    next.peer_groups.get_mut("members").unwrap().hold_time = Some(60);
+    let mut diff = diff_config(&prior, &next);
+    diff.expect_transaction_resets();
+    let summary = &config_diff_json_value(&diff)["summary"];
+    assert_eq!(summary["sessions_will_reset"], 0);
+    assert_eq!(summary["dynamic_ranges_with_resets"], 1);
+    let line = plan_summary_line(&diff);
+    assert!(
+        line.contains("eligible sessions in 1 dynamic range"),
+        "{line}"
+    );
+    assert!(!line.contains("1 session will reset") && !line.contains("no session resets"));
 }
 
 #[test]

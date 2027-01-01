@@ -7183,20 +7183,23 @@ policy rather than applying it as a new edit, so a peer that lost Route Refresh
 inside the window cannot block it either: that session is reset once the prior
 policy is installed, the peer resends its routes under it, and the abort result
 and `rbgp config status` name the peer. A policy restore that fails partway
-fences the daemon (exit 70, boot revert from the retained journal) instead of
-reporting `abort_failed` / `auto_revert_failed`. While a confirmed
-transaction is applying or pending, persisted runtime config mutators such as static/dynamic neighbor CRUD,
+fences the daemon (exit 70, boot revert from the retained journal). The
+machine status may still show `abort_failed` / `auto_revert_failed` while the
+fence is active; its human advice says recovery is required and retrying or
+confirming will not help. While a confirmed transaction is applying or pending,
+persisted runtime config mutators such as static/dynamic neighbor CRUD,
 policy/peer-group CRUD, FIB-table CRUD, and another config transaction are
 rejected with `FAILED_PRECONDITION`; SIGHUP reload is skipped and logged until
 the transaction is confirmed, aborted, or auto-reverted. Use
 `rbgp config status` to inspect the redacted pending or last
 confirmed-transaction state. If abort or timer rollback fails, the transaction
 stays pending with the failed lifecycle result (`abort_failed` /
-`auto_revert_failed`) and the mutation fence stays closed — the unconfirmed
-candidate is still running and the revert journal is retained, so a mutation
-accepted on top of it would be clobbered by the journal's boot revert. Resolve
-it by retrying the abort, confirming the candidate, or restarting the daemon
-(boot revert).
+`auto_revert_failed`). The retained journal blocks further edits because a
+boot revert would overwrite them. **A failed abort leaves the original timer
+armed.** The daemon can still revert the candidate at that deadline without
+a manual retry. Check `rbgp config status` before retrying the abort or
+confirming. If it says recovery is required, let the supervisor restart the
+daemon and check the boot result.
 
 Confirm handles are operator-chosen correlation IDs. They must be non-empty, at
 most 128 characters, and free of control characters; the CLI validates those
@@ -7215,9 +7218,11 @@ publishes `<runtime_state_dir>/commit-confirm-v3-prior.toml`, then
 the exact accepted normalized TOML. Metadata binds its provenance, digests,
 length, device, and inode; the config-adjacent locator is the sole pending boot
 authority. A restart checks that locator before candidate contents, verifies
-the complete chain, restores the recorded target, and saves the unconfirmed
-candidate as `<recorded-target>.unconfirmed-<id>` (16 hex digits per
-transaction; the boot banner names the suffix).
+the complete chain, restores the recorded target, and normally saves the
+unconfirmed candidate as `<recorded-target>.unconfirmed-<id>` (16 hex digits
+per transaction; the boot banner names the suffix). An interrupted undo whose
+recorded replacement is already at the target leaves the config file in place
+and saves no candidate; the boot banner says so.
 
 Confirm and successful rollback become terminal after locator removal and its
 parent-directory `fsync`; later metadata/raw removal and pending-directory
