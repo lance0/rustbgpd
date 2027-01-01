@@ -43,7 +43,7 @@ async fn hold_over_two_paths(lost: Option<Ipv4Addr>) -> Vec<(Vec<String>, bool)>
         })
         .with_eager_dataplane_prefix_index();
     super::distribution_window::untimed_window(&mut manager);
-    let mut fib = manager.fib_candidate_changes_tx.subscribe();
+    let mut fib = manager.subscribe_fib_candidate_changes();
     let actor = tokio::spawn(manager.run());
     let mut seen = Vec::new();
     let mut look = async |tx: &mpsc::Sender<RibUpdate>| {

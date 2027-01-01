@@ -1411,7 +1411,7 @@ fn a_paged_status_only_restart_wakes_fib_candidates() {
     let mut manager = new_manager();
     announce(&mut manager, SOURCE, rows(SOURCE, 2, 100));
     manager.retention_page_rows = 1;
-    let mut wake = manager.fib_candidate_changes_tx.subscribe();
+    let mut wake = manager.subscribe_fib_candidate_changes();
     manager.handle_update(restart(SOURCE, 1, 120, 360));
     drain_source_departure(&mut manager);
     assert!(

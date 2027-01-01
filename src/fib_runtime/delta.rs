@@ -23,7 +23,7 @@ use std::{
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 
 const WINDOW: Duration = Duration::from_millis(25);
 
@@ -179,7 +179,12 @@ impl Queue {
             .map(|pending| pending.expand(&intent, owned))
             .collect();
         if let Err(error) = self.journal.stage(config, owned, &ops) {
-            warn!(%error, "general FIB delta needs a full receipt before apply");
+            let path = config.owned_state_path.as_deref();
+            if owned.routes.is_empty() && path.is_some_and(|path| !path.exists()) {
+                debug!("the first general FIB installation writes a full receipt");
+            } else {
+                warn!(%error, "general FIB delta needs a full receipt before apply");
+            }
             // No request left the actor. Compact even for no-op recovery
             // (old-format base, or a full journal).
             owned.receipt_pending = persist_owned_state(config, owned, metrics).is_err();

@@ -6917,17 +6917,27 @@ file at `<runtime_state_dir>/fib-owned.json` so an ungraceful process
 restart can recover routes the previous rustbgpd instance installed.
 
 After a complete kernel read, rustbgpd can update just the prefixes whose
-install candidates changed. It uses a separate route subscription to check
-that no kernel change intervened. A lost event, a busy or ambiguous key,
-an unconfirmed write or a configuration change requires a full pass. Route
-limits, peer-group filters and unresolved next hops also use full passes.
+install candidates changed. It uses a separate route and interface
+subscription to check that no kernel change intervened. A lost event, a busy
+or ambiguous key, an unconfirmed write or a configuration change requires a
+full pass. Route limits, peer-group filters and unresolved next hops also use
+full passes. So do a changed prefix that `allowed_neighbors` rejects, and a
+configured table that holds any route of another program with the same metric.
+After a change to any other route or interface on the host, even in an
+unrelated table, the next update is a full pass.
 The 30-second periodic check remains independent of these updates.
 
 Keep `fib-owned.json` and `fib-owned.json.delta` together. The second file
 records changes since the last full receipt, including pending replacements
-and confirmed removals. It applies only to the generation of the first file
-that it names. If the changes are unreadable, the daemon cannot trust the
-older receipt alone. A full receipt supersedes both. Before downgrading to a
+and confirmed removals. Each update appends and syncs two lines that hold only
+its own routes, one before and one after the kernel write. At 16 MiB the file
+is rewritten with the latest state of each route. A line cut short by a crash
+or a full disk is ignored. The file applies only to the generation of the first
+file that it names. If the changes are otherwise unreadable, the daemon cannot
+trust the older receipt alone. It sets both files aside, the second as
+`fib-owned.json.delta.stale`, and starts with no owned routes. A full receipt
+supersedes both. It is written after 16,384 different changed routes, and by a
+full pass that changes routes. Before downgrading to a
 version that reads only `fib-owned.json`, stop the daemon normally and check
 that the managed routes have drained.
 
