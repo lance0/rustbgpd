@@ -1,4 +1,4 @@
-reviewed: f743372f82690ae0
+reviewed: f322159ddb0ae02f
 src/confirm_journal/v3.rs PendingFiles::record_undo_document e170e84a9ee12017
 src/confirm_journal/v3.rs Entry::read_config_with_digest c95dcb18d940df56
 src/config_transaction_control.rs ConfigTransactionController::rollback_with_context 7fead44187cfc045
@@ -13,7 +13,7 @@ src/config_transaction_control.rs ConfigTransactionController::abort_locked 5f46
 src/config_transaction_control.rs ConfigTransactionController::auto_revert 1b5b0812d3f6418a
 src/config_transaction_control.rs ConfigTransactionController::rollback_pending_locked 7604457ab038d1d8
 src/config_transaction_control.rs ConfigTransactionController::cleanup_uncommitted_authority 4c0e1c56408eb1d6
-src/config_transaction_control.rs ConfigTransactionController::remove_pending_after_rollback f9c69a4d6d280c1f
+src/config_transaction_control.rs ConfigTransactionController::remove_pending_after_rollback 2f5d48dc114a2da3
 src/config_transaction_control.rs ConfigTransactionController::mark_pending_rollback_failed c540c56ae09092db
 src/config_transaction_control.rs stage_candidate_config 3713b7286a580f04
 src/config_transaction_control.rs StagedCandidateConfig::commit 38300b728655ce7f

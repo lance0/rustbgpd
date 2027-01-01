@@ -4489,6 +4489,13 @@ impl ConfigDiff {
     /// policy move.
     pub fn expect_transaction_resets(&mut self) {
         self.applied_by_transaction = true;
+        // Transactions apply the final settings, not a group step before the pin.
+        for peer in &mut self.neighbors.changed {
+            if peer.config_only && peer.resets_session {
+                peer.resets_session = false;
+                reconcile_direct_neighbor_changes(&mut peer.changes, true, false);
+            }
+        }
         self.set_tcp_ao_impact();
     }
 }

@@ -1,6 +1,6 @@
 ### Fixed
 
-- `rbgp config status` directs operators to recovery instead of retry or
-  confirm when a failed rollback fences mutations. A history rollback now
+- `rbgp config status` no longer adds retry or confirm commands to the
+  daemon's recovery instructions after a fenced rollback. A history rollback now
   reports a pending confirmation before reading the requested entry or
   its external sources.

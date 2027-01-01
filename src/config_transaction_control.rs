@@ -2617,15 +2617,29 @@ impl ConfigTransactionController {
     ) -> Result<String, ConfigTransactionApplyError> {
         let matched = self.matching_pending(confirm_id).await?;
         let residue_cleanup = if let Some(files) = &matched.v3_files {
-            files.remove_locator_authority().map_err(|error| {
-                ConfigTransactionApplyError::RecoveryRequired {
-                    reason: RuntimeConfigFenceReason::PublicationAmbiguous,
+            if let Err(error) = files.remove_locator_authority() {
+                // The restore succeeded. Record the fence for status without
+                // rewriting the journal after its locator may have gone.
+                let reason = RuntimeConfigFenceReason::PublicationAmbiguous;
+                let failed = if abort_timer {
+                    proto::ConfigTransactionConfirmationStatus::AbortFailed
+                } else {
+                    proto::ConfigTransactionConfirmationStatus::AutoRevertFailed
+                };
+                let mut state = self.state.lock().await;
+                if let Some(pending) = state.pending.as_mut()
+                    && pending.confirm_id == confirm_id
+                {
+                    pending.rollback_failed = Some((failed, Some(reason)));
+                }
+                return Err(ConfigTransactionApplyError::RecoveryRequired {
+                    reason,
                     message: format!(
                         "rollback restored the prior config but remains nonterminal because durable v3 locator removal failed ({:?})",
                         error.kind()
                     ),
-                }
-            })?;
+                });
+            }
             self.claim_v3(files, "confirmed rollback")
         } else {
             None

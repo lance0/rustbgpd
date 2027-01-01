@@ -1009,7 +1009,7 @@ fn a_member_pinned_against_a_group_edit_in_the_same_file_counts_its_resets() {
     assert_eq!(diff.session_reset_entries(), 1);
 
     next.neighbors[2].ttl_security = Some(true);
-    let diff = diff_config(&prior, &next);
+    let mut diff = diff_config(&prior, &next);
     assert!(matches!(
         diff.sighup_route,
         SighupReloadRoute::Sequential { .. }
@@ -1023,6 +1023,21 @@ fn a_member_pinned_against_a_group_edit_in_the_same_file_counts_its_resets() {
     let pin = &json["reload_applied"]["neighbors"]["changed"][0];
     assert_eq!(pin["address"], "10.0.0.2");
     assert_eq!(pin["changes"][0]["impact"], "session_reset");
+
+    diff.expect_transaction_resets();
+    assert_eq!(diff.session_reset_entries(), 2);
+    let text = format_config_diff(&diff);
+    assert!(
+        !text.contains("group step") && !text.contains("group applies before"),
+        "{text}"
+    );
+    assert!(
+        text.contains("hold_time: (unset) → 90  [configuration only]"),
+        "{text}"
+    );
+    let json = config_diff_json_value(&diff);
+    let pin = &json["reload_applied"]["neighbors"]["changed"][0];
+    assert_eq!(pin["changes"][0]["impact"], "config_only");
 }
 
 #[test]
