@@ -593,6 +593,33 @@ impl Config {
                 .err(),
             )?;
         }
+        for (name, group) in &self.peer_groups {
+            if let Some(las) = group.local_asn
+                && let Ok(Some(export)) = resolve_chain(
+                    &group.export_policy_chain,
+                    &self.policy.definitions,
+                    &self.policy.rpol,
+                    &self.policy.dataset_bindings,
+                    &self.policy.neighbor_sets,
+                    &self.peer_groups,
+                    ChainDirection::Export,
+                    self.global.asn,
+                )
+                && let Some((policy, term)) = export.self_prepend_action()
+            {
+                let policy_label = policy.map_or_else(
+                    || "export policy".to_string(),
+                    |p| format!("export policy {p:?}"),
+                );
+                let term_label = term.map_or_else(String::new, |t| format!(" term {t:?}"));
+                return Err(ConfigError::InvalidPolicyEntry {
+                    reason: format!(
+                        "peer_group {name:?}: {policy_label}{term_label} uses `prepend as self`, which cannot be combined with local_asn {las} (`self` resolves to global asn {} rather than local_asn {las}); prepend an explicit ASN instead",
+                        self.global.asn
+                    ),
+                });
+            }
+        }
         self.validate_effective_policy_chain_nodes()
     }
 
@@ -629,7 +656,8 @@ impl Config {
             };
             self.validate_effective_chains_of(
                 neighbor,
-                export_families.then_some(binding),
+                binding,
+                export_families,
                 stores.next_store(),
             )?;
         }
@@ -649,7 +677,8 @@ impl Config {
                 };
                 self.validate_effective_chains_of(
                     &neighbor,
-                    export_families.then_some(binding),
+                    binding,
+                    export_families,
                     stores.next_store(),
                 )?;
             }
@@ -663,20 +692,43 @@ impl Config {
     fn validate_effective_chains_of(
         &self,
         neighbor: &Neighbor,
-        binding: Option<impl FnOnce() -> String>,
+        binding: impl FnOnce() -> String,
+        export_families: bool,
         store: &mut SetStore,
     ) -> Result<(), ConfigError> {
         let chains = match self.effective_policy_for_neighbor_in(neighbor, false, store) {
             Ok(chains) => chains,
             Err(error) => return chain_budget_only(Some(error)),
         };
-        let (Some(binding), Some(export)) = (binding, chains.export.as_ref()) else {
-            return Ok(());
-        };
-        let Ok(peer_addr) = neighbor.family_address() else {
+        let Some(export) = chains.export.as_ref() else {
             return Ok(());
         };
         let group = self.peer_group_for_neighbor(neighbor)?;
+        let effective_local_asn = neighbor
+            .local_asn
+            .or_else(|| group.and_then(|g| g.local_asn));
+        if let Some(las) = effective_local_asn
+            && let Some((policy, term)) = export.self_prepend_action()
+        {
+            let policy_label = policy.map_or_else(
+                || "export policy".to_string(),
+                |name| format!("export policy {name:?}"),
+            );
+            let term_label = term.map_or_else(String::new, |t| format!(" term {t:?}"));
+            return Err(ConfigError::InvalidPolicyEntry {
+                reason: format!(
+                    "{}: {policy_label}{term_label} uses `prepend as self`, which cannot be combined with local_asn {las} (`self` resolves to global asn {} rather than local_asn {las}); prepend an explicit ASN instead",
+                    binding(),
+                    self.global.asn
+                ),
+            });
+        }
+        if !export_families {
+            return Ok(());
+        }
+        let Ok(peer_addr) = neighbor.family_address() else {
+            return Ok(());
+        };
         for (afi, safi) in Self::resolved_families(neighbor, group, peer_addr)? {
             let Some(family) = rustbgpd_policy::RouteFamily::from_afi_safi(afi, safi) else {
                 continue;
@@ -1220,11 +1272,16 @@ impl Config {
         let families = Self::resolved_families(neighbor, group, peer_addr)?;
         let add_path = Self::resolved_add_path(neighbor, group);
 
+        let configured_local_asn = neighbor
+            .local_asn
+            .or_else(|| group.and_then(|g| g.local_asn));
+        let effective_local_asn = configured_local_asn.unwrap_or(self.global.asn);
         let mut peer = PeerConfig::new(
-            self.global.asn,
+            effective_local_asn,
             neighbor.remote_asn.resolve(self.global.asn),
             router_id,
         );
+        peer.global_asn = self.global.asn;
         peer.remote_asn_external = neighbor.remote_asn.is_external();
         peer.hold_time = neighbor
             .hold_time
@@ -1565,6 +1622,7 @@ impl Config {
         let resolved = ResolvedNeighbor {
             transport_config: transport,
             local_address: configured_local_address,
+            local_asn: configured_local_asn,
             admin_down,
             max_prefix_restart_seconds: neighbor
                 .max_prefix_restart_seconds
@@ -1647,6 +1705,7 @@ impl Config {
             gr_eor_grace_time: None,
             llgr_stale_time: None,
             local_address: None,
+            local_asn: None,
             local_ipv6_nexthop: None,
             route_reflector_client: None,
             orr_vantage: None,
@@ -1746,7 +1805,8 @@ impl Config {
             && (group.route_server_client == Some(true)
                 || group.role.is_some()
                 || group.next_hop_ownership.is_some()
-                || group.remove_private_as.is_some())
+                || group.remove_private_as.is_some()
+                || group.local_asn.is_some())
         {
             super::RemoteAsn::External
         } else {
@@ -1765,7 +1825,9 @@ impl Config {
     ) -> bool {
         self.peer_groups.get(group_name).is_some_and(|group| {
             if Self::dynamic_remote_asn(remote_asn, group).is_external() {
-                peer_asn != 0 && peer_asn != self.global.asn
+                peer_asn != 0
+                    && peer_asn != self.global.asn
+                    && group.local_asn.is_none_or(|las| peer_asn != las)
             } else {
                 remote_asn == 0 || remote_asn == peer_asn
             }
@@ -2052,6 +2114,9 @@ pub struct ResolvedNeighbor {
     /// `None` when neither the neighbor nor its peer group sets `local_address`
     /// (even if `global.listen_addresses` supplies an active source on `transport_config`).
     pub local_address: Option<IpAddr>,
+    /// Explicitly configured or peer-group-inherited per-neighbor `local_asn`.
+    /// `None` when neither the neighbor nor its peer group overrides `[global].asn`.
+    pub local_asn: Option<u32>,
     /// Config-owned administrative-down boot state: `Some(reason)` when the
     /// resolved `admin_down` is true (an empty reason sends no RFC 9003
     /// shutdown communication), `None` when the peer may run.

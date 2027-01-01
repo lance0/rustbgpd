@@ -231,6 +231,7 @@ struct BgpAcc {
     communities: Communities,
     address: Option<String>,
     remote_asn: Option<u32>,
+    local_asn: Option<u32>,
     route_reflector_client: Option<bool>,
     cluster_id: Option<String>,
     graceful_restart: Option<bool>,
@@ -633,14 +634,10 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: us
                     opts = tail;
                 }
                 warn_untranslated_port_opts(model, &scope(acc), line, "local", opts);
-                match model.local_asn {
-                    Some(existing) if existing != asn => model.warnings.push(format!(
-                        "{}: local AS {asn} differs from previously seen {existing}; \
-                         keeping {existing} (rustbgpd is a single-ASN daemon)",
-                        scope(acc)
-                    )),
-                    _ => model.local_asn = Some(asn),
+                if model.local_asn.is_none() {
+                    model.local_asn = Some(asn);
                 }
+                acc.local_asn = Some(asn);
                 return;
             }
             skip(model, line, text, GENERIC_GUIDANCE);
@@ -831,12 +828,14 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
             scope(&acc)
         ));
     }
+    let local_asn = acc.local_asn;
     if acc.template {
         model.groups.push(Group {
             name: acc.name,
             parent_group: acc.from,
             bird_communities: acc.communities,
             remote_asn: acc.remote_asn.map(super::RemoteAsn::Number),
+            local_asn,
             route_reflector_client: acc.route_reflector_client,
             cluster_id: acc.cluster_id,
             graceful_restart: acc.graceful_restart,
@@ -867,6 +866,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         address,
         source_line: acc.line,
         remote_asn: acc.remote_asn.map(super::RemoteAsn::Number),
+        local_asn,
         route_reflector_client: acc.route_reflector_client,
         cluster_id: acc.cluster_id,
         graceful_restart: acc.graceful_restart,

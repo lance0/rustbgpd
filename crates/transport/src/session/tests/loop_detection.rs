@@ -1190,3 +1190,84 @@ async fn as_path_loop_counter_ignores_unnegotiated_mp_reach_announcements() {
         "negotiated MP_REACH announcement must still increment bgp_as_path_loop_detected_total"
     );
 }
+
+/// A neighbor with `local_asn` rejects inbound routes containing either
+/// `local_asn` or `global_asn`, stores non-looping routes unchanged (no extra
+/// `local_asn` prepended), and does not alter loop checking on other peers.
+#[tokio::test]
+async fn local_asn_loop_check_catches_both_asns_and_keeps_inbound_unchanged() {
+    let make_update = |asns: Vec<u32>, octet: u8| {
+        let attrs = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(asns)],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        ];
+        UpdateMessage::build(
+            &[rustbgpd_wire::Ipv4NlriEntry {
+                path_id: 0,
+                prefix: Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, octet), 32),
+            }],
+            &[],
+            &attrs,
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        )
+    };
+
+    // Session with global_asn=65001, local_asn=65100, peer=65002
+    let (mut local_as_session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    local_as_session.config.peer = local_as_session.config.peer.clone().with_local_asn(65100);
+    install_test_negotiated_session(&mut local_as_session, negotiated_session(65002, false));
+
+    // Contains local_asn (65100) -> dropped as loop
+    local_as_session
+        .process_update(make_update(vec![65002, 65100], 1))
+        .await;
+    assert_eq!(as_path_loop_detected_count(&local_as_session), 1);
+    assert!(rib_rx.try_recv().is_err());
+
+    // Contains global_asn (65001) -> dropped as loop
+    local_as_session
+        .process_update(make_update(vec![65002, 65001], 2))
+        .await;
+    assert_eq!(as_path_loop_detected_count(&local_as_session), 2);
+    assert!(rib_rx.try_recv().is_err());
+
+    // Contains neither -> accepted with AS_PATH stored unchanged (replace behavior)
+    local_as_session
+        .process_update(make_update(vec![65002, 65009], 3))
+        .await;
+    assert_eq!(as_path_loop_detected_count(&local_as_session), 2);
+    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected RoutesReceived for non-looping route");
+    };
+    assert_eq!(announced.len(), 1);
+    let stored_path = announced[0]
+        .attributes
+        .iter()
+        .find_map(|a| match a {
+            PathAttribute::AsPath(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        stored_path.segments,
+        vec![AsPathSegment::AsSequence(vec![65002, 65009])],
+        "inbound route from local_asn peer must be stored unchanged without prepending local_asn"
+    );
+
+    // Another peer without local_asn (global_asn=65001, peer=65003) accepts a route containing 65100.
+    let (mut other_session, mut other_rx) = make_test_session_with_rib(65001, 65003);
+    install_test_negotiated_session(&mut other_session, negotiated_session(65003, false));
+    other_session
+        .process_update(make_update(vec![65003, 65100], 4))
+        .await;
+    assert_eq!(as_path_loop_detected_count(&other_session), 0);
+    let RibUpdate::RoutesReceived { announced, .. } = other_rx.try_recv().unwrap() else {
+        panic!("other peer must accept route containing only another peer's local_asn");
+    };
+    assert_eq!(announced.len(), 1);
+}

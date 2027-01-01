@@ -2743,3 +2743,213 @@ local_address = "10.255.0.1"
     assert_eq!(actions.len(), 1);
     assert_eq!(actions[0].kind, ReloadPeerActionKind::Replace);
 }
+
+fn local_asn_base_toml(extra: &str) -> String {
+    format!(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+{extra}
+"#
+    )
+}
+
+#[test]
+fn local_asn_validation_accepts_ebgp_and_peer_group_inheritance() {
+    let valid = local_asn_base_toml(
+        r#"
+[peer_groups.migrated]
+local_asn = 65100
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+local_asn = 65101
+route_server_client = true
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = "external"
+peer_group = "migrated"
+
+[[neighbors]]
+address = "10.0.0.4"
+remote_asn = 65004
+peer_group = "migrated"
+local_asn = 65102
+
+[[dynamic_neighbors]]
+prefix = "198.51.100.0/24"
+peer_group = "migrated"
+"#,
+    );
+    let cfg = parse(&valid).expect("valid local_asn config must parse");
+    for (idx, expected) in [(0, 65101), (1, 65100), (2, 65102)] {
+        let peer = &cfg
+            .resolve_neighbor(&cfg.neighbors[idx])
+            .unwrap()
+            .transport_config
+            .peer;
+        assert_eq!(peer.local_asn, expected);
+        assert_eq!(peer.global_asn, 65001);
+    }
+}
+
+#[test]
+fn local_asn_validation_refuses_invalid_values_and_non_ebgp_roles() {
+    let bad_cases = [
+        (
+            "zero neighbor",
+            "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nlocal_asn = 0",
+            "local_asn",
+        ),
+        ("zero group", "[peer_groups.g]\nlocal_asn = 0", "local_asn"),
+        (
+            "eq global neighbor",
+            "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nlocal_asn = 65001",
+            "global asn",
+        ),
+        (
+            "eq global group",
+            "[peer_groups.g]\nlocal_asn = 65001",
+            "global asn",
+        ),
+        (
+            "eq remote_asn",
+            "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65100\nlocal_asn = 65100",
+            "requires eBGP",
+        ),
+        (
+            "remote_asn internal",
+            "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = \"internal\"\nlocal_asn = 65100",
+            "internal",
+        ),
+        (
+            "ibgp numeric",
+            "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65001\nlocal_asn = 65100",
+            "requires eBGP",
+        ),
+        (
+            "rr neighbor",
+            "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nlocal_asn = 65100\nroute_reflector_client = true",
+            "route_reflector_client",
+        ),
+        (
+            "rr group",
+            "[peer_groups.g]\nlocal_asn = 65100\nroute_reflector_client = true",
+            "route_reflector_client",
+        ),
+        (
+            "orr neighbor",
+            "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nlocal_asn = 65100\norr_vantage = \"10.0.0.9\"",
+            "orr_vantage",
+        ),
+        (
+            "orr group",
+            "[peer_groups.g]\nlocal_asn = 65100\norr_vantage = \"10.0.0.9\"",
+            "orr_vantage",
+        ),
+        (
+            "dyn eq global",
+            "[peer_groups.g]\nlocal_asn = 65100\n[[dynamic_neighbors]]\nprefix = \"198.51.100.0/24\"\npeer_group = \"g\"\nremote_asn = 65001",
+            "requires eBGP",
+        ),
+        (
+            "dyn eq local",
+            "[peer_groups.g]\nlocal_asn = 65100\n[[dynamic_neighbors]]\nprefix = \"198.51.100.0/24\"\npeer_group = \"g\"\nremote_asn = 65100",
+            "requires eBGP",
+        ),
+    ];
+    for (label, snippet, expected_substr) in bad_cases {
+        let err = parse(&local_asn_base_toml(snippet))
+            .expect_err(&format!("{label} must be refused"))
+            .to_string();
+        assert!(
+            err.contains(expected_substr),
+            "{label}: expected error containing {expected_substr:?}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn local_asn_refuses_export_prepend_as_self_across_config_paths_and_allows_import() {
+    let load_case = |extra: &str| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("policies")).expect("mkdir");
+        std::fs::write(
+            dir.path().join("policies/core.rpol"),
+            "policy prepend-self { term pad-self { prepend as self 1; accept } }\n",
+        )
+        .expect("write rpol");
+        let full = tier_authorized_uds_test_config(&local_asn_base_toml(&format!(
+            "[policy]\nrpol_files = [\"policies/core.rpol\"]\n{extra}"
+        )));
+        Config::load_toml_with_diagnostics_at(&full, "config.toml", Some(dir.path()))
+    };
+
+    let cases = [
+        (
+            "10.0.0.2",
+            "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nlocal_asn = 65100\nexport_policy_chain = [\"prepend-self\"]",
+        ),
+        (
+            "migrated",
+            "[peer_groups.migrated]\nlocal_asn = 65100\nexport_policy_chain = [\"prepend-self\"]",
+        ),
+        (
+            "10.0.0.2",
+            "export_chain = [\"prepend-self\"]\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nlocal_asn = 65100",
+        ),
+        (
+            "migrated",
+            "export_chain = [\"prepend-self\"]\n[peer_groups.migrated]\nlocal_asn = 65100\n[[dynamic_neighbors]]\nprefix = \"198.51.100.0/24\"\npeer_group = \"migrated\"",
+        ),
+    ];
+    for (owner, snippet) in cases {
+        let err = load_case(snippet).unwrap_err();
+        assert!(
+            err.contains(owner) && err.contains("prepend-self") && err.contains("local_asn"),
+            "error should name {owner} and prepend-self, got: {err}"
+        );
+    }
+
+    load_case(
+        "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nlocal_asn = 65100\nimport_policy_chain = [\"prepend-self\"]",
+    )
+    .expect("import policy prepend as self must remain allowed with local_asn");
+}
+
+#[test]
+fn local_asn_reload_change_classifies_as_session_reset_and_replace() {
+    let base = local_asn_base_toml(
+        "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nlocal_asn = 65100\n\
+         [[neighbors]]\naddress = \"10.0.0.3\"\nremote_asn = 65003",
+    );
+    let updated = base.replace("local_asn = 65100", "local_asn = 65101");
+    let old_cfg = parse(&base).unwrap();
+    let new_cfg = parse(&updated).unwrap();
+
+    let changes = describe_neighbor_changes(&old_cfg.neighbors[0], &new_cfg.neighbors[0]);
+    assert!(
+        changes.iter().any(|c| {
+            c.field == "local_asn"
+                && c.impact == Some(ConfigFieldImpact::SessionReset)
+                && c.resets_session()
+        }),
+        "expected local_asn SessionReset diff for 10.0.0.2, got: {changes:?}"
+    );
+    let actions = crate::config::plan_reload_peer_actions(&old_cfg, &new_cfg).unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(
+        actions[0].key.address,
+        "10.0.0.2".parse::<IpAddr>().unwrap()
+    );
+    assert_eq!(
+        actions[0].kind,
+        crate::config::ReloadPeerActionKind::Replace
+    );
+}

@@ -4444,3 +4444,91 @@ async fn an_update_made_for_another_session_is_not_encoded_for_the_group() {
     assert!(member.prepare_shared_group(&update).await.is_none());
     assert!(shared.cell.get().is_none());
 }
+
+/// Two eBGP neighbors with different `local_asn` sharing an update group never
+/// reuse each other's wire bytes: the elected encoder writes its own
+/// `local_asn`, and the follower rejects `has_same_wire_encoding` and encodes
+/// with its own `local_asn`.
+#[tokio::test]
+async fn different_local_asn_members_never_share_wire_bytes() {
+    let make_member = |local_asn: u32, remote_asn: u32| {
+        let (mut member, _commands, _rib_rx) =
+            make_test_session_with_channels(65001, remote_asn, 64);
+        member.config.peer = member.config.peer.clone().with_local_asn(local_asn);
+        member.negotiated = Some(Arc::new(negotiated_session(remote_asn, false)));
+        member.config.local_address = Some(IpAddr::V4(Ipv4Addr::new(10, 44, 0, 1)));
+        let (bulk, frames) = mpsc::channel(1 << 16);
+        member.writer_bulk_tx = Some(bulk);
+        (member, frames)
+    };
+    let (mut member_a, mut frames_a) = make_member(65100, 65002);
+    let (mut member_b, mut frames_b) = make_member(65200, 65003);
+
+    let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let mut route = make_route(65009);
+    route.origin_type = rustbgpd_rib::RouteOrigin::Ebgp;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65009])],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(10, 44, 0, 9)),
+    ]);
+    let routes = Arc::new(vec![route]);
+
+    let update_a = shared_group_envelope(&member_a, &shared, Ipv4Addr::new(10, 44, 0, 2), &routes);
+    let update_b = shared_group_envelope(&member_b, &shared, Ipv4Addr::new(10, 44, 0, 3), &routes);
+
+    // Member A is elected encoder and sends frames carrying 65100.
+    let encoded_a = member_a.prepare_shared_group(&update_a).await;
+    assert!(encoded_a.is_some(), "member A should elect and encode");
+    // Member B has a different local_asn, so it must NOT reuse member A's shared wire chunks.
+    assert!(
+        member_b.prepare_shared_group(&update_b).await.is_none(),
+        "member B with different local_asn must not reuse member A's shared wire bytes"
+    );
+
+    // Verify wire bytes for A contain 65100 (and not 65200) and B's own outbound path writes 65200.
+    let raw_a = frames_a.try_recv().expect("member A should emit UPDATE");
+    let mut body_a = raw_a.slice(rustbgpd_wire::constants::HEADER_LEN..);
+    let len_a = body_a.len();
+    let parsed_a = UpdateMessage::decode(&mut body_a, len_a)
+        .unwrap()
+        .parse(true, false, &[])
+        .unwrap();
+    let path_a = parsed_a
+        .attributes
+        .iter()
+        .find_map(|a| match a {
+            PathAttribute::AsPath(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        path_a.segments,
+        vec![AsPathSegment::AsSequence(vec![65100, 65009])]
+    );
+
+    member_b.send_route_update(update_b);
+    let raw_b = frames_b
+        .try_recv()
+        .expect("member B should emit its own UPDATE");
+    let mut body_b = raw_b.slice(rustbgpd_wire::constants::HEADER_LEN..);
+    let len_b = body_b.len();
+    let parsed_b = UpdateMessage::decode(&mut body_b, len_b)
+        .unwrap()
+        .parse(true, false, &[])
+        .unwrap();
+    let path_b = parsed_b
+        .attributes
+        .iter()
+        .find_map(|a| match a {
+            PathAttribute::AsPath(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        path_b.segments,
+        vec![AsPathSegment::AsSequence(vec![65200, 65009])]
+    );
+}

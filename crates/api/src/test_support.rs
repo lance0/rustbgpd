@@ -79,6 +79,7 @@ pub(crate) fn peer_info(address: IpAddr) -> PeerInfo {
         description: String::new(),
         peer_group: None,
         local_address: None,
+        local_asn: None,
         state: SessionState::Established,
         enabled: true,
         admin_down_reason: None,

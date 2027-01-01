@@ -13,6 +13,7 @@
   "gr_stale_routes_time": 18446744073709551615,
   "llgr_stale_time": 109,
   "local_address": "local_address-value",
+  "local_asn": 65100,
   "local_ipv6_nexthop": "local_ipv6_nexthop-value",
   "route_reflector_client": false,
   "route_server_client": true,

@@ -3471,6 +3471,9 @@ impl PeerSession {
         let as_path_loop = parsed.attributes.iter().any(|a| {
             if let PathAttribute::AsPath(as_path) = a {
                 as_path.contains_asn(self.config.peer.local_asn)
+                    || (self.config.peer.global_asn != 0
+                        && self.config.peer.global_asn != self.config.peer.local_asn
+                        && as_path.contains_asn(self.config.peer.global_asn))
             } else {
                 false
             }

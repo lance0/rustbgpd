@@ -374,12 +374,12 @@ async fn failed_publish_rollback_after_completed_replay(enhanced: bool) {
 
 #[tokio::test]
 async fn failed_publish_rollback_withdraws_after_an_enhanced_refresh_completes() {
-    failed_publish_rollback_after_completed_replay(true).await;
+    Box::pin(failed_publish_rollback_after_completed_replay(true)).await;
 }
 
 #[tokio::test]
 async fn failed_publish_rollback_withdraws_after_a_basic_refresh_completes() {
-    failed_publish_rollback_after_completed_replay(false).await;
+    Box::pin(failed_publish_rollback_after_completed_replay(false)).await;
 }
 
 #[tokio::test]

@@ -1505,6 +1505,7 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
                 address: "10.0.0.2".to_string(),
                 interface: String::new(),
                 local_address: None,
+                local_asn: None,
                 remote_asn: 65002,
                 description: "peer-2".to_string(),
                 hold_time: 90,

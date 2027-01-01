@@ -1080,6 +1080,27 @@ fn neighbor_line(
                 "use a decimal remote AS number (not ASDOT), `internal`, or `external`",
             ),
         },
+        ["local-as", value, rest @ ..] => {
+            if rest == ["no-prepend", "replace-as"]
+                && let Ok(asn) = value.parse::<u32>()
+                && asn > 0
+            {
+                if model.local_asn == Some(asn) {
+                    model.warnings.push(format!(
+                        "neighbor {peer}: line {line}: local-as {asn} matches router bgp {asn};                          omitting redundant local_asn"
+                    ));
+                } else {
+                    entry(model, state, &peer, line).local_asn(asn);
+                }
+            } else {
+                skip(
+                    model,
+                    line,
+                    text.to_owned(),
+                    "only `local-as <asn> no-prepend replace-as` translates to rustbgpd                      `local_asn`; bare `local-as`, `no-prepend` without `replace-as`, and                      `dual-as` have different AS_PATH or OPEN semantics and are not translated",
+                );
+            }
+        }
         ["description", ..] => {
             let description = attr[1..].join(" ");
             entry(model, state, &peer, line).description(description);
@@ -1411,6 +1432,12 @@ impl Entry<'_> {
             n.description = Some(description);
         }
         // Group descriptions have no rustbgpd equivalent; harmless.
+    }
+    fn local_asn(self, asn: u32) {
+        match self {
+            Entry::Group(g) => g.local_asn = Some(asn),
+            Entry::Neighbor(n) => n.local_asn = Some(asn),
+        }
     }
     fn hold_time(self, hold: u16) {
         match self {

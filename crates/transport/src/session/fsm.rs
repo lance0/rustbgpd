@@ -2225,7 +2225,14 @@ fn open_rejection_detail_for_batch(
     match notification.subcode {
         rustbgpd_wire::notification::open_subcode::BAD_PEER_AS => {
             let expected = if config.remote_asn_external {
-                format!("any AS except local AS {}", config.local_asn)
+                if config.global_asn != 0 && config.global_asn != config.local_asn {
+                    format!(
+                        "any AS except local AS {} or global AS {}",
+                        config.local_asn, config.global_asn
+                    )
+                } else {
+                    format!("any AS except local AS {}", config.local_asn)
+                }
             } else if config.remote_asn == 0 {
                 "a nonzero AS".to_string()
             } else {

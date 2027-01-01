@@ -42,7 +42,8 @@ fn by_peer(config: &Config) -> Result<BTreeMap<PeerEndpoint, ResolvedNeighbor>, 
 fn preserves_negotiation(current: &TransportConfig, candidate: &TransportConfig) -> bool {
     let left = current;
     let right = candidate;
-    left.peer.remote_asn == right.peer.remote_asn
+    left.peer.local_asn == right.peer.local_asn
+        && left.peer.remote_asn == right.peer.remote_asn
         && same_families(&left.peer.families, &right.peer.families)
         && left.peer.add_path_send == right.peer.add_path_send
         && left.peer.add_path_receive == right.peer.add_path_receive
@@ -81,14 +82,14 @@ fn projected_state(input: UpdateGroupClassifierInput) -> PlannedGroupability {
 fn candidate_input(
     live: &UpdateGroupPeerSnapshot,
     candidate: &ResolvedNeighbor,
-    local_asn: u32,
     conditional_advertisement: bool,
 ) -> UpdateGroupClassifierInput {
     let mut input = UpdateGroupClassifierInput {
         policy_fingerprint: None,
         policy_provenance: None,
         policy_requires_peer_context: false,
-        target_is_ebgp: candidate.transport_config.peer.remote_asn != local_asn,
+        target_is_ebgp: candidate.transport_config.peer.remote_asn
+            != candidate.transport_config.peer.local_asn,
         target_is_rr_client: candidate.transport_config.route_reflector_client,
         target_local_role: candidate
             .transport_config
@@ -500,7 +501,6 @@ impl PeerManager {
                     projected_state(candidate_input(
                         live,
                         candidate,
-                        self.local_asn,
                         conditional_peers.contains(&peer),
                     ))
                 }

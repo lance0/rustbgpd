@@ -3470,6 +3470,7 @@ fn runtime_neighbor(
         description: None,
         peer_group: peer_group.map(str::to_string),
         local_address: None,
+        local_asn: None,
         hold_time: None,
         min_hold_time: None,
         send_hold_time: None,

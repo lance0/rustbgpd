@@ -1318,3 +1318,23 @@ fn otc_egress_does_not_add_otc_to_vpn() {
         assert_eq!(otcs, vec![64512], "role {role:?}");
     }
 }
+
+/// RFC 9234 egress OTC stamps the session's `local_asn`, not `global_asn`.
+#[test]
+fn otc_egress_stamps_session_local_asn() {
+    let mut session = make_test_session(65001, 65002);
+    session.config.peer = session.config.peer.clone().with_local_asn(65100);
+    session.config.peer.local_role = Some(BgpRole::Provider);
+    let mut route = make_route(65003);
+    route.origin_type = rustbgpd_rib::RouteOrigin::Ebgp;
+    let attrs = session.prepare_outbound_attributes(&route, true, Ipv4Addr::new(10, 0, 0, 1), None);
+    let otcs: Vec<u32> = attrs
+        .iter()
+        .filter_map(PathAttribute::only_to_customer)
+        .collect();
+    assert_eq!(
+        otcs,
+        vec![65100],
+        "egress OTC must carry session local_asn rather than global_asn"
+    );
+}

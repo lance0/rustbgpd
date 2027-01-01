@@ -946,6 +946,12 @@ pub(crate) fn parse_presence_aware_create(
             })
         })
         .transpose()?;
+    let local_asn = match config.local_asn {
+        Some(0) => {
+            return Err(Status::invalid_argument("local_asn must be greater than 0"));
+        }
+        other => other,
+    };
     if config.hold_time > 0 && config.hold_time < 3 {
         return Err(Status::invalid_argument("hold_time must be 0 or >= 3"));
     }
@@ -1023,6 +1029,7 @@ pub(crate) fn parse_presence_aware_create(
         description: (!config.description.trim().is_empty()).then_some(config.description),
         peer_group: (!config.peer_group.trim().is_empty()).then_some(config.peer_group),
         local_address,
+        local_asn,
         hold_time,
         min_hold_time,
         send_hold_time: config.send_hold_time,
@@ -1131,6 +1138,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
         },
         remote_asn_mode: remote_asn_mode_to_proto(info.remote_asn_mode).into(),
         local_address: info.local_address.map(|addr| addr.to_string()),
+        local_asn: info.local_asn,
         description: info.description.clone(),
         hold_time: info.hold_time.map_or(0, u32::from),
         min_hold_time: info.min_hold_time.map(u32::from),

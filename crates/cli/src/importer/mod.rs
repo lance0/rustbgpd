@@ -216,6 +216,7 @@ pub struct Group {
     /// rustbgpd has no group-level `remote_asn`, so this is resolved
     /// down onto member neighbors at emit time.
     pub remote_asn: Option<RemoteAsn>,
+    pub local_asn: Option<u32>,
     pub route_reflector_client: Option<bool>,
     pub cluster_id: Option<String>,
     pub graceful_restart: Option<bool>,
@@ -243,6 +244,7 @@ pub struct Neighbor {
     /// 1-based source line the neighbor was declared on (0 = unknown).
     pub source_line: usize,
     pub remote_asn: Option<RemoteAsn>,
+    pub local_asn: Option<u32>,
     pub route_reflector_client: Option<bool>,
     pub cluster_id: Option<String>,
     pub graceful_restart: Option<bool>,
@@ -726,6 +728,31 @@ fn finish(
                 ));
                 neighbor.bird_communities.rs_client = None;
             }
+            let effective_local_asn = neighbor
+                .local_asn
+                .or_else(|| group.and_then(|g| g.local_asn));
+            let effective_rr = neighbor
+                .route_reflector_client
+                .or_else(|| group.and_then(|g| g.route_reflector_client))
+                == Some(true);
+            neighbor.local_asn = match effective_local_asn {
+                Some(las) if las != local_asn => {
+                    if las == 0
+                        || neighbor.remote_asn == Some(RemoteAsn::Number(las))
+                        || neighbor.remote_asn == Some(RemoteAsn::Number(local_asn))
+                        || effective_rr
+                    {
+                        model.warnings.push(format!(
+                            "neighbor {}: local AS {las} differs from global AS {local_asn} on an internal/RR session; rustbgpd `local_asn` is eBGP-only — run a separate daemon for AS {las} or adjust remote_asn by hand (emitted without local_asn)",
+                            neighbor.address
+                        ));
+                        None
+                    } else {
+                        Some(las)
+                    }
+                }
+                _ => None,
+            };
         }
         if neighbor
             .route_reflector_client
@@ -841,6 +868,9 @@ fn finish(
     }
     let mut seen_group_names = std::collections::HashSet::new();
     for group in &mut model.groups {
+        if format == SourceFormat::Bird {
+            group.local_asn = None;
+        }
         if !seen_group_names.insert(group.name.clone()) {
             model.warnings.push(format!(
                 "duplicate peer group {:?} would emit the same TOML table twice; \
@@ -1275,6 +1305,7 @@ fn resolve_one_group_chain(
     visiting[idx] = false;
 
     let parent_remote_asn = groups[parent_idx].remote_asn;
+    let parent_local_asn = groups[parent_idx].local_asn;
     let parent_rr = groups[parent_idx].route_reflector_client;
     let parent_cluster_id = groups[parent_idx].cluster_id.clone();
     let parent_restart = groups[parent_idx].graceful_restart;
@@ -1297,6 +1328,7 @@ fn resolve_one_group_chain(
     if child.remote_asn.is_none() {
         child.remote_asn = parent_remote_asn;
     }
+    child.local_asn = child.local_asn.or(parent_local_asn);
     if child.hold_time.is_none() {
         child.hold_time = parent_hold;
     }
@@ -1857,6 +1889,9 @@ fn emit_toml(
 
     for group in &model.groups {
         let _ = write!(out, "\n[peer_groups.\"{}\"]\n", toml_escape(&group.name));
+        if let Some(las) = group.local_asn {
+            let _ = writeln!(out, "local_asn = {las}");
+        }
         write_admin_down(
             &mut out,
             group.admin_down,
@@ -1900,6 +1935,9 @@ fn emit_neighbor(out: &mut String, format: SourceFormat, model: &Model, neighbor
     }
     if let Some(group) = &neighbor.peer_group {
         let _ = writeln!(out, "peer_group = \"{}\"", toml_escape(group));
+    }
+    if let Some(las) = neighbor.local_asn {
+        let _ = writeln!(out, "local_asn = {las}");
     }
     write_admin_down(
         out,

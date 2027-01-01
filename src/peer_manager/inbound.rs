@@ -328,7 +328,10 @@ impl PeerManager {
         let running = &managed.transport_config;
         let mut resolved = Self::peer_manager_config_from_resolved(resolved, false);
         let mut fresh = self.build_transport_config(&resolved);
-        if fresh.peer.remote_asn_external && managed.remote_asn == self.local_asn {
+        if fresh.peer.remote_asn_external
+            && (managed.remote_asn == fresh.peer.local_asn
+                || managed.remote_asn == fresh.peer.global_asn)
+        {
             return false;
         }
         managed.retain_dynamic_identity(&mut fresh);
@@ -1091,6 +1094,7 @@ impl PeerManager {
                         description,
                         peer_group: Some(peer_group_name),
                         configured_local_address: cfg.local_address,
+                        configured_local_asn: cfg.local_asn,
                         enabled: true,
                         operator_disabled: false,
                         hold_time: cfg.hold_time,
@@ -1591,10 +1595,14 @@ impl PeerManager {
         let local_id = u32::from(self.router_id);
         let remote_id = u32::from(remote_router_id);
         let equal_router_ids = local_id == remote_id;
+        let session_local_asn = self
+            .peers
+            .get(&peer_key)
+            .map_or(self.local_asn, |m| m.transport_config.peer.local_asn);
         let collision_order = match local_id.cmp(&remote_id) {
             // RFC 6286 section 2.3: with equal eBGP identifiers, preserve the
             // connection initiated by the speaker with the larger AS number.
-            std::cmp::Ordering::Equal => self.local_asn.cmp(&peer_asn),
+            std::cmp::Ordering::Equal => session_local_asn.cmp(&peer_asn),
             ordering => ordering,
         };
 

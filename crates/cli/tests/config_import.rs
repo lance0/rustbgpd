@@ -6481,3 +6481,201 @@ fn default_summaries_follow_the_role_and_stay_short() {
         assert!(root.join(guide).is_file(), "{guide}");
     }
 }
+
+#[test]
+fn import_frr_local_as_replace_and_unsupported_forms() {
+    let source = "router bgp 65001
+ bgp router-id 192.0.2.1
+ neighbor IXP peer-group
+ neighbor IXP local-as 65100 no-prepend replace-as
+ neighbor 192.0.2.2 remote-as 65002
+ neighbor 192.0.2.2 local-as 65101 no-prepend replace-as
+ neighbor 192.0.2.3 remote-as 65003
+ neighbor 192.0.2.3 local-as 65102
+ neighbor 192.0.2.4 remote-as 65004
+ neighbor 192.0.2.4 local-as 65103 no-prepend
+ neighbor 192.0.2.5 remote-as 65005
+ neighbor 192.0.2.5 local-as 65104 no-prepend replace-as dual-as
+!
+";
+    let imported = import_source(SourceFormat::Frr, "frr.conf", source).expect("translates");
+    assert!(
+        imported.config_toml.contains("local_asn = 65100"),
+        "peer-group no-prepend replace-as must map to local_asn:
+{}",
+        imported.config_toml
+    );
+    assert!(
+        imported.config_toml.contains("local_asn = 65101"),
+        "neighbor no-prepend replace-as must map to local_asn:
+{}",
+        imported.config_toml
+    );
+    assert!(
+        !imported.config_toml.contains("local_asn = 65102")
+            && !imported.config_toml.contains("local_asn = 65103")
+            && !imported.config_toml.contains("local_asn = 65104"),
+        "other FRR local-as modes must not emit local_asn:
+{}",
+        imported.config_toml
+    );
+    let unsupported: Vec<&str> = imported
+        .report
+        .skipped
+        .iter()
+        .map(|u| u.guidance.as_str())
+        .collect();
+    assert!(
+        unsupported.len() >= 3
+            && unsupported
+                .iter()
+                .all(|r| r.contains("no-prepend replace-as")),
+        "expected unsupported reports explaining no-prepend replace-as requirement, got: {unsupported:?}"
+    );
+}
+
+#[test]
+fn import_bird_local_as_differs_from_global() {
+    let source = "router id 192.0.2.1;
+
+protocol bgp primary {
+    local 192.0.2.1 as 65001;
+    neighbor 192.0.2.2 as 65002;
+    ipv4 { import all; export all; };
+}
+
+protocol bgp migrated_ebgp {
+    local 192.0.2.1 as 65100;
+    neighbor 192.0.2.3 as 65003;
+    ipv4 { import all; export all; };
+}
+
+protocol bgp migrated_ibgp {
+    local 192.0.2.1 as 65100;
+    neighbor 192.0.2.4 as 65100;
+    ipv4 { import all; export all; };
+}
+";
+    let imported = import_source(SourceFormat::Bird, "bird.conf", source).expect("translates");
+    assert_eq!(imported.report.local_asn, 65001);
+    assert!(
+        imported.config_toml.contains("local_asn = 65100"),
+        "eBGP BIRD protocol with distinct local AS must emit local_asn:
+{}",
+        imported.config_toml
+    );
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("192.0.2.4") && w.contains("local_asn")),
+        "iBGP BIRD protocol with distinct local AS must warn, got: {:?}",
+        imported.report.warnings
+    );
+}
+
+#[test]
+fn import_bird_local_as_template_override_internal_and_chained_templates() {
+    // 1. Explicit global AS on a member overrides a template's different local AS.
+    let override_src = "router id 192.0.2.1;
+
+protocol bgp primary {
+    local 192.0.2.1 as 65001;
+    neighbor 192.0.2.2 as 65002;
+    ipv4 { import all; export all; };
+}
+
+template bgp migrated {
+    local 192.0.2.1 as 65100;
+    ipv4 { import all; export all; };
+}
+
+protocol bgp stays_global from migrated {
+    local 192.0.2.1 as 65001;
+    neighbor 192.0.2.3 as 65003;
+}
+
+protocol bgp uses_template from migrated {
+    neighbor 192.0.2.4 as 65004;
+}
+";
+    let imp1 = import_source(SourceFormat::Bird, "override.conf", override_src).unwrap();
+    let doc1: toml::Value = toml::from_str(&imp1.config_toml).unwrap();
+    assert!(doc1["peer_groups"]["migrated"].get("local_asn").is_none());
+    let n1 = doc1["neighbors"].as_array().unwrap();
+    fn by_addr<'a>(arr: &'a [toml::Value], addr: &str) -> &'a toml::Value {
+        arr.iter()
+            .find(|n| n["address"].as_str() == Some(addr))
+            .unwrap()
+    }
+    assert!(by_addr(n1, "192.0.2.3").get("local_asn").is_none());
+    assert_eq!(
+        by_addr(n1, "192.0.2.4")["local_asn"].as_integer(),
+        Some(65100)
+    );
+
+    // 2. Member peering with the template's local AS (internal session) warns and omits local_asn.
+    let internal_src = "router id 192.0.2.1;
+
+protocol bgp primary {
+    local 192.0.2.1 as 65001;
+    neighbor 192.0.2.2 as 65002;
+    ipv4 { import all; export all; };
+}
+
+template bgp migrated {
+    local 192.0.2.1 as 65100;
+    ipv4 { import all; export all; };
+}
+
+protocol bgp internal_via_template from migrated {
+    neighbor 192.0.2.5 as 65100;
+}
+";
+    let imp2 = import_source(SourceFormat::Bird, "internal.conf", internal_src).unwrap();
+    let doc2: toml::Value = toml::from_str(&imp2.config_toml).unwrap();
+    assert!(doc2["peer_groups"]["migrated"].get("local_asn").is_none());
+    let n2 = doc2["neighbors"].as_array().unwrap();
+    assert!(by_addr(n2, "192.0.2.5").get("local_asn").is_none());
+    assert!(
+        imp2.report
+            .warnings
+            .iter()
+            .any(|w| w.contains("192.0.2.5") && w.contains("65100") && w.contains("local_asn")),
+        "expected warning for internal session inheriting template local AS, got: {:?}",
+        imp2.report.warnings
+    );
+
+    // 3. Chained template (base -> child -> member) propagates local_asn to the neighbor.
+    let chain_src = "router id 192.0.2.1;
+
+protocol bgp primary {
+    local 192.0.2.1 as 65001;
+    neighbor 192.0.2.2 as 65002;
+    ipv4 { import all; export all; };
+}
+
+template bgp base_tpl {
+    local 192.0.2.1 as 65100;
+    ipv4 { import all; export all; };
+}
+
+template bgp child_tpl from base_tpl {
+    hold time 90;
+}
+
+protocol bgp via_chain from child_tpl {
+    neighbor 192.0.2.6 as 65006;
+}
+";
+    let imp3 = import_source(SourceFormat::Bird, "chain.conf", chain_src).unwrap();
+    let doc3: toml::Value = toml::from_str(&imp3.config_toml).unwrap();
+    assert!(doc3["peer_groups"]["base_tpl"].get("local_asn").is_none());
+    assert!(doc3["peer_groups"]["child_tpl"].get("local_asn").is_none());
+    let n3 = doc3["neighbors"].as_array().unwrap();
+    assert_eq!(
+        by_addr(n3, "192.0.2.6")["local_asn"].as_integer(),
+        Some(65100)
+    );
+}

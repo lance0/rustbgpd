@@ -310,6 +310,7 @@ impl PeerManager {
                     description: resolved.label,
                     peer_group: resolved.peer_group,
                     configured_local_address: None,
+                    configured_local_asn: None,
                     enabled: true,
                     operator_disabled: false,
                     hold_time: Some(hold_time),
