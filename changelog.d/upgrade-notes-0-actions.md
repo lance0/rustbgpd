@@ -54,6 +54,8 @@
   sudo -u rustbgpd "$candidate_root/usr/bin/rustbgpd" --check --strict --runtime-state-dir /var/lib/rustbgpd /etc/rustbgpd/config.toml
   sudo -u rustbgpd "$candidate_root/usr/bin/rbgp" doctor --pre-upgrade /etc/rustbgpd/config.toml
   ```
+  For a release tarball (`tar -xzf`), run `$candidate_root/rustbgpd` and
+  `$candidate_root/rbgp` instead (no `usr/bin/` prefix).
 - For `rustbgpd@<handle>`, use that unit, `/var/lib/rustbgpd/<handle>` as
   the state directory and its `activation/current/config.toml`. Pass the
   instance endpoint before each live `rbgp` command, normally
@@ -69,8 +71,13 @@
   ```
 - If preparation fails, leave the service running. Wait for any previous
   restart to finish. Read **Keeps routes** per peer: `no` means no retention.
-  Allow dynamic peers time to dial back. The new CLI shows the shortest
-  known retention time. To cancel, run `sudo -u rustbgpd rbgp prepare-restart --cancel`.
+  Treat the shortest known retention time shown by the new CLI as an
+  upper bound. Allow dynamic peers time to dial back.
+  To cancel, run `sudo -u rustbgpd rbgp prepare-restart --cancel`.
+- [Prepare before rollback too](../docs/reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors).
+  Without preparation, a plain Graceful Restart (GR) peer drops routes
+  on the shutdown notification. A peer that negotiated Notification GR
+  (RFC 8538) can keep them on either stop.
 - Stop one router within five minutes of preparation. This is the deadline
   to stop, not the time peers keep routes.
   ```sh
@@ -87,6 +94,11 @@
   persistent edits. SIGHUP needs read access.
 - After package replacement, check the unit's effective `ExecStart`, start
   it yourself and verify routes at the peers before stopping the next router.
+  For a release tarball upgrade or rollback, also copy `share/systemd/rustbgpd.service`
+  and `share/systemd/rustbgpd@.service` to `/etc/systemd/system/` and run
+  `sudo systemctl daemon-reload` before starting; if repeated restarts within
+  ten minutes hit `start-limit-hit`, run `sudo systemctl reset-failed rustbgpd`
+  first.
   ```sh
   sudo systemctl start rustbgpd
   sudo -u rustbgpd rbgp health
@@ -152,6 +164,9 @@
 
 ##### Route servers
 
+- Check that members filter what they send back to the route server.
+  A member that reannounces stale routes can briefly replace the original
+  next hop and AS path, then withdraw the routes before the source returns.
 - With `honor_blackhole`, remove Communities (8) from `discard_path_attributes`,
   including inherited lists. With `next_hop_ownership = "strict_peer"`,
   check `max_prefixes` for IPv6 and IPv4 over IPv6. A matching global
@@ -202,6 +217,13 @@
   now applies to IPv6 unicast. Its family test counts toward size and
   evaluation limits. Tests for raw route target and origin removal now
   match across encodings, as the running policy already did.
+- If a plain GR session negotiates `l2vpn_evpn`, `prepare-restart` shows
+  `EVPN neighbor`. Expect to lose **all families on that session**,
+  including unicast and VPN routes, even on a pure reflector.
+- Check each family after replay. If the peer itself sets Restart State,
+  rustbgpd sends [End-of-RIB](../docs/reference/configuration.md#planned-restart-wait-for-returning-neighbors)
+  without waiting for other peers to return. Routes from slower peers can
+  disappear after the session reaches `Established`.
 - Check [GR and LLGR](../docs/reference/rfc-notes.md#all-gr-families-retained)
   Forwarding State bits per family. A clear bit on reconnect removes stale
   routes for that mode. Advertise preservation only if forwarding survives.
@@ -242,6 +264,8 @@
 - **BFD:** expect state changes between sends and Poll before slowing down.
   After removal, `AdminDown` repeats for at most five minutes, possibly
   less than the peer's detection time.
+  A BFD failure now clears GR and LLGR routes even while a rebuilt
+  strict-BFD session waits to start. The wait alone keeps those routes.
 - **Delivery:** starting at 10,000 unicast routes, eligible single-best
   groups with VPN clients can get initial unicast and export changes in
   pages. Clients that reconnect before feeds can see routes sooner, with
@@ -280,7 +304,9 @@
   obtain a fresh window and replay with `AddGuardedFlowSpec`. Schedule
   renewal from `lease_remaining_ms`, not the requested lease duration. Check
   [outcomes and view acknowledgements](../docs/reference/v1-stable-contract.md#controller-upgrade-and-rollback).
-  Verify both copies before stopping the other controller.
+  Check `rbgp flowspec advertised PEER` on each controller and verify both
+  copies and their actions at the receiver before stopping the other
+  controller. `Tx Pfx` in `rbgp summary` counts only unicast.
 - With `validation = "rfc9117"`, a change to the covering route can now
   qualify a replacement rule without another FlowSpec update. Losing both
   winner and cover no longer sends a backup based on the old cover.
@@ -338,13 +364,25 @@
   transaction. A transaction refusal alone does not rule out SIGHUP.
 - If an edit conflicts with a setting that stays active until restart,
   apply both at restart. This includes disabling `honor_blackhole` to discard code 8.
+- Review [BFD profiles](../docs/reference/reload-matrix.md#bfd_profiles)
+  before reloading. SIGHUP now adds profiles and edits or removes unused
+  ones. You can attach a new profile in the same reload. Apply profile
+  edits first if you also change a range beyond its `bfd` setting, FIB
+  or EVPN tables, `honor_graceful_shutdown`, `honor_blackhole`, TCP-AO
+  keys or listener MD5/GTSM. A transaction accepts profile edits alone.
+- Restart to change a profile still in use, or move its users first.
+  Count disabled and interface-only neighbors, groups and ranges.
+  If `rbgp config last-reload` says `[[bfd_profiles]] (reload again, no restart)`,
+  the last user just left. Reload again to apply the profile edit.
 - For dynamic peers use SIGHUP for MD5, GTSM and range `remote_asn`
   changes. Verify the new settings on the next connection. If a reload
   fails at `prefix_limit.activate`, check the live outbound limits:
   a session can keep the failed edit until restart.
 - A pending confirmation blocks history rollback before the entry lookup.
-  If `config status` says recovery is required, do not retry abort or
-  confirm, even if a hint suggests it. Follow the
+  After `abort_failed` or `auto_revert_failed`, read `rbgp config status`.
+  The daemon may have restored the old config but failed to record removal
+  of the journal locator on disk. If status says recovery is required,
+  do not retry abort or confirm, even if `doctor` suggests it. Follow the
   [exit 70 runbook](../docs/how-to/settlement-watchdog.md#runbook-the-daemon-exited-70--what-now).
   When startup restores the old file it can save the candidate beside it
   as `<config>.unconfirmed-<16 hex digits>`. Protect both files.
@@ -537,6 +575,14 @@
   and `config_history.current` separately from `config_dir.writable`.
   Review `config.transaction`, restart delays, reload timing, `.rpol`
   errors and Linux MD5 and TTL drops. Allow for new commands in messages.
+- Check the owner and permissions of every parent of `runtime_state_dir`.
+  `state_dir.writable` can now fail on a parent. If `doctor` warns that
+  the daemon's group is unknown, verify group write access yourself.
+  For `ownership_ambiguous`, check the directory in the stop-hook command
+  against the affected instance before using it.
+- If `doctor --pre-upgrade` reports `malformed settlement metric` under
+  `upgrade.settlement`, check `bgp_runtime_config_settlement_active` and
+  rerun the check before stopping the daemon.
 - Check both default BGP listeners for port conflicts. Over a Unix socket,
   doctor warns instead of probing loopback unless it verifies a shared
   network namespace. On single-stack hosts it skips a missing loopback
@@ -548,6 +594,10 @@
   `rbgp-json/2.1` with `--json --json-version 2` on the respective commands.
   Read `page_version.epoch` as a decimal string on paged VPN, labeled
   and RTC listings (`--limit N`) and on `evpn best`.
+- In `rbgp rib vpn`, `rib labeled`, `rib rtc` and `rib bgpls`, allow a
+  leading column when any listed route is stale: `S` for GR, `L` for LLGR
+  and a blank for fresh routes. Prefer the existing JSON fields `stale`
+  and `llgr_stale`. An absent flag means false.
 - Parse community strings on rejected routes, EVPN events and diffs,
   including large communities in diffs. Accept `NO_EXPORT` instead of
   `65535:65281` on VPN, labeled and RTC routes.
@@ -581,11 +631,16 @@
 - Discard failed pre-policy listings. Allow stderr notes about rejected-only
   peers even on success.
 - In plan and diff JSON read `summary.dynamic_ranges_with_resets` separately
-  from `summary.sessions_will_reset`. A group edit can reset a peer before
-  its override applies. `reload_applied` adds `neighbor_tcp_ao_changed` and
+  from `summary.sessions_will_reset`. A sequential reload can reset a peer
+  before its override applies. A transaction uses the final settings.
+  `reload_applied` adds `neighbor_tcp_ao_changed` and
   `dynamic_neighbor_tcp_ao_changed` for live rotations. Check `policy_files.datasets`
   and `policy_files.rpol_files` on live diffs. `token_certificate_and_key_files`
   says `not compared`. Check credentials separately.
+- In diff JSON, check `reload_applied.bfd_profiles` for profile edits.
+  `restart_required.bfd_changed` now means at least one profile still
+  needs a restart. Check `reload_again.bfd_profiles` for edits that need
+  a second reload instead.
 - Previews treat explicit defaults, empty `[bmp]`, `[rpki]` or `[gnmi_dialout]`
   and `worker_threads = 0` like omission. Renumbering `.rpol` sets alone
   no longer indicates an import change.
@@ -595,8 +650,10 @@
   Neighbor and group output can include local address, ASN and mode.
 - `config history` shows more `principal` values. The newest entry may
   not be running and is not a rollback target. Use `rollback_eligible`.
-  Read `config status` hints on stderr. `config last-reload` now gives
-  load errors with file and line information when available.
+  Read pending `config status` commands on stderr. After a failed undo,
+  read the daemon's advice on stdout (`human_text` in JSON). History
+  previews no longer offer another rollback. `config last-reload` now
+  gives load errors with file and line information when available.
 - Read the doctor bundle path from JSON `bundle` or stderr if stdout closed.
   Accept `collected:`, `detected:`, `skipped:` and `unavailable:` in
   `sections.crashes`. Check the full pre-upgrade observation interval.
