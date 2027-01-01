@@ -1007,10 +1007,9 @@ impl PeerSession {
                 Ok(msg) => {
                     let event = match msg {
                         Message::Open(open) => {
-                            // Cache raw OPEN PDU for BMP Peer Up
-                            if self.bmp_tx.is_some() {
-                                self.remote_open_pdu = Some(raw_pdu);
-                            }
+                            // Keep the OPEN for a BMP Peer Up. Copy it: a slice
+                            // would hold the whole read buffer for the session.
+                            self.remote_open_pdu = Some(Bytes::copy_from_slice(&raw_pdu));
                             self.metrics
                                 .record_message_received(&self.peer_label, "open");
                             let gr_cap_count = open

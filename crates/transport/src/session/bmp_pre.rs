@@ -71,7 +71,8 @@ impl PeerSession {
     /// Down and Peer Up would empty every view of the neighbor, and nothing
     /// sends the live-only ones again.
     pub(super) fn attach_bmp_pre_source(&self, epoch: &BmpPeerEpoch) {
-        if self.config.retain_pre_policy
+        if self.bmp_tx.is_some()
+            && self.config.retain_pre_policy
             && let Some(commands) = &self.bmp_pre_commands
         {
             epoch.attach_pre(SessionPreSource(commands.clone()));

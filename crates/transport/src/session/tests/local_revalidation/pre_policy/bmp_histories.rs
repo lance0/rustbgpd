@@ -804,3 +804,35 @@ async fn collectors_hold_what_the_neighbor_announces_after_any_history() {
         "{reached:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn monitoring_reset_replays_kept_input_but_fresh_peer_up_has_no_early_end() {
+    let mut w = World::new(true, false, 1024);
+    w.connect(0, 64).await;
+    w.read_all().await;
+    w.up(
+        Framing {
+            as4: true,
+            add_path: true,
+        },
+        None,
+    )
+    .await;
+    w.read_all().await;
+    assert_eq!(w.collectors[0].ended[0], [false; 2]);
+    w.set_policy(1).await;
+    w.announce(&[(model_prefix(0, 1), 7)], true, false).await;
+    w.announce(&[(model_prefix(1, 1), 0)], true, false).await;
+    w.finish().await;
+    assert!(w.kept_whole());
+    assert_eq!(w.collectors[0].views[0], w.neighbor.standing);
+    assert!(w.collectors[0].views[1].is_empty());
+
+    // Force the same Peer Down/Up as a dropped UPDATE, without depending
+    // on how many events the manager can consume in a scheduler turn.
+    w.session.mark_bmp_stream_diverged();
+    w.read_all().await;
+    assert_eq!(w.collectors[0].views[0], w.neighbor.standing);
+    assert_eq!(w.collectors[0].ended[0], [true; 2]);
+    assert!(w.collectors[0].views[1].is_empty());
+}

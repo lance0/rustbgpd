@@ -3936,6 +3936,39 @@ pub enum RibUpdate {
         /// Families for which the peer may send Add-Path paths.
         add_path_receive_families: Vec<(Afi, Safi)>,
     },
+    /// Install or remove the live BMP event taps. A stream passed as `None`
+    /// is disconnected and releases the framing it owned; the reply follows
+    /// the installation so a collector generation can order its start or
+    /// stop against RIB emissions.
+    SetBmpSources {
+        /// Loc-RIB tap sender and its loss signal; `None` disables it.
+        loc_rib: Option<(
+            mpsc::Sender<rustbgpd_bmp::BmpEvent>,
+            Arc<tokio::sync::Notify>,
+        )>,
+        /// Post-policy Adj-RIB-In tap sender and its loss signal; `None`
+        /// disables it.
+        rib_in_post: Option<(
+            mpsc::Sender<rustbgpd_bmp::BmpEvent>,
+            Arc<tokio::sync::Notify>,
+        )>,
+        /// Acknowledged after both taps are installed.
+        reply: oneshot::Sender<()>,
+    },
+    /// Install or replace the post-policy Adj-RIB-In BMP framing of an
+    /// established session. A stale or unregistered session is ignored.
+    SetLiveBmpContext {
+        /// Peer whose session negotiated the framing.
+        peer: PeerId,
+        /// Established transport session identity.
+        session_id: u64,
+        /// The BGP connection, as in its BMP Peer Up. A session can redial.
+        connection_id: u64,
+        /// Negotiated RFC 6793 4-octet ASN capability.
+        four_octet_as: bool,
+        /// Families for which the peer may send Add-Path paths.
+        add_path_receive_families: Vec<(Afi, Safi)>,
+    },
     /// Stage policy identity before the matching `PeerUp`, or update an
     /// existing live session's retained identity. Only the current session
     /// publishes it; a displaced session keeps its value for collision failback.
@@ -5714,6 +5747,7 @@ impl RibUpdate {
             | Self::SetPeerSessionExportPolicy { peer, .. }
             | Self::SetPeerSourceContext { peer, .. }
             | Self::SetPeerBmpRibInPostContext { peer, .. }
+            | Self::SetLiveBmpContext { peer, .. }
             | Self::SetPeerPolicyContext { peer, .. }
             | Self::SetPeerExportPolicyCounters { peer, .. }
             | Self::SetPeerExportContext { peer, .. }
@@ -5773,6 +5807,7 @@ impl RibUpdate {
             | Self::SetPeerSessionExportPolicy { .. }
             | Self::SetPeerSourceContext { .. }
             | Self::SetPeerBmpRibInPostContext { .. }
+            | Self::SetLiveBmpContext { .. }
             | Self::SetPeerPolicyContext { .. }
             | Self::SetPeerExportPolicyCounters { .. }
             | Self::SetPeerExportContext { .. }
@@ -5780,7 +5815,8 @@ impl RibUpdate {
             | Self::SetPeerRsControl { .. }
             | Self::SetPeerExportEncoder { .. }
             | Self::SetPeerGracefulRestartContext { .. }
-            | Self::SetPeerEnhancedRouteRefresh { .. } => RibActorTurnKind::PeerState,
+            | Self::SetPeerEnhancedRouteRefresh { .. }
+            | Self::SetBmpSources { .. } => RibActorTurnKind::PeerState,
             Self::PrepareOutboundPrefixLimits { .. }
             | Self::StageOutboundPrefixLimits { .. }
             | Self::ApplyOutboundPrefixLimits { .. }

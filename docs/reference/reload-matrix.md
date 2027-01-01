@@ -1246,14 +1246,14 @@ reload.
 | Section | Class | Notes |
 |---|---|---|
 | `[rpki]` | restart-required | RPKI VRP tables + cache connections stand up once at startup, and `rank_by_validation` is read once. |
-| `[bmp]` | restart-required | BMP exporter binds once. |
+| `[bmp]` | reload-applied | SIGHUP and config transactions, including the first and last collector. Only changed collectors reconnect. `sys_name` and `sys_descr` affect all collectors. [Connection and table rules](configuration.md#bmp). |
 | `[mrt]` | restart-required | The MRT manager takes its writer settings, including `max_files`, at startup; the output directory is prepared and checked before each dump. |
 
-The SIGHUP error and config diff name the edited field, for example
+For `[rpki]` and `[mrt]`, the SIGHUP error and config diff name the edited field, for example
 `cache_servers[0].refresh_interval` under `[rpki]`. Indices are zero-based
 positions in the configured lists. The JSON diff exposes `rpki_changes`,
-`bmp_changes` and `mrt_changes`. Transaction responses retain each section
-name and add its qualified field names to `restart_required_sections`.
+`bmp_changes` and `mrt_changes`. Only the restart-required sections and
+their qualified field names appear in `restart_required_sections`.
 
 The diff and log show old and new values for numeric endpoints, timers,
 limits, flags and protocol settings. They show only the field name for RTR
@@ -1262,9 +1262,8 @@ output directories and filename prefixes. The text diff marks those values
 as `<changed>`. The JSON diff uses `null` for their old and new values,
 including when a whole section or cache server is added or removed.
 
-[ADR-0134](../adr/0134-reload-monitoring-and-validation-endpoints.md) proposes
-reload-applying these sections for subsystems already enabled at startup; until
-an implementation ships they remain restart-required.
+[ADR-0134](../adr/0134-reload-monitoring-and-validation-endpoints.md) records
+the BMP decision and the proposals for RPKI and MRT.
 
 ## `[gnmi_dialout]`
 
@@ -1571,4 +1570,4 @@ on the host shows the full diagnostic.
 - [`docs/adr/0061-opt-in-unicast-linux-fib-integration.md`](../adr/0061-opt-in-unicast-linux-fib-integration.md) — FIB-discard reconciler scope.
 - [`docs/adr/0067-bfd-single-hop.md`](../adr/0067-bfd-single-hop.md) — original BFD actor and coupling design; current reload behavior is specified above.
 - [`docs/adr/0071-bgp-roles-otc.md`](../adr/0071-bgp-roles-otc.md) — RFC 9234 roles + OTC reload semantics.
-- [`docs/adr/0134-reload-monitoring-and-validation-endpoints.md`](../adr/0134-reload-monitoring-and-validation-endpoints.md) — Proposed reload-applied reconciliation for BMP collectors, RPKI RTR caches, and MRT dumps (not shipped).
+- [`docs/adr/0134-reload-monitoring-and-validation-endpoints.md`](../adr/0134-reload-monitoring-and-validation-endpoints.md) — Live BMP collectors and proposed changes for RPKI RTR caches and MRT dumps.

@@ -432,6 +432,13 @@ pub(crate) struct SighupEffect {
     pub(crate) target: String,
 }
 
+/// The applied receipt target that names a BMP collector switch still
+/// running after its accepted configuration. The configuration is applied;
+/// only the collector convergence is pending. The stored receipt keeps this
+/// text, so it speaks of the moment it was written.
+pub(crate) const BMP_SWITCH_PENDING_TARGET: &str =
+    "BMP collector switch had not finished at this point; see bmp_switch_pending";
+
 #[derive(Clone, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -443,6 +450,7 @@ pub(crate) struct SighupReloadTrace {
     pub(crate) dynamic_replacement_pending: bool,
     pub(crate) dynamic_limit_snapshot_pending: bool,
     pub(crate) dialout_targets_pending: bool,
+    pub(crate) bmp_pending: bool,
     pub(crate) explain_snapshot_pending: bool,
     pub(crate) reject_retention_snapshot_pending: bool,
     /// Schema paths observed on this attempt, without values or row indices.
@@ -481,6 +489,22 @@ impl SighupReloadTrace {
             bucket,
             target: target.to_string(),
         });
+    }
+
+    /// Record in the settled receipt that the accepted BMP configuration is
+    /// live while its collector switch continues in the background. This is
+    /// an applied effect because the config is accepted; it names convergence,
+    /// not an unapplied change.
+    pub(crate) fn settle_bmp_switch(&mut self, pending: bool) {
+        let effect = SighupEffect {
+            bucket: "bmp.switch",
+            target: BMP_SWITCH_PENDING_TARGET.to_string(),
+        };
+        if pending {
+            self.applied.insert(effect);
+        } else {
+            self.applied.remove(&effect);
+        }
     }
 }
 
@@ -2306,6 +2330,9 @@ pub(crate) async fn finalize_sighup_authority(
         if trace.dynamic_replacement_pending {
             trace.applied("dynamic_neighbors.replace", "[[dynamic_neighbors]]");
         }
+        if trace.bmp_pending {
+            trace.applied("bmp.apply", "[bmp]");
+        }
         if trace.dynamic_limit_snapshot_pending {
             trace.applied("dynamic_neighbor_limit.apply", "[global]");
         }
@@ -2412,7 +2439,7 @@ pub(crate) async fn finalize_sighup_authority(
 ///    in reverse-dependency order so a `still referenced` rejection
 ///    doesn't fire transiently.
 ///
-/// Most `[global]` fields, `[rpki]`, `[bmp]`, `[mrt]`, and
+/// Most `[global]` fields, `[rpki]`, `[mrt]`, and
 /// `[global.telemetry.grpc_*]` sections still require a full restart;
 /// this function logs them and pins the in-memory snapshot back to the
 /// live listener state for the gRPC sections (so the next reload keeps
@@ -2735,10 +2762,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     progress.report_restart_changes(
         "[rpki]",
         &config::rpki_restart_required_changes(current.rpki.as_ref(), new_config.rpki.as_ref()),
-    );
-    progress.report_restart_changes(
-        "[bmp]",
-        &config::bmp_restart_required_changes(current.bmp.as_ref(), new_config.bmp.as_ref()),
     );
     progress.report_restart_changes(
         "[mrt]",
@@ -3243,6 +3266,8 @@ async fn reload_config_with_tcp_ao_recorded_inner(
 
     // One shared classification decides the executor before the first
     // credential, listener, session, or catalog effect.
+    let bmp_pending =
+        !config::bmp_reload_changes(current.bmp.as_ref(), new_config.bmp.as_ref()).is_empty();
     let route = config::classify_sighup_reload(config::SighupReloadFamilies {
         // ADR-0142: the generation's adopted candidate carries the
         // interface-only set the peer manager reconciles its ports to.
@@ -3263,6 +3288,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         tcp_ao: tcp_ao_rotation_candidate,
         listener_auth: listener_auth_edited,
         dynamic_range_bfd: config::dynamic_range_bfd_changed(current, &new_config),
+        bmp: bmp_pending,
     });
     let route = config::reject_unappliable_sequential_reload(route, current, &new_config)
         .naming_bfd_profiles(&profiles)
@@ -3360,6 +3386,9 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             }
             if current.gnmi_dialout != new_config.gnmi_dialout {
                 trace.plan("gnmi_dialout.apply", "[gnmi_dialout]");
+            }
+            if bmp_pending {
+                trace.plan("bmp.apply", "[bmp]");
             }
             if explain_changed {
                 trace.plan("policy.explain.sync", "[policy.explain]");
@@ -3926,6 +3955,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             let mut trace = trace.lock().expect("SIGHUP trace poisoned");
             trace.dynamic_limit_snapshot_pending = dynamic_neighbor_limit_changed;
             trace.dialout_targets_pending = current.gnmi_dialout != new_config.gnmi_dialout;
+            trace.bmp_pending = bmp_pending;
         }
         if policy_snapshot_changed {
             if let Some(trace) = &progress.trace {
@@ -5111,6 +5141,13 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         progress.record_unapplied("neighbors.left_running", "unknown (check not completed)");
     }
 
+    if bmp_pending {
+        working_config.bmp.clone_from(&new_config.bmp);
+        if let Some(trace) = &progress.trace {
+            trace.lock().expect("SIGHUP trace poisoned").bmp_pending = true;
+        }
+    }
+
     info!("config reload complete");
     acknowledged_reload(
         working_config,
@@ -5329,6 +5366,8 @@ async fn reload_generation_route(
             "peer manager generation executor unavailable".to_string(),
         );
     };
+    let bmp_pending =
+        !config::bmp_reload_changes(current.bmp.as_ref(), new_config.bmp.as_ref()).is_empty();
     let mut effects = GenerationSideEffects {
         limits: None,
         listener_prior: None,
@@ -5456,6 +5495,7 @@ async fn reload_generation_route(
                 trace.dynamic_limit_snapshot_pending = current.global.dynamic_neighbor_limit
                     != new_config.global.dynamic_neighbor_limit;
                 trace.dialout_targets_pending = current.gnmi_dialout != new_config.gnmi_dialout;
+                trace.bmp_pending = bmp_pending;
                 trace.explain_snapshot_pending =
                     current.policy.explain != new_config.policy.explain;
                 trace.reject_retention_snapshot_pending =
@@ -15754,7 +15794,7 @@ hold_time = 90
             assert_eq!(live.prometheus_addr, boot.prometheus_addr);
             assert_eq!(live.log_format, boot.log_format);
             assert_eq!(runtime.rpki, startup.rpki);
-            assert_eq!(runtime.bmp, startup.bmp);
+            assert_eq!(runtime.bmp, declared.bmp);
             assert_eq!(runtime.mrt, startup.mrt);
             assert!(runtime.global.honor_graceful_shutdown);
             assert!(runtime.global.honor_blackhole);
@@ -15839,9 +15879,9 @@ hold_time = 90
         let output = String::from_utf8(sink.0.lock().unwrap().clone()).expect("utf8 log output");
         assert!(!output.contains("old-secret"));
         assert!(!output.contains("new-secret"));
+        assert!(!output.contains("[bmp] changed"));
         for (section, field) in [
             ("[rpki]", "cache_servers[0].md5_password"),
-            ("[bmp]", "collectors[0].reconnect_interval"),
             ("[mrt]", "dump_interval"),
         ] {
             let message = format!("{section} changed — requires full restart to take effect");
@@ -16464,36 +16504,36 @@ remote_asn = 65002
         assert!(candidate.neighbors.interface_only_on("swp2").is_some());
     }
 
-    /// BMP stays fail-closed against same-address link-local neighbors on
-    /// every SIGHUP order: a second neighbor added while BMP runs, BMP
-    /// enabled over an existing pair, and a file that drops `[bmp]` while
-    /// the running daemon keeps it (BMP is restart-only, so the running
-    /// value is pinned back and checked). Each is refused before any
-    /// peer-manager effect.
+    /// BMP identity rules stay fail-closed for static same-address neighbors:
+    /// adding the pair under a refusing collector, or enabling a refusing
+    /// collector over the pair, is refused at load. Dropping the collectors or
+    /// switching every collector to `exclude` in the same reload as the pair
+    /// is live and takes the generation route.
     #[tokio::test]
-    async fn reload_refuses_same_address_neighbors_with_bmp_in_every_order() {
-        let bmp = "\n[bmp]\n[[bmp.collectors]]\naddress = \"127.0.0.1:11019\"\n";
+    async fn reload_applies_bmp_identity_relaxation_with_same_address_neighbors() {
+        let refuse = "\n[bmp]\n[[bmp.collectors]]\naddress = \"127.0.0.1:11019\"\n";
+        let exclude = "\n[bmp]\n[[bmp.collectors]]\naddress = \"127.0.0.1:11019\"\non_identity_conflict = \"exclude\"\n";
         let neighbor = |interface: &str| {
             format!(
                 "\n[[neighbors]]\naddress = \"fe80::1\"\ninterface = \"{interface}\"\nremote_asn = 65009\n"
             )
         };
-        let (eth0, eth1) = (neighbor("eth0"), neighbor("eth1"));
+        let (eth0, loopback) = (neighbor("eth0"), neighbor("lo"));
         let base = baseline_toml();
         let names_both_and_bmp = |error: &str| {
-            assert!(error.contains("fe80::1%eth0 and fe80::1%eth1"), "{error}");
+            assert!(error.contains("fe80::1%eth0 and fe80::1%lo"), "{error}");
             assert!(error.contains("BMP"), "{error}");
         };
-        // BMP running, then a second neighbor; and a pair, then BMP. The
-        // file itself fails to load, so the reload stops before any effect.
+        // A second neighbor under a refusing collector, and a refusing collector
+        // over an existing pair, are refused at load before any effect.
         for (initial, desired) in [
             (
-                format!("{base}{eth0}{bmp}"),
-                format!("{base}{eth0}{eth1}{bmp}"),
+                format!("{base}{eth0}{refuse}"),
+                format!("{base}{eth0}{loopback}{refuse}"),
             ),
             (
-                format!("{base}{eth0}{eth1}"),
-                format!("{base}{eth0}{eth1}{bmp}"),
+                format!("{base}{eth0}{loopback}"),
+                format!("{base}{eth0}{loopback}{refuse}"),
             ),
         ] {
             let path = unique_temp_path("same-address-bmp");
@@ -16510,27 +16550,49 @@ remote_asn = 65002
             };
             names_both_and_bmp(&error);
         }
-        // A file without `[bmp]` while BMP runs: BMP is restart-only, so the
-        // running value is pinned back, and the pinned config is refused.
-        let (outcome, tags, calls) = drive_generation(
-            &format!("{base}{eth0}{bmp}"),
-            &format!("{base}{eth0}{eth1}"),
+        // Dropping the refusing collector in the same reload as the pair is
+        // live and runs on the generation route.
+        let diff = config::diff_config(
+            &load_config_from_toml("same-address-old", &format!("{base}{eth0}{refuse}")),
+            &load_config_from_toml("same-address-new", &format!("{base}{eth0}{loopback}")),
+        );
+        assert_eq!(diff.sighup_route, config::SighupReloadRoute::Generation);
+        let (outcome, _tags, _calls) = drive_generation(
+            &format!("{base}{eth0}{refuse}"),
+            &format!("{base}{eth0}{loopback}"),
             GenerationReply::Applied,
         )
         .await;
-        let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
-            panic!("expected a clean refusal: {outcome:?}");
-        };
-        names_both_and_bmp(&error.to_string());
-        assert!(tags.is_empty(), "{tags:?}");
-        assert!(calls.is_empty());
+        let authority = outcome.expect("relaxing BMP identity with the pair must apply");
+        assert!(authority.runtime.bmp.is_none());
+        assert_eq!(authority.runtime.neighbors.len(), 3);
+
+        // Refuse -> exclude over a new pair is the same live generation edit.
+        let diff = config::diff_config(
+            &load_config_from_toml("same-address-exclude-old", &format!("{base}{eth0}{refuse}")),
+            &load_config_from_toml(
+                "same-address-exclude-new",
+                &format!("{base}{eth0}{loopback}{exclude}"),
+            ),
+        );
+        assert_eq!(diff.sighup_route, config::SighupReloadRoute::Generation);
+        let (outcome, _tags, _calls) = drive_generation(
+            &format!("{base}{eth0}{refuse}"),
+            &format!("{base}{eth0}{loopback}{exclude}"),
+            GenerationReply::Applied,
+        )
+        .await;
+        let authority = outcome.expect("refuse to exclude with the pair must apply");
+        assert_eq!(
+            authority.runtime.bmp_identity_conflict(),
+            Some(config::BmpIdentityConflict::Exclude)
+        );
     }
 
     /// With every collector excluding identity conflicts, a same-address
     /// pair runs. A reload file that switches a collector to `refuse` is
-    /// refused before any effect; one that drops `[bmp]` has the running
-    /// collectors pinned back (restart-only) and leaves both neighbors in
-    /// place.
+    /// refused before any effect; one that drops `[bmp]` applies live and
+    /// leaves both neighbors in place.
     #[tokio::test]
     async fn reload_keeps_an_excluded_same_address_pair_running() {
         let collectors = |second: &str| {
@@ -16569,10 +16631,9 @@ remote_asn = 65002
             GenerationReply::Applied,
         )
         .await;
-        assert!(
-            !matches!(outcome, SighupReloadOutcome::CleanNoEffect(_)),
-            "{outcome:?}"
-        );
+        let authority = outcome.expect("dropping BMP keeps the excluded pair running");
+        assert!(authority.runtime.bmp.is_none());
+        assert_eq!(authority.runtime.neighbors, current.neighbors);
         assert!(
             calls
                 .iter()

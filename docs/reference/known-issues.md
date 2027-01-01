@@ -1612,8 +1612,8 @@ resolved.
   `bmp_source_drops_total` for losses and `bmp_stream_diverged` for a pending
   Peer Up or reset. A lost route mirror **after** Peer Up triggers a synthetic
   Peer Down/Peer Up reset so collectors discard the incomplete live view.
-  That reset sends no new `rib_in_pre` table: the view continues from the next
-  UPDATE, also with `retain_pre_policy`, until the collector reconnects.
+  With `retain_pre_policy`, that reset replays the retained IPv4 and IPv6
+  unicast table. Without retention, `rib_in_pre` resumes at the next UPDATE.
   A reset with reason 2 and FSM code 0 can therefore occur without a BGP
   flap. If a session disappears before it can queue Peer Down, the BMP
   manager sends that same Peer Down itself. Connections stay open.

@@ -114,14 +114,14 @@ def cases():
                {"peer": {"tcp_ao": [ao, ao2]}}, tx="reject")
     yield Case("dynamic_neighbors.tcp_ao", {"dynamic_neighbors": [_dyn(tcp_ao=ao)]},
                {"dynamic_neighbors": [_dyn(tcp_ao=[ao, ao2])]}, hup="live", tx="reject")
-    # Startup-owned service sections.
+    # Monitoring and validation services.
     yield Case("rpki", {"rpki": {"cache_servers": [{"address": "192.0.2.10:3323"}]}},
                {"rpki": {"cache_servers": [{"address": "192.0.2.11:3323"}],
                          "local_revalidation": True}}, hup="restart", tx="reject")
     yield Case("bmp", {"bmp": {"collectors": [{"address": "127.0.0.5:11019"}]}},
                {"bmp": {"sys_name": "speaker",
                         "collectors": [{"address": "127.0.0.6:11019"}]}},
-               hup="restart", tx="reject")
+               hup="live", tx="live")
     yield Case("mrt", {"mrt": {"output_dir": "@DIR@/mrt-a"}},
                {"mrt": {"output_dir": "@DIR@/mrt-b", "compress": True}},
                hup="restart", tx="reject", probe=_mrt_probe)

@@ -3731,7 +3731,9 @@ impl RibManager {
 
         // Routes that this registration removed are not in the table that BMP
         // asks for next, so only later changes are reported.
-        if let Some(context) = bmp_in_post {
+        if self.bmp_in_post_wanted()
+            && let Some(context) = bmp_in_post
+        {
             // A superseded peer can still reap this label between staging
             // and PeerUp. Seed once this session owns the live registration.
             self.metrics.seed_bmp_rib_source_drops(&peer.label());

@@ -10,7 +10,8 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use rustbgpd_telemetry::BgpMetrics;
@@ -19,9 +20,59 @@ use tracing::{debug, info, warn};
 
 use crate::codec;
 use crate::types::{
-    BmpCollectorBootstrap, BmpControlEvent, BmpDumpRequest, BmpEvent, BmpLocRibConfig,
-    BmpMonitorFilter, BmpPostDumpCursor, BmpPostDumpRequest, BmpRpkiValidationCounts, BmpVersion,
+    BmpCollectorBootstrap, BmpCollectorSpec, BmpControlEvent, BmpDumpRequest, BmpEvent,
+    BmpLocRibConfig, BmpMonitorFilter, BmpPostDumpCursor, BmpPostDumpRequest,
+    BmpRpkiValidationCounts, BmpVersion,
 };
+
+/// Aggregate grace for stopping manager-owned clients during retirement and
+/// shutdown before the remaining tasks are aborted.
+const BMP_CLIENT_STOP_DEADLINE: Duration = Duration::from_secs(2);
+
+/// One spawned live collector client owned by the manager.
+struct ManagedClient {
+    /// Manager-to-client stop signal; `true` ends reconnection and makes an
+    /// active generation drain and send Termination.
+    stop: tokio::sync::watch::Sender<bool>,
+    /// Termination reason used when `stop` ends the connection.
+    reason: Arc<AtomicU16>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+/// A live collector whose state is installed while its client waits behind
+/// earlier retirements so connections to the same address stay ordered.
+struct PendingClient {
+    id: usize,
+    addr: SocketAddr,
+    spec: BmpCollectorSpec,
+}
+
+/// Events from spawned clients and the retirement deadline watchdog.
+enum ClientEvent {
+    /// Client task for this stable collector id has returned.
+    Exited(usize),
+    /// The aggregate retirement grace for this epoch elapsed.
+    RetireDeadline(u64),
+}
+
+/// One ordered change to the live set. Retirement precedes producer changes.
+pub struct CollectorUpdate {
+    /// Complete target configuration, including unchanged collectors.
+    pub target: Vec<BmpCollectorSpec>,
+    /// Only remove obsolete entries; the new producers are not yet ready.
+    pub retire_only: bool,
+    /// Acknowledge the local change, independent of collector TCP progress.
+    pub reply: tokio::sync::oneshot::Sender<()>,
+}
+
+async fn recv_live_update(
+    rx: &mut Option<mpsc::Receiver<CollectorUpdate>>,
+) -> Option<CollectorUpdate> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
 
 /// Append one row per `(AFI, SAFI)` for each of `stat_types`, in family
 /// order so the legacy (unsorted) block stays deterministic.
@@ -271,10 +322,14 @@ impl CollectorPhase {
 }
 
 struct Collector {
+    /// Stable id allocated once and never reused for the process lifetime.
+    id: usize,
     addr: SocketAddr,
     addr_label: String,
     filter: BmpMonitorFilter,
     version: BmpVersion,
+    /// Desired live configuration; present on reconciled collectors.
+    spec: Option<BmpCollectorSpec>,
     phase: CollectorPhase,
     /// Shared solely with this collector's dump task. The manager is
     /// the only writer and advances it before replacing connection state.
@@ -334,6 +389,23 @@ pub struct BmpManager {
     active_post_dumps: std::collections::HashMap<usize, ActivePostDump>,
     post_dump_done_tx: mpsc::Sender<DumpDone>,
     post_dump_done_rx: mpsc::Receiver<DumpDone>,
+    /// Control sender for live-reconciled clients. `None` for static setups.
+    live_control_tx: Option<mpsc::Sender<BmpControlEvent>>,
+    /// Desired collector list channel, taken into `run`.
+    live_updates_rx: Option<mpsc::Receiver<CollectorUpdate>>,
+    /// Monotonic stable collector id allocator; ids are never reused.
+    next_collector_id: usize,
+    /// Spawned live clients by stable collector id, active or retiring.
+    clients: std::collections::HashMap<usize, ManagedClient>,
+    /// Retiring client ids in retirement order.
+    retiring: std::collections::VecDeque<usize>,
+    /// Installed collectors whose clients wait behind retiring clients.
+    pending_starts: std::collections::VecDeque<PendingClient>,
+    /// Epoch of the current retirement aggregate deadline.
+    retire_epoch: u64,
+    /// Completion events from spawned clients and retirement deadlines.
+    client_event_tx: mpsc::UnboundedSender<ClientEvent>,
+    client_event_rx: mpsc::UnboundedReceiver<ClientEvent>,
     metrics: BgpMetrics,
 }
 
@@ -351,11 +423,14 @@ impl BmpManager {
             control_rx,
             collectors
                 .into_iter()
-                .map(|(addr, filter, version)| Collector {
+                .enumerate()
+                .map(|(id, (addr, filter, version))| Collector {
+                    id,
                     addr,
                     addr_label: addr.to_string(),
                     filter,
                     version,
+                    spec: None,
                     phase: CollectorPhase::Disconnected,
                     generation: Arc::new(AtomicU64::new(0)),
                 })
@@ -383,13 +458,16 @@ impl BmpManager {
             control_rx,
             collectors
                 .into_iter()
-                .map(|(addr, sender, filter, version)| {
+                .enumerate()
+                .map(|(id, (addr, sender, filter, version))| {
                     let loc_rib_peer_up = filter.loc_rib;
                     Collector {
+                        id,
                         addr,
                         addr_label: addr.to_string(),
                         filter,
                         version,
+                        spec: None,
                         phase: CollectorPhase::Active {
                             generation: 1,
                             sender,
@@ -416,6 +494,12 @@ impl BmpManager {
         // per collector.
         let (dump_done_tx, dump_done_rx) = mpsc::channel(collectors.len().max(1));
         let (post_dump_done_tx, post_dump_done_rx) = mpsc::channel(collectors.len().max(1));
+        let (client_event_tx, client_event_rx) = mpsc::unbounded_channel();
+        let next_collector_id = collectors
+            .iter()
+            .map(|collector| collector.id.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         Self {
             event_rx,
             control_rx,
@@ -435,8 +519,38 @@ impl BmpManager {
             active_post_dumps: std::collections::HashMap::new(),
             post_dump_done_tx,
             post_dump_done_rx,
+            live_control_tx: None,
+            live_updates_rx: None,
+            next_collector_id,
+            clients: std::collections::HashMap::new(),
+            retiring: std::collections::VecDeque::new(),
+            pending_starts: std::collections::VecDeque::new(),
+            retire_epoch: 0,
+            client_event_tx,
+            client_event_rx,
             metrics,
         }
+    }
+
+    /// Enable live reconciliation of the collector set from SIGHUP and config
+    /// transactions. The manager starts with no collectors; every update
+    /// carries the complete desired set and is acknowledged once that state
+    /// is installed, without waiting for socket I/O.
+    #[must_use]
+    pub fn with_live_collectors(
+        mut self,
+        control_tx: mpsc::Sender<BmpControlEvent>,
+        updates: mpsc::Receiver<CollectorUpdate>,
+    ) -> Self {
+        self.live_control_tx = Some(control_tx);
+        self.live_updates_rx = Some(updates);
+        self
+    }
+
+    fn collector_pos(&self, collector_id: usize) -> Option<usize> {
+        self.collectors
+            .binary_search_by_key(&collector_id, |collector| collector.id)
+            .ok()
     }
 
     /// Enable RFC 9069 Loc-RIB monitoring: the emulated Loc-RIB instance
@@ -476,13 +590,19 @@ impl BmpManager {
     }
 
     async fn reset_rib_in_post_collectors(&mut self) {
-        for id in 0..self.collectors.len() {
-            let collector = &self.collectors[id];
-            if collector.filter.rib_in_post
-                && let Some(generation) = collector.phase.generation()
-            {
-                self.disconnect_current(id, generation);
-            }
+        let connected: Vec<(usize, u64)> = self
+            .collectors
+            .iter()
+            .filter(|collector| collector.filter.rib_in_post)
+            .filter_map(|collector| {
+                collector
+                    .phase
+                    .generation()
+                    .map(|generation| (collector.id, generation))
+            })
+            .collect();
+        for (id, generation) in connected {
+            self.disconnect_current(id, generation);
         }
         // Do not replay an old announcement after a reconnect table which
         // omits its lost withdrawal. Process only the queued FIFO prefix.
@@ -497,13 +617,19 @@ impl BmpManager {
     }
 
     async fn reset_loc_rib_collectors(&mut self) {
-        for id in 0..self.collectors.len() {
-            let collector = &self.collectors[id];
-            if collector.filter.loc_rib
-                && let Some(generation) = collector.phase.generation()
-            {
-                self.disconnect_current(id, generation);
-            }
+        let connected: Vec<(usize, u64)> = self
+            .collectors
+            .iter()
+            .filter(|collector| collector.filter.loc_rib)
+            .filter_map(|collector| {
+                collector
+                    .phase
+                    .generation()
+                    .map(|generation| (collector.id, generation))
+            })
+            .collect();
+        for (id, generation) in connected {
+            self.disconnect_current(id, generation);
         }
         // Do not replay an old announcement after a new dump which omits
         // its lost withdrawal. Process just the FIFO prefix already queued
@@ -524,8 +650,10 @@ impl BmpManager {
     pub async fn run(mut self) {
         let mut events_open = true;
         let mut control_open = true;
+        let mut live_updates = self.live_updates_rx.take();
+        let updates_open = live_updates.is_some();
 
-        while events_open || control_open {
+        while events_open || control_open || updates_open {
             tokio::select! {
                 () = self.abandoned.notified() => self.evict_abandoned().await,
                 () = self.loc_rib_loss.notified() => self.reset_loc_rib_collectors().await,
@@ -560,13 +688,344 @@ impl BmpManager {
                         self.handle_post_dump_done(&done);
                     }
                 }
+                maybe_client = self.client_event_rx.recv() => {
+                    // Never `None`: the manager holds a `client_event_tx`.
+                    if let Some(event) = maybe_client {
+                        self.handle_client_event(event).await;
+                    }
+                }
+                maybe_update = recv_live_update(&mut live_updates), if updates_open => {
+                    if let Some(CollectorUpdate { mut target, retire_only, reply }) = maybe_update {
+                        if retire_only {
+                            target.retain(|spec| self.collectors.iter().any(|old| old.spec.as_ref() == Some(spec)));
+                        }
+                        self.apply_live_collectors(target, reply).await;
+                    } else {
+                        info!("BMP collector updates channel closed");
+                        self.begin_shutdown().await;
+                        break;
+                    }
+                }
             }
         }
+        self.signal_clients_shutdown();
         self.fence_and_abort_dumps().await;
         for collector in &mut self.collectors {
             collector.phase = CollectorPhase::Disconnected;
         }
+        self.shutdown_clients().await;
         debug!("BMP manager shutting down");
+    }
+
+    /// Install one desired collector list. Unchanged specs keep their
+    /// connection; removed or changed collectors are fenced and retired with
+    /// Termination reason 4; added collectors get fresh never-reused ids and
+    /// start only after preceding retirees finish, all before the caller is
+    /// acknowledged and without waiting for socket I/O.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one reconciliation transaction installs state, fences retirees, and orders pending starts"
+    )]
+    async fn apply_live_collectors(
+        &mut self,
+        specs: Vec<BmpCollectorSpec>,
+        ack: tokio::sync::oneshot::Sender<()>,
+    ) {
+        let mut old = std::mem::take(&mut self.collectors);
+        let mut new_collectors = Vec::with_capacity(specs.len());
+        let mut new_pending = Vec::new();
+        let mut seen_addresses = std::collections::HashSet::new();
+        for spec in specs {
+            let Ok(addr) = spec.address.parse::<SocketAddr>() else {
+                warn!(
+                    address = %spec.address,
+                    "invalid BMP collector address in update; ignoring entry"
+                );
+                continue;
+            };
+            if !seen_addresses.insert(addr) {
+                warn!(
+                    address = %spec.address,
+                    "duplicate BMP collector address in update; ignoring later entry"
+                );
+                continue;
+            }
+            if let Some(pos) = old
+                .iter()
+                .position(|collector| collector.spec.as_ref() == Some(&spec))
+            {
+                new_collectors.push(old.remove(pos));
+                continue;
+            }
+            let id = self.next_collector_id;
+            self.next_collector_id = self.next_collector_id.saturating_add(1);
+            let addr_label = addr.to_string();
+            self.metrics.seed_bmp_collector_alert_counters(&addr_label);
+            new_collectors.push(Collector {
+                id,
+                addr,
+                addr_label,
+                filter: spec.filter,
+                version: spec.version,
+                spec: Some(spec.clone()),
+                phase: CollectorPhase::Disconnected,
+                generation: Arc::new(AtomicU64::new(0)),
+            });
+            new_pending.push(PendingClient { id, addr, spec });
+        }
+
+        let new_labels: std::collections::HashSet<String> = new_collectors
+            .iter()
+            .map(|collector| collector.addr_label.clone())
+            .collect();
+        let had_retiring = !self.retiring.is_empty();
+        let mut retired_with_client = false;
+        for collector in &old {
+            let id = collector.id;
+            if let Some(client) = self.clients.get(&id) {
+                // Set the Termination reason before the stop signal can wake
+                // the client.
+                client.reason.store(4, Ordering::SeqCst);
+                let _ = client.stop.send(true);
+                self.retiring.push_back(id);
+                retired_with_client = true;
+            } else {
+                self.pending_starts.retain(|pending| pending.id != id);
+            }
+        }
+        let mut tasks = Vec::new();
+        for mut collector in old {
+            let id = collector.id;
+            collector.generation.fetch_add(1, Ordering::SeqCst);
+            let was_connected = collector.phase.generation().is_some();
+            collector.phase = CollectorPhase::Disconnected;
+            if was_connected && collector.filter.loc_rib && self.loc_rib.is_some() {
+                self.metrics
+                    .clear_bmp_loc_rib_dump_live_buffer(&collector.addr_label);
+            }
+            if let Some(dump) = self.active_dumps.remove(&id) {
+                tasks.push(dump.task);
+            }
+            if let Some(dump) = self.active_post_dumps.remove(&id) {
+                tasks.push(dump.task);
+            }
+            self.loc_rib_suppressed.remove(&id);
+            if !new_labels.contains(&collector.addr_label) {
+                self.metrics
+                    .reap_bmp_loc_rib_dump_live_buffer(&collector.addr_label);
+                self.metrics
+                    .reap_bmp_collector_series(&collector.addr_label);
+            }
+        }
+        // Replay membership uses binary search, independent of config order.
+        new_collectors.sort_unstable_by_key(|collector| collector.id);
+        self.collectors = new_collectors;
+        self.pending_starts.extend(new_pending);
+        if self.collectors.is_empty() {
+            tasks.extend(self.active_dumps.drain().map(|(_, dump)| dump.task));
+            tasks.extend(self.active_post_dumps.drain().map(|(_, dump)| dump.task));
+            self.clear_disabled_collector_state();
+        }
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+
+        if self.retiring.is_empty() {
+            self.start_pending_clients();
+        } else if retired_with_client && !had_retiring {
+            self.arm_retire_deadline();
+        }
+        let _ = ack.send(());
+    }
+
+    /// Without collectors nothing can complete a replay. Keep the Peer Ups:
+    /// sessions still hold their streams while the only collector is replaced
+    /// or its removal is undone, and do not send Peer Up again. Turning BMP
+    /// off makes each session send the Peer Down that frees its entry.
+    fn clear_disabled_collector_state(&mut self) {
+        for (_, (replay, _)) in self.outbound_replays.drain() {
+            replay.cancel();
+        }
+        self.loc_rib_suppressed.clear();
+    }
+
+    fn arm_retire_deadline(&mut self) {
+        self.retire_epoch = self.retire_epoch.wrapping_add(1);
+        let epoch = self.retire_epoch;
+        let events = self.client_event_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(BMP_CLIENT_STOP_DEADLINE).await;
+            let _ = events.send(ClientEvent::RetireDeadline(epoch));
+        });
+    }
+
+    fn start_pending_clients(&mut self) {
+        if !self.retiring.is_empty() {
+            return;
+        }
+        while let Some(pending) = self.pending_starts.pop_front() {
+            if !self
+                .collectors
+                .iter()
+                .any(|collector| collector.id == pending.id)
+            {
+                continue;
+            }
+            self.spawn_live_client(pending);
+        }
+    }
+
+    fn spawn_live_client(&mut self, pending: PendingClient) {
+        let Some(control_tx) = self.live_control_tx.clone() else {
+            debug!(
+                collector_id = pending.id,
+                "no live control sender; not spawning BMP client"
+            );
+            return;
+        };
+        let PendingClient { id, addr, spec } = pending;
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let reason = Arc::new(AtomicU16::new(0));
+        let metrics = self.metrics.clone();
+        let events = self.client_event_tx.clone();
+        let client = crate::client::BmpClient::new(
+            crate::types::BmpClientConfig {
+                collector_id: id,
+                collector_addr: addr,
+                reconnect_interval: spec.reconnect_interval,
+                version: spec.version,
+            },
+            spec.sys_name,
+            spec.sys_descr,
+            control_tx,
+            metrics,
+        )
+        .with_reconnect_shutdown(stop_rx)
+        .with_termination_reason(Arc::clone(&reason));
+        info!(collector_id = id, collector = %addr, "spawning BMP client");
+        let handle = tokio::spawn(async move {
+            client.run().await;
+            let _ = events.send(ClientEvent::Exited(id));
+        });
+        self.clients.insert(
+            id,
+            ManagedClient {
+                stop,
+                reason,
+                handle,
+            },
+        );
+    }
+
+    async fn handle_client_event(&mut self, event: ClientEvent) {
+        match event {
+            ClientEvent::Exited(id) => {
+                if let Some(client) = self.clients.remove(&id) {
+                    let _ = client.handle.await;
+                }
+                if let Some(pos) = self.retiring.iter().position(|&retiring| retiring == id) {
+                    self.retiring.remove(pos);
+                    debug!(collector_id = id, "BMP collector client retired");
+                }
+                if self.retiring.is_empty() {
+                    self.start_pending_clients();
+                }
+            }
+            ClientEvent::RetireDeadline(epoch) => {
+                if epoch != self.retire_epoch || self.retiring.is_empty() {
+                    return;
+                }
+                let ids: Vec<usize> = self.retiring.drain(..).collect();
+                let mut handles = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(client) = self.clients.remove(&id) {
+                        client.handle.abort();
+                        handles.push(client.handle);
+                    }
+                }
+                let aborted = handles.len();
+                for handle in handles {
+                    let _ = handle.await;
+                }
+                warn!(
+                    aborted,
+                    timeout_ms = BMP_CLIENT_STOP_DEADLINE.as_millis(),
+                    "BMP clients did not retire before the aggregate deadline; aborted remaining tasks"
+                );
+                self.start_pending_clients();
+            }
+        }
+    }
+
+    /// Ask every active client to stop with daemon-shutdown reason 0.
+    /// Retiring collectors keep their administrative-close reason.
+    fn signal_clients_shutdown(&mut self) {
+        let retiring: std::collections::HashSet<usize> = self.retiring.iter().copied().collect();
+        for (&id, client) in &self.clients {
+            if retiring.contains(&id) {
+                continue;
+            }
+            client.reason.store(0, Ordering::SeqCst);
+            let _ = client.stop.send(true);
+        }
+    }
+
+    /// Stop and reap every manager-owned client under one aggregate deadline.
+    async fn shutdown_clients(&mut self) {
+        self.pending_starts.clear();
+        self.signal_clients_shutdown();
+        if self.clients.is_empty() {
+            self.retiring.clear();
+            return;
+        }
+        let mut ids: Vec<usize> = self.clients.keys().copied().collect();
+        ids.sort_unstable();
+        let deadline = tokio::time::Instant::now() + BMP_CLIENT_STOP_DEADLINE;
+        let mut index = 0;
+        while index < ids.len() {
+            let id = ids[index];
+            let Some(mut client) = self.clients.remove(&id) else {
+                index += 1;
+                continue;
+            };
+            match tokio::time::timeout_at(deadline, &mut client.handle).await {
+                Ok(Ok(())) => {
+                    index += 1;
+                }
+                Ok(Err(error)) => {
+                    warn!(
+                        collector_id = id,
+                        error = %error,
+                        "BMP client task failed during shutdown"
+                    );
+                    index += 1;
+                }
+                Err(_) => {
+                    let remaining = ids.len() - index;
+                    warn!(
+                        remaining,
+                        timeout_ms = BMP_CLIENT_STOP_DEADLINE.as_millis(),
+                        "BMP clients did not stop before the aggregate deadline; aborting remaining tasks"
+                    );
+                    client.handle.abort();
+                    let mut aborted = vec![client.handle];
+                    for &rest in &ids[index + 1..] {
+                        if let Some(client) = self.clients.remove(&rest) {
+                            client.handle.abort();
+                            aborted.push(client.handle);
+                        }
+                    }
+                    for handle in aborted {
+                        let _ = handle.await;
+                    }
+                    break;
+                }
+            }
+        }
+        self.retiring.clear();
     }
 
     fn encode_event(event: &BmpEvent, version: BmpVersion) -> Bytes {
@@ -724,7 +1183,10 @@ impl BmpManager {
         let mut failed = Vec::new();
         let mut tasks = Vec::new();
         for idx in 0..self.collectors.len() {
-            if !self.collectors[idx].filter.loc_rib || self.loc_rib_suppressed.contains(&idx) {
+            let collector_id = self.collectors[idx].id;
+            if !self.collectors[idx].filter.loc_rib
+                || self.loc_rib_suppressed.contains(&collector_id)
+            {
                 continue;
             }
             let version = self.collectors[idx].version;
@@ -734,9 +1196,9 @@ impl BmpManager {
             let current_generation = self.collectors[idx].phase.generation();
             if self
                 .active_dumps
-                .get(&idx)
+                .get(&collector_id)
                 .is_some_and(|dump| Some(dump.generation) != current_generation)
-                && let Some(stale) = self.active_dumps.remove(&idx)
+                && let Some(stale) = self.active_dumps.remove(&collector_id)
             {
                 tasks.push(stale.task);
             }
@@ -750,7 +1212,7 @@ impl BmpManager {
                     self.metrics
                         .observe_bmp_loc_rib_dump_live_buffer(addr_label, loc_rib_buffer.len());
                     if overflow {
-                        overflowed.push(idx);
+                        overflowed.push(collector_id);
                     }
                 }
                 CollectorPhase::Active {
@@ -758,23 +1220,23 @@ impl BmpManager {
                 } => {
                     if self
                         .active_dumps
-                        .get(&idx)
+                        .get(&collector_id)
                         .is_some_and(|dump| *generation == dump.generation)
                     {
-                        if let Some(dump) = self.active_dumps.get(&idx) {
+                        if let Some(dump) = self.active_dumps.get(&collector_id) {
                             let live = &mut lock_rows(&dump.rows).live;
                             let overflow = buffer_post_message(live, LOC_RIB_NEIGHBOR, msg);
                             self.metrics
                                 .observe_bmp_loc_rib_dump_live_buffer(addr_label, live.len());
                             if overflow {
-                                overflowed.push(idx);
+                                overflowed.push(collector_id);
                             }
                         }
                     } else if let Err(e) = sender.try_send(msg) {
                         let reason = trysend_reason(&e);
                         self.metrics
                             .record_bmp_collector_drop(addr_label, "fan_out", reason, 1);
-                        failed.push((idx, *generation));
+                        failed.push((collector_id, *generation));
                         warn!(collector = %addr, error = %e, "BMP collector channel full or closed, resetting generation");
                     }
                 }
@@ -784,7 +1246,10 @@ impl BmpManager {
 
         // Fence every affected generation before awaiting any forwarder. TCP
         // EOF invalidates all rows already observed for that BMP session.
-        for idx in overflowed {
+        for collector_id in overflowed {
+            let Some(idx) = self.collector_pos(collector_id) else {
+                continue;
+            };
             self.collectors[idx]
                 .generation
                 .fetch_add(1, Ordering::SeqCst);
@@ -795,14 +1260,14 @@ impl BmpManager {
             let discarded = match phase {
                 CollectorPhase::BootstrapPending { loc_rib_buffer, .. } => loc_rib_buffer.len(),
                 CollectorPhase::Active { .. } => {
-                    let dump = self.active_dumps.remove(&idx).unwrap();
+                    let dump = self.active_dumps.remove(&collector_id).unwrap();
                     let len = lock_rows(&dump.rows).live.len();
                     tasks.push(dump.task);
                     len
                 }
                 CollectorPhase::Disconnected => unreachable!("validated connected phase"),
             };
-            if let Some(dump) = self.active_post_dumps.remove(&idx) {
+            if let Some(dump) = self.active_post_dumps.remove(&collector_id) {
                 tasks.push(dump.task);
             }
             self.metrics.record_bmp_collector_drop(
@@ -828,18 +1293,17 @@ impl BmpManager {
             .outbound_replays
             .get(&peer)
             .is_some_and(|(old, _)| old.is_valid());
-        // enumerate, filtering, and retention preserve ordered collector indices.
+        // filtering and retention preserve stable collector ids and order.
         let collectors: Vec<_> = self
             .collectors
             .iter()
-            .enumerate()
-            .filter_map(|(idx, collector)| {
+            .filter_map(|collector| {
                 if collector.filter.rib_out_post
                     && !collector.filter.rib_in_pre
                     && !collector.filter.rib_in_post
                     && let CollectorPhase::Active { generation, .. } = collector.phase
                 {
-                    Some((idx, generation))
+                    Some((collector.id, generation))
                 } else {
                     None
                 }
@@ -891,30 +1355,25 @@ impl BmpManager {
         let mut overflowed = Vec::new();
         let mut failed = Vec::new();
         let mut tasks = Vec::new();
-        for idx in 0..self.collectors.len() {
-            let filter = &self.collectors[idx].filter;
-            let monitored = if peer_info.is_post_policy {
-                filter.rib_in_post
-            } else {
-                filter.rib_in_pre
-            };
-            if !monitored {
+        for collector in &mut self.collectors {
+            let collector_id = collector.id;
+            let filter = &collector.filter;
+            if !filter.monitors_input(peer_info.is_post_policy) {
                 continue;
             }
-            let version = self.collectors[idx].version;
-            let current_generation = self.collectors[idx].phase.generation();
+            let version = collector.version;
+            let current_generation = collector.phase.generation();
             if self
                 .active_post_dumps
-                .get(&idx)
+                .get(&collector_id)
                 .is_some_and(|dump| Some(dump.generation) != current_generation)
-                && let Some(stale) = self.active_post_dumps.remove(&idx)
+                && let Some(stale) = self.active_post_dumps.remove(&collector_id)
             {
                 tasks.push(stale.task);
             }
             let msg = memo[version.idx()]
                 .get_or_insert_with(|| encode(version))
                 .clone();
-            let collector = &mut self.collectors[idx];
             let addr = collector.addr;
             let addr_label = collector.addr_label.as_str();
             match &mut collector.phase {
@@ -923,7 +1382,7 @@ impl BmpManager {
                     rib_in_post_buffer, ..
                 } => {
                     if buffer_post_message(rib_in_post_buffer, *neighbor, msg) {
-                        overflowed.push(idx);
+                        overflowed.push(collector_id);
                     }
                 }
                 CollectorPhase::Active {
@@ -931,26 +1390,29 @@ impl BmpManager {
                 } => {
                     if self
                         .active_post_dumps
-                        .get(&idx)
+                        .get(&collector_id)
                         .is_some_and(|dump| *generation == dump.generation)
                     {
-                        if let Some(dump) = self.active_post_dumps.get(&idx)
+                        if let Some(dump) = self.active_post_dumps.get(&collector_id)
                             && buffer_post_message(&mut lock_rows(&dump.rows).live, *neighbor, msg)
                         {
-                            overflowed.push(idx);
+                            overflowed.push(collector_id);
                         }
                     } else if let Err(e) = sender.try_send(msg) {
                         let reason = trysend_reason(&e);
                         self.metrics
                             .record_bmp_collector_drop(addr_label, "fan_out", reason, 1);
-                        failed.push((idx, *generation));
+                        failed.push((collector_id, *generation));
                         warn!(collector = %addr, error = %e, "BMP collector channel full or closed, resetting generation");
                     }
                 }
             }
         }
         // Fence every affected generation before awaiting any forwarder.
-        for idx in overflowed {
+        for collector_id in overflowed {
+            let Some(idx) = self.collector_pos(collector_id) else {
+                continue;
+            };
             let collector = &self.collectors[idx];
             let (generation, discarded) = match &collector.phase {
                 CollectorPhase::Disconnected => continue,
@@ -962,7 +1424,7 @@ impl BmpManager {
                 CollectorPhase::Active { generation, .. } => (
                     *generation,
                     self.active_post_dumps
-                        .get(&idx)
+                        .get(&collector_id)
                         .map_or(0, |dump| lock_rows(&dump.rows).live.len()),
                 ),
             };
@@ -973,7 +1435,7 @@ impl BmpManager {
                 u64::try_from(discarded).unwrap_or(u64::MAX),
             );
             warn!(collector = %collector.addr, discarded, "live Adj-RIB-In buffer exceeded its bound; closing incomplete BMP generation");
-            failed.push((idx, generation));
+            failed.push((collector_id, generation));
         }
         tasks.extend(self.fence_collector_generations_now(failed));
         for task in &tasks {
@@ -985,11 +1447,16 @@ impl BmpManager {
     }
 
     fn retain_active_collectors(&self, collectors: &mut Vec<(usize, u64)>) {
-        collectors.retain(|&(idx, generation)| {
-            matches!(
-                self.collectors[idx].phase,
-                CollectorPhase::Active { generation: current, .. } if current == generation
-            )
+        collectors.retain(|&(collector_id, generation)| {
+            self.collectors
+                .iter()
+                .find(|collector| collector.id == collector_id)
+                .is_some_and(|collector| {
+                    matches!(
+                        collector.phase,
+                        CollectorPhase::Active { generation: current, .. } if current == generation
+                    )
+                })
         });
     }
 
@@ -1017,7 +1484,7 @@ impl BmpManager {
                     .remove(&peer)
                     .expect("matched enrollment");
                 // A reconnect between enrollment and admission belongs to neither
-                // the reset nor the completion, even at the same collector index.
+                // the reset nor the completion, even at the same collector id.
                 self.retain_active_collectors(&mut collectors);
                 let up = &self.peer_up_cache[&peer];
                 let mut accepted =
@@ -1032,12 +1499,12 @@ impl BmpManager {
                         reason: crate::PeerDownReason::MonitoringStopped,
                     };
                     self.fan_out_filtered(
-                        |idx, _| collectors.binary_search_by_key(&idx, |e| e.0).is_ok(),
+                        |id, _| collectors.binary_search_by_key(&id, |e| e.0).is_ok(),
                         |version| Self::encode_event(&down, version),
                     )
                     .await;
                     self.fan_out_filtered(
-                        |idx, _| collectors.binary_search_by_key(&idx, |e| e.0).is_ok(),
+                        |id, _| collectors.binary_search_by_key(&id, |e| e.0).is_ok(),
                         |version| cached[version.idx()].clone(),
                     )
                     .await;
@@ -1065,25 +1532,23 @@ impl BmpManager {
                 if !matches || !replay.reset_started() {
                     return;
                 }
-                let (_, enrolled) = self
+                let (_, mut enrolled) = self
                     .outbound_replays
                     .remove(&peer)
                     .expect("matched replay exists");
                 if !replay.is_valid() || !self.has_live_peer(peer) {
                     return;
                 }
-                let eligible: Vec<_> = enrolled
-                    .into_iter()
-                    .filter_map(|(idx, generation)| {
-                        (self.collectors[idx].phase.generation() == Some(generation)).then_some(idx)
-                    })
-                    .collect();
+                self.retain_active_collectors(&mut enrolled);
                 for pdu in end_of_rib {
                     if !replay.is_valid() || !self.has_live_peer(peer) {
                         return;
                     }
                     self.fan_out_filtered(
-                        |idx, filter| filter.rib_out_post && eligible.binary_search(&idx).is_ok(),
+                        |id, filter| {
+                            filter.rib_out_post
+                                && enrolled.binary_search_by_key(&id, |e| e.0).is_ok()
+                        },
                         |version| codec::encode_route_monitoring(peer_info, pdu, None, version),
                     )
                     .await;
@@ -1264,64 +1729,73 @@ impl BmpManager {
                 false
             }
             BmpControlEvent::Shutdown => {
-                info!("BMP manager received shutdown request");
-                // Control and data use distinct channels. Drain every data
-                // event already accepted before fencing generations so its
-                // wire message precedes the terminal Loc-RIB Peer Down.
-                while let Ok(event) = self.event_rx.try_recv() {
-                    self.handle_event(&event).await;
-                }
-                self.fence_and_abort_dumps().await;
-                // RFC 9069 §5.3: emit Peer Down only for a generation whose
-                // bootstrap carried the matching Loc-RIB Peer Up, including a
-                // pending bootstrap the client will finish before Termination.
-                if let Some(cfg) = self.loc_rib.clone() {
-                    let now = std::time::SystemTime::now();
-                    let mut memo: [Option<Bytes>; 2] = [None, None];
-                    for collector in &self.collectors {
-                        let (sender, loc_rib_peer_up) = match &collector.phase {
-                            CollectorPhase::Active {
-                                sender,
-                                loc_rib_peer_up,
-                                ..
-                            }
-                            | CollectorPhase::BootstrapPending {
-                                sender,
-                                loc_rib_peer_up,
-                                ..
-                            } => (sender, *loc_rib_peer_up),
-                            CollectorPhase::Disconnected => continue,
-                        };
-                        if !loc_rib_peer_up {
-                            continue;
-                        }
-                        let msg = memo[collector.version.idx()]
-                            .get_or_insert_with(|| {
-                                codec::encode_loc_rib_peer_down(&cfg, now, collector.version)
-                            })
-                            .clone();
-                        if let Err(e) = sender.try_send(msg) {
-                            self.metrics.record_bmp_collector_drop(
-                                &collector.addr.to_string(),
-                                "fan_out",
-                                trysend_reason(&e),
-                                1,
-                            );
-                            warn!(collector = %collector.addr, error = %e, "failed to enqueue shutdown Loc-RIB Peer Down");
-                        }
-                    }
-                }
-                // Dropping the last sender for every active generation lets
-                // clients drain Peer Down before emitting Termination.
-                for collector in &mut self.collectors {
-                    if collector.phase.loc_rib_peer_up() {
-                        self.metrics
-                            .clear_bmp_loc_rib_dump_live_buffer(&collector.addr.to_string());
-                    }
-                    collector.phase = CollectorPhase::Disconnected;
-                }
+                self.begin_shutdown().await;
+                self.shutdown_clients().await;
                 true
             }
+        }
+    }
+
+    /// Ordered daemon shutdown: notify manager-owned clients, drain already
+    /// accepted events, fence generations and dumps, then emit the terminal
+    /// Loc-RIB Peer Down before dropping the generation senders.
+    async fn begin_shutdown(&mut self) {
+        info!("BMP manager received shutdown request");
+        self.signal_clients_shutdown();
+        // Control and data use distinct channels. Drain every data
+        // event already accepted before fencing generations so its
+        // wire message precedes the terminal Loc-RIB Peer Down.
+        while let Ok(event) = self.event_rx.try_recv() {
+            self.handle_event(&event).await;
+        }
+        self.fence_and_abort_dumps().await;
+        // RFC 9069 §5.3: emit Peer Down only for a generation whose
+        // bootstrap carried the matching Loc-RIB Peer Up, including a
+        // pending bootstrap the client will finish before Termination.
+        if let Some(cfg) = self.loc_rib.clone() {
+            let now = std::time::SystemTime::now();
+            let mut memo: [Option<Bytes>; 2] = [None, None];
+            for collector in &self.collectors {
+                let (sender, loc_rib_peer_up) = match &collector.phase {
+                    CollectorPhase::Active {
+                        sender,
+                        loc_rib_peer_up,
+                        ..
+                    }
+                    | CollectorPhase::BootstrapPending {
+                        sender,
+                        loc_rib_peer_up,
+                        ..
+                    } => (sender, *loc_rib_peer_up),
+                    CollectorPhase::Disconnected => continue,
+                };
+                if !loc_rib_peer_up {
+                    continue;
+                }
+                let msg = memo[collector.version.idx()]
+                    .get_or_insert_with(|| {
+                        codec::encode_loc_rib_peer_down(&cfg, now, collector.version)
+                    })
+                    .clone();
+                if let Err(e) = sender.try_send(msg) {
+                    self.metrics.record_bmp_collector_drop(
+                        &collector.addr.to_string(),
+                        "fan_out",
+                        trysend_reason(&e),
+                        1,
+                    );
+                    warn!(collector = %collector.addr, error = %e, "failed to enqueue shutdown Loc-RIB Peer Down");
+                }
+            }
+        }
+        // Dropping the last sender for every active generation lets
+        // clients drain Peer Down before emitting Termination.
+        for collector in &mut self.collectors {
+            if collector.phase.loc_rib_peer_up() {
+                self.metrics
+                    .clear_bmp_loc_rib_dump_live_buffer(&collector.addr.to_string());
+            }
+            collector.phase = CollectorPhase::Disconnected;
         }
     }
 
@@ -1369,21 +1843,21 @@ impl BmpManager {
         sender: mpsc::Sender<Bytes>,
         bootstrap: tokio::sync::oneshot::Sender<BmpCollectorBootstrap>,
     ) {
-        let Some(collector) = self.collectors.get(collector_id) else {
-            warn!(collector_id, collector = %collector_addr, "BMP connect target index out of range, rejecting connection");
+        let Some(pos) = self.collector_pos(collector_id) else {
+            warn!(collector_id, collector = %collector_addr, "BMP connect target id unknown, rejecting connection");
             return;
         };
-        if collector.addr != collector_addr {
-            warn!(collector_id, configured = %collector.addr, reported = %collector_addr, "BMP connect address mismatch, rejecting connection");
+        if self.collectors[pos].addr != collector_addr {
+            warn!(collector_id, configured = %self.collectors[pos].addr, reported = %collector_addr, "BMP connect address mismatch, rejecting connection");
             return;
         }
 
         self.cancel_dump(collector_id);
         // The connect control message can win the select over the wake. The
         // connection this one replaces needs no Peer Down.
-        self.collectors[collector_id].phase = CollectorPhase::Disconnected;
+        self.collectors[pos].phase = CollectorPhase::Disconnected;
         self.evict_abandoned().await;
-        let collector = &mut self.collectors[collector_id];
+        let collector = &mut self.collectors[pos];
         let generation = collector.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let addr_label = collector.addr.to_string();
         self.metrics.record_bmp_replay_attempt(&addr_label);
@@ -1441,14 +1915,17 @@ impl BmpManager {
     }
 
     fn handle_bootstrap_complete(&mut self, collector_id: usize, generation: u64) {
-        let Some(collector) = self.collectors.get_mut(collector_id) else {
+        let Some(pos) = self.collector_pos(collector_id) else {
             warn!(
                 collector_id,
-                generation, "BMP bootstrap completion target out of range, ignoring"
+                generation, "BMP bootstrap completion target id unknown, ignoring"
             );
             return;
         };
-        let old_phase = std::mem::replace(&mut collector.phase, CollectorPhase::Disconnected);
+        let old_phase = std::mem::replace(
+            &mut self.collectors[pos].phase,
+            CollectorPhase::Disconnected,
+        );
         let (loc_rib_buffer, rib_in_post_buffer, started_at, has_pre_table) = match old_phase {
             CollectorPhase::BootstrapPending {
                 generation: current,
@@ -1459,7 +1936,7 @@ impl BmpManager {
                 has_pre_table,
                 started_at,
             } if current == generation => {
-                collector.phase = CollectorPhase::Active {
+                self.collectors[pos].phase = CollectorPhase::Active {
                     generation,
                     sender,
                     loc_rib_peer_up,
@@ -1472,8 +1949,8 @@ impl BmpManager {
                 )
             }
             other => {
-                collector.phase = other;
-                debug!(collector_id, generation, current = ?collector.phase.generation(), "stale BMP bootstrap completion ignored");
+                self.collectors[pos].phase = other;
+                debug!(collector_id, generation, current = ?self.collectors[pos].phase.generation(), "stale BMP bootstrap completion ignored");
                 return;
             }
         };
@@ -1496,8 +1973,12 @@ impl BmpManager {
         collector_addr: SocketAddr,
         generation: u64,
     ) {
-        let Some(collector) = self.collectors.get(collector_id) else {
-            warn!(collector_id, collector = %collector_addr, generation, "BMP disconnect target out of range, ignoring");
+        let Some(collector) = self
+            .collectors
+            .iter()
+            .find(|collector| collector.id == collector_id)
+        else {
+            warn!(collector_id, collector = %collector_addr, generation, "BMP disconnect target id unknown, ignoring");
             return;
         };
         if collector.addr != collector_addr || collector.phase.generation() != Some(generation) {
@@ -1510,7 +1991,10 @@ impl BmpManager {
 
     fn disconnect_current(&mut self, collector_id: usize, generation: u64) {
         self.cancel_dump(collector_id);
-        let collector = &mut self.collectors[collector_id];
+        let Some(pos) = self.collector_pos(collector_id) else {
+            return;
+        };
+        let collector = &mut self.collectors[pos];
         if collector.phase.generation() == Some(generation) {
             if collector.filter.loc_rib && self.loc_rib.is_some() {
                 self.metrics
@@ -1540,7 +2024,11 @@ impl BmpManager {
         pending: Vec<u64>,
         include_pre: bool,
     ) {
-        let Some(collector) = self.collectors.get(collector_id) else {
+        let Some(collector) = self
+            .collectors
+            .iter()
+            .find(|collector| collector.id == collector_id)
+        else {
             return;
         };
         let dump_tx = self
@@ -1561,7 +2049,10 @@ impl BmpManager {
         let mut peer_infos = std::collections::HashMap::new();
         for &neighbor in neighbors.iter() {
             if let Some(up) = self.peer_up_cache.get(&neighbor) {
-                if include_pre && collector.filter.rib_in_pre && up.epoch.pre().is_some() {
+                if (include_pre || up.epoch.recover_pre)
+                    && collector.filter.rib_in_pre
+                    && up.epoch.pre().is_some()
+                {
                     pre.push((neighbor, up.connection_id, Arc::clone(&up.epoch)));
                 }
                 peer_infos.insert(neighbor, up.peer_info.clone());
@@ -1607,7 +2098,11 @@ impl BmpManager {
     }
 
     fn spawn_post_flush(&mut self, collector_id: usize, generation: u64, buffered: HeldPost) {
-        let Some(collector) = self.collectors.get(collector_id) else {
+        let Some(collector) = self
+            .collectors
+            .iter()
+            .find(|collector| collector.id == collector_id)
+        else {
             return;
         };
         if collector.phase.generation() != Some(generation) {
@@ -1647,7 +2142,11 @@ impl BmpManager {
         buffered: HeldPost,
         has_pre_table: bool,
     ) {
-        let Some(collector) = self.collectors.get(collector_id) else {
+        let Some(collector) = self
+            .collectors
+            .iter()
+            .find(|collector| collector.id == collector_id)
+        else {
             return;
         };
         let post = collector.filter.rib_in_post && self.post_dump_tx.is_some();
@@ -1677,11 +2176,21 @@ impl BmpManager {
     }
 
     fn start_post_table_for_peer(&mut self, neighbor: u64) {
-        if self.post_dump_tx.is_none() || !self.has_live_peer(neighbor) {
+        if !self.has_live_peer(neighbor) {
             return;
         }
+        let epoch = &self.peer_up_cache[&neighbor].epoch;
+        let recover = epoch.recover_pre && epoch.pre().is_some();
         for idx in 0..self.collectors.len() {
-            if !self.collectors[idx].filter.rib_in_post {
+            let collector_id = self.collectors[idx].id;
+            let collector = &mut self.collectors[idx];
+            let pre = recover && collector.filter.rib_in_pre;
+            if pre
+                && let CollectorPhase::BootstrapPending { has_pre_table, .. } = &mut collector.phase
+            {
+                *has_pre_table = true;
+            }
+            if !(pre || collector.filter.rib_in_post && self.post_dump_tx.is_some()) {
                 continue;
             }
             let generation = match &self.collectors[idx].phase {
@@ -1693,21 +2202,21 @@ impl BmpManager {
             };
             if self
                 .active_post_dumps
-                .get(&idx)
+                .get(&collector_id)
                 .is_some_and(|dump| dump.generation == generation)
             {
-                if let Some(active) = self.active_post_dumps.get_mut(&idx)
+                if let Some(active) = self.active_post_dumps.get_mut(&collector_id)
                     && !active.pending.contains(&neighbor)
                 {
                     active.pending.push(neighbor);
                 }
                 continue;
             }
-            if let Some(stale) = self.active_post_dumps.remove(&idx) {
+            if let Some(stale) = self.active_post_dumps.remove(&collector_id) {
                 stale.task.abort();
             }
             self.start_post_dump_task(
-                idx,
+                collector_id,
                 generation,
                 Arc::from([neighbor]),
                 HeldPost::new(),
@@ -1749,9 +2258,15 @@ impl BmpManager {
         let Some(mut dump) = self.active_post_dumps.remove(&done.collector_id) else {
             return;
         };
-        let Some(collector) = self.collectors.get(done.collector_id) else {
+        let Some(collector) = self
+            .collectors
+            .iter()
+            .find(|collector| collector.id == done.collector_id)
+        else {
             return;
         };
+        let collector_addr = collector.addr;
+        let addr_label = collector.addr_label.clone();
         if collector.phase.generation() != Some(done.generation) {
             return;
         }
@@ -1759,13 +2274,13 @@ impl BmpManager {
         if let DumpOutcome::Failed(failure) = done.outcome {
             let buffered_dropped = u64::try_from(buffered.len()).unwrap_or(u64::MAX);
             self.metrics.record_bmp_collector_drop(
-                &collector.addr_label,
+                &addr_label,
                 "rib_in_post_dump",
                 failure.reason(),
                 failure.dropped().saturating_add(buffered_dropped),
             );
             warn!(
-                collector = %collector.addr,
+                collector = %collector_addr,
                 generation = done.generation,
                 reason = failure.reason(),
                 buffered_dropped = buffered.len(),
@@ -1776,7 +2291,7 @@ impl BmpManager {
         }
         while let Some(peer) = dump.pending.first().copied() {
             dump.pending.remove(0);
-            if self.has_live_peer(peer) && self.post_dump_tx.is_some() {
+            if self.has_live_peer(peer) {
                 self.start_post_dump_task(
                     done.collector_id,
                     done.generation,
@@ -1816,7 +2331,11 @@ impl BmpManager {
         let Some(dump) = self.active_dumps.remove(&done.collector_id) else {
             return;
         };
-        let Some(collector) = self.collectors.get(done.collector_id) else {
+        let Some(collector) = self
+            .collectors
+            .iter()
+            .find(|collector| collector.id == done.collector_id)
+        else {
             return;
         };
         if collector.phase.generation() != Some(done.generation) {
@@ -1825,7 +2344,9 @@ impl BmpManager {
         let Some(tx) = collector.phase.sender() else {
             return;
         };
+        let collector_addr = collector.addr;
         let addr_label = collector.addr.to_string();
+        let generation = Arc::clone(&collector.generation);
         self.metrics.clear_bmp_loc_rib_dump_live_buffer(&addr_label);
         let buffered = std::mem::take(&mut lock_rows(&dump.rows).live);
         if let DumpOutcome::Failed(failure) = done.outcome {
@@ -1840,7 +2361,7 @@ impl BmpManager {
                 failure.dropped().saturating_add(buffered_dropped),
             );
             warn!(
-                collector = %collector.addr,
+                collector = %collector_addr,
                 generation = done.generation,
                 reason = failure.reason(),
                 buffered_dropped = buffered.len(),
@@ -1854,7 +2375,7 @@ impl BmpManager {
 
         let flush = FlushForwarder {
             collector_tx: tx.clone(),
-            generation: Arc::clone(&collector.generation),
+            generation,
             dump_generation: done.generation,
         };
         let rows = shared_rows(buffered);
@@ -1897,7 +2418,11 @@ impl BmpManager {
         let Some(ref cfg) = self.loc_rib else {
             return;
         };
-        let Some(collector) = self.collectors.get(collector_id) else {
+        let Some(collector) = self
+            .collectors
+            .iter()
+            .find(|collector| collector.id == collector_id)
+        else {
             return;
         };
         if !collector.filter.loc_rib
@@ -1948,7 +2473,7 @@ impl BmpManager {
     }
 
     /// Fan out one event, framing per collector version. `want` receives
-    /// the collector index and filter; `encode` is called at most once
+    /// the stable collector id and filter; `encode` is called at most once
     /// per BMP version in use (two-slot memo).
     async fn fan_out_filtered(
         &mut self,
@@ -1957,8 +2482,8 @@ impl BmpManager {
     ) {
         let mut memo: [Option<Bytes>; 2] = [None, None];
         let mut failed = Vec::new();
-        for (idx, collector) in self.collectors.iter().enumerate() {
-            if !want(idx, &collector.filter) {
+        for collector in &self.collectors {
+            if !want(collector.id, &collector.filter) {
                 continue;
             }
             let Some(tx) = collector.phase.sender() else {
@@ -1976,7 +2501,7 @@ impl BmpManager {
                     1,
                 );
                 if let Some(generation) = collector.phase.generation() {
-                    failed.push((idx, generation));
+                    failed.push((collector.id, generation));
                 }
                 warn!(
                     collector = %collector.addr,
@@ -2010,9 +2535,10 @@ impl BmpManager {
     ) -> Vec<tokio::task::JoinHandle<()>> {
         let mut tasks = Vec::new();
         for (collector_id, generation) in generations {
-            let Some(collector) = self.collectors.get_mut(collector_id) else {
+            let Some(pos) = self.collector_pos(collector_id) else {
                 continue;
             };
+            let collector = &mut self.collectors[pos];
             if collector.phase.generation() != Some(generation) {
                 continue;
             }
@@ -2040,6 +2566,11 @@ impl BmpManager {
 
 impl Drop for BmpManager {
     fn drop(&mut self) {
+        for (_, client) in self.clients.drain() {
+            let _ = client.stop.send(true);
+            client.handle.abort();
+        }
+        self.pending_starts.clear();
         for collector in &self.collectors {
             let addr_label = collector.addr.to_string();
             self.metrics.reap_bmp_loc_rib_dump_live_buffer(&addr_label);
@@ -2522,6 +3053,8 @@ fn trysend_reason<T>(err: &mpsc::error::TrySendError<T>) -> &'static str {
     }
 }
 
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod replay_tests;
 
@@ -3509,7 +4042,7 @@ mod tests {
         clippy::cast_possible_truncation,
         reason = "test gauges use small exact integer values"
     )]
-    fn gauge_value(metrics: &BgpMetrics, name: &str, collector: SocketAddr) -> i64 {
+    pub(super) fn gauge_value(metrics: &BgpMetrics, name: &str, collector: SocketAddr) -> i64 {
         metrics
             .registry()
             .gather()
@@ -3525,7 +4058,11 @@ mod tests {
             .map_or(0, |m| m.get_gauge().get_value() as i64)
     }
 
-    fn collector_series_exists(metrics: &BgpMetrics, name: &str, collector: SocketAddr) -> bool {
+    pub(super) fn collector_series_exists(
+        metrics: &BgpMetrics,
+        name: &str,
+        collector: SocketAddr,
+    ) -> bool {
         metrics.registry().gather().into_iter().any(|f| {
             f.name() == name
                 && f.get_metric().iter().any(|m| {

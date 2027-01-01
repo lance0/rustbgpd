@@ -271,10 +271,10 @@ fn documented_startup_phases_match_unique_main_anchors_in_order() {
     let anchors = [
         "let listener_result = if let Some(endpoints)",
         "let metrics_listener = if let Some(prometheus_addr)",
-        "// Spawn BMP subsystem (manager + per-collector clients).",
         "let mut rib_handle = match start_rib(rib_manager, &rib_tx, &config).await {",
         "// Spawn RPKI subsystem (VRP manager + per-cache RTR clients)",
         "// Spawn MRT manager (periodic TABLE_DUMP_V2 snapshots)",
+        ".with_live_bmp(rib_query_tx.clone())",
         "let mut peer_mgr_handle = tokio::spawn(async move {",
         "let bfd_runtime_handle = bfd_runtime::spawn_prepared_with_reload(",
         "let mut grpc_handle = tokio::spawn(async move {",

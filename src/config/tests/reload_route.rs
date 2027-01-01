@@ -1514,3 +1514,80 @@ fn plan_hot_updates_an_admin_down_change_and_replaces_with_a_session_edit() {
     new.admin_down_reason = Some("maintenance".to_string());
     assert!(neighbor_change_hot_applicable(old, &new));
 }
+
+/// A BMP monitor-view edit changes only session flags the peer manager
+/// switches live; no static neighbor is reshaped or hot-updated.
+#[test]
+fn bmp_monitor_view_changes_do_not_move_neighbor_sessions() {
+    let with_monitor = |monitor: &str| {
+        rs(&format!(
+            "{RS_TOML}\n[bmp]\n[[bmp.collectors]]\naddress = \"192.0.2.10:5000\"\nmonitor = [{monitor}]\n"
+        ))
+    };
+    let prior = with_monitor("\"rib_in_pre\"");
+    let candidate = with_monitor("\"rib_in_pre\", \"rib_in_post\", \"rib_out_post\"");
+    let diff = diff_config(&prior, &candidate);
+    assert!(diff.bmp_changed);
+    assert!(diff.has_reload_applied_changes());
+    assert!(!diff.has_restart_required_changes());
+    assert!(
+        diff.bmp_changes
+            .iter()
+            .all(|change| change.impact == Some(ConfigFieldImpact::HotApplied)),
+        "{:?}",
+        diff.bmp_changes
+    );
+    assert!(
+        diff.effective_neighbor_impact.is_empty(),
+        "{:?}",
+        diff.effective_neighbor_impact
+    );
+    assert_eq!(plan_reload_peer_actions(&prior, &candidate).unwrap(), []);
+    assert_eq!(
+        diff.sighup_route,
+        SighupReloadRoute::Sequential {
+            reasons: Vec::new()
+        }
+    );
+}
+
+/// BMP edits ride the generation route when a neighbor changes with them,
+/// and are refused beside the sequential authentication protocols.
+#[test]
+fn bmp_reload_route_is_generation_with_neighbors_and_rejects_auth_combinations() {
+    let bmp = |monitor: &str| {
+        format!(
+            "{RS_TOML}\n[bmp]\n[[bmp.collectors]]\naddress = \"192.0.2.10:5000\"\nmonitor = [{monitor}]\n"
+        )
+    };
+    let prior = rs(&bmp("\"rib_in_pre\""));
+    let candidate = rs(&bmp("\"rib_in_pre\", \"rib_out_post\"")
+        .replace("remote_asn = 65003", "remote_asn = 65013"));
+    let diff = diff_config(&prior, &candidate);
+    assert_eq!(diff.sighup_route, SighupReloadRoute::Generation);
+    assert!(diff.bmp_changed);
+    assert!(
+        plan_reload_peer_actions(&prior, &candidate)
+            .unwrap()
+            .iter()
+            .any(|action| action.kind == ReloadPeerActionKind::Replace)
+    );
+
+    for (tcp_ao, listener_auth, reason) in [
+        (true, false, "BMP changes with TCP-AO keyring rotation"),
+        (false, true, "BMP changes with listener MD5/GTSM changes"),
+    ] {
+        assert_eq!(
+            classify_sighup_reload(SighupReloadFamilies {
+                generation: true,
+                bmp: true,
+                tcp_ao,
+                listener_auth,
+                ..SighupReloadFamilies::default()
+            }),
+            SighupReloadRoute::Rejected {
+                reasons: vec![reason.to_string()]
+            }
+        );
+    }
+}

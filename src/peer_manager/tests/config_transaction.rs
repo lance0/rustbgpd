@@ -32,9 +32,14 @@ fn the_plan_text_says_in_plain_words_what_can_be_applied() {
     assert!(!mixed.contains("can be applied now"));
     assert!(!mixed.contains("apply the rest now"));
     assert_eq!(
-        text(Status::Rejected, &[], &["[bmp]"], &["[global] asn"]),
+        text(
+            Status::Rejected,
+            &[],
+            &["[gnmi_dialout]"],
+            &["[global] asn"]
+        ),
         "This change cannot be applied as one transaction.\n\
-         Refused:\n  - [bmp]\n\
+         Refused:\n  - [gnmi_dialout]\n\
          Sections that need a daemon restart:\n  - [global] asn\n\
          To change these, edit the daemon's config file and restart rustbgpd.\n"
     );

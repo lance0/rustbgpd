@@ -73,6 +73,15 @@ def exercise(module, case):
             if case.probe:
                 case.probe(d, patch)
         try:
+            if case.name == "bmp":
+                from bmp import history
+                for seed in (812, 1459):
+                    with TemporaryDirectory() as history_dir:
+                        live = Daemon(Path(history_dir))
+                        try:
+                            history(live, seed)
+                        finally:
+                            live.stop()
             start(before)
             if case.default is not None:
                 explicit = merge(before, d.expand(case.default))

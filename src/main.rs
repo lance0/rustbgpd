@@ -125,9 +125,9 @@ use crate::gr_restart_marker::{GrRestartClockSample, sample_gr_restart_clock};
 use crate::gr_restart_marker::{parse_boottime_offset, validate_gr_restart_marker};
 use crate::peer_manager::PeerManager;
 use crate::reload::{
-    ReloadStepError, SighupAuthority, SighupEffect, SighupReloadError, SighupReloadOutcome,
-    SighupReloadPlan, SighupReloadTrace, SighupReloadTraceHandle, finalize_sighup_authority,
-    reload_config_with_tcp_ao_recorded, run_config_bridge_accepted,
+    BMP_SWITCH_PENDING_TARGET, ReloadStepError, SighupAuthority, SighupEffect, SighupReloadError,
+    SighupReloadOutcome, SighupReloadPlan, SighupReloadTrace, SighupReloadTraceHandle,
+    finalize_sighup_authority, reload_config_with_tcp_ao_recorded, run_config_bridge_accepted,
     runtime_config_snapshot_accepted,
 };
 #[cfg(test)]
@@ -157,8 +157,6 @@ use rustbgpd_api::server::{
 use rustbgpd_wire::{Afi, Safi};
 
 const WARM_CHECKPOINT_DEADLINE: Duration = Duration::from_secs(30);
-/// Aggregate bound for every BMP collector client to drain and terminate.
-const BMP_CLIENT_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 /// Terminal bound for shutdown GR restart marker publication and removal.
 /// The marker is tiny next to the 30-second warm-checkpoint budget, but its
 /// open/write/sync/rename sequence hits the same filesystem: a hung mount
@@ -822,13 +820,6 @@ async fn renew_gr_restart_marker(
     })
 }
 
-struct BmpRuntime {
-    control_tx: mpsc::Sender<rustbgpd_bmp::BmpControlEvent>,
-    reconnect_shutdown_tx: watch::Sender<bool>,
-    manager_handle: JoinHandle<()>,
-    client_handles: Vec<JoinHandle<()>>,
-}
-
 /// Discovery can register a peer before the configured roster starts.
 /// Install outbound limits before handing the RIB to either producer.
 async fn start_rib(
@@ -842,32 +833,6 @@ async fn start_rib(
         return Err(error);
     }
     Ok(task)
-}
-
-async fn await_bmp_client_shutdown(mut client_handles: Vec<JoinHandle<()>>, timeout: Duration) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    for index in 0..client_handles.len() {
-        match tokio::time::timeout_at(deadline, &mut client_handles[index]).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => warn!(
-                error = %e,
-                cancelled = e.is_cancelled(),
-                panicked = e.is_panic(),
-                "BMP client task failed during shutdown"
-            ),
-            Err(_) => {
-                warn!(
-                    remaining = client_handles.len() - index,
-                    timeout_ms = timeout.as_millis(),
-                    "BMP clients did not drain before the aggregate deadline; aborting remaining tasks"
-                );
-                for handle in &client_handles[index..] {
-                    handle.abort();
-                }
-                return;
-            }
-        }
-    }
 }
 
 const fn grpc_max_tier_to_auth_tier(value: GrpcMaxTier) -> rustbgpd_api::authz::AuthTier {
@@ -4945,6 +4910,9 @@ fn safe_sighup_target(bucket: &str, raw: &str, trace: &SighupReloadTrace) -> Str
     if raw.is_empty() {
         return section.to_string();
     }
+    if raw == BMP_SWITCH_PENDING_TARGET {
+        return raw.to_string();
+    }
     if matches!(
         raw,
         "[config]"
@@ -5685,151 +5653,6 @@ async fn run<T>(
     let (rib_summary_tx, rib_summary_rx) = mpsc::channel::<rustbgpd_rib::RibSummaryQuery>(256);
     let (rib_readiness_tx, rib_readiness_rx) = mpsc::channel::<rustbgpd_rib::RibReadinessQuery>(64);
 
-    // Spawn BMP subsystem (manager + per-collector clients). Spawned
-    // before the RIB manager so the RFC 9069 Loc-RIB tap and the
-    // collector-connect table-dump forwarder can be wired into both.
-    let mut bmp_runtime: Option<BmpRuntime> = None;
-    let mut bmp_loc_rib_tx = None;
-    let mut bmp_in_post_tx = None;
-    let bmp_tx = if let Some(ref bmp_config) = config.bmp
-        && !bmp_config.collectors.is_empty()
-    {
-        let (bmp_event_tx, bmp_event_rx) = mpsc::channel(4096);
-        let (bmp_control_tx, bmp_control_rx) = mpsc::channel(256);
-        let (bmp_reconnect_shutdown_tx, bmp_reconnect_shutdown_rx) = watch::channel(false);
-        let (sys_name, sys_descr) = effective_bmp_initiation_strings(bmp_config);
-
-        let mut collectors: Vec<(
-            std::net::SocketAddr,
-            rustbgpd_bmp::BmpMonitorFilter,
-            rustbgpd_bmp::BmpVersion,
-        )> = Vec::new();
-        let mut client_handles = Vec::new();
-        for collector in &bmp_config.collectors {
-            let addr: std::net::SocketAddr = match collector.address.parse() {
-                Ok(a) => a,
-                Err(e) => {
-                    error!(
-                        address = %collector.address,
-                        error = %e,
-                        "invalid BMP collector address — skipping"
-                    );
-                    continue;
-                }
-            };
-            let collector_id = collectors.len();
-            let filter = rustbgpd_bmp::BmpMonitorFilter {
-                rib_in_pre: collector
-                    .monitor
-                    .contains(&config::BmpMonitorView::RibInPre),
-                rib_in_post: collector
-                    .monitor
-                    .contains(&config::BmpMonitorView::RibInPost),
-                rib_out_post: collector
-                    .monitor
-                    .contains(&config::BmpMonitorView::RibOutPost),
-                loc_rib: collector.monitor.contains(&config::BmpMonitorView::LocRib),
-            };
-            // Validation pins collector.version to 3 | 4.
-            let version = if collector.version == 4 {
-                rustbgpd_bmp::BmpVersion::V4
-            } else {
-                rustbgpd_bmp::BmpVersion::V3
-            };
-            collectors.push((addr, filter, version));
-            let client = rustbgpd_bmp::BmpClient::new(
-                rustbgpd_bmp::BmpClientConfig {
-                    collector_id,
-                    collector_addr: addr,
-                    reconnect_interval: collector.reconnect_interval,
-                    version,
-                },
-                sys_name.clone(),
-                sys_descr.clone(),
-                bmp_control_tx.clone(),
-                metrics.clone(),
-            )
-            .with_reconnect_shutdown(bmp_reconnect_shutdown_rx.clone());
-            info!(collector = %addr, "spawning BMP client");
-            client_handles.push(tokio::spawn(client.run()));
-        }
-
-        let loc_rib_enabled = collectors.iter().any(|(_, filter, _)| filter.loc_rib);
-        let rib_in_post_enabled = collectors.iter().any(|(_, filter, _)| filter.rib_in_post);
-        let mut mgr = rustbgpd_bmp::BmpManager::new(
-            bmp_event_rx,
-            bmp_control_rx,
-            collectors,
-            metrics.clone(),
-        );
-        if loc_rib_enabled {
-            // RFC 9069 Loc-RIB monitoring: fabricate the emulated
-            // instance-peer identity and bridge the manager's
-            // collector-connect dump requests onto the RIB manager's
-            // priority query channel.
-            let open_pdu = rustbgpd_rib::bmp_sync::loc_rib_open_pdu(config.global.asn, router_id);
-            let (dump_tx, mut dump_rx) = mpsc::channel::<rustbgpd_bmp::BmpDumpRequest>(8);
-            let dump_rib_tx = rib_query_tx.clone();
-            tokio::spawn(async move {
-                while let Some(request) = dump_rx.recv().await {
-                    if dump_rib_tx
-                        .send(RibUpdate::QueryBmpLocRibDump {
-                            cursor: request.cursor,
-                            started_at: request.started_at,
-                            reply: request.reply,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            mgr = mgr.with_loc_rib(
-                rustbgpd_bmp::BmpLocRibConfig {
-                    local_asn: config.global.asn,
-                    router_id,
-                    open_pdu,
-                },
-                dump_tx,
-            );
-            bmp_loc_rib_tx = Some((bmp_event_tx.clone(), mgr.loc_rib_loss_signal()));
-        }
-        if rib_in_post_enabled {
-            let (dump_tx, mut dump_rx) = mpsc::channel::<rustbgpd_bmp::BmpPostDumpRequest>(8);
-            let dump_rib_tx = rib_query_tx.clone();
-            tokio::spawn(async move {
-                while let Some(request) = dump_rx.recv().await {
-                    if dump_rib_tx
-                        .send(RibUpdate::QueryBmpInPostDump {
-                            neighbors: request.neighbors,
-                            connections: request.connections,
-                            cursor: request.cursor,
-                            reply: request.reply,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            mgr = mgr.with_rib_in_post(dump_tx);
-            bmp_in_post_tx = Some((bmp_event_tx.clone(), mgr.rib_in_post_loss_signal()));
-        }
-        let manager_handle = tokio::spawn(mgr.run());
-        bmp_runtime = Some(BmpRuntime {
-            control_tx: bmp_control_tx,
-            reconnect_shutdown_tx: bmp_reconnect_shutdown_tx,
-            manager_handle,
-            client_handles,
-        });
-
-        Some(bmp_event_tx)
-    } else {
-        None
-    };
-
     // Sessions carry their complete current effective export chain, including
     // global inheritance. A startup fallback here would restore an old chain
     // when a peer reconnects after the global chain was removed.
@@ -5957,14 +5780,6 @@ async fn run<T>(
             error!(error = %e, "failed to resolve conditional advertisements — exiting");
             exit_after_logs(1);
         }
-    }
-    if let Some((tx, loss)) = bmp_loc_rib_tx {
-        rib_manager = rib_manager.with_bmp_tx(tx).with_bmp_loc_rib_loss(loss);
-    }
-    if let Some((tx, loss)) = bmp_in_post_tx {
-        rib_manager = rib_manager
-            .with_bmp_in_post_tx(tx)
-            .with_bmp_in_post_loss(loss);
     }
     let mut rib_handle = match start_rib(rib_manager, &rib_tx, &config).await {
         Ok(task) => task,
@@ -6291,10 +6106,11 @@ async fn run<T>(
         local_gr_restart_until,
         metrics.clone(),
         rib_tx.clone(),
-        bmp_tx,
+        None,
         Some(validation_watch_rx.clone()),
         config.clone(),
     )
+    .with_live_bmp(rib_query_tx.clone())
     .with_local_forwarding_state(local_forwarding_state.clone())
     .with_fleet_ingest(fleet_ingest)
     .with_readiness_queries(peer_mgr_readiness_rx)
@@ -8071,9 +7887,13 @@ async fn run<T>(
             } => {
                 reload_in_flight = None;
                 metrics.record_sighup_reload_outcome(sighup_reload_metric_outcome(&outcome));
-                let settled_trace = active_sighup_trace
-                    .take()
-                    .map(|trace| trace.lock().expect("SIGHUP trace poisoned").clone());
+                let settled_trace = active_sighup_trace.take().map(|trace| {
+                    let mut trace = trace.lock().expect("SIGHUP trace poisoned").clone();
+                    if matches!(&outcome, Ok(Ok(_))) {
+                        trace.settle_bmp_switch(metrics.bmp_switch_pending());
+                    }
+                    trace
+                });
                 if let (Some((started, started_monotonic)), Some(trace)) =
                     (active_sighup_started.take(), &settled_trace)
                 {
@@ -8405,7 +8225,10 @@ async fn run<T>(
         if let (Some((started, started_monotonic)), Some(trace)) =
             (active_sighup_started.take(), active_sighup_trace.take())
         {
-            let trace = trace.lock().expect("SIGHUP trace poisoned").clone();
+            let mut trace = trace.lock().expect("SIGHUP trace poisoned").clone();
+            if matches!(&outcome, Ok(Ok(_))) {
+                trace.settle_bmp_switch(metrics.bmp_switch_pending());
+            }
             publish_last_sighup(
                 &last_sighup_reload,
                 rustbgpd_api::proto::SighupReloadRecord {
@@ -8894,46 +8717,7 @@ async fn run<T>(
         handle.shutdown().await;
     }
 
-    // 3. Shut down BMP subsystem (send explicit shutdown and await bounded drain)
-    if let Some(mut bmp_runtime) = bmp_runtime {
-        // Stop disconnected clients from opening a new TCP generation before
-        // the manager drains control events accepted ahead of Shutdown. A
-        // connected client deliberately observes this only after the manager
-        // closes its generation sender; it drains queued bytes and emits the
-        // BMP Termination message last.
-        let _ = bmp_runtime.reconnect_shutdown_tx.send(true);
-
-        match shutdown_wait(
-            None,
-            &stop_waiting,
-            bmp_runtime
-                .control_tx
-                .send(rustbgpd_bmp::BmpControlEvent::Shutdown),
-        )
-        .await
-        {
-            ShutdownWait::Completed(Ok(())) => {}
-            ShutdownWait::Completed(Err(e)) => {
-                warn!(error = %e, "failed to send BMP shutdown control event");
-            }
-            abandoned => warn!(
-                reason = abandoned.abandoned(),
-                "stopped waiting to enqueue the BMP shutdown control event"
-            ),
-        }
-
-        match tokio::time::timeout(Duration::from_secs(2), &mut bmp_runtime.manager_handle).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => error!(error = %e, "BMP manager task panicked during shutdown"),
-            Err(_) => {
-                warn!("BMP manager did not exit within 2s; aborting task");
-                bmp_runtime.manager_handle.abort();
-            }
-        }
-
-        await_bmp_client_shutdown(bmp_runtime.client_handles, BMP_CLIENT_SHUTDOWN_DEADLINE).await;
-    }
-
+    // BMP drains with the peer manager after its sessions have closed.
     // 4. Stop the gRPC server
     let _ = grpc_shutdown_tx.send(());
     // The server owns its bounded listener drain and UDS cleanup.
@@ -11109,6 +10893,27 @@ mod tests {
     }
 
     #[test]
+    fn bmp_switch_pending_receipt_stays_applied_and_names_running_state() {
+        let mut trace = SighupReloadTrace::default();
+        trace.applied("bmp.apply", "[bmp]");
+        trace.settle_bmp_switch(true);
+        assert!(trace.applied.contains(&SighupEffect {
+            bucket: "bmp.apply",
+            target: "[bmp]".to_string(),
+        }));
+        let pending = SighupEffect {
+            bucket: "bmp.switch",
+            target: BMP_SWITCH_PENDING_TARGET.to_string(),
+        };
+        assert!(trace.applied.contains(&pending));
+        let served = sighup_effect_proto(&pending);
+        assert_eq!(served.bucket, "bmp.switch");
+        assert_eq!(served.target, BMP_SWITCH_PENDING_TARGET);
+        trace.settle_bmp_switch(false);
+        assert!(!trace.applied.contains(&pending));
+    }
+
+    #[test]
     fn a_comma_in_an_interface_name_does_not_hide_the_neighbor() {
         let trace = SighupReloadTrace::default();
         for (raw, shown) in [
@@ -13224,56 +13029,6 @@ mod tests {
         let other = StdoutWriteError::from(std::io::Error::other("other"));
         assert!(matches!(broken, StdoutWriteError::BrokenPipe));
         assert!(matches!(other, StdoutWriteError::Other(_)));
-    }
-
-    /// Load-bearing proof: restoring the per-handle relative timeout-and-abort
-    /// loop leaves this helper pending after two seconds, before the second and
-    /// third clients have timed out.
-    #[tokio::test(start_paused = true)]
-    async fn bmp_client_shutdown_uses_one_aggregate_deadline() {
-        struct AbortWitness(Arc<std::sync::atomic::AtomicUsize>);
-
-        impl Drop for AbortWitness {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let cancelled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut handles = Vec::new();
-        for _ in 0..3 {
-            let cancelled = Arc::clone(&cancelled);
-            handles.push(tokio::spawn(async move {
-                let _witness = AbortWitness(cancelled);
-                std::future::pending::<()>().await;
-            }));
-        }
-        tokio::task::yield_now().await;
-
-        let started = tokio::time::Instant::now();
-        let shutdown = tokio::spawn(await_bmp_client_shutdown(
-            handles,
-            BMP_CLIENT_SHUTDOWN_DEADLINE,
-        ));
-        tokio::task::yield_now().await;
-        tokio::time::advance(BMP_CLIENT_SHUTDOWN_DEADLINE).await;
-        tokio::task::yield_now().await;
-
-        assert!(
-            shutdown.is_finished(),
-            "three clients exceeded one aggregate shutdown budget"
-        );
-        shutdown.await.unwrap();
-        tokio::task::yield_now().await;
-        assert_eq!(
-            cancelled.load(Ordering::SeqCst),
-            3,
-            "every client still pending at the aggregate deadline must be aborted"
-        );
-        assert_eq!(
-            tokio::time::Instant::now().duration_since(started),
-            BMP_CLIENT_SHUTDOWN_DEADLINE
-        );
     }
 
     /// Load-bearing proof: deleting the field-5 projection (or defaulting it

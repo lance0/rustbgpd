@@ -548,6 +548,32 @@ test_withdraw() {
         "(16) loc-rib withdraw RM for $UNI_PREFIX"
 }
 
+# Change only the pmacct entry. A second Peer Up or a replayed route at
+# gobmp would mean a change to one collector disturbed another one.
+test_live_pmacct() {
+    local before term_seq gm_before after
+    before=$(gobgp_message_snapshot)
+    gm_before=$(gobmp_count '.msg_data.action? == "add"')
+    docker exec "$RUSTBGPD" sh -ec '
+        cp /tmp/config.toml /tmp/with-pmacct.toml
+        sed "/^# Collector A /,/^# Collector B /d" /tmp/with-pmacct.toml > /tmp/config.toml'
+    kill_by_comm "$RUSTBGPD" rustbgpd HUP
+    wait_pmacct '.bmp_msg_type == "term" and .bmp_term_info_reason == "Session permanently administratively closed"' "removed collector received administrative Termination"
+    term_seq=$(pmacct_json | complete_jsonl | jq -s '[.[] | select(.bmp_msg_type == "term") | .seq] | max')
+    docker exec "$RUSTBGPD" cp /tmp/with-pmacct.toml /tmp/config.toml
+    kill_by_comm "$RUSTBGPD" rustbgpd HUP
+    wait_pmacct \
+        ".seq > $term_seq and .bmp_msg_type == \"route_monitor\" and .peer_ip == \"$PE1_ADDR\" and .ip_prefix == \"$REJECT_V4_PREFIX\" and .is_in == 1 and .is_post == 0" \
+        're-added collector received retained input without a BGP refresh'
+    after=$(gobgp_message_snapshot)
+    if [ -n "$before" ] && [ "$before" = "$after" ] && \
+        [ "$(gobmp_count '.msg_data.action? == "add"')" = "$gm_before" ]; then
+        ok 'live pmacct reload: no gobmp replay or BGP changes'
+    else
+        fail 'live pmacct reload disturbed gobmp or BGP'
+    fi
+}
+
 test_reconnect_dump() {
     log "Assertions 17-18, 40-42: collector-connect table sync and pe1 pre-policy rows"
 
@@ -663,7 +689,7 @@ test_shutdown() {
     kill_by_comm "$RUSTBGPD" rustbgpd TERM
     sleep 4
     # 22
-    wait_pmacct '.bmp_msg_type == "term"' "(22) Termination on shutdown" 5
+    wait_pmacct '.bmp_msg_type == "term" and .bmp_term_info_string == "daemon shutting down"' "(22) Termination on shutdown" 5
     # 23
     raw_assert "(23a) v3 stream closes with Termination" term 11019
     raw_assert "(23b) v4 stream closes with Termination" term 11020
@@ -737,6 +763,7 @@ main() {
     test_initiation_and_peerups
     test_route_streams
     test_withdraw
+    test_live_pmacct
     test_reconnect_dump
     test_stats
     test_peer_down

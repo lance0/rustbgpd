@@ -192,7 +192,7 @@ async fn confined_import_refusals_match_missing_for_diff_and_plan() {
         let diffed = diff_error(manager, candidate(&[&main], "")).await;
         let mut manager = manager_with_policy_dir(&policy);
         manager.current_config.file_path = Some(running.clone());
-        let planned = plan_error(manager, candidate(&[&main], "")).await;
+        let planned = Box::pin(plan_error(manager, candidate(&[&main], ""))).await;
         for error in [&diffed, &planned] {
             assert!(
                 error.contains("main.rpol:1:8: resolve-error"),

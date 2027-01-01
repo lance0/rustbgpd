@@ -2097,8 +2097,8 @@ See the [wire formats and limits](rfc-notes.md#link-local-next-hop-capability--d
   `interface_only.<if>.admission`; the report clears once a binding is
   admitted or the conflict ends. A refusal is not sticky: once the holder's
   peer goes, the refused link is admitted on its next binding.
-  Collectors count while disconnected, and `[bmp]` takes a restart to
-  change, so a running session is never refused later.
+  Collectors count while disconnected. If a new collector would refuse
+  a pair already running, the daemon refuses the change, not the sessions.
 - **Reload.** SIGHUP and config transactions add, remove and edit
   interface-only neighbors without a restart, and the other neighbors keep
   their sessions. A removed neighbor's session ends, its routes are purged and
@@ -6642,7 +6642,28 @@ action = "deny"
 
 ## `[bmp]`
 
-Set `[[bmp.collectors]]` and `address` as below, then restart rustbgpd.
+Set `[[bmp.collectors]]` and `address` as below, then send SIGHUP or
+apply a config transaction. No `[bmp]` setting requires a daemon restart.
+This includes adding the first collector and removing the last one.
+
+The daemon matches collectors by the configured `address` text. Reordering
+entries leaves connections alone. Editing an entry closes only that BMP
+session with Termination and starts a fresh one. Removing an entry closes
+it without reconnecting. Changing the system name or description affects
+every collector. BGP sessions stay up. A rollback, including an expired
+confirmation timer, restores the previous settings with the same rules.
+
+A new connection gets the same tables as at startup: Loc-RIB, post-policy
+input and retained pre-policy input according to `monitor` and the
+per-neighbor settings below. Outbound and unretained input are live only.
+Applying the configuration does not wait for a collector to read or connect.
+If the reply says the BMP switch had not finished, the configuration is
+accepted. The daemon completes pending monitoring changes without stopping
+BGP. A later change or rollback replaces the pending target. The stored
+reply does not change afterward. Check `bmp_switch_pending` for the
+current state (1 while switching, 0 once installed). This reports
+local setup, not whether the remote collector is reachable.
+A stalled connection may close before it can receive Termination.
 Run `journalctl -u rustbgpd -f` and look for `connected to BMP collector`
 with the right address. That confirms a TCP connection, not delivery.
 On the collector, check for Initiation, Peer Up for established peers
@@ -6676,7 +6697,7 @@ monitor = ["rib_in_pre", "rib_in_post", "rib_out_post"]   # + RFC 7854 post-poli
 | Field       | Type   | Required | Default      | Description                          |
 |-------------|--------|----------|--------------|--------------------------------------|
 | `sys_name`  | string | no       | `"rustbgpd"` | System name in BMP Initiation message; an empty string uses the default |
-| `sys_descr` | string | no       | `""` | Empty sends `rustbgpd <version>` in BMP Initiation and follows upgrades. Any nonempty value is sent verbatim, even if it matches today's default. Like all `[bmp]` changes, it requires a restart |
+| `sys_descr` | string | no       | `""` | Empty sends `rustbgpd <version>` in BMP Initiation and follows upgrades. Any nonempty value is sent verbatim, even if it matches today's default |
 | `collectors`| array  | no       | `[]`         | List of BMP collector endpoints       |
 
 ### Collector fields
@@ -6711,9 +6732,9 @@ count whether or not they are connected:
 
 `bgp_bmp_identity_conflicts_total{outcome="refused"|"excluded"}` counts the
 admissions. After a restart, which neighbor is admitted first depends on
-timing. `[bmp]` is restart-only, so a reload never refuses or excludes a
-running session; a reload file whose collectors would refuse a configured
-same-address pair is refused before any effect.
+timing. When starting BMP on a running daemon with a same-address pair,
+`refuse` rejects the change. With `exclude` on every collector, only the
+older current session reports to BMP. Neither BGP session resets.
 
 ### BMPv4 framing (`version = 4`)
 

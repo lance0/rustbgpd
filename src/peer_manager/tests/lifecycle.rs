@@ -2173,3 +2173,60 @@ async fn replacement_stop_missing_its_actor_ends_joined_retention() {
     assert!(mgr.peers.contains_key(&key(addr)));
     assert!(!mgr.detached_registrations.contains_key(&key(addr)));
 }
+
+#[tokio::test]
+async fn first_bmp_collector_checks_live_scoped_peers_and_last_removal_releases_them() {
+    let (queries, _rx) = mpsc::channel(1);
+    let mut mgr = test_peer_manager().with_live_bmp(queries);
+    mgr.add_peer(scoped_config("eth0", 10)).await.unwrap();
+    mgr.add_peer(scoped_config("eth1", 11)).await.unwrap();
+    let address = "fe80::1".parse().unwrap();
+    let first = scoped_key(address, "eth0");
+    let second = scoped_key(address, "eth1");
+    let ids = |mgr: &PeerManager| {
+        [
+            mgr.peers.get(&first).unwrap().session_id(),
+            mgr.peers.get(&second).unwrap().session_id(),
+        ]
+    };
+    let before = ids(&mgr);
+    mgr.publish_bmp();
+    super::bmp_switch::settle(&mut mgr).await;
+    assert!(mgr.bmp_runtime.is_none() && mgr.bmp_tx.is_none());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut candidate = mgr.current_config.clone();
+    candidate.bmp = Some(crate::config::BmpConfig {
+        sys_name: "speaker".into(),
+        sys_descr: String::new(),
+        collectors: vec![crate::config::BmpCollector {
+            address: listener.local_addr().unwrap().to_string(),
+            reconnect_interval: 1,
+            monitor: vec![crate::config::BmpMonitorView::RibInPre],
+            version: 3,
+            on_identity_conflict: crate::config::BmpIdentityConflict::Refuse,
+        }],
+    });
+    let error = mgr.validate_live_shared_addresses(&candidate).unwrap_err();
+    assert!(
+        error.contains("bmp_identity_conflict") && error.contains("eth0") && error.contains("eth1")
+    );
+    candidate.bmp.as_mut().unwrap().collectors[0].on_identity_conflict =
+        crate::config::BmpIdentityConflict::Exclude;
+    mgr.validate_live_shared_addresses(&candidate).unwrap();
+    let prior = mgr.replace_current_config(candidate);
+    assert!(mgr.bmp_runtime.is_none(), "staging must not publish");
+    mgr.publish_bmp();
+    super::bmp_switch::settle(&mut mgr).await;
+    let (_collector, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(mgr.session_bmp_tx(&first).is_some());
+    assert!(mgr.session_bmp_tx(&second).is_none());
+    mgr.replace_current_config(prior);
+    mgr.publish_bmp();
+    super::bmp_switch::settle(&mut mgr).await;
+    assert!(mgr.bmp_tx.is_none() && mgr.bmp_excluded.is_empty());
+    assert_eq!(ids(&mgr), before);
+    mgr.shutdown_bmp().await;
+}

@@ -2284,6 +2284,7 @@ mod admin_down;
 mod bfd;
 mod bfd_walk;
 mod bmp_periodic;
+mod bmp_switch;
 mod candidate_sources;
 mod cohort_budgets;
 mod cohort_handoff;

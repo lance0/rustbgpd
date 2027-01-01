@@ -81,7 +81,7 @@ pub use resolution::{
     outbound_prefix_limits_loosen,
 };
 pub(crate) use restart_fields::{
-    bmp_restart_required_changes, mrt_restart_required_changes, rpki_restart_required_changes,
+    bmp_reload_changes, mrt_restart_required_changes, rpki_restart_required_changes,
 };
 pub use schema::*;
 pub(crate) use validation::{
@@ -2840,6 +2840,9 @@ const TRANSACTION_CATALOG_SECTIONS: [&str; 6] = [
 /// the full candidate snapshot, so they combine with every family but FIB.
 pub(crate) const TRANSACTION_NEXT_SESSION_SECTIONS: [&str; 2] =
     ["[policy.explain]", "[policy.reject_retention]"];
+/// Reload-applied BMP configuration. It rides the full candidate snapshot
+/// beside every transaction family except the targeted FIB executor.
+pub(crate) const TRANSACTION_BMP_SECTION: &str = "[bmp]";
 /// The running config stays as it is, and the config file does not. What
 /// happens to the file follows this prefix.
 pub(crate) const TRANSACTION_CONFIG_FILE_SECTION: &str = "config file only: ";
@@ -4114,12 +4117,14 @@ impl EvpnActors {
 /// catches the case where the raw record didn't move but the
 /// resolved chain did.
 ///
-/// Restart-required `[global]` / `[rpki]` / `[bmp]` / `[mrt]` edits
-/// are deliberately excluded: those flow through different fields
+/// Restart-required `[global]` / `[rpki]` / `[mrt]` edits are
+/// deliberately excluded: those flow through different fields
 /// (`local_asn`, `local_router_id` on `PeerConfig`) and reload
-/// can't apply them, so surfacing them under `effective_neighbor_impact`
+/// cannot apply them, so surfacing them under `effective_neighbor_impact`
 /// (which lands under "Reload-applied" in `--diff`) would mislead
 /// operators into expecting a reload to absorb a restart-only edit.
+/// BMP view flags change resolved transport configs, but `take_next_session_settings`
+/// neutralizes them before comparison: the peer manager switches them live.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectiveNeighborImpactKind {
@@ -4473,6 +4478,7 @@ impl ConfigDiff {
             || self.dynamic_range_bfd_changed
             || self.dynamic_neighbor_limit_changed
             || self.gnmi_dialout_changed
+            || self.bmp_changed
             || (self.fib_tables_changed && !self.fib_tables_requires_restart)
             || self.evpn_runtime_change_class.is_reload_applied()
             || self.interface_only_neighbors_changed
@@ -4517,7 +4523,6 @@ impl ConfigDiff {
             || self.config_epoch_changed
             || self.ebgp_requires_policy_changed
             || self.rpki_changed
-            || self.bmp_changed
             || self.mrt_changed
             || self.evpn_runtime_change_class.is_restart_required()
             || self.apply_bum_enforcement_changed
@@ -5546,6 +5551,10 @@ pub struct SighupReloadFamilies {
     /// A `[[dynamic_neighbors]]` range present before and after changed its
     /// `bfd` (also counted in `bfd_members`).
     pub dynamic_range_bfd: bool,
+    /// `[bmp]` changes live without a BGP session change. It rides the
+    /// generation route when neighbors or policy change with it, and is
+    /// refused beside families that cannot share that candidate atomically.
+    pub bmp: bool,
 }
 
 /// The rejection reason when a range's `bfd` edit, which settles with the
@@ -5594,6 +5603,7 @@ impl SighupReloadFamilies {
             tcp_ao: diff.live_tcp_ao_rotation(),
             listener_auth: diff.listener_inbound_auth_changed,
             dynamic_range_bfd: diff.dynamic_range_bfd_changed,
+            bmp: diff.bmp_changed,
         }
     }
 }
@@ -5694,12 +5704,19 @@ impl SighupReloadRoute {
 #[must_use]
 pub fn classify_sighup_reload(families: SighupReloadFamilies) -> SighupReloadRoute {
     let datasets = families.datasets || families.dataset_bindings;
-    if !families.generation && !families.bfd_members && !datasets {
+    let bmp_auth_conflict = families.bmp && (families.tcp_ao || families.listener_auth);
+    if !families.generation && !families.bfd_members && !datasets && !bmp_auth_conflict {
         return SighupReloadRoute::Sequential {
             reasons: Vec::new(),
         };
     }
     let mut rejected = Vec::new();
+    if families.bmp && families.tcp_ao {
+        rejected.push("BMP changes with TCP-AO keyring rotation".to_string());
+    }
+    if families.bmp && families.listener_auth {
+        rejected.push("BMP changes with listener MD5/GTSM changes".to_string());
+    }
     if families.bfd_members && families.tcp_ao {
         rejected.push("BFD member changes with TCP-AO keyring rotation".to_string());
     }
@@ -5835,6 +5852,11 @@ pub(crate) fn take_next_session_settings(
     probe.explain_cache_size = next.explain_cache_size;
     probe.reject_retention_enabled = next.reject_retention_enabled;
     probe.reject_retention_capacity = next.reject_retention_capacity;
+    // BMP view flags are switched on live by the peer manager; a collector
+    // filter change never replaces a BGP session.
+    probe.bmp_rib_in_pre = next.bmp_rib_in_pre;
+    probe.bmp_rib_in_post = next.bmp_rib_in_post;
+    probe.bmp_rib_out = next.bmp_rib_out;
 }
 
 /// Classify the transport separately so accepted dynamic members can compare
@@ -6055,6 +6077,11 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             class.supported_sections.push(section.to_string());
         }
     }
+    if diff.bmp_changed {
+        class
+            .supported_sections
+            .push(TRANSACTION_BMP_SECTION.to_string());
+    }
     for (section, changed) in [
         (
             TRANSACTION_VRF_SECTION,
@@ -6143,7 +6170,6 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
     }
     for (section, changed, fields) in [
         ("[rpki]", diff.rpki_changed, &diff.rpki_changes),
-        ("[bmp]", diff.bmp_changed, &diff.bmp_changes),
         ("[mrt]", diff.mrt_changed, &diff.mrt_changes),
     ] {
         if changed {
@@ -6514,7 +6540,8 @@ pub(crate) fn neighbor_catalog_sections(sections: &[String], operation: &str) ->
             | TRANSACTION_POLICY_DEFINITIONS_SECTION
             | TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION => has_catalog = true,
             s if s == operation => has_operation = true,
-            s if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s) => {}
+            s if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s) || s == TRANSACTION_BMP_SECTION => {
+            }
             _ => return false,
         }
     }
@@ -6619,7 +6646,7 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
     let mut has_static_neighbor = false;
     let mut has_catalog = false;
     let mut has_srv6 = false;
-    let mut has_next_session = false;
+    let mut has_full_snapshot_only = false;
     for section in sections {
         match section.as_str() {
             TRANSACTION_FIB_SECTION => has_fib = true,
@@ -6633,8 +6660,11 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
             section if TRANSACTION_SRV6_SECTIONS.contains(&section) => has_srv6 = true,
             // The FIB executor adopts only the tables; every other one adopts
             // the full candidate, which carries these settings.
-            section if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&section) => {
-                has_next_session = true;
+            section
+                if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&section)
+                    || section == TRANSACTION_BMP_SECTION =>
+            {
+                has_full_snapshot_only = true;
             }
             _ => {
                 // `TRANSACTION_SESSION_RESHAPE_SECTION` is a family-neutral
@@ -6646,7 +6676,7 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
             }
         }
     }
-    !(has_fib && has_next_session)
+    !(has_fib && has_full_snapshot_only)
         && u8::from(has_fib)
             + u8::from(has_dynamic)
             + u8::from(has_static_neighbor)
@@ -6743,6 +6773,7 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "bfd_profiles": &diff.bfd_profiles,
             "dynamic_neighbor_limit_changed": diff.dynamic_neighbor_limit_changed,
             "gnmi_dialout_changed": diff.gnmi_dialout_changed,
+            "bmp_changed": diff.bmp_changed,
             "policy_explain_changed": diff.policy_explain_changed,
             "policy_reject_retention_changed": diff.policy_reject_retention_changed,
             "fib_tables_changed": diff.fib_tables_changed && !diff.fib_tables_requires_restart,
@@ -6780,7 +6811,6 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "config_epoch_changed": diff.config_epoch_changed,
             "ebgp_requires_policy_changed": diff.ebgp_requires_policy_changed,
             "rpki_changed": diff.rpki_changed,
-            "bmp_changed": diff.bmp_changed,
             "mrt_changed": diff.mrt_changed,
             "evpn_instances_changed": diff.evpn_runtime_change_class.is_restart_required() && diff.evpn_instances_changed,
             "evpn_ip_vrfs_changed": diff.evpn_runtime_change_class.is_restart_required() && diff.evpn_ip_vrfs_changed,
@@ -7109,6 +7139,16 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
                 style.change_marker
             );
         }
+        if diff.bmp_changed {
+            let _ = writeln!(
+                out,
+                "  {} [bmp] collectors reconciled (unchanged keep their connection, changed restart)",
+                style.change_marker
+            );
+            for change in &diff.bmp_changes {
+                let _ = writeln!(out, "      {}", change.render());
+            }
+        }
         for (section, changed) in TRANSACTION_NEXT_SESSION_SECTIONS.into_iter().zip([
             diff.policy_explain_changed,
             diff.policy_reject_retention_changed,
@@ -7158,9 +7198,6 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
     }
     if diff.rpki_changed {
         restart_sections.push("[rpki]");
-    }
-    if diff.bmp_changed {
-        restart_sections.push("[bmp]");
     }
     if diff.mrt_changed {
         restart_sections.push("[mrt]");
@@ -7255,7 +7292,6 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
             let fields: &[FieldChange] = match *section {
                 "[global]" => &diff.global_changes,
                 "[rpki]" => &diff.rpki_changes,
-                "[bmp]" => &diff.bmp_changes,
                 "[mrt]" => &diff.mrt_changes,
                 _ => &[],
             };
@@ -7640,7 +7676,7 @@ pub fn diff_config_running(
     }
     let srv6_changed = srv6_sections_changed(old, new);
     let rpki_changes = rpki_restart_required_changes(old.rpki.as_ref(), new.rpki.as_ref());
-    let bmp_changes = bmp_restart_required_changes(old.bmp.as_ref(), new.bmp.as_ref());
+    let bmp_changes = bmp_reload_changes(old.bmp.as_ref(), new.bmp.as_ref());
     let mrt_changes = mrt_restart_required_changes(old.mrt.as_ref(), new.mrt.as_ref());
     let mut diff = ConfigDiff {
         neighbors,
@@ -8233,7 +8269,6 @@ pub(crate) fn pin_unreconciled_daemon_runtime_fields(new_config: &mut Config, cu
     new_config.global.telemetry.dataplane_readiness = current.global.telemetry.dataplane_readiness;
     new_config.flowspec = current.flowspec;
     new_config.rpki.clone_from(&current.rpki);
-    new_config.bmp.clone_from(&current.bmp);
     new_config.mrt.clone_from(&current.mrt);
     // ADR-0142: the discovery actor takes its RA template and timing when it
     // starts. Interface-only neighbors themselves apply live.
