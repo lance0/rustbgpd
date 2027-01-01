@@ -109,6 +109,8 @@ fuzz_target!(|data: &[u8]| {
     // The model: our state and what the last accepted packet told us.
     let (mut state, mut peer, mut peer_min_rx) = (SessionState::Down, 0, 1);
     let mut poll = Poll::Idle;
+    let mut need_clear = false;
+    let mut changed_while_sent = false;
 
     for event in events.as_chunks::<4>().0 {
         let before = state;
@@ -126,8 +128,16 @@ fuzz_target!(|data: &[u8]| {
                     continue;
                 }
 
-                if packet.final_bit && poll == Poll::Sent {
-                    poll = Poll::Idle;
+                if !packet.final_bit {
+                    need_clear = false;
+                } else if poll == Poll::Sent {
+                    need_clear = true;
+                    poll = if changed_while_sent {
+                        Poll::Pending
+                    } else {
+                        Poll::Idle
+                    };
+                    changed_while_sent = false;
                 }
                 peer = packet.my_discriminator;
                 peer_min_rx = packet.required_min_rx_interval;
@@ -166,6 +176,11 @@ fuzz_target!(|data: &[u8]| {
             5 | 6 => {
                 if state != SessionState::AdminDown {
                     (state, peer, peer_min_rx) = (SessionState::Down, 0, 1);
+                    need_clear = false;
+                    changed_while_sent = false;
+                    if poll == Poll::Sent {
+                        poll = Poll::Pending;
+                    }
                 }
                 session.handle(Event::DetectTimerExpires)
             }
@@ -182,7 +197,11 @@ fuzz_target!(|data: &[u8]| {
             && (before == SessionState::Up) != (state == SessionState::Up)
             && config.desired_min_tx_interval_us < SLOW_TX_INTERVAL_US
         {
-            poll = Poll::Pending;
+            if poll == Poll::Sent {
+                changed_while_sent = true;
+            } else {
+                poll = Poll::Pending;
+            }
         }
         assert_eq!(session.state(), state, "state after {before:?}");
         let mut changes = actions.iter().filter_map(|action| match action {
@@ -204,7 +223,7 @@ fuzz_target!(|data: &[u8]| {
                 Action::SendPacket(sent) => {
                     packets += 1;
                     assert_eq!(sent.final_bit, reply_final);
-                    assert_eq!(sent.poll, periodic && poll != Poll::Idle);
+                    assert_eq!(sent.poll, periodic && !need_clear && poll != Poll::Idle);
                     assert_eq!(
                         (sent.state, sent.my_discriminator, sent.your_discriminator),
                         (state, LOCAL, peer)
@@ -234,7 +253,7 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         assert_eq!(packets, usize::from(periodic || reply_final || report));
-        if periodic && !dropped && poll == Poll::Pending {
+        if periodic && !dropped && !need_clear && poll == Poll::Pending {
             session.poll_sent();
             poll = Poll::Sent;
         }

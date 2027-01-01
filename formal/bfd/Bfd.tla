@@ -24,6 +24,8 @@ Rule(name) == name \notin Dropped
 Idle == "Idle"
 Pending == "Pending"
 PollSent == "Sent"
+Superseded == "Superseded"
+InFlight(s) == s.poll \in {PollSent, Superseded}
 \* The recipe reads the printed names to show that every action is reached.
 ASSUME TLCSet(1, {})
 Seen(name) == IF name \in TLCGet(1) THEN TRUE
@@ -38,12 +40,12 @@ Less(t) == IF t \in {0, Off} THEN t ELSE t - 1
 \* `rmin`, `rdes`, `rst` and `radmin` come from the last packet. `cur` is the
 \* transmit interval last armed. After a shutdown, `det` ends the AdminDown
 \* packets instead. `ldes` and `lrmin` are what the last packet sent went by.
-\* `poll` is Idle, Pending (no periodic Poll for this interval has gone out),
-\* or Sent (it has; a Final can end the sequence). `ago` counts ticks since
+\* Superseded is a sent Poll with a further change waiting. After its Final,
+\* gap blocks a new sequence until an F-clear packet. `ago` counts ticks since
 \* the last successful send, capped at Slow, and anchors a changed interval.
 Fresh(n) == [
     disc |-> n, st |-> "Down", rdisc |-> 0, rmin |-> 1, rdes |-> 0, rst |-> "Down", radmin |-> FALSE,
-    des |-> Fast, rx |-> Fast, udes |-> Fast, urx |-> Fast, poll |-> Idle,
+    des |-> Fast, rx |-> Fast, udes |-> Fast, urx |-> Fast, poll |-> Idle, gap |-> FALSE,
     tx |-> Slow, cur |-> Slow, det |-> Off, ldes |-> 0, lrmin |-> 0, ago |-> 0]
 
 Floor(s, interval) == IF s.st = "Up" \/ ~Rule("floor") THEN interval ELSE Max(interval, Slow)
@@ -92,7 +94,9 @@ UpdateTx(e, s, moved, reply) ==
     LET changed == s.st # moved.st \/ s.rdisc # moved.rdisc
         rate == Floor(s, s.des) # Floor(moved, moved.des)
         poll == rate /\ (moved.st = "Up" \/ Rule("poll-slow"))
-        next == IF rate THEN [moved EXCEPT !.poll = IF poll THEN Pending ELSE Idle] ELSE moved
+        next == IF rate THEN [moved EXCEPT !.poll =
+                    IF ~poll THEN Idle ELSE IF InFlight(moved) THEN Superseded ELSE Pending]
+                ELSE moved
         extra == changed /\ next.rmin # 0 /\ next.poll = Idle /\ ~(e \in Passive /\ next.rdisc = 0)
         emit == reply \/ extra
         done == Sync(IF emit THEN Sent(next) ELSE next)
@@ -104,8 +108,10 @@ OnPacket(e, s, p) ==
     LET read == [s EXCEPT !.rdisc = p.my, !.rmin = p.rx, !.rdes = p.des,
                     !.rst = IF e \in Demands THEN p.st ELSE @,
                     !.radmin = p.st = "AdminDown" \/ (@ /\ p.st = "Up" /\ Rule("keep-shutdown"))]
-        answered == p.f /\ s.poll = PollSent
-        polled == IF answered THEN [InUse(read) EXCEPT !.poll = Idle] ELSE read
+        answered == p.f /\ InFlight(s)
+        polled == IF answered THEN [InUse(read) EXCEPT !.gap = TRUE,
+                        !.poll = IF @ = Superseded THEN Pending ELSE Idle]
+                  ELSE [read EXCEPT !.gap = @ /\ p.f]
         moved == [polled EXCEPT !.st = After(s, p.st)]
         crossed == s.st # moved.st /\ (s.st = "Up" \/ moved.st = "Up")
         next == IF crossed THEN InUse(moved) ELSE moved
@@ -119,8 +125,9 @@ OnPacket(e, s, p) ==
 
 OnTransmit(e, s) ==
     LET again == [s EXCEPT !.tx = s.cur]
-        advanced == IF s.poll = Pending THEN [again EXCEPT !.poll = PollSent] ELSE again
-        polling == Demanding(e, s) /\ s.poll # Idle /\ s.det = Off
+        advanced == IF s.poll = Pending /\ (~s.gap \/ ~Rule("separate-polls"))
+                    THEN [again EXCEPT !.poll = PollSent] ELSE again
+        polling == Demanding(e, s) /\ InFlight(advanced) /\ s.det = Off
         sent == Sent([advanced EXCEPT !.det = IF polling THEN Mult * s.cur ELSE @])
     IN CASE s.st = "AdminDown" ->
               [s |-> [again EXCEPT !.ago = 0],
@@ -128,10 +135,11 @@ OnTransmit(e, s) ==
          [] e \in Passive /\ s.rdisc = 0 -> [s |-> again, evs |-> <<>>, send |-> <<>>]
          [] OTHER ->
               [s |-> sent, evs |-> <<>>,
-               send |-> <<Packet(advanced, advanced.poll = PollSent, FALSE)>>]
+               send |-> <<Packet(advanced, InFlight(advanced), FALSE)>>]
 
 OnTimeout(e, s) ==
-    LET cleared == [s EXCEPT !.det = Off,
+    LET cleared == [s EXCEPT !.det = Off, !.gap = FALSE,
+                        !.poll = IF @ = Idle THEN Idle ELSE Pending,
                         !.rdisc = IF Rule("forget-discriminator") THEN 0 ELSE @,
                         !.rmin = IF Rule("forget-interval") THEN 1 ELSE @]
         base == IF s.st = "Down" THEN cleared
@@ -274,7 +282,7 @@ Enable(e) ==
 
 \* Section 6.8.3: a new poll starts only when no answer to an old one can come.
 NoPoll(e) ==
-    /\ end[e].poll = Idle
+    /\ end[e].poll = Idle /\ ~end[e].gap
     /\ \A i \in 1..Len(chan[e]) : ~chan[e][i].f
     /\ \A i \in 1..Len(chan[Peer(e)]) : ~chan[Peer(e)][i].p
 Retime(e) ==
@@ -393,10 +401,12 @@ SlowerWhenAllowed == ~g.broken /\ ~g.shut => \A e \in Ends :
 SlowUnlessUp == \A e \in Ends :
     /\ end[e].st \in {"Down", "Init"} /\ end[e].cur # Off => end[e].cur >= Slow
     /\ \A i \in 1..Len(chan[e]) : chan[e][i].st # "Up" => chan[e][i].des >= Slow
-\* Each crossing of Up that changes the advertised rate starts a fresh Poll.
+\* A Final closes only the old sequence. A new one cannot yet be on the wire.
+PollSeparated == \A e \in Ends : end[e].gap => ~InFlight(end[e])
+\* Each crossing of Up that changes the advertised rate owes a fresh Poll.
 PollOnRateChange == \A e \in Ends :
     /\ (Reported(e) /\ end[e].st # "AdminDown" /\ end[e].des < Slow
-        /\ ((out[e][1].was = "Up") # (end[e].st = "Up")) => end[e].poll = Pending)
+        /\ ((out[e][1].was = "Up") # (end[e].st = "Up")) => end[e].poll \in {Pending, Superseded})
     /\ (end[e].st = "AdminDown" => end[e].poll = Idle)
     /\ \A i \in 1..Len(chan[e]) : ~(chan[e][i].p /\ chan[e][i].f)
 
