@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::net::IpAddr;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Index};
 use std::sync::Arc;
 
 use rustbgpd_rib::route::AspaContextId;
@@ -230,12 +230,21 @@ pub struct FibStatusValue {
 /// The prefix stays inline; every other field lives in a shared
 /// [`FibStatusValue`] behind an `Arc`, so a full table keeps one small slot
 /// per installed row and adjacent equal values share one allocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct FibRuntimeStatus {
     /// Route prefix.
     pub prefix: Prefix,
     value: Arc<FibStatusValue>,
 }
+
+impl PartialEq for FibRuntimeStatus {
+    fn eq(&self, other: &Self) -> bool {
+        self.prefix == other.prefix
+            && (Arc::ptr_eq(&self.value, &other.value) || self.value == other.value)
+    }
+}
+
+impl Eq for FibRuntimeStatus {}
 
 impl FibRuntimeStatus {
     /// Build a row that owns a fresh shared value allocation.
@@ -287,6 +296,429 @@ impl Deref for FibRuntimeStatus {
 impl DerefMut for FibRuntimeStatus {
     fn deref_mut(&mut self) -> &mut Self::Target {
         Arc::make_mut(&mut self.value)
+    }
+}
+
+/// Immutable, cheaply cloneable sequence of FIB status rows.
+///
+/// Rows live in shared `Arc` pages. A publication is split into fixed
+/// logical pages of `FIB_STATUS_PAGE_ROWS` rows, and each page refers to
+/// one or more immutable row spans (ranges of an `Arc` page). Reconciliation
+/// reuses spans from the previous publication even when rows are inserted or
+/// removed near the front: page boundaries do not move row data.
+#[derive(Debug, Clone)]
+pub struct FibStatusRows {
+    pages: Arc<[FibStatusPage]>,
+    spans: Arc<[FibStatusSpan]>,
+    len: usize,
+}
+
+const FIB_STATUS_PAGE_ROWS: usize = 256;
+const FIB_STATUS_MAX_SPANS_PER_PAGE: usize = 8;
+const FIB_STATUS_LOOKAHEAD: usize = 16;
+
+#[derive(Debug, Clone)]
+struct FibStatusSpan {
+    rows: Arc<[FibRuntimeStatus]>,
+    start: usize,
+    len: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FibStatusPage {
+    span_start: usize,
+    span_len: usize,
+    len: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIB_STATUS_RETAINED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_retained_rows() {
+    FIB_STATUS_RETAINED_ROWS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn retained_rows() -> usize {
+    FIB_STATUS_RETAINED_ROWS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn note_retained_rows(rows: usize) {
+    FIB_STATUS_RETAINED_ROWS.with(|count| count.set(count.get() + rows));
+}
+
+impl Default for FibStatusRows {
+    fn default() -> Self {
+        Self::from(Vec::new())
+    }
+}
+
+impl FibStatusRows {
+    /// One iterator over the rows in order.
+    pub fn iter(&self) -> impl Iterator<Item = &FibRuntimeStatus> + '_ {
+        FibStatusRowsIter {
+            rows: self,
+            span_index: 0,
+            offset: 0,
+            remaining: self.len,
+        }
+    }
+
+    /// The first row, if any.
+    #[must_use]
+    pub fn first(&self) -> Option<&FibRuntimeStatus> {
+        self.get(0)
+    }
+
+    /// Number of rows.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// True when there are no rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Row at `index` in publication order.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&FibRuntimeStatus> {
+        if index >= self.len {
+            return None;
+        }
+        let (span, offset) = self.locate(index)?;
+        let span = &self.spans[span];
+        Some(&span.rows[span.start + offset])
+    }
+
+    fn locate(&self, index: usize) -> Option<(usize, usize)> {
+        let page_index = index / FIB_STATUS_PAGE_ROWS;
+        let page = self.pages.get(page_index)?;
+        let mut offset = index % FIB_STATUS_PAGE_ROWS;
+        debug_assert!(offset < page.len);
+        for span_index in page.span_start..page.span_start + page.span_len {
+            let span = &self.spans[span_index];
+            if offset < span.len {
+                return Some((span_index, offset));
+            }
+            offset -= span.len;
+        }
+        None
+    }
+
+    /// Build a publication from the previous one and a new ordered row
+    /// stream. Rows equal to untouched previous rows are reused through page
+    /// slices; a small change copies only the changed rows (and at most a
+    /// bounded number of rows to keep each page's span list short).
+    #[must_use]
+    pub fn reconcile(previous: &Self, rows: impl IntoIterator<Item = FibRuntimeStatus>) -> Self {
+        let mut builder = FibStatusRowsBuilder::new();
+        let mut prev_idx = 0usize;
+        let mut next_expected = 0usize;
+        let mut exact = true;
+        let mut run: Option<(usize, usize)> = None;
+        for row in rows {
+            let rank = status_rank(&row);
+            while prev_idx < previous.len
+                && previous
+                    .get(prev_idx)
+                    .is_some_and(|prev| status_rank(prev) < rank)
+            {
+                prev_idx += 1;
+            }
+            let mut matched = None;
+            if prev_idx < previous.len && previous.get(prev_idx).is_some_and(|prev| prev == &row) {
+                matched = Some(prev_idx);
+                prev_idx += 1;
+            } else if matches!(
+                row.state,
+                FibRuntimeState::Installed | FibRuntimeState::Unresolved
+            ) {
+                while let Some(prev) = previous.get(prev_idx) {
+                    if status_rank(prev) != rank {
+                        break;
+                    }
+                    if prev == &row {
+                        matched = Some(prev_idx);
+                        prev_idx += 1;
+                        break;
+                    }
+                    match status_key(&row).cmp(&status_key(prev)) {
+                        Ordering::Less => break,
+                        Ordering::Equal => {
+                            prev_idx += 1;
+                            break;
+                        }
+                        Ordering::Greater => prev_idx += 1,
+                    }
+                }
+            } else {
+                let mut offset = 1usize;
+                while offset <= FIB_STATUS_LOOKAHEAD {
+                    let Some(candidate) = previous.get(prev_idx.saturating_add(offset)) else {
+                        break;
+                    };
+                    if status_rank(candidate) != rank {
+                        break;
+                    }
+                    if candidate == &row {
+                        matched = Some(prev_idx + offset);
+                        prev_idx += offset + 1;
+                        break;
+                    }
+                    offset += 1;
+                }
+            }
+            if let Some(index) = matched {
+                if index == next_expected {
+                    next_expected += 1;
+                } else {
+                    exact = false;
+                }
+                match run {
+                    Some((start, len)) if start + len == index => {
+                        run = Some((start, len + 1));
+                    }
+                    Some((start, len)) => {
+                        builder.add_reuse_range(previous, start, len);
+                        run = Some((index, 1));
+                    }
+                    None => run = Some((index, 1)),
+                }
+            } else {
+                exact = false;
+                if let Some((start, len)) = run.take() {
+                    builder.add_reuse_range(previous, start, len);
+                }
+                builder.push_new(row);
+            }
+        }
+        if exact && next_expected == previous.len {
+            return previous.clone();
+        }
+        if let Some((start, len)) = run.take() {
+            builder.add_reuse_range(previous, start, len);
+        }
+        builder.finish()
+    }
+}
+
+impl PartialEq for FibStatusRows {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len
+            && (Arc::ptr_eq(&self.pages, &other.pages) && Arc::ptr_eq(&self.spans, &other.spans)
+                || self.iter().zip(other.iter()).all(|(a, b)| a == b))
+    }
+}
+
+impl Eq for FibStatusRows {}
+
+impl From<Vec<FibRuntimeStatus>> for FibStatusRows {
+    fn from(rows: Vec<FibRuntimeStatus>) -> Self {
+        let mut builder = FibStatusRowsBuilder::new();
+        for row in rows {
+            builder.push_new(row);
+        }
+        builder.finish()
+    }
+}
+
+impl Index<usize> for FibStatusRows {
+    type Output = FibRuntimeStatus;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).unwrap_or_else(|| {
+            panic!(
+                "FIB status row index {index} out of range for {} rows",
+                self.len
+            )
+        })
+    }
+}
+
+struct FibStatusRowsIter<'a> {
+    rows: &'a FibStatusRows,
+    span_index: usize,
+    offset: usize,
+    remaining: usize,
+}
+
+impl<'a> Iterator for FibStatusRowsIter<'a> {
+    type Item = &'a FibRuntimeStatus;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.span_index < self.rows.spans.len() {
+            let span = &self.rows.spans[self.span_index];
+            if self.offset < span.len {
+                let row = &span.rows[span.start + self.offset];
+                self.offset += 1;
+                self.remaining -= 1;
+                return Some(row);
+            }
+            self.span_index += 1;
+            self.offset = 0;
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for FibStatusRowsIter<'_> {}
+
+fn status_key(row: &FibRuntimeStatus) -> (u32, u32, IpAddr, u8) {
+    let addr = match row.prefix {
+        Prefix::V4(prefix) => IpAddr::V4(prefix.addr),
+        Prefix::V6(prefix) => IpAddr::V6(prefix.addr),
+    };
+    (row.table_id, row.metric, addr, row.prefix.prefix_len())
+}
+
+fn status_rank(row: &FibRuntimeStatus) -> u8 {
+    match row.state {
+        FibRuntimeState::Rejected => 0,
+        FibRuntimeState::Installed => 1,
+        FibRuntimeState::Unresolved => 2,
+        FibRuntimeState::Failed => 3,
+    }
+}
+
+struct FibStatusRowsBuilder {
+    spans: Vec<FibStatusSpan>,
+    pages: Vec<FibStatusPage>,
+    pending: Vec<FibRuntimeStatus>,
+    total_rows: usize,
+    page_span_start: usize,
+    page_rows: usize,
+}
+
+impl FibStatusRowsBuilder {
+    fn new() -> Self {
+        Self {
+            spans: Vec::new(),
+            pages: Vec::new(),
+            pending: Vec::new(),
+            total_rows: 0,
+            page_span_start: 0,
+            page_rows: 0,
+        }
+    }
+
+    fn push_new(&mut self, row: FibRuntimeStatus) {
+        self.pending.push(row);
+        self.total_rows += 1;
+        if self.page_rows + self.pending.len() == FIB_STATUS_PAGE_ROWS {
+            self.finish_page();
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let rows = std::mem::take(&mut self.pending);
+        let len = rows.len();
+        #[cfg(test)]
+        note_retained_rows(len);
+        self.append_span(Arc::from(rows), 0, len);
+    }
+
+    fn append_span(&mut self, rows: Arc<[FibRuntimeStatus]>, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.page_rows += len;
+        let can_merge = self.spans.len() > self.page_span_start
+            && self.spans.last().is_some_and(|last| {
+                Arc::ptr_eq(&last.rows, &rows) && last.start + last.len == start
+            });
+        if can_merge {
+            self.spans.last_mut().expect("checked above").len += len;
+        } else {
+            self.spans.push(FibStatusSpan { rows, start, len });
+        }
+        if self.spans.len() - self.page_span_start > FIB_STATUS_MAX_SPANS_PER_PAGE {
+            self.compact_current_page();
+        }
+    }
+
+    fn compact_current_page(&mut self) {
+        let start = self.page_span_start;
+        if self.spans.len() <= start + 1 {
+            return;
+        }
+        let mut rows = Vec::with_capacity(self.page_rows);
+        for span in &self.spans[start..] {
+            rows.extend(span.rows[span.start..span.start + span.len].iter().cloned());
+        }
+        let len = rows.len();
+        #[cfg(test)]
+        note_retained_rows(len);
+        self.spans.truncate(start);
+        self.spans.push(FibStatusSpan {
+            rows: Arc::from(rows),
+            start: 0,
+            len,
+        });
+    }
+
+    fn finish_page(&mut self) {
+        self.flush_pending();
+        if self.page_rows == 0 {
+            return;
+        }
+        let span_len = self.spans.len() - self.page_span_start;
+        self.pages.push(FibStatusPage {
+            span_start: self.page_span_start,
+            span_len,
+            len: self.page_rows,
+        });
+        self.page_span_start = self.spans.len();
+        self.page_rows = 0;
+    }
+
+    fn add_reuse_range(&mut self, previous: &FibStatusRows, mut start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.flush_pending();
+        self.total_rows += len;
+        let mut remaining = len;
+        while remaining > 0 {
+            if self.page_rows == FIB_STATUS_PAGE_ROWS {
+                self.finish_page();
+            }
+            let (span_index, offset) = previous
+                .locate(start)
+                .expect("matched range lies in previous publication");
+            let span = &previous.spans[span_index];
+            let take = remaining
+                .min(span.len - offset)
+                .min(FIB_STATUS_PAGE_ROWS - self.page_rows);
+            self.append_span(Arc::clone(&span.rows), span.start + offset, take);
+            start += take;
+            remaining -= take;
+            if self.page_rows == FIB_STATUS_PAGE_ROWS {
+                self.finish_page();
+            }
+        }
+    }
+
+    fn finish(mut self) -> FibStatusRows {
+        self.finish_page();
+        FibStatusRows {
+            pages: Arc::from(self.pages),
+            spans: Arc::from(self.spans),
+            len: self.total_rows,
+        }
     }
 }
 
@@ -504,5 +936,201 @@ mod tests {
                 "display form for {ip}"
             );
         }
+    }
+
+    fn installed_prefix(addr: u32) -> Prefix {
+        Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            std::net::Ipv4Addr::from(addr),
+            32,
+        ))
+    }
+
+    fn installed_value(next_hop_octet: u8) -> Arc<FibStatusValue> {
+        let next_hop = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, next_hop_octet));
+        Arc::new(FibStatusValue {
+            table_name: FibStatusText::new("edge"),
+            table_id: 1000,
+            metric: 200,
+            next_hop: Some(next_hop),
+            next_hops: FibNextHops::Single(next_hop),
+            peer: Some("198.51.100.1".parse().unwrap()),
+            peer_scope: AspaContextId::DEFAULT,
+            state: FibRuntimeState::Installed,
+            reason: FibStatusText::new("owned"),
+            sampling: None,
+        })
+    }
+
+    fn installed_row(addr: u32, value: &Arc<FibStatusValue>) -> FibRuntimeStatus {
+        FibRuntimeStatus::with_shared_value(installed_prefix(addr), Arc::clone(value))
+    }
+
+    #[test]
+    fn rows_index_and_iterate_across_pages() {
+        let base = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        let value = installed_value(1);
+        let rows = FibStatusRows::from(
+            (0..600u32)
+                .map(|index| installed_row(base + index, &value))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(rows.len(), 600);
+        assert!(!rows.is_empty());
+        assert!(FibStatusRows::default().is_empty());
+        assert!(FibStatusRows::default().first().is_none());
+        assert_eq!(rows.iter().count(), 600);
+        assert_eq!(rows.first(), rows.get(0));
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row.prefix, rows[index].prefix);
+            assert!(Arc::ptr_eq(row.shared_value(), rows[index].shared_value()));
+        }
+        assert_eq!(rows, rows.clone());
+    }
+
+    #[test]
+    fn reconcile_reuses_previous_rows_with_front_and_middle_changes() {
+        let base = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        let value = installed_value(1);
+        let changed_value = installed_value(2);
+        let mut retained = Vec::new();
+        for count in [10_000usize, 40_000] {
+            let previous = FibStatusRows::from(
+                (0..count)
+                    .map(|index| installed_row(base + u32::try_from(index).unwrap(), &value))
+                    .collect::<Vec<_>>(),
+            );
+            let pinned = previous.clone();
+
+            reset_retained_rows();
+            let unchanged = FibStatusRows::reconcile(&previous, previous.iter().cloned());
+            assert_eq!(unchanged, previous);
+            assert!(Arc::ptr_eq(&unchanged.spans, &previous.spans));
+            assert!(Arc::ptr_eq(&unchanged.pages, &previous.pages));
+            assert_eq!(retained_rows(), 0, "{count} unchanged rows were copied");
+
+            let changed_index = count / 2;
+            let mut new_rows = Vec::with_capacity(count + 1);
+            new_rows.push(installed_row(base - 1, &value));
+            for index in 1..count {
+                if index == changed_index {
+                    new_rows.push(installed_row(
+                        base + u32::try_from(index).unwrap(),
+                        &changed_value,
+                    ));
+                } else {
+                    new_rows.push(previous[index].clone());
+                }
+            }
+            new_rows.push(installed_row(base + u32::try_from(count).unwrap(), &value));
+
+            reset_retained_rows();
+            let updated = FibStatusRows::reconcile(&previous, new_rows.iter().cloned());
+            let copied = retained_rows();
+            assert_eq!(updated.len(), count + 1);
+            assert!(
+                updated
+                    .iter()
+                    .zip(new_rows.iter())
+                    .all(|(actual, expected)| actual == expected)
+            );
+            assert_eq!(copied, 3, "{count} mixed change copied {copied} rows");
+            retained.push(copied);
+
+            assert_eq!(pinned.len(), count);
+            assert_eq!(pinned[0], previous[0]);
+            assert_eq!(pinned.iter().count(), count);
+            assert!(
+                updated.spans.iter().any(|span| pinned
+                    .spans
+                    .iter()
+                    .any(|old| Arc::ptr_eq(&span.rows, &old.rows))),
+                "mixed publication copied every previous page"
+            );
+        }
+        assert_eq!(retained[0], retained[1]);
+    }
+
+    #[test]
+    fn repeated_front_changes_keep_page_spans_bounded() {
+        let count = 10_000usize;
+        let base = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        let value = installed_value(1);
+        let mut previous = FibStatusRows::from(
+            (0..count)
+                .map(|index| installed_row(base + u32::try_from(index).unwrap(), &value))
+                .collect::<Vec<_>>(),
+        );
+        let pinned = previous.clone();
+        let pinned_first = pinned[0].clone();
+        let mut next_front = base - 1;
+        let mut saw_compaction = false;
+        for pass in 0..48usize {
+            reset_retained_rows();
+            let inserted = installed_row(next_front, &value);
+            let next = FibStatusRows::reconcile(
+                &previous,
+                std::iter::once(inserted).chain(previous.iter().cloned()),
+            );
+            previous = next;
+            next_front -= 1;
+            let copied = retained_rows();
+            assert!(
+                copied <= 1 + 2 * FIB_STATUS_PAGE_ROWS,
+                "insert pass {pass} copied {copied} rows"
+            );
+            saw_compaction |= copied > 1;
+            let pages = previous.len().div_ceil(FIB_STATUS_PAGE_ROWS);
+            assert_eq!(previous.pages.len(), pages, "insert pass {pass}");
+            for (index, page) in previous.pages.iter().enumerate() {
+                assert!(page.len > 0);
+                assert!(
+                    page.span_len <= FIB_STATUS_MAX_SPANS_PER_PAGE,
+                    "page {index} insert pass {pass} has {} spans",
+                    page.span_len
+                );
+            }
+        }
+        assert!(saw_compaction, "front insertions never compacted a page");
+        for pass in 0..48usize {
+            reset_retained_rows();
+            let next = FibStatusRows::reconcile(&previous, previous.iter().skip(1).cloned());
+            previous = next;
+            let copied = retained_rows();
+            assert!(
+                copied <= 2 * FIB_STATUS_PAGE_ROWS,
+                "remove pass {pass} copied {copied} rows"
+            );
+            let pages = previous.len().div_ceil(FIB_STATUS_PAGE_ROWS);
+            assert_eq!(previous.pages.len(), pages, "remove pass {pass}");
+            for (index, page) in previous.pages.iter().enumerate() {
+                assert!(page.len > 0);
+                assert!(
+                    page.span_len <= FIB_STATUS_MAX_SPANS_PER_PAGE,
+                    "page {index} remove pass {pass} has {} spans",
+                    page.span_len
+                );
+            }
+        }
+        assert_eq!(previous.len(), count);
+        assert_eq!(pinned.len(), count);
+        assert_eq!(pinned[0], pinned_first);
+        assert_eq!(pinned.iter().count(), count);
+    }
+
+    #[test]
+    fn reconcile_keeps_input_order_even_when_previous_disagrees() {
+        let value = installed_value(1);
+        let first = installed_row(1, &value);
+        let second = installed_row(2, &value);
+        let third = installed_row(3, &value);
+        let previous = FibStatusRows::from(vec![first.clone(), second.clone()]);
+        let next = FibStatusRows::reconcile(
+            &previous,
+            vec![second.clone(), third.clone(), first.clone()],
+        );
+        assert_eq!(next.len(), 3);
+        assert_eq!(next[0], second);
+        assert_eq!(next[1], third);
+        assert_eq!(next[2], first);
     }
 }

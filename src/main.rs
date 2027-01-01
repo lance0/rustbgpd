@@ -2935,9 +2935,9 @@ fn blackhole_status_to_proto(
     }
 }
 
-/// Publish the base read order independently of FIB reconciliation.
+/// Publish the shared FIB status rows independently of FIB reconciliation.
 async fn fib_route_snapshots(
-    mut source: tokio::sync::watch::Receiver<Arc<Vec<fib_runtime::FibRuntimeStatus>>>,
+    mut source: tokio::sync::watch::Receiver<Arc<rustbgpd_api::fib_status::FibStatusRows>>,
 ) -> Result<
     tokio::sync::watch::Receiver<rustbgpd_api::rib_service::FibRouteSnapshot>,
     tokio::task::JoinError,
@@ -2954,16 +2954,16 @@ async fn fib_route_snapshots(
 }
 
 fn project_fib_route_snapshot(
-    rows: Arc<Vec<fib_runtime::FibRuntimeStatus>>,
+    rows: Arc<rustbgpd_api::fib_status::FibStatusRows>,
 ) -> rustbgpd_api::rib_service::FibRouteSnapshot {
     rustbgpd_api::rib_service::FibRouteSnapshot::new(rows)
 }
 
 async fn refresh_fib_route_snapshots(
-    mut source: tokio::sync::watch::Receiver<Arc<Vec<fib_runtime::FibRuntimeStatus>>>,
+    mut source: tokio::sync::watch::Receiver<Arc<rustbgpd_api::fib_status::FibStatusRows>>,
     tx: tokio::sync::watch::Sender<rustbgpd_api::rib_service::FibRouteSnapshot>,
     project: impl Fn(
-        Arc<Vec<fib_runtime::FibRuntimeStatus>>,
+        Arc<rustbgpd_api::fib_status::FibStatusRows>,
     ) -> rustbgpd_api::rib_service::FibRouteSnapshot
     + Send
     + Sync
@@ -2992,7 +2992,7 @@ async fn refresh_fib_route_snapshots(
 
 /// Share a prepared FIB publication with all API listeners and event readers.
 async fn make_fib_route_snapshot(
-    source: tokio::sync::watch::Receiver<Arc<Vec<fib_runtime::FibRuntimeStatus>>>,
+    source: tokio::sync::watch::Receiver<Arc<rustbgpd_api::fib_status::FibStatusRows>>,
 ) -> Result<rustbgpd_api::rib_service::FibRouteSnapshotReader, tokio::task::JoinError> {
     fib_route_snapshots(source)
         .await
@@ -6794,7 +6794,7 @@ async fn run<T>(
     // starts a short-lived recovery-only worker if `fib-owned.json` still
     // carries an unfinished runtime table transition to drain.
     let (fib_status_tx, fib_status_rx) =
-        tokio::sync::watch::channel(Arc::new(Vec::<fib_runtime::FibRuntimeStatus>::new()));
+        tokio::sync::watch::channel(Arc::new(rustbgpd_api::fib_status::FibStatusRows::default()));
     // LAN-1014: tokio broadcast allocates its full slot array at
     // construction. With no `[[fib_tables]]`, live SIGHUP reload and FIB-table
     // CRUD still answer restart-required (any startup recovery worker only
@@ -8969,23 +8969,29 @@ mod tests {
         )
     }
 
+    fn fib_status_rows(
+        rows: Vec<fib_runtime::FibRuntimeStatus>,
+    ) -> Arc<rustbgpd_api::fib_status::FibStatusRows> {
+        Arc::new(rustbgpd_api::fib_status::FibStatusRows::from(rows))
+    }
+
     #[tokio::test]
     async fn fib_snapshot_reuses_projection_between_publications() {
-        let source = Arc::new(vec![fib_read_status(1000)]);
-        let source_ptr = source.as_ptr();
+        let source = fib_status_rows(vec![fib_read_status(1000)]);
+        let source_row = std::ptr::from_ref(&source[0]);
         let (_tx, rx) = tokio::sync::watch::channel(source);
         let provider = make_fib_route_snapshot(rx).await.unwrap();
         provider.with_snapshot(|first| {
             assert_eq!(first.len(), 1);
             assert_eq!(
-                first.as_ptr(),
-                source_ptr,
+                std::ptr::from_ref(&first[0]),
+                source_row,
                 "API snapshot copied the runtime rows"
             );
             provider.with_snapshot(|second| {
                 assert_eq!(
-                    first.as_ptr(),
-                    second.as_ptr(),
+                    std::ptr::from_ref(&first[0]),
+                    std::ptr::from_ref(&second[0]),
                     "unchanged publication was converted again"
                 );
             });
@@ -8994,7 +9000,9 @@ mod tests {
 
     #[tokio::test]
     async fn fib_snapshot_rebuild_releases_source_and_publishes_before_coalescing() {
-        let (source_tx, source_rx) = tokio::sync::watch::channel(Arc::new(Vec::new()));
+        let (source_tx, source_rx) = tokio::sync::watch::channel(Arc::new(
+            rustbgpd_api::fib_status::FibStatusRows::default(),
+        ));
         let (published_tx, mut published_rx) =
             tokio::sync::watch::channel(rustbgpd_api::rib_service::FibRouteSnapshot::default());
         let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -9012,12 +9020,12 @@ mod tests {
             },
         ));
 
-        source_tx.send_replace(Arc::new(vec![fib_read_status(1)]));
+        source_tx.send_replace(fib_status_rows(vec![fib_read_status(1)]));
         assert_eq!(started_rx.recv().await, Some(1));
         // A publication must not wait for the reader's paused index builder.
         let changes = tokio::task::spawn_blocking(move || {
-            source_tx.send_replace(Arc::new(vec![fib_read_status(2)]));
-            source_tx.send_replace(Arc::new(vec![fib_read_status(3)]));
+            source_tx.send_replace(fib_status_rows(vec![fib_read_status(2)]));
+            source_tx.send_replace(fib_status_rows(vec![fib_read_status(3)]));
             source_tx
         });
         let publication = tokio::time::timeout(std::time::Duration::from_secs(5), changes).await;
@@ -9043,8 +9051,8 @@ mod tests {
         count: u32,
         generation: u32,
         shape: &str,
-    ) -> Arc<Vec<fib_runtime::FibRuntimeStatus>> {
-        Arc::new(
+    ) -> Arc<rustbgpd_api::fib_status::FibStatusRows> {
+        fib_status_rows(
             (0..count)
                 .map(|i| {
                     let mut row = fib_read_status(1000);
@@ -9096,7 +9104,9 @@ mod tests {
         let shape =
             std::env::var("FIB_READ_RECEIPT_SHAPE").unwrap_or_else(|_| "common".to_string());
         assert!(["common", "all"].contains(&shape.as_str()));
-        let (source_tx, source_rx) = tokio::sync::watch::channel(Arc::new(Vec::new()));
+        let (source_tx, source_rx) = tokio::sync::watch::channel(Arc::new(
+            rustbgpd_api::fib_status::FibStatusRows::default(),
+        ));
         let (published_tx, mut published_rx) =
             tokio::sync::watch::channel(rustbgpd_api::rib_service::FibRouteSnapshot::default());
         let (built_tx, mut built_rx) = tokio::sync::mpsc::unbounded_channel();

@@ -1,6 +1,6 @@
 use tokio::sync::broadcast;
 
-use crate::fib_status::{FibRuntimeState, FibRuntimeStatus};
+use crate::fib_status::{FibRuntimeState, FibStatusRows};
 use crate::proto;
 use crate::rib_service::{BlackholeDiscardSnapshotFn, FibRouteSnapshotReader};
 
@@ -40,14 +40,14 @@ fn count_blackhole_statuses(rows: &[proto::BlackholeDiscard]) -> DataplaneSummar
     summary
 }
 
-pub(crate) fn count_fib_statuses(rows: &[FibRuntimeStatus]) -> DataplaneSummary {
+pub(crate) fn count_fib_statuses(rows: &FibStatusRows) -> DataplaneSummary {
     let mut summary = DataplaneSummary {
         source: "fib",
         installed: 0,
         rejected: 0,
         failed: 0,
     };
-    for row in rows {
+    for row in rows.iter() {
         match row.state {
             FibRuntimeState::Installed => summary.installed += 1,
             FibRuntimeState::Rejected => summary.rejected += 1,
@@ -64,7 +64,7 @@ pub(crate) fn count_fib_statuses(rows: &[FibRuntimeStatus]) -> DataplaneSummary 
 #[cfg(test)]
 pub(super) fn dataplane_summaries(
     blackholes: &[proto::BlackholeDiscard],
-    fib_routes: &[FibRuntimeStatus],
+    fib_routes: &FibStatusRows,
 ) -> Vec<DataplaneSummary> {
     vec![
         count_blackhole_statuses(blackholes),
@@ -179,10 +179,10 @@ mod tests {
 
     #[test]
     fn legacy_three_bucket_summary_ignores_unresolved_rows() {
-        let summary = count_fib_statuses(&[
+        let summary = count_fib_statuses(&FibStatusRows::from(vec![
             crate::test_support::fib_status(proto::FibRouteState::Installed),
             crate::test_support::fib_status(proto::FibRouteState::Unresolved),
-        ]);
+        ]));
 
         assert_eq!(summary.installed, 1);
         assert_eq!(summary.rejected, 0);
