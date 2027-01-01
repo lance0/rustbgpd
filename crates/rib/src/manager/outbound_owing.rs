@@ -2165,6 +2165,8 @@ impl RibManager {
         for family in [OwedFamily::VPNV4, OwedFamily::VPNV6] {
             let pair = family.afi_safis()[0];
             if self.owing(peer).is_some_and(|o| o.is_whole(family)) {
+                // The End-of-RIB waits for the new pages too.
+                self.restart_marker_walk(peer, pair);
                 self.loc_rib.restart_vpn_scan(peer, pair);
             } else if self.peer_sendable_families[&peer].contains(&pair) {
                 settled.push(family);

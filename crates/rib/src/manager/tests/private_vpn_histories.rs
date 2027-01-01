@@ -586,3 +586,99 @@ async fn changed_interest_restarts_only_the_clients_own_vpn_pages() {
     TEST_PAGE_ROWS.set(prior);
     assert!(reads[0] > 0 && reads == [reads[0]; 3], "{reads:?}");
 }
+
+/// A full writer refuses the End-of-RIB once all of the first VPN table is
+/// sent. New interest then starts the pages over, so the marker has to wait
+/// for them again.
+#[tokio::test]
+async fn changed_interest_takes_back_a_refused_end_of_rib() {
+    const ROWS: u32 = 16;
+    let prior = TEST_PAGE_ROWS.replace(2);
+    let mut m = manager(1);
+    m.outbound_row_credit_override = Some(2);
+    register_test_peer(&mut m, peer_v4(SOURCE), 0);
+    seed_table(&mut m, L4, 512);
+    let row = |i: u32, label| {
+        let target = 1 + u16::from(i % 2 == 1);
+        let mut row = make_vpn_rib_route_with_rts(SOURCE, 1, vec![rt(target)]);
+        row.nlri.prefix = vpn_row(i).nlri.prefix;
+        row.nlri.labels[0] = MplsLabelEntry::try_new(label, 0, true).unwrap();
+        row
+    };
+    m.handle_vpn_routes_received(
+        peer_v4(SOURCE),
+        (0..ROWS).map(|i| row(i, 100)).collect(),
+        vec![],
+    );
+    let peer = peer_v4(CLIENT);
+    let mut rx = connect(&mut m, peer, vec![VPN, L4, RTC], 64);
+    let ask = |m: &mut RibManager, target, gone| {
+        m.handle_update(RibUpdate::RtcRoutesReceived {
+            session_id: 0,
+            peer,
+            announced: vec![make_rtc_rib_route(CLIENT, target, 100)],
+            withdrawn: vec![make_rtc_rib_route(CLIENT, gone, 100).key()],
+        });
+    };
+    ask(&mut m, 1, 2);
+    m.handle_update(RibUpdate::EndOfRib {
+        peer,
+        session_id: 0,
+        afi: RTC.0,
+        safi: RTC.1,
+    });
+    let (mut table, mut ended) = (HashSet::new(), false);
+    let mut read = |ended: &mut bool| {
+        while let Ok(update) = rx.try_recv() {
+            for key in &update.vpn_withdraw {
+                assert!(!*ended && table.remove(&key.nlri_key.prefix));
+            }
+            for row in update.vpn_announce.iter() {
+                assert!(!*ended, "a row of the first table after End-of-RIB");
+                table.insert(row.nlri.prefix);
+            }
+            *ended |= update.end_of_rib.contains(&VPN);
+        }
+        table.clone()
+    };
+    // Changes during the pages keep the family owed behind its first table.
+    let refused = |m: &RibManager| m.owes(peer, VPN) && !m.owes_before_marker(peer, VPN);
+    for step in 0..400 {
+        read(&mut ended);
+        // The page takes the last slot.
+        let writer = m.outbound_peers[&peer].clone();
+        let mut full = Vec::new();
+        while writer.capacity() > 1 {
+            full.push(writer.try_reserve().unwrap());
+        }
+        assert!(!ended && m.owing_peer_step(peer), "step {step}");
+        m.settle_eor_after_pass();
+        if refused(&m) {
+            ask(&mut m, 2, 1);
+            break;
+        }
+        let changed = [2 * step % ROWS, (2 * step + 6) % ROWS].map(|i| row(i, 101 + step));
+        m.handle_vpn_routes_received(peer_v4(SOURCE), changed.into(), vec![]);
+    }
+    assert!(
+        m.loc_rib.vpn_scan_rewinds(peer, VPN).is_some(),
+        "the pages start over"
+    );
+    assert!(m.eor_pending(peer).contains(&VPN) && m.owes(peer, L4));
+    assert!(m.owes_before_marker(peer, VPN));
+    for _ in 0..1000 {
+        read(&mut ended);
+        if ended {
+            break;
+        }
+        m.resync_dirty_peers_bounded();
+    }
+    let rows = (0..ROWS).filter(|i| i % 2 == 1);
+    assert_eq!(
+        read(&mut ended),
+        rows.map(|i| vpn_row(i).nlri.prefix).collect()
+    );
+    assert!(ended);
+    assert_paced_fallbacks(&m.metrics, &[]);
+    TEST_PAGE_ROWS.set(prior);
+}

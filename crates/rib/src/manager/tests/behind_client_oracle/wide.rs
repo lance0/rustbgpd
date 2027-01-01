@@ -186,26 +186,20 @@ pub(super) fn attributes(config: &Config, peer: usize, (body, hide): Body) -> Ve
     attributes
 }
 
+/// Give a generated route VPN targets; the rest of its attributes stays.
 pub(super) fn vpn_row(
     mut row: crate::route::VpnRibRoute,
     index: u8,
     (body, hide): Body,
 ) -> crate::route::VpnRibRoute {
     if on() {
-        let mut list = vec![
-            PathAttribute::Origin(Origin::Igp),
-            PathAttribute::LocalPref([100, 100, 200, 100][usize::from(body & 3)]),
-            PathAttribute::ExtendedCommunities(vec![
+        AttrSet::edit(&mut row.attributes, |list| {
+            list.retain(|one| !matches!(one, PathAttribute::ExtendedCommunities(_)));
+            list.push(PathAttribute::ExtendedCommunities(vec![
                 rt(u16::from((index ^ hide) % 5)),
                 rt(u16::from(body >> 2 & 3)),
-            ]),
-        ];
-        match body & 0xC0 {
-            0x40 => list.push(PathAttribute::Communities(vec![0xFFFF_FF01])),
-            0xC0 => list.push(PathAttribute::Communities(vec![0xFFFF_FF02])),
-            _ => {}
-        }
-        row.attributes = AttrSet::new(list);
+            ]));
+        });
     }
     row
 }
@@ -681,6 +675,31 @@ pub(super) fn wide_history(seed: u64) -> (Config, Vec<super::Op>) {
         }
     }
     (config, list)
+}
+
+#[test]
+fn wide_vpn_routes_keep_what_the_generator_gave_them() {
+    let (mut config, _) = wide_history(0);
+    config.ibgp = true;
+    STATE.set(State {
+        on: true,
+        ..State::default()
+    });
+    // An incomplete origin, MED 10, ORIGINATOR_ID, CLUSTER_LIST.
+    let body = (0x84, 3);
+    let made = update(&config, CLIENTS, 1, Fam::Vpn, &[(1, body)], &[]);
+    let RibUpdate::VpnRoutesReceived { announced, .. } = made else {
+        unreachable!()
+    };
+    let others = |list: &[PathAttribute]| -> Vec<PathAttribute> {
+        let others = list.iter().cloned();
+        others
+            .filter(|one| !matches!(one, PathAttribute::ExtendedCommunities(_)))
+            .collect()
+    };
+    let given = attributes(&config, CLIENTS, body);
+    assert_eq!(others(&announced[0].attributes), others(&given));
+    assert_eq!(announced[0].attributes.extended_communities().len(), 2);
 }
 
 /// Compare each client's final table from a widened paged history with a fresh
