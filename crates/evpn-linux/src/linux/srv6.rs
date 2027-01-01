@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::ops::RangeInclusive;
 
 use netlink_packet_core::{
     Emitable, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
@@ -18,6 +19,7 @@ use netlink_packet_route::route::{
     RouteMessage, RoutePreference, RouteProtocol, RouteScope, RouteSeg6IpTunnel as Seg6,
     RouteSeg6LocalTunnel as Local, RouteType, Seg6Header, Seg6LocalAction as Action, Seg6Mode,
 };
+use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{
     AsyncSocket, AsyncSocketExt, SocketAddr, TokioSocket,
@@ -835,6 +837,159 @@ fn reachable_route(msg: &RouteMessage) -> bool {
     )
 }
 
+/// Every address of an IPv6 prefix.
+#[must_use]
+pub fn v6_range(prefix: Ipv6Addr, len: u8) -> RangeInclusive<Ipv6Addr> {
+    let host = u128::MAX.checked_shr(len.into()).unwrap_or(0);
+    let first = prefix.to_bits() & !host;
+    Ipv6Addr::from_bits(first)..=Ipv6Addr::from_bits(first | host)
+}
+
+/// The route Linux uses for a SID after encapsulation in a VRF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidPath {
+    /// A unicast, nondefault route in the main table.
+    Underlay,
+    /// The main table has no such route.
+    Missing,
+    /// The main table has one, but a route in the VRF table or a rule wins.
+    Vrf,
+}
+
+// The part of `range` outside `hole`.
+fn without(
+    range: &RangeInclusive<Ipv6Addr>,
+    hole: &RangeInclusive<Ipv6Addr>,
+) -> Vec<RangeInclusive<Ipv6Addr>> {
+    let (first, last) = (range.start().to_bits(), range.end().to_bits());
+    let (from, to) = (hole.start().to_bits(), hole.end().to_bits());
+    if to < first || last < from {
+        return vec![range.clone()];
+    }
+    let below = (first < from).then(|| *range.start()..=Ipv6Addr::from_bits(from - 1));
+    let above = (to < last).then(|| Ipv6Addr::from_bits(to + 1)..=*range.end());
+    below.into_iter().chain(above).collect()
+}
+
+#[derive(PartialEq, Eq)]
+enum RuleEffect {
+    /// Looks in the main table.
+    Main,
+    /// Ends the lookup with an error.
+    End,
+    /// Looks in another table, which can be that of a VRF, or jumps.
+    Other,
+}
+
+struct UnderlayRule {
+    source: RangeInclusive<Ipv6Addr>,
+    sids: RangeInclusive<Ipv6Addr>,
+    device: Option<String>,
+    effect: RuleEffect,
+}
+
+/// The IPv6 rules that Linux applies before it looks at a VRF table.
+pub struct UnderlayRules(Vec<UnderlayRule>);
+
+impl UnderlayRules {
+    // The kernel lists rules in the order in which it applies them.
+    fn read(rows: &[RuleMessage]) -> Self {
+        Self(
+            rows.iter()
+                .take_while(|row| !row.attributes.contains(&RuleAttribute::L3MDev(true)))
+                .filter_map(UnderlayRule::read)
+                .collect(),
+        )
+    }
+
+    /// The SIDs that packets from `source` in the VRF `device` never look up
+    /// in the VRF table: one rule uses the main table for them, and a later
+    /// one ends the lookup if the main table has no route. No rule before
+    /// that end may send them to another table.
+    #[must_use]
+    pub fn sids(&self, source: Ipv6Addr, device: &str) -> Vec<RangeInclusive<Ipv6Addr>> {
+        let rules: Vec<_> = self
+            .0
+            .iter()
+            .filter(|rule| {
+                rule.source.contains(&source)
+                    && rule.device.as_deref().is_none_or(|name| name == device)
+            })
+            .collect();
+        rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.effect == RuleEffect::Main)
+            .filter_map(|(index, rule)| {
+                let end = rules[index..].iter().position(|end| {
+                    end.effect == RuleEffect::End
+                        && end.sids.contains(rule.sids.start())
+                        && end.sids.contains(rule.sids.end())
+                })?;
+                let others = rules[..index + end]
+                    .iter()
+                    .filter(|other| other.effect == RuleEffect::Other);
+                Some(others.fold(vec![rule.sids.clone()], |kept, other| {
+                    kept.iter()
+                        .flat_map(|range| without(range, &other.sids))
+                        .collect()
+                }))
+            })
+            .flatten()
+            .collect()
+    }
+}
+
+impl UnderlayRule {
+    // Any selector that is not understood here may exclude a packet, so it
+    // disqualifies the rules that help. One that can lead to another table
+    // counts in any case.
+    fn read(row: &RuleMessage) -> Option<Self> {
+        let h = &row.header;
+        let inverted = h.flags.contains(RuleFlags::Invert);
+        let mut plain = h.tos == 0 && !inverted;
+        let mut table = u32::from(h.table);
+        let mut rule = Self {
+            source: v6_range(Ipv6Addr::UNSPECIFIED, h.src_len),
+            sids: v6_range(Ipv6Addr::UNSPECIFIED, h.dst_len),
+            device: None,
+            effect: match h.action {
+                RuleAction::ToTable => RuleEffect::Main,
+                RuleAction::Goto => RuleEffect::Other,
+                RuleAction::Blackhole | RuleAction::Unreachable | RuleAction::Prohibit => {
+                    RuleEffect::End
+                }
+                _ => return None,
+            },
+        };
+        for attr in &row.attributes {
+            match attr {
+                RuleAttribute::Source(IpAddr::V6(addr)) => rule.source = v6_range(*addr, h.src_len),
+                RuleAttribute::Destination(IpAddr::V6(addr)) => {
+                    rule.sids = v6_range(*addr, h.dst_len);
+                }
+                RuleAttribute::Iifname(name) => rule.device = Some(name.clone()),
+                RuleAttribute::Table(id) => table = *id,
+                RuleAttribute::Priority(_)
+                | RuleAttribute::Protocol(_)
+                | RuleAttribute::SuppressPrefixLen(u32::MAX) => (),
+                _ => plain = false,
+            }
+        }
+        if rule.effect == RuleEffect::Main && table != MAIN {
+            if table == LOCAL_TABLE {
+                return None;
+            }
+            rule.effect = RuleEffect::Other;
+        }
+        if inverted {
+            let any = v6_range(Ipv6Addr::UNSPECIFIED, 0);
+            (rule.source, rule.sids, rule.device) = (any.clone(), any, None);
+        }
+        (plain || rule.effect == RuleEffect::Other).then_some(rule)
+    }
+}
+
 const NLMSG_ERROR_TYPE: u16 = 2;
 const NLMSG_DONE_TYPE: u16 = 3;
 const GENL_ID_CTRL: u16 = 16;
@@ -1431,16 +1586,46 @@ impl Routes {
             .await
     }
 
-    /// Whether `sid` has a unicast, nondefault route in the main IPv6 table.
-    /// Uses one `FIB_MATCH` lookup; a default or unreachable route does not
-    /// count.
+    /// Where Linux sends a packet for `sid` that it encapsulated with
+    /// `source` in the VRF `vrf_ifindex`. Forwarded packets keep the VRF as
+    /// their input device, so the VRF table answers before the main table.
     ///
     /// # Errors
-    /// Kernel lookup or netlink failure (a missing route is `Ok(false)`).
-    pub async fn reachable(&mut self, sid: Ipv6Addr) -> Result<bool, Error> {
+    /// Kernel lookup or netlink failure (a missing route is `Missing`).
+    pub async fn sid_path(
+        &mut self,
+        sid: Ipv6Addr,
+        source: Ipv6Addr,
+        vrf_ifindex: u32,
+    ) -> Result<SidPath, Error> {
         if !source_candidate(sid) {
-            return Ok(false);
+            return Ok(SidPath::Missing);
         }
+        if self
+            .in_main(sid, |query| {
+                query.header.source_prefix_length = 128;
+                query.attributes.extend([
+                    Attr::Source(IpAddr::V6(source).into()),
+                    Attr::Iif(vrf_ifindex),
+                ]);
+            })
+            .await?
+        {
+            return Ok(SidPath::Underlay);
+        }
+        Ok(if self.in_main(sid, |_| ()).await? {
+            SidPath::Vrf
+        } else {
+            SidPath::Missing
+        })
+    }
+
+    // One FIB_MATCH lookup. A default or unreachable route does not count.
+    async fn in_main(
+        &mut self,
+        sid: Ipv6Addr,
+        scope: impl FnOnce(&mut RouteMessage),
+    ) -> Result<bool, Error> {
         let mut query = RouteMessage::default();
         query.header.address_family = AddressFamily::Inet6;
         query.header.destination_prefix_length = 128;
@@ -1448,6 +1633,7 @@ impl Routes {
         query
             .attributes
             .push(Attr::Destination(IpAddr::V6(sid).into()));
+        scope(&mut query);
         let deadline = Instant::now() + LOOKUP_TIMEOUT;
         match self.request.lookup_route(query, deadline).await {
             Ok(Some(row)) => Ok(reachable_route(&row)),
@@ -1462,6 +1648,31 @@ impl Routes {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Read the IPv6 rules that apply before any VRF table.
+    ///
+    /// # Errors
+    /// Incomplete dump or netlink failure.
+    pub async fn underlay_rules(&mut self) -> Result<UnderlayRules, Error> {
+        let mut query = RuleMessage::default();
+        query.header.family = AddressFamily::Inet6;
+        let mut rows = Vec::new();
+        self.request
+            .dump(
+                "IPv6 rules",
+                RouteNetlinkMessage::GetRule(query).into(),
+                |row| matches!(row, RouteNetlinkMessage::NewRule(_)),
+                Instant::now() + LOOKUP_TIMEOUT,
+                &mut rows,
+                |row, rows| {
+                    if let RouteNetlinkMessage::NewRule(rule) = row {
+                        rows.push(rule.clone());
+                    }
+                },
+            )
+            .await?;
+        Ok(UnderlayRules::read(&rows))
     }
 
     /// Require `source` to be the effective Linux `SRv6` encap source on the
@@ -2073,6 +2284,115 @@ mod tests {
             parsed.attributes.push(Attr::CacheInfo(cache));
         }
         assert_eq!(Route::read(&parsed), Some(route));
+    }
+
+    #[test]
+    fn only_plain_rules_before_the_vrf_rule_keep_a_sid_in_the_main_table() {
+        let source: Ipv6Addr = "fd00:111::1".parse().unwrap();
+        let block: Ipv6Addr = "fd00:2::".parse().unwrap();
+        let rule = |action, attributes: &[RuleAttribute]| {
+            let mut row = RuleMessage::default();
+            row.header.family = AddressFamily::Inet6;
+            row.header.action = action;
+            row.attributes = vec![
+                RuleAttribute::Table(MAIN),
+                RuleAttribute::SuppressPrefixLen(u32::MAX),
+            ];
+            row.attributes.extend_from_slice(attributes);
+            row
+        };
+        let vrf = rule(
+            RuleAction::ToTable,
+            &[RuleAttribute::Table(0), RuleAttribute::L3MDev(true)],
+        );
+        let from = |action| {
+            let mut row = rule(action, &[RuleAttribute::Source(source.into())]);
+            row.header.src_len = 128;
+            row
+        };
+        let (main, end) = (from(RuleAction::ToTable), from(RuleAction::Unreachable));
+        let to = |action, len| {
+            let mut row = rule(action, &[RuleAttribute::Destination(block.into())]);
+            row.header.dst_len = len;
+            row
+        };
+        let sids = |rows: &[&RuleMessage]| {
+            let rows: Vec<_> = rows.iter().map(|&row| row.clone()).collect();
+            UnderlayRules::read(&rows).sids(source, "red")
+        };
+        let any = v6_range(Ipv6Addr::UNSPECIFIED, 0);
+        let none: [RangeInclusive<Ipv6Addr>; 0] = [];
+
+        assert_eq!(sids(&[&main, &end, &vrf]), std::slice::from_ref(&any));
+        // Without an end, a missing underlay route leads to the VRF table.
+        for rows in [
+            [&main, &vrf, &end],
+            [&end, &main, &vrf],
+            [&vrf, &main, &end],
+        ] {
+            assert_eq!(sids(&rows), none);
+        }
+        let other = UnderlayRules::read(&[main.clone(), end.clone()]);
+        assert_eq!(other.sids(block, "red"), none);
+
+        let wide = to(RuleAction::Blackhole, 32);
+        let narrow = to(RuleAction::Prohibit, 48);
+        let to = to(RuleAction::ToTable, 32);
+        assert_eq!(sids(&[&to, &wide, &vrf]), [v6_range(block, 32)]);
+        assert_eq!(sids(&[&to, &narrow, &vrf]), none);
+
+        for (attr, wanted) in [
+            (RuleAttribute::Iifname("red".into()), vec![any]),
+            (RuleAttribute::Iifname("blue".into()), vec![]),
+            (RuleAttribute::FwMark(1), vec![]),
+            (RuleAttribute::Oifname("red".into()), vec![]),
+            (RuleAttribute::SuppressPrefixLen(0), vec![]),
+            (RuleAttribute::Table(1001), vec![]),
+        ] {
+            let row = rule(RuleAction::ToTable, &[attr]);
+            assert_eq!(sids(&[&row, &end, &vrf]), wanted, "{row:?}");
+        }
+        let mut inverted = main.clone();
+        inverted.header.flags = RuleFlags::Invert;
+        assert_eq!(sids(&[&inverted, &end, &vrf]), none);
+
+        // A rule that leads to another table first takes its SIDs away.
+        let any = v6_range(Ipv6Addr::UNSPECIFIED, 0);
+        let table = RuleAttribute::Table(1001);
+        let to_table = |attrs: &[RuleAttribute]| {
+            let mut row = rule(RuleAction::ToTable, attrs);
+            row.attributes.push(table.clone());
+            row
+        };
+        let mut rest = to_table(&[RuleAttribute::Destination(block.into())]);
+        rest.header.dst_len = 32;
+        let low = Ipv6Addr::UNSPECIFIED..="fd00:1:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap();
+        let high = "fd00:3::".parse().unwrap()..=Ipv6Addr::from_bits(u128::MAX);
+        let halves = vec![low, high];
+        let mut not_from = to_table(&[RuleAttribute::Source(source.into())]);
+        not_from.header.src_len = 128;
+        not_from.header.flags = RuleFlags::Invert;
+        let mut elsewhere = to_table(&[RuleAttribute::Source(block.into())]);
+        elsewhere.header.src_len = 128;
+        for (other, wanted) in [
+            (to_table(&[RuleAttribute::Iifname("red".into())]), vec![]),
+            (to_table(&[RuleAttribute::FwMark(1)]), vec![]),
+            (rule(RuleAction::Goto, &[RuleAttribute::Goto(950)]), vec![]),
+            (not_from, vec![]),
+            (rest, halves),
+            (
+                to_table(&[RuleAttribute::Iifname("blue".into())]),
+                vec![any.clone()],
+            ),
+            (elsewhere, vec![any.clone()]),
+        ] {
+            assert_eq!(sids(&[&other, &main, &end, &vrf]), wanted, "{other:?}");
+            assert_eq!(sids(&[&main, &other, &end, &vrf]), wanted, "{other:?}");
+            assert_eq!(
+                sids(&[&main, &end, &other, &vrf]),
+                std::slice::from_ref(&any)
+            );
+        }
     }
 
     #[test]

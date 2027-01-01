@@ -52,7 +52,12 @@ impl write::KernelIo for Timeout {
             "failed proof must not delete".into(),
         )))
     }
-    async fn reachable(&mut self, _: Ipv6Addr) -> Result<bool, DataplaneError> {
+    async fn sid_path(
+        &mut self,
+        _: Ipv6Addr,
+        _: Ipv6Addr,
+        _: u32,
+    ) -> Result<SidPath, DataplaneError> {
         self.reaches += 1;
         if self.reach_sleep {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -185,6 +190,7 @@ fn probe_table(dir: &tempfile::TempDir) -> (Timeout, Table) {
             vec![],
         );
     }
+    table.set_binding(Some((2, 3)), Some(true));
     table.probe = Some(Unbounded);
     (
         Timeout {
@@ -203,7 +209,9 @@ async fn timed_out_probes_stop_after_one_read_and_keep_the_cursor() {
     let (mut kernel, mut table) = probe_table(&dir);
     let stop = CancellationToken::new();
     let start = Instant::now();
-    table.probe_page(&mut kernel, &stop).await;
+    table
+        .probe_page(&mut kernel, "fd00:111::1".parse().unwrap(), &stop)
+        .await;
     assert!(start.elapsed() >= Duration::from_secs(5));
     assert!(start.elapsed() < Duration::from_secs(10));
     assert_eq!(kernel.reaches, 1);
@@ -215,7 +223,7 @@ async fn timed_out_probes_stop_after_one_read_and_keep_the_cursor() {
         .map(|(&sid, _)| sid)
         .collect();
     assert_eq!(rest.len(), 7);
-    assert!(rest.iter().all(|sid| table.endpoints[sid].up.is_none()));
+    assert!(rest.iter().all(|sid| table.endpoints[sid].path.is_none()));
 }
 
 #[tokio::test(start_paused = true)]
@@ -224,10 +232,13 @@ async fn probe_read_honors_cancellation_and_preserves_the_cursor() {
     let (mut kernel, mut table) = probe_table(&dir);
     let stop = CancellationToken::new();
     let start = Instant::now();
-    let ((), ()) = tokio::join!(table.probe_page(&mut kernel, &stop), async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        stop.cancel();
-    });
+    let ((), ()) = tokio::join!(
+        table.probe_page(&mut kernel, "fd00:111::1".parse().unwrap(), &stop),
+        async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            stop.cancel();
+        }
+    );
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(kernel.reaches, 1);
     assert_eq!(table.probe, Some(Unbounded));
@@ -235,6 +246,6 @@ async fn probe_read_honors_cancellation_and_preserves_the_cursor() {
         table
             .endpoints
             .values()
-            .all(|endpoint| endpoint.up.is_none())
+            .all(|endpoint| endpoint.path.is_none())
     );
 }

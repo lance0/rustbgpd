@@ -270,6 +270,10 @@ setup_pe_net() {
     ip link add red type vrf table 10
     echo 0 > /proc/sys/net/ipv6/conf/red/disable_ipv6
     ip link set red up
+    ip route add unreachable default metric 4278198272 table 10
+    ip -6 route add unreachable default metric 4278198272 table 10
+    ip -6 rule add from '"$loopback"' lookup main pref 900
+    ip -6 rule add from '"$loopback"' unreachable pref 901
     ip link add pe-r type veth peer name host-r
     echo 0 > /proc/sys/net/ipv6/conf/pe-r/disable_ipv6
     ip link set host-r netns host

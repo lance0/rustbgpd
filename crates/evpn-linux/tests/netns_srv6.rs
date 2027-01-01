@@ -5,7 +5,9 @@
 use std::net::Ipv6Addr;
 use std::process::Command;
 
-use rustbgpd_evpn_linux::linux::srv6::{Behavior, EncapState, LocalState, Mode, Route, Routes};
+use rustbgpd_evpn_linux::linux::srv6::{
+    Behavior, EncapState, LocalState, Mode, Route, Routes, SidPath, v6_range,
+};
 
 struct Namespace(String);
 
@@ -63,6 +65,15 @@ fn run(cmd: &mut Command) {
 
 #[test]
 fn srv6_vpn() {
+    in_pe("srv6_inner");
+}
+
+#[test]
+fn srv6_vpn_forwarded() {
+    in_pe("forwarded_inner");
+}
+
+fn in_pe(inner: &str) {
     if std::env::var("EVPN_LINUX_NETNS").as_deref() != Ok("1") {
         return;
     }
@@ -82,7 +93,7 @@ fn srv6_vpn() {
     run(Command::new("ip")
         .args(["netns", "exec", &pe.0])
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "srv6_inner", "--ignored", "--nocapture"])
+        .args(["--exact", inner, "--ignored", "--nocapture"])
         .env("SRV6_TEST_NS", &pe.0)
         .env("SRV6_PEER_NS", &peer.0));
 }
@@ -114,6 +125,210 @@ async fn exact(routes: &mut Routes, expected: &[Route]) {
 
 async fn encap_rows(routes: &mut Routes, table: u32) -> Vec<Route> {
     routes.encap_snapshot(table).await.unwrap().rows().collect()
+}
+
+fn ip6(verb: &str, args: &str) {
+    run(Command::new("ip")
+        .arg("-6")
+        .args(verb.split(' '))
+        .args(args.split(' ')));
+}
+
+fn ifindex(name: &str) -> u32 {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+// The kernel answer has to match what happens to a customer's packets.
+async fn forwarded(routes: &mut Routes, customer: &Namespace, path: SidPath, case: &str) {
+    let (sid, source) = ("fd00:2::1".parse().unwrap(), "fd00:20::1".parse().unwrap());
+    assert_eq!(
+        routes.sid_path(sid, source, ifindex("red")).await.unwrap(),
+        path,
+        "{case}"
+    );
+    // Each CPU keeps the path that an installed route used before, also after
+    // a change in the VRF table. Any change of the rules ends that.
+    ip6("rule add", "lookup main pref 32000");
+    ip6("rule del", "lookup main pref 32000");
+    for dst in ["10.2.1.1", "fd10:2::1"] {
+        let out = Command::new("ip")
+            .args([
+                "netns",
+                "exec",
+                &customer.0,
+                "ping",
+                "-n",
+                "-c1",
+                "-W1",
+                dst,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            path == SidPath::Underlay,
+            "{case}: {dst}: {out:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "invoked by srv6_vpn_forwarded inside its private namespace"]
+async fn forwarded_inner() {
+    let peer: Ipv6Addr = "fd00:2::1".parse().unwrap();
+    let source: Ipv6Addr = "fd00:20::1".parse().unwrap();
+    let eth = ifindex("uplink");
+    let mut routes = Routes::connect().unwrap();
+    let encap = |prefix: &str, len| {
+        let prefix = prefix.parse().unwrap();
+        Route::encap(prefix, len, 1001, peer, Mode::EncapRed, eth, 42760)
+    };
+    for route in [
+        Route::local(
+            "fd00:1::1".parse().unwrap(),
+            Behavior::Dt46,
+            1001,
+            eth,
+            42760,
+        ),
+        encap("10.2.1.0", 24),
+        encap("fd10:2::", 64),
+    ] {
+        routes.add(&route).await.unwrap();
+    }
+    let customer = Namespace::new(3);
+    run(Command::new("ip").args(["link", "set", "ce", "netns", &customer.0]));
+    run(Command::new("ip").args([
+        "netns",
+        "exec",
+        &customer.0,
+        "sh",
+        "-ec",
+        "ip link set lo up
+         ip link set ce up
+         ip addr add 10.1.1.2/24 dev ce
+         ip -6 addr add fd10:1::2/64 dev ce nodad
+         ip route add default via 10.1.1.1
+         ip -6 route add default via fd10:1::1",
+    ]));
+    let unreachable = "table 1001 unreachable default metric 4278198272";
+    forwarded(&mut routes, &customer, SidPath::Vrf, "unreachable default").await;
+    ip6("route del", unreachable);
+    forwarded(&mut routes, &customer, SidPath::Underlay, "no default").await;
+    for route in [
+        "table 1001 default via fd10:1::2 dev cust",
+        "table 1001 fd00::/16 via fd10:1::2 dev cust",
+        // Another writer's route for exactly this SID.
+        "table 1001 blackhole fd00:2::1/128 proto static metric 42760",
+    ] {
+        ip6("route add", route);
+        forwarded(&mut routes, &customer, SidPath::Vrf, route).await;
+        ip6("route del", route);
+        forwarded(&mut routes, &customer, SidPath::Underlay, "route removed").await;
+    }
+    // Linux skips a route whose link is down only if it is told to. Then the
+    // live route behind it counts, in either table. Otherwise packets are lost.
+    let skip = |on: u8| {
+        for dev in ["all", "alt"] {
+            let path = format!("/mnt/sys/net/ipv6/conf/{dev}/ignore_routes_with_linkdown");
+            std::fs::write(path, on.to_string()).unwrap();
+        }
+    };
+    run(Command::new("sh").args([
+        "-ec",
+        "mount -t proc -o nosuid,nodev,noexec proc /mnt
+         ip link add alt type veth peer name altpeer
+         ip link set alt up
+         ip link set altpeer up
+         ip -6 addr add fd30::1/64 dev alt nodad
+         ip link set altpeer down",
+    ]));
+    for (route, used) in [
+        (
+            "fd00:2::1/128 via fd30::2 dev alt metric 10",
+            SidPath::Missing,
+        ),
+        (
+            "table 1001 fd00:2::/48 via fd30::2 dev alt metric 10",
+            SidPath::Vrf,
+        ),
+    ] {
+        ip6("route add", &format!("{route} onlink"));
+        skip(1);
+        forwarded(&mut routes, &customer, SidPath::Underlay, route).await;
+        skip(0);
+        forwarded(&mut routes, &customer, used, route).await;
+        ip6("route del", route);
+    }
+    // An address of the router in the VRF has a local row there at metric 0.
+    // It hides a SID only if it is that SID.
+    for (address, path) in [
+        ("fd00:2::2/128", SidPath::Underlay),
+        ("fd00:2::1/128", SidPath::Vrf),
+    ] {
+        ip6("addr add", &format!("{address} dev cust nodad"));
+        forwarded(&mut routes, &customer, path, address).await;
+        ip6("addr del", &format!("{address} dev cust"));
+    }
+    // This import hides its own SID.
+    let default = encap("::", 0);
+    routes.add(&default).await.unwrap();
+    let red = ifindex("red");
+    assert_eq!(
+        routes.sid_path(peer, source, red).await.unwrap(),
+        SidPath::Vrf
+    );
+    let any = v6_range("::".parse().unwrap(), 0);
+    let none: [std::ops::RangeInclusive<Ipv6Addr>; 0] = [];
+    for (select, sids) in [
+        ("from fd00:20::1", any.clone()),
+        ("from fd00:20::1 iif red", any),
+        ("to fd00:2::/32", v6_range(peer, 32)),
+    ] {
+        let (main, end) = (
+            format!("{select} lookup main pref 900"),
+            format!("{select} unreachable pref 901"),
+        );
+        ip6("rule add", &main);
+        assert_eq!(kept_in_main(&mut routes).await, none, "{main}");
+        ip6("rule add", &end);
+        assert_eq!(kept_in_main(&mut routes).await, [sids], "{select}");
+        forwarded(&mut routes, &customer, SidPath::Underlay, select).await;
+        // The underlay route goes away before its import does.
+        ip6("route del", "fd00:2::/32 via fd00:20::2 dev uplink");
+        assert_eq!(
+            routes.sid_path(peer, source, red).await.unwrap(),
+            SidPath::Missing
+        );
+        ip6("route add", "fd00:2::/32 via fd00:20::2 dev uplink");
+        // A rule of the operator that leads to the VRF table first.
+        ip6("rule add", "iif red lookup 1001 pref 800");
+        assert_eq!(kept_in_main(&mut routes).await, none, "{select}");
+        assert_eq!(
+            routes.sid_path(peer, source, red).await.unwrap(),
+            SidPath::Vrf
+        );
+        ip6("rule del", "iif red lookup 1001 pref 800");
+        ip6("rule del", &main);
+        ip6("rule del", &end);
+    }
+    // Behind the VRF rule they change nothing.
+    ip6("rule add", "from fd00:20::1 lookup main pref 1001");
+    ip6("rule add", "from fd00:20::1 unreachable pref 1002");
+    assert_eq!(kept_in_main(&mut routes).await, none);
+    assert_eq!(
+        routes.sid_path(peer, source, red).await.unwrap(),
+        SidPath::Vrf
+    );
+}
+
+async fn kept_in_main(routes: &mut Routes) -> Vec<std::ops::RangeInclusive<Ipv6Addr>> {
+    let rules = routes.underlay_rules().await.unwrap();
+    rules.sids("fd00:20::1".parse().unwrap(), "red")
 }
 
 #[tokio::test]
@@ -813,88 +1028,43 @@ async fn srv6_inner() {
     }
     ip("nexthop del id 5");
 
-    // Reachability: main-table unicast nondefault only.
-    let peer_sid: Ipv6Addr = "fd00:2::1".parse().unwrap();
-    assert!(routes.reachable(peer_sid).await.unwrap());
-    assert!(!routes.reachable("fd99::1".parse().unwrap()).await.unwrap());
-    run(Command::new("ip").args([
-        "-6",
-        "route",
-        "add",
-        "default",
-        "via",
-        "fd00:20::2",
-        "dev",
-        "uplink",
-        "metric",
-        "999",
-    ]));
-    assert!(!routes.reachable("fd99::1".parse().unwrap()).await.unwrap());
-    run(Command::new("ip").args([
-        "-6",
-        "route",
-        "del",
-        "default",
-        "via",
-        "fd00:20::2",
-        "dev",
-        "uplink",
-        "metric",
-        "999",
-    ]));
-    run(Command::new("ip").args(["-6", "route", "add", "unreachable", "fd99:1::/64"]));
-    assert!(
-        !routes
-            .reachable("fd99:1::1".parse().unwrap())
-            .await
-            .unwrap()
-    );
-    run(Command::new("ip").args(["-6", "route", "del", "unreachable", "fd99:1::/64"]));
-    run(Command::new("ip").args(["-6", "route", "add", "blackhole", "fd99:2::/64"]));
-    assert!(
-        !routes
-            .reachable("fd99:2::1".parse().unwrap())
-            .await
-            .unwrap()
-    );
-    run(Command::new("ip").args(["-6", "route", "del", "blackhole", "fd99:2::/64"]));
-    run(Command::new("ip").args([
-        "-6",
-        "route",
-        "add",
-        "table",
-        "1001",
-        "fd99:3::/64",
-        "dev",
-        "cust",
-    ]));
-    assert!(
-        !routes
-            .reachable("fd99:3::1".parse().unwrap())
-            .await
-            .unwrap()
-    );
-    run(Command::new("ip").args([
-        "-6",
-        "route",
-        "del",
-        "table",
-        "1001",
-        "fd99:3::/64",
-        "dev",
-        "cust",
-    ]));
-    run(Command::new("ip").args(["-6", "route", "add", "local", "fd99:4::1/128", "dev", "lo"]));
-    assert!(
-        !routes
-            .reachable("fd99:4::1".parse().unwrap())
-            .await
-            .unwrap()
-    );
-    run(Command::new("ip").args(["-6", "route", "del", "local", "fd99:4::1/128", "dev", "lo"]));
+    // SID path: main-table unicast nondefault only. The VRF has an
+    // unreachable default, so a SID with such a route is still hidden.
+    let source: Ipv6Addr = "fd00:20::1".parse().unwrap();
+    for (route, sid, path) in [
+        ("", "fd00:2::1", SidPath::Vrf),
+        ("", "fd99::1", SidPath::Missing),
+        (
+            "default via fd00:20::2 dev uplink metric 999",
+            "fd99::1",
+            SidPath::Missing,
+        ),
+        ("unreachable fd99:1::/64", "fd99:1::1", SidPath::Missing),
+        ("blackhole fd99:2::/64", "fd99:2::1", SidPath::Missing),
+        (
+            "fd99:3::/64 dev cust table 1001",
+            "fd99:3::1",
+            SidPath::Missing,
+        ),
+        ("local fd99:4::1/128 dev lo", "fd99:4::1", SidPath::Missing),
+    ] {
+        if !route.is_empty() {
+            ip6("route add", route);
+        }
+        assert_eq!(
+            routes
+                .sid_path(sid.parse().unwrap(), source, vrf_ifindex)
+                .await
+                .unwrap(),
+            path,
+            "{route} {sid}"
+        );
+        if !route.is_empty() {
+            ip6("route del", route);
+        }
+    }
 
     // Source: explicit namespace tunsrc or unique default source on underlay.
-    let source: Ipv6Addr = "fd00:20::1".parse().unwrap();
     run(Command::new("ip").args(["sr", "tunsrc", "set", "::"]));
     routes.check_source(source, eth).await.unwrap();
     assert!(

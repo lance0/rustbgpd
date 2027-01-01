@@ -32,7 +32,8 @@
 #                       # reload-change-rt, reload-change-import-rt,
 #                       # reload-change-import-toggle, reload-change-rd,
 #                       # reload-rejected, reload-first-last,
-#                       # reload-offline-leftover, reload-lost-device
+#                       # reload-offline-leftover, reload-lost-device, or
+#                       # sid-path (VRF routes that hide a remote SID)
 #
 # Default images are pinned by digest or by name on the lab host. The script is
 # self-contained for CI: it mounts the two freshly built binaries read-only,
@@ -44,6 +45,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=tests/interop/scripts/srv6-probes.sh
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/srv6-probes.sh"
+# shellcheck source=tests/interop/scripts/srv6-sid-path.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/srv6-sid-path.sh"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 BIN_DIR="${BIN_DIR:-$REPO_ROOT/target/debug}"
 RUSTBGPD_BIN="${RUSTBGPD_BIN:-$BIN_DIR/rustbgpd}"
@@ -361,6 +365,14 @@ setup_rb_net() {
     ip netns exec blue-host ip -6 addr add fd10:10::2/64 dev host-b nodad
     ip netns exec blue-host ip route add default via 10.10.10.253 dev host-b
     ip netns exec blue-host ip -6 route add default via fd10:10::253 dev host-b
+    # As in the how-to guide: customers stay out of the main table, and
+    # tunnel packets from this router stay out of the VRF tables.
+    ip route add '"$VRF_UNREACHABLE"' table 10
+    ip route add '"$VRF_UNREACHABLE"' table 11
+    ip -6 route add '"$VRF_UNREACHABLE"' table 10
+    ip -6 route add '"$VRF_UNREACHABLE"' table 11
+    ip -6 rule add from '"$RB_LOOP"' lookup main pref 900
+    ip -6 rule add from '"$RB_LOOP"' unreachable pref 901
     echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true
   '
 }
@@ -682,11 +694,13 @@ frr_vpn_absent() { # family rd prefix
       '((.routes.routeDistinguishers[$rd] // {})[$p] // []) | length == 0' >/dev/null 2>&1
 }
 
+# One line per route. After quick session restarts FRR can install a single
+# next hop as a next-hop group, which ip prints below the route.
 frr_route_lines() { # family table
   if [ "$1" = v4 ]; then
-    timeout 10 docker exec "$FRR" ip route show table "$2" 2>/dev/null
+    timeout 10 docker exec "$FRR" ip -o route show table "$2" 2>/dev/null
   else
-    timeout 10 docker exec "$FRR" ip -6 route show table "$2" 2>/dev/null
+    timeout 10 docker exec "$FRR" ip -o -6 route show table "$2" 2>/dev/null
   fi
 }
 
@@ -697,6 +711,7 @@ frr_route_ok() { # family table dest sid
   [ "$(printf '%s\n' "$line" | grep -c '[^[:space:]]')" -eq 1 ] || return 1
   printf '%s\n' "$line" | grep -qF "encap seg6 mode encap.red" || return 1
   printf '%s\n' "$line" | grep -qF "$4" || return 1
+  [ "$(grep -oF 'segs ' <<<"$line" | wc -l)" -eq 1 ] || return 1
   printf '%s\n' "$line" | grep -qF "proto bgp" || return 1
 }
 
@@ -2156,6 +2171,9 @@ run_non_full_mode() {
     reload-offline-leftover)
       reload_case_offline_leftover
       ;;
+    sid-path)
+      sid_path_phase
+      ;;
     *) fail "unknown LAB_MODE: $LAB_MODE" ;;
   esac
   print_summary
@@ -2322,7 +2340,7 @@ main() {
   : >"$ARTIFACT_DIR/rustbgpd.log"
 
   case "$LAB_MODE" in
-    full|reload|reload-api|reload-pending|reload-remove-add|reload-change|reload-change-rt|reload-change-import-rt|reload-change-import-toggle|reload-change-rd|reload-rejected|reload-first-last|reload-offline-leftover|reload-lost-device) ;;
+    full|reload|reload-api|reload-pending|reload-remove-add|reload-change|reload-change-rt|reload-change-import-rt|reload-change-import-toggle|reload-change-rd|reload-rejected|reload-first-last|reload-offline-leftover|reload-lost-device|sid-path) ;;
     *) printf 'FAIL: unknown LAB_MODE: %s\n' "$LAB_MODE" >&2; exit 2 ;;
   esac
 
@@ -2677,6 +2695,8 @@ main() {
   pass "SIGKILL restart: surviving SIDs and imports adopted, 100 pps loss measured"
 
   shadowed_import_replace encap.red
+
+  sid_path_phase
 
   # 9. SIGHUP live reload: remove, add and change blue while 100 pps red
   #    IPv4/IPv6 traffic runs, then rejected candidate, first/last feature and

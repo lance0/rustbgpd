@@ -1,4 +1,4 @@
-reviewed: dd25522d9abef274
+reviewed: e97f5109a20eb14e
 src/srv6_edge.rs Owner::serve daead02ca8e6c30a
 src/srv6_edge.rs Owner::activate 3bc8d9750097b080
 src/srv6_edge.rs planned_stop d5022a95d053f466
@@ -14,20 +14,20 @@ src/srv6_edge/live.rs Active::probe bc613a3114086b90
 src/srv6_edge/live.rs retained_tables 1733db3423106637
 src/srv6_edge/live.rs hand_off_conflicts eda74d860a91f81f
 src/srv6_edge/imports/mod.rs Imports::reconfigure_with 70e8e4f636ec12a3
-src/srv6_edge/imports/mod.rs Imports::tick 0b0113c42b5a4c87
-src/srv6_edge/imports/mod.rs Imports::advance c4375e54a0b70b30
+src/srv6_edge/imports/mod.rs Imports::tick a58611d052e5c5b4
+src/srv6_edge/imports/mod.rs Imports::advance 268bf71df8439c9a
 src/srv6_edge/imports/mod.rs drain_table 30090465be684f9b
 src/srv6_edge/imports/mod.rs drain_with fd47cb21777ce1a9
 src/srv6_edge/imports/mod.rs Table::adopt 2c502411afb53d72
-src/srv6_edge/imports/mod.rs Table::select 14bc9a10a444dce2
+src/srv6_edge/imports/mod.rs Table::select fade20c533a676f1
 src/srv6_edge/imports/mod.rs Table::set_binding 940020d065f3f33f
 src/srv6_edge/imports/mod.rs Table::queue_page 75e1cacd3a3d6acf
 src/srv6_edge/imports/mod.rs Table::audit 2105862e87d72fa9
 src/srv6_edge/imports/mod.rs next_page 2b86f2c46eeb0786
 src/srv6_edge/imports/mod.rs Table::schedule_retry 82be474ba12c1239
 src/srv6_edge/imports/mod.rs Table::promote_retries 996ce66e3a5cf8dc
-src/srv6_edge/imports/write.rs Table::desired b4414580ba51f13a
-src/srv6_edge/imports/write.rs Table::flush 568b0ba6acec8f0c
+src/srv6_edge/imports/write.rs Table::desired 570ad2632e868179
+src/srv6_edge/imports/write.rs Table::flush bdd27f360639219b
 src/srv6_edge/imports/write.rs Table::write_page d1f9c7832d9f4964
 src/srv6_edge/imports/write.rs matches_row e2d004354ae53738
 src/srv6_edge/imports/write.rs update 87228724a9796865
@@ -79,4 +79,4 @@ src/srv6_edge/receipt/orphans.rs Orphans::available a899cd16955bcebd
 src/srv6_edge/receipt/orphans.rs Orphans::prune 324f9d88184ba980
 src/srv6_edge/live.rs Active::reconfigure_imports fc9f80973e9360a8
 src/srv6_edge.rs Vrf::withdraw_all_until e09adb88d46de9d7
-src/srv6_edge/imports/mod.rs Table::probe_page 944d7ddccc709599
+src/srv6_edge/imports/mod.rs Table::probe_page 71cbf7aec3c784e7

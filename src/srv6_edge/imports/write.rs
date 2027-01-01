@@ -6,7 +6,7 @@ use super::super::receipt::Receipts;
 use super::{Installed, PAGE, READ_BUDGET, RetryState, SID_METRIC, Table, Vrf, adjust, local};
 use rustbgpd_evpn_linux::{
     DataplaneError,
-    linux::srv6::{EncapSnapshot, EncapState, Route},
+    linux::srv6::{EncapSnapshot, EncapState, Route, SidPath, v6_range},
 };
 use rustbgpd_wire::VpnPrefix;
 use std::net::Ipv6Addr;
@@ -24,11 +24,17 @@ pub(super) trait KernelIo {
         new: &Route,
     ) -> Result<(), DataplaneError>;
     async fn encap_delete_confirmed(&mut self, route: &Route) -> Result<(), DataplaneError>;
-    async fn reachable(&mut self, sid: Ipv6Addr) -> Result<bool, DataplaneError>;
+    async fn sid_path(
+        &mut self,
+        sid: Ipv6Addr,
+        source: Ipv6Addr,
+        vrf_index: u32,
+    ) -> Result<SidPath, DataplaneError>;
 }
 
 const KERNEL: &str = "kernel_error";
 const RECEIPT: &str = "receipt_unavailable";
+const HIDDEN: &str = "sid_hidden_by_vrf";
 
 struct Change {
     prefix: VpnPrefix,
@@ -38,6 +44,34 @@ struct Change {
 }
 
 impl Table {
+    // Whether an IPv6 import would answer the lookup of a SID used in this
+    // VRF, its own included. Decide this before the add: a lookup shows it
+    // only afterwards, and the import would come and go. A SID without an
+    // underlay route is not in use, or a bad route could push out a good one.
+    fn hides_a_sid(&self, p: VpnPrefix, own: Ipv6Addr) -> Option<bool> {
+        let VpnPrefix::V6 { addr, len } = p else {
+            return Some(false);
+        };
+        let covers = v6_range(addr, len);
+        let rules = self.underlay.as_ref();
+        let exposed = |sid| rules.map(|rules| !rules.iter().any(|range| range.contains(sid)));
+        let mut hides = Some(false);
+        if covers.contains(&own) {
+            hides = exposed(&own);
+        }
+        for (sid, endpoint) in self.endpoints.range(covers) {
+            if hides == Some(true) {
+                break;
+            }
+            match (endpoint.path, exposed(sid)) {
+                (Some(SidPath::Missing), _) | (_, Some(false)) => (),
+                (None, _) | (_, None) => hides = None,
+                (Some(_), Some(true)) => hides = Some(true),
+            }
+        }
+        hides
+    }
+
     pub(super) fn desired(
         &self,
         vrf: &Vrf,
@@ -58,11 +92,14 @@ impl Table {
                 let Some(installed) = entry.installed else {
                     return Ok(None);
                 };
-                let Route::Encap { ifindex, .. } = installed.row else {
+                let Route::Encap { ifindex, sid, .. } = installed.row else {
                     unreachable!()
                 };
                 if ifindex != dev || installed.vrf_index != vrf_index {
                     return Ok(None);
+                }
+                if self.hides_a_sid(p, sid) == Some(true) {
+                    return Err(HIDDEN);
                 }
                 return Ok(Some((installed.row, installed.vrf_index)));
             }
@@ -71,9 +108,13 @@ impl Table {
         let Some((dev, vrf_index)) = self.binding else {
             return Err("vrf_unavailable");
         };
-        let up = self.endpoints[&sid].up;
-        if up == Some(false) {
-            return Err("sid_unreachable");
+        let path = self.endpoints[&sid].path;
+        let hides = self.hides_a_sid(p, sid);
+        match path {
+            Some(SidPath::Missing) => return Err("sid_unreachable"),
+            Some(SidPath::Vrf) => return Err(HIDDEN),
+            _ if hides == Some(true) => return Err(HIDDEN),
+            _ => (),
         }
         let addr = match p {
             VpnPrefix::V4 { addr, .. } => addr.into(),
@@ -89,7 +130,7 @@ impl Table {
         if !self.source_ok.unwrap_or(installed) {
             return Err("source_unavailable");
         }
-        if up.is_none() && !installed {
+        if (path.is_none() || hides.is_none()) && !installed {
             return Err("sid_check_pending");
         }
         Ok(Some(want))
@@ -129,6 +170,10 @@ impl Table {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one page keeps its lookups, receipts and writes in one ordered pass"
+    )]
     pub(super) async fn flush(
         &mut self,
         kernel: &mut impl KernelIo,
@@ -139,6 +184,7 @@ impl Table {
         let mut changes = Vec::new();
         let mut snapshot = None;
         let mut released = false;
+        let mut looked_up = Vec::new();
         let mut writable = match &self.book {
             Some(book) => book.verify(kernel.receipts()),
             None => Ok(()),
@@ -163,23 +209,26 @@ impl Table {
             }
             let entry = &self.entries[&prefix];
             let old = entry.installed;
-            if vrf.is_some()
+            if let Some(vrf) = vrf
                 && !stop.is_some_and(CancellationToken::is_cancelled)
+                && let Some((_, vrf_index)) = self.binding
                 && let Some(sid) = entry.sid
                 && let Some(endpoint) = self.endpoints.get_mut(&sid)
-                && endpoint.up.is_none()
+                && endpoint.path.is_none()
                 && !endpoint.failed
             {
                 if Instant::now() >= deadline {
                     self.pending.insert(prefix);
                     break;
                 }
-                let Some(up) = read_until_stop(stop, kernel.reachable(sid)).await else {
+                let read = kernel.sid_path(sid, vrf.next_hop, vrf_index);
+                let Some(path) = read_until_stop(stop, read).await else {
                     self.pending.insert(prefix);
                     break;
                 };
-                endpoint.up = up.ok();
-                endpoint.failed = endpoint.up.is_none();
+                endpoint.path = path.ok();
+                endpoint.failed = endpoint.path.is_none();
+                looked_up.push(sid);
             }
             let desired = vrf.map_or(Ok(None), |vrf| self.desired(vrf, prefix));
             let waiting = desired.as_ref().err().copied();
@@ -229,6 +278,10 @@ impl Table {
             self.sync();
         }
         self.write_page(kernel, changes, snapshot, stop).await;
+        // Not earlier: this page may hold an unwritten change for one of them.
+        for sid in looked_up {
+            self.requeue_covering(sid);
+        }
     }
 
     // Before a change, settle an unanswered write and prove the installed row
