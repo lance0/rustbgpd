@@ -2764,9 +2764,11 @@ message PolicyDatasetStatus {
 
 message TestPolicyResponse {
   // False when the source failed to parse; diagnostics carries the rendered
-  // parse report and the route counts are all zero. Policy selection, dataset
-  // binding, semantic compile, or attachment errors return INVALID_ARGUMENT
-  // instead.
+  // parse report and the route counts are all zero. When compiled is true,
+  // diagnostics is empty unless a dry-run context note applies (for example, a
+  // target neighbor whose remote AS is not known yet). Policy selection,
+  // dataset binding, semantic compile, or attachment errors return
+  // INVALID_ARGUMENT instead.
   bool compiled = 1;
   string diagnostics = 2;
   uint64 routes_evaluated = 3;
