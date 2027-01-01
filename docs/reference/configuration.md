@@ -6614,6 +6614,12 @@ later on the same connection; reconnect the collector for a complete table. Afte
 a graceful restart of the neighbor, its own End-of-RIB for the family completes
 the table.
 
+A family also has no End-of-RIB if the daemon cannot rebuild one of its routes
+within 65,535 bytes. That route is left out of the table, the daemon logs a
+warning, and `bmp_source_drops_total{reason="encode_error"}` increments. It can
+happen with a neighbor without 4-octet AS numbers that sends UPDATEs close to
+that size. The live UPDATE is mirrored as received.
+
 The table has every route given to import policy. Routes that the daemon drops
 before that are missing, even though their live UPDATEs are mirrored: an AS path
 loop, a failed first-AS, next-hop or role (OTC) check, or a malformed UPDATE that

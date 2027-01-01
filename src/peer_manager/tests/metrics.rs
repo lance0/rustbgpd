@@ -2182,6 +2182,7 @@ async fn bmp_peer_source_drops_seeded_only_when_bmp_configured() {
         "channel_closed",
         "state_query_timeout",
         "no_stats_available",
+        "encode_error",
     ];
     let rib_reasons = [
         "batch_over_limit",

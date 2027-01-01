@@ -460,6 +460,9 @@ pub struct BmpPostDumpCursor {
     pub after: Option<BmpPostDumpKey>,
     /// Next response emits the family End-of-RIB before advancing.
     pub emit_eor: bool,
+    /// A row of the current family could not be sent, so the family gets no
+    /// End-of-RIB. Pre-policy tables only.
+    pub incomplete: bool,
     /// Collected VPN key page not yet emitted; `None` before the first VPN pass.
     pub vpn_page: Option<BmpVpnKeyPage<BmpPostDumpKey>>,
 }
