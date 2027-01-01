@@ -4510,6 +4510,7 @@ impl RibManager {
             .as_ref()
             .is_some_and(super::RtcMembership::is_empty);
         let skip_private = no_interest || self.start_private_vpn_tables(peer);
+        let paged_labeled = self.start_private_labeled_tables(peer);
         // RFC 5291 §6 initial-advertisement gate: suppress route advertisement
         // for families still awaiting the peer's first ROUTE-REFRESH. For a
         // non-GR peer the EoR is still emitted (an honest "empty table so
@@ -5195,14 +5196,14 @@ impl RibManager {
         // table has converged must still receive it before EoR. Mirrors the
         // VPN staging block. For an Add-Path-send peer the staged top-N
         // draws from every Adj-RIB-In identity, not just the Loc-RIB bests.
-        let mut all_labeled_keys: HashSet<rustbgpd_wire::Prefix> =
-            sends(|safi| safi == Safi::LabeledUnicast)
-                .then(|| self.loc_rib.iter_labeled())
-                .into_iter()
-                .flatten()
-                .inspect(|_| checkpoint_at("initial_inventory"))
-                .map(|route| route.nlri.key())
-                .collect();
+        let mut all_labeled_keys: HashSet<rustbgpd_wire::Prefix> = (!paged_labeled
+            && sends(|safi| safi == Safi::LabeledUnicast))
+        .then(|| self.loc_rib.iter_labeled())
+        .into_iter()
+        .flatten()
+        .inspect(|_| checkpoint_at("initial_inventory"))
+        .map(|route| route.nlri.key())
+        .collect();
         let labeled_v4_add_path =
             self.add_path_send_max_for_family(peer, (Afi::Ipv4, Safi::LabeledUnicast)) > 0;
         let labeled_v6_add_path =

@@ -6,6 +6,9 @@ use crate::loc_rib::{REGISTRATION_PAGE_SIZE, REGISTRATION_VISITS, TEST_PAGE_ROWS
 const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const VPN: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
+const VPN6: (Afi, Safi) = (Afi::Ipv6, Safi::MplsVpn);
+const L4: (Afi, Safi) = (Afi::Ipv4, Safi::LabeledUnicast);
+const L6: (Afi, Safi) = (Afi::Ipv6, Safi::LabeledUnicast);
 const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
 const RTC: (Afi, Safi) = (Afi::Ipv4, Safi::RtConstrain);
 
@@ -46,10 +49,26 @@ fn vpn_row(i: u32) -> VpnRibRoute {
     route
 }
 
+fn labeled_row(family: (Afi, Safi), i: u32) -> crate::route::LabeledRibRoute {
+    let mut route = make_labeled_rib_route(SOURCE, 0, 100, 100);
+    route.nlri.prefix = if family == L6 {
+        route.next_hop = IpAddr::V6("2001:db8::1".parse().unwrap());
+        Prefix::V6(Ipv6Prefix::new(
+            ((0x2001_0db8_u128 << 96) | u128::from(i)).into(),
+            128,
+        ))
+    } else {
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0b00_0000 + i), 32))
+    };
+    route
+}
+
 fn seed_table(m: &mut RibManager, family: (Afi, Safi), rows: u32) {
     for i in 0..rows {
         if family == VPN {
             m.loc_rib.insert_vpn(vpn_row(i));
+        } else if family.1 == Safi::LabeledUnicast {
+            m.loc_rib.insert_labeled(labeled_row(family, i));
         } else {
             let route = make_evpn_imet(SOURCE, i);
             m.loc_rib
@@ -61,7 +80,7 @@ fn seed_table(m: &mut RibManager, family: (Afi, Safi), rows: u32) {
 #[tokio::test]
 async fn private_tables_read_one_bucket_page_per_step() {
     let full = std::env::var_os("VPN_WORK_FULL").is_some();
-    for family in [VPN, EVPN] {
+    for family in [VPN, EVPN, L4, L6] {
         for (rows, clients) in if full {
             vec![(16_000, 8), (16_000, 32), (64_000, 8), (64_000, 32)]
         } else {
@@ -90,7 +109,9 @@ async fn private_tables_read_one_bucket_page_per_step() {
                     while let Ok(update) = rx.try_recv() {
                         let update = delivered(update);
                         assert_eq!(markers, 0);
-                        received += update.vpn_announce.len() + update.evpn_announce.len();
+                        received += update.vpn_announce.len()
+                            + update.evpn_announce.len()
+                            + update.labeled_announce.len();
                         markers += usize::from(update.end_of_rib.contains(&family));
                     }
                     if !m.owes(*peer, family) {
@@ -107,6 +128,25 @@ async fn private_tables_read_one_bucket_page_per_step() {
 }
 
 fn change(m: &mut RibManager, n: u8, value: Option<u32>) {
+    let mut vpn6 =
+        make_vpn6_rib_route_with_rts(SOURCE, u16::from(n), vec![rt(1 + u16::from(n % 2))]);
+    vpn6.next_hop = IpAddr::V6("2001:db8::1".parse().unwrap());
+    let mut labeled = [L4, L6].map(|family| labeled_row(family, u32::from(n)));
+    if let Some(label) = value {
+        vpn6.nlri.labels[0] = MplsLabelEntry::try_new(label, 0, true).unwrap();
+        for row in &mut labeled {
+            row.nlri.labels[0] = vpn6.nlri.labels[0];
+        }
+        m.handle_labeled_routes_received(peer_v4(SOURCE), labeled.into(), vec![]);
+        m.handle_vpn_routes_received(peer_v4(SOURCE), vec![vpn6], vec![]);
+    } else {
+        m.handle_labeled_routes_received(
+            peer_v4(SOURCE),
+            vec![],
+            labeled.map(|row| row.key()).into(),
+        );
+        m.handle_vpn_routes_received(peer_v4(SOURCE), vec![], vec![vpn6.key()]);
+    }
     let mut route = make_vpn_rib_route_with_rts(SOURCE, n, vec![rt(1 + u16::from(n % 2))]);
     let mut evpn = make_evpn_imet(SOURCE, u32::from(n));
     let mut update = test_routes_received(peer_v4(SOURCE), vec![]);
@@ -133,21 +173,36 @@ fn change(m: &mut RibManager, n: u8, value: Option<u32>) {
 
 #[derive(Default, Debug, PartialEq)]
 struct Wire {
+    labeled: HashMap<
+        crate::route::LabeledRibRouteKey,
+        (rustbgpd_wire::LabeledNlri, IpAddr, Arc<AttrSet>),
+    >,
     vpn: HashMap<crate::route::VpnRibRouteKey, (VpnNlri, IpAddr, Arc<AttrSet>)>,
     evpn: HashMap<rustbgpd_wire::EvpnRouteKey, (EvpnRoute, IpAddr, Arc<AttrSet>)>,
 }
 
-fn history(mut seed: u64, paged: bool) -> Wire {
+fn history(mut seed: u64, paged: bool, mixed: bool) -> Wire {
     let mut m = manager(if paged { 1 } else { usize::MAX });
     let peer = peer_v4(CLIENT);
     register_test_peer(&mut m, peer_v4(SOURCE), 0);
     for n in 0..20 {
         change(&mut m, n, Some(100));
     }
-    let mut rx = connect(&mut m, peer, vec![VPN, EVPN, RTC], 128);
+    let mut families = vec![VPN, EVPN, RTC];
+    if mixed {
+        families.extend([VPN6, L4, L6]);
+    }
+    let mut rx = connect(&mut m, peer, families.clone(), 128);
     let mut sent = Vec::new();
     let mut read = || sent.extend(std::iter::from_fn(|| rx.try_recv().ok().map(delivered)));
     read();
+    if mixed && paged {
+        // Strict-empty interest suppresses VPN, never labeled unicast.
+        assert!(!m.owes(peer, VPN) && !m.owes(peer, VPN6));
+        assert!(m.owes(peer, L4) && m.owes(peer, L6));
+        assert!(m.owing_peer_step(peer));
+        read();
+    }
     let interest = |n| make_rtc_rib_route(CLIENT, n, 100);
     m.handle_update(RibUpdate::RtcRoutesReceived {
         session_id: 0,
@@ -156,6 +211,13 @@ fn history(mut seed: u64, paged: bool) -> Wire {
         withdrawn: vec![],
     });
     assert_eq!(m.owes(peer, VPN) && m.owes(peer, EVPN), paged);
+    if mixed && paged {
+        assert!(
+            [VPN6, L4, L6]
+                .into_iter()
+                .all(|family| m.owes(peer, family))
+        );
+    }
     for step in 0..12 {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -194,16 +256,42 @@ fn history(mut seed: u64, paged: bool) -> Wire {
         }
         m.resync_dirty_peers_bounded();
     }
+    if mixed && paged {
+        assert_paced_fallbacks(&m.metrics, &[]);
+    }
+    drain_history(sent, families, paged, mixed)
+}
+
+fn drain_history(
+    sent: Vec<OutboundRouteUpdate>,
+    families: Vec<(Afi, Safi)>,
+    paged: bool,
+    mixed: bool,
+) -> Wire {
     let mut wire = Wire::default();
     let mut done = HashSet::new();
     for u in sent {
-        if done.contains(&VPN) {
-            assert!(u.vpn_announce.is_empty() && u.vpn_withdraw.is_empty());
+        for r in u.vpn_announce.iter() {
+            assert!(!done.contains(&r.afi_safi()));
+        }
+        for key in &u.labeled_withdraw {
+            if paged {
+                assert!(!done.contains(&key.afi_safi()));
+            }
+            assert!(wire.labeled.remove(key).is_some());
+        }
+        for r in &u.labeled_announce {
+            if paged {
+                assert!(!done.contains(&r.afi_safi()));
+            }
+            wire.labeled
+                .insert(r.key(), (r.nlri.clone(), r.next_hop, r.attributes.clone()));
         }
         if done.contains(&EVPN) {
             assert!(u.evpn_announce.is_empty() && u.evpn_withdraw.is_empty());
         }
         for key in &u.vpn_withdraw {
+            assert!(!done.contains(&key.afi_safi()));
             assert!(wire.vpn.remove(key).is_some());
         }
         for key in &u.evpn_withdraw {
@@ -221,7 +309,8 @@ fn history(mut seed: u64, paged: bool) -> Wire {
             assert!(done.insert(family));
         }
     }
-    assert_eq!(done, HashSet::from([RTC, VPN, EVPN]));
+    assert_eq!(done, families.into_iter().collect());
+    assert_eq!(!wire.labeled.is_empty(), mixed);
     assert!(!wire.vpn.is_empty() && !wire.evpn.is_empty());
     wire
 }
@@ -301,7 +390,13 @@ async fn private_first_tables_match_one_turn_with_churn_and_rtc() {
         std::env::var("RUSTBGPD_VPN_FIRST_HISTORIES").map_or(16, |s| s.parse::<u64>().unwrap());
     let prior = TEST_PAGE_ROWS.replace(2);
     for seed in 1..=runs {
-        assert_eq!(history(seed, true), history(seed, false), "seed {seed}");
+        for mixed in [false, true] {
+            assert_eq!(
+                history(seed, true, mixed),
+                history(seed, false, mixed),
+                "seed {seed}, mixed {mixed}"
+            );
+        }
     }
     TEST_PAGE_ROWS.set(prior);
     eprintln!("{runs} private table histories");
@@ -313,7 +408,7 @@ async fn private_first_tables_match_one_turn_with_churn_and_rtc() {
 async fn a_table_that_grows_while_it_is_read_loses_no_row() {
     // The single table grows, it splits into shards, and a shard grows.
     for (rows, grown) in [(3_000, 4_000), (16_000, 17_000), (56_000, 60_000)] {
-        for family in [VPN, EVPN] {
+        for family in [VPN, EVPN, L4, L6] {
             let mut m = manager(1);
             seed_table(&mut m, family, rows);
             let mut rx = connect(&mut m, peer_v4(CLIENT), vec![family], 4096);
@@ -332,17 +427,162 @@ async fn a_table_that_grows_while_it_is_read_loses_no_row() {
                 .filter(|_| family == EVPN)
                 .collect();
             m.log_owed_evpn_rows(&keys);
+            if family.1 == Safi::LabeledUnicast {
+                m.log_owed_labeled_rows(
+                    &(rows..grown)
+                        .map(|n| labeled_row(family, n).nlri.prefix)
+                        .collect(),
+                );
+            }
             while m.owes(peer_v4(CLIENT), family) {
                 assert!(m.owing_peer_step(peer_v4(CLIENT)));
             }
             let (mut received, mut ended) = (0, false);
             while let Ok(update) = rx.try_recv() {
                 assert!(!ended, "a row after End-of-RIB");
-                received += update.vpn_announce.len() + update.evpn_announce.len();
+                received += update.vpn_announce.len()
+                    + update.evpn_announce.len()
+                    + update.labeled_announce.len();
                 ended = update.end_of_rib.contains(&family);
             }
             assert!(ended);
             assert_eq!(received, grown as usize, "{family:?} from {rows} rows");
         }
     }
+}
+
+/// At the split threshold even a replacement moves both AFIs. Change only
+/// an IPv4 winner, after both scans have already admitted a page.
+#[tokio::test]
+async fn replacing_a_labeled_winner_at_split_preserves_both_initial_tables() {
+    let half = u32::try_from(crate::fast_hash::SHARD_SPLIT_AT / 2).unwrap();
+    for via in ["insert", "recompute", "challenge"] {
+        let mut m = manager(1);
+        for family in [L4, L6] {
+            seed_table(&mut m, family, half);
+        }
+        let peer = peer_v4(CLIENT);
+        let mut rx = connect(&mut m, peer, vec![L4, L6], 128);
+        for _ in 0..2 {
+            assert!(m.owing_peer_step(peer));
+        }
+        let mut winner = labeled_row(L4, 0);
+        winner.attributes = AttrSet::new(vec![PathAttribute::LocalPref(200)]);
+        winner.nlri.labels[0] = MplsLabelEntry::try_new(333, 0, true).unwrap();
+        let key = winner.nlri.prefix;
+        match via {
+            "insert" => m.loc_rib.insert_labeled(winner),
+            "recompute" => assert!(m.loc_rib.recompute_labeled(key, [&winner].into_iter())),
+            _ => assert!(m.loc_rib.challenge_labeled(key, [&winner].into_iter())),
+        }
+        m.log_owed_labeled_rows(&HashSet::from([key]));
+        let mut seen = HashMap::new();
+        let mut ended = HashSet::new();
+        for _ in 0..256 {
+            while let Ok(update) = rx.try_recv() {
+                for r in &update.labeled_announce {
+                    assert!(!ended.contains(&r.afi_safi()));
+                    seen.insert(r.nlri.prefix, r.nlri.labels[0].label);
+                }
+                for family in update.end_of_rib {
+                    assert!(ended.insert(family));
+                }
+            }
+            if !m.owing_peer_step(peer) {
+                break;
+            }
+        }
+        assert_eq!(ended, HashSet::from([L4, L6]), "{via}");
+        assert_eq!(seen.len(), crate::fast_hash::SHARD_SPLIT_AT, "{via}");
+        assert_eq!(seen[&key], 333, "{via}");
+        assert_paced_fallbacks(&m.metrics, &[]);
+    }
+}
+
+/// Two clients read the same VPN table beside a labeled one. One of them
+/// changes what it asks for. The other reads nothing twice, and the change
+/// itself walks no table. With too many changes the client takes the resync.
+#[tokio::test]
+async fn changed_interest_restarts_only_the_clients_own_vpn_pages() {
+    const ROWS: u32 = 512;
+    let prior = TEST_PAGE_ROWS.replace(2);
+    let clients = [CLIENT, Ipv4Addr::new(192, 0, 2, 3)];
+    let peers = clients.map(peer_v4);
+    let ask = |m: &mut RibManager, client: usize, add: u16, gone: u16| {
+        m.handle_update(RibUpdate::RtcRoutesReceived {
+            session_id: 0,
+            peer: peers[client],
+            announced: vec![make_rtc_rib_route(clients[client], add, 100)],
+            withdrawn: vec![make_rtc_rib_route(clients[client], gone, 100).key()],
+        });
+    };
+    let read = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>, table: &mut HashSet<VpnPrefix>| {
+        while let Ok(update) = rx.try_recv() {
+            for key in &update.vpn_withdraw {
+                assert!(table.remove(&key.nlri_key.prefix));
+            }
+            table.extend(update.vpn_announce.iter().map(|row| row.nlri.prefix));
+        }
+    };
+    let mut reads = Vec::new();
+    for changes in [0, 1, 4, 100] {
+        let mut m = manager(1);
+        seed_table(&mut m, L4, ROWS);
+        for i in 0..ROWS {
+            let target = 1 + u16::from(i % 2 == 1);
+            let mut row = make_vpn_rib_route_with_rts(SOURCE, 1, vec![rt(target)]);
+            row.nlri.prefix = vpn_row(i).nlri.prefix;
+            m.loc_rib.insert_vpn(row);
+        }
+        let mut outputs = [0, 1].map(|client| {
+            let rx = connect(&mut m, peers[client], vec![VPN, L4, RTC], 4096);
+            ask(&mut m, client, 1, 2);
+            (rx, HashSet::new())
+        });
+        for peer in peers {
+            assert!(m.owes(peer, VPN) && m.owes(peer, L4));
+            for _ in 0..40 {
+                assert!(m.owing_peer_step(peer));
+            }
+        }
+        let before = m.adj_rib_out_commit_stats.owed_drain_rows_read;
+        let mut target = 1;
+        for _ in 0..changes {
+            let gone = target;
+            target = 3 - target;
+            ask(&mut m, 0, target, gone);
+            if changes == 100 {
+                m.owing_peer_step(peers[0]);
+                m.owing_peer_step(peers[0]);
+                read(&mut outputs[0].0, &mut outputs[0].1);
+            }
+        }
+        if changes < 100 {
+            assert_eq!(m.adj_rib_out_commit_stats.owed_vpn_logs, 0);
+            assert_eq!(m.adj_rib_out_commit_stats.owed_drain_rows_read, before);
+            while m.owing_peer_step(peers[1]) {}
+            reads.push(m.adj_rib_out_commit_stats.owed_drain_rows_read - before);
+        }
+        for _ in 0..4 {
+            drain_resync_ticks(&mut m);
+            for (rx, table) in &mut outputs {
+                read(rx, table);
+            }
+        }
+        for ((_, table), target) in outputs.iter().zip([target, 1]) {
+            let rows: HashSet<_> = (0..ROWS)
+                .filter(|i| i % 2 == u32::from(target - 1))
+                .map(|i| vpn_row(i).nlri.prefix)
+                .collect();
+            assert!(*table == rows, "{changes} changes: {}", table.len());
+        }
+        let causes = paced_fallbacks(&m.metrics);
+        assert_eq!(
+            (causes.iter()).any(|(job, cause, _)| job == "initial_replay" && cause == "lag"),
+            changes == 100,
+            "{causes:?}"
+        );
+    }
+    TEST_PAGE_ROWS.set(prior);
+    assert!(reads[0] > 0 && reads == [reads[0]; 3], "{reads:?}");
 }

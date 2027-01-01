@@ -786,6 +786,9 @@ impl OwedFamily {
     /// The unicast families, by AFI index ([`afi_index`]).
     const UNICAST: [Self; 2] = [Self::IPV4_UNICAST, Self::IPV6_UNICAST];
 
+    const LABELED: [Self; 2] = [Self::IPV4_LABELED, Self::IPV6_LABELED];
+    const VPN: [Self; 3] = [Self::VPNV4, Self::VPNV6, Self::EVPN];
+
     /// Families the incremental dataset pass can leave owed without a dirty mark.
     pub(super) const DATASET: [Self; 4] = [
         Self::IPV4_UNICAST,
@@ -1622,9 +1625,16 @@ impl RibManager {
     }
 
     fn stop_vpn_tables(&mut self, peer: PeerId) {
-        for afi in [Afi::Ipv4, Afi::Ipv6, Afi::L2Vpn] {
-            self.loc_rib.set_vpn_scan(peer, afi, None);
+        for family in OwedFamily::VPN.into_iter().chain(OwedFamily::LABELED) {
+            self.loc_rib.set_vpn_scan(peer, family.afi_safis()[0], None);
         }
+    }
+
+    pub(super) fn private_discovery_open(&self, peer: PeerId) -> bool {
+        OwedFamily::VPN
+            .into_iter()
+            .chain(OwedFamily::LABELED)
+            .any(|family| self.vpn_discovery(peer, family.afi_safis()[0]).is_some())
     }
 
     /// Drop everything `peer` owes (a session ended or registered, a
@@ -2061,6 +2071,39 @@ impl RibManager {
         true
     }
 
+    /// Labeled unicast is private even beside a grouped VPN. Only registration
+    /// starts it: Route Target interest never gates or restarts this scan.
+    pub(super) fn start_private_labeled_tables(&mut self, peer: PeerId) -> bool {
+        if self.loc_rib.labeled_len() < self.initial_member_replay_min_routes()
+            || !self
+                .peer_sendable_families
+                .get(&peer)
+                .is_some_and(|families| families.iter().any(|f| f.1 == Safi::LabeledUnicast))
+        {
+            return false;
+        }
+        if !self.owing_peer_in_scope(peer)
+            || self.peer_labeled_add_path_send(peer)
+            || self.outbound_prefix_limits.contains_key(&peer)
+            || self
+                .adj_ribs_out
+                .get(&peer)
+                .is_some_and(|out| out.labeled_len() != 0)
+            || OwedFamily::LABELED
+                .into_iter()
+                .any(|family| self.owes(peer, family.afi_safis()[0]))
+        {
+            self.note_paced_fallback(
+                PacedJob::InitialReplay,
+                PacedFallbackCause::IneligibleShape,
+                peer,
+            );
+            return false;
+        }
+        self.start_private_scans(peer, &OwedFamily::LABELED);
+        true
+    }
+
     /// A fresh session or its first interest has no earlier private rows to
     /// withdraw. Subscribe before reading buckets: changes behind the scan
     /// and withdrawals then follow the inventory in the ordinary owed log.
@@ -2075,7 +2118,11 @@ impl RibManager {
             return false;
         }
         if !self.owing_peer_in_scope(peer)
-            || self.owing(peer).is_some()
+            || self.owing(peer).is_some_and(|owing| {
+                OwedFamily::ALL
+                    .into_iter()
+                    .any(|family| !OwedFamily::LABELED.contains(&family) && owing.owes(family))
+            })
             || self.outbound_prefix_limits.contains_key(&peer)
             || (vpn
                 && (self.vpn_grouped_member_of(peer).is_some()
@@ -2095,20 +2142,42 @@ impl RibManager {
             );
             return false;
         }
-        for family in [OwedFamily::VPNV4, OwedFamily::VPNV6, OwedFamily::EVPN] {
+        self.start_private_scans(peer, &OwedFamily::VPN);
+        true
+    }
+
+    fn start_private_scans(&mut self, peer: PeerId, families: &[OwedFamily]) {
+        for &family in families {
             let pair = family.afi_safis()[0];
             if self.peer_sendable_families[&peer].contains(&pair) && !self.selection_deferred(pair)
             {
-                self.loc_rib.set_vpn_scan(peer, pair.0, Some((0, 0)));
+                self.loc_rib.set_vpn_scan(peer, pair, Some((0, 0)));
                 self.owe_whole_family(peer, family);
             }
         }
-        true
+    }
+
+    /// Compare `peer`'s VPN table with its changed interest in pages, as far
+    /// as it is still owed whole: its own scan starts over. Returns the VPN
+    /// families that it is not owed whole.
+    pub(super) fn restart_vpn_scans(&mut self, peer: PeerId) -> Vec<OwedFamily> {
+        let mut settled = Vec::new();
+        for family in [OwedFamily::VPNV4, OwedFamily::VPNV6] {
+            let pair = family.afi_safis()[0];
+            if self.owing(peer).is_some_and(|o| o.is_whole(family)) {
+                self.loc_rib.restart_vpn_scan(peer, pair);
+            } else if self.peer_sendable_families[&peer].contains(&pair) {
+                settled.push(family);
+            }
+        }
+        settled
     }
 
     fn vpn_discovery(&self, peer: PeerId, pair: (Afi, Safi)) -> Option<u16> {
         match pair.1 {
-            Safi::MplsVpn | Safi::Evpn => self.loc_rib.vpn_scan_rewinds(peer, pair.0),
+            Safi::MplsVpn | Safi::Evpn | Safi::LabeledUnicast => {
+                self.loc_rib.vpn_scan_rewinds(peer, pair)
+            }
             _ => None,
         }
     }
@@ -2439,14 +2508,20 @@ impl RibManager {
     /// Whether a new route target membership of `peer` can go out as a pass
     /// of the VPN and EVPN rows alone. A receiver that is behind, whose
     /// routes wait for a restart or its release, or that still gets a table
-    /// in pages takes a resync, which settles what waited for it too.
+    /// in pages normally takes a resync. While a labeled first table is
+    /// open, keep its place and restage just the RT-filtered families.
     pub(super) fn settled_for_membership_change(&self, peer: PeerId) -> bool {
         self.owing_peer_in_scope(peer)
             && !self.selection_deferred_any()
             && self.selection_release_staging.is_none()
             && !self.release_resync_waits(peer)
             && !self.is_initial_member_replay(peer)
-            && self.owing(peer).is_none_or(|owing| owing.whole == 0)
+            && self.owing(peer).is_none_or(|owing| {
+                owing.whole == 0
+                    || OwedFamily::LABELED
+                        .into_iter()
+                        .any(|family| self.vpn_discovery(peer, family.afi_safis()[0]).is_some())
+            })
     }
 
     /// Drop owed state recorded for an earlier session of `peer`.
@@ -2725,7 +2800,7 @@ impl RibManager {
                         PacedFallbackCause::AlreadyDirty,
                         peer,
                     );
-                    self.loc_rib.set_vpn_scan(peer, pair.0, None);
+                    self.loc_rib.set_vpn_scan(peer, pair, None);
                 }
                 owing.clear_family(family);
             } else if let Some(index) = family.cursor_index() {
@@ -3437,7 +3512,7 @@ impl RibManager {
         let count = self.owing_step_keys(drain.peer, family, drain.budget);
         self.loc_rib.vpn_scan_page(
             drain.peer,
-            family.afi_safis()[0].0,
+            family.afi_safis()[0],
             |key| {
                 if OwedFamily::vpn_of(&key) == family {
                     drain.vpn.insert(key);
@@ -3447,6 +3522,12 @@ impl RibManager {
             |key| {
                 drain.evpn.insert(key);
                 drain.evpn.len() < count
+            },
+            |key| {
+                if OwedFamily::labeled_of(&key) == family {
+                    drain.labeled.insert(key);
+                }
+                drain.labeled.len() < count
             },
         )
     }
@@ -3480,12 +3561,13 @@ impl RibManager {
         let (read, position) = if let Some(rewinds) = discovery {
             if rewinds >= super::first_group_build::BEHIND_TURNS_BEFORE_SEAL {
                 self.note_paced_fallback(PacedJob::InitialReplay, PacedFallbackCause::Lag, peer);
-                self.loc_rib.set_vpn_scan(peer, pair.0, None);
+                self.loc_rib.set_vpn_scan(peer, pair, None);
                 self.mark_outbound_dirty(peer);
                 return false;
             }
             next = self.append_vpn_inventory(&mut drain);
-            (drain.vpn.len() + drain.evpn.len(), from)
+            let read = drain.vpn.len() + drain.evpn.len() + drain.labeled.len();
+            (read, from)
         } else if waiting && let MarkerWalk::Sweep { epoch, after } = &owing.marker[index] {
             let (read, resume) = self.append_sweep(&mut drain, list, from, after.as_deref());
             next_range = resume;
@@ -3513,7 +3595,7 @@ impl RibManager {
             }
         }
         if discovery.is_some() {
-            self.loc_rib.set_vpn_scan(peer, pair.0, next);
+            self.loc_rib.set_vpn_scan(peer, pair, next);
             self.reinsert_owed(peer, drain.unstaged);
             self.owing_family_settled(peer, family);
             return true;

@@ -53,8 +53,8 @@ finishes the unit it is in, and one unit can be a whole table.
 | Kept private: Add-Path send, ORR vantage, a policy that reads the client, conditional advertisement, slow-peer isolation | Initial unicast table **paced** from 10,000 routes, also with per-client best and while a restart holds one of two unicast families; with an outbound prefix limit, **one turn**. Measured at 400,000 routes only for a policy that reads the client | As ORF | As ORF; not measured with several paths | One turn per request | As ORF | As ORF; not measured with several paths | Large fanout uses narrow key pages for Add-Path. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
 | Unicast plus EVPN or VPN | Grouped single-best reflector clients with unicast and VPN, optionally RT-Constrain: unicast **paced** from 10,000 routes, VPN and RT-Constrain one turn each. Unicast of a client that is kept private as in that row. Any other unicast table beside VPN or EVPN **one turn**. Large private EVPN and single-best VPN **paced**; grouped VPN **one turn**. Empty RT interest skips private VPN and EVPN inventories | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Grouped single-best reflector clients with unicast and VPN, optionally RT-Constrain: the unicast destination table in **pages** from 10,000 routes, VPN compared in the shared last turn. Otherwise members **paced** by command. Not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection and fanout **paced**. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
-| Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
-| Group member holding a private family | With at most 1,024 FlowSpec rules and no other family: unicast **paced**, rules sent as the pages start. Large private EVPN as above. Otherwise the private family is built in the initial-table turn | Private family staged per receiver | EVPN, labeled, FlowSpec or BGP-LS cursor; far behind: a capture of the group table. FlowSpec beside a unicast resync: as when the session comes up | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
+| Labeled unicast | Fresh single-best table **paced** from 10,000 routes without outbound prefix limits; otherwise one turn | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
+| Group member holding a private family | With at most 1,024 FlowSpec rules and no other family: unicast **paced**, rules sent as the pages start. Large private EVPN and labeled unicast as above. Otherwise the private family is built in the initial-table turn | Private family staged per receiver | EVPN, labeled, FlowSpec or BGP-LS cursor; far behind: a capture of the group table. FlowSpec beside a unicast resync: as when the session comes up | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
 
 How to read the rows:
 
@@ -662,6 +662,14 @@ End-of-RIB for each family follows its routes, in the same turn unless a
 hold delays it (ORF below; selection, RT-Constrain and grace holds under
 [Restart](#restart)).
 
+- *Labeled unicast.* From 10,000 labeled routes across IPv4 and IPv6,
+  a fresh client reads at most 1,024 Loc-RIB buckets per step, separately
+  for each negotiated family. This also applies to a member of a VPN
+  group. RT-Constrain neither delays nor restarts the labeled table.
+  Each step spends the client's row credit. Changes behind the scan
+  follow the pages, then End-of-RIB, then any pending Route Refresh.
+  Labeled Add-Path send, outbound prefix limits at registration and
+  recovery with prior state keep the one-turn path.
 - *Private EVPN and single-best VPN.* From 10,000 routes in either
   negotiated table, a fresh receiver reads at most 1,024 Loc-RIB buckets
   per step. This also applies when the first Route Target arrives after
@@ -672,7 +680,7 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   resync uses the rows already admitted to the writer. Grouped VPN,
   VPN Add-Path, outbound prefix limits and recovery with prior state
   keep the one-turn path. So do both tables of a client that is owed other
-  routes when it joins or first asks for a Route Target, for example one
+  routes besides labeled unicast when it joins or first asks for a Route Target, for example one
   whose own unicast table goes out in pages (below), and the EVPN table of a
   client with grouped VPN. The unicast table of a grouped single-best
   reflector client with VPN goes out in pages as described below. Any other
@@ -1580,9 +1588,13 @@ membership does nothing. A changed one is applied in the same turn:
   within the free credit, and the rest is owed by key
   (`a_target_change_reads_and_sends_no_unicast_row` in
   [`tests/rtc_change.rs`](../../crates/rib/src/manager/tests/rtc_change.rs)).
-- It is marked dirty and resynced as a whole peer instead while it is
-  behind, while a selection hold or its release is open, or while it gets
-  a table in pages (`settled_for_membership_change` in
+- While a labeled first table is open, a change of interest can still
+  update VPN and EVPN without interrupting the labeled pages. If the VPN
+  table of the client is still going out too, its own pages start over, at
+  most 64 times, and other clients read nothing twice. Otherwise
+  a receiver getting a whole table in pages takes a whole-peer resync,
+  as does a receiver that is dirty or waiting for selection or its release
+  (`settled_for_membership_change` in
   [`outbound_owing.rs`](../../crates/rib/src/manager/outbound_owing.rs),
   `an_rt_constrain_change_mid_walk_resyncs_the_private_receiver` in
   [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs)).

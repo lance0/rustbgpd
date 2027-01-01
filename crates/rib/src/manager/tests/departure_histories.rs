@@ -302,11 +302,7 @@ fn count_midway(manager: &RibManager) {
     if live {
         let clients = || (1..=8).map(|at| peer_v4(Ipv4Addr::new(10, 0, 1, at)));
         let mut open = OPEN.get();
-        let scans = |peer| {
-            [Afi::Ipv4, Afi::Ipv6, Afi::L2Vpn]
-                .into_iter()
-                .any(|afi| manager.loc_rib.vpn_scan_rewinds(peer, afi).is_some())
-        };
+        let scans = |peer| manager.private_discovery_open(peer);
         open[0] += usize::from(clients().any(|peer| manager.loc_rib.first_table_open(peer)));
         open[1] += usize::from(clients().any(scans));
         open[2] += usize::from(

@@ -1139,3 +1139,93 @@ fn a_discharged_labeled_rebuild_is_not_recorded_again_behind_the_unicast_hold() 
         assert_idle(&manager, &receivers, &case);
     }
 }
+
+#[test]
+fn labeled_first_page_meets_session_and_policy_changes() {
+    #[derive(Debug)]
+    enum Event {
+        Flap,
+        SourceDown,
+        Release,
+        Regroup,
+        Reload,
+        Limit,
+    }
+    let prior = crate::loc_rib::TEST_PAGE_ROWS.replace(32);
+    for event in [
+        Event::Flap,
+        Event::SourceDown,
+        Event::Release,
+        Event::Regroup,
+        Event::Reload,
+        Event::Limit,
+    ] {
+        let mut m = grouped(CREDIT, &[L4]);
+        m.initial_member_replays.min_routes = Some(1);
+        sources_up(&mut m);
+        received(&mut m, &all(48), &[]);
+        let mut client = joining(&mut m, &[V4, L4], 16);
+        let peer = client.peer;
+        client.write();
+        assert!(m.owing_peer_step(peer));
+        client.write();
+        assert_eq!(client.wire.table.len(), STEP, "{event:?}");
+        assert_eq!(client.wire.markers, [0, 0]);
+        match event {
+            Event::Flap => {
+                m.handle_update(RibUpdate::PeerDown {
+                    peer,
+                    session_id: 0,
+                });
+                assert!(!m.private_discovery_open(peer));
+                client = Receiver {
+                    peer,
+                    rx: up(&mut m, peer, 1, 16, &[V4, L4], 0),
+                    wire: Wire::default(),
+                };
+            }
+            Event::SourceDown => {
+                m.handle_update(RibUpdate::PeerDown {
+                    peer: peer_v4(SOURCE),
+                    session_id: 0,
+                });
+                drain_route_chunks(&mut m);
+                assert_eq!(m.loc_rib.labeled_len(), 0);
+            }
+            Event::Release => {
+                let mut waiter = hold(&mut m, &[L4]);
+                received(&mut m, &[(42, 321)], &[12]);
+                assert!(!m.owing_peer_step(peer));
+                release(&mut m, L4);
+                waiter.write();
+            }
+            Event::Regroup => {
+                let old = m.grouped_member_of(peer);
+                regroup(&mut m, peer, Some(permit_all()));
+                assert_ne!(m.grouped_member_of(peer), old);
+                assert!(!m.private_discovery_open(peer));
+            }
+            Event::Reload => {
+                regroup(
+                    &mut m,
+                    peer,
+                    Some(super::super::update_groups::peer_context_chain()),
+                );
+                assert!(m.grouped_member_of(peer).is_none());
+            }
+            Event::Limit => {
+                install_limit(&mut m, peer);
+                assert!(m.private_discovery_open(peer));
+            }
+        }
+        drain(&mut m, std::slice::from_mut(&mut client));
+        assert_eq!(client.wire.table, selected(&m), "{event:?}");
+        assert_eq!(
+            (client.wire.markers, client.wire.rows_after_marker),
+            ([1, 0], [0, 0]),
+            "{event:?}"
+        );
+        assert!(!m.private_discovery_open(peer));
+    }
+    crate::loc_rib::TEST_PAGE_ROWS.set(prior);
+}

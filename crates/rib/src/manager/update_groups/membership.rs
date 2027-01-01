@@ -105,10 +105,7 @@ impl RibManager {
         let replaying =
             self.fall_back_initial_member_replay(peer, PacedFallbackCause::GroupChanged);
         self.end_first_table(peer, PacedFallbackCause::GroupChanged);
-        if [super::Afi::Ipv4, super::Afi::Ipv6, super::Afi::L2Vpn]
-            .into_iter()
-            .any(|afi| self.loc_rib.vpn_scan_rewinds(peer, afi).is_some())
-        {
+        if self.private_discovery_open(peer) {
             self.note_paced_fallback(
                 PacedJob::InitialReplay,
                 PacedFallbackCause::GroupChanged,
