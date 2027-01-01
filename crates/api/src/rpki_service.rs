@@ -307,36 +307,39 @@ impl RpkiServiceTrait for RpkiService {
     ) -> Result<Response<ListVrpsResponse>, Status> {
         let request = request.into_inner();
         let filter = parse_list_vrps_filter(&request)?;
-        // One snapshot read: the immutable table is shared off the async
-        // threads without any actor or lock held during the page build.
-        let table = (self.snapshot)()
-            .vrp_table
-            .ok_or_else(|| self.no_snapshot("VRP"))?;
         let scope = vrp_list_scope(filter.as_ref(), request.origin_asn);
-        let after = if request.page_token.is_empty() {
-            None
-        } else {
-            let token = decode_vrp_page_token(&request.page_token, &scope)?;
-            if token.version != table.version() {
-                return Err(Status::aborted(
-                    "VRP table changed during pagination; restart with an empty page_token",
-                ));
-            }
-            Some(token.after)
-        };
+        let token = (!request.page_token.is_empty())
+            .then(|| decode_vrp_page_token(&request.page_token, &scope))
+            .transpose();
         let page_size = if request.page_size == 0 {
             DEFAULT_VRP_PAGE_SIZE
         } else {
             request.page_size.min(MAX_VRP_PAGE_SIZE)
         } as usize;
         let origin_asn = request.origin_asn;
-        let page_table = Arc::clone(&table);
-        let page = tokio::task::spawn_blocking(move || {
-            page_table.list_page(filter, origin_asn, after.as_ref(), page_size)
+        // A canceled RPC leaves its blocking job queued. Queue the reader,
+        // not a table that might be retired before the worker starts.
+        let snapshot = Arc::clone(&self.snapshot);
+        let (version, page) = tokio::task::spawn_blocking(move || {
+            let Some(table) = snapshot().vrp_table else {
+                return Ok(None);
+            };
+            let version = table.version();
+            let token = token?;
+            if token.as_ref().is_some_and(|token| token.version != version) {
+                return Err(Status::aborted(
+                    "VRP table changed during pagination; restart with an empty page_token",
+                ));
+            }
+            let after = token.as_ref().map(|token| &token.after);
+            Ok(Some((
+                version,
+                table.list_page(filter, origin_asn, after, page_size),
+            )))
         })
         .await
-        .map_err(|_| Status::internal("VRP listing task failed"))?;
-        let version = table.version();
+        .map_err(|_| Status::internal("VRP listing task failed"))??
+        .ok_or_else(|| self.no_snapshot("VRP"))?;
         let next_page_token = page
             .next
             .as_ref()
@@ -1404,5 +1407,48 @@ mod tests {
             .into_inner();
         assert_eq!(fresh.vrps.len(), 1);
         assert_eq!(fresh.vrps[0].origin_asn, 3);
+    }
+
+    #[test]
+    fn list_vrps_queued_reads_do_not_pin_retired_tables() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let old = table(vec![
+                v4(Ipv4Addr::UNSPECIFIED, 0, 32, 1),
+                v4(Ipv4Addr::UNSPECIFIED, 0, 32, 2),
+            ]);
+            let retired = Arc::downgrade(&old);
+            let (tx, rx) = tokio::sync::watch::channel(ValidationSnapshot::new(Some(old), None));
+            let service = RpkiService::new(Arc::new(move || rx.borrow().clone()));
+            let page = |token: &str| {
+                service.list_vrps(Request::new(list_request("", None, false, None, 1, token)))
+            };
+            let token = page("").await.unwrap().into_inner().next_page_token;
+            assert_ne!(token, "");
+
+            // Occupy the only worker until both RPCs have queued their jobs.
+            let (ready, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                let _ = wait.blocking_recv();
+            });
+            started.await.unwrap();
+            let mut canceled = page("");
+            assert!(futures::poll!(&mut canceled).is_pending());
+            drop(canceled);
+            let mut continuation = page(&token);
+            assert!(futures::poll!(&mut continuation).is_pending());
+            tx.send_modify(|snapshot| {
+                snapshot.vrp_table = Some(table(vec![v4(Ipv4Addr::UNSPECIFIED, 0, 32, 3)]));
+            });
+            assert!(retired.upgrade().is_none());
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            assert_eq!(continuation.await.unwrap_err().code(), Code::Aborted);
+        });
     }
 }
