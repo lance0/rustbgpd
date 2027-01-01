@@ -3225,7 +3225,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             config_only.insert(key, neighbor);
             continue;
         }
-        let hot = config::neighbor_change_hot_applicable(old, neighbor);
+        let hot = config::neighbor_change_hot_applicable_in(&new_config, old, neighbor);
         if hot {
             hot_changed.push(neighbor);
         } else {
@@ -3255,7 +3255,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 let Some(new) = new_config.peer_groups.get(name) else {
                     continue;
                 };
-                if config::peer_group_change_hot_applicable(old, new) {
+                if config::peer_group_change_hot_applicable_in(current, old, new) {
                     continue;
                 }
                 // Group changes precede member removal/reassignment, so the
@@ -4574,7 +4574,9 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             let old_n = old_map
                 .get(&(n.address.as_str(), n.interface.as_deref()))
                 .copied();
-            let hot = old_n.is_some_and(|old_n| config::neighbor_change_hot_applicable(old_n, n));
+            let hot = old_n.is_some_and(|old_n| {
+                config::neighbor_change_hot_applicable_in(&new_config, old_n, n)
+            });
             if let Some(old_n) = old_n {
                 let changes: Vec<String> = config::describe_neighbor_changes(old_n, n)
                     .iter()

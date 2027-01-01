@@ -362,3 +362,179 @@ local_address = "127.0.0.2"
         Some("127.0.0.3".parse().unwrap())
     );
 }
+
+async fn setup_listen_address_manager(
+    toml_str: &str,
+) -> (PeerManager, crate::config::Config, PeerKey) {
+    let config = crate::config::Config::load_toml_with_diagnostics(toml_str, "test.toml").unwrap();
+    let (_tx, rx) = mpsc::channel(16);
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    let mut mgr = PeerManager::new(
+        rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    );
+    mgr.current_config = config.clone();
+    let resolved = config.resolve_neighbor(&config.neighbors[0]).unwrap();
+    let peer_cfg = PeerManager::peer_manager_config_from_resolved(resolved, false);
+    mgr.add_configured_peers(vec![peer_cfg]).await.unwrap();
+    let pk = key("127.0.0.10".parse().unwrap());
+    (mgr, config, pk)
+}
+
+async fn apply_hot_reload_expecting_no_flap(
+    mgr: &mut PeerManager,
+    candidate: crate::config::Config,
+    pk: &PeerKey,
+    expected_session_id: u64,
+    expected_local: Option<IpAddr>,
+) {
+    let actions = crate::config::plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].key, *pk);
+    assert_eq!(
+        actions[0].kind,
+        crate::config::ReloadPeerActionKind::HotUpdate
+    );
+    let outcome = Box::pin(mgr.apply_reload_generation(
+        candidate,
+        actions,
+        crate::config::PreparedDatasetGeneration::default(),
+    ))
+    .await;
+    assert!(matches!(
+        outcome,
+        crate::peer_manager::generation::ReloadGenerationOutcome::Applied(_)
+    ));
+    assert_eq!(mgr.peers[pk].session_id(), expected_session_id);
+    let peers = mgr.list_peers().await;
+    assert_eq!(peers[0].local_address, expected_local);
+    assert_eq!(peers[0].flap_count, 0);
+}
+
+#[tokio::test]
+async fn reload_local_address_matching_listen_address_hot_updates_add_and_remove_without_flap() {
+    let (mut mgr, initial_config, pk) = setup_listen_address_manager(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+listen_addresses = ["127.0.0.2"]
+
+[global.telemetry]
+log_format = "json"
+
+[global.telemetry.grpc_uds]
+path = "/tmp/rustbgpd-local-addr-hot.sock"
+principal = "local-admin"
+
+[security.grpc.roles]
+"local-admin" = "operator"
+
+[[neighbors]]
+address = "127.0.0.10"
+remote_asn = 65002
+"#,
+    )
+    .await;
+    let sid = mgr.peers[&pk].session_id();
+    assert_eq!(mgr.list_peers().await[0].local_address, None);
+
+    let mut added = initial_config.clone();
+    added.neighbors[0].local_address = Some("127.0.0.2".to_string());
+    apply_hot_reload_expecting_no_flap(
+        &mut mgr,
+        added.clone(),
+        &pk,
+        sid,
+        Some("127.0.0.2".parse().unwrap()),
+    )
+    .await;
+
+    let mut removed = added;
+    removed.neighbors[0].local_address = None;
+    apply_hot_reload_expecting_no_flap(&mut mgr, removed, &pk, sid, None).await;
+}
+
+#[tokio::test]
+async fn peer_group_local_address_matching_listen_address_hot_updates_without_flap() {
+    let (mut mgr, _, pk) = setup_listen_address_manager(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+listen_addresses = ["127.0.0.2"]
+
+[global.telemetry]
+log_format = "json"
+
+[global.telemetry.grpc_uds]
+path = "/tmp/rustbgpd-local-addr-hot.sock"
+principal = "local-admin"
+
+[security.grpc.roles]
+"local-admin" = "operator"
+
+[peer_groups.core]
+
+[[neighbors]]
+address = "127.0.0.10"
+remote_asn = 65002
+peer_group = "core"
+"#,
+    )
+    .await;
+    let sid = mgr.peers[&pk].session_id();
+    let expected: IpAddr = "127.0.0.2".parse().unwrap();
+
+    // API SetPeerGroup add and remove matching global.listen_addresses: hot update, 0 flaps.
+    let mut add_def = empty_peer_group_definition();
+    add_def.local_address = Some("127.0.0.2".to_string());
+    mgr.apply_peer_group_change(
+        ConfigEvent::SetPeerGroup {
+            name: "core".to_string(),
+            definition: add_def,
+            ack: None,
+        },
+        vec![pk.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(mgr.peers[&pk].session_id(), sid);
+    assert_eq!(mgr.list_peers().await[0].local_address, Some(expected));
+    assert_eq!(mgr.list_peers().await[0].flap_count, 0);
+
+    mgr.apply_peer_group_change(
+        ConfigEvent::SetPeerGroup {
+            name: "core".to_string(),
+            definition: empty_peer_group_definition(),
+            ack: None,
+        },
+        vec![pk.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(mgr.peers[&pk].session_id(), sid);
+    assert_eq!(mgr.list_peers().await[0].local_address, None);
+    assert_eq!(mgr.list_peers().await[0].flap_count, 0);
+
+    // SIGHUP reload changing peer-group local_address None -> 127.0.0.2 -> None.
+    let mut pg_added = mgr.current_config.clone();
+    pg_added.peer_groups.get_mut("core").unwrap().local_address = Some("127.0.0.2".to_string());
+    apply_hot_reload_expecting_no_flap(&mut mgr, pg_added.clone(), &pk, sid, Some(expected)).await;
+
+    let mut pg_removed = pg_added;
+    pg_removed
+        .peer_groups
+        .get_mut("core")
+        .unwrap()
+        .local_address = None;
+    apply_hot_reload_expecting_no_flap(&mut mgr, pg_removed, &pk, sid, None).await;
+}

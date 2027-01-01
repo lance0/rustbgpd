@@ -3120,6 +3120,7 @@ impl PeerManager {
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
         managed.description.clone_from(&config.description);
         managed.admin_down.clone_from(&config.admin_down);
+        managed.configured_local_address = config.local_address;
         managed.adopt_import_limits(import_limits(&config));
         managed.max_prefix_restart_seconds = config.max_prefix_restart_seconds;
         managed.transport_config.gr_stale_routes_time = config.gr_stale_routes_time;

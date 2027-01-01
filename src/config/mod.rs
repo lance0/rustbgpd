@@ -3346,12 +3346,44 @@ pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldCha
 /// field `describe_neighbor_changes` doesn't cover) and any field with an
 /// unknown impact class both return `false`, keeping the rebuild path as
 /// the fallback.
+#[cfg(test)]
 pub fn neighbor_change_hot_applicable(old: &Neighbor, new: &Neighbor) -> bool {
     let changes = describe_neighbor_changes(old, new);
     !changes.is_empty()
         && changes
             .iter()
             .all(|change| change.impact == Some(ConfigFieldImpact::HotApplied))
+}
+
+fn neighbor_effective_source(config: &Config, neighbor: &Neighbor) -> Option<IpAddr> {
+    let peer_addr: IpAddr = neighbor.address.parse().ok()?;
+    let configured = neighbor
+        .local_address
+        .as_deref()
+        .or_else(|| {
+            neighbor
+                .peer_group
+                .as_deref()
+                .and_then(|name| config.peer_groups.get(name))
+                .and_then(|group| group.local_address.as_deref())
+        })
+        .and_then(|addr| addr.parse::<IpAddr>().ok());
+    configured.or_else(|| config.active_source_for(peer_addr))
+}
+
+pub(crate) fn neighbor_change_hot_applicable_in(
+    config: &Config,
+    old: &Neighbor,
+    new: &Neighbor,
+) -> bool {
+    let changes = describe_neighbor_changes(old, new);
+    !changes.is_empty()
+        && changes.iter().all(|change| {
+            change.impact == Some(ConfigFieldImpact::HotApplied)
+                || (change.field == "local_address"
+                    && neighbor_effective_source(config, old)
+                        == neighbor_effective_source(config, new))
+        })
 }
 
 /// True when a config transaction applies the changed fields in place and can
@@ -5463,6 +5495,7 @@ fn resolved_session_change(
         || {
             (old.admin_down != new.admin_down
                 || old.label != new.label
+                || old.local_address != new.local_address
                 || old.max_prefix_restart_seconds != new.max_prefix_restart_seconds)
                 .then_some(ReloadPeerActionKind::HotUpdate)
         },
@@ -6982,7 +7015,10 @@ pub fn diff_config_running(
         .filter_map(|name| {
             let old_pg = old.peer_groups.get(name)?;
             let new_pg = reload_new.peer_groups.get(name)?;
-            let changes = describe_peer_group_changes(old_pg, new_pg);
+            let mut changes = describe_peer_group_changes(old_pg, new_pg);
+            if peer_group_local_address_preserves_source(old, old_pg, new_pg) {
+                downgrade_same_source_local_address_changes(&mut changes);
+            }
             if changes.is_empty() {
                 None
             } else {
@@ -7145,7 +7181,11 @@ fn expect_sequential_group_resets(diff: &mut ConfigDiff, old: &Config, new: &Con
         let member = old_by_key[&(change.address.as_str(), change.interface.as_deref())];
         change.resets_session |= member.peer_group.as_ref().is_some_and(|name| {
             diff.peer_groups.changed.binary_search(name).is_ok()
-                && !peer_group_change_hot_applicable(&old.peer_groups[name], &new.peer_groups[name])
+                && !peer_group_change_hot_applicable_in(
+                    old,
+                    &old.peer_groups[name],
+                    &new.peer_groups[name],
+                )
                 && !comparison.unchanged(old, member, new, member)
         });
     }
@@ -7158,8 +7198,11 @@ fn expect_sequential_group_resets(diff: &mut ConfigDiff, old: &Config, new: &Con
         if let Some(Some(name)) = groups.get(&key)
             && changed.binary_search(name).is_ok()
         {
-            impact.resets_session =
-                !peer_group_change_hot_applicable(&old.peer_groups[*name], &new.peer_groups[*name]);
+            impact.resets_session = !peer_group_change_hot_applicable_in(
+                old,
+                &old.peer_groups[*name],
+                &new.peer_groups[*name],
+            );
         }
     }
 }
@@ -8507,12 +8550,7 @@ fn compute_effective_neighbor_impact(
                 == Some(ReloadPeerActionKind::Replace);
         if let Some((changes, resets_session)) = direct.remove(&key) {
             *resets_session = resets;
-            if unchanged {
-                for change in changes {
-                    change.impact = Some(ConfigFieldImpact::ConfigOnly);
-                    change.annotation = Some("configuration only");
-                }
-            }
+            reconcile_direct_neighbor_changes(changes, unchanged, resets);
         }
         if unchanged {
             continue;
@@ -8608,6 +8646,7 @@ fn effective_impact_kind(
     if chains_moved
         && !session_changed
         && old.admin_down == new.admin_down
+        && old.local_address == new.local_address
         && old.max_prefix_restart_seconds == new.max_prefix_restart_seconds
     {
         EffectiveNeighborImpactKind::PolicyChain
@@ -9498,12 +9537,67 @@ pub fn reject_unappliable_sequential_reload(
 /// runtime-relevant field `describe_peer_group_changes` doesn't cover)
 /// and any field whose impact class is unknown or non-`HotApplied` both
 /// return `false`, keeping the reshape path as the fallback.
+#[cfg(test)]
 pub fn peer_group_change_hot_applicable(old: &PeerGroupConfig, new: &PeerGroupConfig) -> bool {
     let changes = describe_peer_group_changes(old, new);
     !changes.is_empty()
         && changes
             .iter()
             .all(|change| change.impact == Some(ConfigFieldImpact::HotApplied))
+}
+
+fn reconcile_direct_neighbor_changes(changes: &mut [FieldChange], unchanged: bool, resets: bool) {
+    if unchanged {
+        for change in changes {
+            change.impact = Some(ConfigFieldImpact::ConfigOnly);
+            change.annotation = Some("configuration only");
+        }
+    } else if !resets {
+        downgrade_same_source_local_address_changes(changes);
+    }
+}
+
+fn downgrade_same_source_local_address_changes(changes: &mut [FieldChange]) {
+    for change in changes {
+        if change.field == "local_address" {
+            change.impact = Some(ConfigFieldImpact::HotApplied);
+            change.annotation = Some("hot-applied");
+        }
+    }
+}
+
+/// True when a peer group's `local_address` change keeps the exact same
+/// effective source address as `[global].listen_addresses` for every
+/// inheriting member (adding or removing the address already chosen by
+/// `active_source_for`).
+pub(crate) fn peer_group_local_address_preserves_source(
+    config: &Config,
+    old: &PeerGroupConfig,
+    new: &PeerGroupConfig,
+) -> bool {
+    if old.local_address == new.local_address {
+        return true;
+    }
+    let parse = |value: &Option<String>| value.as_deref().and_then(|s| s.parse::<IpAddr>().ok());
+    match (parse(&old.local_address), parse(&new.local_address)) {
+        (None, Some(addr)) | (Some(addr), None) => config.active_source_for(addr) == Some(addr),
+        (Some(old_addr), Some(new_addr)) => old_addr == new_addr,
+        (None, None) => true,
+    }
+}
+
+pub(crate) fn peer_group_change_hot_applicable_in(
+    config: &Config,
+    old: &PeerGroupConfig,
+    new: &PeerGroupConfig,
+) -> bool {
+    let changes = describe_peer_group_changes(old, new);
+    !changes.is_empty()
+        && changes.iter().all(|change| {
+            change.impact == Some(ConfigFieldImpact::HotApplied)
+                || (change.field == "local_address"
+                    && peer_group_local_address_preserves_source(config, old, new))
+        })
 }
 
 /// Compare two policy configurations.

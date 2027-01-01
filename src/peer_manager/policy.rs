@@ -9963,7 +9963,11 @@ impl PeerManager {
         if let ConfigEvent::SetPeerGroup { name, .. } = &event
             && let Some(old_group) = self.current_config.peer_groups.get(name)
             && let Some(new_group) = next_config.peer_groups.get(name)
-            && crate::config::peer_group_change_hot_applicable(old_group, new_group)
+            && crate::config::peer_group_change_hot_applicable_in(
+                &self.current_config,
+                old_group,
+                new_group,
+            )
         {
             let name = name.clone();
             // Ahead of the interface-only members' policies, so refusing the
