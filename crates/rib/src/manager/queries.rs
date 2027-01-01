@@ -1113,6 +1113,7 @@ impl RibManager {
                     family: 0,
                     after: None,
                     emit_eor: false,
+                    incomplete: false,
                     vpn_page: None,
                 }
             }
@@ -1141,6 +1142,7 @@ impl RibManager {
                     family: 0,
                     after: None,
                     emit_eor: false,
+                    incomplete: false,
                     vpn_page: None,
                 };
                 continue;

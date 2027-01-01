@@ -305,7 +305,9 @@ the last increment ages out:
   severity because routing is unaffected. For `BmpSourceDrops`,
   `channel_full` and `channel_closed` mean a source-channel event or report was
   lost, while `state_query_timeout` and `no_stats_available` mean one periodic
-  report was omitted and will be retried on the next tick. An increment alone does not prove that the
+  report was omitted and will be retried on the next tick. `encode_error` means
+  a received route was too long to rebuild and is missing from a `rib_in_pre`
+  table. An increment alone does not prove that the
   Route Monitoring stream diverged or reset; `bmp_stream_diverged` is the
   authoritative per-peer divergence signal. After a lost Loc-RIB update
   the daemon closes the connection of each `loc_rib` collector, connects

@@ -16,10 +16,11 @@ use rustbgpd_bmp::types::{BmpPeerEpoch, BmpPostDumpChunk, BmpPreSource};
 use rustbgpd_bmp::{BmpPostDumpCursor, BmpPostDumpKey, BmpPostDumpMessage, BmpPostDumpRequest};
 use rustbgpd_rib::AttrSet;
 use rustbgpd_wire::{
-    Afi, EXTENDED_MAX_MESSAGE_LEN, Ipv4NlriEntry, MpReachNlri, NlriEntry, PathAttribute, Prefix,
-    Safi, UpdateMessage,
+    Afi, EXTENDED_MAX_MESSAGE_LEN, EncodeError, Ipv4NlriEntry, MpReachNlri, NlriEntry,
+    PathAttribute, Prefix, Safi, UpdateMessage,
 };
 use tokio::sync::{mpsc, oneshot};
+use tracing::warn;
 
 use super::PeerSession;
 use super::pre_policy::PrePolicyGap;
@@ -82,7 +83,8 @@ impl PeerSession {
     /// Read-only. The page is bounded by [`BMP_PRE_POLICY_PAGE_SIZE`] visited
     /// rows and emitted messages. It comes straight from the retained input
     /// (`rows` and `input`), so denied and withheld routes are in the table
-    /// too. A family sends End-of-RIB only when its retained input is complete.
+    /// too. A family sends End-of-RIB only when its retained input is complete
+    /// and every row could be sent.
     ///
     /// The setting can go off and on between two pages. What the emptied store
     /// lacks then, the neighbor sends again and the live changes carry it,
@@ -112,6 +114,7 @@ impl PeerSession {
             family: 0,
             after: None,
             emit_eor: false,
+            incomplete: false,
             vpn_page: None,
         });
         let mut messages = Vec::new();
@@ -140,19 +143,19 @@ impl PeerSession {
                         continue;
                     }
                     let (attrs, reach) = retained.input();
-                    let Some(update_pdu) =
-                        encode_pre_policy_announce(key, attrs, reach, four_octet_as, add_path)
-                            .or_else(|| {
-                                rustbgpd_rib::bmp_sync::synthesize_post_unicast_withdraw(
-                                    key.0,
-                                    key.1,
-                                    four_octet_as,
-                                    add_path,
-                                )
-                            })
-                    else {
-                        // Do not mark a table complete after an encoding failure.
-                        return;
+                    let update_pdu = match encode_pre_policy_announce(
+                        key,
+                        attrs,
+                        reach,
+                        four_octet_as,
+                        add_path,
+                    ) {
+                        Ok(update_pdu) => update_pdu,
+                        Err(error) => {
+                            self.leave_out_bmp_pre_route(key, &error, state.incomplete);
+                            state.incomplete = true;
+                            continue;
+                        }
                     };
                     messages.push(BmpPostDumpMessage {
                         end_of_rib: false,
@@ -163,7 +166,7 @@ impl PeerSession {
                 }
                 // Rows that an ended refresh left behind are skipped above.
                 let complete = matches!(store.gap(afi), None | Some(PrePolicyGap::Sweeping));
-                if complete && !self.rib_may_retain(family) {
+                if complete && !state.incomplete && !self.rib_may_retain(family) {
                     if budget == 0 {
                         finish(reply, messages, Some(state));
                         return;
@@ -184,8 +187,27 @@ impl PeerSession {
             }
             state.family += 1;
             state.after = None;
+            state.incomplete = false;
         }
         finish(reply, messages, None);
+    }
+
+    /// Count a route that the table cannot carry, and log the first of its
+    /// family. The neighbor announces it, so it is not withdrawn. This happens
+    /// when a neighbor without four-octet AS numbers sends an `AS4_PATH` for the
+    /// end of the path only: the rebuilt one has the whole path.
+    fn leave_out_bmp_pre_route(&self, key: (Prefix, u32), error: &EncodeError, logged: bool) {
+        self.metrics
+            .record_bmp_source_drop(&self.peer_label, "encode_error");
+        if !logged {
+            warn!(
+                peer = %self.peer_label,
+                prefix = %key.0,
+                path_id = key.1,
+                %error,
+                "route left out of the BMP pre-policy table; its family gets no End-of-RIB (logged once per family)"
+            );
+        }
     }
 }
 
@@ -201,12 +223,10 @@ fn finish(
     });
 }
 
-fn encode_update(update: &UpdateMessage) -> Option<Bytes> {
+fn encode_update(update: &UpdateMessage) -> Result<Bytes, EncodeError> {
     let mut buf = BytesMut::with_capacity(update.encoded_len());
-    update
-        .encode_with_limit(&mut buf, EXTENDED_MAX_MESSAGE_LEN)
-        .ok()?;
-    Some(buf.freeze())
+    update.encode_with_limit(&mut buf, EXTENDED_MAX_MESSAGE_LEN)?;
+    Ok(buf.freeze())
 }
 
 fn encode_pre_policy_announce(
@@ -215,20 +235,22 @@ fn encode_pre_policy_announce(
     reach: RetainedReach,
     four_octet_as: bool,
     add_path: bool,
-) -> Option<Bytes> {
+) -> Result<Bytes, EncodeError> {
     let (prefix, path_id) = key;
     let update = match reach {
         RetainedReach::Body => {
             let Prefix::V4(prefix) = prefix else {
-                return None;
+                return Err(EncodeError::ValueOutOfRange {
+                    field: "IPv4 NLRI",
+                    value: prefix.to_string(),
+                });
             };
             UpdateMessage::try_build_monitoring_announcement(
                 &[Ipv4NlriEntry { path_id, prefix }],
                 attrs.iter(),
                 four_octet_as,
                 add_path,
-            )
-            .ok()?
+            )?
         }
         RetainedReach::Mp {
             afi,
@@ -244,8 +266,7 @@ fn encode_pre_policy_announce(
                 attrs.except_next_hop().chain(std::iter::once(&mp_reach)),
                 four_octet_as,
                 add_path,
-            )
-            .ok()?
+            )?
         }
     };
     encode_update(&update)

@@ -16,11 +16,12 @@ use prometheus::{
 
 /// BMP source-drop reasons written by the session and peer manager, reaped by
 /// `BgpMetrics::reap_non_rib_peer_series`.
-const BMP_SESSION_SOURCE_DROP_REASONS: [&str; 4] = [
+const BMP_SESSION_SOURCE_DROP_REASONS: [&str; 5] = [
     "channel_full",
     "channel_closed",
     "state_query_timeout",
     "no_stats_available",
+    "encode_error",
 ];
 
 /// BMP source-drop reasons written by the RIB post-policy Adj-RIB-In tap,
@@ -4043,7 +4044,7 @@ impl BgpMetrics {
             Opts::new(
                 "bmp_source_drops_total",
                 "Per-peer BMP events or periodic reports dropped before BmpManager by reason \
-                 (channel_full, channel_closed, state_query_timeout, no_stats_available, \
+                 (channel_full, channel_closed, state_query_timeout, no_stats_available, encode_error, \
                  batch_over_limit, rib_in_post_channel_full, rib_in_post_channel_closed)",
             ),
             &["peer", "reason"],

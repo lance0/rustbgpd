@@ -4385,7 +4385,9 @@ within its bounded deadline; `no_stats_available` means zero statistics were
 available for that peer on that tick (for example, the RIB stats query missed
 its deadline for an EVPN-only peer or an Add-Path-receive peer without
 rejected-route retention), so the zero-count report was omitted per RFC 7854
-§4.8. `batch_over_limit` means that one change of a neighbor's routes for
+§4.8. `encode_error` means that a received route was too long to rebuild and is
+missing from a `rib_in_pre` table, whose family then has no End-of-RIB.
+`batch_over_limit` means that one change of a neighbor's routes for
 `rib_in_post` had more rows than the BMP queue holds;
 `rib_in_post_channel_full` means that queue was full. In either case, affected
 collectors reconnect for a fresh table. `rib_in_post_channel_closed` means

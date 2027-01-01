@@ -747,6 +747,68 @@ async fn bmp_pre_table_marks_incomplete_families_without_end_of_rib() {
     );
 }
 
+/// A neighbor without four-octet AS numbers sends `AS4_PATH` for the last AS
+/// only. The rebuilt one has the whole path and is then too long by one byte.
+/// The route is left out, not withdrawn, and its family does not end, also when
+/// the rest of the table is in later pages.
+#[tokio::test]
+async fn bmp_pre_table_with_a_route_too_long_to_rebuild_has_no_end_of_rib() {
+    let mut f = retaining(|_| {}).await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![V4, V6];
+    negotiated.four_octet_as = false;
+    install_test_negotiated_session(&mut f.session, negotiated);
+    let mut attributes = vec![0x40, 1, 1, 0]; // ORIGIN
+    attributes.extend([0x40, 2, 6, 2, 2]); // AS_PATH 65002 AS_TRANS
+    attributes.extend([65002_u16, 23456].map(u16::to_be_bytes).concat());
+    attributes.extend([0x40, 3, 4, 10, 0, 0, 2]); // NEXT_HOP
+    let communities: Vec<u8> = (0..16_368_u32).flat_map(u32::to_be_bytes).collect();
+    attributes.extend([0xD0, 8]);
+    attributes.extend(u16::try_from(communities.len()).unwrap().to_be_bytes());
+    attributes.extend(communities);
+    attributes.extend([0xC0, 17, 6, 2, 1]); // AS4_PATH 4200000001
+    attributes.extend(4_200_000_001_u32.to_be_bytes());
+    let long = UpdateMessage {
+        withdrawn_routes: Bytes::new(),
+        path_attributes: attributes.into(),
+        nlri: Bytes::from_static(&[24, 10, 1, 0]),
+    };
+    assert_eq!(long.encoded_len(), 65_532, "the neighbor may send this");
+    f.session.process_update(long).await;
+    super::sweep::fill(&mut f.session, Afi::Ipv4, 0..3);
+    assert_eq!(
+        super::sweep::store(&f).rows(Some(Afi::Ipv4), None).count(),
+        4
+    );
+
+    f.session.bmp_connection = 47;
+    for page_size in [1, BMP_PRE_POLICY_PAGE_SIZE] {
+        crate::session::bmp_pre::TEST_PAGE_SIZE.set(page_size);
+        let messages = bmp_table(&mut f, 47);
+        let (ends, rows): (Vec<_>, Vec<_>) = messages.iter().partition(|m| m.end_of_rib);
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let update = decode_bmp_update(row, false, false, &[]).update;
+            assert_eq!((update.announced.len(), update.withdrawn.len()), (1, 0));
+        }
+        let ends: Vec<_> = ends
+            .iter()
+            .map(|end| {
+                decode_bmp_update(end, false, false, &[])
+                    .update
+                    .end_of_rib_family()
+            })
+            .collect();
+        assert_eq!(ends, [Some(V6)], "only the family with every route ends");
+    }
+    let dropped: Vec<_> = counter_samples(&f.session.metrics, "bmp_source_drops_total")
+        .into_iter()
+        .filter(|(labels, _)| labels["reason"] == "encode_error")
+        .map(|(_, count)| count)
+        .collect();
+    assert_eq!(dropped, [2.0], "one for each table");
+}
+
 #[tokio::test]
 async fn bmp_pre_table_stops_for_another_connection_and_without_retention() {
     let mut f = retaining(|_| {}).await;

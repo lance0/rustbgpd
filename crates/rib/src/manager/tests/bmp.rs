@@ -1870,6 +1870,7 @@ fn post_dump_ipv6_chunk_visits_only_its_family() {
         family: 1,
         after: None,
         emit_eor: false,
+        incomplete: false,
         vpn_page: None,
     });
     let (reply, mut reply_rx) = oneshot::channel();

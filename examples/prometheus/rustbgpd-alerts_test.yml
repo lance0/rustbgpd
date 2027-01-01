@@ -2893,7 +2893,9 @@ tests:
                 event or report was lost;
                 a state_query_timeout or no_stats_available increment means one
                 periodic report was omitted and will be retried on the next
-                tick. After batch_over_limit or rib_in_post_channel_full, post-policy
+                tick.
+                After encode_error, a pre-policy table lacks a route and has no End-of-RIB for its family.
+                After batch_over_limit or rib_in_post_channel_full, post-policy
                 collectors reconnect for a fresh table. For rib_in_post_channel_closed,
                 the BMP manager has stopped. Check the daemon logs and restart
                 rustbgpd to restore collection.
@@ -2913,7 +2915,9 @@ tests:
                 event or report was lost;
                 a state_query_timeout or no_stats_available increment means one
                 periodic report was omitted and will be retried on the next
-                tick. After batch_over_limit or rib_in_post_channel_full, post-policy
+                tick.
+                After encode_error, a pre-policy table lacks a route and has no End-of-RIB for its family.
+                After batch_over_limit or rib_in_post_channel_full, post-policy
                 collectors reconnect for a fresh table. For rib_in_post_channel_closed,
                 the BMP manager has stopped. Check the daemon logs and restart
                 rustbgpd to restore collection.
@@ -2933,7 +2937,9 @@ tests:
                 increment means a source-channel
                 event or report was lost; a state_query_timeout or
                 no_stats_available increment means one periodic report was
-                omitted and will be retried on the next tick. After batch_over_limit
+                omitted and will be retried on the next tick.
+                After encode_error, a pre-policy table lacks a route and has no End-of-RIB for its family.
+                After batch_over_limit
                 or rib_in_post_channel_full, post-policy collectors reconnect for a
                 fresh table. For rib_in_post_channel_closed, the BMP manager has
                 stopped. Check the daemon logs and restart rustbgpd to restore collection.
@@ -2953,7 +2959,9 @@ tests:
                 increment means a source-channel
                 event or report was lost; a state_query_timeout or
                 no_stats_available increment means one periodic report was
-                omitted and will be retried on the next tick. After batch_over_limit
+                omitted and will be retried on the next tick.
+                After encode_error, a pre-policy table lacks a route and has no End-of-RIB for its family.
+                After batch_over_limit
                 or rib_in_post_channel_full, post-policy collectors reconnect for a
                 fresh table. For rib_in_post_channel_closed, the BMP manager has
                 stopped. Check the daemon logs and restart rustbgpd to restore collection.
