@@ -10569,6 +10569,7 @@ impl PeerManager {
                         super::lifecycle::copy_import_limits(&mut next, &prior);
                     }
                 }
+                next.local_address = prior.local_address;
                 next.local_ipv6_nexthop = prior.local_ipv6_nexthop;
                 next.remove_private_as = prior.remove_private_as;
                 next.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);

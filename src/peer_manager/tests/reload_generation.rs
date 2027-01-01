@@ -12063,3 +12063,168 @@ async fn pins_retiring_dataset_reader() {
     );
     harness.shutdown().await;
 }
+
+fn local_address_compound_configs(sequential: bool, edit: &str) -> (Config, Config) {
+    let current = load_test_config(
+        "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\nlisten_addresses = [\"127.0.0.2\"]\n[global.telemetry]\nlog_format = \"json\"\n[peer_groups.edge]\nlocal_address = \"127.0.0.2\"\n[peer_groups.other]\nlocal_address = \"127.0.0.3\"\n[[neighbors]]\naddress = \"127.0.0.10\"\nremote_asn = 65002\npeer_group = \"edge\"\n[[neighbors]]\naddress = \"127.0.0.11\"\nremote_asn = 65003\n",
+    );
+    let mut next = current.clone();
+    let y = Some("127.0.0.3".to_owned());
+    next.neighbors[0].local_address = y.clone();
+    match edit {
+        "removed" => {
+            next.peer_groups.remove("edge");
+            next.neighbors[0].peer_group = None;
+        }
+        "moved" => {
+            next.neighbors[0].peer_group = Some("other".into());
+            next.neighbors[0].local_address = None;
+        }
+        "fallback" => {
+            next.peer_groups.get_mut("edge").unwrap().local_address = None;
+            next.neighbors[0].local_address = None;
+        }
+        _ => next.peer_groups.get_mut("edge").unwrap().local_address = y,
+    }
+    if matches!(edit, "listener" | "fallback") {
+        next.global.listen_addresses = Some(vec!["127.0.0.3".parse().unwrap()]);
+    }
+    if sequential {
+        next.neighbors[1].md5_password = Some("example".into());
+    }
+    (current, next)
+}
+
+async fn run_local_address_compound_case(sequential: bool, edit: &str) {
+    use crate::reload;
+    let (current, next) = local_address_compound_configs(sequential, edit);
+    let mut h = GenerationHarness::new(&current);
+    let pk = key("127.0.0.10".parse().unwrap());
+    let sid = h.session_id("127.0.0.10");
+    h.mgr.peers.get_mut(&pk).unwrap().configured_local_address = Some("127.0.0.2".parse().unwrap());
+    let (tx, rx) = mpsc::channel(16);
+    let (itx, irx) = mpsc::channel(16);
+    h.mgr.rx = rx;
+    h.mgr.internal_rx = Some(irx);
+    let (obs, mut observed) = mpsc::unbounded_channel();
+    h.mgr.test_command_hook = Some(Arc::new(move |mgr, cmd| {
+        if matches!(cmd, PeerManagerCommand::ListPeers { .. }) {
+            let p = &mgr.peers[&pk];
+            obs.send((
+                p.session_id(),
+                p.transport_config.local_address,
+                p.configured_local_address,
+            ))
+            .unwrap();
+        }
+    }));
+    let task = tokio::spawn(h.mgr.run());
+    let trace = reload::SighupReloadTraceHandle::default();
+    let outcome = Box::pin(reload::reload_config_with_tcp_ao_recorded(
+        reload::SighupReloadPlan {
+            baseline_runtime: current.clone(),
+            desired: crate::config::AcceptedConfigSnapshot::from_config_for_test(next),
+            honor_redrive: reload::HonorRedrive::default(),
+            running_cluster_id: None,
+        },
+        None,
+        None,
+        &tx,
+        Some(&itx),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(Arc::clone(&trace)),
+    ))
+    .await;
+    assert_eq!(
+        trace.lock().unwrap().route,
+        Some(if sequential {
+            "sequential"
+        } else {
+            "generation"
+        })
+    );
+    let reload::SighupReloadOutcome::Acknowledged(result) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(
+        matches!(result.completion, reload::SighupCompletion::Complete),
+        "{:?}",
+        result.completion
+    );
+    assert_eq!(
+        result.runtime.global.listen_addresses,
+        current.global.listen_addresses
+    );
+    let (reply, _wait) = oneshot::channel();
+    tx.send(PeerManagerCommand::ListPeers { reply })
+        .await
+        .unwrap();
+    let (after, source, configured) = observed.recv().await.unwrap();
+    let fallback = edit == "fallback";
+    assert_eq!(after == sid, fallback);
+    assert_eq!(
+        source,
+        Some(
+            if fallback { "127.0.0.2" } else { "127.0.0.3" }
+                .parse()
+                .unwrap()
+        )
+    );
+    assert_eq!(configured, if fallback { None } else { source });
+    task.abort();
+    h.rib.abort();
+}
+
+#[tokio::test]
+async fn local_address_compound_reload_matrix() {
+    for sequential in [false, true] {
+        for edit in ["both", "removed", "moved", "listener", "fallback"] {
+            Box::pin(run_local_address_compound_case(sequential, edit)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn deferred_dynamic_member_keeps_local_address_across_hot_edits() {
+    let fixture = RsFixture::new();
+    let mut prior = fixture.load();
+    prior.peer_groups.get_mut("members").unwrap().local_address = Some("10.9.0.8".into());
+    let mut h = GenerationHarness::new(&prior);
+    let peer = h.add_dynamic("10.9.0.2", "members", true);
+    let sid = h.mgr.peers[&peer].session_id();
+    let x = Some("10.9.0.8".parse().unwrap());
+    h.mgr.peers.get_mut(&peer).unwrap().configured_local_address = x;
+    let mut next = prior.clone();
+    next.peer_groups.get_mut("members").unwrap().local_address = Some("10.9.0.9".into());
+    for hot in [false, true] {
+        if hot {
+            next.peer_groups
+                .get_mut("members")
+                .unwrap()
+                .gr_peer_restart_time_max = Some(1800);
+        }
+        let result = h.apply(&next).await;
+        assert!(
+            matches!(result, ReloadGenerationOutcome::Applied(_)),
+            "{result:?}"
+        );
+        let p = &h.mgr.peers[&peer];
+        assert_eq!(p.session_id(), sid);
+        assert_eq!(p.transport_config.local_address, x);
+        let listed = h.mgr.list_peers().await;
+        assert_eq!(
+            listed
+                .iter()
+                .find(|p| p.address == peer.address)
+                .unwrap()
+                .local_address,
+            x,
+            "hot={hot}"
+        );
+    }
+    h.shutdown().await;
+}
