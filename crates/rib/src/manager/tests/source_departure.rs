@@ -7,6 +7,7 @@ mod handoffs;
 mod hold_work;
 mod last_group;
 mod limited_pages;
+mod mixed_work;
 mod private_retirement;
 mod private_retirement_work;
 mod restart_entry;
@@ -286,6 +287,7 @@ fn register_source_only(manager: &mut RibManager) -> mpsc::Receiver<OutboundRout
 
 #[derive(Clone, Copy)]
 enum ProbeArrival {
+    AfterSetup,
     Prequeued,
     AfterEmpty,
     AfterYield,
@@ -320,6 +322,7 @@ fn send_probe(tx: &mpsc::Sender<RibUpdate>) {
 fn queue_probe(arrival: ProbeArrival, tx: mpsc::Sender<RibUpdate>) {
     PROBE_SENT.set(false);
     match arrival {
+        ProbeArrival::AfterSetup => send_probe(&tx),
         ProbeArrival::Prequeued => {
             send_probe(&tx);
             // Keep a fenced FIFO head waiting through the last withdrawal.
@@ -431,7 +434,12 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
     set_quiet_unit_costs(Some([Duration::from_millis(1), Duration::from_millis(9)]));
     WINNER_DURING_DEPARTURE.set(false);
     manager.actor_turn_check = Some(observe_winner);
-    tx.try_send(down(SOURCE)).unwrap();
+    if matches!(arrival, ProbeArrival::AfterSetup) {
+        manager.handle_update(down(SOURCE));
+        assert!(manager.source_departure.is_some() && !manager.departure_page_open());
+    } else {
+        tx.try_send(down(SOURCE)).unwrap();
+    }
     queue_probe(arrival, tx);
     let mut actor = Box::pin(manager.run_actor());
     let mut streams: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
@@ -1269,11 +1277,23 @@ async fn a_single_key_page_with_many_group_members_admits_the_waiting_update() {
     Box::pin(departure(Shape::Grouped, 32, 16, ProbeArrival::Prequeued)).await;
 }
 
+// Setup saw no head and expected four narrow pages. All 64 keys fit
+// in one mixed page, even with an UPDATE waiting when that page opens.
+#[tokio::test(start_paused = true)]
+async fn mixed_arrival_after_install_before_first_poll_has_a_seam() {
+    Box::pin(departure(Shape::Mixed, 8, 64, ProbeArrival::AfterSetup)).await;
+}
+
 // A synchronous sender can arrive inside the quiet poll itself. A producer
 // sharing the current-thread executor also needs a yield before it can enqueue.
 #[tokio::test(start_paused = true)]
 async fn a_late_update_reaches_the_loc_rib_before_the_last_withdrawal() {
-    for shape in [Shape::Private, Shape::FlowSpec, Shape::Grouped] {
+    for shape in [
+        Shape::Private,
+        Shape::FlowSpec,
+        Shape::Grouped,
+        Shape::Mixed,
+    ] {
         for (members, arrival) in [
             (8, ProbeArrival::AfterEmpty),
             (32, ProbeArrival::AfterYield),

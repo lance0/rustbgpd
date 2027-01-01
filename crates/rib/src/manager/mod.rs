@@ -10146,17 +10146,16 @@ impl RibManager {
                     tokio::task::yield_now().await;
                     continue;
                 }
-                // While nothing admissible waits, run consecutive departure
-                // units for a short budget. The first queued message, a lost
-                // notice lane or a unit that would not fit ends the turn: the
-                // next unit may cost as much as the longest one so far. A unit
-                // can lower the budget for the rest of the turn.
+                // Primary work cannot run inside a pinned unicast page.
+                // Keep its units on the same budget until the page closes;
+                // give the next admission or retirement a fresh poll.
                 let started = source_departure::quiet_clock();
                 let mut budget =
                     source_departure::QUIET_LOOP_BUDGET.min(self.remaining_poll_budget());
                 let mut first = true;
                 loop {
                     let unit = source_departure::quiet_clock();
+                    let pinned = self.unicast_departure_open();
                     let retirement_page =
                         self.departure_input_page_due() || self.departure_private_page_due();
                     let departed = self.poll_source_departure_unit(std::mem::take(&mut first));
@@ -10182,7 +10181,8 @@ impl RibManager {
                             .is_some_and(|work| work.after.is_some())
                         || self.source_departure.is_none()
                         || self.dampening_history.notice_failed()
-                        || !self.source_departure_quiet()
+                        || (pinned && !self.departure_page_open())
+                        || !self.departure_loop_ready()
                         || now - started + longest_departure_unit >= budget
                     {
                         break;
