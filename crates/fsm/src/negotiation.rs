@@ -95,7 +95,7 @@ pub fn validate_open(
     // accepts any ASN except our own; otherwise remote_asn == 0 is the
     // dynamic-neighbor sentinel and accepts any ASN from OPEN.
     let asn_mismatch = if config.remote_asn_external {
-        peer_asn == config.local_asn
+        peer_asn == config.local_asn || (config.global_asn != 0 && peer_asn == config.global_asn)
     } else {
         config.remote_asn != 0 && peer_asn != config.remote_asn
     };
@@ -2685,5 +2685,74 @@ mod tests {
         ));
         let err = validate_open(&decoded, &test_config()).unwrap_err();
         assert_eq!((err.code, err.subcode), (NotificationCode::OpenMessage, 0));
+    }
+
+    #[test]
+    fn local_asn_open_and_external_rejection() {
+        // OPEN carries the session's local_asn, using AS_TRANS + 4-octet cap for 4-byte ASNs.
+        let cfg_4byte =
+            PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1)).with_local_asn(4_200_000_100);
+        assert_eq!(cfg_4byte.local_asn, 4_200_000_100);
+        assert_eq!(cfg_4byte.global_asn, 65001);
+        let open_from = |cfg: PeerConfig| {
+            let mut s = crate::Session::new(cfg);
+            let _ = s.handle_event(crate::Event::ManualStart);
+            s.handle_event(crate::Event::TcpConnectionConfirmed)
+                .into_iter()
+                .find_map(|a| match a {
+                    crate::Action::SendOpen(o) => Some(o),
+                    _ => None,
+                })
+                .expect("expected SendOpen action")
+        };
+        let open_4byte = open_from(cfg_4byte);
+        assert_eq!(open_4byte.my_as, rustbgpd_wire::constants::AS_TRANS);
+        assert!(
+            open_4byte
+                .capabilities
+                .contains(&Capability::FourOctetAs { asn: 4_200_000_100 })
+        );
+
+        // 2-byte local_asn under 4-byte global_asn puts the 2-byte local_asn in my_as and cap 65.
+        let cfg_2byte =
+            PeerConfig::new(4_200_000_001, 65002, Ipv4Addr::new(10, 0, 0, 1)).with_local_asn(65100);
+        let open_2byte = open_from(cfg_2byte);
+        assert_eq!(open_2byte.my_as, 65100);
+        assert!(
+            open_2byte
+                .capabilities
+                .contains(&Capability::FourOctetAs { asn: 65100 })
+        );
+
+        // remote_asn = "external" rejects both local_asn and global_asn with Bad Peer AS.
+        let mut ext_cfg =
+            PeerConfig::new(65001, 0, Ipv4Addr::new(10, 0, 0, 1)).with_local_asn(65100);
+        ext_cfg.remote_asn_external = true;
+
+        for forbidden_peer_as in [65100u32, 65001u32] {
+            let mut open = peer_open();
+            open.my_as = u16::try_from(forbidden_peer_as).unwrap();
+            open.capabilities = vec![
+                Capability::MultiProtocol {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                },
+                Capability::FourOctetAs {
+                    asn: forbidden_peer_as,
+                },
+            ];
+            let err = validate_open(&open, &ext_cfg).unwrap_err();
+            assert_eq!(
+                (err.code, err.subcode),
+                (NotificationCode::OpenMessage, open_subcode::BAD_PEER_AS),
+                "external peer advertising AS {forbidden_peer_as} must be refused with Bad Peer AS"
+            );
+        }
+
+        // Any other external ASN succeeds.
+        let mut ok_open = peer_open();
+        ok_open.my_as = 65002;
+        let neg = validate_open(&ok_open, &ext_cfg).unwrap();
+        assert_eq!(neg.peer_asn, 65002);
     }
 }

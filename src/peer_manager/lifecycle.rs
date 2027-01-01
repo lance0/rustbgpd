@@ -1575,6 +1575,7 @@ impl PeerManager {
             description: managed.description.clone(),
             peer_group: managed.peer_group.clone(),
             local_address: managed.configured_local_address,
+            local_asn: managed.configured_local_asn,
             admin_down: managed.admin_down.clone(),
             restore_admin_enabled: Some(managed.enabled),
             restore_graceful_shutdown: managed.advertise_graceful_shutdown,
@@ -2098,6 +2099,23 @@ impl PeerManager {
             )));
         }
 
+        if let Some(las) = config.local_asn
+            && let Some((policy, term)) = config
+                .export_policy
+                .as_ref()
+                .and_then(rustbgpd_policy::PolicyChain::self_prepend_action)
+        {
+            let policy_label = policy.map_or_else(
+                || "export policy".to_string(),
+                |name| format!("export policy {name:?}"),
+            );
+            let term_label = term.map_or_else(String::new, |t| format!(" term {t:?}"));
+            return Err(PeerLifecycleError::Invalid(format!(
+                "peer {peer_key}: {policy_label}{term_label} uses `prepend as self`, which cannot be combined with local_asn {las} (`self` resolves to global asn {} rather than local_asn {las}); prepend an explicit ASN instead",
+                self.local_asn
+            )));
+        }
+
         let (mut transport, label, peer_group, import_policy, export_policy) = (
             self.build_transport_config(&config),
             config.description.clone(),
@@ -2296,6 +2314,7 @@ impl PeerManager {
                     description,
                     peer_group,
                     configured_local_address: config.local_address,
+                    configured_local_asn: config.local_asn,
                     enabled,
                     operator_disabled: false,
                     admin_down,

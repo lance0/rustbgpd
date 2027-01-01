@@ -490,6 +490,7 @@ fn empty_neighbor(address: IpAddr) -> Neighbor {
         gr_eor_grace_time: None,
         llgr_stale_time: None,
         local_address: None,
+        local_asn: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -648,7 +649,7 @@ fn parse_neighbor_set_path(elem: &[gnmi::PathElem]) -> Result<SetPath, GnmiSetEr
                 }
                 "local-as" => {
                     return Err(GnmiSetError::Unimplemented(
-                        "OpenConfig neighbor config/local-as is not supported; rustbgpd is single-AS"
+                        "OpenConfig neighbor config/local-as is not supported via gNMI Set; configure local_asn in TOML or via NeighborService"
                             .to_string(),
                     ));
                 }

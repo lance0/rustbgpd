@@ -1627,23 +1627,41 @@ impl CompiledChain {
     /// note and the FRR/BIRD comparison).
     #[must_use]
     pub fn peer_prepend_action(&self) -> Option<(Option<&str>, Option<&str>)> {
-        use crate::engine::PrependAs;
-        let carries_peer_prepend = |term: &Term| {
+        self.computed_prepend_action(crate::engine::PrependAs::PeerAs)
+    }
+
+    /// The first `prepend as self` action in the chain, as the owning
+    /// `(policy-name, term-name)` pair for diagnostics — `None` when
+    /// the chain carries no `self`-derived prepend.
+    ///
+    /// Export chains attached to a neighbor with a per-neighbor `local_asn`
+    /// refuse `prepend as self` because compiled chains resolve `self` to
+    /// `[global].asn` rather than the session's `local_asn`.
+    #[must_use]
+    pub fn self_prepend_action(&self) -> Option<(Option<&str>, Option<&str>)> {
+        self.computed_prepend_action(crate::engine::PrependAs::LocalAs)
+    }
+
+    fn computed_prepend_action(
+        &self,
+        target: crate::engine::PrependAs,
+    ) -> Option<(Option<&str>, Option<&str>)> {
+        let carries_prepend = |term: &Term| {
             let (TermAction::Permit(mods) | TermAction::Done(mods) | TermAction::Continue(mods)) =
                 &term.action
             else {
                 return false;
             };
-            mods.as_path_prepend.iter().any(|prepend| {
-                prepend.asn == crate::engine::PrependAsn::Computed(PrependAs::PeerAs)
-            })
+            mods.as_path_prepend
+                .iter()
+                .any(|prepend| prepend.asn == crate::engine::PrependAsn::Computed(target))
         };
         for policy in &self.policies {
             for term in &policy.terms {
                 // Attribute a hit inside a loop body to the enclosing
                 // top-level term — that is the name explain and the
                 // attach-time rejection render.
-                if term.any_term(&carries_peer_prepend) {
+                if term.any_term(&carries_prepend) {
                     return Some((policy.name.as_deref(), term.name.as_deref()));
                 }
             }

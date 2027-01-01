@@ -385,6 +385,28 @@ impl EffectiveGracefulRestartTimers {
     }
 }
 
+fn validate_neighbor_local_asn_value(
+    subject: &str,
+    local_asn: u32,
+    global_asn: u32,
+) -> Result<(), ConfigError> {
+    if local_asn == 0 {
+        return Err(ConfigError::InvalidNeighborConfig {
+            address: subject.to_string(),
+            field: "local_asn".to_string(),
+            reason: "must be > 0".to_string(),
+        });
+    }
+    if local_asn == global_asn {
+        return Err(ConfigError::InvalidNeighborConfig {
+            address: subject.to_string(),
+            field: "local_asn".to_string(),
+            reason: format!("must differ from global asn ({global_asn})"),
+        });
+    }
+    Ok(())
+}
+
 fn parse_usable_unicast_local_address(value: &str) -> Result<IpAddr, String> {
     let addr = value.parse::<IpAddr>().map_err(|error| error.to_string())?;
     let usable = match addr {
@@ -723,6 +745,19 @@ impl Config {
             prefix,
         )
         .map_err(PeerModeViolation::reason)?;
+        if let Some(las) = group.local_asn {
+            if remote_asn == self.global.asn {
+                return Err(format!(
+                    "local_asn ({las}) requires eBGP (remote_asn {remote_asn} == global asn {})",
+                    self.global.asn
+                ));
+            }
+            if remote_asn == las {
+                return Err(format!(
+                    "local_asn ({las}) requires eBGP (remote_asn {remote_asn} == local_asn {las})"
+                ));
+            }
+        }
         if let Some(codes) = &group.discard_path_attributes {
             self.validate_effective_discard(codes, group.route_server_client.unwrap_or(false))?;
         }
@@ -1574,6 +1609,44 @@ impl Config {
                 group,
             )?;
 
+            if let Some(las) = neighbor.local_asn {
+                validate_neighbor_local_asn_value(&neighbor.label(), las, self.global.asn)?;
+            }
+            let effective_local_asn = neighbor
+                .local_asn
+                .or_else(|| group.and_then(|g| g.local_asn));
+            if let Some(las) = effective_local_asn {
+                if neighbor.remote_asn.is_internal() {
+                    return Err(ConfigError::InvalidNeighborConfig {
+                        address: neighbor.label(),
+                        field: "local_asn".to_string(),
+                        reason: format!(
+                            "local_asn ({las}) requires eBGP and cannot be used with remote_asn = \"internal\""
+                        ),
+                    });
+                }
+                if !neighbor.remote_asn.is_external() {
+                    if remote_asn == self.global.asn {
+                        return Err(ConfigError::InvalidNeighborConfig {
+                            address: neighbor.label(),
+                            field: "local_asn".to_string(),
+                            reason: format!(
+                                "local_asn ({las}) requires eBGP (remote_asn {remote_asn} == global asn {})",
+                                self.global.asn
+                            ),
+                        });
+                    }
+                    if remote_asn == las {
+                        return Err(ConfigError::InvalidNeighborConfig {
+                            address: neighbor.label(),
+                            field: "local_asn".to_string(),
+                            reason: format!(
+                                "local_asn ({las}) requires eBGP (remote_asn {remote_asn} == local_asn {las})"
+                            ),
+                        });
+                    }
+                }
+            }
             if let Some(mode) = neighbor.remove_private_as.as_deref() {
                 validate_remove_private_as_mode(mode, None)?;
             }
@@ -4720,6 +4793,28 @@ fn validate_peer_group(
         validate_local_address(value)?;
     }
 
+    if let Some(las) = group.local_asn {
+        validate_neighbor_local_asn_value(&format!("peer_group.{name}"), las, local_asn)?;
+        if group.route_reflector_client == Some(true) {
+            return Err(ConfigError::InvalidNeighborConfig {
+                address: format!("peer_group.{name}"),
+                field: "local_asn".to_string(),
+                reason: format!(
+                    "local_asn ({las}) requires eBGP and cannot be combined with route_reflector_client"
+                ),
+            });
+        }
+        if group.orr_vantage.is_some() {
+            return Err(ConfigError::InvalidNeighborConfig {
+                address: format!("peer_group.{name}"),
+                field: "local_asn".to_string(),
+                reason: format!(
+                    "local_asn ({las}) requires eBGP and cannot be combined with orr_vantage"
+                ),
+            });
+        }
+    }
+
     if let Some(value) = group.local_ipv6_nexthop.as_deref() {
         validate_local_ipv6_nexthop(value)?;
     }
@@ -4757,7 +4852,7 @@ fn validate_peer_group(
         local_asn,
         store,
     )?;
-    resolve_chain_with_store(
+    let group_export_chain = resolve_chain_with_store(
         &group.export_policy_chain,
         definitions,
         rpol,
@@ -4768,6 +4863,22 @@ fn validate_peer_group(
         local_asn,
         store,
     )?;
+    if let Some(las) = group.local_asn
+        && let Some((policy, term)) = group_export_chain
+            .as_ref()
+            .and_then(rustbgpd_policy::PolicyChain::self_prepend_action)
+    {
+        let policy_label = policy.map_or_else(
+            || "export policy".to_string(),
+            |p| format!("export policy {p:?}"),
+        );
+        let term_label = term.map_or_else(String::new, |t| format!(" term {t:?}"));
+        return Err(ConfigError::InvalidPolicyEntry {
+            reason: format!(
+                "peer_group {name:?}: {policy_label}{term_label} uses `prepend as self`, which cannot be combined with local_asn {las} (`self` resolves to global asn {local_asn} rather than local_asn {las}); prepend an explicit ASN instead"
+            ),
+        });
+    }
 
     Ok(())
 }

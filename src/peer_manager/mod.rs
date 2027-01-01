@@ -699,6 +699,8 @@ struct ManagedPeerState {
     peer_group: Option<String>,
     /// Explicitly configured or peer-group-inherited per-neighbor `local_address`.
     configured_local_address: Option<IpAddr>,
+    /// Explicitly configured or peer-group-inherited per-neighbor `local_asn`.
+    configured_local_asn: Option<u32>,
     enabled: bool,
     /// An explicit disable is in force, whatever latch the peer has as well.
     operator_disabled: bool,
@@ -2639,7 +2641,9 @@ impl PeerManager {
         } else {
             config.families.clone()
         };
-        let mut peer = PeerConfig::new(self.local_asn, config.remote_asn, self.router_id);
+        let effective_local_asn = config.local_asn.unwrap_or(self.local_asn);
+        let mut peer = PeerConfig::new(effective_local_asn, config.remote_asn, self.router_id);
+        peer.global_asn = self.local_asn;
         peer.remote_asn_external = config.remote_asn_external;
         peer.hold_time = config.hold_time.unwrap_or(DEFAULT_HOLD_TIME);
         peer.min_hold_time = config.min_hold_time;

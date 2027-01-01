@@ -748,6 +748,7 @@ async fn add_peer_and_reload_still_refuse_missing_link_local_interface() {
                 description: Some("test-peer".to_string()),
                 peer_group: None,
                 local_address: None,
+                local_asn: None,
                 hold_time: None,
                 min_hold_time: None,
                 send_hold_time: None,

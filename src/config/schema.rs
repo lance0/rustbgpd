@@ -1919,6 +1919,21 @@ define_neighbor_and_peer_group_configs! {
                 /// See the neighbor-level `local_address`.
             }
         }
+        local_asn: Option<u32> {
+            neighbor {
+                /// Optional per-neighbor local ASN override (eBGP-only; replace
+                /// behavior: OPEN and outbound `AS_PATH` use `local_asn`, inbound
+                /// `AS_PATH` is unchanged). Overrides any `local_asn` inherited
+                /// from `peer_group`. Must be non-zero and differ from
+                /// `[global].asn` and `remote_asn`.
+                #[schemars(range(min = 1))]
+            }
+            peer_group {
+                /// Optional local ASN override inherited by eBGP neighbors (and
+                /// dynamic neighbors) in this group. See neighbor `local_asn`.
+                #[schemars(range(min = 1))]
+            }
+        }
         local_ipv6_nexthop: Option<String> {
             neighbor {
                 /// Explicit IPv6 next-hop for eBGP advertisements when the TCP session
@@ -2355,6 +2370,7 @@ impl fmt::Debug for Neighbor {
             .field("gr_eor_grace_time", &self.gr_eor_grace_time)
             .field("llgr_stale_time", &self.llgr_stale_time)
             .field("local_address", &self.local_address)
+            .field("local_asn", &self.local_asn)
             .field("local_ipv6_nexthop", &self.local_ipv6_nexthop)
             .field("route_reflector_client", &self.route_reflector_client)
             .field("orr_vantage", &self.orr_vantage)
@@ -2644,6 +2660,7 @@ impl fmt::Debug for PeerGroupConfig {
             .field("gr_eor_grace_time", &self.gr_eor_grace_time)
             .field("llgr_stale_time", &self.llgr_stale_time)
             .field("local_address", &self.local_address)
+            .field("local_asn", &self.local_asn)
             .field("local_ipv6_nexthop", &self.local_ipv6_nexthop)
             .field("route_reflector_client", &self.route_reflector_client)
             .field("orr_vantage", &self.orr_vantage)

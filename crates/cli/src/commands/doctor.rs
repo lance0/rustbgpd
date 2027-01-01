@@ -1873,10 +1873,12 @@ fn llgr_retention_checks(
 fn is_ibgp(config: &crate::proto::NeighborConfig, local_asn: Option<u32>) -> Option<bool> {
     // `remote_asn = "internal"` reads remote_asn 0 with its mode; a numeric
     // neighbor (or an older daemon without the mode) is iBGP on the local AS.
+    // A per-neighbor `local_asn` override is eBGP-only.
     Some(
         match crate::proto::RemoteAsnMode::try_from(config.remote_asn_mode) {
             Ok(crate::proto::RemoteAsnMode::Internal) => true,
             Ok(crate::proto::RemoteAsnMode::External) => false,
+            _ if config.local_asn.is_some() => false,
             _ => config.remote_asn == local_asn?,
         },
     )
@@ -6880,6 +6882,7 @@ async fn run_with_deadlines(
                                     .and_then(|c| c.local_address.as_deref())
                                     .filter(|addr| !addr.is_empty())
                                     .map(ToOwned::to_owned),
+                                local_asn: cfg.and_then(|c| c.local_asn),
                                 remote_asn: cfg.map(|c| c.remote_asn).unwrap_or(0),
                                 remote_asn_mode: output::remote_asn_mode_label(cfg),
                                 learned_peer_address: n.learned_peer_address.clone(),
@@ -7638,6 +7641,7 @@ mod tests {
                 address: address.to_string(),
                 interface: interface.to_string(),
                 local_address: None,
+                local_asn: None,
                 remote_asn: 65001,
                 remote_asn_mode: "numeric",
                 learned_peer_address: String::new(),

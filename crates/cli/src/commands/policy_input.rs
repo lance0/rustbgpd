@@ -190,6 +190,8 @@ pub struct JsonPeerGroupDefinition {
     #[serde(default)]
     pub local_address: Option<String>,
     #[serde(default)]
+    pub local_asn: Option<u32>,
+    #[serde(default)]
     pub local_ipv6_nexthop: Option<String>,
     #[serde(default)]
     pub route_reflector_client: Option<bool>,
@@ -243,6 +245,7 @@ impl From<JsonPeerGroupDefinition> for proto::PeerGroupDefinition {
             gr_stale_routes_time: j.gr_stale_routes_time,
             llgr_stale_time: j.llgr_stale_time,
             local_address: j.local_address,
+            local_asn: j.local_asn,
             local_ipv6_nexthop: j.local_ipv6_nexthop,
             route_reflector_client: j.route_reflector_client,
             orr_vantage: j.orr_vantage,

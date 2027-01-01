@@ -454,6 +454,7 @@ impl GenerationHarness {
                     description: resolved.label,
                     peer_group: resolved.peer_group,
                     configured_local_address: None,
+                    configured_local_asn: None,
                     enabled: true,
                     operator_disabled: false,
                     hold_time: Some(resolved.transport_config.peer.hold_time),
@@ -12223,6 +12224,51 @@ async fn deferred_dynamic_member_keeps_local_address_across_hot_edits() {
                 .unwrap()
                 .local_address,
             x,
+            "hot={hot}"
+        );
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn deferred_dynamic_member_keeps_local_asn_across_hot_edits() {
+    let fixture = RsFixture::new();
+    let mut prior = fixture.load();
+    prior.peer_groups.get_mut("members").unwrap().local_asn = Some(65100);
+    let mut h = GenerationHarness::new(&prior);
+    let peer = h.add_dynamic("10.9.0.2", "members", true);
+    let sid = h.mgr.peers[&peer].session_id();
+    h.mgr.peers.get_mut(&peer).unwrap().configured_local_asn = Some(65100);
+    h.mgr.peers.get_mut(&peer).unwrap().transport_config.peer = h.mgr.peers[&peer]
+        .transport_config
+        .peer
+        .clone()
+        .with_local_asn(65100);
+    let mut next = prior.clone();
+    next.peer_groups.get_mut("members").unwrap().local_asn = Some(65101);
+    for hot in [false, true] {
+        if hot {
+            next.peer_groups
+                .get_mut("members")
+                .unwrap()
+                .gr_peer_restart_time_max = Some(1800);
+        }
+        let result = h.apply(&next).await;
+        assert!(
+            matches!(result, ReloadGenerationOutcome::Applied(_)),
+            "{result:?}"
+        );
+        let p = &h.mgr.peers[&peer];
+        assert_eq!(p.session_id(), sid);
+        assert_eq!(p.transport_config.peer.local_asn, 65100);
+        let listed = h.mgr.list_peers().await;
+        assert_eq!(
+            listed
+                .iter()
+                .find(|p| p.address == peer.address)
+                .unwrap()
+                .local_asn,
+            Some(65100),
             "hot={hot}"
         );
     }

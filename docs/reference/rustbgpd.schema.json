@@ -2364,6 +2364,15 @@
             "null"
           ]
         },
+        "local_asn": {
+          "description": "Optional per-neighbor local ASN override (eBGP-only; replace\nbehavior: OPEN and outbound `AS_PATH` use `local_asn`, inbound\n`AS_PATH` is unchanged). Overrides any `local_asn` inherited\nfrom `peer_group`. Must be non-zero and differ from\n`[global].asn` and `remote_asn`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
         "local_ipv6_nexthop": {
           "description": "Explicit IPv6 next-hop for eBGP advertisements when the TCP session\nis IPv4. If not set, the local IPv6 socket address is used (if\navailable); otherwise IPv6 routes are suppressed for this peer.",
           "type": [
@@ -3119,6 +3128,15 @@
             "string",
             "null"
           ]
+        },
+        "local_asn": {
+          "description": "Optional local ASN override inherited by eBGP neighbors (and\ndynamic neighbors) in this group. See neighbor `local_asn`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
         },
         "local_ipv6_nexthop": {
           "description": "Explicit IPv6 next-hop. See the neighbor-level `local_ipv6_nexthop`.",

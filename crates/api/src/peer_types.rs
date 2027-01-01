@@ -2299,6 +2299,8 @@ pub struct PeerGroupDefinition {
     pub llgr_stale_time: Option<u32>,
     /// Optional local source and inbound destination IP address.
     pub local_address: Option<String>,
+    /// Optional local ASN override (eBGP-only).
+    pub local_asn: Option<u32>,
     /// Optional explicit IPv6 next-hop.
     pub local_ipv6_nexthop: Option<String>,
     /// Optional route-reflector-client override.
@@ -2379,6 +2381,8 @@ pub struct PresenceAwareNeighborCreate {
     pub peer_group: Option<String>,
     /// Optional explicit per-neighbor local source/inbound destination address.
     pub local_address: Option<IpAddr>,
+    /// Optional explicit per-neighbor local ASN override (eBGP-only).
+    pub local_asn: Option<u32>,
     /// Explicit hold-time override.
     pub hold_time: Option<u16>,
     /// Explicit minimum hold-time override.
@@ -2508,6 +2512,8 @@ pub struct PeerManagerNeighborConfig {
     /// Explicitly configured or peer-group-inherited per-neighbor local
     /// source and inbound destination IP address.
     pub local_address: Option<IpAddr>,
+    /// Explicitly configured or peer-group-inherited per-neighbor local ASN.
+    pub local_asn: Option<u32>,
     /// Config-owned administrative-down state: `Some(reason)` adds the peer
     /// disabled (an empty reason sends no RFC 9003 shutdown communication);
     /// `None` adds it enabled.
@@ -3097,6 +3103,8 @@ pub struct PeerInfo {
     pub peer_group: Option<String>,
     /// Configured or peer-group-inherited per-neighbor local address, if any.
     pub local_address: Option<IpAddr>,
+    /// Configured or peer-group-inherited per-neighbor local ASN, if any.
+    pub local_asn: Option<u32>,
     /// Current FSM state.
     pub state: SessionState,
     /// Whether the peer is administratively enabled.

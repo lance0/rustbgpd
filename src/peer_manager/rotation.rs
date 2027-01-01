@@ -1967,6 +1967,7 @@ mod tests {
                     description: address.to_string(),
                     peer_group: None,
                     configured_local_address: None,
+                    configured_local_asn: None,
                     enabled: true,
                     operator_disabled: false,
                     hold_time: Some(90),

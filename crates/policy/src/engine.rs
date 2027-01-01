@@ -1762,6 +1762,15 @@ impl PolicyChain {
         }
     }
 
+    /// The first member that uses `prepend as self`, as `(policy name, term)`.
+    #[must_use]
+    pub fn self_prepend_action(&self) -> Option<(Option<&str>, Option<&str>)> {
+        self.policies.iter().find_map(|named| {
+            let (rpol_policy, term) = named.rpol.as_deref()?.self_prepend_action()?;
+            Some((rpol_policy.or(named.name.as_deref()), term))
+        })
+    }
+
     /// The first member whose `set_next_hop` can execute for a route of
     /// `family`, as `(policy name, term)`; `None` names an inline policy.
     /// `.rpol` members are analysed per term

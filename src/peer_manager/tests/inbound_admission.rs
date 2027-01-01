@@ -1054,6 +1054,7 @@ async fn a_deleted_static_neighbor_ends_a_dead_lettered_graceful_shutdown() {
             description: Some("test-peer".to_string()),
             peer_group: None,
             local_address: None,
+            local_asn: None,
             hold_time: None,
             min_hold_time: None,
             send_hold_time: None,

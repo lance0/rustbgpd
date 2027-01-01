@@ -3130,6 +3130,7 @@ impl PeerManager {
         // completed unit. For the walk it bounds a stalled RIB, not the
         // walk's total time.
         if !restore {
+            self.validate_targets_local_asn_export(&targets)?;
             let preflight = super::boxed(|| {
                 self.preflight_import_transitions(
                     &targets,
@@ -6817,7 +6818,7 @@ impl PeerManager {
             .filter_map(|(peer_key, managed)| {
                 // Any policy sees ASPA `unknown` for every iBGP route.
                 if matches!(dependency, ImportValidationDependency::Aspa)
-                    && managed.remote_asn == self.local_asn
+                    && managed.remote_asn == managed.transport_config.peer.local_asn
                 {
                     return None;
                 }
@@ -8910,6 +8911,38 @@ impl PeerManager {
         }
     }
 
+    /// A running session with `local_asn` must never get an export policy that
+    /// prepends `self`, whatever the order of the steps in a reload.
+    fn validate_targets_local_asn_export(
+        &self,
+        targets: &[ResolvedPeerPolicy],
+    ) -> Result<(), PolicySnapshotFailure> {
+        for target in targets {
+            let key = PeerKey::new(target.address, target.interface.clone());
+            if let Some(managed) = self.peers.get(&key)
+                && let Some(las) = managed.configured_local_asn
+                && let Some((policy, term)) = target
+                    .export_policy
+                    .as_ref()
+                    .and_then(PolicyChain::self_prepend_action)
+            {
+                let policy_label = policy.map_or_else(
+                    || "export policy".to_string(),
+                    |name| format!("export policy {name:?}"),
+                );
+                let term_label = term.map_or_else(String::new, |t| format!(" term {t:?}"));
+                return Err(PolicySnapshotFailure::rejected_code(
+                    RuntimeConfigPolicyFailureCode::PreflightRejected,
+                    format!(
+                        "{key}: {policy_label}{term_label} uses `prepend as self`, which cannot be installed on a session running local_asn {las} (`self` resolves to global asn {} rather than local_asn {las}); prepend an explicit ASN instead",
+                        self.local_asn
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Shared catalog-change fan-out: resolve every affected peer's
     /// chains against `next_config`, commit them through the rollback-capable
     /// resolved-policy snapshot path, then adopt `next_config` as the
@@ -8923,6 +8956,7 @@ impl PeerManager {
         next_config: Option<&Config>,
         targets: Vec<ResolvedPeerPolicy>,
     ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure> {
+        self.validate_targets_local_asn_export(&targets)?;
         // The install is the edit's first effect, so the room its chains need
         // is checked ahead of it.
         self.require_rib_room_for(&targets, OperatorReadAdmission::Served)
@@ -9227,6 +9261,7 @@ impl PeerManager {
             gr_eor_grace_time: None,
             llgr_stale_time: None,
             local_address: None,
+            local_asn: None,
             local_ipv6_nexthop: None,
             route_reflector_client: None,
             orr_vantage: None,
@@ -9747,6 +9782,7 @@ impl PeerManager {
             description: resolved.label,
             peer_group: resolved.peer_group,
             local_address: resolved.local_address,
+            local_asn: resolved.local_asn,
             admin_down: resolved.admin_down,
             restore_admin_enabled: None,
             restore_graceful_shutdown: false,
@@ -10570,6 +10606,7 @@ impl PeerManager {
                     }
                 }
                 next.local_address = prior.local_address;
+                next.local_asn = prior.local_asn;
                 next.local_ipv6_nexthop = prior.local_ipv6_nexthop;
                 next.remove_private_as = prior.remove_private_as;
                 next.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);

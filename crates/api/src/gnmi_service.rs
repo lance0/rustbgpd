@@ -2881,9 +2881,9 @@ fn neighbor_leaf_value(peer: &PeerInfo, local_as: u32, leaf: NeighborLeaf) -> Op
             crate::peer_types::RemoteAsnMode::External
             | crate::peer_types::RemoteAsnMode::Internal => peer.negotiated_remote_asn?,
         }),
-        // `local-as` is derived from the global ASN: rustbgpd is single-AS and
-        // has no per-neighbor local-as override.
-        NeighborLeaf::LocalAs => LeafValue::U32(local_as),
+        // Session effective local AS: per-neighbor/peer-group `local_asn`
+        // override when set, otherwise `[global].asn`.
+        NeighborLeaf::LocalAs => LeafValue::U32(peer.local_asn.unwrap_or(local_as)),
         NeighborLeaf::SessionState => LeafValue::Str(session_state_name(peer.state).to_string()),
         // `flap_count` counts transitions out of Established. Every ended
         // session entered Established first, so transitions into Established
@@ -9317,6 +9317,73 @@ mod tests {
             expect_protocol_key(&protocol("BGP", "OTHER")).unwrap_err(),
             tonic::Code::NotFound,
             "protocol name OTHER is not present",
+        );
+    }
+
+    #[tokio::test]
+    async fn get_and_subscribe_neighbor_local_as_uses_session_local_asn() {
+        let mut custom = test_peer("203.0.113.2".parse().unwrap());
+        custom.local_asn = Some(65100);
+        let default_peer = test_peer("203.0.113.3".parse().unwrap());
+
+        let service = test_service(vec![custom.clone(), default_peer.clone()]);
+
+        // Get: neighbor with local_asn reports 65100; neighbor without reports global 65001.
+        for (addr, expected) in [("203.0.113.2", "65100"), ("203.0.113.3", "65001")] {
+            let response = service
+                .get(get_request(mounted_path(&[
+                    pe("bgp"),
+                    pe("neighbors"),
+                    keyed_pe("neighbor", "neighbor-address", addr),
+                    pe("state"),
+                    pe("local-as"),
+                ])))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                json_ietf_values(&response),
+                vec![expected.to_string()],
+                "gNMI Get local-as for {addr}"
+            );
+        }
+
+        // Subscribe ONCE: neighbor with local_asn streams 65100.
+        let mut harness = serve(test_service(vec![custom, default_peer])).await;
+        let list = subscription_list(
+            gnmi::subscription_list::Mode::Once,
+            gnmi::SubscriptionMode::TargetDefined,
+            mounted_path(&[
+                pe("bgp"),
+                pe("neighbors"),
+                keyed_pe("neighbor", "neighbor-address", "203.0.113.2"),
+                pe("state"),
+                pe("local-as"),
+            ]),
+        );
+        let mut stream = harness
+            .client
+            .subscribe(tokio_stream::iter(vec![subscribe_msg(list)]))
+            .await
+            .unwrap()
+            .into_inner();
+        let first = stream.message().await.unwrap().unwrap();
+        let Some(gnmi::subscribe_response::Response::Update(notification)) = first.response else {
+            panic!("expected Subscribe Update notification");
+        };
+        assert_eq!(notification.update.len(), 1);
+        let Some(gnmi::typed_value::Value::JsonIetfVal(bytes)) = notification.update[0]
+            .val
+            .as_ref()
+            .and_then(|v| v.value.as_ref())
+        else {
+            panic!("expected JSON_IETF value");
+        };
+        assert_eq!(std::str::from_utf8(bytes).unwrap(), "65100");
+        let second = stream.message().await.unwrap().unwrap();
+        assert_eq!(
+            second.response,
+            Some(gnmi::subscribe_response::Response::SyncResponse(true))
         );
     }
 }

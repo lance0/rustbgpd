@@ -184,6 +184,7 @@ fn json_neighbor(n: &crate::proto::NeighborState) -> JsonNeighbor {
             .and_then(|c| c.local_address.as_deref())
             .filter(|addr| !addr.is_empty())
             .map(ToOwned::to_owned),
+        local_asn: cfg.and_then(|c| c.local_asn),
         remote_asn: cfg.map(|c| c.remote_asn).unwrap_or(0),
         remote_asn_mode: output::remote_asn_mode_label(cfg),
         learned_peer_address: n.learned_peer_address.clone(),
@@ -589,6 +590,7 @@ fn json_neighbor_detail(n: &crate::proto::NeighborState) -> JsonNeighborDetail {
             .and_then(|c| c.local_address.as_deref())
             .filter(|addr| !addr.is_empty())
             .map(ToOwned::to_owned),
+        local_asn: cfg.and_then(|c| c.local_asn),
         remote_asn: cfg.map(|c| c.remote_asn).unwrap_or(0),
         remote_asn_mode: output::remote_asn_mode_label(cfg),
         learned_peer_address: n.learned_peer_address.clone(),
@@ -840,6 +842,9 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
             .filter(|addr| !addr.is_empty())
     {
         rows.field(0, "Local Address", local_addr);
+    }
+    if !retained && let Some(local_asn) = cfg.and_then(|c| c.local_asn) {
+        rows.field(0, "Local ASN", local_asn);
     }
     if let Some(discovery) = output::discovery_state_label(n) {
         let learned = if n.learned_peer_address.is_empty() {
@@ -1708,6 +1713,7 @@ pub struct AddNeighborOpts {
     pub max_prefixes: Option<u32>,
     pub peer_group: Option<String>,
     pub local_address: Option<String>,
+    pub local_asn: Option<u32>,
     pub max_prefix_restart_seconds: Option<u32>,
     pub families: Vec<String>,
     pub required_families: Vec<String>,
@@ -1769,6 +1775,7 @@ fn add_neighbor_request(address: &str, opts: AddNeighborOpts) -> AddNeighborRequ
                 remote_asn,
                 remote_asn_mode: remote_asn_mode.into(),
                 local_address: opts.local_address,
+                local_asn: opts.local_asn,
                 description: opts.description.unwrap_or_default(),
                 hold_time: opts.hold_time.unwrap_or(0),
                 min_hold_time: opts.min_hold_time,
@@ -2496,6 +2503,7 @@ mod tests {
                 min_hold_time: Some(121),
                 discard_path_attributes: vec![122],
                 local_address: None,
+                local_asn: None,
             }),
             state: 6,
             uptime_seconds: u64::MAX,
@@ -3844,6 +3852,7 @@ Last Error:                  last_error-value
             max_prefixes: None,
             peer_group: None,
             local_address: None,
+            local_asn: None,
             max_prefix_restart_seconds: None,
             families: Vec::new(),
             required_families: Vec::new(),

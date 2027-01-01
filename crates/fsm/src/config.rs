@@ -70,8 +70,13 @@ pub fn default_send_hold_time(hold_time: u16) -> u32 {
     reason = "PeerConfig mirrors independent negotiated BGP feature knobs"
 )]
 pub struct PeerConfig {
-    /// Our ASN (4-byte).
+    /// Our ASN for this session (4-byte; `[global].asn` unless overridden by
+    /// per-neighbor/peer-group `local_asn`).
     pub local_asn: u32,
+    /// Daemon-wide global ASN (4-byte). Equals `local_asn` unless this session
+    /// overrides its local AS; used for external OPEN admission and dual-AS
+    /// inbound loop detection.
+    pub global_asn: u32,
     /// Expected remote ASN (4-byte). `0` accepts any ASN (dynamic
     /// neighbors) unless [`Self::remote_asn_external`] is set.
     pub remote_asn: u32,
@@ -161,6 +166,7 @@ impl Default for PeerConfig {
     fn default() -> Self {
         Self {
             local_asn: 0,
+            global_asn: 0,
             remote_asn: 0,
             remote_asn_external: false,
             local_router_id: Ipv4Addr::UNSPECIFIED,
@@ -199,11 +205,20 @@ impl PeerConfig {
     pub fn new(local_asn: u32, remote_asn: u32, local_router_id: Ipv4Addr) -> Self {
         Self {
             local_asn,
+            global_asn: local_asn,
             remote_asn,
             local_router_id,
             families: vec![(Afi::Ipv4, Safi::Unicast)],
             ..Default::default()
         }
+    }
+
+    /// Override the session's local ASN while retaining the daemon's global ASN
+    /// for external OPEN admission and inbound `AS_PATH` loop detection.
+    #[must_use]
+    pub fn with_local_asn(mut self, local_asn: u32) -> Self {
+        self.local_asn = local_asn;
+        self
     }
 
     /// The configured families minus IPv4 unicast when
@@ -434,6 +449,7 @@ pub(crate) mod test_support {
     pub(crate) fn test_config() -> PeerConfig {
         PeerConfig {
             local_asn: 65001,
+            global_asn: 65001,
             remote_asn: 65002,
             remote_asn_external: false,
             local_router_id: Ipv4Addr::new(10, 0, 0, 1),

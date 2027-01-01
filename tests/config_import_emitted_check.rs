@@ -644,3 +644,51 @@ fn bird_and_frr_max_prefix_actions_pass_rustbgpd_check() {
         );
     }
 }
+
+#[test]
+fn bird_local_as_template_cases_pass_rustbgpd_check() {
+    let cases = [
+        (
+            "bird-local-as-override.conf",
+            "router id 192.0.2.1;
+             protocol bgp primary { local 192.0.2.1 as 65001; neighbor 192.0.2.2 as 65002; ipv4 { import all; export all; }; }
+             template bgp migrated { local 192.0.2.1 as 65100; ipv4 { import all; export all; }; }
+             protocol bgp stays_global from migrated { local 192.0.2.1 as 65001; neighbor 192.0.2.3 as 65003; }
+             protocol bgp uses_template from migrated { neighbor 192.0.2.4 as 65004; }
+",
+        ),
+        (
+            "bird-local-as-internal.conf",
+            "router id 192.0.2.1;
+             protocol bgp primary { local 192.0.2.1 as 65001; neighbor 192.0.2.2 as 65002; ipv4 { import all; export all; }; }
+             template bgp migrated { local 192.0.2.1 as 65100; ipv4 { import all; export all; }; }
+             protocol bgp internal_via_template from migrated { neighbor 192.0.2.5 as 65100; }
+",
+        ),
+        (
+            "bird-local-as-chain.conf",
+            "router id 192.0.2.1;
+             protocol bgp primary { local 192.0.2.1 as 65001; neighbor 192.0.2.2 as 65002; ipv4 { import all; export all; }; }
+             template bgp base_tpl { local 192.0.2.1 as 65100; ipv4 { import all; export all; }; }
+             template bgp child_tpl from base_tpl { hold time 90; }
+             protocol bgp via_chain from child_tpl { neighbor 192.0.2.6 as 65006; }
+",
+        ),
+    ];
+    for (name, source) in cases {
+        let imported = import_source(SourceFormat::Bird, name, source).expect("bird import");
+        let (code, stdout, stderr) = run_check(&imported.config_toml);
+        assert_eq!(
+            code,
+            Some(0),
+            "{name}: rustbgpd --check rejected emitted config
+stdout:
+{stdout}
+stderr:
+{stderr}
+config:
+{}",
+            imported.config_toml
+        );
+    }
+}

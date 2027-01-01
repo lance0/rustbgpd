@@ -72,6 +72,12 @@ impl RemoteAsn {
         self == Self::External
     }
 
+    /// `remote_asn = "internal"`.
+    #[must_use]
+    pub fn is_internal(self) -> bool {
+        self == Self::Internal
+    }
+
     /// `numeric`, `external` or `internal`, as `--diff` and the API name it.
     #[must_use]
     pub fn mode(self) -> &'static str {
@@ -423,6 +429,7 @@ fn bind_time_projection(resolved: ResolvedNeighbor) -> BindTimeProjection {
     let ResolvedNeighbor {
         mut transport_config,
         local_address: _,
+        local_asn: _,
         admin_down,
         max_prefix_restart_seconds,
         label: _,

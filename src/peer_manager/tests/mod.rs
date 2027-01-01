@@ -185,6 +185,7 @@ pub(super) fn make_config(addr: IpAddr, asn: u32) -> PeerManagerNeighborConfig {
         llgr_stale_time: 0,
         gr_restart_eligible: false,
         local_address: None,
+        local_asn: None,
         local_ipv6_nexthop: None,
         route_reflector_client: false,
         orr_vantage: None,
@@ -653,6 +654,7 @@ fn insert_test_managed_peer_for_key(
                 description: "test".to_string(),
                 peer_group: None,
                 configured_local_address: None,
+                configured_local_asn: None,
                 enabled: true,
                 operator_disabled: false,
                 hold_time: Some(hold),
@@ -1037,6 +1039,7 @@ fn insert_test_scoped_managed_peer(
                 description: interface.to_string(),
                 peer_group: None,
                 configured_local_address: None,
+                configured_local_asn: None,
                 enabled: true,
                 operator_disabled: false,
                 hold_time: Some(hold),
@@ -1525,6 +1528,7 @@ fn config_neighbor(addr: IpAddr, remote_asn: u32) -> crate::config::Neighbor {
         gr_eor_grace_time: None,
         llgr_stale_time: None,
         local_address: None,
+        local_asn: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -1592,6 +1596,7 @@ fn insert_test_dynamic_managed_peer(
                 description: format!("dynamic:{range_peer_group}"),
                 peer_group: Some(range_peer_group.to_string()),
                 configured_local_address: None,
+                configured_local_asn: None,
                 enabled,
                 operator_disabled: false,
                 hold_time: Some(hold),
@@ -2287,6 +2292,7 @@ mod inbound_admission;
 mod lifecycle;
 mod link_failover;
 mod local_address;
+mod local_asn;
 mod max_prefix;
 mod metrics;
 mod operator_read_wait;

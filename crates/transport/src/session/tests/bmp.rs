@@ -1822,3 +1822,57 @@ async fn a_lost_bmp_copy_cancels_the_running_replay() {
     assert!(!token.is_valid());
     assert!(session.replay_eor_suppressed);
 }
+
+/// BMP Peer Up carries the session's `local_asn` in its sent OPEN PDU, not `global_asn`.
+#[tokio::test]
+async fn bmp_peer_up_sent_open_carries_session_local_asn() {
+    let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    session.config.peer = session.config.peer.clone().with_local_asn(65100);
+    let mut fsm = rustbgpd_fsm::Session::new(session.config.peer.clone());
+    let _ = fsm.handle_event(rustbgpd_fsm::Event::ManualStart);
+    let local_open = fsm
+        .handle_event(rustbgpd_fsm::Event::TcpConnectionConfirmed)
+        .into_iter()
+        .find_map(|a| match a {
+            rustbgpd_fsm::Action::SendOpen(o) => Some(o),
+            _ => None,
+        })
+        .unwrap();
+    let remote_open = rustbgpd_wire::OpenMessage {
+        version: 4,
+        my_as: 65002,
+        hold_time: 90,
+        bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+        capabilities: vec![
+            rustbgpd_wire::Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            rustbgpd_wire::Capability::FourOctetAs { asn: 65002 },
+        ],
+    };
+    let mut sent_buf = bytes::BytesMut::new();
+    local_open.encode(&mut sent_buf).unwrap();
+    let mut recv_buf = bytes::BytesMut::new();
+    remote_open.encode(&mut recv_buf).unwrap();
+    session.local_open_pdu = Some(sent_buf.freeze());
+    session.remote_open_pdu = Some(recv_buf.freeze());
+    let negotiated = negotiated_session(65002, false);
+    install_test_negotiated_session(&mut session, negotiated);
+
+    let event = session.build_bmp_peer_up_event();
+    session.emit_bmp_event(event);
+    let BmpEvent::PeerUp { local_open, .. } = bmp_rx.try_recv().unwrap() else {
+        panic!("expected BMP PeerUp event");
+    };
+    let mut body = local_open.slice(rustbgpd_wire::constants::HEADER_LEN..);
+    let body_len = body.len();
+    let decoded = rustbgpd_wire::OpenMessage::decode(&mut body, body_len).unwrap();
+    assert_eq!(decoded.my_as, 65100);
+    assert!(
+        decoded
+            .capabilities
+            .contains(&rustbgpd_wire::Capability::FourOctetAs { asn: 65100 }),
+        "BMP Peer Up sent OPEN must advertise session local_asn"
+    );
+}

@@ -256,6 +256,7 @@ fn build_transport_config_reflects_every_transport_field() {
         description: "sentinel-description".to_string(),
         peer_group: Some("rr-clients".to_string()),
         local_address: Some("10.255.0.1".parse().unwrap()),
+        local_asn: Some(65100),
         hold_time: Some(240),
         send_hold_time: Some(600),
         slow_peer_threshold_pct: 77,
@@ -344,6 +345,7 @@ fn build_transport_config_reflects_every_transport_field() {
         description: _description, // NON-TRANSPORT: operator label only.
         peer_group,
         local_address,
+        local_asn,
         admin_down: _admin_down, // NON-TRANSPORT: manager-owned admin state.
         hold_time,
         send_hold_time,
@@ -404,6 +406,8 @@ fn build_transport_config_reflects_every_transport_field() {
     assert_eq!(t.remote_addr.ip(), *address, "address");
     assert_eq!(t.peer_interface, *interface, "interface");
     assert_eq!(t.peer_scope_id, *scope_id, "scope_id");
+    assert_eq!(t.peer.local_asn, local_asn.unwrap(), "local_asn");
+    assert_eq!(t.peer.global_asn, 65001, "global_asn");
     assert_eq!(t.peer.remote_asn, *remote_asn, "remote_asn");
     assert_eq!(
         t.peer.remote_asn_external, *remote_asn_external,
