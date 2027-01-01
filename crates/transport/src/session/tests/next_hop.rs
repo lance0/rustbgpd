@@ -5825,18 +5825,34 @@ async fn ipv6_next_hop_override_without_extended_nexthop_uses_the_default_next_h
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HopExport {
+    Shared,
+    PerClient,
+    AddPath,
+}
+
 async fn advertised_hop_case(
     remote_asn: u32,
     rs: bool,
     extended: bool,
-    per_client_best: bool,
+    mode: HopExport,
     hop: IpAddr,
+    mut route: Route,
 ) {
     let (mut session, rib_rx) = make_test_session_with_rib(65001, remote_asn);
     session.config.route_server_client = rs;
-    let (client, _server) = connected_stream_pair().await;
+    let (client, mut server) = connected_stream_pair().await;
     session.test_install_stream(client);
-    session.negotiated = Some(Arc::new(negotiated_session(remote_asn, extended)));
+    let mut negotiated = negotiated_session(remote_asn, extended);
+    let add_path = mode == HopExport::AddPath;
+    if add_path {
+        session.config.peer.add_path_send = true;
+        negotiated
+            .add_path_families
+            .insert((Afi::Ipv4, Safi::Unicast), AddPathMode::Send);
+    }
+    install_test_negotiated_session(&mut session, negotiated);
     let local = session.publish_export_profile().local_ipv4().unwrap();
     let (_query_tx, query_rx) = mpsc::channel(8);
     let manager = rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new());
@@ -5850,7 +5866,7 @@ async fn advertised_hop_case(
     })
     .await
     .unwrap();
-    let (outbound_tx, _rx) = mpsc::channel(16);
+    let (outbound_tx, mut outbound) = mpsc::channel(16);
     tx.send(RibUpdate::PeerUp {
         supersedes: None,
         peer,
@@ -5865,18 +5881,29 @@ async fn advertised_hop_case(
         is_ebgp: remote_asn != 65001,
         route_reflector_client: false,
         orr_vantage: None,
-        per_client_best,
+        per_client_best: mode == HopExport::PerClient,
         interpret_rfc1997: true,
-        add_path_send_families: vec![],
+        add_path_send_families: if add_path {
+            vec![((Afi::Ipv4, Safi::Unicast), 2)]
+        } else {
+            vec![]
+        },
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
     .await
     .unwrap();
 
-    let mut route = make_route(100);
+    assert_eq!(
+        outbound.recv().await.unwrap().end_of_rib,
+        [(Afi::Ipv4, Safi::Unicast)]
+    );
     route.peer = PeerId::from_ipv4(Ipv4Addr::new(192, 0, 2, 9));
     let prefix = route.prefix;
+    let source = add_path.then_some(rustbgpd_rib::update::RouteSourceIdentity {
+        peer: route.peer,
+        path_id: route.path_id,
+    });
     let fallback = hop.is_ipv6() && !extended;
     let expected = if !fallback {
         hop
@@ -5901,12 +5928,47 @@ async fn advertised_hop_case(
     .unwrap();
 
     export::WIRE_HOP_READS.take();
-    check_advertised_hop(tx, peer, prefix, expected, fallback).await;
+    let advertised_id =
+        check_advertised_hop(tx, peer, prefix, expected, fallback, source, mode).await;
     task.abort();
     assert_eq!(
         export::WIRE_HOP_READS.take(),
         if hop.is_ipv6() { 2 } else { 0 }
     );
+    let update = outbound.try_recv().expect("admitted announcement");
+    check_hop_wire(&mut session, &mut server, update, expected, advertised_id).await;
+}
+
+async fn check_hop_wire(
+    session: &mut PeerSession,
+    server: &mut TcpStream,
+    update: OutboundRouteUpdate,
+    expected: IpAddr,
+    advertised_id: u32,
+) {
+    let add_path = advertised_id != 0;
+    session.test_drain_outbound(update).await;
+    let Message::Update(frame) =
+        tokio::time::timeout(Duration::from_secs(3), read_single_bgp_message(server))
+            .await
+            .unwrap()
+    else {
+        panic!("expected UPDATE")
+    };
+    let parsed = frame.parse(true, add_path, &[]).unwrap();
+    let wire_hops: Vec<_> = parsed
+        .attributes
+        .iter()
+        .filter_map(|attr| match attr {
+            PathAttribute::NextHop(ip) => Some(IpAddr::V4(*ip)),
+            PathAttribute::MpReachNlri(mp) => Some(mp.next_hop),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(wire_hops, [expected]);
+    if add_path {
+        assert_eq!(parsed.announced[0].path_id, advertised_id);
+    }
 }
 
 async fn check_advertised_hop(
@@ -5915,19 +5977,24 @@ async fn check_advertised_hop(
     prefix: Prefix,
     expected: IpAddr,
     fallback: bool,
-) {
+    source: Option<rustbgpd_rib::update::RouteSourceIdentity>,
+    mode: HopExport,
+) -> u32 {
     let (reply, explained) = oneshot::channel();
     tx.send(RibUpdate::ExplainAdvertisedRoute {
         peer,
         prefix,
         rd: None,
         labeled: false,
-        source: None,
+        source,
         reply,
     })
     .await
     .unwrap();
     let explain = explained.await.unwrap().unwrap();
+    if mode == HopExport::Shared {
+        assert!(explain.update_group_id.is_some());
+    }
     let (reply, page) = oneshot::channel();
     tx.send(RibUpdate::QueryRoutesPage {
         scope: rustbgpd_rib::RouteQueryScope::Advertised { peer },
@@ -5955,17 +6022,61 @@ async fn check_advertised_hop(
             .any(|s| s.detail.contains("requires Extended Next Hop (RFC 8950)")),
         fallback
     );
+    if source.is_some() {
+        assert_ne!(explain.path_id, 0);
+        assert_eq!(explain.path_id, page.routes[0].path_id);
+    }
+    page.routes[0].path_id
+}
+
+#[tokio::test]
+async fn ipv4_mp_hop_survives_an_inapplicable_ipv6_export_rewrite() {
+    let (mut input, mut rx) = make_test_session_with_rib(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    input.test_install_stream(client);
+    establish_test_session(&mut input, 65002).await;
+    install_test_negotiated_session(&mut input, negotiated_session(65002, false));
+    rfc7606_drain(&mut rx);
+    // AFI 1, SAFI 1 with a four-byte hop, no body NLRI or classic NEXT_HOP.
+    input
+        .process_update(UpdateMessage {
+            withdrawn_routes: Bytes::new(),
+            path_attributes: Bytes::from_static(&[
+                0x40, 1, 1, 0, // ORIGIN
+                0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xea, // AS_PATH [65002]
+                0x80, 14, 13, 0, 1, 1, 4, 10, 0, 0, 2, 0, 24, 203, 0, 113,
+            ]),
+            nlri: Bytes::new(),
+        })
+        .await;
+    let RibUpdate::RoutesReceived { mut announced, .. } = rx.try_recv().unwrap() else {
+        panic!("missing MP announcement")
+    };
+    let route = announced.pop().unwrap();
+    assert_eq!(route.next_hop, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+    let rewrite = "2001:db8::1".parse().unwrap();
+    for (asn, rs, extended, mode) in [
+        (65003, true, false, HopExport::Shared),
+        (65001, false, false, HopExport::Shared),
+        (65003, true, false, HopExport::PerClient),
+        (65003, true, false, HopExport::AddPath),
+        (65003, true, true, HopExport::Shared),
+        (65003, false, false, HopExport::Shared),
+    ] {
+        advertised_hop_case(asn, rs, extended, mode, rewrite, route.clone()).await;
+    }
 }
 
 #[tokio::test]
 async fn advertised_ipv4_hop_follows_the_wire_profile() {
-    for per_client_best in [false, true] {
+    for mode in [HopExport::Shared, HopExport::PerClient] {
         advertised_hop_case(
             65003,
             false,
             false,
-            per_client_best,
+            mode,
             "192.0.2.22".parse().unwrap(),
+            make_route(100),
         )
         .await;
         for (remote_asn, rs) in [(65003, false), (65001, false), (65003, true)] {
@@ -5974,8 +6085,9 @@ async fn advertised_ipv4_hop_follows_the_wire_profile() {
                     remote_asn,
                     rs,
                     extended,
-                    per_client_best,
+                    mode,
                     "2001:db8::1".parse().unwrap(),
+                    make_route(100),
                 )
                 .await;
             }
