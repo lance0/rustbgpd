@@ -38,6 +38,7 @@ pub(super) enum Op {
     Replay(usize),
     /// A peer returns as a client of the reflector, or as a non-client.
     Role(usize),
+    Wide(super::wide::Op),
 }
 
 thread_local! {
@@ -136,6 +137,7 @@ impl Harness {
         match op {
             Op::Turns(count) => turns(count).await,
             Op::Swap(seed) => self.swap(seed).await,
+            Op::Wide(op) => self.apply_wide(op).await,
             Op::Role(peer) => {
                 self.non_clients ^= 1 << peer;
                 self.up(peer).await;
@@ -276,7 +278,7 @@ fn refresh_ops(rng: &mut Rng, config: &mut Config) -> Vec<super::Op> {
     ops
 }
 
-fn paged_history(seed: u64) -> (Config, Vec<super::Op>) {
+pub(super) fn paged_history(seed: u64) -> (Config, Vec<super::Op>) {
     // Multiples of six stay free for histories with more than 1,024 routes.
     // Those take too many turns at this page size.
     let seed = seed / 5 * 6 + seed % 5 + 1;
@@ -331,7 +333,7 @@ fn paged_history(seed: u64) -> (Config, Vec<super::Op>) {
 /// The histories of a route reflector whose peers change between client and
 /// non-client. A source can do so with its routes kept, so only the role
 /// says that some peers must gain or lose them.
-fn reflector_history(seed: u64) -> (Config, Vec<super::Op>) {
+pub(super) fn reflector_history(seed: u64) -> (Config, Vec<super::Op>) {
     let (mut config, ops) = paged_history(seed);
     let mut rng = Rng(!seed.rotate_left(32));
     config.ibgp = true;
@@ -367,8 +369,15 @@ fn reflector_peers_whose_roles_change_end_with_a_new_sessions_table() {
     check_histories(reflector_history);
 }
 
-fn check_histories(history: fn(u64) -> (Config, Vec<super::Op>)) {
-    let seeds = std::env::var("BEHIND_CLIENT_SEEDS").map_or(0..HISTORIES, |_| seeds());
+pub(super) fn check_histories(history: fn(u64) -> (Config, Vec<super::Op>)) {
+    check_histories_with(history, HISTORIES);
+}
+
+pub(super) fn check_histories_with(
+    history: fn(u64) -> (Config, Vec<super::Op>),
+    default_histories: u64,
+) {
+    let seeds = std::env::var("BEHIND_CLIENT_SEEDS").map_or(0..default_histories, |_| seeds());
     let threads = std::env::var("BEHIND_CLIENT_THREADS").map_or(2, |n| n.parse().unwrap());
     let next = AtomicU64::new(seeds.start);
     let reached = [const { AtomicUsize::new(0) }; JOBS.len()];
@@ -411,7 +420,7 @@ fn check_histories(history: fn(u64) -> (Config, Vec<super::Op>)) {
         panic!("seed {seed}: {reason}\n{config:#?}\n{ops:#?}");
     }
     // A default run that never finds a job between two pages checks nothing.
-    assert!(histories < HISTORIES || reached.iter().all(|&turns| turns > 0));
+    assert!(histories < default_histories || reached.iter().all(|&turns| turns > 0));
 }
 
 /// A reload clears the export policy of a per-client-best member while its

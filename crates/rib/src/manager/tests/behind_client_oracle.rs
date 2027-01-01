@@ -48,8 +48,10 @@ use crate::update::{
 };
 
 mod contract_pairs;
+mod families;
 mod restart_histories;
 mod small_pages;
+mod wide;
 
 const RS_ASN: u32 = 65_000;
 /// Peers `0..CLIENTS` are the clients; the last two only supply routes.
@@ -287,6 +289,9 @@ fn range((first, count): (u8, u8), keys: u8) -> impl Iterator<Item = u8> {
 }
 
 fn attributes(config: &Config, peer: usize, (pref, hide): Body) -> Vec<PathAttribute> {
+    if wide::on() {
+        return wide::attributes(config, peer, (pref, hide));
+    }
     let path = if config.ibgp {
         vec![]
     } else {
@@ -328,8 +333,12 @@ fn update(
                 .iter()
                 .map(|&(index, body)| {
                     let mut row = $make(index, body);
-                    row.attributes = AttrSet::new(attributes(config, peer, body));
-                    row.origin_type = if config.ibgp {
+                    row.attributes = if wide::on() && !config.ibgp {
+                        AttrSet::from_route_server_client(attributes(config, peer, body))
+                    } else {
+                        AttrSet::new(attributes(config, peer, body))
+                    };
+                    row.origin_type = if !wide::external(config, peer) {
                         crate::route::RouteOrigin::Ibgp
                     } else {
                         crate::route::RouteOrigin::Ebgp
@@ -343,7 +352,11 @@ fn update(
     let unicast = |prefix| {
         let mut row = make_route_with_lp(v4(0), source, 100);
         row.prefix = prefix;
-        row.peer_router_id = session_router_id(IpAddr::V4(source));
+        row.peer_router_id = if wide::on() {
+            wide::router(peer)
+        } else {
+            session_router_id(IpAddr::V4(source))
+        };
         if matches!(prefix, Prefix::V6(_)) {
             row.next_hop = IpAddr::V6(source.to_ipv6_mapped());
         }
@@ -381,11 +394,25 @@ fn update(
     match fam {
         Fam::V4 | Fam::V6 => {
             let prefix = |index| match fam {
-                Fam::V4 => Prefix::V4(v4(index)),
+                Fam::V4 => Prefix::V4(v4(wide::key(index).0)),
                 _ => v6(index),
             };
-            *announced = rows!(|index, _| unicast(prefix(index)));
-            *withdrawn = withdraw.iter().map(|&index| (prefix(index), 0)).collect();
+            let path = |index| {
+                if fam == Fam::V4 {
+                    wide::key(index).1
+                } else {
+                    0
+                }
+            };
+            *announced = rows!(|index, _| {
+                let mut row = unicast(prefix(index));
+                row.path_id = path(index);
+                row
+            });
+            *withdrawn = withdraw
+                .iter()
+                .map(|&index| (prefix(index), path(index)))
+                .collect();
         }
         Fam::FlowSpec => {
             *flowspec_announced = rows!(|index, _| rule(index));
@@ -402,7 +429,11 @@ fn update(
             return RibUpdate::VpnRoutesReceived {
                 peer: id(peer),
                 session_id,
-                announced: rows!(|index, body| make_vpn_rib_route(source, index, label(body), 100)),
+                announced: rows!(|index, body| wide::vpn_row(
+                    make_vpn_rib_route(source, index, label(body), 100),
+                    index,
+                    body
+                )),
                 withdrawn: withdraw
                     .iter()
                     .map(|&index| make_vpn_rib_route(source, index, 100, 100).key())
@@ -481,6 +512,10 @@ fn policy(variant: u8) -> Option<PolicyChain> {
             }),
             PolicyAction::Deny,
         ),
+        wide::CHECKED | wide::CHECKED_PRIVATE => {
+            Some(wide::validation_policy(variant == wide::CHECKED_PRIVATE))
+        }
+        wide::LIMITED => Some(wide::limited_policy()),
         small_pages::LISTED => Some(small_pages::listed_chain()),
         // Depends on the client, so it cannot share a group.
         _ => {
@@ -836,6 +871,7 @@ impl Harness {
         if let Some(pair) = config.contract {
             manager = contract_pairs::configure(manager, pair);
         }
+        manager = wide::configure(&config, manager);
         // The outcome must not depend on the host's speed.
         manager.flush_poll_budget = Duration::MAX;
         manager.outbound_row_credit_override = config.credit;
@@ -849,8 +885,19 @@ impl Harness {
         }
         if config.small_pages {
             small_pages::prepare(&mut manager);
+            // One turn joins the pages of a first table.
+            if wide::on() && config.credit != Some(16) {
+                manager.flush_poll_budget = Duration::from_mins(1);
+            }
         }
-        let actor = tokio::spawn(manager.run());
+        let wide = wide::on();
+        let actor = tokio::spawn(async move {
+            if wide {
+                wide::leftovers(&Box::pin(manager.run_actor()).await);
+            } else {
+                Box::pin(manager.run()).await;
+            }
+        });
         let mut harness = Self {
             config,
             tx,
@@ -1041,6 +1088,7 @@ impl Harness {
             if let Some(pair) = self.config.contract {
                 contract_pairs::add_session_options(pair, peer, &mut update);
             }
+            wide::registration(&self.config, peer, &mut update);
             match &mut update {
                 RibUpdate::SetPeerExportContext { local_role, .. } => {
                     *local_role = client.and_then(|client| client.role);
@@ -1085,10 +1133,11 @@ impl Harness {
                 .await;
         }
         for fam in families {
-            if self
-                .config
-                .contract
-                .is_some_and(|pair| pair.withholds_v4_eor(peer, fam))
+            if wide::withholds(&self.config, peer, session_id)
+                || self
+                    .config
+                    .contract
+                    .is_some_and(|pair| pair.withholds_v4_eor(peer, fam))
             {
                 continue;
             }
@@ -1101,6 +1150,7 @@ impl Harness {
             })
             .await;
         }
+        self.registered(peer).await;
         if peer == PEERS - 1 {
             self.set_condition(self.condition).await;
         }
@@ -1131,7 +1181,8 @@ impl Harness {
     /// and a cheaper or a dearer one to the first.
     async fn topology(&self, near: bool) {
         use crate::orr::fixtures::{A, X, Y, link_route, v4_interface, v4_neighbor};
-        let Some(session) = &self.sessions[FILLER_PEER] else {
+        let speaker = if wide::on() { CLIENTS + 1 } else { FILLER_PEER };
+        let Some(session) = &self.sessions[speaker] else {
             return;
         };
         let links = [
@@ -1140,18 +1191,12 @@ impl Harness {
         ];
         self.send(RibUpdate::BgpLsRoutesReceived {
             session_id: session.session_id,
-            peer: id(FILLER_PEER),
+            peer: id(speaker),
             announced: links
                 .map(|(remote, source, cost)| {
                     let interface = v4_interface(Ipv4Addr::new(10, 0, A, remote));
                     let neighbor = v4_neighbor(addr(source));
-                    link_route(
-                        addr(FILLER_PEER),
-                        A,
-                        remote,
-                        Some(cost),
-                        &[interface, neighbor],
-                    )
+                    link_route(addr(speaker), A, remote, Some(cost), &[interface, neighbor])
                 })
                 .into(),
             withdrawn: vec![],
@@ -1941,6 +1986,9 @@ fn run(config: Config, ops: &[Op]) -> Result<Reach, String> {
             // The new sessions of the check start paged replays of their own.
             let after = paged_sends();
             harness.check().await?;
+            if wide::on() {
+                harness.delete_all().await?;
+            }
             let Harness {
                 tx,
                 actor,

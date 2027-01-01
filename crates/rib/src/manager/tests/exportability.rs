@@ -13,7 +13,7 @@ use crate::update::{
     ExactExportKey, ExactExportResult, ExactExportSnapshot,
 };
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct MockExportConfig {
     generation: u64,
     rejected: HashSet<ExactExportKey>,
@@ -24,6 +24,8 @@ struct MockExportConfig {
 
 pub(super) struct MockExactExportEncoder {
     config: RwLock<MockExportConfig>,
+    /// One snapshot until the profile changes, as a session has.
+    current: Mutex<Option<Arc<MockExactExportSnapshot>>>,
     probed: Arc<Mutex<Vec<ExactExportKey>>>,
     probe_batches: Arc<AtomicUsize>,
 }
@@ -38,6 +40,7 @@ impl MockExactExportEncoder {
                 required_scope: None,
                 equivalent_next_hop_actions: false,
             }),
+            current: Mutex::new(None),
             probed: Arc::new(Mutex::new(Vec::new())),
             probe_batches: Arc::new(AtomicUsize::new(0)),
         })
@@ -246,11 +249,18 @@ impl ExactExportEncoder for MockExactExportEncoder {
     }
 
     fn snapshot(&self) -> Arc<dyn ExactExportSnapshot> {
-        Arc::new(MockExactExportSnapshot {
-            config: self.config.read().unwrap().clone(),
-            probed: Arc::clone(&self.probed),
-            probe_batches: Arc::clone(&self.probe_batches),
-        })
+        let config = self.config.read().unwrap();
+        let mut current = self.current.lock().unwrap();
+        let same = current.as_ref().filter(|now| now.config == *config);
+        let snapshot = same.cloned().unwrap_or_else(|| {
+            Arc::new(MockExactExportSnapshot {
+                config: config.clone(),
+                probed: Arc::clone(&self.probed),
+                probe_batches: Arc::clone(&self.probe_batches),
+            })
+        });
+        *current = Some(Arc::clone(&snapshot));
+        snapshot
     }
 }
 
