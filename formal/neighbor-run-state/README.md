@@ -105,7 +105,7 @@ Each run removes one rule or edits the model, and must fail with the named prope
 | `enable-ends-hold` (shipped): an enable starts a session that BFD holds, but inbound connections stay refused | `Failed` |
 | `enable-overrides-failure`: without strict mode, an enable waits for BFD | `Failed` |
 | `enable-cancels-stop`: the stop that a full queue refused before the enable is still sent after it | `Runs` |
-| `waiting-start-is-recheck`: a hold that waits for room to send its `Start` says that the session is stopped, so the next BFD failure is not sent to it | `Failed`, `Gated` |
+| `waiting-start-is-recheck`: a hold that waits for room to send its `Start` says that the session is stopped, so a BFD report that takes back the permit is not sent to it | `Gated` |
 | `original-attests-undo`: a replacement session attests the import undo | `ImportOriginal` |
 
 This model found `disabled-has-no-countdown`, `undone-interval-kept`, `undo-keeps-bfd-retry`, `permit-ends-failure`, `start-ends-hold` and `enable-cancels-stop`. The second never restarted the neighbor, but the rejection announced a restart. `Gated` looks at strict BFD only, but `undo-keeps-bfd-retry` holds without it too. Under `src/peer_manager/tests`, `disable_timeout.rs` has unit tests for the first two, the late stop and the lost restart, `admin_down.rs` for `undo-keeps-bfd-retry`, `rolled_back_limit.rs` for the undone limit, and `bfd.rs` and `bfd_walk.rs` for the rules below.

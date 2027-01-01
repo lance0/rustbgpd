@@ -180,3 +180,130 @@ async fn a_disable_before_the_crash_is_handled_ends_the_stale_route() {
     let kept = orders_that_keep_the_route(Command::Disable, &ALL).await;
     assert_eq!(kept, []);
 }
+
+/// How BFD's Down reaches the peer manager after a rebuild.
+#[derive(Clone, Copy, Debug)]
+enum DownAfterRebuild {
+    /// As a state change, without or with strict mode.
+    Reported { strict: bool },
+    /// In BFD's reply to the reload that rebuilt the session and made it strict.
+    InReloadReply,
+}
+
+/// A change that rebuilds an Established session keeps the routes its stop
+/// retained. BFD fails before it has permitted the replacement to start.
+async fn a_bfd_down_after_a_rebuild_keeps_the_route(
+    case: DownAfterRebuild,
+    change: crate::bfd_runtime::BfdStateChange,
+) -> bool {
+    let (mut fixture, _source) = Box::pin(established_source(
+        make_config(SOURCE, SOURCE_ASN),
+        graceful_open(SOURCE_ASN),
+    ))
+    .await;
+    let strict = matches!(case, DownAfterRebuild::Reported { strict: true });
+    let (reload_tx, mut reload_rx) = mpsc::channel::<crate::bfd_runtime::BfdReloadCommand>(1);
+    fixture.mgr = fixture
+        .mgr
+        .with_bfd_coupling(
+            watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default()).0,
+            crate::bfd_runtime::state_change_channel().1,
+            HashMap::from([(SOURCE, bfd_params(SOURCE, strict))]),
+        )
+        .with_bfd_reload(reload_tx);
+    let in_reply = matches!(case, DownAfterRebuild::InReloadReply);
+    if in_reply {
+        let coupling = fixture.mgr.bfd_coupling.as_mut().unwrap();
+        coupling.pending = Some(HashMap::from([(SOURCE, bfd_params(SOURCE, true))]));
+        coupling.reloading = true;
+    }
+    let outcome = fixture
+        .mgr
+        .reconcile_peers(
+            Vec::new(),
+            Vec::new(),
+            vec![make_config(SOURCE, SOURCE_ASN + 1)],
+        )
+        .await;
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    await_retention(&fixture.rib_tx, fixture.source_peer, 1).await;
+    assert_eq!(fixture.mgr.bfd_withholding(&SOURCE), strict || in_reply);
+
+    if in_reply {
+        let reply = change.clone();
+        let actor = tokio::spawn(async move {
+            let command = reload_rx.recv().await.unwrap();
+            command.reply.send(vec![reply]).unwrap();
+        });
+        fixture.mgr.commit_bfd_reload(None).await.unwrap();
+        actor.await.unwrap();
+    }
+    // The reply does not take the change from the queue.
+    let expect_hold = strict || in_reply || change.is_genuine_down(false);
+    fixture.mgr.handle_bfd_state_change(change).await;
+    assert_eq!(fixture.mgr.bfd_withholding(&SOURCE), expect_hold);
+    // The session's reply follows everything sent to it before.
+    fixture.mgr.peers[&key(SOURCE)]
+        .handle()
+        .query_state()
+        .await
+        .unwrap();
+    let stale = peer_retention(&fixture.rib_tx, fixture.source_peer)
+        .await
+        .stale_routes;
+    fixture.rib_task.abort();
+    stale != 0
+}
+
+#[tokio::test]
+async fn a_bfd_down_after_a_rebuild_ends_the_stale_route() {
+    let mut kept = Vec::new();
+    for case in [
+        DownAfterRebuild::Reported { strict: false },
+        DownAfterRebuild::Reported { strict: true },
+        DownAfterRebuild::InReloadReply,
+    ] {
+        if Box::pin(a_bfd_down_after_a_rebuild_keeps_the_route(
+            case,
+            down(SOURCE),
+        ))
+        .await
+        {
+            kept.push(case);
+        }
+    }
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
+#[tokio::test]
+async fn bfd_restart_retention_distinguishes_a_level_from_an_init_timeout() {
+    use crate::bfd_runtime::BfdStateChange;
+    use crate::peer_manager::tests::bfd::down_ack;
+    use DownAfterRebuild::{InReloadReply, Reported};
+
+    let strict = Reported { strict: true };
+    let relaxed = Reported { strict: false };
+    let timeout = BfdStateChange {
+        previous: Some(rustbgpd_bfd::SessionState::Init),
+        ..down(SOURCE)
+    };
+    let other_revision = BfdStateChange {
+        revision: 1,
+        ..down(SOURCE)
+    };
+    for (case, change, kept) in [
+        (strict, other_revision, true),
+        (strict, down_ack(SOURCE), true),
+        (InReloadReply, down_ack(SOURCE), true),
+        (relaxed, remote_admin_down(SOURCE), true),
+        (relaxed, timeout.clone(), true),
+        (strict, timeout.clone(), false),
+        (InReloadReply, timeout, false),
+    ] {
+        assert_eq!(
+            Box::pin(a_bfd_down_after_a_rebuild_keeps_the_route(case, change)).await,
+            kept,
+            "{case:?}",
+        );
+    }
+}

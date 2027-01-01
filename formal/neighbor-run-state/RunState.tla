@@ -300,8 +300,7 @@ Handle(x) ==   \* handle_bfd_state_change
     IN CASE x.b.msg = "none" -> x
          [] ~x.n.enabled -> [y EXCEPT !.b.hold = "none"]
          [] x.b.msg = "up" -> Release(y)
-         [] Lost(x) -> IF x.b.hold \in {"initial", "failure"}
-                       THEN [y EXCEPT !.b.hold = "failure"] ELSE HoldBgp(y, "Down")
+         [] Lost(x) -> IF x.b.hold = "failure" THEN y ELSE HoldBgp(y, "Down")
          [] x.mode = "strict" /\ x.b.hold \in {"none", "recheck"} -> HoldBgp(y, "Withhold")
          \* Matters only without permit-ends-failure, which leaves a Start under a failure.
          [] x.b.msg = "level" /\ x.b.hold = "failure" -> CancelStart(y)
@@ -424,7 +423,7 @@ Commit ==
            x == IF p.b.msg = "fail" /\ p.mode = "relaxed" THEN [p EXCEPT !.g.lost = b.hold = "failure"] ELSE p
            relaxes == x.mode = "relaxed" /\ x.b.hold \notin {"none", "failure"} /\ ~Lost(x)
            tightens == mode # r.mode /\ x.mode = "strict" /\ ~x.b.off /\ ~x.b.up
-           h == IF x.b.hold \in {"initial", "failure"} THEN x ELSE HoldBgp(x, "Down")
+           h == IF x.b.hold = "failure" \/ (x.b.hold = "initial" /\ ~Lost(x)) THEN x ELSE HoldBgp(x, "Down")
            y == IF relaxes THEN Release(x)
                 ELSE IF tightens
                 THEN [h EXCEPT !.b.msg = "none",

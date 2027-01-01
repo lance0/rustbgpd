@@ -60,7 +60,8 @@ struct BfdCommandRetry {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BfdHold {
-    /// Waiting for the first Start. No BGP session to stop.
+    /// Waiting for the first Start. No BGP session to stop, but it can keep
+    /// routes of the session it replaced.
     Initial,
     /// Waiting for confirmation or for room to send Start. BGP may still
     /// be running: the previous stop may never have reached the session.
@@ -1248,7 +1249,9 @@ impl PeerManager {
             }
             if newly_strict.contains(&state.peer) && !state.permits_bgp() {
                 let hold = self.bfd_hold(state.peer);
-                if !matches!(hold, Some(BfdHold::Initial | BfdHold::Failure))
+                let failed = state.is_genuine_down(true);
+                if hold != Some(BfdHold::Failure)
+                    && (failed || hold != Some(BfdHold::Initial))
                     && let Err(error) = self.hold_bgp_for_bfd(state.peer, BfdIntent::Down).await
                 {
                     let peer = state.peer;
@@ -1256,7 +1259,7 @@ impl PeerManager {
                 }
                 // A replacement's initial Down is not a failure, but it
                 // cannot clear a failure that preceded the replacement.
-                let reason = if state.is_genuine_down(true) || hold == Some(BfdHold::Failure) {
+                let reason = if failed || hold == Some(BfdHold::Failure) {
                     BfdHold::Failure
                 } else {
                     BfdHold::Initial
@@ -1937,14 +1940,9 @@ impl PeerManager {
             }
             return;
         }
-        if matches!(hold, Some(BfdHold::Initial | BfdHold::Failure)) {
-            if hold == Some(BfdHold::Initial) {
-                self.bfd_coupling
-                    .as_mut()
-                    .expect("configured")
-                    .held_down
-                    .insert(peer, BfdHold::Failure);
-            }
+        // A session that waits for its first Start can still keep routes of the
+        // one it replaced, and only the Down ends those.
+        if hold == Some(BfdHold::Failure) {
             return;
         }
         if let Err(error) = self.hold_bgp_for_bfd(peer, BfdIntent::Down).await {
