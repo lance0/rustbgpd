@@ -28,6 +28,7 @@ async fn a_page_keeps_the_neighbor_endpoint_it_was_read_at() {
     let peer = rustbgpd_rib::PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
         "10.0.0.2".parse().unwrap(),
         Some("eth0"),
+        None,
     ));
     let mut f = retaining(|config| {
         config.rib_peer = crate::config::RibPeerSlot::assigned(peer);
@@ -42,6 +43,7 @@ async fn a_page_keeps_the_neighbor_endpoint_it_was_read_at() {
     assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(
         "10.0.0.3".parse().unwrap(),
         Some("eth1"),
+        None,
     )));
     assert_eq!(page.peer_scope.display(peer), "10.0.0.2");
     assert_eq!(

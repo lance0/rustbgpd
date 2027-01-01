@@ -272,7 +272,7 @@ mod tests {
     use super::*;
 
     fn key(address: IpAddr) -> PeerKey {
-        PeerKey::new(address, None)
+        PeerKey::new(address, None, None)
     }
 
     /// Load-bearing: dropping either clause of the known-peer definition
@@ -318,7 +318,7 @@ mod tests {
         use crate::import_roster::test_support::{peer, publisher};
 
         let address = "fe80::1".parse().unwrap();
-        let scoped = |interface: &str| PeerKey::new(address, Some(interface.into()));
+        let scoped = |interface: &str| PeerKey::new(address, Some(interface.into()), None);
         let mut neighbor = peer("fe80::1", tokio::sync::watch::channel(None).1);
         neighbor.key = scoped("eth0");
         let mut roster = publisher(vec![neighbor.clone()], vec![]);
@@ -362,7 +362,8 @@ mod tests {
         tokio::spawn(async move {
             while let Some(RibUpdate::QueryNeighborRibSnapshots { reply, .. }) = rib_rx.recv().await
             {
-                let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(address, Some("eth0")));
+                let peer =
+                    PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(address, Some("eth0"), None));
                 let _ = reply.send(rustbgpd_rib::NeighborRibSnapshotResponse {
                     snapshots: Vec::new(),
                     retained: vec![crate::test_support::neighbor_rib_snapshot(peer)],
@@ -378,7 +379,7 @@ mod tests {
             daemon_gate: DaemonGate::new(),
             roster: None,
         };
-        let scoped = |interface: &str| PeerKey::new(address, Some(interface.into()));
+        let scoped = |interface: &str| PeerKey::new(address, Some(interface.into()), None);
         known.require_known(&scoped("eth0")).await.unwrap();
         let error = known.require_known(&scoped("eth1")).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::NotFound);
@@ -401,12 +402,20 @@ mod tests {
             }
         });
         let (rib, mut rib_rx) = mpsc::channel(8);
-        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(old_addr, Some("eth0")));
+        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+            old_addr,
+            Some("eth0"),
+            None,
+        ));
         tokio::spawn(async move {
             while let Some(RibUpdate::QueryNeighborRibSnapshots { reply, .. }) = rib_rx.recv().await
             {
                 let peer_scope = rustbgpd_rib::PeerScope::capture();
-                assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(new_addr, Some("eth1"))));
+                assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(
+                    new_addr,
+                    Some("eth1"),
+                    None
+                )));
                 let _ = reply.send(rustbgpd_rib::NeighborRibSnapshotResponse {
                     snapshots: Vec::new(),
                     retained: vec![crate::test_support::neighbor_rib_snapshot(peer)],
@@ -422,7 +431,7 @@ mod tests {
             daemon_gate: DaemonGate::new(),
             roster: None,
         };
-        let selector = PeerKey::new(old_addr, Some("eth0".into()));
+        let selector = PeerKey::new(old_addr, Some("eth0".into()), None);
         known.require_known(&selector).await.unwrap();
         assert!(peer.release());
     }
@@ -477,8 +486,11 @@ mod tests {
             daemon_gate: DaemonGate::new(),
             roster: None,
         };
-        let key =
-            crate::peer_types::PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
+        let key = crate::peer_types::PeerKey::new(
+            "fe80::1".parse().unwrap(),
+            Some("eth0".to_string()),
+            None,
+        );
         let error = known.require_known(&key).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(error.message(), "peer manager unavailable");

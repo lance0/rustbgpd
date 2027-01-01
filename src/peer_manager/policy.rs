@@ -2114,7 +2114,7 @@ impl PeerManager {
         let mut presence = Vec::new();
         let mut changing = Vec::new();
         for target in targets {
-            let peer_key = PeerKey::new(target.address, target.interface.clone());
+            let peer_key = target.key();
             let import = target.import_policy.as_ref();
             if self.rfc8212_import_presence_transition(&peer_key, import) {
                 presence.push(peer_key);
@@ -2616,12 +2616,10 @@ impl PeerManager {
         if self.import_retention_scope == Some(ImportRetentionScope::RibHadRoom) {
             return Ok(());
         }
-        if targets.iter().any(|target| {
-            self.export_step_owed(
-                &PeerKey::new(target.address, target.interface.clone()),
-                target.export_policy.as_ref(),
-            )
-        }) {
+        if targets
+            .iter()
+            .any(|target| self.export_step_owed(&target.key(), target.export_policy.as_ref()))
+        {
             self.require_rib_room(operator_reads).await?;
         }
         Ok(())
@@ -3221,7 +3219,7 @@ impl PeerManager {
         let cohort_selection_started = Instant::now();
         let mut imports = BTreeMap::new();
         for target in &targets {
-            let key = PeerKey::new(target.address, target.interface.clone());
+            let key = target.key();
             // A continuously down session has one proof for the entire edit.
             // Restoring C -> B would consume it before B -> A. Export-only
             // steps and repeated installs of the same import chain are safe.
@@ -3229,7 +3227,7 @@ impl PeerManager {
                 && !restore
                 && previous != &target.import_policy
             {
-                let peer = PeerKey::new(target.address, target.interface.clone());
+                let peer = target.key();
                 if self.peers.contains_key(&peer) {
                     return Err(PolicySnapshotFailure::rejected_code(
                         RuntimeConfigPolicyFailureCode::PreflightRejected,
@@ -3440,8 +3438,7 @@ impl PeerManager {
         let convergence_debt = require_clean_convergence
             && context.unrefreshed_restores.is_empty()
             && captured.iter().any(|captured| {
-                let peer_key =
-                    PeerKey::new(captured.policy.address, captured.policy.interface.clone());
+                let peer_key = captured.policy.key();
                 // A positively known-down peer carries the new session chain
                 // and owes its install to PeerUp, not to this transaction. Its
                 // pending flags are that carried intent, not convergence debt.
@@ -3498,7 +3495,7 @@ impl PeerManager {
             let Some((installed, target_chain)) = self.local_export_only_policy_pair(target) else {
                 continue;
             };
-            let peer_key = PeerKey::new(target.address, target.interface.clone());
+            let peer_key = target.key();
             let group = groups.iter().position(|(representative, _, _)| {
                 self.local_export_only_policy_pair(&targets[*representative])
                     .is_some_and(|(group_installed, group_target)| {
@@ -3537,7 +3534,7 @@ impl PeerManager {
         let mut excluded_state_timeout = 0usize;
 
         for (index, target) in targets.iter().enumerate() {
-            let peer_key = PeerKey::new(target.address, target.interface.clone());
+            let peer_key = target.key();
             let Some((installed, target_chain)) = self.local_export_only_policy_pair(target) else {
                 continue;
             };
@@ -3606,7 +3603,7 @@ impl PeerManager {
         &'a self,
         target: &'a ResolvedPeerPolicy,
     ) -> Option<(&'a Option<PolicyChain>, &'a Option<PolicyChain>)> {
-        let peer_key = PeerKey::new(target.address, target.interface.clone());
+        let peer_key = target.key();
         if self.rfc8212_import_presence_transition(&peer_key, target.import_policy.as_ref()) {
             return None;
         }
@@ -3629,10 +3626,7 @@ impl PeerManager {
     /// batches nothing: its replacements are order-dependent.
     fn batched_export_pairs(&self, targets: &[ResolvedPeerPolicy]) -> Vec<Option<usize>> {
         let mut seen = BTreeSet::new();
-        if targets
-            .iter()
-            .any(|target| !seen.insert(PeerKey::new(target.address, target.interface.clone())))
-        {
+        if targets.iter().any(|target| !seen.insert(target.key())) {
             return vec![None; targets.len()];
         }
         // The first target of each pair.
@@ -3725,7 +3719,7 @@ impl PeerManager {
             || members.len() < 2
             || context.install != rustbgpd_transport::ImportPolicyInstall::Change
             || members.iter().any(|target| {
-                let key = PeerKey::new(target.address, target.interface.clone());
+                let key = target.key();
                 self.peers.get(&key).is_none_or(|peer| {
                     peer.transport_config.per_client_best
                         || peer.import_policy != target.import_policy
@@ -3953,7 +3947,7 @@ impl PeerManager {
         for group in members.chunks(PAIR_BATCH_MEMBERS) {
             let mut planned: Vec<(&ResolvedPeerPolicy, PolicyRollbackPeerPlan)> = Vec::new();
             for target in group {
-                let peer_key = PeerKey::new(target.address, target.interface.clone());
+                let peer_key = target.key();
                 let prior = {
                     let Some(managed) = self.peers.get(&peer_key) else {
                         // Not currently live — skip; absent from returned priors.
@@ -3963,6 +3957,7 @@ impl PeerManager {
                         policy: ResolvedPeerPolicy {
                             address: target.address,
                             interface: target.interface.clone(),
+                            vrf: target.vrf.clone(),
                             import_policy: managed.import_policy.clone(),
                             export_policy: managed.export_policy.clone(),
                         },
@@ -4277,7 +4272,7 @@ impl PeerManager {
         let mut peer_keys = Vec::with_capacity(targets.len());
         let mut seen = BTreeSet::new();
         for target in targets {
-            let peer_key = PeerKey::new(target.address, target.interface.clone());
+            let peer_key = target.key();
             if !seen.insert(peer_key.clone()) {
                 return None;
             }
@@ -4390,6 +4385,7 @@ impl PeerManager {
                     policy: ResolvedPeerPolicy {
                         address: target.address,
                         interface: target.interface.clone(),
+                        vrf: target.vrf.clone(),
                         import_policy: managed.import_policy.clone(),
                         export_policy: managed.export_policy.clone(),
                     },
@@ -4820,7 +4816,7 @@ impl PeerManager {
             .iter()
             .map(|target| PeerExportPolicyReplacement {
                 original_registration: None,
-                peer: self.rib_peer_of(&PeerKey::new(target.address, target.interface.clone())),
+                peer: self.rib_peer_of(&target.key()),
                 export_policy: target.export_policy.clone(),
             })
             .collect();
@@ -5404,7 +5400,7 @@ impl PeerManager {
         prepared_batch: Option<std::num::NonZeroU64>,
     ) {
         let update = RibUpdate::DiscardPreparedExportPolicyDestination {
-            peer: self.rib_peer_of(&PeerKey::new(target.address, target.interface.clone())),
+            peer: self.rib_peer_of(&target.key()),
             export_policy: target.export_policy.clone(),
             prepared_batch,
         };
@@ -5948,7 +5944,7 @@ impl PeerManager {
         members.sort();
         let mut targets = self.resolve_catalog_targets(config, members, None)?;
         targets.retain(|target| {
-            let peer = PeerKey::new(target.address, target.interface.clone());
+            let peer = target.key();
             !self.peers[&peer]
                 .policy_settled(target.import_policy.as_ref(), target.export_policy.as_ref())
         });
@@ -6430,7 +6426,11 @@ impl PeerManager {
         self.serve_walk_events(&mut context.rollback).await;
         for (prior_index, prior) in priors.iter_mut().enumerate().rev() {
             let address = prior.policy.address;
-            let peer_key = PeerKey::new(address, prior.policy.interface.clone());
+            let peer_key = PeerKey::new(
+                address,
+                prior.policy.interface.clone(),
+                prior.policy.vrf.clone(),
+            );
             let Some(managed) = self.peers.get(&peer_key) else {
                 failure_code.get_or_insert(RuntimeConfigPolicyFailureCode::RollbackPeerGone);
                 errors.push(format!(
@@ -6756,7 +6756,11 @@ impl PeerManager {
         }
 
         for prior in priors {
-            let peer_key = PeerKey::new(prior.policy.address, prior.policy.interface);
+            let peer_key = PeerKey::new(
+                prior.policy.address,
+                prior.policy.interface,
+                prior.policy.vrf,
+            );
             let prior_refresh = prior.work.import.pending;
             let prior_export = prior.work.export.pending;
             // A peer whose task exit the walk holds is retired or given a
@@ -7170,7 +7174,11 @@ impl PeerManager {
                 // a new chain, a retirement pin, or no change. Re-resolving the
                 // group here would count a deferred chain as a live reader.
                 if let Ok(index) = targets.binary_search_by(|target| {
-                    (target.address, &target.interface).cmp(&(peer.address, &peer.interface))
+                    (target.address, &target.interface, &target.vrf).cmp(&(
+                        peer.address,
+                        &peer.interface,
+                        &peer.vrf,
+                    ))
                 }) {
                     import |= references(&targets[index].import_policy);
                     export |= references(&targets[index].export_policy);
@@ -7246,7 +7254,11 @@ impl PeerManager {
                     || peer.pending_inbound.is_some()
                     || targets
                         .binary_search_by(|target| {
-                            (target.address, &target.interface).cmp(&(key.address, &key.interface))
+                            (target.address, &target.interface, &target.vrf).cmp(&(
+                                key.address,
+                                &key.interface,
+                                &key.vrf,
+                            ))
                         })
                         .is_err()
                 {
@@ -7295,7 +7307,7 @@ impl PeerManager {
         }
         if settled {
             targets.retain(|target| {
-                let key = PeerKey::new(target.address, target.interface.clone());
+                let key = target.key();
                 !self.peers[&key]
                     .policy_settled(target.import_policy.as_ref(), target.export_policy.as_ref())
             });
@@ -8887,7 +8899,7 @@ impl PeerManager {
                 let count = applied
                     .iter()
                     .filter(|prior| {
-                        let key = PeerKey::new(prior.address, prior.interface.clone());
+                        let key = prior.key();
                         self.peers.get(&key).is_some_and(|peer| {
                             prior.import_policy != peer.import_policy
                                 || prior.export_policy != peer.export_policy
@@ -8965,8 +8977,7 @@ impl PeerManager {
                 // unresolvable retained dynamic peer keeps its prior chains.
                 let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
                 for applied_peer in &applied {
-                    let peer_key =
-                        PeerKey::new(applied_peer.address, applied_peer.interface.clone());
+                    let peer_key = applied_peer.key();
                     if let Some(names) = dependents.get(&peer_key) {
                         for name in names {
                             if changed_names.contains(name) {
@@ -9033,7 +9044,7 @@ impl PeerManager {
         targets: &[ResolvedPeerPolicy],
     ) -> Result<(), PolicySnapshotFailure> {
         for target in targets {
-            let key = PeerKey::new(target.address, target.interface.clone());
+            let key = target.key();
             if let Some(managed) = self.peers.get(&key)
                 && let Some(las) = managed.configured_local_asn
                 && let Some((policy, term)) = target
@@ -9286,6 +9297,7 @@ impl PeerManager {
             targets.push(ResolvedPeerPolicy {
                 address,
                 interface: peer_key.interface.clone(),
+                vrf: peer_key.vrf.clone(),
                 import_policy,
                 export_policy,
             });
@@ -9310,6 +9322,7 @@ impl PeerManager {
             .neighbor_record(&PeerKey::new(
                 address,
                 managed.transport_config.peer_interface.clone(),
+                managed.transport_config.vrf.clone(),
             ))
             .map_or_else(
                 || Self::synthetic_policy_neighbor(address, managed),
@@ -9891,6 +9904,7 @@ impl PeerManager {
         PeerManagerNeighborConfig {
             address: tc.remote_addr.ip(),
             interface: tc.peer_interface.clone(),
+            vrf: tc.vrf.clone(),
             scope_id: tc.peer_scope_id,
             remote_asn: tc.peer.remote_asn,
             remote_asn_external: tc.peer.remote_asn_external,
@@ -10150,9 +10164,7 @@ impl PeerManager {
             let (old, new) = (&self.current_config, &next_config);
             let masked = cohort
                 .iter()
-                .filter_map(|(next, _)| {
-                    new.neighbor_record(&PeerKey::new(next.address, next.interface.clone()))
-                })
+                .filter_map(|(next, _)| new.neighbor_record(&next.key()))
                 .filter(|neighbor| comparison.unchanged(old, neighbor, new, neighbor))
                 .count();
             let members = cohort.len() - masked + policy_priors.len();
@@ -10348,7 +10360,7 @@ impl PeerManager {
                 }
             };
             for policy in policies {
-                reset.remove(&PeerKey::new(policy.address, policy.interface));
+                reset.remove(&PeerKey::new(policy.address, policy.interface, policy.vrf));
             }
             members += reset.len();
         }
@@ -10554,7 +10566,7 @@ impl PeerManager {
             };
             let (total, mut failures) = (applied.len(), Vec::new());
             for (prior, latch) in applied.into_iter().rev() {
-                let restored = PeerKey::new(prior.address, prior.interface.clone());
+                let restored = prior.key();
                 let disabled = prior.restore_admin_enabled == Some(false);
                 let step_reads = if failures.is_empty() {
                     undo_reads

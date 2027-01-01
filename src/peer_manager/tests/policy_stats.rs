@@ -264,7 +264,7 @@ async fn policy_query_timeout_does_not_masquerade_as_missing_session() {
     ));
     let (reply, response) = oneshot::channel();
     tx.send(PeerManagerCommand::ExplainImportPolicy {
-        peer: PeerKey::new(configured, None),
+        peer: PeerKey::new(configured, None, None),
         afi: Afi::Ipv4,
         safi: Safi::Unicast,
         prefix,
@@ -299,7 +299,7 @@ async fn policy_query_timeout_does_not_masquerade_as_missing_session() {
 
     let (reply, response) = oneshot::channel();
     tx.send(PeerManagerCommand::ExplainImportPolicy {
-        peer: PeerKey::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)), None),
+        peer: PeerKey::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)), None, None),
         afi: Afi::Ipv4,
         safi: Safi::Unicast,
         prefix,

@@ -3530,6 +3530,7 @@ fn same_address_neighbors_keep_their_own_outbound_maximum() {
         PeerId::allocate(crate::PeerEndpoint::new(
             "fe80::1".parse().unwrap(),
             Some(name),
+            None,
         ))
     };
     let (eth0, eth1) = (scoped("eth0"), scoped("eth1"));
@@ -3564,8 +3565,9 @@ fn outbound_limit_refusal_names_the_scoped_session() {
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     manager.test_force_ungrouped = true;
     let shared = || "fe80::1".parse().unwrap();
-    let scoped = PeerId::allocate(crate::PeerEndpoint::new(shared(), Some("eth0")));
-    let learned = PeerId::allocate_interface_only(crate::PeerEndpoint::new(shared(), Some("swp1")));
+    let scoped = PeerId::allocate(crate::PeerEndpoint::new(shared(), Some("eth0"), None));
+    let learned =
+        PeerId::allocate_interface_only(crate::PeerEndpoint::new(shared(), Some("swp1"), None));
     let _receivers = [
         register_peer(&mut manager, scoped),
         register_peer(&mut manager, learned),
@@ -3627,6 +3629,7 @@ fn an_interface_entry_limits_every_endpoint_learned_on_its_interface() {
         PeerId::allocate(crate::PeerEndpoint::new(
             address.parse().unwrap(),
             Some("swp1"),
+            None,
         ))
     };
     let interface = |cap: u32| {
@@ -3692,6 +3695,7 @@ fn a_single_family_override_keeps_the_groups_other_family() {
     let bound = PeerId::allocate(crate::PeerEndpoint::new(
         "fe80::2".parse().unwrap(),
         Some("swp1"),
+        None,
     ));
     let configured = peer_v4(Ipv4Addr::new(10, 113, 0, 7));
     for peer in [bound, configured] {

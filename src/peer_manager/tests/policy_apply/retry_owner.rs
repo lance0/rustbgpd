@@ -133,6 +133,10 @@ async fn lose_completed_reply(mut update: RibUpdate, rib: &mpsc::Sender<RibUpdat
     drop(caller);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario is asserted step by step"
+)]
 async fn check(step: Step, at: AtHandling) {
     let (mut mgr, _unused) = rfc8212_status_manager();
     let refuse = AtomicBool::new(true);
@@ -185,6 +189,7 @@ async fn check(step: Step, at: AtHandling) {
     let target = |address, import_policy, export_policy| ResolvedPeerPolicy {
         address,
         interface: None,
+        vrf: None,
         import_policy,
         export_policy,
     };

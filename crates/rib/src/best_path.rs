@@ -1328,6 +1328,7 @@ mod tests {
                 PeerId::allocate(crate::PeerEndpoint::new(
                     "fe80::1".parse().unwrap(),
                     Some(name),
+                    None,
                 ))
             });
             let on = |name: &str| {
@@ -1369,7 +1370,7 @@ mod tests {
     /// grouping deliberately stays independent of that final tie-break.
     #[test]
     fn two_handles_on_one_endpoint_order_by_handle_and_stay_ecmp() {
-        let endpoint = crate::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
+        let endpoint = crate::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None, None);
         let old = PeerId::allocate(endpoint.clone());
         let new = PeerId::allocate(endpoint);
         let (lower, higher) = if old < new { (old, new) } else { (new, old) };

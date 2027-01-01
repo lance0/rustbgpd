@@ -80,7 +80,11 @@ fn installed_fleet(peers: usize, template: &PolicyChain) -> Vec<(PeerKey, Public
                 Some(&chain),
             ));
             let (publication, receiver) = watch::channel(Some(installed));
-            (PeerKey::new(address(index), None), publication, receiver)
+            (
+                PeerKey::new(address(index), None, None),
+                publication,
+                receiver,
+            )
         })
         .collect()
 }

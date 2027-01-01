@@ -314,6 +314,7 @@ fn one_export_target(peer: IpAddr) -> Vec<rustbgpd_api::peer_types::ResolvedPeer
     vec![rustbgpd_api::peer_types::ResolvedPeerPolicy {
         address: peer,
         interface: None,
+        vrf: None,
         import_policy: None,
         export_policy: Some(deny_policy_chain()),
     }]
@@ -452,12 +453,14 @@ async fn clean_state_retry_survives_long_rib_leg_between_peers() {
         ResolvedPeerPolicy {
             address: first.addr(),
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(deny_policy_chain()),
         },
         ResolvedPeerPolicy {
             address: second.addr(),
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: None,
         },
@@ -580,6 +583,7 @@ async fn clean_state_cohort_shares_retry_window_and_compensates_on_late_exhausti
         .map(|&address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(changed_import.clone()),
             export_policy: Some(changed_export.clone()),
         })
@@ -735,18 +739,21 @@ async fn import_tolerant_cohort_defers_refresh_past_committed_batch() {
         ResolvedPeerPolicy {
             address: first,
             interface: None,
+            vrf: None,
             import_policy: Some(changed_import.clone()),
             export_policy: Some(shared_export.clone()),
         },
         ResolvedPeerPolicy {
             address: second,
             interface: None,
+            vrf: None,
             import_policy: Some(changed_import.clone()),
             export_policy: Some(shared_export.clone()),
         },
         ResolvedPeerPolicy {
             address: export_only,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(shared_export.clone()),
         },
@@ -919,6 +926,7 @@ async fn check_refresh_after_handoff(partial_clean: bool, prepared: bool) {
             .map(|&address| ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: Some(changed_import.clone()),
                 export_policy: Some(shared_export.clone()),
             })
@@ -1112,6 +1120,7 @@ async fn import_tolerant_cohort_rib_failure_restores_both_chains() {
                 .map(|&address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: Some(changed_import.clone()),
                     export_policy: Some(shared_export.clone()),
                 })
@@ -1212,6 +1221,7 @@ async fn cohort_refusal_before_any_member_changed_is_no_effect() {
                 .map(|&address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: Some(validation_policy_chain(ImportValidationDependency::Rpki)),
                     export_policy: Some(deny_policy_chain()),
                 })
@@ -1316,6 +1326,7 @@ async fn import_tolerant_cohort_export_failure_reasserts_failing_member_import()
                 .map(|address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: Some(changed_import.clone()),
                     export_policy: Some(shared_export.clone()),
                 })
@@ -1439,6 +1450,7 @@ async fn cohort_export_failure_resets_a_failing_member_that_lost_route_refresh()
                 .map(|address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: Some(changed_import.clone()),
                     export_policy: Some(shared_export.clone()),
                 })
@@ -1547,6 +1559,7 @@ async fn cohort_export_failure_repair_arms_pending_refresh_when_not_established(
                 .map(|address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: Some(changed_import.clone()),
                     export_policy: Some(shared_export.clone()),
                 })
@@ -1623,6 +1636,7 @@ async fn export_only_snapshot_handoff_batches_the_authoritative_apply() {
             .map(|&address| ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: None,
                 export_policy: Some(next.clone()),
             })
@@ -1748,6 +1762,7 @@ async fn export_only_snapshot_handoff_skips_missing_peer_and_continues_without_r
             .map(|&address| ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: None,
                 export_policy: Some(next.clone()),
             })
@@ -1931,6 +1946,7 @@ async fn export_only_snapshot_handoff_failure_restores_every_peer_newest_first()
                 .map(|&address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: None,
                     export_policy: Some(next.clone()),
                 })
@@ -1999,6 +2015,7 @@ async fn export_only_snapshot_handoff_timeout_restores_after_the_owned_forward_c
             .map(|&address| ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: None,
                 export_policy: Some(next.clone()),
             })
@@ -2154,6 +2171,7 @@ async fn policy_rollback_registers_every_rib_restore_before_refresh_and_lifecycl
             .map(|(index, address)| ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: Some(next.clone()),
                 export_policy: Some(distinct_deny_policy_chain(index)),
             })
@@ -2338,6 +2356,7 @@ async fn policy_rollback_registered_rib_futures_survive_caller_cancellation() {
                     .map(|address| ResolvedPeerPolicy {
                         address,
                         interface: None,
+                        vrf: None,
                         import_policy: None,
                         export_policy: Some(deny_policy_chain()),
                     })
@@ -2422,6 +2441,7 @@ async fn rollback_batch_can_complete_after_the_old_five_second_window() {
     let apply = manager.apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
         address: peer.addr(),
         interface: None,
+        vrf: None,
         import_policy: None,
         export_policy: Some(deny_policy_chain()),
     }]);
@@ -2482,6 +2502,7 @@ async fn rollback_batch_timeout_keeps_late_repair_owned_and_pending_armed() {
             .apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
                 address: peer.addr(),
                 interface: None,
+                vrf: None,
                 import_policy: None,
                 export_policy: Some(deny_policy_chain()),
             }])
@@ -2562,6 +2583,7 @@ async fn export_only_snapshot_services_readiness_without_admitting_mutations() {
                 .map(|address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: None,
                     export_policy: Some(deny_policy_chain()),
                 })
@@ -2730,6 +2752,7 @@ async fn export_only_snapshot_services_readiness_during_stalled_session_apply() 
                 .map(|address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: None,
                     export_policy: Some(deny_policy_chain()),
                 })
@@ -2862,6 +2885,7 @@ async fn export_only_snapshot_restores_newest_first_after_session_failure() {
                 .map(|address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: None,
                     export_policy: Some(next.clone()),
                 })
@@ -2979,6 +3003,7 @@ async fn export_only_snapshot_restores_newest_first_after_rib_batch_failure() {
             .map(|address| ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: None,
                 export_policy: Some(next.clone()),
             })
@@ -3096,6 +3121,7 @@ fn import_and_export_targets(
         .map(|&address| rustbgpd_api::peer_types::ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(changed_import.clone()),
             export_policy: Some(deny_policy_chain()),
         })
@@ -3386,6 +3412,7 @@ fn paced_targets(
         .map(|&address| rustbgpd_api::peer_types::ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(next.clone()),
         })
@@ -4382,6 +4409,7 @@ impl FailedCohortRestore {
                     .map(|&address| ResolvedPeerPolicy {
                         address,
                         interface: None,
+                        vrf: None,
                         import_policy: None,
                         export_policy: None,
                     })
@@ -4658,6 +4686,7 @@ async fn cohort_rollback_restore_commands(
                 .map(|&address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: None,
                     export_policy: Some(next.clone()),
                 })
@@ -4978,6 +5007,7 @@ async fn authoritative_handoff_with_prepared_batch_settles_after_apply_and_befor
                 .map(|&address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: None,
                     export_policy: Some(shared_export.clone()),
                 })
@@ -5115,6 +5145,7 @@ async fn fresh_cohort_connection_after_install() {
         targets.push(ResolvedPeerPolicy {
             address: peer,
             interface: None,
+            vrf: None,
             import_policy: Some(if peer == moving {
                 validation_policy_chain(ImportValidationDependency::Rpki)
             } else {

@@ -121,7 +121,7 @@ async fn open_from(mgr: &mut PeerManager, asn: u32) -> PeerId {
     let peer = managed
         .transport_config
         .rib_peer
-        .resolve(|| PeerEndpoint::new(MEMBER, None), asn);
+        .resolve(|| PeerEndpoint::new(MEMBER, None, None), asn);
     let session_id = managed.session_id();
     mgr.handle_session_notification(SessionNotification::OpenReceived {
         session_id,
@@ -898,7 +898,7 @@ async fn due_members_share_one_query_and_an_unanswered_one_backs_off() {
         managed
             .transport_config
             .rib_peer
-            .resolve(|| PeerEndpoint::new(member, None), MEMBER_ASN);
+            .resolve(|| PeerEndpoint::new(member, None, None), MEMBER_ASN);
         managed.handle().publish_session_end_retention(THEIRS);
         let session_id = managed.session_id();
         mgr.handle_session_notification(SessionNotification::BackToIdle {
@@ -967,7 +967,7 @@ async fn an_answer_about_an_earlier_retention_is_ignored() {
     mgr.peers[&key(MEMBER)]
         .transport_config
         .rib_peer
-        .resolve(|| PeerEndpoint::new(MEMBER, None), MEMBER_ASN);
+        .resolve(|| PeerEndpoint::new(MEMBER, None, None), MEMBER_ASN);
     idle(&mut mgr, THEIRS).await;
     mgr.check_due_retained_dynamic();
     let reply = loop {
@@ -1759,6 +1759,7 @@ async fn retained_candidate_promotion_waits_for_the_walk_that_owns_the_actor() {
         .map(|(index, address)| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(distinct_deny_policy_chain(index)),
         })
@@ -1895,7 +1896,7 @@ async fn another_as_candidate_winning_after_the_primary_resolved_has_its_own_ide
         mgr.peers[&key(MEMBER)]
             .transport_config
             .rib_peer
-            .resolve(|| PeerEndpoint::new(MEMBER, None), MEMBER_ASN),
+            .resolve(|| PeerEndpoint::new(MEMBER, None, None), MEMBER_ASN),
         peer,
         "the primary resolved the retained handle"
     );
@@ -1941,7 +1942,7 @@ async fn another_as_candidate_winning_after_the_primary_resolved_has_its_own_ide
     // The winner's session resolves its slot on first use, as here.
     let own = live
         .rib_peer
-        .resolve(|| PeerEndpoint::new(MEMBER, None), 65099);
+        .resolve(|| PeerEndpoint::new(MEMBER, None, None), 65099);
     assert_ne!(own, peer, "the winner has its own handle");
     assert_eq!(
         mgr.import_roster().load().rib_peer(MEMBER, None),
@@ -1975,7 +1976,7 @@ async fn candidate_that_gives_way_releases_the_handle_it_resolved() {
         (candidate.session_id, candidate.slot.clone())
     };
     let (older, slot) = candidate(&mgr);
-    let own = slot.resolve(|| PeerEndpoint::new(MEMBER, None), 65099);
+    let own = slot.resolve(|| PeerEndpoint::new(MEMBER, None, None), 65099);
     assert_ne!(own, peer);
 
     let _newer = accept_at(&mut mgr, MEMBER).await;
@@ -2001,7 +2002,7 @@ async fn idle_release_before_the_reconnects_open_is_handled_releases_both_handle
     let own = mgr.peers[&key(MEMBER)]
         .transport_config
         .rib_peer
-        .resolve(|| PeerEndpoint::new(MEMBER, None), 65099);
+        .resolve(|| PeerEndpoint::new(MEMBER, None, None), 65099);
     assert_ne!(own, peer);
 
     mgr.peers.get_mut(&key(MEMBER)).unwrap().enabled = false;
@@ -2055,7 +2056,7 @@ async fn idle_release_releases_a_handle_resolved_while_stopping_the_reconnect() 
     let slot = mgr.peers[&key(MEMBER)].transport_config.rib_peer.clone();
     let late = slot.clone();
     let resolver =
-        tokio::spawn(async move { late.resolve(|| PeerEndpoint::new(MEMBER, None), 65099) });
+        tokio::spawn(async move { late.resolve(|| PeerEndpoint::new(MEMBER, None, None), 65099) });
     assert_eq!(slot.get(), None, "not resolved when the release starts");
 
     mgr.peers.get_mut(&key(MEMBER)).unwrap().enabled = false;
@@ -2129,7 +2130,7 @@ async fn primary_handoff_releases_losing_candidate(primary_asn: u32) {
     let primary_peer = mgr.peers[&key(MEMBER)]
         .transport_config
         .rib_peer
-        .resolve(|| PeerEndpoint::new(MEMBER, None), primary_asn);
+        .resolve(|| PeerEndpoint::new(MEMBER, None, None), primary_asn);
     // The canceled socket never validated OPEN, so no notification precedes ours.
     while mgr.session_notify_rx.try_recv().is_ok() {}
     let mut buf = BytesMut::new();
@@ -2162,7 +2163,7 @@ async fn primary_handoff_releases_losing_candidate(primary_asn: u32) {
         slot.get()
             .expect("the real promotion export-policy sync resolved the candidate")
     } else {
-        slot.resolve(|| PeerEndpoint::new(MEMBER, None), 65099)
+        slot.resolve(|| PeerEndpoint::new(MEMBER, None, None), 65099)
     };
     assert_ne!(candidate_peer, retained);
     assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
@@ -2203,7 +2204,7 @@ async fn established_reconnect_idle_releases_attached_candidate_identity() {
     let primary_peer = mgr.peers[&key(MEMBER)]
         .transport_config
         .rib_peer
-        .resolve(|| PeerEndpoint::new(MEMBER, None), MEMBER_ASN);
+        .resolve(|| PeerEndpoint::new(MEMBER, None, None), MEMBER_ASN);
     assert_eq!(primary_peer, retained);
     // The candidate's OPEN came from another AS: its own, distinct handle.
     let candidate_peer = mgr.retained_dynamic[&key(MEMBER)]
@@ -2211,7 +2212,7 @@ async fn established_reconnect_idle_releases_attached_candidate_identity() {
         .as_ref()
         .unwrap()
         .slot
-        .resolve(|| PeerEndpoint::new(MEMBER, None), 65099);
+        .resolve(|| PeerEndpoint::new(MEMBER, None, None), 65099);
     assert_ne!(candidate_peer, retained);
     assert!(candidate_peer.is_live());
 
@@ -2364,6 +2365,7 @@ async fn a_retained_reconnect_is_admitted_behind_unrelated_deferred_cleanup() {
     mgr.reap_deleted_peer_metric_series_for_key(&PeerKey::new(
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
         None,
+        None,
     ));
     let _client = tokio::time::timeout(Duration::from_secs(5), accept_at(&mut mgr, MEMBER))
         .await
@@ -2397,6 +2399,7 @@ async fn a_candidate_beside_a_retained_reconnect_is_refused_behind_deferred_clea
         .unwrap();
     mgr.reap_deleted_peer_metric_series_for_key(&PeerKey::new(
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
+        None,
         None,
     ));
     let _candidate = tokio::time::timeout(Duration::from_secs(5), accept_at(&mut mgr, MEMBER))
@@ -2663,7 +2666,7 @@ fn assert_new_neighbor_series(metrics: &BgpMetrics) {
 async fn limit_member_ipv4(rib_tx: &mpsc::Sender<RibUpdate>, cap: u32) {
     let config = rustbgpd_rib::OutboundPrefixLimitConfig {
         neighbors: std::collections::HashMap::from([(
-            PeerEndpoint::new(MEMBER, None),
+            PeerEndpoint::new(MEMBER, None, None),
             rustbgpd_rib::OutboundPrefixLimitPair {
                 ipv4: std::num::NonZeroU32::new(cap),
                 ipv6: None,
@@ -2719,6 +2722,7 @@ async fn a_replaced_speakers_teardown_leaves_the_label_gauges_to_its_successor()
 
     let third = PeerId::allocate(PeerEndpoint::new(
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 77)),
+        None,
         None,
     ));
     let (third_tx, _third_rx) = mpsc::channel(64);
@@ -3741,6 +3745,7 @@ async fn a_refresh_owed_by_a_members_last_session_does_not_block_others() {
             rustbgpd_api::peer_types::ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: import.or_else(|| peer.import_policy.clone()),
                 export_policy: peer.export_policy.clone(),
             }

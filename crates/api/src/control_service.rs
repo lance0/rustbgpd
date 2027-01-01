@@ -211,7 +211,9 @@ impl ControlService {
             PeerManagerCommand::ListPeers { reply }
         })
         .await?;
-        peers.sort_by(|a, b| (a.address, &a.interface).cmp(&(b.address, &b.interface)));
+        peers.sort_by(|a, b| {
+            (a.address, &a.interface, &a.vrf).cmp(&(b.address, &b.interface, &b.vrf))
+        });
         Ok(peers.iter().map(prepared_restart_neighbor).collect())
     }
 }

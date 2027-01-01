@@ -604,14 +604,22 @@ pub fn peer_label(addr: IpAddr) -> String {
     addr.to_string()
 }
 
+/// Start of the `peer` label value of every neighbor in a VRF.
+pub const VRF_LABEL_PREFIX: &str = "vrf=";
+
 /// Canonical `peer` label value of a neighbor at `addr`, scoped to
 /// `interface` when it has one (an IPv6 link-local neighbor):
-/// `"fe80::1%eth0"`. A numbered neighbor's value is [`peer_label`].
+/// `"fe80::1%eth0"`. A numbered neighbor's value is [`peer_label`]. The value
+/// of a neighbor in a VRF starts with its name: `"vrf=blue/192.0.2.1"`.
 #[must_use]
-pub fn scoped_peer_label(addr: IpAddr, interface: Option<&str>) -> String {
-    match interface {
+pub fn scoped_peer_label(addr: IpAddr, interface: Option<&str>, vrf: Option<&str>) -> String {
+    let label = match interface {
         Some(interface) => format!("{addr}%{interface}"),
         None => peer_label(addr),
+    };
+    match vrf {
+        Some(vrf) => format!("{VRF_LABEL_PREFIX}{vrf}/{label}"),
+        None => label,
     }
 }
 
@@ -641,9 +649,16 @@ pub fn non_canonical_peer_labels(registry: &Registry) -> Vec<(String, String)> {
                     continue;
                 }
                 let value = label.value();
-                let canonical = match value.split_once('%') {
-                    None if value.starts_with("interface:") => value.len() > "interface:".len(),
-                    None => value.parse::<IpAddr>().is_ok(),
+                let address = value
+                    .strip_prefix(VRF_LABEL_PREFIX)
+                    .and_then(|scoped| scoped.split_once('/'))
+                    .map_or(
+                        value,
+                        |(vrf, address)| if vrf.is_empty() { value } else { address },
+                    );
+                let canonical = match address.split_once('%') {
+                    None if address.starts_with("interface:") => address.len() > "interface:".len(),
+                    None => address.parse::<IpAddr>().is_ok(),
                     Some((address, interface)) => {
                         !interface.is_empty()
                             && address
@@ -14483,8 +14498,8 @@ mod tests {
         let _reap_guard = POLICY_ROUTES_REAP_TEST_LOCK.lock().unwrap();
         let m = BgpMetrics::with_registry(Registry::new());
         let address: IpAddr = "fe80::1".parse().unwrap();
-        let eth0 = scoped_peer_label(address, Some("eth0"));
-        let eth1 = scoped_peer_label(address, Some("eth1"));
+        let eth0 = scoped_peer_label(address, Some("eth0"), None);
+        let eth1 = scoped_peer_label(address, Some("eth1"), None);
         assert_eq!(
             (eth0.as_str(), eth1.as_str()),
             ("fe80::1%eth0", "fe80::1%eth1")
@@ -14514,7 +14529,27 @@ mod tests {
     #[test]
     fn scoped_peer_label_is_bare_without_an_interface() {
         let numbered: IpAddr = "2001:db8::1".parse().unwrap();
-        assert_eq!(scoped_peer_label(numbered, None), peer_label(numbered));
+        assert_eq!(
+            scoped_peer_label(numbered, None, None),
+            peer_label(numbered)
+        );
+    }
+
+    #[test]
+    fn a_vrf_neighbor_has_its_own_canonical_label() {
+        let m = BgpMetrics::with_registry(Registry::new());
+        let numbered = scoped_peer_label("192.0.2.1".parse().unwrap(), None, Some("blue"));
+        let scoped = scoped_peer_label("fe80::1".parse().unwrap(), Some("eth0"), Some("blue"));
+        assert_eq!(numbered, "vrf=blue/192.0.2.1");
+        assert_eq!(scoped, "vrf=blue/fe80::1%eth0");
+        for peer in [numbered.as_str(), scoped.as_str()] {
+            m.record_message_sent(peer, "keepalive");
+        }
+        assert_eq!(non_canonical_peer_labels(m.registry()), []);
+        for peer in ["vrf=/192.0.2.1", "vrf=blue", "vrf=blue/192.0.2.1:179"] {
+            m.record_message_sent(peer, "keepalive");
+        }
+        assert_eq!(non_canonical_peer_labels(m.registry()).len(), 3);
     }
 
     #[test]

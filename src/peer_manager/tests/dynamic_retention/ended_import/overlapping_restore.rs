@@ -297,6 +297,7 @@ async fn check(mode: ExportReply) {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(candidate.clone()),
             export_policy: (address == exporter
                 || mode == ExportReply::LateThenTimely && address == second)

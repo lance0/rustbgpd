@@ -144,6 +144,7 @@ fn fib_wait_accepts_an_interface_only_source_eor() {
     let only = PeerId::allocate_interface_only(PeerEndpoint::new(
         IpAddr::V6("fe80::1".parse().unwrap()),
         Some("swp1"),
+        None,
     ));
     let (_tx, rx) = mpsc::channel(8);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());

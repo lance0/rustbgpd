@@ -2623,7 +2623,7 @@ async fn unchanged_enable_keeps_a_full_mailbox_start_held_until_fresh_ack() {
     mgr.handle_bfd_state_change(permit.clone()).await;
     assert!(mgr.bfd_retry_deadline().is_some());
 
-    mgr.enable_peer(PeerKey::new(peer, Some("eth1".into())))
+    mgr.enable_peer(PeerKey::new(peer, Some("eth1".into()), None))
         .await
         .unwrap();
     assert!(matches!(commands.try_recv(), Ok(PeerCommand::Start)));
@@ -2680,7 +2680,7 @@ async fn strict_inbound_needs_permission_on_the_arrival_scope() {
             acking_policy_handle(peer, SessionState::Idle),
         );
         mgr.next_session_id = 2;
-        let key = PeerKey::new(peer, Some("eth1".into()));
+        let key = PeerKey::new(peer, Some("eth1".into()), None);
         let (links, rx) = watch::channel(super::link_failover::snapshot_with("eth1", 4));
         mgr = mgr.with_link_failover(rx);
         let feed = mgr.link_state_feed(true);
@@ -2879,7 +2879,7 @@ impl PeerManager {
         let peer = retired.peer;
         let (mut mgr, _desired, mut reload) =
             link_local_bfd_mgr("eth1", true, fake_bfd_peer_handle(Arc::default()));
-        let key = PeerKey::new(peer, Some("eth1".into()));
+        let key = PeerKey::new(peer, Some("eth1".into()), None);
         mgr = mgr.with_link_failover(links);
         let feed = mgr.link_state_feed(true);
         mgr.peers.get_mut(&key).unwrap().transport_config.link_state = feed;
@@ -2907,7 +2907,7 @@ impl PeerManager {
 async fn coalesced_rename_rechecks_the_held_session_when_the_same_scope_returns() {
     let peer: IpAddr = "fe80::2".parse().unwrap();
     let interface = "rbgp-ll-retired";
-    let key = PeerKey::new(peer, Some(interface.into()));
+    let key = PeerKey::new(peer, Some(interface.into()), None);
     let (mut mgr, _desired, reload) =
         link_local_bfd_mgr(interface, true, fake_bfd_peer_handle(Arc::default()));
     let (links, rx) = watch::channel(super::link_failover::snapshot_with(interface, 4));
@@ -2939,7 +2939,7 @@ async fn renamed_interface_cannot_keep_its_old_bfd_registration() {
     // another interface. It is not just missing from an incomplete dump.
     let peer: IpAddr = "fe80::2".parse().unwrap();
     let interface = "rbgp-ll-retired";
-    let key = PeerKey::new(peer, Some(interface.into()));
+    let key = PeerKey::new(peer, Some(interface.into()), None);
     let counters = Arc::new(BfdCouplingCounters::default());
     let (mut mgr, desired, reload) =
         link_local_bfd_mgr(interface, true, fake_bfd_peer_handle(counters));
@@ -3015,7 +3015,7 @@ async fn relaxing_or_removing_strict_bfd_unpins_an_already_running_transport() {
     for remove in [false, true] {
         let (mut mgr, _desired, reload) =
             link_local_bfd_mgr("eth1", true, fake_bfd_peer_handle(Arc::default()));
-        let key = PeerKey::new(peer, Some("eth1".into()));
+        let key = PeerKey::new(peer, Some("eth1".into()), None);
         let mut config = mgr.peers[&key].transport_config.clone();
         mgr.mark_bfd_withheld(peer);
         let mut permit = up(peer);
@@ -3371,7 +3371,7 @@ async fn without_a_link_monitor_a_strict_link_local_peer_follows_its_interface()
     let counters = Arc::new(BfdCouplingCounters::default());
     let mut mgr = test_peer_manager();
     // The kernel resolves `lo`; the session still points at a gone index.
-    let key = PeerKey::new(peer, Some("lo".to_owned()));
+    let key = PeerKey::new(peer, Some("lo".to_owned()), None);
     insert_test_managed_peer_for_key(
         &mut mgr,
         &key,
@@ -3432,7 +3432,7 @@ async fn a_strict_session_runs_on_an_interface_configured_by_another_name() {
     let (_links, rx) = watch::channel(super::link_failover::snapshot_with("lo", lo));
     let mut mgr = mgr.with_link_failover(rx);
     let feed = mgr.link_state_feed(true);
-    let key = PeerKey::new(peer, Some("lo:1".into()));
+    let key = PeerKey::new(peer, Some("lo:1".into()), None);
     mgr.peers.get_mut(&key).unwrap().transport_config.link_state = feed.clone();
     mgr.mark_bfd_withheld(peer);
 

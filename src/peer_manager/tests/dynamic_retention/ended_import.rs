@@ -86,6 +86,7 @@ async fn ready_source(mgr: &mut PeerManager, owed: bool) -> TcpStream {
         let target = ResolvedPeerPolicy {
             address: MEMBER,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: mgr.peers[&key(MEMBER)].export_policy.clone(),
         };
@@ -280,6 +281,7 @@ async fn check(ending: Ending, owed: bool, owed_export: bool, leftover_staging: 
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(candidate.clone()),
             export_policy: if address == MEMBER {
                 source_export.clone()
@@ -559,6 +561,7 @@ pub(in crate::peer_manager::tests) async fn drive_wait_site(mgr: &mut PeerManage
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: None,
         })
@@ -602,6 +605,7 @@ async fn supervised_restore(held_before_old: bool, dynamic: bool) {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(candidate.clone()),
             export_policy: (held_before_old && address == MEMBER).then(deny_policy_chain),
         })

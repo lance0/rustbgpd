@@ -75,6 +75,7 @@ pub(crate) fn peer_info(address: IpAddr) -> PeerInfo {
     PeerInfo {
         address,
         interface: None,
+        vrf: None,
         remote_asn: 65002,
         description: String::new(),
         peer_group: None,

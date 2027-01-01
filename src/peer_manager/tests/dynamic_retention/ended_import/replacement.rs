@@ -177,6 +177,7 @@ async fn check_loss(loss: Loss, owed_export: bool) {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: (address != other).then(deny_policy_chain),
             export_policy: if address == remainder {
                 Some(distinct_deny_policy_chain(2))
@@ -306,6 +307,7 @@ async fn held_dynamic_exit_after_old_does_not_transfer_retired_export_retry() {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: None,
         })

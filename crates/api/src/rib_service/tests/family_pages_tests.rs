@@ -2127,7 +2127,7 @@ async fn peer_scoped_continuation_for_removed_neighbor_is_invalid_argument() {
     let (_publication, publication) = tokio::sync::watch::channel(None);
     let mut roster = crate::import_roster::test_support::publisher(
         vec![crate::import_roster::ImportRosterPeer {
-            key: PeerKey::new(address, None),
+            key: PeerKey::new(address, None, None),
             session_id: 1,
             publication,
             rib_peer: rustbgpd_transport::RibPeerSlot::assigned(peer),
@@ -2880,7 +2880,7 @@ async fn stable_evpn_type_filters_select_only_that_type_in_each_view() {
 fn stable_evpn_fields_keep_their_route_specific_values() {
     use rustbgpd_wire::ExtendedCommunity;
     let addr: IpAddr = "fe80::49".parse().unwrap();
-    let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, Some("swp49")));
+    let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, Some("swp49"), None));
     let peers = PeerScope::capture();
     let (mut row, ..) = non_unicast_routes(addr);
     row.peer = peer;

@@ -2264,6 +2264,7 @@ async fn an_interface_move_never_misattributes_the_old_neighbors_teardown() {
         PeerId::allocate(crate::PeerEndpoint::new(
             "fe80::1".parse().unwrap(),
             Some(name),
+            None,
         ))
     };
     let routes = |peer: PeerId, count: u8| -> Vec<Route> {

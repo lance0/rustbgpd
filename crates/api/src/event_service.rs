@@ -2237,6 +2237,7 @@ mod tests {
                 key: crate::peer_types::PeerKey::new(
                     "fe80::1".parse().unwrap(),
                     Some("eth1".into()),
+                    None,
                 ),
                 session_id: 2,
                 publication: tokio::sync::watch::channel(None).1,
@@ -2299,6 +2300,7 @@ mod tests {
                 key: crate::peer_types::PeerKey::new(
                     "fe80::1".parse().unwrap(),
                     Some("eth1".into()),
+                    None,
                 ),
                 session_id: 1,
                 publication: tokio::sync::watch::channel(None).1,

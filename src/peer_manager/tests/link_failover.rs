@@ -233,7 +233,7 @@ pub(super) fn insert_recreated_link_local_peer(
     PeerKey,
     tokio::sync::watch::Sender<Arc<rustbgpd_transport::LinkSnapshot>>,
 ) {
-    let key = PeerKey::new("fe80::2".parse().unwrap(), Some(interface.to_owned()));
+    let key = PeerKey::new("fe80::2".parse().unwrap(), Some(interface.to_owned()), None);
     insert_test_managed_peer_for_key(mgr, &key, 65002, handle, false);
     let (tx, rx) = tokio::sync::watch::channel(snapshot_with("eth1", 9));
     let transport = &mut mgr.peers.get_mut(&key).unwrap().transport_config;
@@ -679,7 +679,7 @@ async fn startup_defers_missing_link_local_neighbor_while_numbered_peer_establis
     // The deferred link-local peer stays configured, keeps Cap 77, survives an
     // unrelated hot update while still absent, and refuses inbound until the
     // interface appears.
-    let ll_key = PeerKey::new("fe80::1".parse().unwrap(), Some(MISSING.to_string()));
+    let ll_key = PeerKey::new("fe80::1".parse().unwrap(), Some(MISSING.to_string()), None);
     let ll_transport = &mgr.peers[&ll_key].transport_config;
     assert_eq!(ll_transport.peer_scope_id, None);
     assert!(ll_transport.peer.link_local_next_hop);
@@ -869,7 +869,7 @@ async fn sighup_generation_rollback_restores_startup_deferred_link_local_peer() 
     let mut candidate = startup_config.clone();
     candidate.neighbors.retain(|n| n.interface.is_none());
     candidate.neighbors[0].hold_time = Some(60);
-    let ll_key = PeerKey::new("fe80::1".parse().unwrap(), Some(MISSING.to_string()));
+    let ll_key = PeerKey::new("fe80::1".parse().unwrap(), Some(MISSING.to_string()), None);
     let actions = crate::config::plan_reload_peer_actions(&startup_config, &candidate).unwrap();
     mgr.inject_reconfigure_failures
         .insert(key(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0);
@@ -916,7 +916,7 @@ async fn undoing_an_edit_in_place_rebuilds_a_neighbor_without_its_interface() {
     const MISSING: &str = "rbgp-missing2";
     assert!(nix::net::if_::if_nametoindex(MISSING).is_err());
     let address: IpAddr = "fe80::5".parse().unwrap();
-    let peer = PeerKey::new(address, Some(MISSING.to_string()));
+    let peer = PeerKey::new(address, Some(MISSING.to_string()), None);
     let config = |stale, scope_id| {
         let mut config = make_config(address, 65002);
         config.interface = Some(MISSING.to_string());

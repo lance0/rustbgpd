@@ -134,7 +134,7 @@ impl PeerManager {
         let preserved_runtime_state: HashMap<PeerKey, (bool, bool)> = changed
             .iter()
             .filter_map(|cfg| {
-                let peer = PeerKey::new(cfg.address, cfg.interface.clone());
+                let peer = cfg.key();
                 self.peers.get(&peer).map(|managed| {
                     let enabled = self
                         .config_admin_enable(managed, cfg)
@@ -181,7 +181,7 @@ impl PeerManager {
         let mut prepared = Vec::with_capacity(changed.len());
         let mut remove_failures = Vec::new();
         for cfg in &changed {
-            let addr = PeerKey::new(cfg.address, cfg.interface.clone());
+            let addr = cfg.key();
             match self
                 .prepare_delete(addr.clone(), false, cfg.tcp_ao.as_ref(), Some(cfg))
                 .await
@@ -228,7 +228,7 @@ impl PeerManager {
         self.delete_detached_peers(detached).await;
         // Changed peers: re-add
         for cfg in replaced {
-            let addr = PeerKey::new(cfg.address, cfg.interface.clone());
+            let addr = cfg.key();
             let (was_enabled, drained) = preserved_runtime_state
                 .get(&addr)
                 .copied()
@@ -292,7 +292,7 @@ impl PeerManager {
         }
         // Add new peers
         for cfg in added {
-            let addr = PeerKey::new(cfg.address, cfg.interface.clone());
+            let addr = cfg.key();
             if let Err(e) = self.add_peer(cfg).await {
                 warn!(peer = %addr, error = %e, "reconcile: failed to add new peer");
                 failures.push(ReconcileFailure {
@@ -713,7 +713,7 @@ impl PeerManager {
         self.apply_rr_enable_preflight(candidate, &mut classification);
         let added = diff.neighbors.added.iter().filter_map(|neighbor| {
             let address = neighbor.address.parse().ok()?;
-            Some(PeerKey::new(address, neighbor.interface.clone()))
+            Some(PeerKey::new(address, neighbor.interface.clone(), None))
         });
         (classification.unsupported_sections)
             .extend(added.filter_map(|peer| self.refuse_over_disabled_member(&peer).err()));
@@ -799,6 +799,7 @@ impl PeerManager {
                 rebuild.insert(rustbgpd_rib::PeerEndpoint::new(
                     transport.remote_addr.ip(),
                     transport.peer_interface.as_deref(),
+                    transport.vrf.as_deref(),
                 ));
             }
         }

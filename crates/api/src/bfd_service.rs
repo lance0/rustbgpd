@@ -269,8 +269,11 @@ mod tests {
             "fe80::1",
             tokio::sync::watch::channel(None).1,
         );
-        peer.key =
-            crate::peer_types::PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
+        peer.key = crate::peer_types::PeerKey::new(
+            "fe80::1".parse().unwrap(),
+            Some("eth0".to_string()),
+            None,
+        );
         let roster = crate::import_roster::test_support::publisher(vec![peer], vec![]);
         known.roster = Some(roster.reader());
         let gate = known.daemon_gate.clone();

@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::Arc;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -873,6 +874,16 @@ impl Neighbor {
     #[must_use]
     pub fn is_interface_only(&self) -> bool {
         self.address.is_empty() && self.interface.is_some()
+    }
+
+    /// VRF of the neighbor, `None` for the global table. No setting names one
+    /// yet.
+    #[expect(
+        clippy::unused_self,
+        reason = "every caller that builds a neighbor key already asks the neighbor"
+    )]
+    pub(crate) fn vrf(&self) -> Option<Arc<str>> {
+        None
     }
 
     /// Operator name for messages: the scoped address, or `interface <name>`.

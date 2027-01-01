@@ -2066,6 +2066,7 @@ async fn failed_second_restore_reports_rejected_and_retry_restores_all() {
             |(key, managed)| rustbgpd_api::peer_types::ResolvedPeerPolicy {
                 address: key.address,
                 interface: key.interface.clone(),
+                vrf: None,
                 import_policy: managed.import_policy.clone(),
                 export_policy: managed.export_policy.clone(),
             },

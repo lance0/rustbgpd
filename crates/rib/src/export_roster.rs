@@ -555,10 +555,12 @@ mod tests {
         let first = PeerId::allocate(crate::PeerEndpoint::new(
             "fe80::1".parse().unwrap(),
             Some("eth0"),
+            None,
         ));
         let second = PeerId::allocate(crate::PeerEndpoint::new(
             "fe80::2".parse().unwrap(),
             Some("eth0"),
+            None,
         ));
         let mut publisher = ExportRosterPublisher::new();
         publisher.publish(
@@ -569,6 +571,7 @@ mod tests {
         assert!(first.rebind(crate::PeerEndpoint::new(
             "fe80::9".parse().unwrap(),
             Some("eth1"),
+            None,
         )));
         let rows = capture_in_one_poll(&roster, None, |_| false).await.unwrap();
         assert_eq!(

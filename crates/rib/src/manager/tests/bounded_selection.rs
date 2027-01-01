@@ -560,7 +560,8 @@ fn an_ineligible_vpn_challenger_does_not_displace_the_stored_best() {
 /// stays selected against the newer challenger.
 #[test]
 fn an_equal_challenger_does_not_displace_the_stored_best() {
-    let endpoint = crate::peer_id::PeerEndpoint::new("fe80::1".parse().unwrap(), Some("eth0"));
+    let endpoint =
+        crate::peer_id::PeerEndpoint::new("fe80::1".parse().unwrap(), Some("eth0"), None);
     let old = PeerId::allocate(endpoint.clone());
     old.supersede();
     let new = PeerId::allocate(endpoint);
@@ -617,7 +618,7 @@ fn an_equal_challenger_does_not_displace_the_stored_best() {
 )]
 fn tied_speaker_bests(successor_first: bool) -> ([u32; 3], u32) {
     const UNICAST: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
-    let endpoint = crate::peer_id::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
+    let endpoint = crate::peer_id::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None, None);
     let old = PeerId::allocate(endpoint.clone());
     let new = PeerId::allocate(endpoint);
     let other = peer_v4(source(1));
@@ -786,7 +787,7 @@ fn tied_speakers_select_the_same_unicast_route_in_either_order() {
 /// handle must still replace the stored route with the surviving higher one.
 #[test]
 fn deleting_the_lower_handle_selects_the_surviving_higher_peer_with_identical_attributes() {
-    let endpoint = crate::peer_id::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
+    let endpoint = crate::peer_id::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None, None);
     let first = PeerId::allocate(endpoint.clone());
     let second = PeerId::allocate(endpoint);
     let (lower, higher) = if first < second {
@@ -867,7 +868,7 @@ fn deleting_the_lower_handle_selects_the_surviving_higher_peer_with_identical_at
 /// order. Returns the Loc-RIB EVPN best and that run's lower handle after a
 /// better third route withdraws.
 fn tied_evpn_speaker_best(successor_first: bool) -> (PeerId, PeerId) {
-    let endpoint = crate::peer_id::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
+    let endpoint = crate::peer_id::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None, None);
     let old = PeerId::allocate(endpoint.clone());
     let new = PeerId::allocate(endpoint);
     let route = || make_evpn_imet(Ipv4Addr::new(192, 0, 2, 7), 100);

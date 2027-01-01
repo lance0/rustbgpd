@@ -2256,7 +2256,8 @@ async fn install_gates_a_peer_registered_before_it() {
 /// eth0 exports it. Keyed by address, the two attachments collapse into one.
 #[tokio::test(start_paused = true)]
 async fn same_address_neighbors_keep_their_own_conditional_attachments() {
-    let endpoint = |name: &str| crate::PeerEndpoint::new("fe80::1".parse().unwrap(), Some(name));
+    let endpoint =
+        |name: &str| crate::PeerEndpoint::new("fe80::1".parse().unwrap(), Some(name), None);
     let (eth0, eth1) = (
         PeerId::allocate(endpoint("eth0")),
         PeerId::allocate(endpoint("eth1")),

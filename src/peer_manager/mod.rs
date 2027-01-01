@@ -551,7 +551,7 @@ fn debug_reconfigure_failures() -> std::collections::BTreeMap<PeerKey, u32> {
         }
     };
     match value.parse::<IpAddr>() {
-        Ok(peer) => std::collections::BTreeMap::from([(PeerKey::new(peer, None), 0)]),
+        Ok(peer) => std::collections::BTreeMap::from([(PeerKey::new(peer, None, None), 0)]),
         Err(error) => {
             tracing::warn!(variable = VARIABLE, %error, "invalid debug-only reconfigure failure peer; injection disabled");
             std::collections::BTreeMap::new()
@@ -2652,10 +2652,8 @@ impl PeerManager {
     /// Restart neighbor of its roster: a static one from the startup roster
     /// on every rebuild, an interface-only binding by its flag.
     fn gr_restart_until(&self, config: &PeerManagerNeighborConfig) -> Option<Instant> {
-        let roster = config.gr_restart_eligible
-            || self
-                .planned_restart_peers
-                .contains(&PeerKey::new(config.address, config.interface.clone()));
+        let roster =
+            config.gr_restart_eligible || self.planned_restart_peers.contains(&config.key());
         self.local_gr_restart_until
             .filter(|deadline| roster && config.graceful_restart && *deadline > Instant::now())
     }
@@ -2745,6 +2743,7 @@ impl PeerManager {
             .local_address
             .or_else(|| self.current_config.active_source_for(config.address));
         transport.peer_interface.clone_from(&config.interface);
+        transport.vrf.clone_from(&config.vrf);
         transport.peer_scope_id = scope_id;
         transport.max_prefixes = config.max_prefixes;
         transport.max_prefixes_ipv4 = config.max_prefixes_ipv4;
@@ -2877,7 +2876,7 @@ impl PeerManager {
         let address = peer.address.to_string();
         for neighbor in &view.neighbors {
             if neighbor.address == address {
-                let key = PeerKey::new(peer.address, neighbor.interface.clone());
+                let key = PeerKey::new(peer.address, neighbor.interface.clone(), neighbor.vrf());
                 if key != *peer && !keys.contains(&key) {
                     keys.push(key);
                 }
@@ -2925,10 +2924,11 @@ impl PeerManager {
             if let Ok(address) = neighbor.address.parse::<IpAddr>()
                 && link_local(&address)
             {
-                by_address
-                    .entry(address)
-                    .or_default()
-                    .insert(PeerKey::new(address, neighbor.interface.clone()));
+                by_address.entry(address).or_default().insert(PeerKey::new(
+                    address,
+                    neighbor.interface.clone(),
+                    neighbor.vrf(),
+                ));
             }
         }
         let refuse =
@@ -2999,6 +2999,7 @@ impl PeerManager {
                 Some(PeerKey::new(
                     neighbor.address.parse().ok()?,
                     neighbor.interface.clone(),
+                    neighbor.vrf(),
                 ))
             })
             .collect()
@@ -3064,7 +3065,7 @@ impl PeerManager {
                 let _ = reply.send(self.active_peer_count());
             }
             PeerManagerCommand::AddPeer { config, reply } => {
-                let peer = PeerKey::new(config.address, config.interface.clone());
+                let peer = config.key();
                 let over_member = self.peers.get(&peer).is_some_and(|peer| peer.is_dynamic);
                 let result = boxed(|| {
                     let config = self.with_trial_deletion(config);
@@ -3256,7 +3257,7 @@ impl PeerManager {
                         interface,
                         peer_group,
                     } => {
-                        let peer = PeerKey::new(address, interface.clone());
+                        let peer = PeerKey::new(address, interface.clone(), None);
                         boxed(|| {
                             self.apply_peer_group_change_owned(
                                 ConfigEvent::SetNeighborPeerGroup {
@@ -3271,7 +3272,7 @@ impl PeerManager {
                         .await
                     }
                     OwnedCatalogMutation::ClearNeighborPeerGroup { address, interface } => {
-                        let peer = PeerKey::new(address, interface.clone());
+                        let peer = PeerKey::new(address, interface.clone(), None);
                         boxed(|| {
                             self.apply_peer_group_change_owned(
                                 ConfigEvent::ClearNeighborPeerGroup {
@@ -3378,7 +3379,7 @@ impl PeerManager {
                         interface,
                         policy_names,
                     } => {
-                        let peer = PeerKey::new(address, interface.clone());
+                        let peer = PeerKey::new(address, interface.clone(), None);
                         boxed(|| {
                             self.apply_policy_change_owned(
                                 ConfigEvent::SetNeighborImportChain {
@@ -3397,7 +3398,7 @@ impl PeerManager {
                         interface,
                         policy_names,
                     } => {
-                        let peer = PeerKey::new(address, interface.clone());
+                        let peer = PeerKey::new(address, interface.clone(), None);
                         boxed(|| {
                             self.apply_policy_change_owned(
                                 ConfigEvent::SetNeighborExportChain {
@@ -3412,7 +3413,7 @@ impl PeerManager {
                         .await
                     }
                     OwnedCatalogMutation::ClearNeighborImportChain { address, interface } => {
-                        let peer = PeerKey::new(address, interface.clone());
+                        let peer = PeerKey::new(address, interface.clone(), None);
                         boxed(|| {
                             self.apply_policy_change_owned(
                                 ConfigEvent::ClearNeighborImportChain {
@@ -3426,7 +3427,7 @@ impl PeerManager {
                         .await
                     }
                     OwnedCatalogMutation::ClearNeighborExportChain { address, interface } => {
-                        let peer = PeerKey::new(address, interface.clone());
+                        let peer = PeerKey::new(address, interface.clone(), None);
                         boxed(|| {
                             self.apply_policy_change_owned(
                                 ConfigEvent::ClearNeighborExportChain {
@@ -3451,7 +3452,7 @@ impl PeerManager {
                 reply,
             } => {
                 // The undo of a trial has its own rules for both.
-                let peer = PeerKey::new(config.address, config.interface.clone());
+                let peer = config.key();
                 if undo
                     && self.undoing_trial().is_none()
                     && let Some(managed) = self.peers.get(&peer)

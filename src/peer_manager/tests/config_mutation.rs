@@ -1045,7 +1045,7 @@ async fn hot_update_peer_refreshes_outbound_for_export_affecting_knobs() {
             .await
             .unwrap()
             .expect("hot-applying local_ipv6_nexthop must force an outbound refresh"),
-        mgr.rib_peer_of(&PeerKey::new(addr.addr(), None))
+        mgr.rib_peer_of(&PeerKey::new(addr.addr(), None, None))
     );
 
     // `remove_private_as` changes already-advertised AS_PATHs.
@@ -1058,7 +1058,7 @@ async fn hot_update_peer_refreshes_outbound_for_export_affecting_knobs() {
             .await
             .unwrap()
             .expect("hot-applying remove_private_as must force an outbound refresh"),
-        mgr.rib_peer_of(&PeerKey::new(addr.addr(), None))
+        mgr.rib_peer_of(&PeerKey::new(addr.addr(), None, None))
     );
 }
 
@@ -2408,9 +2408,9 @@ async fn neighbor_policy_reads_with_a_stale_scope_are_not_found() {
         .push(config_neighbor(numbered, 65003));
 
     for (key, configured) in [
-        (PeerKey::new(peer, Some("eth0".to_string())), false),
-        (PeerKey::new(peer, Some("eth1".to_string())), true),
-        (PeerKey::new(numbered, None), true),
+        (PeerKey::new(peer, Some("eth0".to_string()), None), false),
+        (PeerKey::new(peer, Some("eth1".to_string()), None), true),
+        (PeerKey::new(numbered, None, None), true),
     ] {
         let (reply, response) = oneshot::channel();
         let _ = Box::pin(
@@ -2425,8 +2425,8 @@ async fn neighbor_policy_reads_with_a_stale_scope_are_not_found() {
 
     let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24));
     for (key, managed) in [
-        (PeerKey::new(peer, Some("eth0".to_string())), false),
-        (PeerKey::new(peer, Some("eth1".to_string())), true),
+        (PeerKey::new(peer, Some("eth0".to_string()), None), false),
+        (PeerKey::new(peer, Some("eth1".to_string()), None), true),
     ] {
         let (reply, response) = oneshot::channel();
         let _ = Box::pin(

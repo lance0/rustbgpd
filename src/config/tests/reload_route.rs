@@ -42,7 +42,7 @@ fn rs(toml: &str) -> Config {
 }
 
 fn action(actions: &[ReloadPeerAction], address: &str) -> Option<ReloadPeerActionKind> {
-    let key = PeerKey::new(address.parse().unwrap(), None);
+    let key = PeerKey::new(address.parse().unwrap(), None, None);
     actions
         .iter()
         .find(|action| action.key == key)

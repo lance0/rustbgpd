@@ -256,6 +256,7 @@ fn manager_peer_info(
     PeerInfo {
         address: peer.address,
         interface: peer.interface.clone(),
+        vrf: peer.vrf.clone(),
         remote_asn: managed.remote_asn,
         description: managed.description.clone(),
         peer_group: managed.peer_group.clone(),
@@ -365,6 +366,7 @@ pub(super) fn unbound_interface_only_info(
     PeerInfo {
         address: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
         interface: Some(interface.to_owned()),
+        vrf: None,
         remote_asn: tc.peer.remote_asn,
         description: resolved.label.clone(),
         peer_group: resolved.peer_group.clone(),

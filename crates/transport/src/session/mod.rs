@@ -1554,7 +1554,13 @@ impl PeerSession {
             return self.config.rib_peer.current(self.peer_ip);
         };
         self.config.rib_peer.resolve(
-            || rustbgpd_rib::PeerEndpoint::new(self.peer_ip, self.config.peer_interface.as_deref()),
+            || {
+                rustbgpd_rib::PeerEndpoint::new(
+                    self.peer_ip,
+                    self.config.peer_interface.as_deref(),
+                    self.config.vrf.as_deref(),
+                )
+            },
             negotiated.peer_asn,
         )
     }

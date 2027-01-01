@@ -8,6 +8,7 @@ pub(super) async fn stage(mgr: &mut PeerManager, policy: PolicyChain) -> Vec<Res
             static_targets: vec![ResolvedPeerPolicy {
                 address: SOURCE,
                 interface: None,
+                vrf: None,
                 import_policy: Some(policy),
                 export_policy: None,
             }],

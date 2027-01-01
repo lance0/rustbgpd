@@ -754,6 +754,7 @@ async fn transaction_policy_edit(denied: &str) -> Vec<AsPath> {
         static_targets: vec![ResolvedPeerPolicy {
             address: SOURCE,
             interface: None,
+            vrf: None,
             import_policy: chains.import,
             export_policy: chains.export,
         }],

@@ -379,7 +379,7 @@ async fn panicked_primary_with_mailbox_room_sends_a_plain_peer_down_first() {
 async fn a_crash_does_not_wait_for_cleanup_deferred_under_its_label() {
     let (mut mgr, mut rib_events, release) = manager_with_rib_tap(true);
     let address: IpAddr = "fe80::1".parse().unwrap();
-    let peer = PeerKey::new(address, Some("eth0".into()));
+    let peer = PeerKey::new(address, Some("eth0".into()), None);
     insert_test_managed_peer_for_key(&mut mgr, &peer, 65002, closed_peer_handle(), false);
     mgr.peers
         .get_mut(&peer)

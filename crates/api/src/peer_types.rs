@@ -34,31 +34,36 @@ pub const SESSION_CRASH_LATCHED: &str = "; peer latched disabled;";
 ///
 /// Numbered peers use only `address`. IPv6 link-local peers must also carry
 /// the configured interface name because `fe80::/10` addresses are scoped and
-/// not globally unique.
+/// not globally unique. Neighbors in different VRFs can share an address, so a
+/// neighbor in a VRF also carries that VRF's name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PeerKey {
     pub address: IpAddr,
     pub interface: Option<String>,
+    /// VRF the neighbor belongs to, `None` for the global table.
+    pub vrf: Option<Arc<str>>,
 }
 
 impl PeerKey {
     #[must_use]
-    pub fn new(address: IpAddr, interface: Option<String>) -> Self {
+    pub fn new(address: IpAddr, interface: Option<String>, vrf: Option<Arc<str>>) -> Self {
         Self {
             address,
             interface: interface.and_then(|s| {
                 let trimmed = s.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             }),
+            vrf,
         }
     }
 
     #[must_use]
     pub fn label(&self) -> String {
-        match &self.interface {
-            Some(interface) => format!("{}%{}", self.address, interface),
-            None => self.address.to_string(),
-        }
+        rustbgpd_telemetry::scoped_peer_label(
+            self.address,
+            self.interface.as_deref(),
+            self.vrf.as_deref(),
+        )
     }
 
     /// The RIB endpoint this key names: the key that configured
@@ -66,7 +71,11 @@ impl PeerKey {
     /// uses.
     #[must_use]
     pub fn rib_endpoint(&self) -> rustbgpd_rib::PeerEndpoint {
-        rustbgpd_rib::PeerEndpoint::new(self.address, self.interface.as_deref())
+        rustbgpd_rib::PeerEndpoint::new(
+            self.address,
+            self.interface.as_deref(),
+            self.vrf.as_deref(),
+        )
     }
 
     /// The interface in an operator label rendered by [`Self::label`]
@@ -80,11 +89,16 @@ impl PeerKey {
 
     /// Whether an event recorded for `address` with operator label `label`
     /// (`address%interface` for a scoped neighbor) belongs to this neighbor.
-    /// A scoped key matches only the label it would render.
+    /// A key with an interface or a VRF matches only the label it would
+    /// render. A bare address never matches a neighbor in a VRF.
     #[must_use]
     pub fn names_event(&self, address: IpAddr, label: Option<&str>) -> bool {
         self.address == address
-            && (self.interface.is_none() || label == Some(self.label().as_str()))
+            && if self.interface.is_none() && self.vrf.is_none() {
+                !label.is_some_and(|label| label.starts_with(rustbgpd_telemetry::VRF_LABEL_PREFIX))
+            } else {
+                label == Some(self.label().as_str())
+            }
     }
 }
 
@@ -867,10 +881,20 @@ pub struct ResolvedPeerPolicy {
     pub address: IpAddr,
     /// Interface name for IPv6 link-local peers; `None` for numbered peers.
     pub interface: Option<String>,
+    /// VRF of the peer, `None` for the global table.
+    pub vrf: Option<Arc<str>>,
     /// Resolved import chain to apply (`None` clears the peer's import policy).
     pub import_policy: Option<PolicyChain>,
     /// Resolved export chain to apply (`None` clears the peer's export policy).
     pub export_policy: Option<PolicyChain>,
+}
+
+impl ResolvedPeerPolicy {
+    /// Identity of the peer.
+    #[must_use]
+    pub fn key(&self) -> PeerKey {
+        PeerKey::new(self.address, self.interface.clone(), self.vrf.clone())
+    }
 }
 
 /// A completed [`PeerManagerCommand::RestoreResolvedPolicySnapshot`].
@@ -1952,7 +1976,7 @@ impl OwnedCatalogMutation {
             }
             | Self::ClearNeighborImportChain { address, interface }
             | Self::ClearNeighborExportChain { address, interface } => {
-                Some(PeerKey::new(*address, interface.clone()))
+                Some(PeerKey::new(*address, interface.clone(), None))
             }
             _ => None,
         }
@@ -2503,6 +2527,8 @@ pub struct PeerManagerNeighborConfig {
     pub address: IpAddr,
     /// Configured interface for IPv6 link-local peers.
     pub interface: Option<String>,
+    /// VRF of the peer, `None` for the global table.
+    pub vrf: Option<Arc<str>>,
     /// Resolved interface index for scoped IPv6 link-local peers.
     pub scope_id: Option<u32>,
     /// Remote autonomous system number (0 with `remote_asn_external`).
@@ -2674,6 +2700,14 @@ pub struct PeerManagerNeighborConfig {
     /// Forward confirmed interface-down events to this peer's session (fast
     /// external failover; resolved, config default true).
     pub fast_external_failover: bool,
+}
+
+impl PeerManagerNeighborConfig {
+    /// Identity of the peer.
+    #[must_use]
+    pub fn key(&self) -> PeerKey {
+        PeerKey::new(self.address, self.interface.clone(), self.vrf.clone())
+    }
 }
 
 /// Crate-boundary mirror of a binary `FibTableConfig` (`[[fib_tables]]`).
@@ -3104,6 +3138,8 @@ pub struct PeerInfo {
     pub address: IpAddr,
     /// Configured interface for IPv6 link-local peers.
     pub interface: Option<String>,
+    /// VRF of the peer, `None` for the global table.
+    pub vrf: Option<Arc<str>>,
     /// Remote autonomous system number.
     pub remote_asn: u32,
     /// Human-readable peer description.
@@ -3283,6 +3319,14 @@ pub struct PeerInfo {
     pub interface_only: Option<InterfaceOnlyState>,
 }
 
+impl PeerInfo {
+    /// Identity of the peer.
+    #[must_use]
+    pub fn key(&self) -> PeerKey {
+        PeerKey::new(self.address, self.interface.clone(), self.vrf.clone())
+    }
+}
+
 /// The owner holding a disabled neighbor down. When several hold it, the
 /// first of: session crash latch, max-prefix latch, config `admin_down`,
 /// operator.
@@ -3355,6 +3399,24 @@ pub enum Rfc8212PolicyStatus {
 
 #[cfg(test)]
 mod tests {
+    /// A filter for a global neighbor must not show events of a neighbor
+    /// with the same address in a VRF, and the other way round.
+    #[test]
+    fn events_of_one_address_stay_with_their_vrf() {
+        let address = "192.0.2.1".parse().unwrap();
+        let keys = [None, Some("blue"), Some("red")]
+            .map(|vrf| super::PeerKey::new(address, None, vrf.map(Into::into)));
+        for key in &keys {
+            for other in &keys {
+                let label = other.label();
+                assert_eq!(key.names_event(address, Some(&label)), key == other);
+            }
+        }
+        assert!(keys[0].names_event(address, None));
+        assert!(!keys[1].names_event(address, None));
+        assert_eq!(keys[1].label(), keys[1].rib_endpoint().to_string());
+    }
+
     #[test]
     fn kept_and_failed_members_are_named_up_to_ten() {
         let mut outcome = super::DynamicPeerBounceOutcome {
@@ -3500,7 +3562,7 @@ mod tests {
 
     #[test]
     fn catalog_mutation_from_peer_lifecycle_preserves_not_found_and_invalid() {
-        let peer = super::PeerKey::new("10.0.0.1".parse().unwrap(), None);
+        let peer = super::PeerKey::new("10.0.0.1".parse().unwrap(), None, None);
         match super::CatalogMutationError::from(super::PeerLifecycleError::NotFound(peer)) {
             super::CatalogMutationError::NotFound(message) => {
                 assert_eq!(message, "peer 10.0.0.1 not found");

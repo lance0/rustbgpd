@@ -84,7 +84,7 @@ impl ImportRoster {
     /// when one is given (the first such peer otherwise), or
     /// [`PeerId::UNASSIGNED`] when no managed peer matches, which names no
     /// RIB state. `0.0.0.0` names the synthetic peer that owns locally
-    /// injected routes, which no roster lists.
+    /// injected routes, which no roster lists. A peer in a VRF never matches.
     #[must_use]
     pub fn rib_peer(&self, address: IpAddr, interface: Option<&str>) -> PeerId {
         if address == PeerId::LOCAL.addr() {
@@ -96,6 +96,7 @@ impl ImportRoster {
         self.peers[start..]
             .iter()
             .take_while(|peer| peer.key.address == address)
+            .filter(|peer| peer.key.vrf.is_none())
             .find(|peer| interface.is_none() || peer.key.interface.as_deref() == interface)
             .map_or(PeerId::UNASSIGNED, |peer| peer.rib_peer.current(address))
     }
@@ -406,7 +407,7 @@ pub(crate) mod test_support {
         publication: watch::Receiver<Option<Arc<InstalledImportPolicy>>>,
     ) -> ImportRosterPeer {
         ImportRosterPeer {
-            key: PeerKey::new(address.parse().unwrap(), None),
+            key: PeerKey::new(address.parse().unwrap(), None, None),
             session_id: 1,
             publication,
             rib_peer: rustbgpd_transport::RibPeerSlot::default(),
@@ -455,7 +456,11 @@ mod tests {
     fn unique_peer_resolves_one_managed_address_only() {
         let (_tx, rx) = watch::channel(None);
         let scoped = |interface: &str| ImportRosterPeer {
-            key: PeerKey::new("fe80::1".parse().unwrap(), Some(interface.to_string())),
+            key: PeerKey::new(
+                "fe80::1".parse().unwrap(),
+                Some(interface.to_string()),
+                None,
+            ),
             session_id: 1,
             publication: rx.clone(),
             rib_peer: rustbgpd_transport::RibPeerSlot::default(),

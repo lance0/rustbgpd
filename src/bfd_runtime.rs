@@ -548,6 +548,7 @@ impl BfdRuntimeConfig {
                 peer_label: rustbgpd_api::peer_types::PeerKey::new(
                     peer,
                     neighbor.interface.clone(),
+                    neighbor.vrf(),
                 )
                 .label(),
                 peer_interface: neighbor.interface.clone().unwrap_or_default(),

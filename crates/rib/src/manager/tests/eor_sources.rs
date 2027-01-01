@@ -587,7 +587,7 @@ async fn deleted_source_is_not_waited_for() {
 /// restart covers.
 #[tokio::test(start_paused = true)]
 async fn source_deleted_and_added_again_is_not_waited_for() {
-    let endpoint = || crate::PeerEndpoint::new("10.0.0.9".parse().unwrap(), None);
+    let endpoint = || crate::PeerEndpoint::new("10.0.0.9".parse().unwrap(), None, None);
     let old = PeerId::allocate(endpoint());
     let mut manager = planned(vec![source(old, &[V4])]);
     let mut helper = up(&mut manager, HELPER, 1, helper_only());
@@ -738,7 +738,8 @@ async fn second_planned_restart_inside_the_wait_sends_no_end_of_rib() {
 #[tokio::test(start_paused = true)]
 async fn interface_only_source_is_waited_for_by_its_interface() {
     let roster = || vec![source(EorGraceTarget::Interface("swp1".into()), &[V4])];
-    let endpoint = |address: &str| crate::PeerEndpoint::new(address.parse().unwrap(), Some("swp1"));
+    let endpoint =
+        |address: &str| crate::PeerEndpoint::new(address.parse().unwrap(), Some("swp1"), None);
     for removed in [false, true] {
         let mut manager = planned(roster());
         let mut helper = up(&mut manager, HELPER, 1, helper_only());

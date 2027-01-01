@@ -2055,13 +2055,14 @@ peer_group = "fabric"
         let address: IpAddr = "2001:db8::1".parse().unwrap();
         assert_eq!(
             config
-                .neighbor_record(&PeerKey::new(address, None))
+                .neighbor_record(&PeerKey::new(address, None, None))
                 .as_deref()
                 .and_then(|neighbor| neighbor.peer_group.as_deref()),
             Some("fabric")
         );
         assert!(
-            neighbor_policy_chains_from_config(&config, &PeerKey::new(address, None)).is_some()
+            neighbor_policy_chains_from_config(&config, &PeerKey::new(address, None, None))
+                .is_some()
         );
     }
 

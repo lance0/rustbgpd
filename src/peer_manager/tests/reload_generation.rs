@@ -502,7 +502,7 @@ impl GenerationHarness {
         let resolved = config
             .resolve_bound_interface_neighbor(neighbor, address.parse().unwrap(), ifindex)
             .unwrap();
-        let peer_key = PeerKey::new(address.parse().unwrap(), Some(interface.to_owned()));
+        let peer_key = PeerKey::new(address.parse().unwrap(), Some(interface.to_owned()), None);
         self.install(&peer_key, resolved);
         #[cfg(target_os = "linux")]
         self.mgr.record_bound_port(interface, &peer_key);
@@ -2644,7 +2644,7 @@ async fn generation_dynamic_hot_group_updates_transport_and_preserves_identity()
     let (handle, session_id, mut managed) =
         harness.mgr.peers.remove(&dynamic).unwrap().into_parts();
     managed.transport_config.peer_interface = Some("accepted0".into());
-    let dynamic = PeerKey::new(dynamic.address, Some("accepted0".into()));
+    let dynamic = PeerKey::new(dynamic.address, Some("accepted0".into()), None);
     harness.mgr.register_session(session_id, &dynamic);
     harness.mgr.peers.insert(
         dynamic.clone(),
@@ -11326,7 +11326,7 @@ async fn failed_generation_handles_overdue_deadline_and_rollback_failure_honestl
         ),
         "{err}"
     );
-    let bad_key = PeerKey::new("10.0.0.77".parse().unwrap(), Some("eth0".to_string()));
+    let bad_key = PeerKey::new("10.0.0.77".parse().unwrap(), Some("eth0".to_string()), None);
     assert!(!harness.mgr.max_prefix_latches.contains_key(&bad_key));
     assert_eq!(harness.mgr.session_crash_error(&bad_key), None);
     harness.shutdown().await;
@@ -12350,6 +12350,7 @@ async fn unrelated_reload_still_replays_the_covered_family() {
     let target = rustbgpd_api::peer_types::ResolvedPeerPolicy {
         address: addr,
         interface: None,
+        vrf: None,
         import_policy: managed.import_policy.clone(),
         export_policy: managed.export_policy.clone(),
     };

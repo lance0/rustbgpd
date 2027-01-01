@@ -168,7 +168,7 @@ impl Replay {
                 self.manager
                     .handle_update(RibUpdate::ReleasePeer { peer: old });
                 // The same address, added again, gets a new handle.
-                let added = PeerId::allocate(PeerEndpoint::new(old.addr(), None));
+                let added = PeerId::allocate(PeerEndpoint::new(old.addr(), None, None));
                 self.peers.insert(name(peer), added);
             }
             ["route", peer, on] => {

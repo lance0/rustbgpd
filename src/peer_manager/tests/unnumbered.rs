@@ -307,7 +307,7 @@ fn endpoint(last: u16, ifindex: u32) -> Endpoint {
 }
 
 fn swp1_key(last: u16) -> PeerKey {
-    PeerKey::new(IpAddr::V6(ll(last)), Some("swp1".into()))
+    PeerKey::new(IpAddr::V6(ll(last)), Some("swp1".into()), None)
 }
 
 /// Install a JSON subscriber on this thread, returning the file it writes
@@ -629,7 +629,7 @@ async fn an_unbound_neighbors_address_is_reserved_until_its_gr_routes_retire() {
         Some(deadline),
         "checked again at the RIB's timer"
     );
-    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     h.bind("swp2", Some(endpoint(2, 8))).await;
     assert_eq!(
         h.peers_at(ll(2)),
@@ -1269,7 +1269,7 @@ async fn two_links_discovering_one_address_admit_both_without_bmp() {
     let mut h = harness(&["swp1", "swp2"], &[("swp1", 7, true), ("swp2", 8, true)]);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(2, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     assert_eq!(h.peers_at(ll(2)), [swp1_key(2), swp2.clone()]);
 
     // Carrier loss on one link removes only that neighbor's peer.
@@ -1324,7 +1324,7 @@ async fn two_links_discovering_one_address_admit_exactly_one_while_bmp_monitors(
     h.reconcile().await;
     assert_eq!(
         h.peers_at(ll(2)),
-        [PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()))]
+        [PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None)]
     );
 }
 
@@ -1341,7 +1341,7 @@ async fn learned_and_static_neighbors_share_an_address_without_bmp() {
     assert_eq!(
         h.peers_at(ll(2)),
         [
-            PeerKey::new(IpAddr::V6(ll(2)), Some("eth9".into())),
+            PeerKey::new(IpAddr::V6(ll(2)), Some("eth9".into()), None),
             swp1_key(2)
         ]
     );
@@ -1354,8 +1354,8 @@ async fn learned_and_static_neighbors_share_an_address_without_bmp() {
     assert_eq!(
         h.peers_at(ll(5)),
         [
-            PeerKey::new(IpAddr::V6(ll(5)), Some("eth9".into())),
-            PeerKey::new(IpAddr::V6(ll(5)), Some("swp2".into()))
+            PeerKey::new(IpAddr::V6(ll(5)), Some("eth9".into()), None),
+            PeerKey::new(IpAddr::V6(ll(5)), Some("swp2".into()), None)
         ]
     );
 }
@@ -1554,7 +1554,7 @@ async fn a_shared_learned_address_is_excluded_from_bmp_when_every_collector_excl
     );
     let (bmp_tx, _bmp_rx) = mpsc::channel(8);
     h.mgr.bmp_tx = Some(bmp_tx);
-    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(2, 8))).await;
     assert_eq!(h.peers_at(ll(2)), [swp1_key(2), swp2.clone()]);
@@ -1661,7 +1661,7 @@ async fn a_static_neighbor_at_a_learned_address_is_excluded_when_every_collector
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
     h.mgr.add_peer(static_peer).await.unwrap();
-    let eth9 = PeerKey::new(IpAddr::V6(ll(2)), Some("eth9".into()));
+    let eth9 = PeerKey::new(IpAddr::V6(ll(2)), Some("eth9".into()), None);
     assert!(h.mgr.bmp_excluded.contains(&eth9));
     assert!(!h.mgr.bmp_excluded.contains(&swp1_key(2)));
 }
@@ -1695,7 +1695,7 @@ async fn learned_and_static_admission_refuse_each_other_while_bmp_monitors() {
     h.bind("swp2", Some(endpoint(5, 8))).await;
     assert_eq!(
         h.peers_at(ll(5)),
-        [PeerKey::new(IpAddr::V6(ll(5)), Some("eth9".into()))]
+        [PeerKey::new(IpAddr::V6(ll(5)), Some("eth9".into()), None)]
     );
 }
 
@@ -2390,7 +2390,7 @@ async fn an_inbound_connection_binds_the_neighbor_on_its_arrival_interface() {
     // Mutation-red: without inbound learning the arrival is dropped as
     // unconfigured and nothing is bound.
     let _client = inbound(&mut h, 9, 8).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(9)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(9)), Some("swp2".into()), None);
     assert_eq!(
         h.peers_at(ll(9)),
         std::slice::from_ref(&swp2),
@@ -2544,7 +2544,7 @@ async fn an_inbound_connection_from_a_shared_address_binds_without_bmp() {
     assert_eq!(
         h.peers_at(ll(5)),
         [
-            PeerKey::new(IpAddr::V6(ll(5)), Some("eth9".into())),
+            PeerKey::new(IpAddr::V6(ll(5)), Some("eth9".into()), None),
             swp1_key(5)
         ]
     );
@@ -2581,7 +2581,7 @@ async fn an_inbound_only_refusal_is_reported_until_its_conflict_ends() {
     h.reconcile().await;
     assert_eq!(last_error(&h), reported, "the conflict still stands");
 
-    let holder = PeerKey::new(IpAddr::V6(ll(5)), Some("eth9".into()));
+    let holder = PeerKey::new(IpAddr::V6(ll(5)), Some("eth9".into()), None);
     h.mgr.delete_peer(holder, false).await.unwrap();
     h.reconcile().await;
     assert_eq!(last_error(&h), "", "cleared once the holder is gone");
@@ -2609,7 +2609,7 @@ async fn an_inbound_connection_from_a_held_address_is_refused_while_bmp_monitors
     let _client = inbound(&mut h, 5, 7).await;
     assert_eq!(
         h.peers_at(ll(5)),
-        [PeerKey::new(IpAddr::V6(ll(5)), Some("eth9".into()))]
+        [PeerKey::new(IpAddr::V6(ll(5)), Some("eth9".into()), None)]
     );
     assert_eq!(
         dropped(&h, "unconfigured"),
@@ -2944,7 +2944,7 @@ async fn deleting_an_interface_only_neighbor_ends_its_session_and_releases_its_i
     let mut h = harness(&["swp1", "swp2"], &[("swp1", 7, true), ("swp2", 8, true)]);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(3, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()), None);
     let swp2_session = h.session(&swp2);
     let identity = h.mgr.rib_peer_of(&swp1_key(2));
     h.drain();
@@ -3010,7 +3010,7 @@ async fn a_reconfigured_neighbor_is_rebound_under_its_identity() {
     let mut h = harness(&["swp1", "swp2"], &[("swp1", 7, true), ("swp2", 8, true)]);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(3, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()), None);
     let (swp1_session, swp2_session) = (h.session(&swp1_key(2)), h.session(&swp2));
     let identity = h.mgr.rib_peer_of(&swp1_key(2));
     h.rib_sent();
@@ -3061,7 +3061,7 @@ async fn a_peer_group_edit_rebinds_only_its_interface_only_members() {
     h.reload(groups(9, "other")).await;
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(3, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()), None);
     let (swp1_session, swp2_session) = (h.session(&swp1_key(2)), h.session(&swp2));
 
     // Mutation-red: comparing neighbor records alone misses a group edit.
@@ -3210,7 +3210,7 @@ async fn a_reload_generation_deletes_a_bound_interface_only_neighbor() {
     let mut h = harness(&["swp1", "swp2"], &[("swp1", 7, true), ("swp2", 8, true)]);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(3, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()), None);
     let swp2_session = h.session(&swp2);
     let candidate = config_with(&port_stanza("swp2", ""));
     let actions =
@@ -3253,6 +3253,7 @@ async fn a_policy_impact_target_reaches_the_bound_interface_only_peer() {
     let target = rustbgpd_api::peer_types::ResolvedPeerPolicy {
         address: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
         interface: Some("swp1".into()),
+        vrf: None,
         import_policy: Some(deny.clone()),
         export_policy: None,
     };
@@ -4724,7 +4725,7 @@ async fn a_binding_change_never_restarts_a_deleted_neighbors_bfd_session() {
         false,
     );
     h.mgr
-        .delete_peer_runtime(PeerKey::new(deleted, None), false)
+        .delete_peer_runtime(PeerKey::new(deleted, None, None), false)
         .await
         .unwrap();
     let drained = |config: &crate::bfd_runtime::BfdRuntimeConfig| {
@@ -4813,7 +4814,7 @@ async fn the_no_monitor_scope_poll_never_moves_a_bindings_bfd_session() {
 
     // A configured link-local neighbor on `lo`, at a stale index.
     let configured: IpAddr = "fe80::9".parse().unwrap();
-    let key = PeerKey::new(configured, Some("lo".to_owned()));
+    let key = PeerKey::new(configured, Some("lo".to_owned()), None);
     insert_test_managed_peer_for_key(
         &mut h.mgr,
         &key,
@@ -4964,7 +4965,7 @@ async fn a_preflighted_generation_holds_its_static_address_from_discovery() {
         ),
         "{outcome:?}"
     );
-    let static_key = PeerKey::new(IpAddr::V6(ll(2)), Some("lo".into()));
+    let static_key = PeerKey::new(IpAddr::V6(ll(2)), Some("lo".into()), None);
     assert_eq!(h.peers_at(ll(2)), [static_key]);
     drop(route);
 
@@ -4996,7 +4997,7 @@ async fn a_preflighted_generation_holds_its_static_address_from_discovery() {
 async fn sequential_reload_keeps_a_static_address_reserved_until_snapshot_adoption() {
     use crate::reload::{HonorRedrive, SighupReloadOutcome, SighupReloadPlan};
 
-    let owner = PeerKey::new(IpAddr::V6(ll(2)), Some("lo".into()));
+    let owner = PeerKey::new(IpAddr::V6(ll(2)), Some("lo".into()), None);
     for adds_password in [true, false] {
         let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
         let mut prior = static_on_lo(2);
@@ -5467,7 +5468,7 @@ async fn an_rpc_static_add_against_a_learned_address_changes_nothing() {
     assert_eq!(
         h.peers_at(ll(2)),
         [
-            PeerKey::new(IpAddr::V6(ll(2)), Some("lo".into())),
+            PeerKey::new(IpAddr::V6(ll(2)), Some("lo".into()), None),
             swp1_key(2)
         ],
         "without BMP the static neighbor shares the address"
@@ -5483,7 +5484,7 @@ async fn an_rpc_delete_ends_a_bound_interface_only_neighbor() {
     let mut h = harness(&["swp1", "swp2"], &[("swp1", 7, true), ("swp2", 8, true)]);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(3, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()), None);
     let swp2_session = h.session(&swp2);
     h.drain();
     let outcome = h
@@ -5726,6 +5727,7 @@ async fn inbound_learning_with_a_kept_handle_behind_a_full_mailbox_is_refused() 
     h.mgr.reap_deleted_peer_metric_series_for_key(&PeerKey::new(
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
         None,
+        None,
     ));
     let _client = tokio::time::timeout(Duration::from_secs(5), inbound(&mut h, 3, 7))
         .await
@@ -5749,7 +5751,7 @@ async fn a_peer_group_rpc_rebinds_only_the_changed_members() {
     h.reload(groups).await;
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(3, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()), None);
     let (swp1_session, swp2_session) = (h.session(&swp1_key(2)), h.session(&swp2));
 
     let mut definition =
@@ -7020,7 +7022,7 @@ async fn shared_address_bindings_keep_separate_conditional_gates() {
     let mut installed = conditional_rib(&mut h, Arc::default()).await;
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(2, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     assert_eq!(h.peers_at(ll(2)), [swp1_key(2), swp2.clone()]);
     let scoped = |set: &rustbgpd_rib::ConditionalAdvertisementSet| {
         let mut keys: Vec<_> = set
@@ -7926,7 +7928,7 @@ async fn a_membership_rpc_moves_an_interface_only_neighbor_between_groups() {
     h.reload(config).await;
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(3, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(3)), Some("swp2".into()), None);
     let swp1_session = h.session(&swp1_key(2));
     let selector = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
     for (mutation, hold) in [
@@ -8012,7 +8014,7 @@ async fn interface_only_neighbors_with_differing_gtsm_share_a_learned_address() 
         .await;
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(2, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     // Mutation-red: with the address-keyed refusal, swp2 is refused with
     // `shared_address_feature`.
     assert_eq!(h.peers_at(ll(2)), [swp1_key(2), swp2.clone()]);
@@ -8090,7 +8092,7 @@ async fn a_membership_rpc_that_would_split_a_shared_address_is_refused() {
     h.reload(config).await;
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(2, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     assert_eq!(h.peers_at(ll(2)), [swp1_key(2), swp2.clone()]);
     let sessions = (h.session(&swp1_key(2)), h.session(&swp2));
     let before = h.mgr.current_config.clone();
@@ -8586,7 +8588,10 @@ async fn unfinished_strict_bfd_binding_refuses_a_static_bfd_add_until_cleanup() 
     h.mgr.unnumbered_retry_due();
     h.reconcile().await;
     h.mgr.runtime_create_peer(create).await.unwrap();
-    assert_eq!(h.peers_at(ll(2)), [PeerKey::new(peer, Some("lo".into()))]);
+    assert_eq!(
+        h.peers_at(ll(2)),
+        [PeerKey::new(peer, Some("lo".into()), None)]
+    );
     assert!(h.mgr.bfd_withholding(&peer));
     assert_eq!(
         h.mgr.bfd_coupling.as_ref().unwrap().configured[&peer].peer_interface,
@@ -8655,7 +8660,7 @@ async fn a_timed_out_bfd_registration_is_removed_by_retry_and_its_event_cannot_h
 
     // Another interface binds the same link-local address without BFD.
     h.bind("swp2", Some(endpoint(2, 8))).await;
-    let swp2 = PeerKey::new(peer, Some("swp2".into()));
+    let swp2 = PeerKey::new(peer, Some("swp2".into()), None);
     assert!(h.mgr.peers.contains_key(&swp2), "swp2 bound the address");
     let (tx, mut rx) = mpsc::channel::<PeerCommand>(8);
     h.replace_session(
@@ -9404,6 +9409,7 @@ async fn unrelated_deferred_cleanup_does_not_hold_back_a_rebind() {
     }
     h.mgr.reap_deleted_peer_metric_series_for_key(&PeerKey::new(
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
+        None,
         None,
     ));
     assert_eq!(h.mgr.deferred_rib.queue.len(), 2);

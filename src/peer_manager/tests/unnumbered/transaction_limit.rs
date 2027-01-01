@@ -995,7 +995,7 @@ async fn one_undo_keeps_both_countdowns() {
         h.reload(old.clone()).await;
         h.bind("swp1", Some(endpoint(2, 7))).await;
         let port = swp1_key(2);
-        let scoped = PeerKey::new("fe80::5".parse().unwrap(), Some(interface.to_owned()));
+        let scoped = PeerKey::new("fe80::5".parse().unwrap(), Some(interface.to_owned()), None);
         let mut neighbor = make_config(scoped.address, 65005);
         neighbor.interface = Some(interface.to_owned());
         neighbor.scope_id = (interface == "lo").then_some(1);

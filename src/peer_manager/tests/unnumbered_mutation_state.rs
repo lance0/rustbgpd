@@ -27,7 +27,7 @@ async fn scoped_chain_edits_persist_and_reach_only_the_selected_binding() {
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(2, 8))).await;
     let selected = swp1_key(2);
-    let sibling = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let sibling = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     let session = h.session(&selected);
     let _ = h.mgr.peers.replace_handle(
         &selected,
@@ -559,7 +559,7 @@ async fn a_scoped_chain_edit_resolves_an_unbound_stanza_and_its_current_binding(
         port_stanza("swp2", "")
     )))
     .await;
-    let selector = PeerKey::new(IpAddr::V6(ll(99)), Some("swp1".into()));
+    let selector = PeerKey::new(IpAddr::V6(ll(99)), Some("swp1".into()), None);
     h.bind("swp1", Some(endpoint(99, 7))).await;
     assert!(
         crate::policy_admin::neighbor_policy_chains_from_config(&h.mgr.current_config, &selector,)
@@ -632,7 +632,7 @@ async fn a_scoped_chain_edit_resolves_an_unbound_stanza_and_its_current_binding(
                         .1
                 );
             }
-            let sibling = PeerKey::new(IpAddr::V6(ll(99)), Some("swp2".into()));
+            let sibling = PeerKey::new(IpAddr::V6(ll(99)), Some("swp2".into()), None);
             assert!(h.mgr.peers[&sibling].export_policy.is_none());
         }
     }
@@ -853,6 +853,7 @@ async fn policy_timeout_requires_convergence(path: PolicyMutation) {
                         vec![rustbgpd_api::peer_types::ResolvedPeerPolicy {
                             address: key.address,
                             interface: key.interface.clone(),
+                            vrf: None,
                             import_policy: None,
                             export_policy: requested.clone(),
                         }],
@@ -979,8 +980,8 @@ async fn scoped_membership_restart(set_group: bool) {
             .await;
             h.bind("lo", Some(endpoint(2, lo))).await;
             h.bind("swp2", Some(endpoint(2, 8))).await;
-            let key = PeerKey::new(IpAddr::V6(ll(2)), Some("lo".into()));
-            let sibling = PeerKey::new(key.address, Some("swp2".into()));
+            let key = PeerKey::new(IpAddr::V6(ll(2)), Some("lo".into()), None);
+            let sibling = PeerKey::new(key.address, Some("swp2".into()), None);
             let session = h.session(&key);
             let sibling_session = h.session(&sibling);
             let rib_peer = h.mgr.rib_peer_of(&key);
@@ -1224,7 +1225,7 @@ async fn undo_read_after_numbered_member_fails(
     insert_test_managed_peer(&mut h.mgr, numbered, numbered_handle, false);
     h.mgr
         .peers
-        .get_mut(&PeerKey::new(numbered, None))
+        .get_mut(&PeerKey::new(numbered, None, None))
         .unwrap()
         .export_policy
         .clone_from(&prior);

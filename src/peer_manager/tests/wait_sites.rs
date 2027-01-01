@@ -1647,6 +1647,7 @@ fn target(address: IpAddr, import: bool, export: bool) -> ResolvedPeerPolicy {
     ResolvedPeerPolicy {
         address,
         interface: None,
+        vrf: None,
         import_policy: import.then(deny_policy_chain),
         export_policy: export.then(deny_policy_chain),
     }
@@ -2019,7 +2020,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             }
         }
         Drive::PeerRemoval => {
-            let removed = PeerKey::new(IpAddr::V4(Ipv4Addr::new(10, 39, 0, 9)), None);
+            let removed = PeerKey::new(IpAddr::V4(Ipv4Addr::new(10, 39, 0, 9)), None, None);
             manager.reap_deleted_peer_metric_series_for_key(&removed);
             manager.admit_deferred_rib_updates_for(&removed).await;
             Ok(())
@@ -3414,6 +3415,7 @@ async fn serial_policy_walk_serves_reads(drive_kind: Drive, preflight: bool) {
         targets.push(ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: (preflight && !cohort).then(deny_policy_chain),
             export_policy: (!preflight || cohort).then(|| {
                 if cohort {

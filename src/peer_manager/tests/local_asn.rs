@@ -587,6 +587,7 @@ md5_password = "new-secret"
             vec![rustbgpd_api::peer_types::ResolvedPeerPolicy {
                 address: peer_ip,
                 interface: None,
+                vrf: None,
                 import_policy: None,
                 export_policy: cand_export.clone(),
             }],

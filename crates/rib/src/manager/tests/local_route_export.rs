@@ -2181,7 +2181,7 @@ fn export_pages_keep_the_destination_across_a_rebind() {
     let (mut manager, _tx) = manager();
     let original = "fe80::1".parse().unwrap();
     let moved = "fe80::2".parse().unwrap();
-    let peer = PeerId::allocate_interface_only(PeerEndpoint::new(original, Some("eth0")));
+    let peer = PeerId::allocate_interface_only(PeerEndpoint::new(original, Some("eth0"), None));
     let mut families = ipv4_sendable();
     families.extend(ipv4_flowspec_sendable());
     let _rx = peer_up(&mut manager, peer, families, None, 0, 64);
@@ -2193,7 +2193,7 @@ fn export_pages_keep_the_destination_across_a_rebind() {
     let unicast = query(&mut manager, prefix, 0, None, 10).unwrap();
     let flowspec = query_rule(&mut manager, &key, None, None, 10).unwrap();
 
-    assert!(peer.rebind(PeerEndpoint::new(moved, Some("eth0"))));
+    assert!(peer.rebind(PeerEndpoint::new(moved, Some("eth0"), None)));
     for page in [unicast, flowspec] {
         assert_eq!(peers_of(&page), [original]);
     }

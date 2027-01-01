@@ -151,7 +151,7 @@ async fn limits(
     interface: Option<&str>,
     group: Option<&str>,
 ) -> Vec<u32> {
-    let peer = PeerId::allocate(PeerEndpoint::new(address, interface));
+    let peer = PeerId::allocate(PeerEndpoint::new(address, interface, None));
     let (outbound_tx, _outbound_rx) = mpsc::channel(16);
     rib.send(RibUpdate::SetPeerPolicyContext {
         peer,

@@ -58,11 +58,11 @@ fn keys(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<PeerKey> {
 }
 
 fn key(addr: IpAddr) -> PeerKey {
-    PeerKey::new(addr, None)
+    PeerKey::new(addr, None, None)
 }
 
 fn scoped_key(addr: IpAddr, interface: &str) -> PeerKey {
-    PeerKey::new(addr, Some(interface.to_string()))
+    PeerKey::new(addr, Some(interface.to_string()), None)
 }
 
 fn sock(addr: IpAddr) -> SocketAddr {
@@ -152,6 +152,7 @@ pub(super) fn make_config(addr: IpAddr, asn: u32) -> PeerManagerNeighborConfig {
         min_hold_time: None,
         address: addr,
         interface: None,
+        vrf: None,
         scope_id: None,
         remote_asn: asn,
         remote_asn_external: false,
@@ -344,7 +345,7 @@ async fn query_session_event_history(
 ) -> Vec<SessionLifecycleEvent> {
     let (reply_tx, reply_rx) = oneshot::channel();
     mgr.handle_query_session_event_history(
-        peer.map(|peer| PeerKey::new(peer, None)).as_ref(),
+        peer.map(|peer| PeerKey::new(peer, None, None)).as_ref(),
         &event_types,
         limit,
         reply_tx,
@@ -359,7 +360,7 @@ async fn query_policy_event_history(
 ) -> Vec<PolicyEvent> {
     let (reply_tx, reply_rx) = oneshot::channel();
     mgr.handle_query_policy_event_history(
-        peer.map(|peer| PeerKey::new(peer, None)).as_ref(),
+        peer.map(|peer| PeerKey::new(peer, None, None)).as_ref(),
         limit,
         reply_tx,
     );

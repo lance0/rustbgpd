@@ -4440,7 +4440,7 @@ async fn include_retained_reports_unlisted_peer_until_sweep() {
     assert_eq!(row.gr_retention[0].remaining_secs, Some(120));
     assert_eq!(row.gr_retention[0].stale_routes, 1);
     // The address went to another speaker: only its own row is left.
-    let endpoint = crate::PeerEndpoint::new(source.addr(), None);
+    let endpoint = crate::PeerEndpoint::new(source.addr(), None, None);
     let replaced = PeerId::allocate(endpoint.clone());
     let speaker = PeerId::allocate(endpoint);
     for peer in [replaced, speaker] {
@@ -4937,7 +4937,7 @@ async fn gr_stale_gauge_sums_evpn_and_unicast_through_receipts_and_sweeps() {
 #[tokio::test(start_paused = true)]
 async fn an_expiry_of_a_replaced_handle_leaves_its_successors_gauges_alone() {
     let source_ip = Ipv4Addr::new(10, 0, 0, 62);
-    let endpoint = crate::PeerEndpoint::new(IpAddr::V4(source_ip), None);
+    let endpoint = crate::PeerEndpoint::new(IpAddr::V4(source_ip), None, None);
     let peer = PeerId::allocate(endpoint.clone());
     let _successor = PeerId::allocate(endpoint);
     let (_tx, mut manager) = direct_manager(None);

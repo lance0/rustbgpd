@@ -119,7 +119,7 @@ impl PeerManager {
         prior: &PeerManagerNeighborConfig,
     ) {
         if let Some(trial) = &mut self.limit_trial {
-            let peer = PeerKey::new(prior.address, prior.interface.clone());
+            let peer = prior.key();
             trial.deleted.insert(peer, prior.clone());
         }
     }
@@ -132,7 +132,7 @@ impl PeerManager {
         &self,
         mut config: PeerManagerNeighborConfig,
     ) -> PeerManagerNeighborConfig {
-        let peer = PeerKey::new(config.address, config.interface.clone());
+        let peer = config.key();
         if let Some(prior) = (self.limit_trial.as_ref()).and_then(|trial| trial.deleted.get(&peer))
         {
             config.restore_admin_enabled = prior.restore_admin_enabled;

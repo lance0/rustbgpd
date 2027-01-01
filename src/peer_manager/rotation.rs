@@ -1575,7 +1575,7 @@ mod tests {
 
     #[test]
     fn accepted_target_keeps_complete_overlapping_owner_union() {
-        let peer = PeerKey::new("192.0.2.9".parse().unwrap(), None);
+        let peer = PeerKey::new("192.0.2.9".parse().unwrap(), None, None);
         let listener_keys = vec![
             TcpAoListenerKey {
                 owner: TcpAoListenerOwnerKind::Dynamic,
@@ -1655,7 +1655,7 @@ mod tests {
 
     #[test]
     fn failed_generation_retry_requires_exact_canonical_global_inventory() {
-        let peer = PeerKey::new("192.0.2.9".parse().unwrap(), None);
+        let peer = PeerKey::new("192.0.2.9".parse().unwrap(), None, None);
         let listener = TcpAoListenerKey {
             owner: TcpAoListenerOwnerKind::Static,
             peer: peer.address,
@@ -1947,7 +1947,7 @@ mod tests {
         handle: PeerHandle,
         keyring: TcpAoKeyring,
     ) -> PeerKey {
-        let peer = PeerKey::new(address, None);
+        let peer = PeerKey::new(address, None, None);
         let mut transport = TransportConfig::new(
             PeerConfig::new(65_001, 65_002, Ipv4Addr::new(10, 0, 0, 1)),
             SocketAddr::new(address, 179),

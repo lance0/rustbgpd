@@ -32,6 +32,7 @@ fn by_peer(config: &Config) -> Result<BTreeMap<PeerEndpoint, ResolvedNeighbor>, 
                     let peer = PeerEndpoint::new(
                         transport.remote_addr.ip(),
                         transport.peer_interface.as_deref(),
+                        transport.vrf.as_deref(),
                     );
                     (peer, row)
                 })
@@ -269,7 +270,7 @@ impl PeerManager {
             let Ok(address) = neighbor.address.parse::<IpAddr>() else {
                 return Self::resolved_current_transports(&self.current_config);
             };
-            let key = PeerKey::new(address, neighbor.interface.clone());
+            let key = PeerKey::new(address, neighbor.interface.clone(), neighbor.vrf());
             let Some(managed) = self.peers.get(&key) else {
                 return Self::resolved_current_transports(&self.current_config);
             };
@@ -277,6 +278,7 @@ impl PeerManager {
             let endpoint = PeerEndpoint::new(
                 transport.remote_addr.ip(),
                 transport.peer_interface.as_deref(),
+                transport.vrf.as_deref(),
             );
             current.insert(endpoint, Cow::Borrowed(transport));
         }
@@ -343,7 +345,11 @@ impl PeerManager {
                 .dynamic_policy_deltas(candidate, |name| groups.contains(name))
                 .map_err(|error| UpdateGroupImpactPlanError::InvalidCandidate(error.message))?
             {
-                let endpoint = PeerEndpoint::new(target.address, target.interface.as_deref());
+                let endpoint = PeerEndpoint::new(
+                    target.address,
+                    target.interface.as_deref(),
+                    target.vrf.as_deref(),
+                );
                 if live.contains_key(&endpoint) {
                     edits.insert(endpoint, MemberEdit::Policy(target.export_policy));
                 }
@@ -353,7 +359,8 @@ impl PeerManager {
             if !managed.is_dynamic && key.interface.is_none() {
                 continue;
             }
-            let endpoint = PeerEndpoint::new(key.address, key.interface.as_deref());
+            let endpoint =
+                PeerEndpoint::new(key.address, key.interface.as_deref(), key.vrf.as_deref());
             if !live.contains_key(&endpoint) {
                 continue;
             }
@@ -444,6 +451,7 @@ impl PeerManager {
                 Some(PeerEndpoint::new(
                     neighbor.address.parse().ok()?,
                     neighbor.interface.as_deref(),
+                    neighbor.vrf().as_deref(),
                 ))
             })
             .collect();

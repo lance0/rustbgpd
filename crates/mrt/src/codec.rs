@@ -3889,6 +3889,7 @@ mod tests {
         PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
             addr.parse().unwrap(),
             Some(interface),
+            None,
         ))
     }
 
@@ -4000,7 +4001,7 @@ mod tests {
         ];
         // After the capture, eth0's neighbor moves to an interface that
         // sorts after eth1.
-        assert!(eth0.rebind(rustbgpd_rib::PeerEndpoint::new(addr, Some("eth9"))));
+        assert!(eth0.rebind(rustbgpd_rib::PeerEndpoint::new(addr, Some("eth9"), None)));
 
         let bytes = encode_snapshot(Ipv4Addr::new(10, 255, 0, 1), &peers, &routes, &[], 1).unwrap();
         assert_eq!(prefixes_by_index(&bytes), [(0, p0), (1, p1)]);
@@ -4121,7 +4122,11 @@ mod tests {
 
         tx.send(RibUpdate::RebindPeer {
             peer,
-            endpoint: rustbgpd_rib::PeerEndpoint::new("fe80::b".parse().unwrap(), Some("swp1")),
+            endpoint: rustbgpd_rib::PeerEndpoint::new(
+                "fe80::b".parse().unwrap(),
+                Some("swp1"),
+                None,
+            ),
         })
         .await
         .unwrap();

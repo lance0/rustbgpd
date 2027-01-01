@@ -120,6 +120,7 @@ fn targets(rig: &RealRib) -> Vec<ResolvedPeerPolicy> {
         .map(|resolved| ResolvedPeerPolicy {
             address: resolved.transport_config.remote_addr.ip(),
             interface: None,
+            vrf: None,
             import_policy: resolved.import_policy,
             export_policy: resolved.export_policy,
         })

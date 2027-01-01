@@ -2972,6 +2972,7 @@ async fn vpn_and_labeled_explains_name_the_source_interface() {
         PeerId::allocate(crate::PeerEndpoint::new(
             "fe80::1".parse().unwrap(),
             Some(interface),
+            None,
         ))
     });
     let mut outbound = Vec::new();

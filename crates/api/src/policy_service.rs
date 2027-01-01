@@ -2726,7 +2726,7 @@ async fn dry_run_peer_context(
         .into_iter()
         .map(|info| {
             (
-                PeerKey::new(info.address, info.interface),
+                PeerKey::new(info.address, info.interface, info.vrf),
                 DryRunPeer {
                     asn: match info.remote_asn_mode {
                         crate::peer_types::RemoteAsnMode::Numeric => {
@@ -3197,6 +3197,7 @@ fn route_source_key(route: &rustbgpd_rib::Route, peers: &rustbgpd_rib::PeerScope
     PeerKey::new(
         peers.addr(route.peer),
         route.peer_interface().map(|name| name.to_string()),
+        None,
     )
 }
 
@@ -4337,7 +4338,7 @@ mod tests {
         let render = |row| {
             resolved_match_to_proto(
                 "10.0.0.2",
-                &PeerKey::new("10.0.0.2".parse().unwrap(), None),
+                &PeerKey::new("10.0.0.2".parse().unwrap(), None, None),
                 "192.0.2.0",
                 24,
                 proto::AddressFamily::Ipv4Unicast as i32,
@@ -4944,7 +4945,7 @@ mod tests {
             else {
                 panic!("expected ExplainImportPolicy");
             };
-            assert_eq!(peer, PeerKey::new("10.0.0.2".parse().unwrap(), None));
+            assert_eq!(peer, PeerKey::new("10.0.0.2".parse().unwrap(), None, None));
             assert_eq!((afi, safi), (Afi::Ipv6, Safi::Unicast));
             assert_eq!(prefix, expected_prefix);
             assert_eq!(path_id, Some(7));
@@ -5862,8 +5863,8 @@ policy customer-in(peer_lp: u32) {
             settle_remaining: Some(Duration::from_millis(3_750)),
             selection_deferred: false,
             attached_neighbors: vec![
-                rustbgpd_rib::PeerEndpoint::new("192.0.2.1".parse().unwrap(), None),
-                rustbgpd_rib::PeerEndpoint::new("fe80::2".parse().unwrap(), Some("eth0")),
+                rustbgpd_rib::PeerEndpoint::new("192.0.2.1".parse().unwrap(), None, None),
+                rustbgpd_rib::PeerEndpoint::new("fe80::2".parse().unwrap(), Some("eth0"), None),
             ],
         }
     }
@@ -7781,7 +7782,7 @@ policy client-x {
                 ..Default::default()
             },
             &ComparePolicyScope {
-                target: PeerKey::new(COMPARE_PEER.parse().unwrap(), None),
+                target: PeerKey::new(COMPARE_PEER.parse().unwrap(), None, None),
                 family_filter: None,
                 limit: 0,
                 max_samples: 10,
@@ -8644,7 +8645,11 @@ policy p3 { term t { prepend as 65002 106; accept } }
         let chain = stats_export_chain();
         let link_local = "fe80::1".parse().unwrap();
         let handles = ["eth0", "eth1"].map(|interface| {
-            PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(link_local, Some(interface)))
+            PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+                link_local,
+                Some(interface),
+                None,
+            ))
         });
         let mut export = ExportRosterPublisher::new();
         export.publish(
@@ -8690,6 +8695,7 @@ policy p3 { term t { prepend as 65002 106; accept } }
         let moving = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
             "fe80::1".parse().unwrap(),
             Some("eth0"),
+            None,
         ));
         let mut export = ExportRosterPublisher::new();
         export.publish(vec![(moving, Some(Arc::clone(chain.hit_counters())))], None);
@@ -8701,6 +8707,7 @@ policy p3 { term t { prepend as 65002 106; accept } }
         assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
             "fe80::99".parse().unwrap(),
             Some("eth1"),
+            None,
         )));
         let resp = PolicyServiceRpc::get_policy_stats(
             &svc,
@@ -8730,6 +8737,7 @@ policy p3 { term t { prepend as 65002 106; accept } }
         let moving = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
             "fe80::1".parse().unwrap(),
             Some("eth0"),
+            None,
         ));
         let mut export = ExportRosterPublisher::new();
         export.publish(vec![(moving, Some(Arc::clone(counters)))], None);
@@ -8754,6 +8762,7 @@ policy p3 { term t { prepend as 65002 106; accept } }
         assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
             "fe80::99".parse().unwrap(),
             Some("eth1"),
+            None,
         )));
         drop(held);
         let resp = request.await.expect("stats query succeeds").into_inner();
@@ -9903,7 +9912,7 @@ policy p3 { term t { prepend as 65002 106; accept } }
     }
 
     fn eth0_key() -> PeerKey {
-        PeerKey::new(link_local(), Some("eth0".to_string()))
+        PeerKey::new(link_local(), Some("eth0".to_string()), None)
     }
 
     /// An import roster publishing `fe80::1%eth0`, so the API edge accepts
@@ -9943,17 +9952,22 @@ policy p3 { term t { prepend as 65002 106; accept } }
     /// page's RIB turn had, and reports it in its samples.
     #[test]
     fn dry_run_source_follows_the_page_scope_across_a_rebind() {
-        let moving = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(link_local(), Some("eth1")));
+        let moving = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+            link_local(),
+            Some("eth1"),
+            None,
+        ));
         let mut route = scoped_route("192.0.2.0", "eth1");
         route.peer = moving;
         let peers = rustbgpd_rib::PeerScope::capture();
         assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
             "fe80::99".parse().unwrap(),
-            Some("eth1")
+            Some("eth1"),
+            None
         )));
         assert_eq!(
             route_source_key(&route, &peers),
-            PeerKey::new(link_local(), Some("eth1".to_string()))
+            PeerKey::new(link_local(), Some("eth1".to_string()), None)
         );
         assert!(moving.release());
     }
@@ -9962,7 +9976,7 @@ policy p3 { term t { prepend as 65002 106; accept } }
     /// sent it: two neighbors on one link-local address keep their own.
     #[test]
     fn dry_run_peer_context_keeps_same_address_neighbors_apart() {
-        let scoped = |name: &str| PeerKey::new(link_local(), Some(name.to_string()));
+        let scoped = |name: &str| PeerKey::new(link_local(), Some(name.to_string()), None);
         let context: DryRunPeerContext = [
             ("eth0", 65_000, None),
             ("eth1", 65_001, Some("fabric".to_string())),
@@ -10305,7 +10319,7 @@ policy p3 { term t { prepend as 65002 106; accept } }
                 assert_eq!(error.code(), tonic::Code::NotFound, "{selector}: {error:?}");
             }
         }
-        let numbered = PeerKey::new("192.0.2.1".parse().unwrap(), None);
+        let numbered = PeerKey::new("192.0.2.1".parse().unwrap(), None, None);
         assert_eq!(
             *seen.lock().unwrap(),
             [
@@ -10467,7 +10481,11 @@ policy p3 { term t { prepend as 65002 106; accept } }
         );
         let export_chain = stats_export_chain();
         // The RIB publishes a scoped neighbor's chain under its own handle.
-        let scoped = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(link_local(), Some("eth0")));
+        let scoped = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+            link_local(),
+            Some("eth0"),
+            None,
+        ));
         let mut export = ExportRosterPublisher::new();
         export.publish(
             vec![
@@ -10521,7 +10539,11 @@ policy p3 { term t { prepend as 65002 106; accept } }
     fn policy_stats_selects_by_address_and_scope_from_one_snapshot() {
         let peer =
             |address: &str, interface: Option<&str>| crate::import_roster::ImportRosterPeer {
-                key: PeerKey::new(address.parse().unwrap(), interface.map(str::to_string)),
+                key: PeerKey::new(
+                    address.parse().unwrap(),
+                    interface.map(str::to_string),
+                    None,
+                ),
                 session_id: 1,
                 publication: tokio::sync::watch::channel(None).1,
                 rib_peer: rustbgpd_transport::RibPeerSlot::default(),
@@ -10532,9 +10554,9 @@ policy p3 { term t { prepend as 65002 106; accept } }
         );
         let roster = publisher.reader().load();
         assert!(policy_stats_peer(&roster, &eth0_key()).is_none());
-        let eth1 = PeerKey::new(link_local(), Some("eth1".to_string()));
+        let eth1 = PeerKey::new(link_local(), Some("eth1".to_string()), None);
         assert_eq!(policy_stats_peer(&roster, &eth1).unwrap().key, eth1);
-        let numbered = PeerKey::new("192.0.2.1".parse().unwrap(), None);
+        let numbered = PeerKey::new("192.0.2.1".parse().unwrap(), None, None);
         assert_eq!(policy_stats_peer(&roster, &numbered).unwrap().key, numbered);
     }
 
@@ -10639,7 +10661,7 @@ policy p3 { term t { prepend as 65002 106; accept } }
             "fe80::1",
             tokio::sync::watch::channel(None).1,
         );
-        peer.key = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
+        peer.key = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()), None);
         let import = crate::import_roster::test_support::publisher(vec![peer], vec![]);
         let (watchdog, _terminal) =
             crate::runtime_config_settlement::RuntimeConfigSettlementWatchdog::for_crate_test(

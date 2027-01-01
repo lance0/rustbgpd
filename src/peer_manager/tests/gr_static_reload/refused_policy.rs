@@ -166,6 +166,7 @@ fn policy(
     ResolvedPeerPolicy {
         address,
         interface: None,
+        vrf: None,
         import_policy: import,
         export_policy: export,
     }

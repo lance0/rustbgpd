@@ -95,6 +95,7 @@ async fn cohort_prestage_wait_is_bounded_when_rib_dequeue_lags() {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(next.clone()),
         })
@@ -204,6 +205,7 @@ async fn assert_api_policy_reads(entry: ApiPolicyEntry) {
             .map(|address| ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: None,
                 export_policy: Some(deny_policy_chain()),
             })
@@ -384,6 +386,7 @@ async fn readiness_probes_are_served_during_cohort_session_hot_apply() {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(next.clone()),
         })
@@ -474,6 +477,7 @@ async fn per_client_best_cohort_skips_statically_dead_prestage() {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(next.clone()),
         })
@@ -536,6 +540,7 @@ async fn cohort_hot_apply_budget_still_bounds_a_stalled_session() {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(next.clone()),
         })
@@ -600,6 +605,7 @@ async fn forward_walk_rib_reply_may_outlive_the_single_command_deadline() {
     let apply = manager.apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
         address: peer.addr(),
         interface: None,
+        vrf: None,
         import_policy: None,
         export_policy: Some(deny_policy_chain()),
     }]);
@@ -739,6 +745,7 @@ async fn timed_forward_walk(
                 .map(|(index, address)| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: None,
                     export_policy: Some(distinct_deny_policy_chain(index)),
                 })
@@ -845,6 +852,7 @@ async fn forward_walk_rib_budget_starts_after_session_apply() {
     let apply = manager.apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
         address: peer,
         interface: None,
+        vrf: None,
         import_policy: Some(deny_policy_chain()),
         export_policy: Some(deny_policy_chain()),
     }]);
@@ -921,6 +929,7 @@ async fn forward_walk_rib_budget_bounds_full_channel_admission() {
                 vec![ResolvedPeerPolicy {
                     address: peer.addr(),
                     interface: None,
+                    vrf: None,
                     import_policy: retained_proof.then(deny_policy_chain),
                     export_policy: Some(deny_policy_chain()),
                 }],
@@ -998,6 +1007,7 @@ async fn forward_walk_rib_budget_stops_expired_retained_proofs() {
         targets.push(ResolvedPeerPolicy {
             address: peer,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: None,
         });
@@ -1164,6 +1174,7 @@ async fn operator_reads_are_served_while_the_cohort_rib_reply_is_held() {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(next.clone()),
         })
@@ -1397,6 +1408,7 @@ async fn assert_operator_reads_during_rollback(reject_first_restore: bool) {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(next.clone()),
         })
@@ -1586,6 +1598,7 @@ async fn rfc8212_preflight_does_not_anchor_the_remainder_walk_budget() {
     let export = |address, chain| ResolvedPeerPolicy {
         address,
         interface: None,
+        vrf: None,
         import_policy: None,
         export_policy: Some(distinct_deny_policy_chain(chain)),
     };
@@ -1597,6 +1610,7 @@ async fn rfc8212_preflight_does_not_anchor_the_remainder_walk_budget() {
             ResolvedPeerPolicy {
                 address: down,
                 interface: None,
+                vrf: None,
                 import_policy: Some(deny_policy_chain()),
                 export_policy: None,
             },

@@ -163,6 +163,7 @@ async fn down_import_debt_settles_after_retention_expires_without_reconnect() {
         let mut targets = vec![ResolvedPeerPolicy {
             address: SOURCE,
             interface: None,
+            vrf: None,
             import_policy: peer.import_policy.clone(),
             export_policy: peer.export_policy.clone(),
         }];

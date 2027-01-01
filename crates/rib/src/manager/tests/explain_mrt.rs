@@ -1175,7 +1175,7 @@ fn mrt_snapshot_captures_unregistered_route_sources_before_rebind() {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let old: IpAddr = "fe80::a".parse().unwrap();
-    let peer = PeerId::allocate(crate::PeerEndpoint::new(old, Some("swp1")));
+    let peer = PeerId::allocate(crate::PeerEndpoint::new(old, Some("swp1"), None));
     let mut route = make_route(
         Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24),
         Ipv4Addr::new(198, 51, 100, 1),
@@ -1196,7 +1196,7 @@ fn mrt_snapshot_captures_unregistered_route_sources_before_rebind() {
 
     manager.handle_update(RibUpdate::RebindPeer {
         peer,
-        endpoint: crate::PeerEndpoint::new("fe80::b".parse().unwrap(), Some("swp1")),
+        endpoint: crate::PeerEndpoint::new("fe80::b".parse().unwrap(), Some("swp1"), None),
     });
     assert_eq!(peer.addr(), "fe80::b".parse::<IpAddr>().unwrap());
     assert_eq!(snapshot.peers[0].peer_addr, old);
@@ -1871,7 +1871,7 @@ fn mrt_snapshot_skips_the_rest_of_a_removed_or_reset_evpn_table() {
 fn mrt_snapshot_freezes_roster_before_any_later_prefix() {
     let mut manager = mrt_test_manager();
     let address: IpAddr = "fe80::100".parse().unwrap();
-    let peer = PeerId::allocate(crate::PeerEndpoint::new(address, Some("swp100")));
+    let peer = PeerId::allocate(crate::PeerEndpoint::new(address, Some("swp100"), None));
     let idle = mrt_test_peer(72);
     let late = mrt_test_peer(73);
     let empty_source = mrt_test_peer(74);
@@ -1892,7 +1892,7 @@ fn mrt_snapshot_freezes_roster_before_any_later_prefix() {
     assert_eq!(entry.interface.as_deref(), Some("swp100"));
     manager.handle_update(RibUpdate::RebindPeer {
         peer,
-        endpoint: crate::PeerEndpoint::new("fe80::101".parse().unwrap(), Some("swp100")),
+        endpoint: crate::PeerEndpoint::new("fe80::101".parse().unwrap(), Some("swp100"), None),
     });
     // Rebind tears down the old table; later unicast prefixes may come from
     // the new session, under the peer metadata frozen at the first query.

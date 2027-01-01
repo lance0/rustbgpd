@@ -131,7 +131,11 @@ async fn accept_sequential(mut commands: mpsc::Receiver<PeerManagerCommand>) {
                 let effects = changed
                     .into_iter()
                     .map(|row| {
-                        PeerReconcileEffect::Replaced(PeerKey::new(row.address, row.interface))
+                        PeerReconcileEffect::Replaced(PeerKey::new(
+                            row.address,
+                            row.interface,
+                            None,
+                        ))
                     })
                     .collect();
                 let _ = reply.send(PeerReconcileOutcome {

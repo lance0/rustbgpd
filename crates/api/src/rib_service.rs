@@ -8366,7 +8366,7 @@ mod tests {
     #[test]
     fn a_page_renders_its_neighbor_after_release_and_slot_churn() {
         let address: IpAddr = "192.0.2.77".parse().unwrap();
-        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(address, None));
+        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(address, None, None));
         let mut route = test_route(
             Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24)),
             vec![],
@@ -8387,6 +8387,7 @@ mod tests {
         for octet in 0..=255u8 {
             let churn = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
                 IpAddr::V4(Ipv4Addr::new(198, 18, 0, octet)),
+                None,
                 None,
             ));
             assert!(churn.release());
@@ -8666,6 +8667,7 @@ mod tests {
                             peers: vec![rustbgpd_rib::PeerEndpoint::new(
                                 "192.0.2.1".parse().unwrap(),
                                 None,
+                                None,
                             )],
                         },
                         OrrVantageStatus {
@@ -8678,6 +8680,7 @@ mod tests {
                             reachable_nodes: 0,
                             peers: vec![rustbgpd_rib::PeerEndpoint::new(
                                 "192.0.2.2".parse().unwrap(),
+                                None,
                                 None,
                             )],
                         },
@@ -8763,7 +8766,7 @@ mod tests {
         ];
         let mut receivers = Vec::new();
         for (addr, interface, vantage) in peers {
-            let peer = PeerId::allocate(PeerEndpoint::new(addr.parse().unwrap(), interface));
+            let peer = PeerId::allocate(PeerEndpoint::new(addr.parse().unwrap(), interface, None));
             let (outbound_tx, outbound_rx) = mpsc::channel(16);
             receivers.push(outbound_rx);
             tx.send(RibUpdate::PeerUp {
@@ -10610,8 +10613,11 @@ mod tests {
             "fe80::1",
             tokio::sync::watch::channel(None).1,
         );
-        peer.key =
-            crate::peer_types::PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
+        peer.key = crate::peer_types::PeerKey::new(
+            "fe80::1".parse().unwrap(),
+            Some("eth0".to_string()),
+            None,
+        );
         let roster = crate::import_roster::test_support::publisher(vec![peer], vec![]);
         let mut known = crate::actor_read::mock_known_peer_queries(
             "192.0.2.1".parse().unwrap(),
@@ -11471,7 +11477,11 @@ mod tests {
             ["eth0", "eth1"]
                 .into_iter()
                 .map(|interface| crate::import_roster::ImportRosterPeer {
-                    key: PeerKey::new("fe80::1".parse().unwrap(), Some(interface.to_string())),
+                    key: PeerKey::new(
+                        "fe80::1".parse().unwrap(),
+                        Some(interface.to_string()),
+                        None,
+                    ),
                     session_id: 1,
                     publication: publication.clone(),
                     rib_peer: rustbgpd_transport::RibPeerSlot::default(),
@@ -12890,6 +12900,7 @@ mod tests {
             PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
                 "fe80::1".parse().unwrap(),
                 Some(interface),
+                None,
             ))
         });
         let roster = crate::import_roster::test_support::publisher(
@@ -12897,7 +12908,7 @@ mod tests {
                 .into_iter()
                 .zip(["typed-api-a", "typed-api-b"])
                 .map(|(peer, interface)| crate::import_roster::ImportRosterPeer {
-                    key: PeerKey::new(peer.addr(), Some(interface.to_string())),
+                    key: PeerKey::new(peer.addr(), Some(interface.to_string()), None),
                     session_id: 0,
                     publication: tokio::sync::watch::channel(None).1,
                     rib_peer: rustbgpd_transport::RibPeerSlot::assigned(peer),

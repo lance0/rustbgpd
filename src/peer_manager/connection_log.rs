@@ -123,7 +123,7 @@ mod tests {
     use super::*;
 
     fn key(address: &str, interface: Option<&str>) -> PeerKey {
-        PeerKey::new(address.parse().unwrap(), interface.map(str::to_owned))
+        PeerKey::new(address.parse().unwrap(), interface.map(str::to_owned), None)
     }
 
     fn suppressed(log: &tempfile::NamedTempFile) -> Vec<(String, u64)> {

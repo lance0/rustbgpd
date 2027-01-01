@@ -1211,6 +1211,7 @@ impl Config {
     ) -> Result<ResolvedNeighbor, ConfigError> {
         if neighbor.address.parse::<IpAddr>().ok() != Some(accepted.remote_addr.ip())
             || neighbor.interface != accepted.peer_interface
+            || neighbor.vrf() != accepted.vrf
         {
             return Err(ConfigError::InvalidNeighborConfig {
                 address: neighbor.label(),
@@ -1418,6 +1419,7 @@ impl Config {
         transport.local_address =
             configured_local_address.or_else(|| self.active_source_for(peer_addr));
         transport.peer_interface = peer_interface;
+        transport.vrf = neighbor.vrf();
         transport.peer_scope_id = peer_scope_id;
         transport.max_prefixes = neighbor
             .max_prefixes
@@ -2000,6 +2002,7 @@ impl Config {
                         rustbgpd_rib::PeerEndpoint::new(
                             neighbor.address.parse().ok()?,
                             neighbor.interface.as_deref(),
+                            neighbor.vrf().as_deref(),
                         ),
                         pair(
                             neighbor.max_prefixes_out_ipv4_unicast,
@@ -2390,7 +2393,7 @@ impl Config {
             let effective = self.effective_conditional_advertisements(neighbor);
             (!effective.is_empty()).then(|| {
                 (
-                    rustbgpd_rib::PeerEndpoint::new(*address, Some(interface)),
+                    rustbgpd_rib::PeerEndpoint::new(*address, Some(interface), None),
                     effective,
                 )
             })
@@ -2439,7 +2442,11 @@ impl Config {
                 .collect();
             attached.extend(effective.iter().cloned());
             set.attachments.insert(
-                rustbgpd_rib::PeerEndpoint::new(address, neighbor.interface.as_deref()),
+                rustbgpd_rib::PeerEndpoint::new(
+                    address,
+                    neighbor.interface.as_deref(),
+                    neighbor.vrf().as_deref(),
+                ),
                 names,
             );
         }

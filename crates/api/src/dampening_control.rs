@@ -144,7 +144,7 @@ mod tests {
     use super::*;
 
     fn peer() -> PeerKey {
-        PeerKey::new("192.0.2.1".parse().unwrap(), None)
+        PeerKey::new("192.0.2.1".parse().unwrap(), None, None)
     }
 
     #[tokio::test(start_paused = true)]

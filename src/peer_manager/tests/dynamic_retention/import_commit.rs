@@ -391,7 +391,7 @@ async fn failed_publish_rollback_withdraws_from_a_member_that_established_after_
     let peer = mgr.peers[&key(MEMBER)]
         .transport_config
         .rib_peer
-        .resolve(|| PeerEndpoint::new(MEMBER, None), MEMBER_ASN);
+        .resolve(|| PeerEndpoint::new(MEMBER, None, None), MEMBER_ASN);
     let rib_tx = mgr.rib_tx.clone();
     let (tx, rx) = mpsc::channel(16);
     let (internal, internal_rx) = mpsc::channel(2);

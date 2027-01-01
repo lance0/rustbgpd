@@ -149,7 +149,7 @@ async fn failed_group_is_restored_after_the_groups_of_earlier_chunks() {
             })
             .collect();
         let keys: Vec<PeerKey> = (replacements.iter())
-            .map(|row| PeerKey::new(row.peer.addr(), None))
+            .map(|row| PeerKey::new(row.peer.addr(), None, None))
             .collect();
         let mut labels = BTreeMap::new();
         let mut budget = LazyRibBudget::default();
@@ -349,7 +349,7 @@ fn open_publishing_during_the_owner_read_supplies_the_concrete_restore_target() 
     assert_eq!(slot.current(addr), PeerId::UNASSIGNED);
     let snapshot = freeze_rollback_target(
         || {
-            slot.resolve(|| rustbgpd_rib::PeerEndpoint::new(addr, None), 65002);
+            slot.resolve(|| rustbgpd_rib::PeerEndpoint::new(addr, None, None), 65002);
             Some(42)
         },
         &slot,
@@ -374,7 +374,7 @@ async fn same_rib_handle_does_not_credit_another_sessions_acknowledgement() {
             .run(),
     );
     mgr.rib_tx = rib.clone();
-    let key = PeerKey::new("192.0.2.17".parse().unwrap(), None);
+    let key = PeerKey::new("192.0.2.17".parse().unwrap(), None, None);
     mgr.add_peer_with_admin_state(make_config(key.address, 65002), false)
         .await
         .unwrap();
@@ -428,7 +428,7 @@ async fn disabled_notification_replacement_requires_both_restored_chains() {
                 .run(),
         );
         mgr.rib_tx = rib;
-        let key = PeerKey::new("192.0.2.17".parse().unwrap(), None);
+        let key = PeerKey::new("192.0.2.17".parse().unwrap(), None, None);
         mgr.add_peer_with_admin_state(make_config(key.address, 65002), false)
             .await
             .unwrap();
@@ -464,12 +464,13 @@ impl PeerManager {
         &mut self,
         addr: std::net::IpAddr,
     ) -> std::time::Duration {
-        let peer = PeerKey::new(addr, None);
+        let peer = PeerKey::new(addr, None, None);
         let session_id = self.peers[&peer].session_id();
         let prior = CapturedResolvedPolicy {
             policy: ResolvedPeerPolicy {
                 address: addr,
                 interface: None,
+                vrf: None,
                 import_policy: None,
                 export_policy: None,
             },

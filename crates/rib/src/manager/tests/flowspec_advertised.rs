@@ -258,6 +258,7 @@ fn unpaged_flowspec_queries_capture_endpoints_before_a_rebind() {
     let peer = PeerId::allocate(crate::PeerEndpoint::new(
         "fe80::1".parse().unwrap(),
         Some("swp1"),
+        None,
     ));
     let mut route = make_flowspec_route(Ipv4Addr::UNSPECIFIED);
     route.peer = peer;
@@ -296,6 +297,7 @@ fn unpaged_flowspec_queries_capture_endpoints_before_a_rebind() {
     assert!(peer.rebind(crate::PeerEndpoint::new(
         "fe80::9".parse().unwrap(),
         Some("swp1"),
+        None,
     )));
     for scope in [
         &selected.peer_scope,

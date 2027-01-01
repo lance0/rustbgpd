@@ -1411,6 +1411,7 @@ fn interface_peer(address: &str) -> PeerId {
     PeerId::allocate_interface_only(crate::PeerEndpoint::new(
         address.parse().unwrap(),
         Some("swp1"),
+        None,
     ))
 }
 
@@ -1466,7 +1467,7 @@ async fn interface_grace_survives_binding_retirement_but_ends_on_neighbor_deleti
     });
     manager.handle_update(RibUpdate::RebindPeer {
         peer,
-        endpoint: crate::PeerEndpoint::new("fe80::2".parse().unwrap(), Some("swp1")),
+        endpoint: crate::PeerEndpoint::new("fe80::2".parse().unwrap(), Some("swp1"), None),
     });
     let mut rx = connect(&mut manager, peer, HELPER);
     assert_no_eor(&mut rx, "replacement binding");

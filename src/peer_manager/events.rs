@@ -75,7 +75,7 @@ impl PeerManager {
             if let Some(name) = interface.as_ref().filter(|_| address.is_unspecified()) {
                 return (operation, target_type, format!("interface {name}"), None);
             }
-            let peer = PeerKey::new(*address, interface.clone());
+            let peer = PeerKey::new(*address, interface.clone(), None);
             (operation, target_type, address.to_string(), Some(peer))
         };
         match event {
@@ -266,8 +266,11 @@ impl PeerManager {
         };
         // The source can have retired before this queue drains. Its address
         // may even belong to a different neighbor on another interface.
-        let rendered_peer =
-            rustbgpd_telemetry::scoped_peer_label(event.peer_addr, event.peer_interface.as_deref());
+        let rendered_peer = rustbgpd_telemetry::scoped_peer_label(
+            event.peer_addr,
+            event.peer_interface.as_deref(),
+            None,
+        );
         let mut reason = format!(
             "BGP NOTIFICATION {direction} for peer {rendered_peer}: {}/{} ({})",
             event.code, event.subcode, event.description

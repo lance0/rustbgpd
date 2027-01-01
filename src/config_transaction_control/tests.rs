@@ -1579,7 +1579,7 @@ peer_group = "edge"
 
 #[test]
 fn peer_lifecycle_errors_map_to_transaction_apply_classes() {
-    let peer = PeerKey::new("10.0.0.2".parse().unwrap(), None);
+    let peer = PeerKey::new("10.0.0.2".parse().unwrap(), None, None);
     let duplicate =
         peer_lifecycle_error_to_apply_error(PeerLifecycleError::AlreadyExists(peer.clone()));
     assert!(matches!(
@@ -2218,10 +2218,10 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
             }
             PeerManagerCommand::AddPeer { config, reply, .. } => {
                 let mut peers = peers.lock().await;
-                let key = PeerKey::new(config.address, config.interface.clone());
+                let key = PeerKey::new(config.address, config.interface.clone(), None);
                 if peers
                     .iter()
-                    .any(|peer| PeerKey::new(peer.address, peer.interface.clone()) == key)
+                    .any(|peer| PeerKey::new(peer.address, peer.interface.clone(), None) == key)
                 {
                     let _ = reply.send(Err(PeerReconfigureError::NoEffect(
                         PeerLifecycleError::AlreadyExists(key),
@@ -2234,7 +2234,7 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
             PeerManagerCommand::DeletePeer { peer, reply, .. } => {
                 let mut peers = peers.lock().await;
                 if let Some(index) = peers.iter().position(|config| {
-                    PeerKey::new(config.address, config.interface.clone()) == peer
+                    PeerKey::new(config.address, config.interface.clone(), None) == peer
                 }) {
                     let _ = reply.send(Ok(peers.remove(index)));
                 } else {
@@ -2283,10 +2283,10 @@ fn fake_replace_peer_config(
     peers: &mut [PeerManagerNeighborConfig],
     config: PeerManagerNeighborConfig,
 ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
-    let key = PeerKey::new(config.address, config.interface.clone());
+    let key = PeerKey::new(config.address, config.interface.clone(), None);
     if let Some(existing) = peers
         .iter_mut()
-        .find(|existing| PeerKey::new(existing.address, existing.interface.clone()) == key)
+        .find(|existing| PeerKey::new(existing.address, existing.interface.clone(), None) == key)
     {
         Ok(std::mem::replace(existing, config))
     } else {
@@ -2300,7 +2300,7 @@ fn fake_apply_peer_reshape_snapshot(
 ) -> Result<Vec<PeerManagerNeighborConfig>, PeerReconfigureError> {
     let mut seen = BTreeSet::new();
     for target in &targets {
-        let key = PeerKey::new(target.address, target.interface.clone());
+        let key = PeerKey::new(target.address, target.interface.clone(), None);
         if !seen.insert(key.clone()) {
             return Err(PeerReconfigureError::NoEffect(PeerLifecycleError::Invalid(
                 format!("peer reshape target {key} appears more than once"),
@@ -7794,6 +7794,7 @@ fn resolved_dynamic_policy_target(toml: &str, address: &str) -> ResolvedPeerPoli
     ResolvedPeerPolicy {
         address,
         interface: None,
+        vrf: None,
         import_policy: resolved.import_policy,
         export_policy: resolved.export_policy,
     }
@@ -15644,7 +15645,7 @@ async fn config_transaction_static_rollback_restores_startup_deferred_link_local
         .iter()
         .map(crate::reload::build_peer_mgr_config)
         .collect();
-    let ll_key = PeerKey::new("fe80::1".parse().unwrap(), Some(MISSING.to_string()));
+    let ll_key = PeerKey::new("fe80::1".parse().unwrap(), Some(MISSING.to_string()), None);
     let deferred = startup_peers
         .iter()
         .find(|peer| peer.address == ll_key.address && peer.interface == ll_key.interface)
@@ -15765,8 +15766,8 @@ async fn config_transaction_delete_rollback_restores_max_prefix_latch_and_crash_
         None,
         current,
     );
-    let mp_key = PeerKey::new("10.0.0.20".parse().unwrap(), None);
-    let crash_key = PeerKey::new("10.0.0.21".parse().unwrap(), None);
+    let mp_key = PeerKey::new("10.0.0.20".parse().unwrap(), None, None);
+    let crash_key = PeerKey::new("10.0.0.21".parse().unwrap(), None, None);
     peer_manager
         .add_configured_peers_for_test(startup_peers)
         .await;
@@ -15955,7 +15956,7 @@ async fn config_transaction_delete_rollback_restarts_once_when_deadline_passes_d
         None,
         current,
     );
-    let mp_key = PeerKey::new("10.0.0.20".parse().unwrap(), None);
+    let mp_key = PeerKey::new("10.0.0.20".parse().unwrap(), None, None);
     peer_manager
         .add_configured_peers_for_test(startup_peers)
         .await;
@@ -16064,7 +16065,7 @@ async fn refused_protected_range_removal_keeps_the_dynamic_restart_countdown() {
         None,
         current,
     );
-    let key = PeerKey::new("10.30.0.5".parse().unwrap(), None);
+    let key = PeerKey::new("10.30.0.5".parse().unwrap(), None, None);
     peer_manager.test_insert_latched_dynamic_peer(&key, "ix", 30);
     let peer_task = tokio::spawn(peer_manager.run());
 
@@ -16260,7 +16261,7 @@ async fn a_lost_reshape_rollback_reaches_the_snapshot_restore() {
 
 #[tokio::test]
 async fn a_lost_static_rollback_reaches_the_snapshot_restore() {
-    let added = AppliedStaticOp::Added(PeerKey::new("192.0.2.1".parse().unwrap(), None));
+    let added = AppliedStaticOp::Added(PeerKey::new("192.0.2.1".parse().unwrap(), None, None));
     let failed = restore_after_lost_live_rollback(async |live, internal, token, error| {
         rollback_static_and_snapshot(&live, &internal, vec![added], token, error).await
     });
@@ -17672,7 +17673,7 @@ async fn undo_stays_fenced_until_the_journal_removal_is_durable() {
 #[tokio::test]
 async fn a_lost_static_neighbor_answer_fences_and_a_refused_send_does_not() {
     let peer = peer_config_from_toml(&base_toml(""), "10.0.0.2");
-    let key = PeerKey::new("10.0.0.2".parse().unwrap(), None);
+    let key = PeerKey::new("10.0.0.2".parse().unwrap(), None, None);
     for accepted in [true, false] {
         for operation in ["add", "delete", "reconfigure", "update"] {
             let (tx, mut rx) = mpsc::channel(1);

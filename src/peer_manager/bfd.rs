@@ -579,7 +579,7 @@ impl PeerManager {
     pub(super) fn release_dynamic_bfd(&mut self, peer: IpAddr) {
         let remaining = self
             .peers
-            .get(&rustbgpd_api::peer_types::PeerKey::new(peer, None))
+            .get(&rustbgpd_api::peer_types::PeerKey::new(peer, None, None))
             .filter(|managed| managed.is_dynamic)
             .map(|managed| managed.enabled);
         if let Some(enabled) = remaining {

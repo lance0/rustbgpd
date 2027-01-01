@@ -61,7 +61,11 @@ impl PeerManager {
         let Some(original) = &context.dampening_admission else {
             return Outcome::Applied;
         };
-        let peer = PeerKey::new(notice.source.peer.addr(), context.peer_interface.clone());
+        let peer = PeerKey::new(
+            notice.source.peer.addr(),
+            context.peer_interface.clone(),
+            (notice.source.peer.endpoint()).and_then(|endpoint| endpoint.vrf),
+        );
         let Some(managed) = self.peers.get(&peer) else {
             return Outcome::Applied;
         };
