@@ -280,29 +280,13 @@ pub(crate) fn parse_boottime_offset(content: &str) -> Result<(i64, u32), String>
 
 #[cfg(target_os = "linux")]
 pub(crate) fn sample_gr_restart_clock() -> Result<GrRestartClockSample, String> {
-    use nix::time::{ClockId, clock_gettime};
-
-    let raw_boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map_err(|error| format!("failed to read boot ID: {error}"))?;
-    let boot_id = canonical_boot_id(raw_boot_id.trim())?;
+    let boot_id = read_boot_id()?;
     let metadata = std::fs::metadata("/proc/self/ns/time")
         .map_err(|error| format!("failed to inspect time namespace: {error}"))?;
     let offsets = std::fs::read_to_string("/proc/self/timens_offsets")
         .map_err(|error| format!("failed to read time namespace offsets: {error}"))?;
     let (boottime_offset_secs, boottime_offset_nanos) = parse_boottime_offset(&offsets)?;
-    let boottime = clock_gettime(ClockId::CLOCK_BOOTTIME)
-        .map_err(|error| format!("failed to sample CLOCK_BOOTTIME: {error}"))?;
-    let seconds = u64::try_from(boottime.tv_sec())
-        .map_err(|_| "CLOCK_BOOTTIME returned negative seconds".to_string())?;
-    let nanoseconds = u32::try_from(boottime.tv_nsec())
-        .map_err(|_| "CLOCK_BOOTTIME returned invalid nanoseconds".to_string())?;
-    if nanoseconds >= 1_000_000_000 {
-        return Err("CLOCK_BOOTTIME nanoseconds are outside 0..1,000,000,000".to_string());
-    }
-    let boottime_ms = seconds
-        .checked_mul(1_000)
-        .and_then(|milliseconds| milliseconds.checked_add(u64::from(nanoseconds / 1_000_000)))
-        .ok_or_else(|| "CLOCK_BOOTTIME overflows milliseconds".to_string())?;
+    let boottime_ms = read_boottime_ms()?;
 
     Ok(GrRestartClockSample {
         boot_id,
@@ -312,4 +296,87 @@ pub(crate) fn sample_gr_restart_clock() -> Result<GrRestartClockSample, String> 
         boottime_offset_nanos,
         boottime_ms,
     })
+}
+
+/// Boot time of the host in milliseconds, even inside a container with its
+/// own clock offset. Unlike the restart marker, this has to work on kernels
+/// without time namespaces: there the offset is always zero.
+#[cfg(target_os = "linux")]
+pub(crate) fn host_boottime_ms() -> Result<u64, String> {
+    // The caller compares times of one boot only.
+    read_boot_id()?;
+    let (seconds, nanoseconds) = boottime_offset_at(std::path::Path::new("/proc/self"))?;
+    u64::try_from(
+        i128::from(read_boottime_ms()?)
+            - i128::from(seconds) * 1000
+            - i128::from(nanoseconds / 1_000_000),
+    )
+    .map_err(|_| "the host boot time is negative".to_string())
+}
+
+fn boottime_offset_at(process: &std::path::Path) -> Result<(i64, u32), String> {
+    let namespaces = process.join("ns");
+    std::fs::metadata(&namespaces)
+        .map_err(|error| format!("failed to inspect namespaces: {error}"))?;
+    match std::fs::metadata(namespaces.join("time")) {
+        Ok(_) => {}
+        // The kernel lists every namespace type that it has.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(format!("failed to inspect time namespace: {error}")),
+    }
+    let offsets = std::fs::read_to_string(process.join("timens_offsets"))
+        .map_err(|error| format!("failed to read time namespace offsets: {error}"))?;
+    parse_boottime_offset(&offsets)
+}
+
+#[cfg(target_os = "linux")]
+fn read_boot_id() -> Result<String, String> {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(|error| format!("failed to read boot ID: {error}"))?;
+    canonical_boot_id(raw.trim())
+}
+
+#[cfg(target_os = "linux")]
+fn read_boottime_ms() -> Result<u64, String> {
+    use nix::time::{ClockId, clock_gettime};
+
+    let boottime = clock_gettime(ClockId::CLOCK_BOOTTIME)
+        .map_err(|error| format!("failed to sample CLOCK_BOOTTIME: {error}"))?;
+    let seconds = u64::try_from(boottime.tv_sec())
+        .map_err(|_| "CLOCK_BOOTTIME returned negative seconds".to_string())?;
+    let nanoseconds = u32::try_from(boottime.tv_nsec())
+        .map_err(|_| "CLOCK_BOOTTIME returned invalid nanoseconds".to_string())?;
+    if nanoseconds >= 1_000_000_000 {
+        return Err("CLOCK_BOOTTIME nanoseconds are outside 0..1,000,000,000".to_string());
+    }
+    seconds
+        .checked_mul(1_000)
+        .and_then(|milliseconds| milliseconds.checked_add(u64::from(nanoseconds / 1_000_000)))
+        .ok_or_else(|| "CLOCK_BOOTTIME overflows milliseconds".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kernel_without_time_namespaces_has_no_boot_time_offset() {
+        let process = tempfile::tempdir().unwrap();
+        let root = process.path();
+        // No list of namespace types: nothing proves that the type is absent.
+        assert!(boottime_offset_at(root).is_err());
+        std::fs::create_dir(root.join("ns")).unwrap();
+        assert_eq!(boottime_offset_at(root), Ok((0, 0)));
+        // With the type, its offsets have to be readable and valid.
+        std::fs::write(root.join("ns/time"), "").unwrap();
+        assert!(boottime_offset_at(root).is_err());
+        std::fs::write(root.join("timens_offsets"), "monotonic 0 0\n").unwrap();
+        assert!(boottime_offset_at(root).is_err());
+        std::fs::write(
+            root.join("timens_offsets"),
+            "monotonic 0 0\nboottime 7 9000000\n",
+        )
+        .unwrap();
+        assert_eq!(boottime_offset_at(root), Ok((7, 9_000_000)));
+    }
 }

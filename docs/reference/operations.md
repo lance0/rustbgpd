@@ -4842,15 +4842,18 @@ ownership of the live row; `owned_route_drifted` means rustbgpd previously
 owned the key but another writer changed the live kernel row. In both cases,
 rustbgpd preserves the row instead of overwriting or deleting it. After an
 ungraceful restart, rustbgpd only recovers rows that also appear in
-`<runtime_state_dir>/fib-owned.json`, belong to a table whose
-`[[fib_tables]]` signature is unchanged, and still have the exact kernel
+`<runtime_state_dir>/fib-owned.json` or its `.delta` file, belong to a table
+whose `[[fib_tables]]` signature is unchanged, and still have the exact kernel
 next hops and protocol the previous instance owned. A regular owned-state file that
 cannot be read or parsed, has a version other than v5 or v6, or has a payload
 whose shape contradicts its version is renamed to `fib-owned.json.stale` and
 the daemon starts owning nothing. A
 changed `[[fib_tables]]` signature (which excludes the protocol) is handled per table: the receipt is copied
 (not renamed) to `fib-owned.json.stale`, only the changed table's rows drop
-out of ownership, and unchanged tables keep their owned routes. Rows of a
+out of ownership, and unchanged tables keep their owned routes. After a
+[prepared restart](configuration.md#fib_tables), rows are found by `table_id`
+and `metric` even if the signature changed, and those of a table that is gone
+are withdrawn. Rows of a
 table recorded during an interrupted runtime table change but absent from the
 booted config are withdrawn by the first reconcile.
 
@@ -6943,6 +6946,9 @@ totals can be missing for that pass and are corrected on the next pass.
 
 - `installed` / `owned`: rustbgpd owns the row and the kernel table matches
   the current best route.
+- `installed` / `restart_hold`: the row is from before a restart, and the table
+  has accepted no best path for the prefix yet. rustbgpd withdraws it if none
+  comes until the [wait ends](configuration.md#fib_tables).
 - `unresolved` / `next_hop_unresolved`: Linux returned the family-specific
   route-level unreachable errno while applying a target made entirely of
   unscoped, same-family, non-link-local next hops, or `ENETDOWN` while applying
@@ -7304,7 +7310,7 @@ long it can keep the routes, and why:
 | `graceful restart` | yes | without a NOTIFICATION |
 | `notification graceful restart` | yes (RFC 8538) | Cease, as on every stop |
 | `no graceful restart` | no | Cease |
-| `routes installed in the kernel` | no | Cease: the kernel routes go away with the daemon |
+| `routes installed in the kernel` | no | Cease: this daemon forwards for the neighbor, and it cannot prove that forwarding survives the restart |
 | `EVPN neighbor` | no | Cease for every plain GR session that negotiated `l2vpn_evpn`, even on a pure EVPN route reflector |
 | `dynamic neighbor`, `interface-only neighbor` | no | Cease |
 | `not established`, `the session did not answer` | no | Cease if the session is up at the stop |
@@ -7317,7 +7323,9 @@ session comes back only when the neighbor connects.
 `notification graceful restart, routes installed in the kernel` (with `--json`,
 `"kernel_routes": true`) means that the neighbor keeps the routes, but this
 daemon forwards for them: it installs routes in the kernel or ends EVPN tunnels.
-That state goes away with the daemon, so the neighbor sends traffic here that is
+Only the routes of [`[[fib_tables]]`](configuration.md#fib_tables) stay in the
+kernel. They do not follow changes while the daemon is down. Other state goes
+away with the daemon, so traffic that the neighbor sends here can be
 lost. Move the traffic away first. On a pure EVPN reflector, a neighbor that
 negotiated RFC 8538 can keep routes without sending traffic through the
 reflector. An interface-only neighbor with notification

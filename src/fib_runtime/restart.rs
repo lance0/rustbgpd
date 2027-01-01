@@ -1,34 +1,24 @@
 //! A receipt authorizes a kernel comparison, not a route advertisement.
-//! Only a missing best path may defer withdrawal. Never repair from a hold.
+//! Only the lack of an accepted best path may defer withdrawal. Never repair
+//! from a hold.
 
 use std::time::Duration;
 
 use rustbgpd_rib::FibRestartStatus;
 use rustbgpd_telemetry::BgpMetrics;
-use rustbgpd_wire::Prefix;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
 use super::{FibRuntimeConfig, persist_owned_state};
-use crate::fib::{FibIntent, FibOwnedState, FibRecovery, FibRoute, FibRouteKey};
+use crate::fib::{FibIntent, FibOwnedState, FibRecovery, FibRouteKey, Replay};
 use crate::fib_common::table_allows_prefix;
-use crate::gr_restart_marker::{GrRestartClockSample, sample_gr_restart_clock};
+use crate::gr_restart_marker::host_boottime_ms;
 
 pub(crate) struct RestartWindow {
     status: watch::Receiver<FibRestartStatus>,
     deadline: Instant,
     dynamic: [bool; 2],
-}
-
-// Store time in the host clock domain even when a container sets an offset.
-fn host_ms(clock: &GrRestartClockSample) -> Option<u64> {
-    u64::try_from(
-        i128::from(clock.boottime_ms)
-            - i128::from(clock.boottime_offset_secs) * 1000
-            - i128::from(clock.boottime_offset_nanos / 1_000_000),
-    )
-    .ok()
 }
 
 impl RestartWindow {
@@ -75,10 +65,13 @@ impl RestartWindow {
             return;
         }
         let now = Instant::now();
-        let Some(boot_ms) = sample_gr_restart_clock().ok().as_ref().and_then(host_ms) else {
-            warn!("no reliable boot clock; not holding general FIB withdrawals");
-            owned.recovery = None;
-            return;
+        let boot_ms = match host_boottime_ms() {
+            Ok(boot_ms) => boot_ms,
+            Err(error) => {
+                warn!(%error, "no reliable boot clock; not holding general FIB withdrawals");
+                owned.recovery = None;
+                return;
+            }
         };
         let mut waiting = [false; 2];
         for route in owned
@@ -86,9 +79,9 @@ impl RestartWindow {
             .values_mut()
             .chain(owned.in_flight.values_mut())
         {
-            if configured(&route.key, config) {
-                route.recovered = true;
-                waiting[family(route.key.prefix)] = true;
+            if route.replay != Replay::Ended && configured(&route.key, config) {
+                route.replay = Replay::Awaited;
+                waiting[FibRecovery::family(route.key.prefix)] = true;
             }
         }
         let mut recovery = self.resume(now, boot_ms, owned.recovery, waiting);
@@ -125,17 +118,6 @@ pub(super) fn configured(key: &FibRouteKey, config: &FibRuntimeConfig) -> bool {
     })
 }
 
-fn family(prefix: Prefix) -> usize {
-    usize::from(matches!(prefix, Prefix::V6(_)))
-}
-
-pub(super) fn held(row: &FibRoute, owned: &FibOwnedState) -> bool {
-    row.recovered
-        && owned
-            .recovery
-            .is_some_and(|r| r.waiting[family(row.key.prefix)])
-}
-
 pub(super) fn retain_missing(owned: &FibOwnedState, config: &FibRuntimeConfig, intent: &FibIntent) {
     if owned.recovery.is_none_or(|r| r.waiting == [false; 2]) {
         return;
@@ -148,7 +130,7 @@ pub(super) fn retain_missing(owned: &FibOwnedState, config: &FibRuntimeConfig, i
     let mut slots =
         crate::fib::FibSlots::after(&config.tables, intent.routes.keys().chain(current));
     for row in owned.routes.values() {
-        if held(row, owned)
+        if owned.awaits_best(row)
             && !row.wanted()
             && !intent.routes.contains_key(&row.key)
             && !intent.retained_keys.contains(&row.key)
