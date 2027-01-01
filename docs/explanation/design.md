@@ -930,7 +930,7 @@ history). Each release has:
 ### Security Policy
 
 - Vulnerabilities are reported through the channels named in the repository-root `SECURITY.md` (GitHub private vulnerability reporting, or the email address listed there). Security issues must not be filed as public issues.
-- Critical vulnerabilities (remote crash, session hijack) are patched and released within 72 hours of confirmation.
+- See the [response targets](../../SECURITY.md#response-timeline) for acknowledgment and updates on urgent reports.
 - The wire decoder is the primary attack surface and runs under continuous fuzzing.
 
 ---

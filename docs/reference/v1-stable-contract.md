@@ -671,6 +671,16 @@ and series. Metrics fall into three classes:
   effect, use a new RPC or an opt-in that older servers reject before acting.
   Never retry that write without the opt-in or through the old RPC.
   For example, `AddNeighbor` rejects unknown paths in `intent.override_mask`.
+- **Scope:** If a later routing instance is added, existing peer selectors
+  in config, API and CLI, lists, page tokens, policy statistics, history and
+  watches stay scoped to the default instance. Cross-instance reads would
+  need explicit scope and an instance identifier on each peer. `GetHealth`
+  and `Shutdown` remain process-wide. With both address and interface empty,
+  `SetGracefulShutdown` (`rbgp gshut --all`) still covers every managed peer.
+  Another instance would be selected by its own optional field or flag, never by
+  part of an address string. Metric series of the default instance would keep
+  their labels and `peer` values; a neighbor in another instance would get a
+  distinct `peer` value, not a new label.
 - **Config:** a stable field may gain optional siblings with documented safe
   defaults. Removing, renaming, changing the type, changing the effective
   default, changing required-field membership, or changing whether unknown
