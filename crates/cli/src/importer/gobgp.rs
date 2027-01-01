@@ -304,6 +304,7 @@ fn global(model: &mut Model, source: &str, value: &toml::Value) {
 #[derive(Default)]
 struct Session {
     address: Option<String>,
+    local_address: super::LocalAddress,
     group_name: Option<String>,
     remote_asn: Option<u32>,
     route_reflector_client: Option<bool>,
@@ -350,6 +351,7 @@ fn session(
     for (key, val) in table {
         match key.as_str() {
             "config" => session_config(model, source, header, label, val, &mut s),
+            "transport" => transport(model, source, header, label, val, &mut s),
             "timers" => timers(model, source, label, val, &mut s),
             "graceful-restart" => {
                 s.graceful_restart = val
@@ -433,6 +435,39 @@ fn session(
         }
     }
     s
+}
+
+fn transport(
+    model: &mut Model,
+    source: &str,
+    header: &str,
+    label: &str,
+    val: &toml::Value,
+    s: &mut Session,
+) {
+    let config = val.get("config").and_then(toml::Value::as_table);
+    if let Some(local) = config.and_then(|c| c.get("local-address")) {
+        if !s.local_address.set(local.as_str()) {
+            skip_key(
+                model,
+                source,
+                "local-address",
+                &format!("{label}: transport.config.local-address"),
+                super::SOURCE_GUIDANCE,
+            );
+        }
+        if val.as_table().is_some_and(|t| t.len() == 1) && config.is_some_and(|c| c.len() == 1) {
+            return;
+        }
+    }
+    skip_key(
+        model,
+        source,
+        &format!("[{header}.transport"),
+        &format!("{label}: transport"),
+        "only transport.config.local-address maps to local_address; review other \
+         transport settings by hand",
+    );
 }
 
 fn session_config(
@@ -957,6 +992,7 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
         local_asn: None,
         local_asn_mode: None,
+        local_address: s.local_address,
         route_reflector_client: s.route_reflector_client,
         cluster_id: s.cluster_id,
         graceful_restart: s.graceful_restart,
@@ -1024,6 +1060,7 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
         local_asn: None,
         local_asn_mode: None,
+        local_address: s.local_address,
         route_reflector_client: s.route_reflector_client,
         cluster_id: s.cluster_id,
         graceful_restart: s.graceful_restart,
@@ -1033,6 +1070,7 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         families: s.families,
         family_source: s.family_source,
         omit_families: false,
+        omit_local_address: false,
         ipv4_limit: s.max_prefixes_ipv4_unicast.map(|limit| FamilyLimit {
             limit,
             line: 0,

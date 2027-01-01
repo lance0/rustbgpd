@@ -23,7 +23,12 @@ then two more, to cross small limits. Only peers negotiating IPv4 receive
 those updates. IPv6 is checked at session negotiation, not for route delivery.
 
 Read `SOURCE-LANE/INDEX/result.json` alongside `report`, `import.toml`,
-`check`, the daemon logs and raw RIB snapshots. `a` injects, `x` observes;
+`runtime.toml`, `check`, the daemon logs and raw RIB snapshots. `import.toml`
+is the unchanged importer output checked by `--check`. `runtime.toml` is the
+lab copy used by the imported daemon: only explicit peer or peer-group
+`local_address` literals equal to the source transport endpoint are rebound
+to the imported container's endpoint; all other bytes, and any other value,
+stay as emitted. `a` injects, `x` observes;
 `routes` records what each peer received, `accepted` the test prefixes in
 the daemon's RIB. `caps.hold` is the daemon's OPEN offer. Increase `--settle`
 (seconds per snapshot) for slow machines. These are snapshots, not a proof
@@ -31,5 +36,5 @@ of convergence, timer expiry, or restart recovery.
 
 Import errors, failed checks and lab failures exit nonzero. Differences are
 observations: compare each with the report and the [migration guide](../../../docs/cookbook/route-server-migration.md).
-The imported configuration is unchanged, including default denial of eBGP
-routes without policy. Untranslated roles can leave both export views empty.
+The lab keeps the default denial of eBGP routes without policy. Untranslated
+roles can leave both export views empty.

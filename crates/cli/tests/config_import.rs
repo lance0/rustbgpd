@@ -2256,7 +2256,7 @@ fn bird_chained_templates_resolve_and_warn_on_cycle_or_missing_parent() {
 }
 
 #[test]
-fn bird_port_179_silent_and_local_source_ip_warns() {
+fn bird_port_179_is_silent_with_or_without_a_local_address() {
     let clean = "router id 192.0.2.10;\n\
                  protocol bgp p_default_port {\n\
                    local port 179 as 65500;\n\
@@ -2279,25 +2279,162 @@ fn bird_port_179_silent_and_local_source_ip_warns() {
                     }\n";
     let imported =
         import_source(SourceFormat::Bird, "local-ip.conf", local_ip).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(
+        doc["neighbors"][0]["local_address"].as_str(),
+        Some("192.0.2.10")
+    );
+    assert_eq!(
+        imported.report.exit_code, 0,
+        "{:?}",
+        imported.report.warnings
+    );
+}
+
+#[test]
+fn bird_source_constants_inherit_and_explicit_overrides_win() {
+    let source = "router id 192.0.2.1; define SRC = 2001:db8::1;
+        template bgp base { local SRC as 64500; ipv6; }
+        template bgp child from base { hold time 90; }
+        protocol bgp a from child { neighbor 2001:db8::2 as 64501; }
+        protocol bgp b from child { source address 2001:db8::4; neighbor 2001:db8::3 as 64502; }";
+    let imported = import_source(SourceFormat::Bird, "bird.conf", source).unwrap();
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(
+        doc["peer_groups"]["child"]["local_address"].as_str(),
+        Some("2001:db8::1")
+    );
+    assert_eq!(doc["neighbors"][0]["peer_group"].as_str(), Some("child"));
+    assert_eq!(
+        doc["neighbors"][1]["local_address"].as_str(),
+        Some("2001:db8::4")
+    );
+}
+
+#[test]
+fn frr_mixed_transports_and_interface_overrides_do_not_inherit_the_wrong_bind() {
+    let source = "router bgp 64500
+ bgp router-id 192.0.2.10
+ neighbor G peer-group
+ neighbor G remote-as 64501
+ neighbor G update-source 192.0.2.10
+ neighbor 192.0.2.1 peer-group G
+ neighbor 192.0.2.2 peer-group G
+ neighbor 192.0.2.2 update-source lo
+ neighbor 2001:db8::1 peer-group G
+ neighbor 2001:db8::2 peer-group G
+ neighbor 2001:db8::2 update-source 2001:db8::10";
+    let imported = import_source(SourceFormat::Frr, "frr.conf", source).unwrap();
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert!(doc["peer_groups"]["G"].get("local_address").is_none());
+    let peers = &doc["neighbors"];
+    assert_eq!(peers[0]["local_address"].as_str(), Some("192.0.2.10"));
+    assert!(peers[1].get("local_address").is_none());
+    assert!(peers[2].get("local_address").is_none());
+    assert_eq!(peers[3]["local_address"].as_str(), Some("2001:db8::10"));
+    assert_eq!(imported.report.exit_code, 2);
     assert!(
         imported
             .report
-            .warnings
+            .skipped
             .iter()
-            .any(|w| { w.contains("192.0.2.10") && w.contains("listen_addresses") }),
-        "{:?}",
-        imported.report.warnings
+            .any(|s| s.line == Some(8) && s.guidance.contains("local_address"))
     );
     assert!(
         imported
             .report
             .warnings
             .iter()
-            .all(|w| !w.contains("port 179")),
-        "{:?}",
-        imported.report.warnings
+            .any(|s| s.contains("2001:db8::1") && s.contains("local_address"))
+    );
+}
+
+#[test]
+fn gobgp_imports_only_the_local_address_from_transport() {
+    let source = r#"[global.config]
+as = 64500
+router-id = "192.0.2.10"
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-as = 64501
+[neighbors.transport.config]
+local-address = "192.0.2.10"
+passive-mode = true
+"#;
+    let imported = import_source(SourceFormat::Gobgp, "go.toml", source).unwrap();
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(
+        doc["neighbors"][0]["local_address"].as_str(),
+        Some("192.0.2.10")
+    );
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|s| s.stanza.ends_with(": transport"))
     );
     assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn gobgp_invalid_member_bind_does_not_fall_back_to_group() {
+    let source = r#"[global.config]
+as = 64500
+router-id = "192.0.2.10"
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "G"
+peer-as = 64501
+[peer-groups.transport.config]
+local-address = "192.0.2.10"
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-group = "G"
+[neighbors.transport.config]
+local-address = 42
+"#;
+    let imported = import_source(SourceFormat::Gobgp, "go.toml", source).unwrap();
+    assert!(!imported.config_toml.contains("local_address"));
+    assert_eq!(imported.report.exit_code, 2);
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|s| s.stanza.contains("local-address") && s.guidance.contains("local_address"))
+    );
+}
+
+#[test]
+fn unusable_or_ambiguous_local_addresses_are_reported_not_emitted() {
+    for opts in [
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::",
+        "fe80::1",
+        "::ffff:192.0.2.10",
+        "192.0.2.1 192.0.2.2",
+        "UNKNOWN",
+    ] {
+        let source = format!(
+            "router id 192.0.2.10; protocol bgp p {{ local {opts} as 64500; neighbor 192.0.2.3 as 64501; ipv4; }}"
+        );
+        let imported = import_source(SourceFormat::Bird, "bird.conf", &source).unwrap();
+        assert_eq!(imported.report.exit_code, 2, "{opts}");
+        assert!(!imported.config_toml.contains("local_address"), "{opts}");
+        assert!(
+            imported
+                .report
+                .skipped
+                .iter()
+                .any(|s| s.guidance.contains("local_address")),
+            "{opts}"
+        );
+    }
 }
 
 #[test]

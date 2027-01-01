@@ -35,6 +35,7 @@ enforcement = "tier"
 operator = "operator"
 
 [peer_groups."ixp-peers"]
+local_address = "192.0.2.10"
 families = ["ipv4_unicast"]
 
 [[neighbors]]

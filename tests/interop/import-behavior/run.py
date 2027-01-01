@@ -23,6 +23,14 @@ SOURCES = {"bird2": "bird", "bird3": "bird", "frr": "frr", "go": "gobgp"}
 PREFIXES = {f"10.1.{i}.0/24" for i in range(1, 5)}
 
 
+def rebind_local_address(text, endpoints):
+    # The emitter writes one canonical IP per local_address line, on either a
+    # peer or a group. Keep wrong addresses visible and leave the router ID alone.
+    source = ipaddress.ip_address(endpoints["source"])
+    target = ipaddress.ip_address(endpoints["import"])
+    return text.replace(f'\nlocal_address = "{source}"\n', f'\nlocal_address = "{target}"\n')
+
+
 def translate(binaries, root, source):
     with (root / "report").open("w") as report:
         result = subprocess.run(
@@ -231,9 +239,11 @@ def lane(args, network, slot, vendor, indices):
                 (root / "extra.conf").write_text(case.include)
             row = dict(label=case.label, **translate(args.bin_dir, root, source))
             if row.get("check") == 0:
+                runtime = rebind_local_address((root / "import.toml").read_text(), endpoints)
+                (root / "runtime.toml").write_text(runtime)
                 with ExitStack() as running:
                     for side, (name, container) in containers.items():
-                        config = source if side == "source" else "import.toml"
+                        config = source if side == "source" else "runtime.toml"
                         command = IMAGES[name][1].command(f"/config/{index}/{config}")
                         running.enter_context(daemon(container, command, root / f"{side}.log"))
                     settings = dict(

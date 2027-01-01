@@ -232,6 +232,7 @@ struct BgpAcc {
     address: Option<String>,
     remote_asn: Option<u32>,
     local_asn: Option<u32>,
+    local_address: super::LocalAddress,
     route_reflector_client: Option<bool>,
     cluster_id: Option<String>,
     graceful_restart: Option<bool>,
@@ -618,29 +619,35 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: us
     match words.as_slice() {
         ["ipv4"] => acc.families.push("ipv4_unicast".to_owned()),
         ["ipv6"] => acc.families.push("ipv6_unicast".to_owned()),
-        // `local [ip] [port N] as N;`
-        ["local", rest @ ..] if rest.len() >= 2 && rest[rest.len() - 2] == "as" => {
-            if let Ok(asn) = constants.resolve(rest[rest.len() - 1]).parse::<u32>() {
-                let mut opts = &rest[..rest.len() - 2];
-                if let Some((first, tail)) = opts.split_first()
-                    && constants.resolve(first).parse::<IpAddr>().is_ok()
-                {
-                    model.warnings.push(format!(
-                        "{}: line {line}: local source/bind address {first} is not translated \
-                         per neighbor (rustbgpd has only global `listen_addresses`); configure \
-                         `[global] listen_addresses` by hand if source binding is required",
-                        scope(acc)
-                    ));
-                    opts = tail;
-                }
-                warn_untranslated_port_opts(model, &scope(acc), line, "local", opts);
-                if model.local_asn.is_none() {
-                    model.local_asn = Some(asn);
-                }
+        ["source", "address", values @ ..] | ["local", values @ ..] if !values.is_empty() => {
+            let mut opts = values;
+            if words[0] == "local"
+                && let [rest @ .., "as", value] = values
+            {
+                let Ok(asn) = constants.resolve(value).parse::<u32>() else {
+                    skip(model, line, text, GENERIC_GUIDANCE);
+                    return;
+                };
+                model.local_asn.get_or_insert(asn);
                 acc.local_asn = Some(asn);
-                return;
+                opts = rest;
             }
-            skip(model, line, text, GENERIC_GUIDANCE);
+            if let [first, tail @ ..] = opts
+                && *first != "port"
+            {
+                let literal = matches!(tail, [] | ["port", _]).then(|| constants.resolve(first));
+                if !acc.local_address.set(literal) {
+                    skip(
+                        model,
+                        line,
+                        &format!("{}: {text}", scope(acc)),
+                        super::SOURCE_GUIDANCE,
+                    );
+                    return;
+                }
+                opts = tail;
+            }
+            warn_untranslated_port_opts(model, &scope(acc), line, "local", opts);
         }
         ["neighbor", "range", ..] => skip(
             model,
@@ -837,6 +844,8 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
             remote_asn: acc.remote_asn.map(super::RemoteAsn::Number),
             local_asn,
             local_asn_mode: None,
+            local_address: acc.local_address,
+            omit_local_address: false,
             route_reflector_client: acc.route_reflector_client,
             cluster_id: acc.cluster_id,
             graceful_restart: acc.graceful_restart,
@@ -869,6 +878,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         remote_asn: acc.remote_asn.map(super::RemoteAsn::Number),
         local_asn,
         local_asn_mode: None,
+        local_address: acc.local_address,
         route_reflector_client: acc.route_reflector_client,
         cluster_id: acc.cluster_id,
         graceful_restart: acc.graceful_restart,
