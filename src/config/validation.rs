@@ -385,6 +385,32 @@ impl EffectiveGracefulRestartTimers {
     }
 }
 
+fn parse_usable_unicast_local_address(value: &str) -> Result<IpAddr, String> {
+    let addr = value.parse::<IpAddr>().map_err(|error| error.to_string())?;
+    let usable = match addr {
+        IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_multicast() && v4 != Ipv4Addr::BROADCAST,
+        IpAddr::V6(v6) => {
+            !v6.is_unspecified()
+                && !v6.is_multicast()
+                && v6.to_ipv4_mapped().is_none()
+                && !is_ipv6_link_local_addr(&v6)
+        }
+    };
+    if !usable {
+        return Err(format!(
+            "address {addr} is not a usable unicast local address"
+        ));
+    }
+    Ok(addr)
+}
+
+fn validate_local_address(value: &str) -> Result<IpAddr, ConfigError> {
+    parse_usable_unicast_local_address(value).map_err(|reason| ConfigError::InvalidLocalAddress {
+        value: value.to_string(),
+        reason,
+    })
+}
+
 fn validate_local_ipv6_nexthop(value: &str) -> Result<(), ConfigError> {
     let addr = value
         .parse::<Ipv6Addr>()
@@ -1693,6 +1719,42 @@ impl Config {
                 .map_err(|reason| ConfigError::InvalidGrConfig { reason })?;
 
             if let Some(value) = neighbor
+                .local_address
+                .as_deref()
+                .or_else(|| group.and_then(|g| g.local_address.as_deref()))
+            {
+                if neighbor.is_interface_only() {
+                    return Err(ConfigError::InvalidNeighborConfig {
+                        address: neighbor.label(),
+                        field: "local_address".to_string(),
+                        reason: "local_address is not supported on unnumbered (interface-only) neighbors"
+                            .to_string(),
+                    });
+                }
+                let peer_addr = neighbor.family_address()?;
+                if matches!(peer_addr, IpAddr::V6(v6) if is_ipv6_link_local_addr(&v6))
+                    || neighbor.interface.is_some()
+                {
+                    return Err(ConfigError::InvalidNeighborConfig {
+                        address: neighbor.label(),
+                        field: "local_address".to_string(),
+                        reason: "local_address is not supported for IPv6 link-local neighbors"
+                            .to_string(),
+                    });
+                }
+                let local_addr = validate_local_address(value)?;
+                if local_addr.is_ipv4() != peer_addr.is_ipv4() {
+                    return Err(ConfigError::InvalidNeighborConfig {
+                        address: neighbor.label(),
+                        field: "local_address".to_string(),
+                        reason: format!(
+                            "local_address {local_addr} must match neighbor {peer_addr} address family"
+                        ),
+                    });
+                }
+            }
+
+            if let Some(value) = neighbor
                 .local_ipv6_nexthop
                 .as_deref()
                 .or_else(|| group.and_then(|g| g.local_ipv6_nexthop.as_deref()))
@@ -2086,6 +2148,41 @@ impl Config {
                         dn.peer_group
                     ),
                 })?;
+            if let Some(raw_local) = group.local_address.as_deref() {
+                if is_ipv6_link_local_prefix(key.0, key.1) {
+                    return Err(ConfigError::InvalidDynamicNeighbor {
+                        reason: format!(
+                            "dynamic_neighbors[{i}] prefix {:?} via peer_group {:?}: \
+                             local_address is not supported for IPv6 link-local prefixes",
+                            dn.prefix, dn.peer_group
+                        ),
+                    });
+                }
+                let local_addr = validate_local_address(raw_local)?;
+                if local_addr.is_ipv4() != addr.is_ipv4() {
+                    return Err(ConfigError::InvalidDynamicNeighbor {
+                        reason: format!(
+                            "dynamic_neighbors[{i}] prefix {:?} via peer_group {:?}: \
+                             local_address {local_addr} must match prefix address family",
+                            dn.prefix, dn.peer_group
+                        ),
+                    });
+                }
+                if let Some(listen_addresses) = self.global.listen_addresses.as_ref()
+                    && !listen_addresses.contains(&local_addr)
+                {
+                    return Err(ConfigError::InvalidDynamicNeighbor {
+                        reason: format!(
+                            "dynamic_neighbors[{i}] prefix {:?} via peer_group {:?}: \
+                             local_address {local_addr} is not bound by global.listen_addresses; \
+                             dynamic neighbors only accept incoming connections, so omit \
+                             global.listen_addresses (wildcard) or include {local_addr}",
+                            dn.prefix, dn.peer_group
+                        ),
+                    });
+                }
+            }
+
             if group.link_local_next_hop.unwrap_or(false) {
                 return Err(ConfigError::InvalidDynamicNeighbor {
                     reason: format!(
@@ -2621,8 +2718,54 @@ impl Config {
         self.push_inert_peer_key_advisories(&mut advisories);
         self.push_inert_global_key_advisories(&mut advisories);
         self.push_esi_overlay_index_advisory(&mut advisories);
+        self.push_unreachable_local_address_advisory(&mut advisories);
 
         advisories
+    }
+
+    /// Append one advisory when static neighbors configure a `local_address`
+    /// that explicit `global.listen_addresses` does not bind. Outgoing dials
+    /// still work from `local_address`, but incoming connections to it can
+    /// never reach the listener.
+    fn push_unreachable_local_address_advisory(&self, advisories: &mut Vec<ConfigAdvisory>) {
+        let Some(listen_addresses) = self.global.listen_addresses.as_ref() else {
+            return;
+        };
+        let mut unreachable = Vec::new();
+        for neighbor in &self.neighbors {
+            let group = self.peer_group_for_neighbor(neighbor).ok().flatten();
+            let Some(raw) = neighbor
+                .local_address
+                .as_deref()
+                .or_else(|| group.and_then(|g| g.local_address.as_deref()))
+            else {
+                continue;
+            };
+            let Ok(local_addr) = raw.parse::<IpAddr>() else {
+                continue;
+            };
+            if !listen_addresses.contains(&local_addr) {
+                unreachable.push(format!(
+                    "{} (local_address = {local_addr})",
+                    neighbor.label()
+                ));
+            }
+        }
+        if !unreachable.is_empty() {
+            advisories.push(ConfigAdvisory {
+                headline: "neighbor local_address is not bound by global.listen_addresses.",
+                detail: format!(
+                    "Neighbors: {}.\n\
+                     Because global.listen_addresses binds only explicit addresses, incoming\n\
+                     connections to those local_address endpoints cannot reach the BGP listener\n\
+                     (outgoing connections still dial from local_address). Omit\n\
+                     global.listen_addresses to listen on wildcard 0.0.0.0 and ::, or include\n\
+                     the neighbor's local_address in global.listen_addresses.",
+                    unreachable.join(", ")
+                )
+                .into(),
+            });
+        }
     }
 
     /// Append one advisory that names the IP-VRFs with
@@ -4573,6 +4716,10 @@ fn validate_peer_group(
             reason: format!("peer_group {name:?}: {reason}"),
         })?;
 
+    if let Some(value) = group.local_address.as_deref() {
+        validate_local_address(value)?;
+    }
+
     if let Some(value) = group.local_ipv6_nexthop.as_deref() {
         validate_local_ipv6_nexthop(value)?;
     }
@@ -5210,6 +5357,11 @@ fn validate_bfd(config: &Config) -> Result<(), ConfigError> {
 fn is_ipv6_link_local_addr(addr: &std::net::Ipv6Addr) -> bool {
     let octets = addr.octets();
     octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80
+}
+
+/// True when the normalized prefix `(network, len)` lies inside `fe80::/10`.
+fn is_ipv6_link_local_prefix(network: IpAddr, len: u8) -> bool {
+    len >= 10 && matches!(network, IpAddr::V6(v6) if is_ipv6_link_local_addr(&v6))
 }
 
 impl Config {

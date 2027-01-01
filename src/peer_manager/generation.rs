@@ -1141,8 +1141,12 @@ impl PeerManager {
             .iter()
             .filter_map(|(name, group)| {
                 let prior = self.current_config.peer_groups.get(name)?;
-                crate::config::peer_group_change_hot_applicable(prior, group)
-                    .then_some(name.as_str())
+                crate::config::peer_group_change_hot_applicable_in(
+                    &self.current_config,
+                    prior,
+                    group,
+                )
+                .then_some(name.as_str())
             })
             .collect();
         hot_groups.sort_unstable();

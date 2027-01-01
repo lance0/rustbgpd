@@ -2373,3 +2373,373 @@ fn contradictory_or_empty_settings_are_refused() {
         assert!(error.contains(expected), "{expected}: {error}");
     }
 }
+
+#[test]
+fn neighbor_and_peer_group_local_address_inheritance_and_override() {
+    let toml_str = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[global.telemetry.grpc_uds]
+path = "/tmp/rustbgpd-test-local-addr.sock"
+principal = "local-admin"
+
+[security.grpc.roles]
+"local-admin" = "operator"
+
+[peer_groups.ibgp_v4]
+local_address = "10.255.0.1"
+
+[peer_groups.ibgp_v6]
+local_address = "FD00:00ff::0001"
+
+[[neighbors]]
+address = "10.255.0.2"
+remote_asn = 65001
+peer_group = "ibgp_v4"
+
+[[neighbors]]
+address = "10.255.0.3"
+remote_asn = 65001
+peer_group = "ibgp_v4"
+local_address = "10.100.0.2"
+
+[[neighbors]]
+address = "fd00:ff::2"
+remote_asn = 65001
+peer_group = "ibgp_v6"
+
+[[neighbors]]
+address = "10.100.0.3"
+remote_asn = 65002
+"#;
+    let config = Config::load_toml_with_diagnostics(toml_str, "test.toml").unwrap();
+    // Canonicalized IPv6 spelling on peer group
+    assert_eq!(
+        config.peer_groups["ibgp_v6"].local_address.as_deref(),
+        Some("fd00:ff::1")
+    );
+
+    // Inherited from peer group
+    let r0 = config.resolve_neighbor(&config.neighbors[0]).unwrap();
+    assert_eq!(r0.local_address, Some("10.255.0.1".parse().unwrap()));
+    assert_eq!(
+        r0.transport_config.local_address,
+        Some("10.255.0.1".parse().unwrap())
+    );
+
+    // Neighbor overrides peer group
+    let r1 = config.resolve_neighbor(&config.neighbors[1]).unwrap();
+    assert_eq!(r1.local_address, Some("10.100.0.2".parse().unwrap()));
+    assert_eq!(
+        r1.transport_config.local_address,
+        Some("10.100.0.2".parse().unwrap())
+    );
+
+    // IPv6 inherited
+    let r2 = config.resolve_neighbor(&config.neighbors[2]).unwrap();
+    assert_eq!(r2.local_address, Some("fd00:ff::1".parse().unwrap()));
+    assert_eq!(
+        r2.transport_config.local_address,
+        Some("fd00:ff::1".parse().unwrap())
+    );
+
+    // Without the option: None (same behavior as today)
+    let r3 = config.resolve_neighbor(&config.neighbors[3]).unwrap();
+    assert_eq!(r3.local_address, None);
+    assert_eq!(r3.transport_config.local_address, None);
+
+    // effective_redacted materializes inherited local_address and leaves unset omitted
+    let effective = config.effective_redacted();
+    assert_eq!(
+        effective.neighbors[0].local_address.as_deref(),
+        Some("10.255.0.1")
+    );
+    assert_eq!(
+        effective.neighbors[1].local_address.as_deref(),
+        Some("10.100.0.2")
+    );
+    assert_eq!(effective.neighbors[3].local_address, None);
+}
+
+#[test]
+fn local_address_rejects_invalid_and_non_unicast_values() {
+    // Unusable or malformed local_address values
+    for bad in [
+        "not-an-ip",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "ff02::1",
+        "255.255.255.255",
+        "::ffff:10.0.0.1",
+        "fe80::1",
+    ] {
+        let toml_str = valid_toml().replace(
+            "remote_asn = 65002",
+            &format!("remote_asn = 65002\nlocal_address = \"{bad}\""),
+        );
+        assert!(
+            matches!(
+                parse(&toml_str),
+                Err(ConfigError::InvalidLocalAddress { .. })
+            ),
+            "neighbor local_address={bad} must fail"
+        );
+        let group_toml = format!(
+            "{}\n[peer_groups.bad]\nlocal_address = \"{bad}\"\n",
+            valid_toml()
+        );
+        assert!(
+            matches!(
+                parse(&group_toml),
+                Err(ConfigError::InvalidLocalAddress { .. })
+            ),
+            "standalone peer_group local_address={bad} must fail"
+        );
+    }
+}
+
+#[test]
+fn local_address_rejects_family_mismatch_link_local_and_unnumbered() {
+    // Family mismatch on static neighbor
+    let v6_on_v4 = valid_toml().replace(
+        "remote_asn = 65002",
+        "remote_asn = 65002\nlocal_address = \"fd00:ff::1\"",
+    );
+    assert!(
+        parse(&v6_on_v4)
+            .unwrap_err()
+            .to_string()
+            .contains("address family")
+    );
+
+    // Family mismatch inherited from peer group on dynamic range
+    let dyn_mismatch = format!(
+        "{}\n[peer_groups.v6]\nlocal_address = \"fd00:ff::1\"\n[[dynamic_neighbors]]\nprefix = \"10.0.0.0/24\"\npeer_group = \"v6\"\n",
+        valid_toml()
+    );
+    assert!(
+        parse(&dyn_mismatch)
+            .unwrap_err()
+            .to_string()
+            .contains("address family")
+    );
+
+    // Refused for IPv6 link-local neighbor (direct and inherited)
+    let link_local = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[[neighbors]]
+address = "fe80::2"
+interface = "eth0"
+remote_asn = 65002
+local_address = "fd00:ff::1"
+"#;
+    assert!(
+        parse(link_local)
+            .unwrap_err()
+            .to_string()
+            .contains("link-local")
+    );
+
+    // Refused for unnumbered (interface-only) neighbor (direct and inherited)
+    let unnumbered = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[[neighbors]]
+interface = "eth0"
+remote_asn = "external"
+local_address = "fd00:ff::1"
+"#;
+    assert!(
+        parse(unnumbered)
+            .unwrap_err()
+            .to_string()
+            .contains("unnumbered")
+    );
+    let unnumbered_inherited = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[peer_groups.g]
+local_address = "fd00:ff::1"
+[[neighbors]]
+interface = "eth0"
+remote_asn = "external"
+peer_group = "g"
+"#;
+    assert!(
+        parse(unnumbered_inherited)
+            .unwrap_err()
+            .to_string()
+            .contains("unnumbered")
+    );
+}
+
+#[test]
+fn local_address_dynamic_link_local_prefix_table() {
+    let cases = [
+        ("fe80::/0", true),
+        ("::/0", true),
+        ("fe80::/8", true),
+        ("fe80::/10", false),
+        ("fe80::/64", false),
+        ("febf::/16", false),
+    ];
+    for (prefix, expect_ok) in cases {
+        let toml = format!(
+            r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[peer_groups.v6]
+local_address = "fd00:ff::1"
+[[dynamic_neighbors]]
+prefix = "{prefix}"
+peer_group = "v6"
+"#
+        );
+        let res = parse(&toml);
+        if expect_ok {
+            assert!(
+                res.is_ok(),
+                "dynamic prefix {prefix} with group local_address should be accepted, got: {res:?}"
+            );
+        } else {
+            let err = res
+                .expect_err(&format!(
+                    "dynamic prefix {prefix} inside fe80::/10 with group local_address must fail"
+                ))
+                .to_string();
+            assert!(
+                err.contains("link-local"),
+                "dynamic prefix {prefix} error should mention link-local, got: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn local_address_listen_addresses_reachability_policy() {
+    // Dynamic range with local_address not in explicit listen_addresses is refused.
+    let unreachable_dynamic = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+listen_addresses = ["10.255.0.1"]
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.other]
+local_address = "10.255.0.99"
+
+[[dynamic_neighbors]]
+prefix = "10.10.0.0/24"
+peer_group = "other"
+"#;
+    assert!(
+        parse(unreachable_dynamic)
+            .unwrap_err()
+            .to_string()
+            .contains("global.listen_addresses")
+    );
+
+    // Static neighbor with local_address not in explicit listen_addresses is accepted
+    // (outgoing still works) with an advisory warning.
+    let unreachable_static = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+listen_addresses = ["10.255.0.1"]
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "10.100.0.3"
+remote_asn = 65002
+local_address = "10.100.0.2"
+"#;
+    let config = parse(unreachable_static).unwrap();
+    let advisories = config.advisories();
+    assert!(
+        advisories
+            .iter()
+            .any(|a| a.headline.contains("local_address") && a.detail.contains("10.100.0.2")),
+        "expected unreachable local_address advisory, got: {advisories:?}"
+    );
+    // Outgoing source still uses the neighbor's local_address over listen_addresses.
+    let resolved = config.resolve_neighbor(&config.neighbors[0]).unwrap();
+    assert_eq!(
+        resolved.transport_config.local_address,
+        Some("10.100.0.2".parse().unwrap())
+    );
+
+    // Wildcard listener (no listen_addresses) emits no local_address advisory.
+    let wildcard = unreachable_static.replace("listen_addresses = [\"10.255.0.1\"]\n", "");
+    let wildcard_cfg = parse(&wildcard).unwrap();
+    assert!(
+        !wildcard_cfg
+            .advisories()
+            .iter()
+            .any(|a| a.headline.contains("local_address"))
+    );
+}
+
+#[test]
+fn local_address_reload_change_classifies_as_session_reset_and_replace() {
+    let base = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "10.255.0.3"
+remote_asn = 65001
+local_address = "10.255.0.1"
+"#;
+    let next = base.replace("10.255.0.1", "10.255.0.9");
+    let old_cfg = parse(base).unwrap();
+    let new_cfg = parse(&next).unwrap();
+
+    let changes = describe_neighbor_changes(&old_cfg.neighbors[0], &new_cfg.neighbors[0]);
+    assert!(
+        changes.iter().any(|c| {
+            c.field == "local_address"
+                && c.impact == Some(ConfigFieldImpact::SessionReset)
+                && c.resets_session()
+        }),
+        "expected local_address SessionReset change, got: {changes:?}"
+    );
+
+    let actions = plan_reload_peer_actions(&old_cfg, &new_cfg).unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].kind, ReloadPeerActionKind::Replace);
+}

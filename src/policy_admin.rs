@@ -188,6 +188,7 @@ pub(crate) fn apply_peer_group_definition(
         gr_peer_restart_time_max,
         gr_stale_routes_time,
         llgr_stale_time,
+        local_address,
         local_ipv6_nexthop,
         route_reflector_client,
         orr_vantage,
@@ -219,6 +220,10 @@ pub(crate) fn apply_peer_group_definition(
         gr_peer_restart_time_max,
         gr_stale_routes_time,
         llgr_stale_time,
+        local_address: local_address.map(|raw| {
+            raw.parse::<std::net::IpAddr>()
+                .map_or(raw, |addr| addr.to_string())
+        }),
         local_ipv6_nexthop,
         route_reflector_client,
         orr_vantage,
@@ -265,6 +270,7 @@ pub(crate) fn config_peer_group_to_api(definition: &PeerGroupConfig) -> PeerGrou
         gr_peer_restart_time_max: definition.gr_peer_restart_time_max,
         gr_stale_routes_time: definition.gr_stale_routes_time,
         llgr_stale_time: definition.llgr_stale_time,
+        local_address: definition.local_address.clone(),
         local_ipv6_nexthop: definition.local_ipv6_nexthop.clone(),
         route_reflector_client: definition.route_reflector_client,
         orr_vantage: definition.orr_vantage.clone(),
@@ -603,6 +609,7 @@ fn raw_neighbor(raw: &PresenceAwareNeighborCreate) -> Result<Neighbor, ConfigErr
         gr_stale_routes_time: None,
         gr_eor_grace_time: None,
         llgr_stale_time: None,
+        local_address: raw.local_address.map(|addr| addr.to_string()),
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -799,6 +806,7 @@ pub(crate) fn precheck_catalog_delete(
 /// Apply a config event to a config snapshot and validate the result.
 pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<(), ConfigError> {
     apply_config_event_unvalidated(config, event)?;
+    config.canonicalize_neighbor_addresses();
     // These events preserve listener credentials; full transaction documents
     // above still pass through the production loader before reaching this check.
     config.validate_structure()
@@ -813,6 +821,7 @@ pub fn apply_config_events(config: &mut Config, events: &[ConfigEvent]) -> Resul
     for event in events {
         apply_config_event_unvalidated(config, event)?;
     }
+    config.canonicalize_neighbor_addresses();
     config.validate_structure()
 }
 
@@ -1160,6 +1169,7 @@ remote_asn = 65002
             remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
             description: None,
             peer_group: None,
+            local_address: None,
             hold_time: None,
             min_hold_time: None,
             send_hold_time: None,
@@ -2065,6 +2075,7 @@ peer_group = "fabric"
                     remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
                     description: Some("protected".to_string()),
                     peer_group: None,
+                    local_address: None,
                     hold_time: None,
                     min_hold_time: Some(30),
                     send_hold_time: None,
@@ -2117,6 +2128,7 @@ peer_group = "fabric"
                     remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
                     description: Some("protected".to_string()),
                     peer_group: None,
+                    local_address: None,
                     hold_time: None,
                     min_hold_time: Some(30),
                     send_hold_time: None,
@@ -2235,6 +2247,7 @@ peer_group = "fabric"
                 gr_stale_routes_time: None,
                 gr_eor_grace_time: None,
                 llgr_stale_time: None,
+                local_address: None,
                 local_ipv6_nexthop: None,
                 route_reflector_client: None,
                 orr_vantage: None,

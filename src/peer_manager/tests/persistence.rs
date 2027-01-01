@@ -803,6 +803,7 @@ fn presence_create_policy_event_keeps_the_neighbor_sentinel() {
         remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
         description: None,
         peer_group: None,
+        local_address: None,
         hold_time: None,
         min_hold_time: None,
         send_hold_time: None,

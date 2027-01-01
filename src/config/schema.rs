@@ -1901,6 +1901,24 @@ define_neighbor_and_peer_group_configs! {
                 #[schemars(range(max = 16_777_215))]
             }
         }
+        local_address: Option<String> {
+            neighbor {
+                /// Optional local source and inbound destination IP address for
+                /// this neighbor. Overrides any `local_address` inherited from
+                /// `peer_group`. Must be a usable unicast IPv4 or IPv6 address
+                /// matching the neighbor's address family (not unspecified,
+                /// multicast, broadcast, IPv4-mapped IPv6, or IPv6 link-local).
+                /// Outgoing connections bind this address without `IP_FREEBIND`;
+                /// incoming connections from this neighbor are accepted only
+                /// when they arrive on this address. Not supported for IPv6
+                /// link-local or unnumbered (interface-only) neighbors.
+            }
+            peer_group {
+                /// Optional local source and inbound destination IP address
+                /// inherited by neighbors (and dynamic neighbors) in this group.
+                /// See the neighbor-level `local_address`.
+            }
+        }
         local_ipv6_nexthop: Option<String> {
             neighbor {
                 /// Explicit IPv6 next-hop for eBGP advertisements when the TCP session
@@ -2336,6 +2354,7 @@ impl fmt::Debug for Neighbor {
             .field("gr_stale_routes_time", &self.gr_stale_routes_time)
             .field("gr_eor_grace_time", &self.gr_eor_grace_time)
             .field("llgr_stale_time", &self.llgr_stale_time)
+            .field("local_address", &self.local_address)
             .field("local_ipv6_nexthop", &self.local_ipv6_nexthop)
             .field("route_reflector_client", &self.route_reflector_client)
             .field("orr_vantage", &self.orr_vantage)
@@ -2624,6 +2643,7 @@ impl fmt::Debug for PeerGroupConfig {
             .field("gr_stale_routes_time", &self.gr_stale_routes_time)
             .field("gr_eor_grace_time", &self.gr_eor_grace_time)
             .field("llgr_stale_time", &self.llgr_stale_time)
+            .field("local_address", &self.local_address)
             .field("local_ipv6_nexthop", &self.local_ipv6_nexthop)
             .field("route_reflector_client", &self.route_reflector_client)
             .field("orr_vantage", &self.orr_vantage)
@@ -4332,6 +4352,8 @@ pub enum ConfigError {
     /// registry reloads cannot mistake it for a tolerated orphaned dynamic peer.
     #[error("policy chain too large: {reason}")]
     PolicyChainTooLarge { reason: String },
+    #[error("invalid local_address {value:?}: {reason}")]
+    InvalidLocalAddress { value: String, reason: String },
     #[error("invalid local_ipv6_nexthop {value:?}: {reason}")]
     InvalidLocalIpv6Nexthop { value: String, reason: String },
     #[error("invalid graceful restart config: {reason}")]

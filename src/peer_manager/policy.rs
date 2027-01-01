@@ -9226,6 +9226,7 @@ impl PeerManager {
             gr_stale_routes_time: None,
             gr_eor_grace_time: None,
             llgr_stale_time: None,
+            local_address: None,
             local_ipv6_nexthop: None,
             route_reflector_client: None,
             orr_vantage: None,
@@ -9745,6 +9746,7 @@ impl PeerManager {
             remote_asn_external: tc.peer.remote_asn_external,
             description: resolved.label,
             peer_group: resolved.peer_group,
+            local_address: resolved.local_address,
             admin_down: resolved.admin_down,
             restore_admin_enabled: None,
             restore_graceful_shutdown: false,
@@ -9961,7 +9963,11 @@ impl PeerManager {
         if let ConfigEvent::SetPeerGroup { name, .. } = &event
             && let Some(old_group) = self.current_config.peer_groups.get(name)
             && let Some(new_group) = next_config.peer_groups.get(name)
-            && crate::config::peer_group_change_hot_applicable(old_group, new_group)
+            && crate::config::peer_group_change_hot_applicable_in(
+                &self.current_config,
+                old_group,
+                new_group,
+            )
         {
             let name = name.clone();
             // Ahead of the interface-only members' policies, so refusing the
@@ -10563,6 +10569,7 @@ impl PeerManager {
                         super::lifecycle::copy_import_limits(&mut next, &prior);
                     }
                 }
+                next.local_address = prior.local_address;
                 next.local_ipv6_nexthop = prior.local_ipv6_nexthop;
                 next.remove_private_as = prior.remove_private_as;
                 next.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);

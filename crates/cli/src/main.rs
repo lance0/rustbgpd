@@ -1540,6 +1540,9 @@ enum NeighborAction {
         /// Peer group to assign atomically when adding the neighbor
         #[arg(long)]
         peer_group: Option<String>,
+        /// Optional local source and inbound destination IP address for this neighbor
+        #[arg(long)]
+        local_address: Option<String>,
         /// Restart delay after a max-prefix teardown (must be greater than zero)
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max_prefix_restart_seconds: Option<u32>,
@@ -5266,6 +5269,7 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
                     send_hold_time,
                     max_prefixes,
                     peer_group,
+                    local_address,
                     max_prefix_restart_seconds,
                     families,
                     required_families,
@@ -5305,6 +5309,7 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
                         send_hold_time,
                         max_prefixes,
                         peer_group,
+                        local_address,
                         max_prefix_restart_seconds,
                         families,
                         required_families,

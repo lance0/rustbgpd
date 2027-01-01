@@ -1966,6 +1966,7 @@ mod tests {
                     remote_asn: 65_002,
                     description: address.to_string(),
                     peer_group: None,
+                    configured_local_address: None,
                     enabled: true,
                     operator_disabled: false,
                     hold_time: Some(90),

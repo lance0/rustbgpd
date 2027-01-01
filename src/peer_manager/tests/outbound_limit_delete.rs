@@ -238,6 +238,7 @@ async fn a_deleted_neighbor_added_again_has_no_outbound_limit() {
             remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
             description: Some("test-peer".to_string()),
             peer_group: None,
+            local_address: None,
             hold_time: None,
             min_hold_time: None,
             send_hold_time: None,

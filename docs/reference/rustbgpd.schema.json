@@ -2357,6 +2357,13 @@
           "maximum": 16777215,
           "minimum": 0
         },
+        "local_address": {
+          "description": "Optional local source and inbound destination IP address for\nthis neighbor. Overrides any `local_address` inherited from\n`peer_group`. Must be a usable unicast IPv4 or IPv6 address\nmatching the neighbor's address family (not unspecified,\nmulticast, broadcast, IPv4-mapped IPv6, or IPv6 link-local).\nOutgoing connections bind this address without `IP_FREEBIND`;\nincoming connections from this neighbor are accepted only\nwhen they arrive on this address. Not supported for IPv6\nlink-local or unnumbered (interface-only) neighbors.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "local_ipv6_nexthop": {
           "description": "Explicit IPv6 next-hop for eBGP advertisements when the TCP session\nis IPv4. If not set, the local IPv6 socket address is used (if\navailable); otherwise IPv6 routes are suppressed for this peer.",
           "type": [
@@ -3105,6 +3112,13 @@
           "format": "uint32",
           "maximum": 16777215,
           "minimum": 0
+        },
+        "local_address": {
+          "description": "Optional local source and inbound destination IP address\ninherited by neighbors (and dynamic neighbors) in this group.\nSee the neighbor-level `local_address`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "local_ipv6_nexthop": {
           "description": "Explicit IPv6 next-hop. See the neighbor-level `local_ipv6_nexthop`.",

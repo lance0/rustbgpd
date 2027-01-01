@@ -263,6 +263,7 @@ pub(crate) fn build_peer_mgr_config(
         remote_asn_external: tc.peer.remote_asn_external,
         description: resolved.label.clone(),
         peer_group: resolved.peer_group.clone(),
+        local_address: resolved.local_address,
         admin_down: resolved.admin_down.clone(),
         restore_admin_enabled: None,
         restore_graceful_shutdown: false,
@@ -3224,7 +3225,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             config_only.insert(key, neighbor);
             continue;
         }
-        let hot = config::neighbor_change_hot_applicable(old, neighbor);
+        let hot = config::neighbor_change_hot_applicable_in(&new_config, old, neighbor);
         if hot {
             hot_changed.push(neighbor);
         } else {
@@ -3254,7 +3255,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 let Some(new) = new_config.peer_groups.get(name) else {
                     continue;
                 };
-                if config::peer_group_change_hot_applicable(old, new) {
+                if config::peer_group_change_hot_applicable_in(current, old, new) {
                     continue;
                 }
                 // Group changes precede member removal/reassignment, so the
@@ -4573,7 +4574,9 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             let old_n = old_map
                 .get(&(n.address.as_str(), n.interface.as_deref()))
                 .copied();
-            let hot = old_n.is_some_and(|old_n| config::neighbor_change_hot_applicable(old_n, n));
+            let hot = old_n.is_some_and(|old_n| {
+                config::neighbor_change_hot_applicable_in(&new_config, old_n, n)
+            });
             if let Some(old_n) = old_n {
                 let changes: Vec<String> = config::describe_neighbor_changes(old_n, n)
                     .iter()
@@ -19513,6 +19516,7 @@ remote_asn = 65002
                     remote_asn_mode: RemoteAsnMode::Numeric,
                     description: Some("runtime peer".to_string()),
                     peer_group: None,
+                    local_address: None,
                     hold_time: Some(90),
                     min_hold_time: None,
                     send_hold_time: None,
@@ -19569,6 +19573,10 @@ remote_asn = 65002
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end config bridge ack-failure regression keeps setup and assertions together"
+    )]
     async fn config_bridge_does_not_advance_snapshot_on_acked_static_neighbor_persist_failure() {
         use rustbgpd_api::peer_types::{ConfigEvent, PresenceAwareNeighborCreate, RemoteAsnMode};
         use rustbgpd_wire::{Afi, Safi};
@@ -19594,6 +19602,7 @@ remote_asn = 65002
                     remote_asn_mode: RemoteAsnMode::Numeric,
                     description: Some("runtime peer".to_string()),
                     peer_group: None,
+                    local_address: None,
                     hold_time: Some(90),
                     min_hold_time: None,
                     send_hold_time: None,

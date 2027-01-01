@@ -17510,3 +17510,22 @@ async fn a_lost_static_neighbor_answer_fences_and_a_refused_send_does_not() {
         }
     }
 }
+
+#[test]
+fn local_address_same_source_edit_resets_in_transaction() {
+    let text = base_toml("");
+    let mut before = Config::load_toml_with_diagnostics(&text, "test.toml").unwrap();
+    before.global.listen_addresses = Some(vec!["10.0.0.1".parse().unwrap()]);
+    let mut after = before.clone();
+    after.neighbors[0].local_address = Some("10.0.0.1".into());
+    for (old, new) in [(&before, &after), (&after, &before)] {
+        let diff = crate::config::diff_config(old, new);
+        assert!(!diff.neighbors.changed[0].resets_session);
+        let (_, resets) = split_in_place_edits(old, new, vec![new.neighbors[0].clone()]).unwrap();
+        assert_eq!(
+            resets.len(),
+            1,
+            "ApplyConfigTransaction resets static neighbors when explicit local_address presence changes"
+        );
+    }
+}

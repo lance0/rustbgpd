@@ -3469,6 +3469,7 @@ fn runtime_neighbor(
         remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
         description: None,
         peer_group: peer_group.map(str::to_string),
+        local_address: None,
         hold_time: None,
         min_hold_time: None,
         send_hold_time: None,

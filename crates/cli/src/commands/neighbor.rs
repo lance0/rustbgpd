@@ -180,6 +180,10 @@ fn json_neighbor(n: &crate::proto::NeighborState) -> JsonNeighbor {
     JsonNeighbor {
         address: cfg.map(|c| c.address.clone()).unwrap_or_default(),
         interface: cfg.map(|c| c.interface.clone()).unwrap_or_default(),
+        local_address: cfg
+            .and_then(|c| c.local_address.as_deref())
+            .filter(|addr| !addr.is_empty())
+            .map(ToOwned::to_owned),
         remote_asn: cfg.map(|c| c.remote_asn).unwrap_or(0),
         remote_asn_mode: output::remote_asn_mode_label(cfg),
         learned_peer_address: n.learned_peer_address.clone(),
@@ -581,6 +585,10 @@ fn json_neighbor_detail(n: &crate::proto::NeighborState) -> JsonNeighborDetail {
     JsonNeighborDetail {
         address: cfg.map(|c| c.address.clone()).unwrap_or_default(),
         interface: cfg.map(|c| c.interface.clone()).unwrap_or_default(),
+        local_address: cfg
+            .and_then(|c| c.local_address.as_deref())
+            .filter(|addr| !addr.is_empty())
+            .map(ToOwned::to_owned),
         remote_asn: cfg.map(|c| c.remote_asn).unwrap_or(0),
         remote_asn_mode: output::remote_asn_mode_label(cfg),
         learned_peer_address: n.learned_peer_address.clone(),
@@ -825,6 +833,13 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     let interface = cfg.map(|c| c.interface.as_str()).unwrap_or("");
     if !interface.is_empty() {
         rows.field(0, "Interface", interface);
+    }
+    if !retained
+        && let Some(local_addr) = cfg
+            .and_then(|c| c.local_address.as_deref())
+            .filter(|addr| !addr.is_empty())
+    {
+        rows.field(0, "Local Address", local_addr);
     }
     if let Some(discovery) = output::discovery_state_label(n) {
         let learned = if n.learned_peer_address.is_empty() {
@@ -1692,6 +1707,7 @@ pub struct AddNeighborOpts {
     pub send_hold_time: Option<u32>,
     pub max_prefixes: Option<u32>,
     pub peer_group: Option<String>,
+    pub local_address: Option<String>,
     pub max_prefix_restart_seconds: Option<u32>,
     pub families: Vec<String>,
     pub required_families: Vec<String>,
@@ -1752,6 +1768,7 @@ fn add_neighbor_request(address: &str, opts: AddNeighborOpts) -> AddNeighborRequ
                 interface,
                 remote_asn,
                 remote_asn_mode: remote_asn_mode.into(),
+                local_address: opts.local_address,
                 description: opts.description.unwrap_or_default(),
                 hold_time: opts.hold_time.unwrap_or(0),
                 min_hold_time: opts.min_hold_time,
@@ -2478,6 +2495,7 @@ mod tests {
                 required_families: vec!["required_families-value".to_string()],
                 min_hold_time: Some(121),
                 discard_path_attributes: vec![122],
+                local_address: None,
             }),
             state: 6,
             uptime_seconds: u64::MAX,
@@ -3825,6 +3843,7 @@ Last Error:                  last_error-value
             send_hold_time: None,
             max_prefixes: None,
             peer_group: None,
+            local_address: None,
             max_prefix_restart_seconds: None,
             families: Vec::new(),
             required_families: Vec::new(),
@@ -4426,5 +4445,30 @@ Last Error:                  last_error-value
         let rows = states(connection, Some("192.0.2.1")).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].config.as_ref().unwrap().address, "10.0.0.2");
+    }
+
+    #[test]
+    fn neighbor_detail_shows_local_address_only_when_configured() {
+        let mut state = neighbor_projection_fixture();
+        // Unset: omitted from both JSON detail and top-level human output.
+        let unset_json = captured_neighbor_detail(&state);
+        assert!(unset_json.get("local_address").is_none());
+
+        state.config.as_mut().unwrap().local_address = Some("10.255.0.1".to_string());
+        let set_json = captured_neighbor_detail(&state);
+        assert_eq!(set_json["local_address"], "10.255.0.1");
+        let human = render_neighbor_detail_human(&state);
+        assert!(
+            human.contains("Local Address:") && human.contains("10.255.0.1"),
+            "expected Local Address row in human detail:\n{human}"
+        );
+
+        let mut opts = base_add_opts();
+        opts.local_address = Some("10.255.0.1".to_string());
+        let req = add_neighbor_request("10.255.0.3", opts);
+        assert_eq!(
+            req.intent.unwrap().config.unwrap().local_address.as_deref(),
+            Some("10.255.0.1")
+        );
     }
 }

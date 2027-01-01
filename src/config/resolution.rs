@@ -1325,7 +1325,13 @@ impl Config {
             Some(rustbgpd_transport::ForwardingStateSource::Configured(
                 crate::forwarding_state::configured_kernel_families(self),
             ));
-        transport.local_address = self.active_source_for(peer_addr);
+        let configured_local_address = neighbor
+            .local_address
+            .as_ref()
+            .or_else(|| group.and_then(|g| g.local_address.as_ref()))
+            .map(|s| s.parse::<IpAddr>().expect("validated in Config::load"));
+        transport.local_address =
+            configured_local_address.or_else(|| self.active_source_for(peer_addr));
         transport.peer_interface = peer_interface;
         transport.peer_scope_id = peer_scope_id;
         transport.max_prefixes = neighbor
@@ -1558,6 +1564,7 @@ impl Config {
 
         let resolved = ResolvedNeighbor {
             transport_config: transport,
+            local_address: configured_local_address,
             admin_down,
             max_prefix_restart_seconds: neighbor
                 .max_prefix_restart_seconds
@@ -1639,6 +1646,7 @@ impl Config {
             gr_stale_routes_time: None,
             gr_eor_grace_time: None,
             llgr_stale_time: None,
+            local_address: None,
             local_ipv6_nexthop: None,
             route_reflector_client: None,
             orr_vantage: None,
@@ -2040,6 +2048,10 @@ pub struct ResolvedNeighbor {
     /// running value. Looking it up per neighbor would read the whole
     /// neighbor list each time.
     pub transport_config: TransportConfig,
+    /// Explicitly configured or peer-group-inherited per-neighbor `local_address`.
+    /// `None` when neither the neighbor nor its peer group sets `local_address`
+    /// (even if `global.listen_addresses` supplies an active source on `transport_config`).
+    pub local_address: Option<IpAddr>,
     /// Config-owned administrative-down boot state: `Some(reason)` when the
     /// resolved `admin_down` is true (an empty reason sends no RFC 9003
     /// shutdown communication), `None` when the peer may run.

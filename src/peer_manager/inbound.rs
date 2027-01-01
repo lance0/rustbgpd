@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use rustbgpd_api::peer_types::PeerKey;
 use rustbgpd_fsm::SessionState;
@@ -71,6 +71,23 @@ impl ManagedPeerState {
         fresh
             .local_forwarding_state
             .clone_from(&running.local_forwarding_state);
+    }
+}
+
+/// Verify that an accepted inbound TCP stream arrived on the neighbor's
+/// expected local IP address (canonicalized to avoid IPv4-mapped IPv6 drift).
+/// Fails closed if the kernel cannot report the socket's local address.
+fn stream_matches_local_address(
+    stream: &TcpStream,
+    expected: IpAddr,
+) -> Result<(), Option<IpAddr>> {
+    match stream
+        .local_addr()
+        .ok()
+        .map(|addr| addr.ip().to_canonical())
+    {
+        Some(actual) if actual == expected.to_canonical() => Ok(()),
+        other => Err(other),
     }
 }
 
@@ -768,6 +785,43 @@ impl PeerManager {
             let at_limit =
                 !retained && self.dynamic_peer_count >= self.dynamic_neighbor_limit as usize;
             if let Some(range) = self.match_dynamic_range(peer_ip) {
+                // Look up the peer group to build the config and check any
+                // group-inherited local_address before consuming dynamic slots.
+                let Some(group) = self.current_config.peer_groups.get(&range.peer_group) else {
+                    connection_log!(
+                        self,
+                        &dynamic_peer_key,
+                        warn,
+                        peer = %peer_ip,
+                        peer_group = %range.peer_group,
+                        "dynamic neighbor peer_group not found, dropping"
+                    );
+                    return;
+                };
+
+                let expected_local = group
+                    .local_address
+                    .as_deref()
+                    .and_then(|raw| raw.parse::<IpAddr>().ok())
+                    .or_else(|| self.current_config.active_source_for(peer_ip));
+                if let Some(expected_local) = expected_local
+                    && let Err(actual_local) = stream_matches_local_address(&stream, expected_local)
+                {
+                    self.metrics
+                        .record_inbound_connection_drop(InboundConnectionDropReason::Unconfigured);
+                    connection_log!(
+                        self,
+                        &dynamic_peer_key,
+                        warn,
+                        peer = %peer_ip,
+                        peer_group = %range.peer_group,
+                        expected_local = %expected_local,
+                        actual_local = ?actual_local,
+                        "dropping dynamic inbound connection: arrived on wrong local address"
+                    );
+                    return;
+                }
+
                 if at_limit && !self.has_evictable_retained_dynamic() {
                     self.metrics
                         .record_inbound_connection_drop(InboundConnectionDropReason::DynamicLimit);
@@ -781,19 +835,6 @@ impl PeerManager {
                     }
                     return;
                 }
-
-                // Look up the peer group to build the config
-                let Some(group) = self.current_config.peer_groups.get(&range.peer_group) else {
-                    connection_log!(
-                        self,
-                        &dynamic_peer_key,
-                        warn,
-                        peer = %peer_ip,
-                        peer_group = %range.peer_group,
-                        "dynamic neighbor peer_group not found, dropping"
-                    );
-                    return;
-                };
 
                 let remote_asn = range.remote_asn;
                 let description = range
@@ -1049,6 +1090,7 @@ impl PeerManager {
                         remote_asn,
                         description,
                         peer_group: Some(peer_group_name),
+                        configured_local_address: cfg.local_address,
                         enabled: true,
                         operator_disabled: false,
                         hold_time: cfg.hold_time,
@@ -1192,6 +1234,25 @@ impl PeerManager {
             return;
         };
         self.connection_log.accept(&peer_key);
+        if let Some(expected_local) = self
+            .peers
+            .get(&peer_key)
+            .and_then(|managed| managed.transport_config.local_address)
+            && let Err(actual_local) = stream_matches_local_address(&stream, expected_local)
+        {
+            self.metrics
+                .record_inbound_connection_drop(InboundConnectionDropReason::Unconfigured);
+            connection_log!(
+                self,
+                &peer_key,
+                warn,
+                peer = %peer_addr.ip(),
+                expected_local = %expected_local,
+                actual_local = ?actual_local,
+                "dropping inbound connection: arrived on wrong local address"
+            );
+            return;
+        }
         // ADR-0142 GTSM: an interface-only neighbor's connection may have been
         // accepted under another selector than its peer's: before the listener
         // had one (an inbound learning, or a SYN queued across the binding), or

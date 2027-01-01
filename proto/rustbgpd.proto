@@ -685,6 +685,12 @@ message NeighborConfig {
   // reads and must be 0 on create requests; the ASN the peer actually sent
   // is NegotiatedSessionState.remote_asn.
   RemoteAsnMode remote_asn_mode = 23;
+  // Optional local source and inbound destination IP address for this neighbor.
+  // Must be a usable unicast IP matching the neighbor's address family.
+  // On AddNeighbor, omit to inherit any peer_group local_address. On reads,
+  // reports the effective configured or peer-group-inherited local_address
+  // (absent when neither sets one).
+  optional string local_address = 24;
 }
 
 // A neighbor's remote ASN matching mode (TOML remote_asn = a number,
@@ -1721,6 +1727,10 @@ message PeerGroupDefinition {
   // Canonical inbound path-attribute type codes inherited by route-server
   // clients. Full replacement: an empty list clears the group setting.
   repeated uint32 discard_path_attributes = 31;
+  // Optional local source and inbound destination IP address inherited by
+  // neighbors (including dynamic neighbors) in this group. Must be a usable
+  // unicast IP address.
+  optional string local_address = 32;
 }
 
 message NamedPeerGroup {

@@ -1250,6 +1250,7 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
             gr_stale_routes_time: None,
             gr_eor_grace_time: None,
             llgr_stale_time: None,
+            local_address: None,
             local_ipv6_nexthop: None,
             route_reflector_client: None,
             orr_vantage: None,
@@ -1337,6 +1338,7 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
         gr_stale_routes_time: None,
         gr_eor_grace_time: None,
         llgr_stale_time: None,
+        local_address: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -1413,6 +1415,7 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
         gr_stale_routes_time: None,
         gr_eor_grace_time: None,
         llgr_stale_time: None,
+        local_address: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -1694,6 +1697,7 @@ fn diff_config_does_not_mark_tcp_ao_neighbor_add_as_reload_applied() {
         gr_stale_routes_time: None,
         gr_eor_grace_time: None,
         llgr_stale_time: None,
+        local_address: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -4043,4 +4047,100 @@ fn a_written_default_value_is_no_change() {
     );
     let fields: Vec<_> = diff.rpki_changes.iter().map(|c| &c.field).collect();
     assert_eq!(fields, ["max_records_per_cache"]);
+}
+
+#[test]
+fn diff_local_address_marks_same_source_hot_applied_and_different_source_reset() {
+    let base = Config::load_toml_with_diagnostics(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+listen_addresses = ["127.0.0.2"]
+
+[global.telemetry]
+log_format = "json"
+
+[global.telemetry.grpc_uds]
+path = "/tmp/rustbgpd-local-addr-hot.sock"
+principal = "local-admin"
+
+[security.grpc.roles]
+"local-admin" = "operator"
+
+[peer_groups.core]
+
+[[neighbors]]
+address = "127.0.0.10"
+remote_asn = 65002
+
+[[neighbors]]
+address = "127.0.0.11"
+remote_asn = 65003
+peer_group = "core"
+"#,
+        "base.toml",
+    )
+    .unwrap();
+    let assert_class =
+        |old: &Config, new: &Config, resets: bool, impact: ConfigFieldImpact, text: &str| {
+            let diff = diff_config(old, new);
+            let n = diff
+                .neighbors
+                .changed
+                .iter()
+                .find(|n| n.address == "127.0.0.10")
+                .unwrap();
+            assert_eq!(n.resets_session, resets);
+            assert_eq!(n.changes[0].impact, Some(impact));
+            assert!(
+                n.changes[0].render().contains(text),
+                "got {}",
+                n.changes[0].render()
+            );
+            let pg = &diff
+                .peer_group_details
+                .iter()
+                .find(|(k, _)| k == "core")
+                .unwrap()
+                .1;
+            assert_eq!(pg[0].impact, Some(impact));
+            assert!(pg[0].render().contains(text), "got {}", pg[0].render());
+            let eff = diff
+                .effective_neighbor_impact
+                .iter()
+                .find(|n| n.address == "127.0.0.11")
+                .unwrap();
+            assert_eq!(eff.resets_session, resets);
+        };
+
+    let mut same = base.clone();
+    same.neighbors[0].local_address = Some("127.0.0.2".to_string());
+    same.peer_groups.get_mut("core").unwrap().local_address = Some("127.0.0.2".to_string());
+    assert_class(
+        &base,
+        &same,
+        false,
+        ConfigFieldImpact::HotApplied,
+        "[hot-applied]",
+    );
+    assert_class(
+        &same,
+        &base,
+        false,
+        ConfigFieldImpact::HotApplied,
+        "[hot-applied]",
+    );
+
+    let mut changed = same.clone();
+    changed.neighbors[0].local_address = Some("127.0.0.3".to_string());
+    changed.peer_groups.get_mut("core").unwrap().local_address = Some("127.0.0.3".to_string());
+    assert_class(
+        &same,
+        &changed,
+        true,
+        ConfigFieldImpact::SessionReset,
+        "[session reset: TCP re-establish]",
+    );
 }

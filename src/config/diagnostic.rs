@@ -211,6 +211,9 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
             &value.to_string(),
             &format!("must be 0 (disabled) or greater than hold_time {hold_time} (RFC 9687)"),
         ),
+        ConfigError::InvalidLocalAddress { value, reason } => {
+            find_value_anywhere(source, "local_address", value, reason)
+        }
         ConfigError::InvalidLocalIpv6Nexthop { value, .. } => find_value_anywhere(
             source,
             "local_ipv6_nexthop",
