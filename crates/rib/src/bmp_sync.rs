@@ -205,7 +205,7 @@ fn build_announce_with_extra<'a>(
     extra: &'a PathAttribute,
     what: &str,
 ) -> Option<Bytes> {
-    build_announce_with_extra_opts(announced, attrs, insert_pos, extra, true, false, what)
+    build_announce_with_extra_opts(announced, attrs, insert_pos, extra, None, what)
 }
 
 fn build_announce_with_extra_opts<'a>(
@@ -213,8 +213,7 @@ fn build_announce_with_extra_opts<'a>(
     attrs: impl Iterator<Item = &'a PathAttribute> + Clone,
     insert_pos: usize,
     extra: &'a PathAttribute,
-    four_octet_as: bool,
-    add_path: bool,
+    post_framing: Option<(bool, bool)>,
     what: &str,
 ) -> Option<Bytes> {
     let insert_pos = insert_pos.min(attrs.clone().count());
@@ -223,14 +222,23 @@ fn build_announce_with_extra_opts<'a>(
         .take(insert_pos)
         .chain(std::iter::once(extra))
         .chain(attrs.skip(insert_pos));
-    match UpdateMessage::try_build_from_attribute_iter(
-        announced,
-        &[],
-        spliced,
-        four_octet_as,
-        add_path,
-        Ipv4UnicastMode::Body,
-    ) {
+    let result = match post_framing {
+        Some((four_octet_as, add_path)) => UpdateMessage::try_build_monitoring_announcement(
+            announced,
+            spliced,
+            four_octet_as,
+            add_path,
+        ),
+        None => UpdateMessage::try_build_from_attribute_iter(
+            announced,
+            &[],
+            spliced,
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        ),
+    };
+    match result {
         Ok(update) => encode_update(&update, what),
         Err(e) => {
             warn!(error = %e, what, "failed to synthesize Loc-RIB BMP UPDATE");
@@ -384,8 +392,7 @@ pub fn synthesize_post_unicast_announce(
                 attrs,
                 insert_pos,
                 &PathAttribute::NextHop(nh),
-                four_octet_as,
-                add_path,
+                Some((four_octet_as, add_path)),
                 "post unicast v4 announce",
             )
         }
@@ -406,8 +413,7 @@ pub fn synthesize_post_unicast_announce(
                 attrs,
                 usize::MAX,
                 &mp_reach,
-                four_octet_as,
-                add_path,
+                Some((four_octet_as, add_path)),
                 "post unicast mp announce",
             )
         }
@@ -470,8 +476,7 @@ pub fn synthesize_post_vpn_announce(
         route.attributes.except_next_hop(),
         usize::MAX,
         &mp_reach,
-        four_octet_as,
-        add_path,
+        Some((four_octet_as, add_path)),
         "post vpn announce",
     )
 }
@@ -1141,6 +1146,24 @@ mod tests {
         update
             .parse(four_octet_as, add_path, add_path_families)
             .unwrap()
+    }
+
+    #[test]
+    fn post_announcement_preserves_unknown_transitive_partial_bit() {
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 24));
+        let mut route = unicast_route(prefix, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        for flags in [0xc0, 0xe0] {
+            let unknown = PathAttribute::Unknown(rustbgpd_wire::RawAttribute {
+                flags,
+                type_code: 99,
+                data: Bytes::from_static(&[1, 2]),
+            });
+            let mut attrs = base_attrs();
+            attrs.push(unknown.clone());
+            route.attributes = AttrSet::new(attrs);
+            let pdu = synthesize_post_unicast_announce(&route, true, false).unwrap();
+            assert!(decode_pdu(&pdu).attributes.contains(&unknown));
+        }
     }
 
     #[test]
