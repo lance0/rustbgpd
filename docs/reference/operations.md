@@ -5280,11 +5280,25 @@ cover BUM, AC, and managed-netdev failures even when no EVI is configured.
 
 rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 `edge` and `route-server` profile default) or human-readable text under
-`log_format = "text"` (the `lab` profile default). Key messages to watch for:
+`log_format = "text"` (the `lab` profile default).
+
+For individual BLACKHOLE discard routes, use `rbgp rib blackholes` or start
+the daemon with `RUST_LOG=info,rustbgpd::blackhole=debug`. For individual
+rows adopted or removed during EVPN restart cleanup, use
+`RUST_LOG=info,rustbgpd_evpn_linux::reconcile=debug`. On a large table,
+per-row logging can exceed the journal's rate limit and cause it to drop
+other daemon messages.
+
+Key messages to watch for:
 
 | Message | Level | Meaning |
 |---------|-------|---------|
 | `starting rustbgpd` | INFO | Runtime setup has begun. Check `/readyz` for readiness. |
+| `changed BLACKHOLE discard routes` | INFO | One line per pass with changes to the main table or its ownership records. `installed`, `removed`, `adopted`, `claimed`, `reaped` and `released` count actions, not distinct prefixes. A route can be adopted and claimed in the same pass. `released` means the daemon gave up ownership without deleting a route. |
+| `failed to install BLACKHOLE discard route` | WARN | `routes` counts failures with the same `error`. `prefix` and `peer` identify one new or changed failure. Unchanged install failures stay visible in `rbgp rib blackholes` without another warning. |
+| `failed to remove BLACKHOLE discard route; keeping it owned` | WARN | `routes` counts withdrawals and restart cleanup attempts that failed with the same `error` in this pass. `prefix` is one example. The daemon retains ownership and retries. |
+| `EVPN restart cleanup` | INFO | One line per pass with changes. `fdb_adopted` and `fdb_reaped` count unicast and flood entries. `l3_adopted` and `l3_reaped` count VRF routes, neighbors and L3VXLAN FDB entries. `stale_fdb_removed` counts stale tagged FDB entries removed during drift repair. |
+| `failed to reap EVPN rows; will retry` | WARN | `rows` counts failures in one `table` with the same kind of `error`. `example` identifies one row. Removal and EVPN cleanup warnings can recur each pass because these retries do not retain the previous kernel error. |
 | `periodic MRT dump failed` | ERROR | `error` gives the reason the scheduled dump failed. |
 | `on-demand MRT dump failed` | ERROR | `stage` identifies the failed step and `error` gives the reason. |
 | `session established` | INFO | BGP session reached Established |

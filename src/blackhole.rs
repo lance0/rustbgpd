@@ -15,7 +15,7 @@
 
 mod limits;
 mod owned_state;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -303,6 +303,94 @@ impl ReconcilerState {
             return 0;
         }
         self.held_count().saturating_sub(self.missed.len())
+    }
+}
+
+/// What one reconcile pass or shutdown drain changed, for one summary line
+/// and one warning per distinct failure cause.
+#[derive(Default)]
+struct DiscardPassLog {
+    installed: u64,
+    removed: u64,
+    adopted: u64,
+    claimed: u64,
+    reaped: u64,
+    released: u64,
+    missing: Option<(Prefix, IpAddr, u64)>,
+    gone: [Option<(Prefix, u64)>; 2],
+    failed_installs: BTreeMap<String, InstallFailures>,
+    failed_removes: BTreeMap<String, (Prefix, u64)>,
+}
+
+#[derive(Default)]
+struct InstallFailures {
+    routes: u64,
+    changed: Option<(Prefix, IpAddr)>,
+}
+
+impl DiscardPassLog {
+    fn install_failed(&mut self, candidate: &Candidate, error: &str, previous: &[BlackholeStatus]) {
+        let group = match self.failed_installs.get_mut(error) {
+            Some(group) => group,
+            None => self.failed_installs.entry(error.to_owned()).or_default(),
+        };
+        group.routes += 1;
+        // Both complete and degraded passes publish in prefix order. Only
+        // install failures retain the kernel error, not just a status code.
+        let prefix = candidate.prefix;
+        if group.changed.is_none()
+            && !previous
+                .binary_search_by_key(&prefix, |row| row.prefix)
+                .is_ok_and(|i| {
+                    previous[i].state == BlackholeState::Failed && previous[i].reason == error
+                })
+        {
+            group.changed = Some((prefix, candidate.route.peer.addr()));
+        }
+    }
+
+    fn emit(self) {
+        if let Some((prefix, peer, routes)) = self.missing {
+            warn!(
+                %prefix, %peer, routes,
+                "daemon-owned BLACKHOLE discard route is missing from the kernel dump; reinstalling"
+            );
+        }
+        for (foreign, group) in [false, true].into_iter().zip(self.gone) {
+            if let Some((prefix, routes)) = group {
+                warn!(
+                    %prefix, foreign, routes, dumps = MAX_MISSES,
+                    "BLACKHOLE discard route is gone from the kernel; releasing ownership without delete"
+                );
+            }
+        }
+        for (error, group) in self.failed_installs {
+            if let Some((prefix, peer)) = group.changed {
+                warn!(
+                    %prefix, %peer, %error, routes = group.routes,
+                    "failed to install BLACKHOLE discard route"
+                );
+            }
+        }
+        for (error, (prefix, routes)) in self.failed_removes {
+            warn!(
+                %prefix, %error, routes,
+                "failed to remove BLACKHOLE discard route; keeping it owned"
+            );
+        }
+        if self.installed + self.removed + self.adopted + self.claimed + self.reaped + self.released
+            > 0
+        {
+            info!(
+                installed = self.installed,
+                removed = self.removed,
+                adopted = self.adopted,
+                claimed = self.claimed,
+                reaped = self.reaped,
+                released = self.released,
+                "changed BLACKHOLE discard routes"
+            );
+        }
     }
 }
 
@@ -959,6 +1047,7 @@ async fn reconcile_once_with_shutdown<F>(
     // this fresh snapshot is the first evidence that can settle it.
     settle_unconfirmed(state, &presences);
 
+    let mut log = DiscardPassLog::default();
     if !state.adoption.swept && state.ownership.available {
         state.adoption.swept = true;
         for &prefix in &state.ownership.prefixes {
@@ -967,17 +1056,26 @@ async fn reconcile_once_with_shutdown<F>(
                 && presences.get(&prefix) == Some(&KernelRoutePresence::Marker)
             {
                 metrics.record_blackhole_discard_adopted();
-                info!(
+                log.adopted += 1;
+                debug!(
                     %prefix,
                     "adopted receipt-backed BLACKHOLE discard route from a previous daemon lifetime"
                 );
             }
         }
     }
-    count_missed_rows(state, &presences, &desired);
+    count_missed_rows(state, &presences, &desired, &mut log);
 
-    let mut kernel_unresponsive =
-        withdraw_undesired(fib, metrics, state, &desired, &mut statuses, shutdown).await;
+    let mut kernel_unresponsive = withdraw_undesired(
+        fib,
+        metrics,
+        state,
+        &desired,
+        &mut statuses,
+        shutdown,
+        &mut log,
+    )
+    .await;
 
     for candidate in derived {
         if !candidate.installable {
@@ -1038,11 +1136,11 @@ async fn reconcile_once_with_shutdown<F>(
                     continue;
                 }
                 KernelRoutePresence::Absent => {
-                    warn!(
-                        prefix = %candidate.prefix,
-                        peer = %candidate.route.peer,
-                        "daemon-owned BLACKHOLE discard route is missing from the kernel dump; reinstalling"
-                    );
+                    log.missing
+                        .get_or_insert((candidate.prefix, candidate.route.peer.addr(), 0))
+                        .2 += 1;
+                    debug!(prefix = %candidate.prefix, peer = %candidate.route.peer,
+                        "daemon-owned BLACKHOLE discard route is missing from the kernel dump; reinstalling");
                 }
                 KernelRoutePresence::Foreign => {}
             }
@@ -1069,7 +1167,8 @@ async fn reconcile_once_with_shutdown<F>(
                         peer_interface: candidate.route.peer_interface(),
                     },
                 );
-                info!(
+                log.claimed += 1;
+                debug!(
                     prefix = %candidate.prefix,
                     peer = %candidate.route.peer,
                     "claimed adopted BLACKHOLE discard route for desired prefix"
@@ -1124,6 +1223,7 @@ async fn reconcile_once_with_shutdown<F>(
 
     if shutdown.is_cancelled() {
         state.ownership.flush();
+        log.emit();
         return;
     }
     if kernel_unresponsive {
@@ -1147,6 +1247,8 @@ async fn reconcile_once_with_shutdown<F>(
             &mut statuses,
             &mut current_rejected,
             shutdown,
+            status_tx,
+            &mut log,
         )
         .await;
         // An install that did not succeed says nothing about the old row.
@@ -1164,6 +1266,7 @@ async fn reconcile_once_with_shutdown<F>(
             &mut state.unconfirmed,
             &mut statuses,
             shutdown,
+            &mut log,
         )
         .await;
     }
@@ -1172,6 +1275,7 @@ async fn reconcile_once_with_shutdown<F>(
     // before this flush, or a failed flush, can leave them on disk; restart
     // cannot distinguish another writer's matching discard at such a prefix.
     state.ownership.flush();
+    log.emit();
     state.rejected = current_rejected;
     metrics.set_blackhole_discard_active(state.active_count());
     statuses.sort_by_key(|status| status.prefix);
@@ -1209,6 +1313,7 @@ fn count_missed_rows(
     state: &mut ReconcilerState,
     presences: &HashMap<Prefix, KernelRoutePresence>,
     desired: &HashSet<Prefix>,
+    log: &mut DiscardPassLog,
 ) {
     let mut missed = std::mem::take(&mut state.missed);
     if !state.ownership.available {
@@ -1238,12 +1343,10 @@ fn count_missed_rows(
         state.ownership.remove(prefix);
         state.owned.remove(&prefix);
         state.adoption.pending.remove(&prefix);
-        warn!(
-            %prefix,
-            foreign,
-            dumps = MAX_MISSES,
-            "BLACKHOLE discard route is gone from the kernel; releasing ownership without delete"
-        );
+        log.released += 1;
+        log.gone[usize::from(foreign)].get_or_insert((prefix, 0)).1 += 1;
+        debug!(%prefix, foreign, dumps = MAX_MISSES,
+            "BLACKHOLE discard route is gone from the kernel; releasing ownership without delete");
     }
 }
 
@@ -1329,6 +1432,10 @@ where
     clippy::too_many_lines,
     reason = "write-ahead bound, admission, shutdown cancellation and install outcomes stay in one ordered pass"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "install outcomes need the previous status for repeat suppression and the pass log"
+)]
 async fn install_eligible<F>(
     fib: &mut F,
     metrics: &BgpMetrics,
@@ -1337,6 +1444,8 @@ async fn install_eligible<F>(
     statuses: &mut Vec<BlackholeStatus>,
     current_rejected: &mut HashSet<RejectedBlackhole>,
     shutdown: &CancellationToken,
+    status_tx: &watch::Sender<Vec<BlackholeStatus>>,
+    log: &mut DiscardPassLog,
 ) -> bool
 where
     F: BlackholeFib,
@@ -1429,7 +1538,8 @@ where
                 );
                 state.missed.remove(&candidate.prefix);
                 metrics.record_blackhole_discard_installed();
-                info!(
+                log.installed += 1;
+                debug!(
                     prefix = %candidate.prefix,
                     peer = %candidate.route.peer,
                     "installed BLACKHOLE discard route"
@@ -1445,12 +1555,9 @@ where
             Err(BlackholeFibError::Known(e)) => {
                 state.ownership.prefixes.remove(&candidate.prefix);
                 metrics.record_blackhole_discard_kernel_failure("install");
-                warn!(
-                    prefix = %candidate.prefix,
-                    peer = %candidate.route.peer,
-                    error = %e,
-                    "failed to install BLACKHOLE discard route"
-                );
+                debug!(prefix = %candidate.prefix, peer = %candidate.route.peer, error = %e,
+                    "failed to install BLACKHOLE discard route");
+                log.install_failed(&candidate, &e, &status_tx.borrow());
                 statuses.push(BlackholeStatus {
                     prefix: candidate.prefix,
                     peer: candidate.route.peer.addr(),
@@ -1516,6 +1623,7 @@ async fn withdraw_undesired<F>(
     desired: &HashSet<Prefix>,
     statuses: &mut Vec<BlackholeStatus>,
     shutdown: &CancellationToken,
+    log: &mut DiscardPassLog,
 ) -> bool
 where
     F: BlackholeFib,
@@ -1547,6 +1655,7 @@ where
         &mut state.ownership,
         to_remove,
         Some(shutdown),
+        log,
     )
     .await;
     if let Some(prefix) = unconfirmed {
@@ -1557,7 +1666,8 @@ where
             Removal::Removed => {
                 state.owned.remove(&prefix);
                 metrics.record_blackhole_discard_withdrawn();
-                info!(%prefix, "removed BLACKHOLE discard route");
+                log.removed += 1;
+                debug!(%prefix, "removed BLACKHOLE discard route");
             }
             Removal::KernelFailed => {
                 let installed = &state.owned[&prefix];
@@ -1630,11 +1740,12 @@ async fn remove_then_release<F>(
     ownership: &mut OwnershipState,
     prefixes: Vec<Prefix>,
     shutdown: Option<&CancellationToken>,
+    log: &mut DiscardPassLog,
 ) -> (Vec<(Prefix, Removal)>, Option<Prefix>)
 where
     F: BlackholeFib,
 {
-    remove_then_release_until(fib, metrics, ownership, prefixes, shutdown, None).await
+    remove_then_release_until(fib, metrics, ownership, prefixes, shutdown, None, log).await
 }
 
 /// [`remove_then_release`] for shutdown cleanup, capped by one absolute
@@ -1645,11 +1756,12 @@ async fn remove_then_release_with_deadline<F>(
     ownership: &mut OwnershipState,
     prefixes: Vec<Prefix>,
     deadline: tokio::time::Instant,
+    log: &mut DiscardPassLog,
 ) -> (Vec<(Prefix, Removal)>, Option<Prefix>)
 where
     F: BlackholeFib,
 {
-    remove_then_release_until(fib, metrics, ownership, prefixes, None, Some(deadline)).await
+    remove_then_release_until(fib, metrics, ownership, prefixes, None, Some(deadline), log).await
 }
 
 async fn remove_then_release_until<F>(
@@ -1659,6 +1771,7 @@ async fn remove_then_release_until<F>(
     prefixes: Vec<Prefix>,
     shutdown: Option<&CancellationToken>,
     deadline: Option<tokio::time::Instant>,
+    log: &mut DiscardPassLog,
 ) -> (Vec<(Prefix, Removal)>, Option<Prefix>)
 where
     F: BlackholeFib,
@@ -1722,7 +1835,8 @@ where
             }
             Err(BlackholeFibError::Known(error)) => {
                 metrics.record_blackhole_discard_kernel_failure("remove");
-                warn!(%prefix, %error, "failed to remove BLACKHOLE discard route; keeping it owned");
+                debug!(%prefix, %error, "failed to remove BLACKHOLE discard route; keeping it owned");
+                log.failed_removes.entry(error).or_insert((prefix, 0)).1 += 1;
                 Removal::KernelFailed
             }
             Err(BlackholeFibError::Unconfirmed(error)) => {
@@ -1799,6 +1913,7 @@ async fn reap_or_report_adopted<F>(
     unconfirmed: &mut Option<UnconfirmedRequest>,
     statuses: &mut Vec<BlackholeStatus>,
     shutdown: &CancellationToken,
+    log: &mut DiscardPassLog,
 ) where
     F: BlackholeFib,
 {
@@ -1847,7 +1962,7 @@ async fn reap_or_report_adopted<F>(
         reap.push(prefix);
     }
     let (removals, unknown) =
-        remove_then_release(fib, metrics, ownership, reap, Some(shutdown)).await;
+        remove_then_release(fib, metrics, ownership, reap, Some(shutdown), log).await;
     if let Some(prefix) = unknown {
         *unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
     }
@@ -1856,7 +1971,8 @@ async fn reap_or_report_adopted<F>(
             Removal::Removed => {
                 adoption.pending.remove(&prefix);
                 metrics.record_blackhole_discard_reaped();
-                info!(
+                log.reaped += 1;
+                debug!(
                     %prefix,
                     "reaped adopted BLACKHOLE discard route that no BGP route re-claimed"
                 );
@@ -2037,8 +2153,9 @@ async fn drain_owned_until<F>(
 ) where
     F: BlackholeFib,
 {
+    let mut log = DiscardPassLog::default();
     for dumps in 1..=SHUTDOWN_DUMPS {
-        if drain_shown(fib, metrics, state, deadline).await {
+        if drain_shown(fib, metrics, state, deadline, &mut log).await {
             break;
         }
         if dumps < SHUTDOWN_DUMPS {
@@ -2046,6 +2163,7 @@ async fn drain_owned_until<F>(
             tokio::time::sleep_until(next.min(deadline)).await;
         }
     }
+    log.emit();
     metrics.set_blackhole_discard_active(state.active_count());
 }
 
@@ -2056,6 +2174,7 @@ async fn drain_shown<F>(
     metrics: &BgpMetrics,
     state: &mut ReconcilerState,
     deadline: tokio::time::Instant,
+    log: &mut DiscardPassLog,
 ) -> bool
 where
     F: BlackholeFib,
@@ -2114,7 +2233,7 @@ where
         );
     }
     let (removals, unknown) =
-        remove_then_release_with_deadline(fib, metrics, &mut state.ownership, shown, deadline)
+        remove_then_release_with_deadline(fib, metrics, &mut state.ownership, shown, deadline, log)
             .await;
     let finished = missing.is_empty() || unknown.is_some();
     if let Some(prefix) = unknown {
@@ -2125,6 +2244,8 @@ where
             state.owned.remove(&prefix);
             state.missed.remove(&prefix);
             metrics.record_blackhole_discard_withdrawn();
+            log.removed += 1;
+            debug!(%prefix, "removed BLACKHOLE discard route");
         }
     }
     finished
@@ -6556,8 +6677,11 @@ pub(super) mod tests {
         }
         let metrics = BgpMetrics::with_registry(Registry::new());
         let mut missing = OwnershipState::ephemeral([]);
-        let _ = remove_then_release(&mut fib, &metrics, &mut missing, vec![old], None).await;
-        let _ = remove_then_release(&mut fib, &metrics, &mut missing, vec![old], None).await;
+        let mut log = DiscardPassLog::default();
+        let _ =
+            remove_then_release(&mut fib, &metrics, &mut missing, vec![old], None, &mut log).await;
+        let _ =
+            remove_then_release(&mut fib, &metrics, &mut missing, vec![old], None, &mut log).await;
         let src = include_str!("blackhole.rs");
         let boundary = src.find(concat!("if !ownership.", "available")).unwrap();
         let warning = src.find(concat!("receipt lacks owned ", "prefix")).unwrap();
@@ -8292,5 +8416,102 @@ pub(super) mod tests {
                 .any(|r| r.contains("blackhole") && r.contains("metric 2048")),
             "{v6_rows}"
         );
+    }
+
+    fn discard_hosts() -> Vec<Prefix> {
+        (0..100_u32)
+            .map(|i| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + i), 32)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn discard_log_counts_changes_once_per_pass() {
+        let hosts = discard_hosts();
+        let mut state = actor(hosts[..60].iter().copied());
+        let mut fib = FakeFib::default();
+        fib.installed.extend(&hosts[..60]);
+        state.adoption.reap_after = tokio::time::Instant::now();
+        for (want, expected) in [
+            (&hosts[20..], Some((40, 0, 60, 40, 20))),
+            (&hosts[20..], None),
+            (&hosts[..0], Some((0, 80, 0, 0, 0))),
+        ] {
+            let (log, _guard) = crate::test_support::capture_json_log();
+            pass(&mut state, &mut fib, blackholed(want)).await;
+            let rows = crate::test_support::json_log_rows(&log);
+            assert_eq!(
+                rows.len(),
+                usize::from(expected.is_some()),
+                "{:?}",
+                rows.first()
+            );
+            if let Some((installed, removed, adopted, claimed, reaped)) = expected {
+                assert_eq!(rows[0]["level"], "INFO");
+                let fields = &rows[0]["fields"];
+                assert_eq!(fields["message"], "changed BLACKHOLE discard routes");
+                assert_eq!(fields["installed"], installed);
+                assert_eq!(fields["removed"], removed);
+                assert_eq!(fields["adopted"], adopted);
+                assert_eq!(fields["claimed"], claimed);
+                assert_eq!(fields["reaped"], reaped);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_log_warns_for_each_new_install_cause() {
+        let hosts = discard_hosts();
+        let mut state = actor([]);
+        let mut fib = FakeFib::default();
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        let (status_tx, _) = watch::channel(Vec::new());
+        let rib = rib_with_routes(blackholed(&hosts));
+        for &prefix in &hosts {
+            fib.fail_install.insert(prefix, "denied".into());
+        }
+        for (error, expected) in [("busy", 2), ("busy", 0), ("denied", 1)] {
+            fib.fail_install.insert(hosts[99], error.into());
+            let (log, _guard) = crate::test_support::capture_json_log();
+            reconcile_once(enabled(), &rib, &mut fib, &metrics, &status_tx, &mut state).await;
+            let rows = crate::test_support::json_log_rows(&log);
+            assert_eq!(rows.len(), expected, "{:?}", rows.first());
+            for row in rows {
+                assert_eq!(row["level"], "WARN");
+                let fields = &row["fields"];
+                assert_eq!(
+                    fields["message"],
+                    "failed to install BLACKHOLE discard route"
+                );
+                if fields["error"] == "busy" {
+                    assert_eq!(fields["routes"], 1);
+                    assert_eq!(fields["prefix"], hosts[99].to_string());
+                } else {
+                    assert_eq!(fields["error"], "denied");
+                    assert_eq!(fields["routes"], if expected == 2 { 99 } else { 100 });
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_log_combines_failed_withdrawals_and_reaps() {
+        let hosts = discard_hosts();
+        let mut state = adopting(&hosts[..60], &hosts);
+        state.adoption.pending.extend(&hosts[60..]);
+        state.adoption.reap_after = tokio::time::Instant::now();
+        let mut fib = FakeFib::default();
+        fib.installed.extend(&hosts);
+        for &prefix in &hosts {
+            fib.fail_remove.insert(prefix, "denied".into());
+        }
+        let (log, _guard) = crate::test_support::capture_json_log();
+        pass(&mut state, &mut fib, Vec::new()).await;
+        let rows = crate::test_support::json_log_rows(&log);
+        assert_eq!(rows.len(), 1, "{:?}", rows.first());
+        assert_eq!(rows[0]["level"], "WARN");
+        let fields = &rows[0]["fields"];
+        assert_eq!(fields["routes"], 100);
+        assert_eq!(fields["error"], "denied");
+        assert!(fields["prefix"].is_string());
     }
 }
