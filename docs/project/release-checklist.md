@@ -934,8 +934,8 @@ Before rolling any versions:
      category, and deletes the consumed fragments. It refuses a malformed
      fragment or a duplicate bullet by name; fix the fragment and rerun.
      Review the assembled `[Unreleased]` section and commit that result on
-     its own before touching the heading, so the reviewed notes are exactly
-     what the release publishes.
+     its own before touching the heading. The tagged changelog always
+     contains the full notes.
    - Update `CHANGELOG.md` with the new version section (`## [X.Y.Z]`, without
      a leading `v`) and the actual release date in UTC. Leave a fresh, empty
      `[Unreleased]` section above it. `changelog.d/` holds only its README at
@@ -980,7 +980,12 @@ Before rolling any versions:
    assembly (no fragment may remain), a dated `CHANGELOG.md` heading and
    released README wording for every publishable crate, crate README install
    snippets and workspace pins that name the manifest versions, and the root `## [X.Y.Z]`
-   section that `release.yml` extracts. Without `--mode release` the
+   section that `release.yml` extracts. Preview the GitHub body with
+   `python3 scripts/reflow-release-notes.py --version X.Y.Z < CHANGELOG.md`.
+   Above 120,000 characters, the page links to the longer of Fixed and
+   Documentation in the tagged changelog instead of printing that section.
+   If the body still exceeds the budget, shorten the notes before tagging.
+   Without `--mode release` the
    recipe detects a release commit by its empty `[Unreleased]` section with no
    `changelog.d/` fragment pending, and otherwise lists the release-only
    checks it skipped. `--heavy` adds

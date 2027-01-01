@@ -22,20 +22,23 @@ preserving everything that carries meaning across line breaks:
     stripped); a blank ``>`` line separates quote paragraphs;
   - joining ONLY continuation lines within the same paragraph / list item.
 
-It does not touch `CHANGELOG.md`; it runs at publish time on the already
-extracted section (see `.github/workflows/release.yml`).
+With --version, extract the same section at preflight and publication. If
+needed, link to one complete category in the tagged changelog instead of
+printing it. Never change `CHANGELOG.md`.
 
 Usage:
-  python3 scripts/reflow-release-notes.py < notes.raw.md > notes.md
+  python3 scripts/reflow-release-notes.py --version 1.2.3 < CHANGELOG.md > notes.md
   python3 scripts/reflow-release-notes.py --selftest   # check fixtures
 """
 
 from __future__ import annotations
 
+import argparse
 import difflib
 import pathlib
 import re
 import sys
+from collections.abc import Iterable, Iterator
 
 # A list item: optional indent, a bullet (-, *, +) or ordered marker (1. / 1)),
 # then at least one space. Indentation is captured so nested bullets keep it.
@@ -49,10 +52,58 @@ FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 BLOCKQUOTE = re.compile(r"^\s*((?:>\s?)+)")
 
 
-def reflow(text: str) -> str:
+# GitHub rejects release bodies over 125,000 characters (cli/cli#7705).
+# Leave room for a short notice on the release page. Count the Markdown
+# sent to GitHub, not UTF-8 bytes, JSON escapes or hard-wrapped input.
+BODY_BUDGET = 120_000
+SECTION = re.compile(r"^## \[([^\]\n]+)\]")
+
+
+def markdown_lines(lines: Iterable[str]) -> Iterator[tuple[str, bool]]:
+    """Mark fenced examples so neither release nor category headings split them."""
+    token = ""
+    for line in lines:
+        fence = FENCE.match(line)
+        if token:
+            if fence and fence[1].startswith(token) and line.strip() == fence[1]:
+                token = ""
+            yield line, True
+        elif fence:
+            token = fence[1]
+            yield line, True
+        else:
+            yield line, False
+
+
+def section_body(changelog: str, name: str) -> str | None:
+    """Return the text after the exact version heading, up to the next release."""
+    start = None
+    offset = 0
+    lines = (match[0] for match in re.finditer(r"[^\n]*\n|[^\n]+$", changelog))
+    for line, fenced in markdown_lines(lines):
+        if not fenced and (heading := SECTION.match(line)):
+            if start is not None:
+                return changelog[start:offset]
+            if heading[1] == name:
+                start = offset + len(line)
+        offset += len(line)
+    return None if start is None else changelog[start:]
+
+
+def release_body(changelog: str, version: str) -> str:
+    body = section_body(changelog, version)
+    if body is None:
+        raise ValueError(f"CHANGELOG.md has no `## [{version}]` heading (no leading `v`)")
+    if not body.strip():
+        raise ValueError(f"CHANGELOG.md section `## [{version}]` is empty")
+    return reflow(body, tag=f"v{version}")
+
+
+def reflow(text: str, *, tag: str | None = None) -> str:
     """Reflow release-note Markdown per the conservative rules above."""
     lines = text.split("\n")
     out: list[str] = []
+    categories: list[int] = []
     buf: str | None = None  # current logical (joined) line being built
     buf_quote_depth = 0  # blockquote nesting depth of `buf` (0 = not a quote)
 
@@ -63,28 +114,9 @@ def reflow(text: str) -> str:
             buf = None
         buf_quote_depth = 0
 
-    in_fence = False
-    fence_token = ""
-    for line in lines:
-        if in_fence:
-            out.append(line)
-            # A closing fence is the same kind (` or ~), >= 3 long, and the
-            # only thing on the line (CommonMark). Be strict so a stray short
-            # run of fence chars inside the block does not end it early.
-            close = FENCE.match(line)
-            if (
-                close
-                and close.group(1)[0] == fence_token[0]
-                and line.strip() == close.group(1).strip()
-            ):
-                in_fence = False
-            continue
-
-        fence = FENCE.match(line)
-        if fence:
+    for line, fenced in markdown_lines(lines):
+        if fenced:
             flush()
-            in_fence = True
-            fence_token = fence.group(1)
             out.append(line)
             continue
 
@@ -95,6 +127,9 @@ def reflow(text: str) -> str:
 
         if HEADING.match(line) or TABLE_ROW.match(line):
             flush()
+            # Only real headings count, not examples inside fenced blocks.
+            if line.startswith("### "):
+                categories.append(len(out))
             out.append(line)
             continue
 
@@ -131,7 +166,32 @@ def reflow(text: str) -> str:
             buf = f"{buf} {line.strip()}"
 
     flush()
-    return "\n".join(out)
+    body = "\n".join(out)
+    if tag is None or len(body) <= BODY_BUDGET:
+        return body
+
+    # Keep every other category intact, including any new ones. Replace
+    # at most one section, never a prefix of a bullet or a list.
+    categories.append(len(out))
+    candidates = []
+    for start, end in zip(categories, categories[1:]):
+        if out[start].rstrip() in {"### Fixed", "### Documentation"}:
+            size = sum(len(out[i]) + 1 for i in range(start + 1, end))
+            candidates.append((size, start, end))
+    if candidates:
+        _, start, end = max(candidates)
+        name = out[start][4:].strip()
+        url = f"https://github.com/lance0/rustbgpd/blob/{tag}/CHANGELOG.md#{name.lower()}"
+        link = f"[Read the full {name} section in the {tag} changelog]({url})."
+        out[start + 1 : end] = ["", link, ""]
+        print(f"{tag}: {len(body):,} characters; linking to {name} at {url}", file=sys.stderr)
+        body = "\n".join(out)
+    if len(body) > BODY_BUDGET:
+        raise ValueError(
+            f"CHANGELOG.md: {tag} release body still has {len(body):,} characters "
+            f"(budget {BODY_BUDGET:,}); shorten the notes before tagging"
+        )
+    return body
 
 
 def _selftest() -> int:
@@ -161,9 +221,18 @@ def _selftest() -> int:
 
 
 def main() -> int:
-    if "--selftest" in sys.argv[1:]:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--version", help="extract this version (without v) from CHANGELOG.md")
+    args = parser.parse_args()
+    if args.selftest:
         return _selftest()
-    sys.stdout.write(reflow(sys.stdin.read()))
+    text = sys.stdin.read()
+    try:
+        sys.stdout.write(reflow(text) if args.version is None else release_body(text, args.version))
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 1
     return 0
 
 

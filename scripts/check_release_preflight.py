@@ -16,7 +16,7 @@ some of them only after the tag is pushed:
     and, on a release commit, must already have been assembled into the root
     `CHANGELOG.md` by `scripts/assemble-changelog.py`;
   - on a release commit, the root `CHANGELOG.md` section that `release.yml`
-    extracts for the workspace version.
+    extracts for the workspace version and the size of the rendered release body.
 
 The mode is `release` when the root `[Unreleased]` section is empty (it was
 rolled into a version section) and no fragment is pending, and `staging`
@@ -41,12 +41,16 @@ ASSEMBLER_SPEC = importlib.util.spec_from_file_location(
 )
 ASSEMBLER = importlib.util.module_from_spec(ASSEMBLER_SPEC)
 ASSEMBLER_SPEC.loader.exec_module(ASSEMBLER)
+NOTES_SPEC = importlib.util.spec_from_file_location(
+    "release_notes", Path(__file__).with_name("reflow-release-notes.py")
+)
+NOTES = importlib.util.module_from_spec(NOTES_SPEC)
+NOTES_SPEC.loader.exec_module(NOTES)
 # Staging prose for a not-yet-published version has used many phrasings
 # ("prepared in this checkout", "the source tree prepares", "the prepared
 # 0.22.0 release"); every one carries a form of "prepare", and released crate
 # READMEs use none.
 PREPARED_WORDING = re.compile(r"\bprepar\w*", re.IGNORECASE)
-SECTION = re.compile(r"(?m)^## \[[^\]\n]+\][^\n]*$")
 DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 EMBEDDING = "docs/reference/embedding.md"
 # A Cargo dependency line: `name = "1.2.3"` or `name = { version = "1.2.3", ... }`.
@@ -76,16 +80,6 @@ def read(root: Path, relative: str) -> str:
         raise PreflightError(f"cannot read {relative}: {error.strerror}") from error
 
 
-def section_body(changelog: str, name: str) -> str | None:
-    """Return the body under `## [name]`, as `release.yml` extracts it."""
-    heading = re.search(rf"(?m)^## \[{re.escape(name)}\][^\n]*$", changelog)
-    if heading is None:
-        return None
-    rest = changelog[heading.end() :]
-    following = SECTION.search(rest)
-    return rest if following is None else rest[: following.start()]
-
-
 def pending_fragments(root: Path) -> list[str]:
     """Return the file names under `changelog.d/` other than its README, unparsed."""
     directory = root / ASSEMBLER.FRAGMENT_DIR
@@ -95,7 +89,7 @@ def pending_fragments(root: Path) -> list[str]:
 
 
 def detect_mode(root: Path) -> str:
-    unreleased = (section_body(read(root, "CHANGELOG.md"), "Unreleased") or "").strip()
+    unreleased = (NOTES.section_body(read(root, "CHANGELOG.md"), "Unreleased") or "").strip()
     return "staging" if unreleased or pending_fragments(root) else "release"
 
 
@@ -237,14 +231,11 @@ def fragment_errors(root: Path, release: bool) -> list[str]:
 
 
 def root_changelog_errors(root: Path) -> list[str]:
-    version = workspace_version(root)
-    body = section_body(read(root, "CHANGELOG.md"), version)
-    if body is None:
-        return [
-            f"CHANGELOG.md has no `## [{version}]` heading (no leading `v`); "
-            "release.yml fails closed after the tag is pushed"
-        ]
-    return [] if body.strip() else [f"CHANGELOG.md section `## [{version}]` is empty"]
+    try:
+        NOTES.release_body(read(root, "CHANGELOG.md"), workspace_version(root))
+    except ValueError as error:
+        return [str(error)]
+    return []
 
 
 def heavy_commands(crates: dict[str, tuple[str, str]]) -> list[list[str]]:
