@@ -63,6 +63,15 @@ contents:
     file_info:
       mode: 0644
 
+  # Keep Debian/Ubuntu needrestart from restarting rustbgpd on package or
+  # library upgrades before the operator runs `rbgp prepare-restart`.
+  - src: packaging/needrestart.conf
+    dst: /etc/needrestart/conf.d/rustbgpd.conf
+    type: config|noreplace
+    packager: deb
+    file_info:
+      mode: 0644
+
   # Config skeleton: the minimal example rewritten to production paths.
   # config|noreplace: never overwrite an operator-edited file on
   # upgrade (dpkg keeps the local file; rpm writes .rpmnew).

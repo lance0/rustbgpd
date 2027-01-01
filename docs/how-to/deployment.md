@@ -510,8 +510,9 @@ awk -v file="$ARTIFACT" '$2 == file || $2 == "./" file { print }' \
   "checksums-${SUFFIX}.txt" | sha256sum -c -
 ```
 
-This detects a download that differs from the manifest published with the
-GitHub release; it does not independently authenticate GitHub. The committed
+Releases carry SHA-256 checksums and no signatures. The check detects a
+download that differs from the manifest published with the GitHub release; it
+does not independently authenticate GitHub. The committed
 `Cargo.lock` is the exact Rust dependency inventory for a tagged source tree.
 Release binaries and containers are provided under the repository's license
 terms and warranty disclaimers.
@@ -2443,6 +2444,18 @@ operator must therefore own the graceful stop and the verification that follows
 it. An upgrade over a running daemon leaves the old binary running, and the
 package says a restart is required; `rbgp health` reports the version of the
 running daemon, not the file on disk.
+
+Ubuntu's `needrestart` restarts services after an upgrade of their package or
+libraries, before you can run `rbgp prepare-restart`. Since the release after
+v0.90.4, the `.deb` therefore ships `/etc/needrestart/conf.d/rustbgpd.conf`,
+which exempts `rustbgpd.service` and `rustbgpd@*.service`. An upgrade from
+v0.90.4 installs that file in time. A tarball install does not have it; create
+it yourself:
+
+```perl
+$nrconf{override_rc}->{qr(^rustbgpd\.service$)} = 0;
+$nrconf{override_rc}->{qr(^rustbgpd@.+\.service$)} = 0;
+```
 
 Install or extract the new release first and keep the old daemon running. The
 new `rbgp` and regenerated client stubs work against the older daemon, but

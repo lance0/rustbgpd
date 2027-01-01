@@ -29,10 +29,12 @@ fail() {
 
 case "$old" in
     *.deb)
+        pkg_type=deb
         pkg_install() { dpkg -i "$1"; }
         pkg_remove() { dpkg --purge rustbgpd; }
         ;;
     *.rpm)
+        pkg_type=rpm
         pkg_install() { rpm -U --oldpackage "$1"; }
         pkg_remove() { rpm -e rustbgpd; }
         ;;
@@ -52,6 +54,15 @@ grep -q 'rustbgpd installed' <<<"$out" || fail "fresh install printed no install
 
 [ "$(stat -c '%a %U:%G' /etc/rustbgpd)" = "750 rustbgpd:rustbgpd" ] \
     || fail "/etc/rustbgpd permissions after install: $(stat -c '%a %U:%G' /etc/rustbgpd)"
+if [ "$pkg_type" = "deb" ]; then
+    [ -f /etc/needrestart/conf.d/rustbgpd.conf ] \
+        || fail "/etc/needrestart/conf.d/rustbgpd.conf missing after install"
+    [ "$(stat -c '%a' /etc/needrestart/conf.d/rustbgpd.conf)" = "644" ] \
+        || fail "/etc/needrestart/conf.d/rustbgpd.conf permissions: $(stat -c '%a' /etc/needrestart/conf.d/rustbgpd.conf)"
+else
+    [ ! -e /etc/needrestart/conf.d/rustbgpd.conf ] \
+        || fail "RPM installed /etc/needrestart/conf.d/rustbgpd.conf"
+fi
 
 # Debug lines give the priority check a level that journald would otherwise
 # store at the default PRIORITY=6.
@@ -126,6 +137,8 @@ for link in "$wants/rustbgpd.service" "$wants/rustbgpd@lifecycle.service"; do
     fi
 done
 [ ! -e /usr/bin/rustbgpd ] || fail "/usr/bin/rustbgpd left behind"
+[ ! -e /etc/needrestart/conf.d/rustbgpd.conf ] \
+    || fail "/etc/needrestart/conf.d/rustbgpd.conf left behind after removal"
 for dir in /usr/share/rustbgpd /usr/share/doc/rustbgpd; do
     [ ! -e "$dir" ] || fail "$dir left behind after removal"
 done

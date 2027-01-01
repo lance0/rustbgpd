@@ -81,6 +81,7 @@ SYSTEMD_CONTAINER_UNIT = "examples/systemd/rustbgpd-container.service"
 COMPOSE_FILE = "examples/docker-compose/docker-compose.yml"
 LICENSE_MAP = "LICENSES.md"
 INSTALLER = "packaging/install.sh"
+NEEDRESTART_CONF = "packaging/needrestart.conf"
 SYSTEMD_DIRECTIVES = {
     ("Unit", "StartLimitIntervalSec"): "10min",
     ("Unit", "StartLimitBurst"): "5",
@@ -712,6 +713,19 @@ def check(root: Path) -> list[str]:
         require_patterns(errors, "tarball active assertions", assertion, tar_checks)
 
         nfpm = read("packaging/nfpm.yaml")
+        needrestart_conf = read(NEEDRESTART_CONF)
+        if re.search(r"(?m)^\s*\$nrconf\{override_rc\}\s*=", needrestart_conf):
+            errors.append(
+                "needrestart config must add entries to $nrconf{override_rc} without replacing the hash"
+            )
+        for pattern in (
+            r"^\$nrconf\{override_rc\}->\{qr\(\^rustbgpd\\\.service\$\)\}\s*=\s*0;$",
+            r"^\$nrconf\{override_rc\}->\{qr\(\^rustbgpd@\.\+\\\.service\$\)\}\s*=\s*0;$",
+        ):
+            if not re.search(pattern, needrestart_conf, re.MULTILINE):
+                errors.append(
+                    f"needrestart config missing unit exemption matching {pattern!r}"
+                )
         # The maintainer scripts and the lifecycle check that exercises them
         # are workflow inputs, so a change to any of them reruns the check.
         for kind in PACKAGE_SCRIPTS:
@@ -779,6 +793,18 @@ def check(root: Path) -> list[str]:
         ):
             errors.append(
                 "native config directory: /etc/rustbgpd must be packaged as type dir 0750 rustbgpd:rustbgpd"
+            )
+        if not re.search(
+            r"(?m)^  - src: packaging/needrestart\.conf\n"
+            r"    dst: /etc/needrestart/conf\.d/rustbgpd\.conf\n"
+            r"    type: config\|noreplace\n"
+            r"    packager: deb\n"
+            r"    file_info:\n"
+            r"      mode: 0644$",
+            nfpm,
+        ):
+            errors.append(
+                "native needrestart config: /etc/needrestart/conf.d/rustbgpd.conf must be packaged deb-only as config|noreplace 0644"
             )
         declared_directories = set(
             re.findall(r"(?m)^  - dst: (/\S+)\n    type: dir$", nfpm)
@@ -853,6 +879,11 @@ def check(root: Path) -> list[str]:
                 r'^template_errors = \[\]$',
                 r'^check_systemd_template\(template_errors, Path\(sys\.argv\[2\]\)\.read_text\(\), packaged=True\)$',
                 r'^if template_errors: raise SystemExit\("; "\.join\(template_errors\)\)$',
+                exact('test -s extracted/deb/etc/needrestart/conf.d/rustbgpd.conf || { echo "missing or empty: extracted/deb/etc/needrestart/conf.d/rustbgpd.conf" >&2; exit 1; }'),
+                exact("cmp packaging/needrestart.conf extracted/deb/etc/needrestart/conf.d/rustbgpd.conf"),
+                exact('test "$(stat -c \'%a\' extracted/deb/etc/needrestart/conf.d/rustbgpd.conf)" = "644" || { echo "unexpected mode on extracted/deb/etc/needrestart/conf.d/rustbgpd.conf" >&2; exit 1; }'),
+                exact("""dpkg-deb -I "$deb" conffiles | grep -qxF '/etc/needrestart/conf.d/rustbgpd.conf'"""),
+                exact('test ! -e extracted/rpm/etc/needrestart/conf.d/rustbgpd.conf || { echo "RPM must not ship /etc/needrestart/conf.d/rustbgpd.conf" >&2; exit 1; }'),
             ),
         )
         if "--to-stdout" in native:

@@ -26,7 +26,10 @@ manifest on a tagged release. It does not backfill existing images: `:0.68.0`
 and `:0.68` remain amd64-only. `:latest` follows the newest non-prerelease
 release and inherits that release's platform set. Broader daemon support,
 interoperability, and privileged CI remain Linux x86_64; release packages and
-tarballs use their documented cross-build path where applicable. Pure,
+tarballs use their documented cross-build path where applicable. On Linux
+aarch64, package install and upgrade, route-server and EVPN reflection
+sessions, BFD, Graceful Restart and kernel routes were checked under emulation
+with 4 KB and 64 KB pages. That says nothing about performance or endurance. Pure,
 kernel-independent crates and transport or socket abstractions with non-Linux
 fallbacks may remain portable and testable; that does not expand daemon
 platform support.
