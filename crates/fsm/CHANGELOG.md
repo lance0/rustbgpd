@@ -15,6 +15,9 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 - If an OPEN repeats the Long-Lived Graceful Restart capability,
   `validate_open` uses the last instance, as it does for Graceful Restart.
   Before, it used the first one.
+- Added `LocalAsnMode`, `PeerConfig::global_asn` and
+  `PeerConfig::local_asn_mode` for sessions whose local ASN differs from the
+  speaker's global ASN. The defaults keep the previous behavior.
 
 ## 0.17.0 - 2026-12-20
 

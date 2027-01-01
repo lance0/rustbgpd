@@ -125,9 +125,6 @@ fn raw_path_attribute(mut attrs: &[u8], type_code: u8) -> Option<&[u8]> {
     None
 }
 
-/// First ASN of the two-octet `AS_PATH` as received, before `AS4_PATH` is
-/// merged in. `None` if it is empty or does not start with an `AS_SEQUENCE`
-/// that has members.
 /// Prepend `local_asn` to `AS_PATH` inside `route_attrs` for
 /// `local_asn_mode = "prepend-both"`, returning the original wire `AS_PATH`
 /// (if present) so RPKI/ASPA validation and `Route.received_as_path` retain
@@ -158,6 +155,9 @@ fn prepend_local_asn_to_route_attrs(
     None
 }
 
+/// First ASN of the two-octet `AS_PATH` as received, before `AS4_PATH` is
+/// merged in. `None` if it is empty or does not start with an `AS_SEQUENCE`
+/// that has members.
 fn raw_as_path_first_as_2byte(raw_attrs: &[u8]) -> Option<u32> {
     use rustbgpd_wire::constants::{as_path_segment, attr_flags, attr_type};
     let attr = raw_path_attribute(raw_attrs, attr_type::AS_PATH)?;
