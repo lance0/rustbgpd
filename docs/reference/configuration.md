@@ -8616,7 +8616,10 @@ link. Held links are released:
   does not run it, and grants the daemon only `CAP_NET_BIND_SERVICE`, not the
   `CAP_NET_ADMIN` that changing link state needs. If you use core isolation in a
   container, or under a supervisor without a stop hook (runit, OpenRC without
-  `stop_post`), run the command yourself after the daemon exits;
+  `stop_post`), run the command yourself after the daemon exits. The shipped
+  OpenRC service runs it on `stop`, but OpenRC calls no hook when the
+  supervisor gives up after repeated crashes: run `rc-service rustbgpd release`
+  then;
 - at the next start, which adopts matching entries into the startup hold and
   raises entries whose binding is gone or whose table is disabled.
 

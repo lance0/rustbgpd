@@ -426,7 +426,8 @@ An OpenRC service script is shipped in every release archive at
 or `rc_ulimit` in `/etc/conf.d/rustbgpd`), validates the configuration in
 `checkconfig` and before `start` and `reload` (so a broken file leaves a
 running daemon untouched), bounds crash respawns, and runs
-`--release-core-isolation` on stop:
+`--release-core-isolation` on stop. These commands run with the daemon's user
+and capabilities:
 
 ```sh
 install -m 0755 share/openrc/rustbgpd /etc/init.d/rustbgpd
@@ -435,6 +436,22 @@ rc-service rustbgpd checkconfig
 rc-update add rustbgpd default
 rc-service rustbgpd start
 rbgp doctor
+```
+
+The daemon's log goes to syslog with the tag `rustbgpd` (`/var/log/messages`
+with the BusyBox `syslogd` of Alpine, which keeps two files of 200 KB unless
+`SYSLOGD_OPTS` in `/etc/conf.d/syslog` says otherwise). Syslog must run. To
+write to a file instead, create a directory that the service user can write
+to, set `output_log` and `error_log` in `/etc/conf.d/rustbgpd`, and rotate the
+files yourself.
+
+After five crashes within ten minutes `supervise-daemon` gives up, and
+`rc-status` shows the service as stopped. OpenRC runs no stop hook then. If
+`[evpn_core_isolation]` is enabled, links toward the hosts can still be held
+down. Start the service again, or release them with:
+
+```sh
+rc-service rustbgpd release
 ```
 
 #### What was tested
