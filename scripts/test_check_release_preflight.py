@@ -280,10 +280,15 @@ class ReleasePreflightTests(unittest.TestCase):
             self.assertEqual(result.stdout, body)
 
     def test_release_section_links_point_to_the_changelog(self):
-        changelog = "## [1.2.3]\n### Upgrade notes\n- See\n  [a](#a).\n```\n[b](#b)\n```\n"
+        changelog = (
+            "## [1.2.3]\n### Upgrade notes\n| [t](#t) |\n- See\n  [a](#a), `[c](#c)` and ``x\n"
+            "  [d](#d)``, then\n  [e](#e).\n```\n[b](#b)\n```\n"
+        )
+        url = "https://github.com/lance0/rustbgpd/blob/v1.2.3/CHANGELOG.md"
         self.assertEqual(
             self.render(changelog).stdout,
-            "### Upgrade notes\n- See [a](CHANGELOG.md#a).\n```\n[b](#b)\n```\n",
+            f"### Upgrade notes\n| [t]({url}#t) |\n- See [a]({url}#a), `[c](#c)` and "
+            f"``x [d](#d)``, then [e]({url}#e).\n```\n[b](#b)\n```\n",
         )
 
     def test_release_links_only_the_longer_category_at_the_candidate_tag(self):

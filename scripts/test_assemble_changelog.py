@@ -142,6 +142,18 @@ class AssembleChangelogTests(unittest.TestCase):
         )
         self.assertEqual((root / "CHANGELOG.md").read_text(), expected)
 
+    def test_pointer_to_a_pending_fragment_gives_way_to_its_text(self):
+        pointer = "The table is in [the fragment](changelog.d/upgrade-0.md)\nuntil the release.\n\n"
+        kept = "- A bullet may name [a fragment](changelog.d/upgrade-0.md).\n"
+        changelog = CHANGELOG.replace(
+            "### Added\n\n- Existing", f"### Upgrade notes\n\n{pointer}### Added\n\n{kept}- Existing", 1
+        )
+        table = "| Role |\n|---|\n| Every router |\n\n- Check it.\n"
+        root = self.tree(changelog, **{"upgrade-0.md": f"### Upgrade notes\n\n{table}"})
+        assemble.run(root, check=False)
+        text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn(f"## [Unreleased]\n\n### Upgrade notes\n\n{table}\n### Added\n\n{kept}", text)
+
     def test_heading_fragment_gets_a_blank_line_after_a_bullet_fragment(self):
         root = self.tree(**{
             "upgrade-a.md": "### Upgrade notes\n\n- Bullet note.\n",

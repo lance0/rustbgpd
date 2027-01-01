@@ -58,6 +58,11 @@ BLOCKQUOTE = re.compile(r"^\s*((?:>\s?)+)")
 # sent to GitHub, not UTF-8 bytes, JSON escapes or hard-wrapped input.
 BODY_BUDGET = 120_000
 SECTION = re.compile(r"^## \[([^\]\n]+)\]")
+# A link to a heading of the section, or an inline code span, whose literal
+# text is kept (the spans of `assemble-changelog.py`).
+ANCHOR_LINK = re.compile(
+    r"(?<!\\)(?:\\\\)*(?<!`)(?P<tick>`+)(?!`).*?(?<!`)(?P=tick)(?!`)|\]\(#"
+)
 
 
 def markdown_lines(lines: Iterable[str]) -> Iterator[tuple[str, bool]]:
@@ -107,11 +112,24 @@ def reflow(text: str, *, tag: str | None = None) -> str:
     categories: list[int] = []
     buf: str | None = None  # current logical (joined) line being built
     buf_quote_depth = 0  # blockquote nesting depth of `buf` (0 = not a quote)
+    changelog_url = f"https://github.com/lance0/rustbgpd/blob/{tag}/CHANGELOG.md"
+
+    def tagged(line: str) -> str:
+        """Point links to a heading at the tagged changelog.
+
+        GitHub gives the headings of a release body no anchors. Takes a joined
+        line, since a code span can continue over a hard wrap.
+        """
+        if tag is None:
+            return line
+        return ANCHOR_LINK.sub(
+            lambda m: m.group() if m.group("tick") else f"]({changelog_url}#", line
+        )
 
     def flush() -> None:
         nonlocal buf, buf_quote_depth
         if buf is not None:
-            out.append(buf)
+            out.append(tagged(buf))
             buf = None
         buf_quote_depth = 0
 
@@ -120,9 +138,6 @@ def reflow(text: str, *, tag: str | None = None) -> str:
             flush()
             out.append(line)
             continue
-        if tag is not None:
-            # GitHub gives the headings of a release body no anchors.
-            line = line.replace("](#", "](CHANGELOG.md#")
 
         if line.strip() == "":
             flush()
@@ -134,7 +149,7 @@ def reflow(text: str, *, tag: str | None = None) -> str:
             # Only real headings count, not examples inside fenced blocks.
             if line.startswith("### "):
                 categories.append(len(out))
-            out.append(line)
+            out.append(tagged(line))
             continue
 
         quote = BLOCKQUOTE.match(line)
@@ -185,7 +200,7 @@ def reflow(text: str, *, tag: str | None = None) -> str:
     if candidates:
         _, start, end = max(candidates)
         name = out[start][4:].strip()
-        url = f"https://github.com/lance0/rustbgpd/blob/{tag}/CHANGELOG.md#{name.lower()}"
+        url = f"{changelog_url}#{name.lower()}"
         link = f"[Read the full {name} section in the {tag} changelog]({url})."
         out[start + 1 : end] = ["", link, ""]
         print(f"{tag}: {len(body):,} characters; linking to {name} at {url}", file=sys.stderr)
