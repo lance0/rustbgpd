@@ -522,6 +522,7 @@ impl Harness {
                     return;
                 };
                 let families = [Fam::V4, Fam::V6, Fam::Vpn].map(Fam::afi_safi).to_vec();
+                self.fresh_until = Some(tokio::time::Instant::now() + Duration::from_secs(1));
                 self.send(RibUpdate::PeerGracefulRestart {
                     peer: id(source),
                     session_id: session.session_id,

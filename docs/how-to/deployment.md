@@ -2789,6 +2789,7 @@ once on VPN, labeled and BGP-LS route listings.
    sudo -u rustbgpd rbgp evpn vrfs
    bridge fdb show dev vxlan100
    bridge fdb show dev vni5000
+   ip nexthop show
    ip -d neigh show dev vni5000
    ```
 
@@ -2800,7 +2801,10 @@ once on VPN, labeled and BGP-LS route listings.
    traffic in both directions. For each EVPN VXLAN device, compare the
    `extern_learn` rows with those from before the stop: every remote MAC with
    its `dst` VTEP, and on an L2VNI [one zero-MAC flood row](evpn-vtep-troubleshooting.md#bum-traffic-does-not-reach-a-remote-vtep)
-   for each remote VTEP.
+   for each remote VTEP. A MAC behind a multi-homed segment can have
+   `nhid <group-id>` instead of `dst`. For those rows, find the group in
+   `ip nexthop show` and compare the `via` addresses of its members, not the
+   IDs; see [multi-homed MACs](evpn-vtep-troubleshooting.md#multi-homed-mac-not-load-sharing-across-alias-vteps).
 
 ### Rollback
 

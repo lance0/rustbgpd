@@ -832,7 +832,10 @@ impl Harness {
         }
         self.sync().await;
         self.sync().await;
-        let reloading = self.reload.is_some();
+        // Without the stop, a reload or the end of a restart time would still
+        // change the tables.
+        let now = tokio::time::Instant::now();
+        let changing = self.reload.is_some() || self.fresh_until.is_some_and(|until| now < until);
         let mut rng = Rng(self.next_session ^ (self.txn << 8));
         let unread: Vec<usize> = (0..CLIENTS)
             .map(|client| self.sessions[client].as_ref().map_or(0, |s| s.rx.len()))
@@ -874,12 +877,12 @@ impl Harness {
                 queued(&self.sessions)
             ));
         }
-        self.read_to_the_end(&unread, reloading)
+        self.read_to_the_end(&unread, changing)
     }
 
     /// Every client reads what was queued for it. `unread` envelopes of each
     /// are older than the stop.
-    fn read_to_the_end(&mut self, unread: &[usize], reloading: bool) -> Result<(), String> {
+    fn read_to_the_end(&mut self, unread: &[usize], changing: bool) -> Result<(), String> {
         let wanted = WANTED.take();
         for client in 0..CLIENTS {
             let (Some(session), Some(wanted)) = (&mut self.sessions[client], &wanted[client])
@@ -887,7 +890,7 @@ impl Harness {
                 continue;
             };
             // Without the stop these would still have changed the table.
-            let changing = reloading || self.attached[client] && self.config.settle_ms > 0;
+            let changing = changing || self.attached[client] && self.config.settle_ms > 0;
             let limits = [self.limits[client], self.limits6[client]];
             let asks: [bool; 2] =
                 std::array::from_fn(|at| session.watch.closed[at] || session.watch.deferred[at]);

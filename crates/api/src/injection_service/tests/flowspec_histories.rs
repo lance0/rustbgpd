@@ -932,26 +932,17 @@ impl World {
         })
         .await;
         let rows = rows.await.unwrap().routes;
-        let count = rows.len();
-        let held: BTreeMap<_, _> = rows
-            .iter()
-            .map(|row| {
-                let key = row.route.selection_key();
-                let owner = row.injection.as_ref().map(|tag| tag.owner.to_string());
-                let payload = Payload::of(&row.route.attributes);
-                ((key.family().into(), nlri(&key)), (payload, owner))
-            })
-            .collect();
-        let expected: BTreeMap<_, _> = self
-            .local
-            .iter()
-            .map(|(id, (payload, leased))| {
-                let owner = leased.then(|| OWNER.to_string());
-                (self.keys[id].clone(), (payload.clone(), owner))
-            })
-            .collect();
-        assert_eq!(held, expected, "local rules");
-        assert_eq!(count, expected.len(), "a local rule is listed twice");
+        let listed = rows.iter().map(|row| {
+            let key = row.route.selection_key();
+            let owner = row.injection.as_ref().map(|tag| tag.owner.to_string());
+            let payload = Payload::of(&row.route.attributes);
+            ((key.family().into(), nlri(&key)), (payload, owner))
+        });
+        let expected = self.local.iter().map(|(id, (payload, leased))| {
+            let owner = leased.then(|| OWNER.to_string());
+            (self.keys[id].clone(), (payload.clone(), owner))
+        });
+        same_rules(listed.collect(), &expected.collect()).unwrap();
     }
 
     /// The disposition of one local rule toward every router.
@@ -1326,6 +1317,27 @@ impl World {
     }
 }
 
+/// Family and NLRI of a rule.
+type RuleKey = (Family, Vec<u8>);
+/// Payload and owner of a local rule.
+type RuleState = (Payload, Option<String>);
+
+/// Whether `listed` names every expected rule once, and nothing else.
+fn same_rules(
+    listed: Vec<(RuleKey, RuleState)>,
+    expected: &BTreeMap<RuleKey, RuleState>,
+) -> Result<(), String> {
+    let count = listed.len();
+    let held: BTreeMap<_, _> = listed.into_iter().collect();
+    if held != *expected {
+        return Err(format!("local rules {held:?}, expected {expected:?}"));
+    }
+    if count != held.len() {
+        return Err(format!("a local rule is listed twice: {held:?}"));
+    }
+    Ok(())
+}
+
 fn random_communities(rng: &mut Rng) -> Vec<u32> {
     match rng.below(8) {
         0 | 1 => vec![MARK],
@@ -1366,6 +1378,31 @@ async fn history(seed: u64) -> usize {
     }
     world.settle(&mut rng).await;
     world.compared
+}
+
+#[test]
+fn a_wrong_list_of_local_rules_is_found() {
+    let rule = |nlri: u8, community, owner: Option<&str>| {
+        let payload = Payload::of(&[PathAttribute::Communities(vec![community])]);
+        let key = (family_of(unicast_prefixes()[0]), vec![nlri]);
+        (key, (payload, owner.map(str::to_string)))
+    };
+    let (leased, plain) = (rule(1, 7, Some(OWNER)), rule(2, 7, None));
+    let expected = BTreeMap::from([leased.clone(), plain.clone()]);
+    let check = |second: &[(RuleKey, RuleState)]| {
+        let listed = [std::slice::from_ref(&leased), second].concat();
+        same_rules(listed, &expected)
+    };
+    assert_eq!(check(std::slice::from_ref(&plain)), Ok(()));
+    for (wrong, second) in [
+        ("missing", vec![]),
+        ("twice", vec![plain.clone(), plain.clone()]),
+        ("unknown", vec![plain.clone(), rule(3, 7, None)]),
+        ("payload", vec![rule(2, 8, None)]),
+        ("owner", vec![rule(2, 7, Some(OWNER))]),
+    ] {
+        assert!(check(&second).is_err(), "{wrong}");
+    }
 }
 
 /// A lease that comes near its end while the model waits for the end of a
