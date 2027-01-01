@@ -26,6 +26,8 @@ Pending == "Pending"
 PollSent == "Sent"
 Superseded == "Superseded"
 InFlight(s) == s.poll \in {PollSent, Superseded}
+\* Two seconds. A tick is half a second in these runs.
+PollWait == 2 * Slow
 \* The recipe reads the printed names to show that every action is reached.
 ASSUME TLCSet(1, {})
 Seen(name) == IF name \in TLCGet(1) THEN TRUE
@@ -41,11 +43,14 @@ Less(t) == IF t \in {0, Off} THEN t ELSE t - 1
 \* transmit interval last armed. After a shutdown, `det` ends the AdminDown
 \* packets instead. `ldes` and `lrmin` are what the last packet sent went by.
 \* Superseded is a sent Poll with a further change waiting. After its Final,
-\* gap blocks a new sequence until an F-clear packet. `ago` counts ticks since
+\* gap waits for an F-clear packet. `wait` counts down from each Poll send.
+\* `seq` alternates on new Polls only. It and the echoed packet ID are ghost
+\* state, never consulted by the protocol. `ago` counts ticks since
 \* the last successful send, capped at Slow, and anchors a changed interval.
 Fresh(n) == [
     disc |-> n, st |-> "Down", rdisc |-> 0, rmin |-> 1, rdes |-> 0, rst |-> "Down", radmin |-> FALSE,
     des |-> Fast, rx |-> Fast, udes |-> Fast, urx |-> Fast, poll |-> Idle, gap |-> FALSE,
+    seq |-> FALSE, wait |-> 0,
     tx |-> Slow, cur |-> Slow, det |-> Off, ldes |-> 0, lrmin |-> 0, ago |-> 0]
 
 Floor(s, interval) == IF s.st = "Up" \/ ~Rule("floor") THEN interval ELSE Max(interval, Slow)
@@ -64,7 +69,7 @@ InUse(s) == [s EXCEPT !.udes = s.des, !.urx = s.rx]
 
 Packet(s, poll, final) == [
     st |-> s.st, my |-> s.disc, yd |-> s.rdisc, des |-> Floor(s, s.des), rx |-> s.rx,
-    p |-> poll, f |-> final, old |-> FALSE]
+    p |-> poll, f |-> final, id |-> poll /\ s.seq, old |-> FALSE]
 Sent(s) == [s EXCEPT !.ldes = Floor(s, s.des), !.lrmin = s.rmin, !.ago = 0]
 Change(was, now) == [was |-> was.st, now |-> now.st, admin |-> now.radmin]
 
@@ -119,16 +124,22 @@ OnPacket(e, s, p) ==
                     IF ~Demanding(e, next) THEN DetectTime(next)
                     ELSE IF ~Demanding(e, s) \/ answered THEN Off ELSE @]
         tx == UpdateTx(e, s, armed, p.p /\ Rule("answer-poll"))
-    IN [s |-> tx.s, send |-> tx.send,
+    IN [s |-> tx.s, send |-> IF p.p /\ Rule("answer-poll") THEN [tx.send EXCEPT ![1].id = p.id]
+                             ELSE tx.send,
         evs |-> IF tx.s.st # s.st \/ (tx.s.radmin # s.radmin /\ Rule("report-cause"))
                 THEN <<Change(s, tx.s)>> ELSE <<>>]
 
 OnTransmit(e, s) ==
     LET again == [s EXCEPT !.tx = s.cur]
         advanced == IF s.poll = Pending /\ (~s.gap \/ ~Rule("separate-polls"))
-                    THEN [again EXCEPT !.poll = PollSent] ELSE again
+                    /\ (s.wait = 0 \/ ~Rule("poll-wait"))
+                    \* Arbitrarily late replies have no matching guarantee.
+                    \* Do not multiply that run's states by unused IDs.
+                    THEN [again EXCEPT !.poll = PollSent, !.seq = "late" \notin Faults /\ ~@]
+                    ELSE again
         polling == Demanding(e, s) /\ InFlight(advanced) /\ s.det = Off
-        sent == Sent([advanced EXCEPT !.det = IF polling THEN Mult * s.cur ELSE @])
+        sent == Sent([advanced EXCEPT !.det = IF polling THEN Mult * s.cur ELSE @,
+                              !.wait = IF InFlight(advanced) THEN PollWait ELSE @])
     IN CASE s.st = "AdminDown" ->
               [s |-> [again EXCEPT !.ago = 0],
                evs |-> <<>>, send |-> <<Packet(again, FALSE, FALSE)>>]
@@ -251,7 +262,7 @@ Timeout(e) ==
     /\ UNCHANGED <<late, left>>
 Tick ==
     /\ \A e \in Ends : end[e].tx # 0 /\ end[e].det # 0 /\ ~Waiting(e)
-    /\ end' = [e \in Ends |-> [end[e] EXCEPT !.tx = Less(@), !.det = Less(@),
+    /\ end' = [e \in Ends |-> [end[e] EXCEPT !.tx = Less(@), !.det = Less(@), !.wait = Less(@),
         !.ago = IF end[e].ldes = 0 THEN @ ELSE IF @ >= Slow THEN Slow ELSE @ + 1]]
     /\ chan' = [e \in Ends |-> [i \in 1..Len(chan[e]) |-> [chan[e][i] EXCEPT !.old = TRUE]]]
     /\ g' = [g EXCEPT !.heard = [e \in Ends |->
@@ -403,6 +414,31 @@ SlowUnlessUp == \A e \in Ends :
     /\ \A i \in 1..Len(chan[e]) : chan[e][i].st # "Up" => chan[e][i].des >= Slow
 \* A Final closes only the old sequence. A new one cannot yet be on the wire.
 PollSeparated == \A e \in Ends : end[e].gap => ~InFlight(end[e])
+\* Check before delivery, independently of the gap flag. Only packets
+\* accepted in a sent sequence can complete it.
+Matches(s, p) == (Accept(s, p) /\ p.f /\ InFlight(s)) => p.id = s.seq
+PollReplyMatches == \A e \in Ends : chan[e] # <<>> => Matches(end[e], Head(chan[e]))
+
+\* The ordinary channel drains each direction in one tick. Also exercise
+\* a longer round trip: two slow Polls one second apart, the first Final,
+\* a periodic Init, our lost periodic send and then the second old Final.
+RecoveryInit ==
+    LET down == [Fresh(1) EXCEPT !.poll = Pending]
+        one == OnTransmit("a", down)
+        two == OnTransmit("a", [one.s EXCEPT !.wait = @ - Slow])
+        first == OnPacket("b", [Fresh(2) EXCEPT !.rx = Slow, !.urx = Slow], one.send[1])
+        clear == OnTransmit("b", first.s)
+        second == OnPacket("b", clear.s, two.send[1])
+        up == OnPacket("a", two.s, first.send[1])
+        ready == OnPacket("a", up.s, clear.send[1])
+        due == [ready.s EXCEPT !.tx = 0, !.wait = @ - Slow]
+    IN /\ up.s.st = "Up" /\ ~due.gap /\ due.poll = Pending
+       /\ end = [e \in Ends |-> IF e = "a" THEN due ELSE second.s]
+       /\ chan = [e \in Ends |-> IF e = "a" THEN second.send ELSE <<>>]
+       /\ late = <<>> /\ out = Quiet /\ left = 0
+       /\ g = [G0 EXCEPT !.cut["b"] = TRUE]
+RecoveryNext == Transmit("a") \/ Deliver("a")
+
 \* Each crossing of Up that changes the advertised rate owes a fresh Poll.
 PollOnRateChange == \A e \in Ends :
     /\ (Reported(e) /\ end[e].st # "AdminDown" /\ end[e].des < Slow

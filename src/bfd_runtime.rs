@@ -1140,6 +1140,7 @@ mod linux {
         /// and rejects packets that arrive through the other mode's socket.
         multihop: bool,
         last_tx: Option<Instant>,
+        last_poll: Option<Instant>,
         /// Our local discriminator for this session (RFC 5880 §6.8.1) — held so
         /// it can be released back to the allocator and removed from the
         /// `by_discriminator` demux index when the session is torn down.
@@ -1558,6 +1559,7 @@ mod linux {
                 strict: params.strict,
                 multihop: params.multihop,
                 last_tx: None,
+                last_poll: None,
                 local_discriminator: discr,
                 last_diagnostic: Diagnostic::None,
                 tx_interval_us: None,
@@ -1869,7 +1871,11 @@ mod linux {
                         }
                         let before = entry.session.state();
                         let event = match kind {
-                            TimerKind::Tx => Event::TxTimerExpires,
+                            TimerKind::Tx => Event::TxTimerExpires {
+                                since_last_poll: entry
+                                    .last_poll
+                                    .map(|sent| now.duration_since(sent)),
+                            },
                             TimerKind::Detect => Event::DetectTimerExpires,
                         };
                         let actions = entry.session.handle(event);
@@ -2117,10 +2123,11 @@ mod linux {
                     .sessions
                     .get_mut(&peer)
                     .expect("sending for a live session");
+                entry.last_tx = Some(Instant::now());
                 if pkt.poll {
+                    entry.last_poll = entry.last_tx;
                     entry.session.poll_sent();
                 }
-                entry.last_tx = Some(Instant::now());
                 entry.last_tx_desired_min_tx_us = Some(pkt.desired_min_tx_interval);
                 entry.last_tx_remote_min_rx_us = Some(entry.session.remote_min_rx_interval_us());
             }
@@ -3667,6 +3674,52 @@ mod linux {
                 tokio::time::advance(Duration::from_millis(300)).await;
                 actor.fire_due_timers(&metrics, &status);
                 assert!(matches!(recv_packets(&receiver).as_slice(), [p] if p.poll));
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn new_poll_waits_from_the_last_successful_retransmit() {
+            use super::*;
+            for dropped in [false, true] {
+                let metrics = BgpMetrics::new();
+                let (status, _rx) = watch::channel(Vec::new());
+                let (mut actor, receiver) =
+                    actor_with_receiver("127.0.0.2", &metrics, &status).await;
+                let peer = "127.0.0.2".parse().unwrap();
+                let ours = actor.sessions[&peer].local_discriminator;
+                let packet = |state, final_bit| {
+                    let mut p = peer_packet(peer, ours, state, 1_000_000, 3);
+                    p.packet.required_min_rx_interval = 1_000_000;
+                    p.packet.final_bit = final_bit;
+                    p
+                };
+                actor.on_packet(packet(SessionState::Init, false), &metrics, &status);
+                tokio::time::advance(Duration::from_secs(1)).await;
+                actor.fire_due_timers(&metrics, &status);
+                assert!(matches!(recv_packets(&receiver).as_slice(), [p] if p.poll));
+                let saved = dropped.then(|| actor.tx_v4.take().unwrap());
+                tokio::time::advance(Duration::from_secs(1)).await;
+                actor.fire_due_timers(&metrics, &status);
+                if dropped {
+                    actor.tx_v4 = saved;
+                }
+                assert_eq!(recv_packets(&receiver).len(), usize::from(!dropped));
+
+                actor.on_packet(packet(SessionState::Down, true), &metrics, &status);
+                actor.on_packet(packet(SessionState::Down, false), &metrics, &status);
+                tokio::time::advance(Duration::from_secs(1)).await;
+                actor.fire_due_timers(&metrics, &status);
+                let next = recv_packets(&receiver);
+                assert!(
+                    matches!(next.as_slice(), [p] if p.poll == dropped),
+                    "{next:?}"
+                );
+                if !dropped {
+                    actor.on_packet(packet(SessionState::Down, true), &metrics, &status);
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    actor.fire_due_timers(&metrics, &status);
+                    assert!(matches!(recv_packets(&receiver).as_slice(), [p] if p.poll));
+                }
             }
         }
 

@@ -1,10 +1,10 @@
-reviewed: 2c051429a8a6a0b1
+reviewed: cd0c350899240400
 crates/bfd/src/session.rs Session::admits_zero_your_discriminator ef4e9d685dde8570
 crates/bfd/src/session.rs Session::administratively_down a5a982eee0903d9e
 crates/bfd/src/session.rs Session::on_packet 972da19b87634642
 crates/bfd/src/session.rs Session::update_tx 09b3546edf8edc88
 crates/bfd/src/session.rs Session::poll_sent 9cb408bb59558420
-crates/bfd/src/session.rs Session::on_tx_timer fc83613971561423
+crates/bfd/src/session.rs Session::on_tx_timer 78d82a82fe0005e9
 crates/bfd/src/session.rs Session::on_detect_timer 9a6e52876f6d1a5f
 crates/bfd/src/session.rs Session::apply_fsm 3bda6224955f49ab
 crates/bfd/src/session.rs Session::sync_tx_timer e0775e3a74a94727
@@ -15,6 +15,6 @@ crates/bfd/src/session.rs slow_or_fast 8c1e3154506d6858
 src/bfd_runtime.rs BfdStateChange::is_genuine_down 57efc750a8b0a8cc
 src/bfd_runtime.rs Actor::schedule_linger 8400b720d4dd7492
 src/bfd_runtime.rs Actor::admin_down_and_remove fb1535280eb90bc5
-src/bfd_runtime.rs Actor::fire_due_timers 195f9e2ec206f825
+src/bfd_runtime.rs Actor::fire_due_timers b1e2a92d4c70249c
 src/bfd_runtime.rs Actor::apply_actions 8627513da75c1e69
-src/bfd_runtime.rs Actor::send 43d06808e9eb5234
+src/bfd_runtime.rs Actor::send 609ee4331af1e356

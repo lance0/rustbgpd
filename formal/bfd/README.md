@@ -2,7 +2,7 @@
 
 Run `just check-bfd` from the repository root to check the [model](Bfd.tla) of two BFD ends on one path. It asks whether losses, timer changes, polls, restarts and shutdowns can take a working session down, leave a dead one up, or give the peer manager a wrong report. This is a local check, not a CI gate.
 
-Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 1 GiB heap and a 300-second timeout. The whole recipe takes about a minute on a machine with eight free cores.
+Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 1 GiB heap and a 300-second timeout.
 
 ## Where the rules come from
 
@@ -14,7 +14,7 @@ The rules for a session come from RFC 5880. The properties in the next section f
 | A nonzero Your Discriminator selects the session. Zero is valid only from an end that is Down or AdminDown. | §6.8.6 |
 | An end sends at the slower of its own interval and the one that the other end asks for. Zero asks for no packets. | §6.8.7 |
 | The detection time is the other end's multiplier times the slower of the two intervals in that direction. | §6.8.4 |
-| Crossing Up in either direction requires a Poll when the advertised Desired Min TX changes. If a Poll is in flight, finish it first. After its Final, wait for an accepted packet with F clear before starting another sequence. Detection timeout resets discovery. | §6.5, §6.8.3 |
+| Crossing Up in either direction requires a Poll when the advertised Desired Min TX changes. Finish the old Poll and wait for an accepted packet with F clear. Detection timeout resets discovery. In either case, wait two seconds from the last Poll send before starting a new sequence. | §6.5, §6.8.3 |
 | A Poll ends at a Final only after a periodic Poll has been sent for that interval; before that it stays pending. While Up, a slower transmit interval and a shorter detection time wait for the Final. Local administrative retirement sends `AdminDown` and no Poll. | §6.5, §6.8.3 |
 | A state or learned-discriminator change sends one extra Control packet, unless the peer asked for silence or a local Poll is pending or active. A received Poll always gets one immediate P-clear Final; it carries any pending change instead of adding another packet. | §§6.5, 6.8.7 |
 | A changed transmit interval counts from the last successful send, including a Final on the same input; extra packets do not move the periodic schedule. | §6.8.3 |
@@ -41,25 +41,27 @@ A packet takes less than one tick. It may be lost, repeated or, in one run, over
 | `SlowUnlessUp` | Unless it is Up, an end neither uses nor advertises an interval below one second. |
 | `PollOnRateChange` | Entering or leaving Up schedules a fresh Poll if the advertised interval changes. Local AdminDown retires the Poll. No packet is both a Poll and a Final. |
 | `PollSeparated` | No Poll is in flight while waiting for the F-clear packet after a Final. |
+| `PollReplyMatches` | Each Final that would complete a Poll answers that sequence. A model-only ID alternates on each new Poll and is echoed by its Final. |
 | `ShutdownIsNotFailure` | If the path works, the other end's shutdown is never reported as a failure, even if one packet is lost. |
 | `FailureOfUp` | A failure is reported only if the session was Up. |
 | `OneEvent` | Each change of the state, or of the shutdown as its cause, gives exactly one event with the old and the new state. Nothing else gives one. |
 
 The model ends at the event. What the peer manager does with it is not covered here.
 
-| Run | Events | Distinct states |
-|---|---|---|
-| `losses`: losses, dead directions, restarts, shutdowns and timer changes | 2 | 1,247,633 |
-| `timers`: timer changes and losses only | 3 | 547,835 |
-| `repeats`: repeated and forged packets, restarts and shutdowns between two rustbgpd ends | 2 | 1,489,261 |
-| `demand`: the other end uses Demand mode; no single losses | 2 | 856,218 |
-| `overtaken`: one packet arrives after any number of later ones; shutdowns between two rustbgpd ends | 2 | 4,466,959 |
-| `held`: the other end is passive and may hold the session down | 2 | 505,545 |
-| `settles`, `settles-held`: `Settles` for `losses` and `held` | 2 | as above |
+| Run | Events |
+|---|---|
+| `recovery`: an ordinary Init between two Finals and a lost periodic send | Fixed prefix, then both delivery orders |
+| `losses`: losses, dead directions, restarts, shutdowns and timer changes | 2 |
+| `timers`: timer changes and losses only | 3 |
+| `repeats`: repeated and forged packets, restarts and shutdowns between two rustbgpd ends | 2 |
+| `demand`: the other end uses Demand mode; no single losses | 2 |
+| `overtaken`: one packet arrives after any number of later ones; shutdowns between two rustbgpd ends | 2 |
+| `held`: the other end is passive and may hold the session down | 2 |
+| `settles`, `settles-held`: `Settles` for `losses` and `held` | 2 |
 
 There is no trace-length cutoff, and the recipe fails if any action is never taken. Two ticks stand for the one-second floor and for a slow interval, one tick for the configured interval. Each end counts ticks since its last successful send (capped at the slow interval) so a changed interval can be anchored there.
 
-`Superseded` means an older Poll is in flight and another change needs a Poll. With `gap` set, `Idle` and `Pending` correspond to `Answered` and `Deferred` in the session. Periodic packets still go out with P clear. Waiting for a packet with F clear needs no round-trip estimate in asynchronous mode.
+`Superseded` means an older Poll is in flight and another change needs a Poll. With `gap` set, `Idle` and `Pending` correspond to `Answered` and `Deferred` in the session. Periodic packets go out with P clear until both `gap` clears and `wait` reaches zero. Each successful Poll resets `wait` to four ticks. The fixed `recovery` trace uses the same send and receive steps but lets the round trip exceed one slow interval.
 
 The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `Settles`, so a parse error, a timeout or another violation fails the run.
 
@@ -68,6 +70,7 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | After a timeout the other end's requested interval goes back to its initial value | `Settles` |
 | Returning to the slow transmit rate starts a Poll | `PollOnRateChange` |
 | Wait for a packet with F clear after a Final before starting another Poll | `PollSeparated` |
+| Wait two seconds from the last Poll send, even after a packet with F clear | `PollReplyMatches` |
 | An event names the previous state, so a timeout in Init is not a failure of Up | `FailureOfUp` |
 | AdminDown repeats for a detection time | `ShutdownIsNotFailure` |
 | An end in Init or Up accepts a zero Your Discriminator only from the end that it knows | `NoFalseDown` |
@@ -102,7 +105,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 
 ## Left out
 
-- `NoFalseDown` and `SlowerWhenAllowed` when packets overtake each other. An overtaken Down or Init can take a session down or up, and an old packet can make the peer's view of the interval stale; the RFC gives the receiver no way to tell.
+- `NoFalseDown`, `SlowerWhenAllowed` and `PollReplyMatches` when packets can arrive arbitrarily late. An old Down or Init can change session state, an old interval can mislead the peer, and a Final delayed beyond two seconds can be mistaken for a new reply. The wire has no sequence ID.
 - Demand mode at our end. rustbgpd answers Polls but ignores the Demand bit: it keeps sending periodic packets where §6.8.6 tells it to stop. That costs packets and nothing else.
 - Jitter. The model sends as late as the interval allows. With a multiplier of 1 the RFC requires more jitter than rustbgpd applies, but the configuration accepts 2 or more.
 - An end that enables BFD again before its AdminDown has got through. The new session ends the old one's packets, so the other end may time out and report a failure.
