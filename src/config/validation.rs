@@ -3368,11 +3368,15 @@ fn validate_listen_addresses(config: &Config) -> Result<(), ConfigError> {
         }
     }
     for range in &config.dynamic_neighbors {
-        let address = range
-            .prefix
-            .split_once('/')
-            .and_then(|(address, _)| address.parse::<IpAddr>().ok());
-        if matches!(address, Some(IpAddr::V6(v6)) if is_ipv6_link_local_addr(&v6)) {
+        let parsed = range.prefix.split_once('/').and_then(|(address, len)| {
+            let addr = address.parse::<IpAddr>().ok()?;
+            let len = len.parse::<u8>().ok()?;
+            let max_len = if addr.is_ipv4() { 32 } else { 128 };
+            (len <= max_len).then(|| (addr, effective_prefix(addr, len)))
+        });
+        if let Some((_, (network, len))) = parsed
+            && is_ipv6_link_local_prefix(network, len)
+        {
             return Err(ConfigError::InvalidListenAddresses {
                 reason: format!(
                     "scoped IPv6 link-local dynamic range {} is not supported with explicit listen_addresses",
@@ -3380,7 +3384,7 @@ fn validate_listen_addresses(config: &Config) -> Result<(), ConfigError> {
                 ),
             });
         }
-        if let Some(address) = address
+        if let Some((address, _)) = parsed
             && ((address.is_ipv4() && !has_v4) || (address.is_ipv6() && !has_v6))
         {
             return Err(ConfigError::InvalidListenAddresses {

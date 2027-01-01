@@ -2640,6 +2640,52 @@ peer_group = "v6"
 }
 
 #[test]
+fn listen_addresses_dynamic_link_local_prefix_table() {
+    let cases = [
+        ("fe80::/0", true),
+        ("::/0", true),
+        ("fe80::/8", true),
+        ("fe80::/10", false),
+        ("fe80::/64", false),
+        ("febf::/16", false),
+    ];
+    for (prefix, expect_ok) in cases {
+        let toml = format!(
+            r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+listen_addresses = ["fd00:ff::1"]
+[global.telemetry]
+log_format = "json"
+[peer_groups.v6]
+[[dynamic_neighbors]]
+prefix = "{prefix}"
+peer_group = "v6"
+"#
+        );
+        let res = parse(&toml);
+        if expect_ok {
+            assert!(
+                res.is_ok(),
+                "dynamic prefix {prefix} with explicit listen_addresses should be accepted, got: {res:?}"
+            );
+        } else {
+            let err = res
+                .expect_err(&format!(
+                    "dynamic prefix {prefix} inside fe80::/10 with explicit listen_addresses must fail"
+                ))
+                .to_string();
+            assert!(
+                err.contains("link-local"),
+                "dynamic prefix {prefix} error should mention link-local, got: {err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn local_address_listen_addresses_reachability_policy() {
     // Dynamic range with local_address not in explicit listen_addresses is refused.
     let unreachable_dynamic = r#"
