@@ -992,6 +992,10 @@ async fn a_member_disabled_after_dynamic_accept_stays_disabled() {
 /// Unlike a plain static add, an add with a private catalog must not
 /// displace even a member whose accepting range has since gone away.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one daemon walks through every refused and accepted candidate"
+)]
 async fn new_neighbor_catalog_leaves_the_accepted_member_alone() {
     use RuntimeConfigTransactionStatus as Status;
     let mut before = range_config("permit-all");
