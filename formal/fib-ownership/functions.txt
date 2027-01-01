@@ -1,4 +1,4 @@
-reviewed: 2fad4284fb38ad57
+reviewed: 4ce441b4a9d42b88
 src/fib.rs resolve_in_flight cccd8b68a2a04932
 src/fib.rs FibKernelSnapshot::unsettled_keys 469d2bc96f7e6299
 src/fib.rs FibKernelSnapshot::update_key c6752e45a1d96170
@@ -7,7 +7,7 @@ src/fib.rs FibKernelSnapshot::delete_conflict 5ad8519972725c2a
 src/fib.rs compute_fib_diff ba07110625f9db02
 src/fib.rs plan_withdrawal e90b924076f58e7e
 src/fib.rs record_fib_success cefb704e240e3c05
-src/fib_runtime.rs load_owned_state fdfe0643ce2a1ca6
+src/fib_runtime.rs load_owned_state 48bb4f3b01f76808
 src/fib_runtime.rs keep_churn_op f8b3d5545e428e69
 src/fib_runtime.rs record_unconfirmed_apply 7273a6970b6a956f
 src/fib_runtime.rs apply_with_deadline ef5227bc0e1db1ae
@@ -31,8 +31,8 @@ src/blackhole.rs drain_shown c5044941a70c6e62
 src/blackhole/owned_state.rs OwnershipState::load c304061daacde3d7
 src/blackhole/owned_state.rs OwnershipState::flush a908303b910a2b5d
 src/fib_runtime/delta.rs Queue::after_pass df6d6c0550bd50d6
-src/fib_runtime/delta.rs Queue::apply 38619b543a9710dd
-src/fib_runtime/delta.rs project 87ac221bd3906134
+src/fib_runtime/delta.rs Queue::apply c4b3c36b9e2913c1
+src/fib_runtime/delta.rs project 3b53ac4ab6be5fce
 src/fib_runtime/continuity.rs Continuity::current d0530fd483c0f096
 src/fib_runtime/continuity.rs matches_echo c85e7b01514bbc67
 src/fib_runtime/delta_receipt.rs apply_loaded 801a725191892b22

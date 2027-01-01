@@ -2,12 +2,12 @@
 //! selected candidates for just those keys and use the regular FIB diff.
 use super::{
     Batch, FibRuntimeConfig, FibRuntimeEvent, FibRuntimeState, FibRuntimeStatus, FibStatusRows,
-    HeldRetry, RIB_QUERY_TIMEOUT, UnicastFib, UnresolvedHolds, apply_plan, delta_receipt,
-    matches_installed, max_install_paths, op_route, persist_owned_state, prefix_addr,
-    query_fib_exact, status_for_route, status_route_key,
+    FibStatusText, HeldRetry, RIB_QUERY_TIMEOUT, UnicastFib, UnresolvedHolds, apply_plan,
+    delta_receipt, installed_reason, matches_installed, max_install_paths, op_route,
+    persist_owned_state, prefix_addr, query_fib_exact, status_for_route, status_route_key,
 };
 use crate::fib::{
-    FibIntent, FibIntentBuilder, FibKernelRoute, FibKernelSnapshot, FibOp, FibOwnedState, FibPlan,
+    FibIntent, FibIntentBuilder, FibKernelRoute, FibKernelSnapshot, FibOwnedState, FibPlan,
     FibRouteKey, compute_fib_diff,
 };
 use crate::fib_common::table_allows_prefix;
@@ -151,6 +151,9 @@ impl Queue {
         {
             return false;
         }
+        // An unchanged answer writes nothing to the kernel but ends the hold
+        // that the status reports.
+        let mut answered: Vec<_> = held_keys(config, &dirty, owned).collect();
         let Some((intent, mut plan)) = (tokio::select! {
             biased;
             () = shutdown.cancelled() => return false,
@@ -158,8 +161,14 @@ impl Queue {
         }) else {
             return false;
         };
+        answered.retain(|key| {
+            !owned
+                .routes
+                .get(key)
+                .is_some_and(|row| owned.awaits_best(row))
+        });
         if plan.ops.is_empty() {
-            return fib.delta_current();
+            return fib.delta_current() && publish(status, answered.into_iter(), owned);
         }
         if !fib.delta_current() {
             return false;
@@ -205,13 +214,48 @@ impl Queue {
         {
             return false;
         }
-        let current = status.borrow().clone();
-        let Some(updated) = patch_status(&current, &ops, owned) else {
-            return false;
-        };
-        status.send_replace(Arc::new(updated));
-        true
+        publish(
+            status,
+            ops.iter().map(|op| op_route(op).key).chain(answered),
+            owned,
+        )
     }
+}
+
+fn held_keys<'a>(
+    config: &'a FibRuntimeConfig,
+    dirty: &'a BTreeSet<Prefix>,
+    owned: &'a FibOwnedState,
+) -> impl Iterator<Item = FibRouteKey> + 'a {
+    let tables = owned.recovery.map_or(&[][..], |_| &config.tables);
+    tables.iter().flat_map(move |table| {
+        dirty.iter().filter_map(move |&prefix| {
+            let key = FibRouteKey {
+                table_id: table.table_id,
+                metric: table.metric,
+                prefix,
+            };
+            let row = owned.routes.get(&key)?;
+            owned.awaits_best(row).then_some(key)
+        })
+    })
+}
+
+fn publish(
+    status: &watch::Sender<Arc<FibStatusRows>>,
+    keys: impl Iterator<Item = FibRouteKey>,
+    owned: &FibOwnedState,
+) -> bool {
+    let mut keys = keys.peekable();
+    if keys.peek().is_none() {
+        return true;
+    }
+    let current = status.borrow().clone();
+    let Some(updated) = patch_status(&current, keys, owned) else {
+        return false;
+    };
+    status.send_replace(Arc::new(updated));
+    true
 }
 
 async fn project(
@@ -235,6 +279,10 @@ async fn project(
     )
     .await
     .ok()?;
+    if owned.receipt_pending {
+        // An answer changed the saved row although nothing else changes.
+        return None;
+    }
     let intent = builder.finish();
     if !intent.drops.is_empty()
         || !intent.filter_drop_totals.is_empty()
@@ -261,7 +309,7 @@ async fn project(
                 return None;
             }
             if let Some(row) = owned.routes.get(&key) {
-                if row.held() || (super::restart::held(row, owned) && !present.contains(&prefix)) {
+                if row.held() || (owned.awaits_best(row) && !present.contains(&prefix)) {
                     return None;
                 }
                 prior.routes.insert(key, row.clone());
@@ -303,16 +351,15 @@ fn installed_in(
 
 fn patch_status(
     current: &FibStatusRows,
-    ops: &[FibOp],
+    keys: impl Iterator<Item = FibRouteKey>,
     owned: &FibOwnedState,
 ) -> Option<FibStatusRows> {
     let mut changes = BTreeMap::new();
     let mut last: Option<FibRuntimeStatus> = None;
-    for op in ops {
-        let key = op_route(op).key;
+    for key in keys {
         let status = owned.routes.get(&key).map(|row| {
             let status = match &last {
-                Some(prev) if matches_installed(prev, row) => {
+                Some(prev) if matches_installed(prev, row, owned) => {
                     FibRuntimeStatus::with_shared_value(key.prefix, Arc::clone(prev.shared_value()))
                 }
                 _ => {
@@ -326,9 +373,18 @@ fn patch_status(
                             row,
                             shared.table_name.clone(),
                             FibRuntimeState::Installed,
-                            shared.reason.clone(),
+                            Some(&shared.reason)
+                                .filter(|text| text.as_str() == installed_reason(row, owned))
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    FibStatusText::new(installed_reason(row, owned))
+                                }),
                         ),
-                        None => status_for_route(row, FibRuntimeState::Installed, "owned"),
+                        None => status_for_route(
+                            row,
+                            FibRuntimeState::Installed,
+                            installed_reason(row, owned),
+                        ),
                     }
                 }
             };

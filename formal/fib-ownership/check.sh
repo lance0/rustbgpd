@@ -117,9 +117,16 @@ start accept tables-restart-reboot FibTables \
 start accept tables-restart-replay-withdraw FibTables \
     "$(hold_cfg '"route", "crash", "restart"' 4)" \
     Start Crash RouteBest Plan EndPass RouteNone RemoveReplayed remove
+# A best path that the table rejects waits too, until End-of-RIB or until an
+# accepted one has come first.
 start accept tables-restart-unprojected FibTables \
-    "$(hold_cfg '"route", "crash", "restart", "project"' 4)" \
-    Start Crash RouteUnprojected Plan EndPass RemoveRejected remove
+    "$(hold_cfg '"route", "crash", "eor", "restart", "project"' 5)" \
+    Start Crash RouteUnprojected Plan EndPass Eor RemoveRejected remove
+# A table edited before the next start of a prepared restart: its rows are
+# found by table id and metric, and withdrawn if the table is gone.
+start accept tables-restart-prepared-edit FibTables \
+    "$(hold_cfg '"route", "other", "edit", "prepare", "restart"' 4)" \
+    Start Recover PreparedStop Edit KeptEdited KeptGone Plan EndPass add replace remove
 # A released receipt keeps its original deadline and does not hold an
 # unreplayed owned route again after a second crash, even when a conflicting
 # alias blocks the withdrawal. Demand or leaving the map still clears it.
@@ -203,8 +210,10 @@ start reject restart-hold-blocks-demand FibTables Converged hold-writes-demand \
     "$(hold_cfg '"route", "crash", "restart"' 3)"
 start reject restart-replay-withdraw-held FibTables Converged replay-ends-hold \
     "$(hold_cfg '"route", "crash", "restart"' 4)"
-start reject restart-projection-held FibTables Converged hold-projection-as-missing \
-    "$(hold_cfg '"route", "crash", "restart", "project"' 4)"
+start reject restart-rejected-ends-hold FibTables NoHeldRemoval rejected-is-no-answer \
+    "$(hold_cfg '"route", "crash", "restart", "project"' 3)"
+start reject restart-kept-by-signature FibTables RowsRecorded kept-rows-by-table-id \
+    "$(hold_cfg '"route", "edit", "prepare", "restart"' 3)"
 start reject restart-receipt-cleared-early FibTables ReleasedKept keep-released-receipt \
     "$(hold_cfg '"route", "other", "crash", "eor", "restart", "receipt"' 5)"
 

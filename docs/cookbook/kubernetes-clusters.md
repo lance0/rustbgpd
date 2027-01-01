@@ -151,7 +151,7 @@ A different test repeated `gshut --all` immediately after restart instead of hol
 
 ### One router: a short outage
 
-rustbgpd removes its kernel routes when it stops, so traffic is lost until it is back and the nodes have connected again. That took 3.2 s with MetalLB and 6.8 to 7.0 s with Cilium. [`rbgp prepare-restart`](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors) does not shorten it: neighbors may keep the routes, but the router cannot forward.
+An ordinary stop removes the kernel routes of rustbgpd, so traffic is lost until it is back and the nodes have connected again. That took 3.2 s with MetalLB and 6.8 to 7.0 s with Cilium. [`rbgp prepare-restart`](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors) leaves the `[[fib_tables]]` routes in the kernel, but neighbors can still remove the routes that they learned from this router. Plan for an outage with it too; these times were measured without kept kernel routes.
 
 ## What to expect
 

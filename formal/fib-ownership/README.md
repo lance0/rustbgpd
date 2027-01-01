@@ -23,7 +23,7 @@ The daemon marks its routes with `proto bgp`, but FRR and BIRD do the same, so t
 - the per-route protocol number (default 186 or custom 201, enabled by the `"protocol"` event marker): a table's configured protocol is not part of its persisted signature, so a live change, reload or offline edit keeps the previous receipt rows and replaces their protocol together with the next hop; the receipt records the protocol of both the prior and attempted values; a delete must name the installed protocol; a crash before or after the kernel replace settles either value; and a foreign row that carries our number but is not in the receipt stays foreign
 - kernel notification continuity proofs that fail closed on a gap, overrun, alias or drift; a foreign insert seen on the subscription also invalidates delta to a full pass
 - unknown replies and refused installs stop delta; full recovery follows, and a fail-closed invalidation or a broken proof hands all keys to the full pass
-- a restart hold for recovered rows with no best path. Each prefix stops waiting at the first best path, including an unchanged or rejected one. End-of-RIB or the original deadline releases the rest. A reboot voids the receipt. A prepared stop leaves routes in place; an ordinary stop still drains them. A released receipt keeps its original deadline and stays on disk while a recovered owned row has neither a best path nor left the map, so a second crash does not hold that row again or grant a fresh window; demand or the row's removal clears it.
+- a restart hold for recovered rows without an accepted best path. Each prefix stops waiting at the first best path that the table accepts, even an unchanged one. A rejected best path is no answer yet. End-of-RIB or the original deadline releases the rest. A reboot voids the receipt. A prepared stop leaves routes in place and says so in the receipt: the next start on the same boot finds them by table id and metric even if the table was edited, and withdraws those of a table that is gone. An ordinary stop still drains them. A released row keeps a mark on disk until the table accepts a best path for it or the row leaves the map, so a second crash does not hold that row again or grant a fresh window.
 
 `Discards` has one host prefix in the main table: the route that asks for the discard, the list on disk, adoption at the start with the time limit for unclaimed rows, and the same faults. The table worker refuses the main table, so the two workers never write to the same key and are checked apart.
 
@@ -35,10 +35,10 @@ The daemon marks its routes with `proto bgp`, but FRR and BIRD do the same, so t
 | `Converged` | At rest, `FibTables` requires the exact target and protocol only without foreign rows. With no demand, only conflicting rows of ours may remain. `Discards` requires a nonempty key on demand and no discard of ours otherwise. |
 | `HonestStatus` | A row that the last read did not show, and that was not installed since, is not reported as installed. |
 | `WithdrawShown` | A full pass cannot send a delete for a row the kernel did not show. A gateway selector alone does not protect an IPv6 nexthop object. |
-| `NoHeldRemoval` | While a table is held and the prefix has no current best path seen, no remove is sent for a key without demand; an ordinary stop is exempt. |
-| `NoHeldRepair` | While a table is held and the prefix has no current best path seen, no add or replace is sent for a key without demand. |
+| `NoHeldRemoval` | While a table is held and it has accepted no best path for the prefix, no remove is sent for a key without demand; an ordinary stop is exempt. |
+| `NoHeldRepair` | While a table is held and it has accepted no best path for the prefix, no add or replace is sent for a key without demand. |
 | `HoldBounded` | A hold deadline never moves past the deadline recorded for the current boot, so a repeated crash cannot extend it. |
-| `ReleasedKept` | While a released receipt names an owned row that has not seen a best path, the receipt keeps its original deadline, stays present, and does not hold the row again; only a best path or the row leaving the map clears it. |
+| `ReleasedKept` | While a released receipt names an owned row without an accepted best path, the mark stays and the row is not held again; only an accepted best path or the row leaving the map clears it. |
 | `PreparedStopKeeps` | A prepared stop ends in `down` and leaves the receipt it latched. |
 | `RebootVoids` | While the boot ID differs from the receipt's, no row is remembered or held. |
 | `NothingStuck` | Until everything is settled, some step can go on. |
@@ -59,29 +59,30 @@ Only our documentation specifies kernel ownership, receipts, cleanup, convergenc
 
 | Run | Events | Distinct states |
 |---|---|---|
-| `tables` | 4, of every kind but the next two | 1,927,621 |
-| `tables-incomplete-dumps` | 3, with reads that leave out a row, and installs put off by route changes | 127,554 |
-| `tables-stop-after-skip` | 5: route, other program, stop, incomplete read, crash | 998,440 |
-| `tables-lost-after-skip` | 5: route, other program, lost reply, incomplete read, crash | 597,138 |
-| `tables-settle` | 3, of every kind but those two, for `Settles` | 126,303 |
+| `tables` | 4, of every kind but the next two | 1,922,929 |
+| `tables-incomplete-dumps` | 3, with reads that leave out a row, and installs put off by route changes | 127,486 |
+| `tables-stop-after-skip` | 5: route, other program, stop, incomplete read, crash | 995,570 |
+| `tables-lost-after-skip` | 5: route, other program, lost reply, incomplete read, crash | 594,618 |
+| `tables-settle` | 3, of every kind but those two, for `Settles` | 126,235 |
 | `discards` | 8, of every kind | 59,332 |
 | `discards-settle` | the same, for `Settles` | 59,332 |
-| `tables-delta` | 3: route, other program, kernel stream fault | 47,872 |
-| `tables-delta-replies` | 3: route, refused request, lost reply, stream fault | 3,307 |
-| `tables-delta-stop` | 3: route, stop, crash, stream fault | 5,693 |
-| `tables-stream-refusal` | 4: offline edit, route, refusal, stop, stream fault | 451,436 |
-| `tables-restart-eor` | 4: route, crash, End-of-RIB, recovery | 2,377 |
-| `tables-restart-limit` | 5: route, crash, deadline, recovery | 7,006 |
-| `tables-restart-missing` | 4: route, another program, crash, recovery | 124,717 |
-| `tables-restart-stop` | 3: route, crash, ordinary stop, prepared stop, recovery | 1,336 |
+| `tables-delta` | 3: route, other program, kernel stream fault | 47,868 |
+| `tables-delta-replies` | 3: route, refused request, lost reply, stream fault | 3,305 |
+| `tables-delta-stop` | 3: route, stop, crash, stream fault | 5,687 |
+| `tables-stream-refusal` | 4: offline edit, route, refusal, stop, stream fault | 450,858 |
+| `tables-restart-eor` | 4: route, crash, End-of-RIB, recovery | 2,371 |
+| `tables-restart-limit` | 5: route, crash, deadline, recovery | 6,990 |
+| `tables-restart-missing` | 4: route, another program, crash, recovery | 124,605 |
+| `tables-restart-stop` | 3: route, crash, ordinary stop, prepared stop, recovery | 1,324 |
 | `tables-restart-reboot` | 3: route, crash, reboot, recovery | 722 |
 | `tables-restart-replay-withdraw` | 4: route, crash, recovery | 1,989 |
-| `tables-restart-unprojected` | 4: route, crash, recovery, projected-out best path (`project`) | 3,080 |
-| `tables-restart-released-receipt` | 6: route, conflicting alias, crash, End-of-RIB, receipt | 32,140 |
-| `tables-restart-receipt-clear` | 4: route, crash, End-of-RIB, receipt | 2,457 |
-| `tables-protocol-switch` | 4: route, protocol change and revert, crash | 110,001 |
-| `tables-protocol-edit` | 3: route, crash, offline edit, reload | 35,341 |
-| `tables-protocol-other` | 3: route, another program, stop | 71,485 |
+| `tables-restart-unprojected` | 5: route, crash, End-of-RIB, recovery, rejected best path (`project`) | 11,540 |
+| `tables-restart-prepared-edit` | 4: route, another program, prepared stop, offline edit, recovery | 870,757 |
+| `tables-restart-released-receipt` | 6: route, conflicting alias, crash, End-of-RIB, receipt | 32,006 |
+| `tables-restart-receipt-clear` | 4: route, crash, End-of-RIB, receipt | 2,451 |
+| `tables-protocol-switch` | 4: route, protocol change and revert, crash | 109,001 |
+| `tables-protocol-edit` | 3: route, crash, offline edit, reload | 35,329 |
+| `tables-protocol-other` | 3: route, another program, stop | 71,479 |
 
 An event is something the daemon does not decide. The work that follows is not bounded. The recipe fails if any action is never taken.
 
@@ -127,7 +128,8 @@ Each run removes one rule through `Dropped` and must fail with the named propert
 | An ordinary stop skips held rows | `CleanStop` |
 | The hold blocks writes for a present best route | `Converged` |
 | A current best path seen for the prefix does not end its hold | `Converged` |
-| An unprojected best path is treated as no best path | `Converged` |
+| A best path that the table rejects ends the hold | `NoHeldRemoval` |
+| After a prepared stop, the next start compares the whole table entry instead of its id and metric | `RowsRecorded` |
 | Replacement compares only the next hop and ignores a protocol change | `Converged` |
 | A delete ignores the row's protocol and takes a row with another number | `KeepsForeign` |
 | The receipt drops the installed protocol of a non-default route | `RowsRecorded` |
@@ -136,7 +138,7 @@ Each run removes one rule through `Dropped` and must fail with the named propert
 | A delete names the table's configured protocol instead of the recorded one | `RowsRecorded` |
 | A row with our protocol number proves ownership without the receipt | `KeepsForeign` |
 
-The two replay runs require an actual removal before End-of-RIB or expiry. The seeded defects keep the old row on withdrawal after replay, or when the table rejects the best path. The released-receipt run blocks an unreplayed withdrawal behind a conflicting alias through a clean full pass and a second crash; the other shows that a best path or an acknowledged removal still clears the receipt. The seeded defect clears the released receipt on that clean blocked pass, so the next start holds the stale row again with a new deadline.
+The two replay runs require an actual removal before End-of-RIB or expiry. The seeded defects keep the old row on withdrawal after replay, or remove it while the table has only a rejected best path. The released-receipt run blocks an unreplayed withdrawal behind a conflicting alias through a clean full pass and a second crash; the other shows that a best path or an acknowledged removal still clears the mark. The prepared-edit run must reach a start with an edited table and one whose table is gone. The seeded defect clears the released receipt on that clean blocked pass, so the next start holds the stale row again with a new deadline.
 
 The protocol faults model a table protocol change that is ignored by the diff, a delete that matches another protocol number, receipt and write-ahead records that lose the installed or attempted protocol, in-flight settlement that ignores the protocol, a delete that uses the newly configured protocol instead of the recorded one, and a foreign row that is claimed from its protocol number alone. The protocol positive runs prove that a live change, reload and offline edit keep the previous rows and replace their protocol (`ProtocolOp`, `OnlineProtocolOp`, `OfflineProtocolOp`), and that a crash before and after the kernel replace leaves prior and attempted values on disk (`CrashProtocol`, `CrashProtocolApplied`).
 
@@ -148,7 +150,7 @@ TLC checks the models, not the Rust code. [functions.txt](functions.txt) tracks 
 
 | `FibTables` | `src/fib_runtime.rs`, or `src/fib.rs` where marked |
 |---|---|
-| `Start`, `Loaded` | `load_owned_state`; `spawn` for a start without tables. The restart runs add boot ID, the recorded absolute deadline, the per-table hold, and the released waiting mask from the ownership file. |
+| `Start`, `Loaded` | `load_owned_state`; `spawn` for a start without tables. The restart runs add boot ID, the recorded absolute deadline, the per-table hold, and the released mark from the ownership file. `disk.kept` is `kept_on_purpose`. |
 | `BeginPass`, `NoDump`, `Plan` | `reconcile_once_inner`; `keep_churn_op` for `defer` |
 | `Listed`, `Dumps` | `tables_to_dump`, `dump_configured_routes`, `ingest_route_message` |
 | `Unsettled`, `Read` | `dump_until_settled`; `unsettled_keys` and `update_key` in `fib.rs` |
@@ -164,10 +166,10 @@ TLC checks the models, not the Rust code. [functions.txt](functions.txt) tracks 
 | `Continuity` | kernel route notification continuity proof for the per-key delta path: the environment can drop a pending key on a gap, overrun, alias or drift |
 | `DeltaPlan`, `DeltaInvalidate`, `DeltaEnd` | the guarded per-key delta path: complete dump baseline, uninterrupted notifications through the last check before send, receipt ahead with previous and attempted target, one-key dirty cursor, and fallback to full recovery on invalidation, refusal or an unknown reply |
 | `Eor`, `Expire` | End-of-RIB for each expected source of a family and the absolute restart deadline release the hold and ask for a full comparison; the model uses one event tick per environment event and a fixed one-tick window. |
-| `PreparedStop` | the shutdown keep latch after a prepared restart: retain the durable receipt and leave routes installed instead of starting the drain. |
+| `PreparedStop` | the shutdown keep latch after a prepared restart: write the receipt with `kept_on_purpose` (`keep_for_next_start`) and leave routes installed instead of starting the drain. |
 | `Reboot` | a machine reboot between runs: the old rows stay in the kernel but become foreign, and a boot ID mismatch voids the receipt. |
-| `replay`, `seenBest`, `Holdable`, `Absent` | the per-prefix recovery latch and its ghost: a full pass or delta that sees a best path for the prefix clears that prefix's hold, whether the route is unchanged (`want` in `Hops`) or rejected by the table (`want = Unprojected`, enabled by the `project` event); `seenBest` records any best-path answer independently of the defect rule. Only `want = 0` (no best path) is held; an unprojected answer is a known withdrawal. |
-| `releaseDeadline`, `ClearReceipt`, `keep-released-receipt` | `reconcile_once_inner` keeps the original `until_boot_ms` until a clean full pass has accounted for every recovered row by a best path or removal. |
+| `replay`, `seenBest`, `Holdable`, `Absent` | the per-prefix recovery latch and its ghost (`FibOwnedState::accept_best`): a full pass or delta in which the table accepts a best path for the prefix clears that prefix's hold, even if the route is unchanged (`want` in `Hops`). `want = 0` (no best path) and a best path that the table rejects (`want = Unprojected`, enabled by the `project` event) are held, and withdrawn after the release. `seenBest` records an accepted best path independently of the defect rule. |
+| `releaseDeadline`, `ClearReceipt`, `keep-released-receipt` | `FibOwnedState::end_recovery` marks each row that is left without an accepted best path (`hold_ended` in the receipt). The model has one prefix per table, so a nonzero `bootDeadline` that no longer waits is that mark. |
 | `ProtocolOn`, `Entries`, `RVal` | `FibTableConfig.protocol` and `PersistedFibTableSignature`: protocol is excluded from signature equality so an online or offline protocol edit keeps the receipt; the default 186 leaves existing configuration and receipt output unchanged. `Edit`, `Change` and `Reload` carry the configured protocol into the desired route. |
 | `Recorded`, `Attempt`, `Resolved` | owned and in-flight receipt rows carry the installed protocol; `resolve_in_flight` distinguishes the prior and attempted protocol when both are recorded. |
 | `Diff`, `DeltaOp`, `DeleteV`, `Hit` | `compute_fib_diff` replaces a row when only its protocol changes and deletes by the recorded protocol; the delta path compares the full route value. |
@@ -189,7 +191,7 @@ Both `Match` and `contains_owned` exclude nexthop objects. With our inline row f
 
 The stream-refusal run enables a second table with an offline edit. It must reach a refused request with another operation still pending in both a full pass and a shutdown drain. Only an active delta stops at a refusal. An unknown reply stops every batch. A failed full pass cannot arm delta, and a delta updates only the touched key’s status.
 
-For `FibTables` delta runs, the whole recipe includes `tables-delta`, `tables-delta-replies`, `tables-delta-stop` and `tables-stream-refusal`, plus the seeded defect `delta-skipped-continuity`. The restart runs use focused event sets and budgets from `check.sh`: `tables-restart-eor`, `tables-restart-limit`, `tables-restart-missing`, `tables-restart-stop`, `tables-restart-reboot`, `tables-restart-replay-withdraw`, `tables-restart-unprojected`, `tables-restart-released-receipt`, `tables-restart-receipt-clear`, and the ten `restart-*` rejects. The `project` event adds an unprojected best path; without it `want` stays in `Hops` or `0` and the earlier runs keep their behavior. The `receipt` event enables the released-receipt mask and ghost; without it those fields stay constant and the earlier runs keep their behavior. Run all checks with `bash formal/fib-ownership/check.sh` from the repository root (or `just check-fib-ownership`); each new run uses the normal `FibTables.cfg` edited by `check.sh`. To run one focused case alone, copy `FibTables.tla` and a `FibTables.cfg` edited by the matching `hold_cfg` line into a scratch directory and run TLC there.
+For `FibTables` delta runs, the whole recipe includes `tables-delta`, `tables-delta-replies`, `tables-delta-stop` and `tables-stream-refusal`, plus the seeded defect `delta-skipped-continuity`. The restart runs use focused event sets and budgets from `check.sh`: `tables-restart-eor`, `tables-restart-limit`, `tables-restart-missing`, `tables-restart-stop`, `tables-restart-reboot`, `tables-restart-replay-withdraw`, `tables-restart-unprojected`, `tables-restart-prepared-edit`, `tables-restart-released-receipt`, `tables-restart-receipt-clear`, and the eleven `restart-*` rejects. The `project` event adds an unprojected best path; without it `want` stays in `Hops` or `0` and the earlier runs keep their behavior. The `receipt` event enables the released-receipt mask and ghost; without it those fields stay constant and the earlier runs keep their behavior. Run all checks with `bash formal/fib-ownership/check.sh` from the repository root (or `just check-fib-ownership`); each new run uses the normal `FibTables.cfg` edited by `check.sh`. To run one focused case alone, copy `FibTables.tla` and a `FibTables.cfg` edited by the matching `hold_cfg` line into a scratch directory and run TLC there.
 
 ## What the models leave out
 
@@ -199,7 +201,7 @@ These are known windows in which another program's row can be lost or the daemon
 - Another program writes a row that is equal to one that the daemon installed or recorded. Nothing tells them apart. See [known issues](../../docs/reference/known-issues.md).
 - Several reads in a row leave out the same row. The table worker gives up a row at another program's key after three reads, half a second apart; `FibTables` lets the second read show it. The discard worker gives up a row after five reads, each at least 20 seconds after the one before; `Discards` uses three, and does not let the last of them leave out a live row. At a stop, and for a discard that is still wanted, there is no such limit.
 - An IPv6 discard delete also matches another program's `unreachable` or nexthop-object route with the same protocol and metric. The daemon sends it only if the last read showed its own row.
-- A table is edited while the daemon is down. A protocol-only edit keeps the receipt and replaces the rows; any other signature edit leaves the rows of that table alone, as [documented](../../docs/reference/configuration.md#fib_tables).
+- A table is edited while the daemon is down, without a prepared stop. A protocol-only edit keeps the receipt and replaces the rows; any other signature edit leaves the rows of that table alone, as [documented](../../docs/reference/configuration.md#fib_tables).
 - An unreadable, malformed, or future-schema receipt. `load_owned_state` quarantines or ignores it and starts with no remembered rows, leaving old kernel rows foreign; `OwnershipState::load` starts with no receipt and disables BLACKHOLE kernel mutations until restart. The models assume a valid receipt at start.
 - Discards that are turned off. The worker then does not start, and what a crash left stays.
 

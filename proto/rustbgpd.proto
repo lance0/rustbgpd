@@ -6326,8 +6326,9 @@ message PreparedRestartNeighbor {
   // The daemon always sets this field; absence means the daemon does not report it.
   optional bool is_dynamic = 6;
   // The daemon forwards for a family of this session: it installs its routes in
-  // the kernel or ends its EVPN tunnels. That state goes away with the daemon,
-  // so traffic on routes that the neighbor keeps is lost until it is back.
+  // the kernel or ends its EVPN tunnels. Only the routes of fib_tables stay in
+  // the kernel during the restart, so traffic on routes that the neighbor keeps
+  // can be lost until the daemon is back.
   // The daemon always sets this field; absence means the daemon does not report it.
   optional bool kernel_routes = 7;
 }

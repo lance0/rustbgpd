@@ -36,11 +36,11 @@ Hops == {1, 2}
 \* The RIB returned a best path that the table rejects; never in Hops.
 Unprojected == 3
 WantedValues == Hops \cup {0} \cup (IF "project" \in Events THEN {Unprojected} ELSE {})
-\* Dropping the rule confuses a rejected best path with no answer.
-HoldsUnprojected == ~Rule("hold-projection-as-missing")
+\* A rejected best path is no answer yet: another neighbor may still send one
+\* that the table accepts. Dropping the rule ends the hold on any best path.
 Absent(want) == want = 0 \/ want = Unprojected
-Holdable(want) == want = 0 \/ (want = Unprojected /\ HoldsUnprojected)
-ReplaySeen(want) == want \in Hops \/ (want = Unprojected /\ Rule("hold-projection-as-missing"))
+Holdable(want) == want = 0 \/ (want = Unprojected /\ Rule("rejected-is-no-answer"))
+ReplaySeen(want) == want \in Hops \/ (want = Unprojected /\ ~Rule("rejected-is-no-answer"))
 \* The default route protocol 186 and one custom value 201. A foreign row may
 \* carry either number; a route with our number that is not in the receipt is
 \* still foreign.
@@ -69,6 +69,8 @@ vars == <<s, left>>
 \* Absolute event count; a hold deadline is one value of this.
 Now == Budget - left
 Held(x, t) == RestartOn /\ x.hold[t] /\ ~x.replay[t]
+\* The same for the properties, without the rules a seeded defect removes.
+MustHold(x, t, want) == RestartOn /\ x.hold[t] /\ ~x.seenBest[t] /\ Absent(want)
 
 ---------------------------------------------------------------------------
 \* The kernel. A key (table, metric, prefix) holds a sequence of rows, as Linux
@@ -127,7 +129,7 @@ Recorded(route) ==
 Save(x) == [x EXCEPT !.disk = [
     own |-> [t \in Tables |-> Recorded(x.own[t])],
     fly |-> [t \in Tables |-> Recorded(x.fly[t])],
-    tables |-> x.run, trans |-> x.trans, empty |-> x.empty, boot |-> x.boot,
+    tables |-> x.run, trans |-> x.trans, empty |-> x.empty, boot |-> x.boot, kept |-> FALSE,
     bootDeadline |-> x.disk.bootDeadline, waiting |-> IF ReceiptOn THEN x.hold ELSE x.disk.waiting]]
 \* record_write_ahead for one key: the previous value stays in own and the
 \* attempted value goes to fly with its own protocol.
@@ -149,11 +151,16 @@ Written(x) == {t \in Tables : x.disk.tables[t].sig # "none"}
 Previous(x) == {t \in Tables : x.disk.trans[t].sig # "none"}
 Changing(x) ==
     x.disk.empty \/ (Previous(x) # {} /\ (x.file # NoTables \/ Written(x) = {}))
+\* A prepared stop left the rows on purpose: the table's id and metric are
+\* enough to find them again, and rows of a table that is gone are withdrawn.
+ById(x) == x.disk.kept /\ Rule("kept-rows-by-table-id")
 Valid(x) ==
     {t \in Tables : x.file[t].sig # "none"
-        /\ x.file[t].sig \in {x.disk.tables[t].sig, x.disk.trans[t].sig}}
+        /\ \/ x.file[t].sig \in {x.disk.tables[t].sig, x.disk.trans[t].sig}
+           \/ ById(x) /\ t \in Written(x) \cup Previous(x)}
 Withdrawn(x) ==
-    IF ~Rule("finish-table-change") THEN {}
+    IF ById(x) THEN {t \in Written(x) \cup Previous(x) : x.file[t].sig = "none"}
+    ELSE IF ~Rule("finish-table-change") THEN {}
     ELSE {t \in Tables : x.file[t].sig = "none" /\ Changing(x)
         /\ (t \in Written(x)) # (t \in Previous(x))}
 Kept(x) ==
@@ -269,7 +276,7 @@ Fresh ==
      needFull |-> FALSE,            \* delta refused; a full pass must recover
      delta |-> 0,                   \* table of the current delta pass, 0 for full
      disk |-> [own |-> Nothing, fly |-> Nothing, tables |-> NoTables,
-               trans |-> NoTables, empty |-> FALSE, boot |-> 1,
+               trans |-> NoTables, empty |-> FALSE, boot |-> 1, kept |-> FALSE,
                bootDeadline |-> NoDeadline, waiting |-> [t \in Tables |-> FALSE]],
      run |-> NoTables, trans |-> NoTables, empty |-> FALSE,
      own |-> Nothing, fly |-> Nothing,
@@ -293,7 +300,7 @@ Fresh ==
      boot |-> 1,                    \* machine boot ID
      hold |-> [t \in Tables |-> FALSE],  \* recovered rows awaiting release
      replay |-> [t \in Tables |-> FALSE],  \* a current best path was seen
-     seenBest |-> [t \in Tables |-> FALSE],  \* ghost: any best path was returned
+     seenBest |-> [t \in Tables |-> FALSE],  \* ghost: an accepted best path was returned
      releaseDeadline |-> [t \in Tables |-> 0],  \* ghost: original released deadline
      deadline |-> NoDeadline,          \* current absolute hold deadline
      prepared |-> FALSE,            \* a prepared stop latched keep
@@ -339,6 +346,10 @@ Loaded(x) ==
             ELSE IF t \in Valid(x) /\ t \in Written(x) /\ t \in Previous(x)
             THEN OtherEntry(x, t) ELSE none]
         recover == x.file = NoTables
+        \* The mark of a prepared stop is for one start.
+        disk == IF ~x.disk.kept THEN x.disk
+                ELSE Save([x EXCEPT !.own = own, !.fly = fly, !.trans = trans,
+                                    !.empty = FALSE, !.run = x.file]).disk
     IN [x EXCEPT !.own = own, !.fly = fly, !.trans = trans, !.empty = FALSE, !.run = x.file,
                  !.recover = recover,
               !.base = FALSE, !.cont = "ok", !.dirty = {}, !.needFull = FALSE, !.delta = 0,
@@ -350,14 +361,19 @@ Loaded(x) ==
                      THEN [t \in Tables |-> IF t \in held0 THEN x.releaseDeadline[t] ELSE 0]
                      ELSE x.releaseDeadline,
                  !.deadline = [t \in Tables |-> deadlineFor(t)],
-                 !.disk = [x.disk EXCEPT
+                 !.disk = [disk EXCEPT
                               !.bootDeadline = [t \in Tables |-> bootDeadlineFor(t)],
                               !.waiting = [t \in Tables |-> waitingFor(t)]],
                  !.prepared = FALSE, !.preparedOwn = Nothing,
-                 !.stale = TRUE, !.lost = @ \cup (x.off \ keep), !.off = {}]
+                 !.stale = TRUE, !.off = {},
+                 !.lost = @ \cup (IF x.disk.kept /\ x.boot = x.disk.boot THEN {} ELSE x.off \ keep)]
 Start ==
     /\ s.phase = "down" /\ s' = Loaded(s) /\ left' = left
     /\ Seen(IF s'.recover /\ s'.phase = "idle" THEN "Recover" ELSE "Start")
+    /\ IF s.disk.kept /\ \E t \in s.off : Outstanding(s', t)
+       THEN Seen(IF \E t \in s.off : Outstanding(s', t) /\ s.file[t].sig = "none"
+                 THEN "KeptGone" ELSE "KeptEdited")
+       ELSE TRUE
     /\ IF ReceiptOn /\ \E t \in Tables :
             s'.releaseDeadline[t] # 0 /\ s'.own[t].hop # 0 /\ ~s'.seenBest[t]
             /\ ~s'.hold[t] /\ s'.disk.bootDeadline[t] # 0
@@ -434,7 +450,7 @@ Planned(x, first, defer, saved) ==
                    THEN Save(ahead).disk ELSE x.disk
         complete == first = Whole(x) /\ dump = Whole(x) /\ held = {}
     IN [known EXCEPT
-            !.deferred = {t \in Tables : Held(x, t) /\ Holdable(Want(x, t))},
+            !.deferred = {t \in Tables : MustHold(x, t, Want(x, t))},
             !.base = complete,
             !.cont = IF complete THEN "ok" ELSE x.cont,
             !.dirty = IF complete THEN {} ELSE x.dirty,
@@ -444,7 +460,7 @@ Planned(x, first, defer, saved) ==
                 x.replay[t] \/ (RestartOn /\ Rule("replay-ends-hold")
                                 /\ ReplaySeen(Want(x, t)))],
             !.seenBest = [t \in Tables |->
-                x.seenBest[t] \/ (RestartOn /\ Want(x, t) # 0)],
+                x.seenBest[t] \/ (RestartOn /\ Want(x, t) \in Hops)],
             !.own = [t \in Tables |-> IF t \in gone THEN NoRoute ELSE own[t]],
             !.disk = written, !.ops = ops, !.phase = "apply", !.moved = Hidden(x, dump),
             !.stale = held # {} \/ first # Whole(x),
@@ -507,13 +523,13 @@ DeltaPlan ==
             cleared == [s EXCEPT !.fly[t] = NoRoute]
             ahead == IF Installs(op) THEN Ahead(cleared, t, op[2]) ELSE cleared
         IN s' = [cleared EXCEPT
-                    !.deferred = IF Held(s, t) /\ Holdable(Want(s, t)) THEN {t} ELSE {},
+                    !.deferred = IF MustHold(s, t, Want(s, t)) THEN {t} ELSE {},
                     !.delta = t, !.dirty = s.dirty \ {t}, !.phase = "apply",
                     !.replay = [u \in Tables |->
                         s.replay[u] \/ (RestartOn /\ u = t /\ Rule("replay-ends-hold")
                                         /\ ReplaySeen(Want(s, t)))],
                     !.seenBest = [u \in Tables |->
-                        s.seenBest[u] \/ (RestartOn /\ u = t /\ Want(s, t) # 0)],
+                        s.seenBest[u] \/ (RestartOn /\ u = t /\ Want(s, t) \in Hops)],
                     !.ops = [u \in Tables |-> IF u = t THEN op ELSE <<>>],
                     !.disk = IF Installs(op) THEN Save(ahead).disk ELSE s.disk,
                     !.gap = s.gap \ {t}, !.moved = {}, !.hide = {}]
@@ -588,8 +604,8 @@ Settled(x, saved) ==
                             \ ({NoRoute, x.own[t], x.fly[t]} \cup x.sent[t]))]]
     IN [kept EXCEPT !.show = Shown(x), !.hide = {}, !.phase = "idle"]
 Orphan(x) == \E t \in Tables : Outstanding(x, t) /\ ~Covers(x.run[t])
-\* A released family keeps its receipt until every recovered owned row has
-\* seen a best path or left the ownership map. Only a clean full pass clears it.
+\* A released row keeps its mark in the receipt until the table accepts a best
+\* path for it or it leaves the ownership map.
 Unresolved(x, t) == (x.own[t].hop # 0 \/ x.fly[t].hop # 0) /\ ~x.seenBest[t]
 ClearReceipt(x, t) ==
     ReceiptOn /\ x.disk.bootDeadline[t] # 0
@@ -861,8 +877,9 @@ PreparedStop ==
     /\ IF ~Rule("prepared-stop-drains")
        THEN s' = [s EXCEPT !.prepared = TRUE, !.preparedOwn = s.disk.own,
                              !.stop = TRUE, !.clean = FALSE]
-       ELSE s' = [Ended(s) EXCEPT !.clean = FALSE, !.prepared = TRUE,
-                                  !.preparedOwn = s.disk.own]
+       ELSE LET saved == [Save(s).disk EXCEPT !.kept = TRUE]
+            IN s' = [Ended(s) EXCEPT !.clean = FALSE, !.prepared = TRUE,
+                                     !.disk = saved, !.preparedOwn = saved.own]
     /\ Seen("PreparedStop")
 
 Reboot ==
@@ -913,7 +930,7 @@ Converged ==
     Quiet => \A t \in Tables \ s.lost :
         LET rows == s.kern[t]
             alone == \A i \in DOMAIN rows : rows[i].ours
-        IN IF s.hold[t] /\ Want(s, t) = 0 /\ ~s.seenBest[t]
+        IN IF s.hold[t] /\ Absent(Want(s, t)) /\ ~s.seenBest[t]
            THEN \A i \in DOMAIN rows :
                 ~rows[i].ours \/ RVal(rows[i].hop, rows[i].proto) = s.own[t]
                     \/ RVal(rows[i].hop, rows[i].proto) = s.fly[t]

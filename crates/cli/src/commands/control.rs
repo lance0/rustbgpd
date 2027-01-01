@@ -402,7 +402,7 @@ fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
     }
     if prepared.neighbors.iter().any(loses_traffic) {
         lines.push(
-            "The routes in the kernel go away with the daemon: move the traffic of these neighbors away first, or it is lost until the daemon is back."
+            "Only the routes of fib_tables stay in the kernel, and they do not follow changes: move the traffic of these neighbors away first, or it can be lost until the daemon is back."
                 .to_owned(),
         );
     }
@@ -575,7 +575,7 @@ mod tests {
                 "",
                 "After the stop, the daemon and its sessions must be back within 00:00:40 at most, or the first neighbor removes its routes.",
                 "A neighbor's own limits can be shorter, and it may not keep every address family.",
-                "The routes in the kernel go away with the daemon: move the traffic of these neighbors away first, or it is lost until the daemon is back.",
+                "Only the routes of fib_tables stay in the kernel, and they do not follow changes: move the traffic of these neighbors away first, or it can be lost until the daemon is back.",
                 "The daemon cannot connect to a dynamic neighbor: allow time until it connects again.",
             ]
         );

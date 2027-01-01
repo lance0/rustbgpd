@@ -7066,15 +7066,23 @@ installed. The default also applies to routes from
 
 **Start after a crash.** On the same boot, rustbgpd keeps matching kernel
 routes while neighbors send their tables again. It applies new best routes
-and changed next hops immediately. Until a prefix first has a best path,
-it waits to withdraw the old route. An unchanged best path ends this wait:
+and changed next hops immediately. Until the table first accepts a best path
+for a prefix, it waits to withdraw the old route, which `rbgp rib fib` shows
+as `installed/restart_hold`. An unchanged best path ends this wait:
 a later withdrawal takes effect even if other neighbors are still replaying.
-A best path that fails a table filter or has no usable next hop for that
-table also ends the wait. IPv4 and IPv6 finish independently.
+A best path that the table does not accept is no answer yet. This covers the
+allow-lists, a next hop that the table cannot use, and the route limit.
+Another neighbor may still send a route that the table accepts. After the
+wait, the usual rules apply. IPv4 and IPv6 finish independently.
 A family finishes when every enabled, configured neighbor for that family
 has sent End-of-RIB, or when the longest applicable `gr_restart_time`
 expires (default 120 seconds). A neighbor without Graceful Restart may send
-no End-of-RIB. Opening its session does not release the old routes.
+no End-of-RIB. Opening its session does not release the old routes. A neighbor
+that loses its session before the family finishes must send End-of-RIB again.
+The neighbors are those that were enabled at the start. A neighbor that a
+reload deletes during the wait is no longer waited for, even if it is added
+again. One that you disable during the wait can make it last until the
+deadline. One that you enable or add does not extend it.
 If a configured dynamic neighbor range can supply a table, the affected
 families wait until the deadline. The set of clients that will reconnect
 is unknown. An answer for a prefix still ends its wait immediately.
@@ -7088,9 +7096,17 @@ This also applies after a crash: an install recorded before the kernel
 request does not entitle a missing route to bypass the limit.
 The usual freeze rule applies if current best paths alone exceed the cap.
 
-A second crash does not extend the saved deadline or reopen a released
-family while a withdrawal is blocked. A host reboot invalidates
-receipts that record a boot ID. Older receipts lack this check. If Linux
+A second crash does not extend the saved deadline. A route that could not
+be withdrawn after the wait does not wait again at the next crash; the
+others do. If one address family has finished and the other still waits, the
+finished one does not wait again at all: the next start withdraws its routes
+that have no best path yet. A host reboot invalidates
+receipts that record a boot ID. Older receipts lack this check.
+The deadline is kept in boot time. On a kernel without time namespaces
+(before Linux 5.6, or without `CONFIG_TIME_NS`), `/proc/self/ns` has no
+`time` entry and no offset applies. If the entry exists but the offsets in
+`/proc/self/timens_offsets` cannot be read, or the boot ID cannot, rustbgpd
+logs a warning and does not wait. If Linux
 removes a route when a link goes down, rustbgpd does not reinstall it from
 the receipt alone. Until replay finishes, a retained route can still point
 to an unreachable next hop. Check forwarding independently of BGP session
@@ -7099,7 +7115,15 @@ state.
 **Prepared restart.** After `PrepareRestart`, a signal stop with a renewed
 restart marker leaves the routes in place. The next start uses the remaining
 marker time and waits for any deferred selection to finish. If renewal
-fails, the daemon stops normally. Keeping local routes does not set the
+fails, the daemon stops normally. The stop records that the routes were kept
+on purpose, so you can edit `[[fib_tables]]` before the next start on the
+same boot. That start finds the rows by `table_id` and `metric`. It withdraws
+those of a table or address family that is gone and treats the others as
+above. If the stop cannot write that record, it logs a warning, and the next
+start takes over only the routes of tables with unchanged settings. Only
+matching kernel rows are changed or removed. Without a later
+start, the routes stay in the kernel until a reboot or until you delete
+them. Keeping local routes does not set the
 Graceful Restart or Long-Lived Graceful Restart forwarding bit. A helper
 that kept stale routes during the outage can discard them on seeing the
 clear bit in the new OPEN. Setting it would require proof before OPEN that
@@ -7109,7 +7133,8 @@ finishes. The receipt alone cannot establish that.
 
 **Shutdown and table retirement.** An ordinary stop records the drain
 before deleting routes. A restart during cleanup resumes reconciliation
-without another replay delay. The daemon allows up to 90 seconds, leaving
+without another replay delay. If the record cannot be written, for example
+on a full disk, the daemon logs a warning and deletes the routes anyway. The daemon allows up to 90 seconds, leaving
 30 seconds of the supplied service's 32-minute stop limit for teardown.
 It logs progress every five seconds and reports any rows still owned.
 
@@ -7125,7 +7150,8 @@ has not entered the drain, the count is unavailable. With a readable
 `fib-owned.json` and the same table signature, the next start checks the
 kernel and removes matching rows that are no longer wanted.
 
-Before removing a table or changing its signature offline, let the running
+Before removing a table or changing its signature offline without a prepared
+restart, let the running
 daemon withdraw its routes and verify the table is clear. For example,
 remove the table by live reload and check `ip -N -4 route show table 1000`
 and `ip -N -6 route show table 1000`. If shutdown was incomplete,

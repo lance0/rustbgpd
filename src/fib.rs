@@ -435,13 +435,25 @@ pub(crate) struct FibRoute {
     // receipt nor a cloned route. Relaxed loads/stores suffice: only the FIB
     // actor accesses these marks, including across its async page requests.
     pass: AtomicU8,
-    pub recovered: bool,
+    pub replay: Replay,
+}
+
+/// What a restart still expects for one recorded row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replay {
+    /// The table accepted a best path since the start, or no restart waits.
+    Answered,
+    /// Read from the receipt, and no accepted best path so far.
+    Awaited,
+    /// The wait ended and the row could not be withdrawn yet. Saved with the
+    /// row, so that another crash cannot let it wait again.
+    Ended,
 }
 
 impl Clone for FibRoute {
     fn clone(&self) -> Self {
         let mut row = Self::with_value(self.key, Arc::clone(&self.value));
-        row.recovered = self.recovered;
+        row.replay = self.replay;
         row.set_seen(self.seen());
         row
     }
@@ -567,7 +579,7 @@ impl FibRoute {
             value,
             seen: true.into(),
             pass: AtomicU8::default(),
-            recovered: false,
+            replay: Replay::Answered,
         }
     }
 
@@ -861,11 +873,18 @@ impl FibRouteTarget {
 }
 
 /// An unfinished restart or ordinary drain. An empty mask means that no
-/// family may wait again until all recovered rows have replayed or left.
+/// family waits; the next completed pass then ends the restart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FibRecovery {
     pub until_boot_ms: u64,
     pub waiting: [bool; 2],
+}
+
+impl FibRecovery {
+    /// Index of the prefix's address family in `waiting`.
+    pub(crate) fn family(prefix: Prefix) -> usize {
+        usize::from(matches!(prefix, Prefix::V6(_)))
+    }
 }
 
 /// Daemon-owned route state. Updated only after successful apply ops.
@@ -892,25 +911,57 @@ pub(crate) struct FibOwnedState {
     /// `transition_tables` is empty.
     pub transition_empty: bool,
     pub recovery: Option<FibRecovery>,
+    /// Written only by a prepared restart: the routes stay on purpose, so the
+    /// next start finds their rows by table id and metric even if the other
+    /// settings of the table changed.
+    pub kept_on_purpose: bool,
 }
 
 impl FibOwnedState {
-    /// Any current best ends the restart hold, before filters or next-hop
-    /// checks. Even a no-op or rejected projection answers this prefix.
-    fn observe_best(&mut self, key: &FibRouteKey) -> Option<&FibRoute> {
+    /// A best path that the table accepts ends the restart hold of its prefix,
+    /// even if nothing changes in the kernel. A rejected one does not.
+    fn accept_best(&mut self, key: &FibRouteKey) -> Option<&FibRoute> {
         let row = self.routes.get_mut(key)?;
-        if row.recovered {
-            row.recovered = false;
+        if row.replay != Replay::Answered {
+            // The saved row still says that it may not wait again.
+            self.receipt_pending |= row.replay == Replay::Ended;
+            row.replay = Replay::Answered;
             if row.held() {
                 row.clear_wanted();
             }
         }
         if let Some(alternate) = self.in_flight.get_mut(key) {
-            alternate.recovered = false;
+            alternate.replay = Replay::Answered;
             // A dump can choose either value. Project independently until then.
             return None;
         }
         Some(row)
+    }
+
+    /// Whether the restart still waits for a best path for this row.
+    pub(crate) fn awaits_best(&self, row: &FibRoute) -> bool {
+        row.replay == Replay::Awaited && self.holds(row.key.prefix)
+    }
+
+    /// Whether this pass already wants the row, with a single known value.
+    fn wanted(&self, key: &FibRouteKey) -> bool {
+        !self.in_flight.contains_key(key) && self.routes.get(key).is_some_and(FibRoute::wanted)
+    }
+
+    fn holds(&self, prefix: Prefix) -> bool {
+        self.recovery
+            .is_some_and(|r| r.waiting[FibRecovery::family(prefix)])
+    }
+
+    /// The restart is over for every family. Rows that are still here without
+    /// an accepted best path may not wait again after another crash.
+    pub(crate) fn end_recovery(&mut self) {
+        self.recovery = None;
+        for row in self.routes.values_mut().chain(self.in_flight.values_mut()) {
+            if row.replay == Replay::Awaited {
+                row.replay = Replay::Ended;
+            }
+        }
     }
 }
 
@@ -1702,9 +1753,6 @@ impl FibIntentBuilder {
                     metric: table.key.metric,
                     prefix: route.prefix,
                 };
-                let prior = owned
-                    .as_deref_mut()
-                    .and_then(|state| state.observe_best(&key));
                 if !table.allows_peer(route.peer, &self.peer_groups) {
                     push_filter_drop(
                         record_filter_drops,
@@ -1771,11 +1819,12 @@ impl FibIntentBuilder {
                         >= limit as usize)
                     && !state.intent.routes.contains_key(&key)
                     && !state.intent.retained_keys.contains(&key)
-                    && !(record_filter_drops && prior.is_some_and(FibRoute::wanted))
+                    && !(record_filter_drops
+                        && owned.as_deref().is_some_and(|owned| owned.wanted(&key)))
                 {
                     record_over_route_limit(
                         &mut state.intent,
-                        owned.as_deref(),
+                        owned.as_deref_mut(),
                         &mut state.route_limit_drops,
                         table.name,
                         key,
@@ -1789,6 +1838,9 @@ impl FibIntentBuilder {
                 // consistent with the row's best-route metadata.
                 let target = FibRouteTarget::from_set_with_best_hop(best_next_hop, eligible);
                 let projected = state.values.project(key, table.table, route, target);
+                let prior = owned
+                    .as_deref_mut()
+                    .and_then(|owned| owned.accept_best(&key));
                 state.intent.insert_projected(
                     projected,
                     prior,
@@ -2051,16 +2103,27 @@ impl FibSlots {
 
 fn record_over_route_limit(
     intent: &mut FibIntent,
-    owned: Option<&FibOwnedState>,
+    mut owned: Option<&mut FibOwnedState>,
     counters: &mut RouteLimitDropCounters,
     table_name: &str,
     key: FibRouteKey,
     route: &Route,
     limit: u32,
 ) {
+    // A full table keeps the row. Only while the restart waits does that not
+    // count as an answer.
+    if let Some(owned) = owned.as_deref_mut()
+        && !owned.holds(route.prefix)
+    {
+        let _ = owned.accept_best(&key);
+    }
     // Each projection state builds one table. Freeze on all eligible keys,
     // but spend the rejection sample only on rows we do not already own.
-    let is_owned = |key: &FibRouteKey| owned.is_some_and(|state| state.routes.contains_key(key));
+    let is_owned = |key: &FibRouteKey| {
+        owned
+            .as_deref()
+            .is_some_and(|state| state.routes.contains_key(key))
+    };
     if intent.frozen_tables.is_empty() {
         intent.frozen_tables.insert(key.table_key(), limit);
         for projected in std::mem::take(&mut intent.routes).into_values() {
