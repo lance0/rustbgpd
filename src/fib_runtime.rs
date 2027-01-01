@@ -741,7 +741,9 @@ async fn run_loop<F>(
                         } else {
                             None
                         };
-                        let reached_apply = pass == Some(ReconcilePassOutcome::ReachedApply);
+                        let complete = pass == Some(ReconcilePassOutcome::ReachedApply);
+                        let reached_apply = complete
+                            || pass == Some(ReconcilePassOutcome::AppliedThenDumpFailed);
                         if signature_write.is_ok() {
                             // Table edits don't retry held keys or consume their wake.
                             window.completed(started);
@@ -768,7 +770,7 @@ async fn run_loop<F>(
                             record_planning_outcome(&metrics, outcome, accepted, &shutdown);
                         }
                         if accepted {
-                            deltas.after_pass(true, &mut fib, &config, &owned, &unresolved, &status_tx.borrow());
+                            deltas.after_pass(complete, &mut fib, &config, &owned, &unresolved, &status_tx.borrow());
                             let _ = reply.send(OwnedFibReplaceOutcome::Applied);
                         } else {
                             if pending || reached_apply { window.changed(); }
@@ -1343,6 +1345,8 @@ enum ReconcilePassOutcome {
     ReachedApply,
     /// Planning completed, but the kernel snapshot was unavailable.
     DumpFailed,
+    /// Changes were made, but the later read for missing withdrawals failed.
+    AppliedThenDumpFailed,
     /// Planning failed before a plan existed.
     PlanningFailed,
     /// Cancelled before planning completed.
@@ -1510,6 +1514,11 @@ where
             .iter()
             .any(|table| !table.allowed_peer_groups.is_empty())
             && seal.peer_groups != first_peer_group_version;
+        // Changes during the pass can put a replacement off to a later pass,
+        // where the limit can still suppress it.
+        if !route_churn && !peer_group_churn {
+            owned.accept_planned(&intent);
+        }
         if peer_group_churn {
             let group_tables: BTreeMap<FibTableKey, &FibTableConfig> = config
                 .tables
@@ -1749,7 +1758,11 @@ where
         let statuses =
             FibStatusRows::reconcile(&previous, failed_dump_statuses(&intent, owned, &reason));
         status_tx.send_replace(Arc::new(statuses));
-        return ReconcilePassOutcome::DumpFailed;
+        return if outcome.owned_changed {
+            ReconcilePassOutcome::AppliedThenDumpFailed
+        } else {
+            ReconcilePassOutcome::DumpFailed
+        };
     }
     // The read showed no row for these owned routes, and routes that change
     // too fast put the repair off to a later pass.
@@ -1957,7 +1970,9 @@ fn record_planning_outcome(
 ) {
     match outcome {
         ReconcilePassOutcome::PlanningFailed => metrics.record_fib_planning_failure(),
-        ReconcilePassOutcome::ReachedApply | ReconcilePassOutcome::DumpFailed => {
+        ReconcilePassOutcome::ReachedApply
+        | ReconcilePassOutcome::DumpFailed
+        | ReconcilePassOutcome::AppliedThenDumpFailed => {
             if active && !shutdown.is_cancelled() {
                 metrics.reset_fib_planning_failures();
             }
@@ -2736,6 +2751,9 @@ where
                 failed_dump_statuses(&FibIntent::default(), owned, &e),
             );
             status_tx.send_replace(Arc::new(statuses));
+            if owned.receipt_pending {
+                owned.receipt_pending = persist_owned_state(config, owned, metrics).is_err();
+            }
             return true;
         }
     };
@@ -8459,6 +8477,68 @@ mod tests {
         assert!(next.awaits_best(&next.routes[&old]));
     }
 
+    /// The limit decision comes after the route was projected: from a later
+    /// prefix of the same walk, or from the pages and the exact answers
+    /// together. The new target then never reaches the kernel.
+    #[tokio::test(start_paused = true)]
+    async fn restart_best_that_a_later_limit_suppresses_is_no_answer() {
+        let replaced = || route(v4(24), ip("192.0.2.2"));
+        let other = || route(v4(25), ip("192.0.2.1"));
+        for rib in [
+            rib_with_routes(vec![replaced(), other()]),
+            rib_with_page_and_exact_routes(
+                vec![other()],
+                vec![replaced()],
+                rustbgpd_rib::RoutePageVersion::default(),
+                rustbgpd_rib::RoutePageVersion::default(),
+            ),
+        ] {
+            let mut config = config();
+            config.tables[0].max_routes = Some(1);
+            let mut owned = one_owned_route();
+            let mut fib = installed_fib(&owned);
+            let (_sender, window) = restart_watch([true, false]);
+            restart::begin(&mut Some(window), &mut owned, &config, &metrics());
+            let mut rows = Vec::new();
+            for rib in [rib, rib_with_routes(Vec::new())] {
+                rows = reconcile_config_for_test(config.clone(), rib, &mut fib, &mut owned).await;
+                assert_eq!(fib.applied, [] as [FibOp; 0]);
+            }
+            assert_eq!(rows[0].reason.as_str(), "restart_hold");
+        }
+    }
+
+    /// Routes change while the pass reads them, so the replacement is put off.
+    /// By the next pass another prefix fills the table.
+    #[tokio::test(start_paused = true)]
+    async fn restart_best_deferred_by_churn_then_suppressed_is_no_answer() {
+        let replaced = || route(v4(24), ip("192.0.2.2"));
+        let churned = rib_with_page_and_exact_routes(
+            vec![replaced()],
+            Vec::new(),
+            rustbgpd_rib::RoutePageVersion::default(),
+            rustbgpd_rib::RoutePageVersion {
+                epoch: 1,
+                generation: 2,
+            },
+        );
+        let mut config = config();
+        config.tables[0].max_routes = Some(1);
+        let mut owned = one_owned_route();
+        let mut fib = installed_fib(&owned);
+        let (_sender, window) = restart_watch([true, false]);
+        restart::begin(&mut Some(window), &mut owned, &config, &metrics());
+        for rib in [
+            churned,
+            rib_with_routes(vec![replaced(), route(v4(25), ip("192.0.2.1"))]),
+            rib_with_routes(Vec::new()),
+        ] {
+            reconcile_config_for_test(config.clone(), rib, &mut fib, &mut owned).await;
+            assert_eq!(fib.applied, [] as [FibOp; 0]);
+        }
+        assert!(owned.awaits_best(&owned.routes[&key(v4(24))]));
+    }
+
     // One route that Linux always refuses must not take the hold away from
     // every other route at the next crash.
     #[tokio::test(start_paused = true)]
@@ -11917,6 +11997,60 @@ metric = 200
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(persisted.tables, previous_signatures);
         handle.shutdown().await;
+    }
+
+    /// Linux skips the old row and the second read fails after the healthy part
+    /// of the table change reached the kernel. Only an untouched kernel may be
+    /// reported as no effect.
+    #[tokio::test(start_paused = true)]
+    async fn replace_tables_reports_changes_made_before_a_failed_second_read() {
+        let old = table("edge", 1000, 200, &["ipv4_unicast"]);
+        let new = table("edge2", 1001, 200, &["ipv4_unicast"]);
+        let mut narrowed = old.clone();
+        narrowed.allowed_neighbors = vec!["203.0.113.99".into()];
+        for (tables, expected) in [
+            (vec![new.clone()], "ambiguous"),
+            (vec![narrowed, new], "applied"),
+            (Vec::new(), "no effect"),
+        ] {
+            let lose = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fib = FakeFib {
+                lose_rows: Some(lose.clone()),
+                fail_retry: Some("interrupted"),
+                ..FakeFib::default()
+            };
+            let rib = rib_with_routes(vec![route(v4(24), ip("192.0.2.1"))]);
+            let (status_tx, mut status) = watch::channel(Arc::new(FibStatusRows::default()));
+            let (event_tx, mut events) = broadcast::channel(16);
+            let handle = spawn_with_fib(
+                config_with(vec![old.clone()]),
+                rib.clone(),
+                rib,
+                fib,
+                metrics(),
+                status_tx,
+                event_tx,
+                CancellationToken::new(),
+                None,
+            );
+            status.changed().await.unwrap();
+            events.try_recv().expect("installed in the first table");
+            lose.store(true, Ordering::SeqCst);
+            let (reply, outcome) = oneshot::channel();
+            handle
+                .command_sender()
+                .send(FibRuntimeCommand::OwnedReplaceTables { tables, reply })
+                .await
+                .unwrap();
+            let outcome = match outcome.await.unwrap() {
+                OwnedFibReplaceOutcome::Applied => "applied",
+                OwnedFibReplaceOutcome::RejectedNoEffect(_) => "no effect",
+                OwnedFibReplaceOutcome::CompensationAmbiguous(_) => "ambiguous",
+            };
+            assert_eq!(events.try_recv().is_ok(), expected != "no effect");
+            assert_eq!(outcome, expected);
+            handle.shutdown().await;
+        }
     }
 
     /// Capture the owned-state file as it stood when each kernel op was sent:
@@ -17550,6 +17684,29 @@ metric = 200
         .await;
         assert!(!owned.receipt_pending);
         assert_eq!(load_owned_state(&config).routes, owned.routes);
+    }
+
+    /// The last withdrawal was confirmed, but its record was not saved. A
+    /// failed read at the stop must not leave the old claim on disk.
+    #[tokio::test]
+    async fn shutdown_drain_writes_an_owed_record_when_its_read_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let mut config = config();
+        config.owned_state_path = Some(path.clone());
+        write_owned_state(&path, &config.tables, &one_owned_route()).unwrap();
+        let mut owned = FibOwnedState {
+            receipt_pending: true,
+            ..Default::default()
+        };
+        let mut fib = FakeFib {
+            fail_dump: Some("netlink unavailable".into()),
+            ..FakeFib::default()
+        };
+        let (status_tx, _status) = watch::channel(Arc::new(FibStatusRows::default()));
+        drain_owned(&config, &mut fib, &metrics(), &status_tx, &mut owned).await;
+        assert!(load_owned_state(&config).routes.is_empty());
+        assert!(!owned.receipt_pending);
     }
 
     #[tokio::test]
