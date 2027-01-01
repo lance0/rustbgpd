@@ -6009,9 +6009,20 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
         .chain(added)
         .chain(removed)
         .collect();
-    let mut note = "One transaction can change only one of these: [[neighbors]], \
-                    [[dynamic_neighbors]], [[fib_tables]], or policy and peer groups.\n"
-        .to_string();
+    let mut note = String::new();
+    if !diff.neighbors.added.is_empty()
+        && (!diff.peer_groups.added.is_empty()
+            || !diff.policy.definitions_added.is_empty()
+            || !diff.policy.neighbor_sets_added.is_empty())
+    {
+        note.push_str(
+            "Add only numbered static neighbors. Use distinct, unoccupied addresses outside dynamic \
+             ranges. Check all links and retained dynamic members. Each new group, policy and \
+             neighbor set must be used by a new neighbor, directly or by inheritance. \
+             Remove unused groups and policies hidden by overrides. Leave existing records \
+             and global chains unchanged.\n",
+        );
+    }
     if !neighbors.is_empty() {
         note.push_str("Neighbors in this change: ");
         note.push_str(&neighbors[..neighbors.len().min(SHOWN)].join("; "));
@@ -6024,6 +6035,14 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
         "A transaction cannot change a neighbor's own policy or chain alone. To change the \
          assignment, edit the daemon's config file and run `rbgp reload`. See \
          docs/reference/operations.md, \"The transactional quartet\".\n"
+    } else if !diff.neighbors.removed.is_empty()
+        && (!diff.peer_groups.removed.is_empty()
+            || !diff.policy.definitions_removed.is_empty()
+            || !diff.policy.neighbor_sets_removed.is_empty())
+    {
+        "Delete only the neighbors first. Then remove the unused groups, policies and neighbor \
+         sets together, or run `rbgp config history`, find the same entry and retry the \
+         rollback at its new index.\n"
     } else {
         "Apply them one after the other, or edit the daemon's config file and run `rbgp reload`.\n"
     });

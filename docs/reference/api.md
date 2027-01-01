@@ -1145,7 +1145,10 @@ applies or every past ID.
 - **Confirm or abort:** with nothing pending, both return `FAILED_PRECONDITION`.
   Use a fresh `confirm_id` per deployment so a delayed call cannot settle a
   later change.
-- **Rollback:** each rollback is a commit. Repeating index 1 undoes the first.
+- **Rollback:** each successful rollback can move the history indexes.
+  If undoing it would delete static neighbors together with their groups,
+  policies or neighbor sets, delete only the neighbors first. Then look up
+  the target entry again, preview it and retry the rollback at its new index.
 
 After a restart, `GetConfigTransactionStatus` starts at `NONE` with an empty
 `confirm_id` whether the daemon confirmed the change or reverted it at boot.
@@ -1589,10 +1592,13 @@ and rebuilds the session for any other, then rolls back on apply or persistence
 failure. A plan that rebuilds a session lists `effective neighbor session
 reshape` in `supported_sections`.
 
-Create policies before the peer groups that reference them, then add static
-neighbors in a separate transaction. Delete in reverse order. Policies and
-peer groups can share one catalog-only transaction, along with `neighbor_sets`
-and global named policy-chain assignments. These are full-snapshot commits:
+You can [add static neighbors with their new groups, policies and neighbor sets](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
+To remove them after confirmation, delete the neighbors first. Then remove
+the unused groups, policies and neighbor sets together, or look up the
+target history entry again and retry the rollback at its new index.
+
+Policies and peer groups can share one catalog-only transaction, along with
+`neighbor_sets` and global named policy-chain assignments. These are full-snapshot commits:
 the daemon updates the live runtime config snapshot and persists the accepted
 TOML, but does not run `SetPolicy` / `SetPeerGroup` live mutation commands.
 

@@ -4240,25 +4240,7 @@ fn new_neighbor_catalog_history_readds_but_cannot_delete_the_bundle() {
         original["entries"][0]["sha256"]
     );
     let file = std::fs::read(&lab.config_path).unwrap();
-    for args in [&["diff", "--history", "3"][..], &["rollback", "3"]] {
-        let refused = rbgp(&lab.grpc_addr, &[&["--json", "config"][..], args].concat());
-        assert_eq!(refused.status.code(), Some(3), "{refused:?}");
-        let reply: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
-        assert_eq!(reply["status"], "rejected");
-        assert!(
-            reply["human_text"]
-                .as_str()
-                .unwrap()
-                .contains("mixed transaction families"),
-            "{reply}"
-        );
-        if args[0] == "diff" {
-            assert_eq!(
-                reply["unsupported_sections"],
-                serde_json::json!(["mixed transaction families"])
-            );
-        }
-    }
+    check_new_neighbor_rollback_refusal(lab);
     assert_eq!(std::fs::read(&lab.config_path).unwrap(), file);
     assert_eq!(lab.effective(), added);
     assert_eq!(
@@ -4266,6 +4248,18 @@ fn new_neighbor_catalog_history_readds_but_cannot_delete_the_bundle() {
         restored
     );
     lab.assert_no_v3_authority("refused rollback");
+
+    // Deleting the neighbor moves the target entry down by one.
+    let delete = rbgp(&lab.grpc_addr, &["neighbor", "127.9.5.61", "delete"]);
+    assert!(delete.status.success(), "{delete:?}");
+    let history = lab.history_with(5);
+    assert_eq!(
+        history["entries"][4]["sha256"],
+        original["entries"][0]["sha256"]
+    );
+    let retry = rbgp_json(&lab.grpc_addr, &["--json", "config", "rollback", "4"]);
+    assert_eq!(retry["status"], "committable");
+    assert_eq!(lab.effective(), before);
 }
 
 #[test]
@@ -4299,13 +4293,34 @@ fn new_neighbor_catalog_first_route_expiry_and_confirm() {
 }
 
 #[test]
-fn new_neighbor_catalog_cannot_reuse_an_existing_address() {
+fn new_neighbor_catalog_rejects_unused_groups_and_duplicate_addresses() {
     let policy = new_customer(62);
     let lab = &policy.lab;
     let _daemon = lab.spawn("daemon.stderr.log");
     let original = std::fs::read(&lab.config_path).unwrap();
     let before = lab.effective();
     let candidate = std::fs::read_to_string(&lab.candidate_path).unwrap();
+    std::fs::write(
+        &lab.candidate_path,
+        format!("{candidate}\n[peer_groups.spare]\n"),
+    )
+    .unwrap();
+    let refused = rbgp(
+        &lab.grpc_addr,
+        &[
+            "--json",
+            "config",
+            "plan",
+            lab.candidate_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    let reply: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let text = reply["human_text"].as_str().unwrap();
+    assert!(text.contains("outside dynamic ranges"), "{text}");
+    assert!(text.contains("Remove unused groups"), "{text}");
+    assert!(text.contains("directly or by inheritance"), "{text}");
+
     std::fs::write(
         &lab.candidate_path,
         candidate.replace("127.9.5.62", "127.9.4.62"),
@@ -4322,4 +4337,26 @@ fn new_neighbor_catalog_cannot_reuse_an_existing_address() {
     );
     assert_eq!(lab.effective(), before);
     assert_eq!(std::fs::read(&lab.config_path).unwrap(), original);
+}
+
+fn check_new_neighbor_rollback_refusal(lab: &Lab) {
+    for args in [&["diff", "--history", "3"][..], &["rollback", "3"]] {
+        let refused = rbgp(&lab.grpc_addr, &[&["--json", "config"][..], args].concat());
+        assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+        let reply: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(reply["status"], "rejected");
+        let text = reply["human_text"].as_str().unwrap();
+        assert!(text.contains("mixed transaction families"), "{text}");
+        assert!(text.contains("Delete only the neighbors first"), "{text}");
+        assert!(
+            text.contains("retry the rollback at its new index"),
+            "{text}"
+        );
+        if args[0] == "diff" {
+            assert_eq!(
+                reply["unsupported_sections"],
+                serde_json::json!(["mixed transaction families"])
+            );
+        }
+    }
 }

@@ -260,22 +260,37 @@ even though SIGHUP can reconcile some of those changes.
 
 You can add numbered static neighbors with the new peer groups, named
 policies and neighbor sets they use. Attach the chains to the new neighbors
-or their new groups. Leave existing records and global chains unchanged.
+or their new groups. A neighbor's own chain or inline policy overrides the
+group's policy in that direction. A policy hidden by every member's override
+counts as unused. Leave existing records and global chains unchanged.
 The plan lists the additions separately. They share one file write, one
 history entry and, if requested, one confirmation deadline.
 
 The daemon refuses this combination if an addition is unused, if an existing
 member would be affected, or if a dynamic range covers a new address. A
-dynamic member can still own an address after its range goes away. The
-usual listener and restart restrictions still apply.
+dynamic member can still own an address after its range goes away. Each new
+address must be free and unique even across links: you cannot add `fe80::1`
+on two interfaces in this transaction. The usual listener and restart
+restrictions still apply.
 
-Abort or expiry removes the additions together. A history rollback is a new
-request: from the original configuration you can roll back to the entry
-that added the neighbors. From the new configuration, **rolling back to the
-entry before the addition is refused** if it would delete the group or
-policies together with the neighbors. `rbgp config diff --history N` reports
-`mixed transaction families`. Nothing changes. To remove them after
-confirmation, delete the neighbors first, then the unused group and policies.
+New neighbors can establish sessions and exchange routes under their final
+policies before the daemon writes the config file. A read during apply can
+show the new groups and policies before all the neighbors appear. On abort
+or expiry, those names can disappear before the last session closes. Each
+session keeps its compiled policies until it closes. Use the change's reply,
+not a concurrent read, to tell whether the change succeeded.
+
+Abort or expiry removes all the additions. A history rollback is a new
+request. It can add the neighbors and their catalog again, but it cannot
+delete both together. In that direction `rbgp config diff --history N` and
+`rbgp config rollback N` report `mixed transaction families` without
+changing anything. After confirmation, remove the additions in two steps:
+
+1. Delete only the neighbors.
+2. Run `rbgp config history` again. Find the same target entry at its new
+   index, preview it, then retry the rollback. If the entry is no longer
+   available, remove the unused groups, policies and neighbor sets together
+   in a second transaction.
 
 ### Neighbor fields that keep the session
 

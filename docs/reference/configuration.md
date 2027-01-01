@@ -7076,7 +7076,9 @@ accepted tables, or restart rustbgpd if the reconciler cannot apply them.
 
 **Config transactions** (ADR-0076): `ConfigService.PlanConfigTransaction` can
 validate a complete candidate TOML and return an optimistic runtime snapshot
-token; `ApplyConfigTransaction` commits one pure runtime family at a time:
+token. `ApplyConfigTransaction` supports
+[adding static neighbors with their new groups, policies and neighbor sets](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy)
+in one transaction. It also supports these changes separately:
 full-set `[[fib_tables]]`, full-set `[[dynamic_neighbors]]`, static
 `[[neighbors]]` add/delete/modify, catalog-only
 policy/neighbor-set/peer-group/global-chain changes, or pure live policy-chain
@@ -7087,8 +7089,8 @@ sessions to be rebuilt. Static members are reconfigured in place with captured
 prior configs; live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist and re-accept
 under the committed config on reconnect (ADR-0086). The apply path re-checks
-the token under the shared runtime-config coordinator, rejects mixed or
-unsupported candidates without mutation, applies live runtime state when the
+the token under the shared runtime-config coordinator, rejects unsupported
+combinations without mutation, applies live runtime state when the
 family has one, persists the exact accepted candidate with an acknowledgement,
 and rolls runtime state back if apply or persistence fails. Live policy-chain
 impact uses Route Refresh to re-evaluate already-received routes, so every

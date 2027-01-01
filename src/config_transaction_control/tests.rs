@@ -1813,7 +1813,6 @@ struct TypedTransactionFakeControl {
     stage_scopes: Arc<Mutex<Vec<TransactionConfigScope>>>,
     /// The `restore` flag of every `PlanAcceptedTransactionConfig` received.
     accepted_plan_restores: Arc<Mutex<Vec<bool>>>,
-    /// `RestoreTransactionConfig` commands received.
     faults: Arc<TransactionFaultSchedule>,
 }
 
