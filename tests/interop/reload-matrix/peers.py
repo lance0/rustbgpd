@@ -166,6 +166,10 @@ def cases():
     yield Case("neighbors.address", {"peer": {"address": "127.0.0.2"}},
                {"peer": {"address": "127.0.0.4"}}, hup="reset", tx="reset", api=_address_api)
     yield _n("remote_asn", 65002, pre={"remote_asn": 65001}, hup="reset", tx="reset")
+    yield _n("local_address", "127.0.0.1", hup="live", tx="reset")
+    yield _n("local_asn", 64999, hup="reset", tx="reset")
+    yield _n("local_asn_mode", "keep-global", pre={"local_asn": 64999},
+             default="replace", hup="reset", tx="reset")
     yield _n("description", "matrix description", default="",
              probe=_probe("description", "127.0.0.2"))
     yield Case(
@@ -208,6 +212,10 @@ def cases():
         probe=_probe("route_reflector_client", False), api=_group_api)
     yield _g("orr_vantage", "192.0.2.10", pre={"route_reflector_client": True},
              extra=_IBGP, hup="reset", tx="reset")
+    yield _g("local_address", "127.0.0.1", hup="live", tx="reset")
+    yield _g("local_asn", 64999, hup="reset", tx="reset")
+    yield _g("local_asn_mode", "keep-global", pre={"local_asn": 64999},
+             default="replace", hup="reset", tx="reset")
     # Linux resolves both scope names to loopback. No link-local address or
     # NET_ADMIN needed: check replacement of the connecting task, not an OPEN.
     link = dict(address="fe80::1", interface="lo", remote_asn=65003, peer_group="link")

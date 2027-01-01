@@ -13,6 +13,7 @@ use rustbgpd_api::server::{ConfigErrorReason, ConfigTransactionApplyError};
 mod deleted_holds;
 mod disable_timeout;
 mod dynamic_limit;
+mod log_level_reuse;
 mod member_without_range;
 mod range_members;
 mod removal_reason;

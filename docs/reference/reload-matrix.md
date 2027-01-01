@@ -204,10 +204,10 @@ session replacements required to apply the configuration. The count does not
 predict additional stops caused by enforcement of the new limits or admission
 rules, which depend on runtime state. The daemon leaves out an interface-only
 neighbor that has no peer yet; `rustbgpd --diff` does not know that and counts
-it. An edit that resolves to the values a session
-already runs is not counted. A group edit counts only the static members
-whose sessions the reload replaces, plus each dynamic range whose members a
-`discard_path_attributes` change resets. A transaction plan also counts
+it. A group edit counts each static neighbor once, even if a sequential reload
+replaces it twice. `summary.dynamic_ranges_with_resets` counts affected ranges
+separately. A range can have no live members or many. SIGHUP counts a range
+when a `discard_path_attributes` change resets its members. A transaction plan also counts
 changes that SIGHUP applies in place, except for
 [fields that keep the session](#neighbor-fields-that-keep-the-session).
 
@@ -298,12 +298,18 @@ changing anything. After confirmation, remove the additions in two steps:
 
 ### Neighbor fields that keep the session
 
-If the resolved settings of a static neighbor stay the same, neither a
-transaction nor SIGHUP replaces its session. Both diff commands show the
+If the resolved settings of a static neighbor stay the same, a transaction
+or a generation reload keeps its session. Both diff commands show the
 changed fields as `configuration only` (`config_only` in JSON). For example,
 writing `hold_time = 90` when the neighbor already inherits 90 saves an
 override. Later group edits no longer change that timer. Removing the override
 or undoing the transaction restores inheritance.
+
+**On a sequential reload, pin the value first.** Apply the override in a
+separate reload before changing the group. If both edits arrive together,
+the group step can reset the session before the member override takes effect,
+even though the final timer is unchanged. The diff names the neighbor at
+the group step and reports `session_reset` for the override.
 
 This also applies when you send back the output of `rbgp config effective`.
 It spells out many defaults and inherited values. Replace every `<redacted>`
@@ -342,8 +348,9 @@ For other changes to resolved settings a transaction resets the neighbor's
 session, although SIGHUP applies many of them in place, such as the prefix
 limits and `admin_down`. The plan then lists `effective neighbor session
 reshape` among its supported sections, as it does for a peer-group edit that
-resets members, and `rbgp config plan` prints the number of
-sessions. To change such a field without a reset, edit the config file and send
+resets members. `rbgp config plan` reports static session replacements and
+dynamic ranges separately. Only eligible members at apply time reset.
+To change such a field without a reset, edit the config file and send
 SIGHUP.
 
 A transaction refuses a direct edit of a neighbor's import or export policy or
@@ -389,10 +396,12 @@ change to what its group gives its members leaves it behind, with what it kept:
 - `rbgp reload` and `rbgp config last-reload` list each under unapplied
   operations as `neighbors.left_running <peer> (<what it kept>)`. The reload is
   still `complete`.
-- If the peer manager does not answer the check in time, the reply says that
-  the daemon could not check, or the reload lists
-  `neighbors.left_running unknown (check not completed)`. The commit or reload
-  stands.
+- A read-only check can time out. The reply then says that the daemon could
+  not check, or the reload lists `neighbors.left_running unknown (check not
+  completed)`. The commit or reload stands. When a transaction also resets
+  dynamic range members, the same request owns the resets and withdrawals.
+  The read timeout does not bound that work. The
+  [settlement watchdog](../how-to/settlement-watchdog.md) still applies.
 - The daemon also logs a warning in every case. For `SetPeerGroup`,
   `DeletePeerGroup` and a gNMI `Set`, whose replies have no field for this, only
   the log names the members.

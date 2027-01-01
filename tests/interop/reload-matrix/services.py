@@ -3,7 +3,6 @@
 import re
 from pathlib import Path
 
-import tomli_w
 from core import Case
 GNMI = "network-instances/network-instance[name=DEFAULT]/protocols/protocol[identifier=BGP][name=BGP]/bgp"
 G_AS = GNMI + "/global/state/as"
@@ -60,6 +59,7 @@ def _evpn_probe(d, patch):
         len(patch.get("ethernet_segments", []))), s
 
 def _evpn_api(d, patch):
+    import tomli_w
     r = d.rpc("ApplyEvpnRuntime", candidate_toml=tomli_w.dumps(d.model(patch)))
     assert r.outcome == 3, r
 

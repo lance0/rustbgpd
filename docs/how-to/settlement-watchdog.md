@@ -165,12 +165,15 @@ ceilings:
 - warm-checkpoint capture and publication: 30 seconds;
 - restart-marker publication or removal: 5 seconds;
 - acquiring the EVPN runtime-apply fence when the checkpoint did not retain it:
-  10 seconds; and
+  10 seconds;
+- waiting for the RIB's `BeginClose` acknowledgement: 5 seconds; and
 - local-MAC, SVI-MAC, L3, and segment actor-drain waits: 5 seconds each.
 
-Those caps can account for 65 seconds of main-task waiting before IMET
-withdrawal begins. After it, right before the sessions close, writing the
-restart marker again can take 5 more seconds. This is a timing decomposition, not a completion guarantee
+Those caps can account for 70 seconds of main-task waiting before IMET
+withdrawal begins. After it and before the sessions close, the kept-routes
+query (1 second when a restart was prepared), enqueuing `CloseOutbound`
+(5 seconds), and renewing the restart marker (5 seconds) can add 11 more
+seconds. This is a timing decomposition, not a completion guarantee
 or a minimum session hold time: stages may be skipped or finish early, and an
 actor that exceeds its wait is detached and can finish after Cease begins. The
 subsequent IMET controller mutex, sequential per-VNI RIB channel handoffs and
@@ -204,9 +207,10 @@ first group of peers has moved, the rest of a policy walk has a two-minute
 stall check: no completed step for two minutes rolls the change back, or
 fences a rollback. The first group has no such check and ends only at the
 30-minute settlement limit. An API change for a neighbor, policy or peer-group
-has a ten-minute reply limit; a SIGHUP reload does not use that limit and ends
-at the 30-minute settlement limit. The ten- and 30-minute fences exit 70
-after five seconds.
+has a ten-minute reply limit. A SIGHUP reload also uses that ten-minute reply
+limit for its configured-owner publication steps; its policy walk ends at the
+30-minute settlement limit and, after the first group, the two-minute stall
+check. The ten- and 30-minute fences exit 70 after five seconds.
 
 Ordinary reads can be refused rather than answered while a member's policy
 step runs; they stay queued and fail with a deadline error. A forward
@@ -250,7 +254,7 @@ The fail-stop diagnostic names one `fence_reason`. In plain language:
 | `budget_expired` | 30 minutes passed without proof of settlement — an actor, persistence, or rollback reply never arrived. | Unknowable from the old process. Durable state decides: whichever config the atomic rename left published is validated and adopted at boot. |
 | `executor_lost` | The daemon-owned task running the mutation died (panic, unwind, abort) after taking ownership. Fail-stop advances to five seconds after the loss rather than waiting out the budget. | Same as `budget_expired`: boot decides from durable state. |
 | `known_divergence` | The daemon *knows* runtime and durable state diverged and cannot repair it in place: a compensating rollback failed (including a FIB-table restoration after an unpublished candidate), a torn-down session identity cannot be restored, finalization of a durably published candidate failed, or a neighbor, policy, or peer-group change could not be published because the config file was edited while it applied. | Not ambiguous — the on-disk authority is known — but the runtime could not be brought back to match it. The restart rebuilds the runtime from disk. |
-| `publication_ambiguous` | The candidate config was renamed into place, but the directory fsync that proves durability did not complete. The complete candidate is visible at the target; the daemon adopted it and did not roll back. | Expect the **new** candidate to be the boot authority. Startup validates the published object and fails closed if it is invalid. |
+| `publication_ambiguous` | A directory sync failed after a rename or removal. For a config rename the daemon adopted the visible file, but its durability is unclear. For journal publication or locator removal the config file may never have changed. | Check the commit-confirm locator and the boot result first. A retained locator triggers verified boot recovery. Otherwise startup validates the config file at the target, old or new, and fails closed if it is invalid. |
 | `acknowledgement_lost` | A mutation, persistence, or finalization command was accepted, and the reply proving completion was lost. Done and not-done are indistinguishable. | Either config may be authoritative. Boot decides; verify before re-issuing (see the runbook). |
 | `operator_forced` | A further SIGINT or SIGTERM arrived during coordinated shutdown while this owner was still settling; the operator chose not to wait out the budget. Nothing is known about how far the mutation got beyond its phase. | Same as `budget_expired`: boot decides from durable state. The pending transaction, if any, is reverted or adopted on the next start exactly as it would be after a watchdog fail-stop. |
 
@@ -392,9 +396,10 @@ present:
   means no earlier accepted effect was observed; it does **not** prove
   that the fenced step had no effect, because an acknowledgement-lost
   step remains ambiguous by definition.
-  `reload_step=not_recorded` means the budget or executor-loss fence won
-  before a typed SIGHUP bucket was recorded. Other operation kinds report
-  `reload_step=not_applicable` and `accepted_effect=false`; the bit is not
+  `reload_step=not_recorded` means the budget, executor-loss, or
+  operator-forced fence won before a typed SIGHUP bucket was recorded. Other
+  operation kinds report `reload_step=not_applicable` and
+  `accepted_effect=false`; the bit is not
   meaningful for those kinds.
 
 The diagnostic deliberately carries no config contents, paths, tokens,
@@ -433,12 +438,15 @@ The mutation that fenced may or may not have landed. Establish which:
   format inventory in
   [format-version-namespaces.md](../reference/format-version-namespaces.md)). A
   locator retained across the restart triggers the verified **boot
-  revert**: the daemon reverts to the pre-transaction config, saves
-  the unconfirmed candidate aside, and says so loudly — an ERROR log
-  line and a `!! commit-confirm boot revert` stderr banner naming the
-  confirm ID. If you see that banner, your last confirmed apply was
-  undone; its candidate is preserved beside the recorded target for
-  inspection and re-apply.
+  revert**: the daemon reverts to the pre-transaction config and says so
+  loudly — an ERROR log line and a `!! commit-confirm boot revert` stderr
+  banner naming the confirm ID. If you see that banner, your last
+  confirmed apply was undone. Usually the unconfirmed candidate is saved
+  beside the recorded target for inspection and re-apply, but an
+  interrupted undo whose recorded replacement is already at the target
+  leaves the config file in place and saves no candidate; the banner says
+  so. Check the locator and this boot result before retrying. Without a
+  locator, the config file at the target is the boot authority.
 - **Ordinary mutation?** Compare the running daemon against what you
   intended:
 
@@ -679,7 +687,10 @@ detached), with a few semantics of its own:
   boot-reverts from the retained commit-confirm journal. Before, the rollback
   re-applied the prior chains as a forward edit, put the candidate back on
   such a failure, and reported `ABORT_FAILED` or `AUTO_REVERT_FAILED` with the
-  candidate still running.
+  candidate still running. The machine status can still show
+  `abort_failed` or `auto_revert_failed` while the owner fences; its human
+  advice then says supervised recovery is required and a retry or confirm
+  will not help.
 - **A commit-confirmed rollback waits for a busy RIB.** When it changes a
   conditional advertisement and the RIB queue stays full, an abort, gNMI
   cancel or auto-revert waits for room, for up to the 30-minute settlement

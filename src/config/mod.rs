@@ -3400,18 +3400,17 @@ pub(crate) fn neighbor_change_hot_applicable_in(
 pub(crate) fn transaction_keeps_session(changes: &[FieldChange]) -> bool {
     !changes.is_empty()
         && changes.iter().all(|change| {
-            change.impact == Some(ConfigFieldImpact::ConfigOnly)
-                || matches!(
-                    change.field.as_ref(),
-                    "description"
-                        | "admin_down_reason"
-                        | "gr_eor_grace_time"
-                        | "gr_peer_restart_time_max"
-                        | "gr_stale_routes_time"
-                        | "local_ipv6_nexthop"
-                        | "log_level"
-                        | "remove_private_as"
-                )
+            matches!(
+                change.field.as_ref(),
+                "description"
+                    | "admin_down_reason"
+                    | "gr_eor_grace_time"
+                    | "gr_peer_restart_time_max"
+                    | "gr_stale_routes_time"
+                    | "local_ipv6_nexthop"
+                    | "log_level"
+                    | "remove_private_as"
+            )
         })
 }
 
@@ -4187,13 +4186,20 @@ pub struct NeighborChangeSummary {
     /// Whether a SIGHUP of the diff ends the session.
     #[serde(skip)]
     pub resets_session: bool,
+    // A sequential group step can replace a member even when the final
+    // settings match. Transactions compare only the final settings.
+    #[serde(skip)]
+    config_only: bool,
 }
 
 impl NeighborChangeSummary {
     /// Whether the neighbor resolves to the settings that it already has.
     pub(crate) fn config_only(&self) -> bool {
-        !self.changes.is_empty()
-            && (self.changes.iter()).all(|c| c.impact == Some(ConfigFieldImpact::ConfigOnly))
+        self.config_only
+    }
+
+    pub(crate) fn transaction_keeps_session(&self) -> bool {
+        self.config_only || transaction_keeps_session(&self.changes)
     }
 }
 
@@ -4422,46 +4428,48 @@ impl ConfigDiff {
         self.has_actionable_changes() || self.has_informational_changes()
     }
 
-    /// Distinct config entries (static neighbors or dynamic ranges) whose
-    /// live session(s) the classifiers say will reset when this diff is
-    /// applied: changed neighbors that the reload replaces, plus
-    /// inheritance-driven impacts that end the session, plus
-    /// rebound interface-only neighbors. Counts config entries, not live TCP
-    /// sessions (a dynamic range counts once however many sessions it
-    /// currently holds). The daemon leaves out an interface-only neighbor that
-    /// has no peer; `rustbgpd --diff` cannot know and counts it.
+    /// Static session replacements, including bound interface-only peers.
+    #[cfg(test)]
     pub fn session_reset_entries(&self) -> usize {
+        self.reset_counts().0
+    }
+
+    /// A dynamic range can have zero or many live members at commit.
+    fn reset_counts(&self) -> (usize, usize) {
         let mut entries: std::collections::BTreeSet<(&str, Option<&str>)> = self
             .neighbors
             .changed
             .iter()
             .filter(|change| {
                 if self.applied_by_transaction {
-                    !transaction_keeps_session(&change.changes)
+                    !change.transaction_keeps_session()
                 } else {
                     change.resets_session
                 }
             })
             .map(|change| (change.address.as_str(), change.interface.as_deref()))
             .collect();
-        entries.extend(
-            self.effective_neighbor_impact
-                .iter()
-                .filter(|impact| {
-                    if self.applied_by_transaction {
-                        !impact.kind.is_policy_chain()
-                    } else {
-                        impact.resets_session
-                    }
-                })
-                .map(|impact| (impact.address.as_str(), impact.interface.as_deref())),
-        );
+        let mut ranges = 0;
+        for impact in &self.effective_neighbor_impact {
+            let reset = if self.applied_by_transaction {
+                !impact.kind.is_policy_chain()
+            } else {
+                impact.resets_session
+            };
+            if reset {
+                if impact.is_dynamic_range {
+                    ranges += 1;
+                } else {
+                    entries.insert((impact.address.as_str(), impact.interface.as_deref()));
+                }
+            }
+        }
         entries.extend(
             self.interface_only_rebinds
                 .iter()
                 .map(|label| (label.as_str(), None)),
         );
-        entries.len()
+        (entries.len(), ranges)
     }
 
     /// Static and interface-only neighbors that the candidate adds, changes
@@ -4522,7 +4530,7 @@ pub(crate) fn policy_definition_plan_note(
 
 /// Terraform-style rollup line for the human diff: neighbor
 /// add/change/remove counts, the session-reset count from
-/// [`ConfigDiff::session_reset_entries`], and whether a daemon restart is
+/// `ConfigDiff::reset_counts`, and whether a daemon restart is
 /// required for part of the change.
 pub(crate) fn plan_summary_line(diff: &ConfigDiff) -> String {
     use std::fmt::Write as _;
@@ -4552,11 +4560,11 @@ pub(crate) fn plan_summary_line(diff: &ConfigDiff) -> String {
         counts.push("no neighbor changes".to_string());
     }
     let mut line = format!("Plan: {}", counts.join(", "));
-    let resets = diff.session_reset_entries();
+    let (resets, ranges) = diff.reset_counts();
     match resets {
         // A restart-required change resets every session anyway, so a
         // "no session resets" claim would mislead.
-        0 if !diff.has_restart_required_changes() => {
+        0 if ranges == 0 && !diff.has_restart_required_changes() => {
             line.push_str(" · no session resets expected");
         }
         0 => {}
@@ -4564,6 +4572,21 @@ pub(crate) fn plan_summary_line(diff: &ConfigDiff) -> String {
         n => {
             let _ = write!(line, " · {n} sessions will reset");
         }
+    }
+    if !diff.applied_by_transaction {
+        for peer in &diff.neighbors.changed {
+            if peer.config_only && peer.resets_session {
+                let label = scoped_neighbor_label(&peer.address, peer.interface.as_deref());
+                let _ = write!(line, " · {label} resets at the group step");
+            }
+        }
+    }
+    if ranges != 0 {
+        let noun = if ranges == 1 { "range" } else { "ranges" };
+        let _ = write!(
+            line,
+            " · eligible sessions in {ranges} dynamic {noun} will reset"
+        );
     }
     if diff.has_restart_required_changes() {
         line.push_str(" · daemon restart required for some changes");
@@ -5845,7 +5868,7 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
     if !class.supported_sections.contains(&reshape)
         && (!diff.interface_only_rebinds.is_empty()
             || (diff.neighbors.changed.iter())
-                .any(|neighbor| !transaction_keeps_session(&neighbor.changes)))
+                .any(|neighbor| !neighbor.transaction_keeps_session()))
     {
         class.supported_sections.push(reshape);
     }
@@ -6437,11 +6460,10 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
     // A refused candidate applies nothing: keep the rejection reason but
     // report no applied neighbors/policy or their counts.
     let suppressed = diff.reload_refused();
-    let applied_counts = if suppressed {
-        (0, 0, 0, 0)
+    let ([added, changed, removed], (sessions, ranges)) = if suppressed {
+        ([0; 3], (0, 0))
     } else {
-        let [added, changed, removed] = diff.neighbor_counts();
-        (added, changed, removed, diff.session_reset_entries())
+        (diff.neighbor_counts(), diff.reset_counts())
     };
     let rotation = diff.live_tcp_ao_rotation();
     let reload_applied = if suppressed {
@@ -6493,10 +6515,11 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
         "ebgp_requires_policy": &diff.ebgp_requires_policy,
         "global_changes": &diff.global_changes,
         "summary": {
-            "neighbors_added": applied_counts.0,
-            "neighbors_changed": applied_counts.1,
-            "neighbors_removed": applied_counts.2,
-            "sessions_will_reset": applied_counts.3,
+            "neighbors_added": added,
+            "neighbors_changed": changed,
+            "neighbors_removed": removed,
+            "sessions_will_reset": sessions,
+            "dynamic_ranges_with_resets": ranges,
             "restart_required": diff.has_restart_required_changes(),
             "declared_datasets_count": diff.policy.declared_datasets_count,
         },
@@ -7232,6 +7255,7 @@ pub fn diff_config_running(
                         NeighborChangeSummary {
                             address: n.address.clone(),
                             interface: n.interface.clone(),
+                            config_only: false,
                             resets_session: changes.iter().any(FieldChange::resets_session),
                             changes,
                         }
@@ -7400,6 +7424,19 @@ pub fn diff_config_running(
             change.resets_session = change.changes.iter().any(FieldChange::resets_session);
         }
         expect_sequential_group_resets(&mut diff, old, &reload_new);
+    } else if matches!(diff.sighup_route, SighupReloadRoute::Generation) {
+        // A hot edit (e.g. description) can accompany explicit defaults.
+        // The generation planner found no change to any reset-only knob.
+        for neighbor in &mut diff.neighbors.changed {
+            if !neighbor.resets_session {
+                for field in &mut neighbor.changes {
+                    if field.resets_session() {
+                        field.impact = Some(ConfigFieldImpact::ConfigOnly);
+                        field.annotation = Some("configuration only");
+                    }
+                }
+            }
+        }
     }
     diff
 }
@@ -7420,6 +7457,12 @@ fn expect_sequential_group_resets(diff: &mut ConfigDiff, old: &Config, new: &Con
                 )
                 && !comparison.unchanged(old, member, new, member)
         });
+        if change.config_only && change.resets_session {
+            for field in &mut change.changes {
+                field.impact = Some(ConfigFieldImpact::SessionReset);
+                field.annotation = Some("session reset: group applies before member override");
+            }
+        }
     }
     let groups: HashMap<_, _> = (old.neighbors.iter())
         .map(|neighbor| (neighbor_key(neighbor), neighbor.peer_group.as_ref()))
@@ -8757,7 +8800,7 @@ fn compute_effective_neighbor_impact(
         .map(|n| {
             (
                 (n.address.as_str(), n.interface.as_deref()),
-                (&mut n.changes, &mut n.resets_session),
+                (&mut n.changes, &mut n.resets_session, &mut n.config_only),
             )
         })
         .collect();
@@ -8780,7 +8823,8 @@ fn compute_effective_neighbor_impact(
         let resets = !unchanged
             && resolved_session_change(&old_resolved, &new_resolved)
                 == Some(ReloadPeerActionKind::Replace);
-        if let Some((changes, resets_session)) = direct.remove(&key) {
+        if let Some((changes, resets_session, config_only)) = direct.remove(&key) {
+            *config_only = unchanged;
             *resets_session = resets;
             reconcile_direct_neighbor_changes(changes, unchanged, resets);
         }

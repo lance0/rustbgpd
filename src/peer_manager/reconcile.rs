@@ -771,7 +771,7 @@ impl PeerManager {
                     .neighbors
                     .changed
                     .iter()
-                    .filter(|neighbor| !crate::config::transaction_keeps_session(&neighbor.changes))
+                    .filter(|neighbor| !neighbor.transaction_keeps_session())
                     .map(|neighbor| (neighbor.address.as_str(), neighbor.interface.as_deref())),
             )
             .chain(
