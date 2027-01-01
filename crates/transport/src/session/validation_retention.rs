@@ -2088,12 +2088,12 @@ impl PeerSession {
     async fn reset_for_lost_replay(&mut self) {
         warn!(
             peer = %self.peer_label,
-            "retained routes were dropped before the current import policy ran over them, and the \
-             peer cannot send them again; resetting the session"
+            "retained routes were dropped before they were evaluated again, and the peer cannot \
+             send them again; resetting the session"
         );
         self.local_notification_teardown = true;
         let reason = rustbgpd_wire::notification::encode_shutdown_communication(
-            "import policy change needs the routes again",
+            "received routes are needed again for evaluation",
         );
         self.drive_fsm(Event::AdministrativeReset {
             reason: Some(reason),

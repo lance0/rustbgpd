@@ -529,6 +529,50 @@ async fn switching_to_shutdown_enforces_the_path_limit_of_vpn_and_labeled_famili
     }
 }
 
+/// `block` withheld a path that `warning` lets in. These families keep no
+/// routes, so the peer is asked for the family.
+#[tokio::test]
+async fn leaving_block_asks_for_withheld_vpn_and_labeled_paths() {
+    for family in PrefixLimitFamily::ALL {
+        let (afi, safi) = family.afi_safi();
+        if !matches!(safi, Safi::MplsVpn | Safi::LabeledUnicast) {
+            continue;
+        }
+        for (paths, receive_max, asks) in [(1, 1, false), (2, 1, true), (2, 0, false)] {
+            let config = mode_config(MaxPrefixAction::Block);
+            let (mut session, _rx, _notify, _wire) = notifying_session(config).await;
+            install_family_session(&mut session, family, true);
+            session.config.peer.paths_limit_receive_max = receive_max;
+            let (priority, mut frames) = mpsc::unbounded_channel();
+            session.writer_priority_tx = Some(priority);
+            session.writer_refresh_pending = Some(super::writer::RefreshPending::default());
+            let announced: Vec<_> = (1..=paths).map(|path_id| (1, path_id)).collect();
+            session
+                .process_update(family_update(family, &announced, &[], true))
+                .await;
+            for _repeat in 0..2 {
+                let update = mode_runtime_update(&session, None, MaxPrefixAction::Warning);
+                let (reply, done) = oneshot::channel();
+                let _ = session
+                    .handle_command(PeerCommand::UpdateRuntimeConfig {
+                        refusable: true,
+                        config: Box::new(update),
+                        ticket: crate::CommandTicket::default(),
+                        reply,
+                    })
+                    .await;
+                done.await.unwrap().unwrap();
+            }
+            let asked: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok())
+                .map(|frame| frame[19..23].to_vec())
+                .collect();
+            let request = vec![0, u8::try_from(afi as u16).unwrap(), 0, safi as u8];
+            let expected = if asks { vec![request] } else { vec![] };
+            assert_eq!(asked, expected, "{family:?} {paths} of {receive_max}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn gr_replay_vpn_path_block_preserves_the_admitted_sibling() {
     let family = PrefixLimitFamily::L3vpnIpv4;

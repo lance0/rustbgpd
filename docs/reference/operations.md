@@ -2762,8 +2762,10 @@ replaced at the cap, and a withdrawal releases its slot. Under `"block"`, a
 net-new over-limit ID is withheld; recovery requires peer reannouncement or
 a session reset. With `retain_pre_policy` and no received-prefix bound, the
 session keeps the withheld unicast ID and evaluates it again when its prefix
-has room. Under `"shutdown"`, the peer receives Cease/1 and is latched
-off as above, and the attempt counts as `"shutdown"` at any `receive_max`.
+has room. Changing `"block"` to `"warning"` lets withheld IDs in: kept ones are
+evaluated again, and for the others the session requests one route refresh for
+each family that had an over-limit ID. Under `"shutdown"`, the peer receives
+Cease/1 and is latched off as above, and the attempt counts as `"shutdown"` at any `receive_max`.
 While the session evaluates
 [kept routes](configuration.md#keep-pre-policy-routes-retain_pre_policy) again,
 an over-limit unicast ID it keeps waits for the result instead. It counts as an
