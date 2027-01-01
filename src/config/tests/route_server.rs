@@ -239,7 +239,7 @@ fn orr_vantage_without_linkstate_raises_an_advisory() {
         "advisory must name the consequence: {text}"
     );
     assert!(
-        text.contains("Add \"linkstate\" to the families"),
+        text.contains("Add \"linkstate\" or \"linkstate_vpn\" to the families"),
         "advisory must give the action: {text}"
     );
     // One line, so a log record stays one record.
@@ -289,6 +289,18 @@ fn orr_advisory_accounts_for_dynamic_peer_group_topology() {
             "static vantage with dynamic feed clears",
             vantage,
             "families = [\"linkstate\"]",
+            false,
+        ),
+        (
+            "static VPN feed clears",
+            "families = [\"linkstate_vpn\"]",
+            vantage,
+            false,
+        ),
+        (
+            "dynamic VPN feed clears",
+            vantage,
+            "families = [\"linkstate_vpn\"]",
             false,
         ),
         (

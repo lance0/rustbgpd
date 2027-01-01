@@ -583,7 +583,7 @@ fn check_reports_a_validation_origin_warning() {
         "warning did not name the condition:\n{stderr}"
     );
     assert!(
-        stderr.contains("Add \"linkstate\" to the families"),
+        stderr.contains("Add \"linkstate\" or \"linkstate_vpn\" to the families"),
         "warning did not give the action:\n{stderr}"
     );
 }
