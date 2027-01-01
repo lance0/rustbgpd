@@ -3512,8 +3512,7 @@ fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
         && old.llgr_stale_time == new.llgr_stale_time
         && old.local_address == new.local_address
         && old.local_asn == new.local_asn
-        && old.local_asn_mode.as_deref().unwrap_or("replace")
-            == new.local_asn_mode.as_deref().unwrap_or("replace")
+        && old.local_asn_mode == new.local_asn_mode
         && old.local_ipv6_nexthop == new.local_ipv6_nexthop
         && old.route_reflector_client == new.route_reflector_client
         && old.orr_vantage == new.orr_vantage

@@ -3221,3 +3221,144 @@ local_asn = 65100
         crate::config::ReloadPeerActionKind::Replace
     );
 }
+
+#[test]
+fn local_asn_mode_explicit_replace_over_group_mode_resets_only_that_neighbor() {
+    for group_mode in ["keep-global", "prepend-both"] {
+        let inherited_toml = local_asn_base_toml(&format!(
+            r#"[peer_groups.migrating]
+local_asn = 65100
+local_asn_mode = "{group_mode}"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "migrating"
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+peer_group = "migrating"
+"#
+        ));
+        let explicit_replace_toml = local_asn_base_toml(&format!(
+            r#"[peer_groups.migrating]
+local_asn = 65100
+local_asn_mode = "{group_mode}"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "migrating"
+local_asn_mode = "replace"
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+peer_group = "migrating"
+"#
+        ));
+
+        let inherited = parse(&inherited_toml).unwrap();
+        let explicit_replace = parse(&explicit_replace_toml).unwrap();
+
+        for (direction, before, after) in [
+            ("add explicit replace", &inherited, &explicit_replace),
+            ("remove explicit replace", &explicit_replace, &inherited),
+        ] {
+            let raw_diff = crate::config::diff_neighbors(&before.neighbors, &after.neighbors);
+            assert_eq!(
+                raw_diff
+                    .changed
+                    .iter()
+                    .map(|n| n.address.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["10.0.0.2"],
+                "{group_mode} ({direction}): raw diff must report only 10.0.0.2"
+            );
+
+            let actions = crate::config::plan_reload_peer_actions(before, after).unwrap();
+            assert_eq!(
+                actions.len(),
+                1,
+                "{group_mode} ({direction}): only one session must reset"
+            );
+            assert_eq!(
+                actions[0].key.address,
+                "10.0.0.2".parse::<IpAddr>().unwrap(),
+                "{group_mode} ({direction})"
+            );
+            assert_eq!(
+                actions[0].kind,
+                crate::config::ReloadPeerActionKind::Replace,
+                "{group_mode} ({direction})"
+            );
+
+            let cfg_diff = crate::config::diff_config(before, after);
+            assert_eq!(cfg_diff.neighbors.changed.len(), 1);
+            assert_eq!(cfg_diff.neighbors.changed[0].address, "10.0.0.2");
+            assert!(
+                cfg_diff.neighbors.changed[0].resets_session,
+                "{group_mode} ({direction}): direct summary must mark session reset"
+            );
+            assert!(
+                !crate::config::transaction_keeps_session(&cfg_diff.neighbors.changed[0].changes),
+                "{group_mode} ({direction}): transaction must rebuild session, not keep it"
+            );
+
+            let tx_class = crate::config::classify_config_transaction_v1(&cfg_diff);
+            assert_eq!(
+                tx_class.unsupported_sections,
+                Vec::<String>::new(),
+                "{group_mode} ({direction}): transaction must be supported"
+            );
+            assert!(
+                tx_class
+                    .supported_sections
+                    .iter()
+                    .any(|s| s == crate::config::TRANSACTION_NEIGHBOR_MODIFY_SECTION),
+                "{group_mode} ({direction}): transaction must classify as neighbor modify, got {:?}",
+                tx_class.supported_sections
+            );
+        }
+    }
+}
+
+#[test]
+fn local_asn_mode_explicit_replace_without_group_mode_resets_nothing() {
+    let no_group_default = parse(&local_asn_base_toml(
+        r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+local_asn = 65100
+"#,
+    ))
+    .unwrap();
+    let no_group_explicit = parse(&local_asn_base_toml(
+        r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+local_asn = 65100
+local_asn_mode = "replace"
+"#,
+    ))
+    .unwrap();
+    for (before, after) in [
+        (&no_group_default, &no_group_explicit),
+        (&no_group_explicit, &no_group_default),
+    ] {
+        assert_eq!(
+            crate::config::plan_reload_peer_actions(before, after).unwrap(),
+            Vec::new()
+        );
+        let cfg_diff = crate::config::diff_config(before, after);
+        assert_eq!(cfg_diff.effective_neighbor_impact.len(), 0);
+        assert!(
+            cfg_diff
+                .neighbors
+                .changed
+                .iter()
+                .all(|c| !c.resets_session && c.config_only())
+        );
+    }
+}
