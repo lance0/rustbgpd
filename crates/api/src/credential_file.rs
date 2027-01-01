@@ -20,8 +20,8 @@
 //! ACL's mask, not a grant to the owning group.
 //!
 //! The runtime state directory rule lives here too, for the same reason: the
-//! daemon refuses to start on a directory that fails it, and `rbgp doctor`
-//! applies it as `state_dir.writable`.
+//! daemon refuses to start on a directory, or a parent of one, that fails it,
+//! and `rbgp doctor` applies it as `state_dir.writable`.
 //!
 //! Messages quote the path: a token can stand where its path belongs, and the
 //! recorded load error hides quoted text.
@@ -122,6 +122,47 @@ pub fn runtime_state_dir_path(path: &Path) -> Option<PathBuf> {
 #[must_use]
 pub fn runtime_state_dir_accepted(metadata: &Metadata, uid: u32) -> bool {
     metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0
+}
+
+/// Rule for one directory above the runtime state directory. The daemon
+/// refuses a directory owned by anyone other than root or the daemon user,
+/// or writable by another user (world, or a group other than the daemon's)
+/// without the sticky bit. A group-writable directory needs the daemon's
+/// group to judge; when it is unknown the rule returns
+/// [`RuntimeStateAncestorVerdict::GroupWriteUnknown`] instead of guessing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeStateAncestorVerdict {
+    Accepted,
+    ForeignOwner,
+    SharedWritable,
+    GroupWriteUnknown,
+}
+
+/// Judge one ancestor directory with the daemon's runtime-state rule.
+#[must_use]
+pub fn judge_runtime_state_ancestor(
+    metadata: &Metadata,
+    daemon_user: u32,
+    daemon_group: Option<u32>,
+) -> RuntimeStateAncestorVerdict {
+    let mode = metadata.mode();
+    if metadata.uid() != 0 && metadata.uid() != daemon_user {
+        return RuntimeStateAncestorVerdict::ForeignOwner;
+    }
+    if mode & 0o1000 != 0 {
+        return RuntimeStateAncestorVerdict::Accepted;
+    }
+    if mode & 0o002 != 0 {
+        return RuntimeStateAncestorVerdict::SharedWritable;
+    }
+    if mode & 0o020 != 0 {
+        return match daemon_group {
+            Some(gid) if metadata.gid() == gid => RuntimeStateAncestorVerdict::Accepted,
+            Some(_) => RuntimeStateAncestorVerdict::SharedWritable,
+            None => RuntimeStateAncestorVerdict::GroupWriteUnknown,
+        };
+    }
+    RuntimeStateAncestorVerdict::Accepted
 }
 
 /// The judgement on one credential file.
@@ -435,6 +476,60 @@ mod tests {
         }
         assert_eq!(runtime_state_dir_path(Path::new("state/..")), None);
         assert_eq!(runtime_state_dir_path(Path::new("")), None);
+    }
+
+    #[test]
+    fn runtime_state_ancestor_rule_matches_the_daemon_owner_group_and_sticky_rule() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ancestor");
+        std::fs::create_dir(&dir).unwrap();
+        let me = nix::unistd::geteuid().as_raw();
+        let my_gid = nix::unistd::getegid().as_raw();
+        let judge = |mode: u32, uid: u32, gid: Option<u32>| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            let metadata = std::fs::symlink_metadata(&dir).unwrap();
+            judge_runtime_state_ancestor(&metadata, uid, gid)
+        };
+        assert_eq!(
+            judge(0o700, me, Some(my_gid)),
+            RuntimeStateAncestorVerdict::Accepted
+        );
+        assert_eq!(
+            judge(0o755, me, None),
+            RuntimeStateAncestorVerdict::Accepted
+        );
+        assert_eq!(
+            judge(0o770, me, Some(my_gid)),
+            RuntimeStateAncestorVerdict::Accepted,
+            "the daemon's own group may write"
+        );
+        assert_eq!(
+            judge(0o770, me, Some(my_gid.wrapping_add(1))),
+            RuntimeStateAncestorVerdict::SharedWritable
+        );
+        assert_eq!(
+            judge(0o770, me, None),
+            RuntimeStateAncestorVerdict::GroupWriteUnknown
+        );
+        assert_eq!(
+            judge(0o777, me, Some(my_gid)),
+            RuntimeStateAncestorVerdict::SharedWritable
+        );
+        assert_eq!(
+            judge(0o1777, me, None),
+            RuntimeStateAncestorVerdict::Accepted,
+            "the sticky bit protects a shared directory"
+        );
+        assert_eq!(
+            judge(0o700, me.wrapping_add(1), Some(my_gid)),
+            RuntimeStateAncestorVerdict::ForeignOwner
+        );
+        assert_eq!(
+            judge(0o1700, me.wrapping_add(1), Some(my_gid)),
+            RuntimeStateAncestorVerdict::ForeignOwner,
+            "a sticky foreign-owned directory is still refused"
+        );
     }
 
     #[test]

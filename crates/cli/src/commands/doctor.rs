@@ -28,6 +28,9 @@ use crate::connection::{
     Connection, EFFECTIVE_CONFIG_RPC_TIMEOUT, LocalProcess, READ_RPC_TIMEOUT, proc_start_ticks,
     rpc_with_timeout,
 };
+use crate::credential_file::{
+    DaemonIdentity, RuntimeStateAncestorVerdict, judge_runtime_state_ancestor,
+};
 use crate::error::CliError;
 use crate::output::{self, JsonNeighbor, outln};
 use crate::proto::control_service_client::ControlServiceClient;
@@ -3551,6 +3554,7 @@ fn evpn_core_isolation_checks(document: &toml::Value, metrics: Option<&str>) -> 
         .and_then(toml::Value::as_bool)
         .unwrap_or(false);
     let states = state_set(metrics.unwrap_or_default(), "evpn_es_core_isolation_state");
+    let state_dir = config_state_dir(document).unwrap_or_else(|| DEFAULT_STATE_DIR.to_string());
     let bound = if enabled {
         config_rows(document, &["ethernet_segments"])
     } else {
@@ -3584,7 +3588,7 @@ fn evpn_core_isolation_checks(document: &toml::Value, metrics: Option<&str>) -> 
                         active.join(", ")
                     ),
                 ),
-                (Some(_), [state]) => core_isolation_status(state, interface),
+                (Some(_), [state]) => core_isolation_status(state, interface, &state_dir),
             };
             Check {
                 name: format!("evpn.es.{interface}.core_isolation"),
@@ -3609,7 +3613,7 @@ fn evpn_core_isolation_checks(document: &toml::Value, metrics: Option<&str>) -> 
             .collect::<Vec<_>>()
             .as_slice()
         {
-            let (status, detail) = core_isolation_status(state, interface);
+            let (status, detail) = core_isolation_status(state, interface, &state_dir);
             if status == CheckStatus::Fail {
                 checks.push(Check {
                     name,
@@ -3651,7 +3655,7 @@ fn evpn_core_isolation_checks(document: &toml::Value, metrics: Option<&str>) -> 
 
 /// Doctor mapping for one `evpn_es_core_isolation_state` (ADR-0140
 /// decision 7).
-fn core_isolation_status(state: &str, interface: &str) -> (CheckStatus, String) {
+fn core_isolation_status(state: &str, interface: &str, state_dir: &str) -> (CheckStatus, String) {
     match state {
         "released" => (
             CheckStatus::Ok,
@@ -3691,11 +3695,13 @@ fn core_isolation_status(state: &str, interface: &str) -> (CheckStatus, String) 
         ),
         "ownership_ambiguous" => (
             CheckStatus::Fail,
-            "ownership_ambiguous: a receipt entry no longer matches its link, which is left \
-             down (see the daemon log for the member); raise or delete the link by hand, and \
-             the stop hook (rustbgpd --release-core-isolation) or the next start drops the \
-             entry"
-                .to_string(),
+            format!(
+                "ownership_ambiguous: a receipt entry no longer matches its link, which is \
+                 left down (see the daemon log for the member); raise or delete the link by \
+                 hand, and the stop hook (rustbgpd --release-core-isolation \
+                 --runtime-state-dir {}) or the next start drops the entry",
+                super::config::shell_word(state_dir)
+            ),
         ),
         "action_failed" => (
             CheckStatus::Fail,
@@ -4388,7 +4394,7 @@ fn human_bytes(bytes: u64) -> String {
 /// disk space against the yellow/red thresholds. `daemon_uid` is the verified
 /// local daemon's effective user; without one the invoking user stands in,
 /// and a directory that would suit only its own owner is yellow, not red.
-fn state_dir_checks(dir: &Path, daemon_uid: Option<u32>) -> Vec<Check> {
+fn state_dir_checks(dir: &Path, daemon: Option<DaemonIdentity>) -> Vec<Check> {
     let Some(judged) = crate::credential_file::runtime_state_dir_path(dir) else {
         return vec![Check {
             name: "state_dir.writable".to_string(),
@@ -4400,29 +4406,67 @@ fn state_dir_checks(dir: &Path, daemon_uid: Option<u32>) -> Vec<Check> {
             ),
         }];
     };
+    let ancestor_review = match review_state_dir_ancestors(&judged, daemon) {
+        Ok(review) => review,
+        Err(detail) => {
+            return vec![Check {
+                name: "state_dir.writable".to_string(),
+                status: CheckStatus::Fail,
+                detail,
+            }];
+        }
+    };
     // Only an absent entry is "not yet created": a file or a symlink, even a
     // dangling one, is something the daemon refuses.
     let metadata = match fs::symlink_metadata(&judged) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(finding) = ancestor_review.rejected {
+                return vec![state_dir_ancestor_check(&judged, &finding, daemon)];
+            }
+            let mut detail = format!(
+                "runtime state dir {} does not exist yet — the daemon creates it at \
+                 startup; ensure the parent directory is writable by the daemon user",
+                dir.display()
+            );
+            if let Some(finding) = ancestor_review.group_unknown {
+                detail.push(' ');
+                detail.push_str(&state_dir_group_unknown_detail(&judged, &finding));
+            }
             return vec![Check {
                 name: "state_dir.writable".to_string(),
                 status: CheckStatus::Warn,
-                detail: format!(
-                    "runtime state dir {} does not exist yet — the daemon creates it at \
-                     startup; ensure the parent directory is writable by the daemon user",
-                    dir.display()
-                ),
+                detail,
             }];
         }
         result => result.ok(),
     };
-    let mut checks = vec![state_dir_owner_check(
+    let mut check = state_dir_owner_check(
         dir,
         metadata.as_ref(),
         nix::sys::statvfs::statvfs(&judged)
             .is_ok_and(|vfs| vfs.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY)),
-        daemon_uid,
-    )];
+        daemon,
+    );
+    if let Some(finding) = ancestor_review.rejected {
+        if check.status != CheckStatus::Fail {
+            check = state_dir_ancestor_check(&judged, &finding, daemon);
+        }
+    } else if let Some(finding) = ancestor_review.group_unknown {
+        match check.status {
+            CheckStatus::Ok => {
+                check.status = CheckStatus::Warn;
+                check.detail = state_dir_group_unknown_detail(&judged, &finding);
+            }
+            CheckStatus::Warn => {
+                check.detail.push(' ');
+                check
+                    .detail
+                    .push_str(&state_dir_group_unknown_detail(&judged, &finding));
+            }
+            CheckStatus::Fail => {}
+        }
+    }
+    let mut checks = vec![check];
     if !judged.is_dir() {
         return checks;
     }
@@ -4789,27 +4833,200 @@ fn daemon_state_dir(proc_dir: &Path, host_root: &Path, dir: &Path) -> Result<Pat
         })
 }
 
-/// The runtime state dir to inspect and the daemon user to judge it for.
-/// Only a verified local daemon supplies either, through
-/// [`daemon_state_dir`]; without one the path is read as given.
+/// The runtime state dir to inspect and the daemon identity to judge it for.
+/// Only a verified local daemon supplies its user and group, through
+/// [`daemon_state_dir`]; without one the path is read as given and the group
+/// is unknown.
 fn local_state_dir(
     connection: Option<&Connection>,
     state_dir: Option<&str>,
-) -> (Option<u32>, Result<PathBuf, String>) {
+) -> (Option<DaemonIdentity>, Result<PathBuf, String>) {
     let dir = PathBuf::from(state_dir.unwrap_or(DEFAULT_STATE_DIR));
     let Some(process) = connection.and_then(Connection::local_process) else {
         return (None, Ok(dir));
     };
-    let uid = process
+    let identity = process
         .read_file("status")
-        .and_then(|status| parse_proc_status_identity(&status))
-        .map(|identity| identity.uid);
+        .and_then(|status| parse_proc_status_identity(&status));
     let resolved = daemon_state_dir(&process_directory(process.pid), Path::new("/"), &dir);
     if connection.and_then(Connection::local_process) == Some(process) {
-        (uid, resolved)
+        (identity, resolved)
     } else {
         (None, Ok(dir))
     }
+}
+
+fn state_dir_whom(daemon: Option<DaemonIdentity>, uid: u32) -> String {
+    if daemon.is_some() {
+        format!("the daemon's user (uid {uid})")
+    } else {
+        format!("this user (uid {uid}; no verified local daemon process)")
+    }
+}
+
+#[derive(Debug)]
+struct StateDirAncestorFinding {
+    path: PathBuf,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    verdict: RuntimeStateAncestorVerdict,
+}
+
+#[derive(Default)]
+struct StateDirAncestorReview {
+    rejected: Option<StateDirAncestorFinding>,
+    group_unknown: Option<StateDirAncestorFinding>,
+}
+
+fn inspect_state_dir_ancestor(
+    ancestor: &Path,
+    dir: &Path,
+    daemon_user: u32,
+    daemon_group: Option<u32>,
+) -> Result<Option<StateDirAncestorFinding>, String> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = match fs::metadata(ancestor) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect {} above runtime state dir {}: {error}",
+                ancestor.display(),
+                dir.display()
+            ));
+        }
+    };
+    let verdict = judge_runtime_state_ancestor(&metadata, daemon_user, daemon_group);
+    Ok(
+        (verdict != RuntimeStateAncestorVerdict::Accepted).then(|| StateDirAncestorFinding {
+            path: ancestor.to_path_buf(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            mode: metadata.mode(),
+            verdict,
+        }),
+    )
+}
+
+fn record_state_dir_ancestor(
+    review: &mut StateDirAncestorReview,
+    finding: StateDirAncestorFinding,
+) -> bool {
+    if finding.verdict == RuntimeStateAncestorVerdict::GroupWriteUnknown {
+        if review.group_unknown.is_none() {
+            review.group_unknown = Some(finding);
+        }
+        false
+    } else {
+        review.rejected = Some(finding);
+        true
+    }
+}
+
+fn review_state_dir_ancestors(
+    dir: &Path,
+    daemon: Option<DaemonIdentity>,
+) -> Result<StateDirAncestorReview, String> {
+    let daemon_user =
+        daemon.map_or_else(|| nix::unistd::geteuid().as_raw(), |identity| identity.uid);
+    let daemon_group = daemon.map(|identity| identity.gid);
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .map_err(|error| {
+                format!(
+                    "failed to resolve runtime state dir {} against the current directory: \
+                     {error}",
+                    dir.display()
+                )
+            })?
+    };
+    let mut review = StateDirAncestorReview::default();
+    for ancestor in absolute.ancestors().skip(1) {
+        if let Some(finding) = inspect_state_dir_ancestor(ancestor, dir, daemon_user, daemon_group)?
+            && record_state_dir_ancestor(&mut review, finding)
+        {
+            return Ok(review);
+        }
+    }
+    match fs::canonicalize(dir) {
+        Ok(canonical) => {
+            for ancestor in canonical.ancestors().skip(1) {
+                if let Some(finding) =
+                    inspect_state_dir_ancestor(ancestor, dir, daemon_user, daemon_group)?
+                    && record_state_dir_ancestor(&mut review, finding)
+                {
+                    return Ok(review);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot resolve runtime state dir {} to inspect its ancestors: {error}",
+                dir.display()
+            ));
+        }
+    }
+    Ok(review)
+}
+
+fn state_dir_ancestor_check(
+    dir: &Path,
+    finding: &StateDirAncestorFinding,
+    daemon: Option<DaemonIdentity>,
+) -> Check {
+    Check {
+        name: "state_dir.writable".to_string(),
+        status: CheckStatus::Fail,
+        detail: state_dir_ancestor_failure_detail(dir, finding, daemon),
+    }
+}
+
+fn state_dir_ancestor_failure_detail(
+    dir: &Path,
+    finding: &StateDirAncestorFinding,
+    daemon: Option<DaemonIdentity>,
+) -> String {
+    let judged_uid =
+        daemon.map_or_else(|| nix::unistd::geteuid().as_raw(), |identity| identity.uid);
+    let whom = state_dir_whom(daemon, judged_uid);
+    let hint = if finding.verdict == RuntimeStateAncestorVerdict::ForeignOwner {
+        "correct the owner or choose another directory"
+    } else {
+        "for a private directory, run chmod go-w on it"
+    };
+    format!(
+        "runtime state dir {} is reachable through ancestor {} (uid={}, gid={}, mode={:o}), \
+         which a user other than root or {whom} could replace; it must be owned by root or \
+         the daemon user and not writable by others or by a group other than the daemon's \
+         unless sticky; {hint}",
+        dir.display(),
+        finding.path.display(),
+        finding.uid,
+        finding.gid,
+        finding.mode & 0o7777
+    )
+}
+
+fn state_dir_group_unknown_detail(dir: &Path, finding: &StateDirAncestorFinding) -> String {
+    format!(
+        "runtime state dir {} has ancestor {} (uid={}, gid={}, mode={:o}), which is \
+         group-writable; the daemon's group is not known without a verified local daemon \
+         process, so doctor cannot tell whether the daemon accepts it (it accepts only its \
+         own group without the sticky bit); if the daemon's group is not gid {}, the daemon \
+         refuses to start",
+        dir.display(),
+        finding.path.display(),
+        finding.uid,
+        finding.gid,
+        finding.mode & 0o7777,
+        finding.gid
+    )
 }
 
 /// `state_dir.writable`: the daemon's runtime state directory rule (shared
@@ -4820,17 +5037,14 @@ fn state_dir_owner_check(
     dir: &Path,
     metadata: Option<&fs::Metadata>,
     read_only: bool,
-    daemon_uid: Option<u32>,
+    daemon: Option<DaemonIdentity>,
 ) -> Check {
     use crate::credential_file::runtime_state_dir_accepted;
     use std::os::unix::fs::MetadataExt as _;
 
+    let daemon_uid = daemon.map(|identity| identity.uid);
     let uid = daemon_uid.unwrap_or_else(|| nix::unistd::geteuid().as_raw());
-    let whom = if daemon_uid.is_some() {
-        format!("the daemon's user (uid {uid})")
-    } else {
-        format!("this user (uid {uid}; no verified local daemon process)")
-    };
+    let whom = state_dir_whom(daemon, uid);
     // The startup rule leaves the owner bits alone; a non-root daemon still
     // needs to read, search and create entries in the directory.
     let suits = |metadata: &fs::Metadata, uid: u32| {
@@ -5841,10 +6055,47 @@ fn upgrade_transaction_check(
     }
 }
 
+type SettlementLabels = HashMap<String, String>;
+
+/// Read one `bgp_runtime_config_settlement_active` series line: `None` for
+/// another metric whose name only shares this prefix, `Some` with its labels
+/// and value when readable, and `Err(())` for a line of this metric whose
+/// labels or value cannot be parsed.
+fn parse_settlement_active_line(line: &str) -> Result<Option<(SettlementLabels, f64)>, ()> {
+    let Some(rest) = line.strip_prefix(SETTLEMENT_ACTIVE_METRIC) else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Err(());
+    }
+    let (labels, value) = if let Some(after_brace) = rest.strip_prefix('{') {
+        let Some((labels, after)) = after_brace.split_once('}') else {
+            return Err(());
+        };
+        let Some(labels) = parse_metric_labels(labels) else {
+            return Err(());
+        };
+        (labels, after)
+    } else if let Some(after_name) = rest.strip_prefix(' ') {
+        (HashMap::new(), after_name)
+    } else {
+        // A different metric whose name starts with this one, such as
+        // bgp_runtime_config_settlement_active_total.
+        return Ok(None);
+    };
+    let value = value
+        .split_whitespace()
+        .next()
+        .and_then(|token| token.parse::<f64>().ok())
+        .ok_or(())?;
+    Ok(Some((labels, value)))
+}
+
 /// `upgrade.settlement`: the settlement watchdog's gauge from the metrics
 /// scrape doctor already collects. The daemon emits the gauge only while an
 /// owner is live or recovery-fenced, so an absent series on a successful
-/// scrape is the idle state; a failed scrape is missing evidence.
+/// scrape is the idle state; a failed scrape or a malformed settlement line
+/// is missing evidence.
 fn upgrade_settlement_check(metrics: Result<&str, &str>) -> Check {
     let name = "upgrade.settlement".to_string();
     let text = match metrics {
@@ -5860,15 +6111,29 @@ fn upgrade_settlement_check(metrics: Result<&str, &str>) -> Check {
             };
         }
     };
-    let active = text.lines().find_map(|line| {
-        let rest = line.strip_prefix(SETTLEMENT_ACTIVE_METRIC)?;
-        let (labels, value) = match rest.strip_prefix('{').and_then(|rest| rest.split_once('}')) {
-            Some((labels, value)) => (parse_metric_labels(labels).unwrap_or_default(), value),
-            None => (HashMap::new(), rest.strip_prefix(' ')?),
+    let mut active = None;
+    let mut malformed = false;
+    for line in text.lines() {
+        match parse_settlement_active_line(line) {
+            Ok(Some((labels, value))) if value != 0.0 => {
+                if active.is_none() {
+                    active = Some(labels);
+                }
+            }
+            Ok(_) => {}
+            Err(()) => malformed = true,
+        }
+    }
+    if malformed {
+        return Check {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "malformed settlement metric: a {SETTLEMENT_ACTIVE_METRIC} line could not be \
+                 read — {INCOMPLETE_EVIDENCE}"
+            ),
         };
-        let value: f64 = value.split_whitespace().next()?.parse().ok()?;
-        (value != 0.0).then_some(labels)
-    });
+    }
     let (status, detail) = match active {
         Some(labels) => {
             let label = |key: &str| labels.get(key).map_or("unknown", String::as_str);
@@ -7246,18 +7511,20 @@ async fn run_with_deadlines(
                 // checks below.
                 let mut state_disk_dir: Option<PathBuf> = None;
                 if daemon_local
-                    && let (daemon_uid, Ok(dir)) =
+                    && let (daemon_identity, Ok(dir)) =
                         local_state_dir(local_connection.as_ref(), state_dir.as_deref())
                 {
-                    let state_checks = state_dir_checks(&dir, daemon_uid);
+                    let state_checks = state_dir_checks(&dir, daemon_identity);
                     if collect_rpcs
-                        && let (Some(connection), Some(uid)) =
-                            (local_connection.as_ref(), daemon_uid)
+                        && let (Some(connection), Some(identity)) =
+                            (local_connection.as_ref(), daemon_identity)
                         && state_checks.iter().any(|check| {
                             check.name == "state_dir.writable" && check.status == CheckStatus::Ok
                         })
                     {
-                        for check in history::checks(connection, &dir, uid, read_budget).await {
+                        for check in
+                            history::checks(connection, &dir, identity.uid, read_budget).await
+                        {
                             reporter.record(check.name, check.status, check.detail)?;
                         }
                     }
@@ -7571,6 +7838,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         dir
+    }
+
+    fn test_identity(uid: u32) -> DaemonIdentity {
+        DaemonIdentity {
+            uid,
+            gid: nix::unistd::getegid().as_raw(),
+        }
     }
 
     #[test]
@@ -11103,6 +11377,32 @@ paths = ["x"]
             assert_eq!(checks[0].status, status, "{state}: {}", checks[0].detail);
             assert!(checks[0].detail.starts_with(state), "{}", checks[0].detail);
         }
+        let ambiguous =
+            evpn_core_isolation_checks(&document(true), Some(&row("ownership_ambiguous")));
+        assert_eq!(ambiguous[0].status, CheckStatus::Fail);
+        assert!(
+            ambiguous[0].detail.contains(
+                "rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd"
+            ),
+            "{}",
+            ambiguous[0].detail
+        );
+        let custom: toml::Value = toml::from_str(
+            "[global]\nruntime_state_dir = \"/srv/rust bgpd\"\n\
+             [evpn_core_isolation]\nenabled = true\nuplinks = [\"eth1\"]\n\
+             [[ethernet_segments]]\nesi = \"auto-lacp\"\ninterface = \"bond0\"\n",
+        )
+        .unwrap();
+        let custom_checks = evpn_core_isolation_checks(&custom, Some(&row("ownership_ambiguous")));
+        assert_eq!(custom_checks[0].status, CheckStatus::Fail);
+        assert!(
+            custom_checks[0]
+                .detail
+                .contains("rustbgpd --release-core-isolation --runtime-state-dir '/srv/rust bgpd'"),
+            "{}",
+            custom_checks[0].detail
+        );
+
         assert!(evpn_core_isolation_checks(&document(false), Some(&row("isolated"))).is_empty());
         assert!(evpn_core_isolation_checks(&document(false), Some(&row("disabled"))).is_empty());
         // Disabling must not hide a failed release, nor must unbinding.
@@ -12685,7 +12985,7 @@ paths = ["x"]
         let dir = private_tempdir();
         let me = nix::unistd::geteuid().as_raw();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
-        let shared = state_dir_checks(dir.path(), Some(me));
+        let shared = state_dir_checks(dir.path(), Some(test_identity(me)));
         assert_eq!(shared[0].status, CheckStatus::Fail, "{:?}", shared[0]);
         assert!(
             shared[0]
@@ -12699,7 +12999,7 @@ paths = ["x"]
         );
 
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let ok = state_dir_checks(dir.path(), Some(me));
+        let ok = state_dir_checks(dir.path(), Some(test_identity(me)));
         assert_eq!(ok[0].status, CheckStatus::Ok, "{:?}", ok[0]);
         assert!(ok[0].detail.contains("the daemon's user"));
         let stand_in = state_dir_checks(dir.path(), None);
@@ -12711,14 +13011,19 @@ paths = ["x"]
         );
 
         let other = me.wrapping_add(1);
-        let foreign = state_dir_checks(dir.path(), Some(other));
+        let foreign = state_dir_checks(dir.path(), Some(test_identity(other)));
         assert_eq!(foreign[0].status, CheckStatus::Fail, "{:?}", foreign[0]);
         assert!(foreign[0].detail.contains(&format!("uid {other}")));
 
         // A root-owned 0755 directory suits a root daemon; an unprivileged
         // doctor without a verified daemon cannot tell, so it is yellow.
         let root_owned = fs::symlink_metadata("/").unwrap();
-        let judged = state_dir_owner_check(Path::new("/"), Some(&root_owned), false, Some(0));
+        let judged = state_dir_owner_check(
+            Path::new("/"),
+            Some(&root_owned),
+            false,
+            Some(test_identity(0)),
+        );
         assert_eq!(judged.status, CheckStatus::Ok, "{judged:?}");
         if me != 0 {
             let judged = state_dir_owner_check(Path::new("/"), Some(&root_owned), false, None);
@@ -12732,20 +13037,80 @@ paths = ["x"]
         let link = link_root.path().join("state");
         std::os::unix::fs::symlink(dir.path(), &link).unwrap();
         assert_eq!(
-            state_dir_checks(&link, Some(me))[0].status,
+            state_dir_checks(&link, Some(test_identity(me)))[0].status,
             CheckStatus::Fail
         );
         // `state/` and `state/.` name the same entry; reading their metadata
         // as spelled would follow the symlink and pass it.
         for spelling in [link.join(""), link.join(".")] {
-            let judged = state_dir_checks(&spelling, Some(me));
+            let judged = state_dir_checks(&spelling, Some(test_identity(me)));
             assert_eq!(judged[0].status, CheckStatus::Fail, "{judged:?}");
         }
         fs::create_dir(dir.path().join("sub")).unwrap();
         assert_eq!(
-            state_dir_checks(&dir.path().join("sub/.."), Some(me))[0].status,
+            state_dir_checks(&dir.path().join("sub/.."), Some(test_identity(me)))[0].status,
             CheckStatus::Fail
         );
+    }
+
+    /// The daemon refuses a runtime state directory reachable through a
+    /// foreign or shared-writable ancestor, whatever the final directory's
+    /// own owner and mode. Doctor applies the same rule to the parent
+    /// directories and only warns when it lacks the daemon's group.
+    #[test]
+    fn state_dir_writable_checks_ancestors_like_the_daemon() {
+        use std::os::unix::fs::PermissionsExt;
+        let me = nix::unistd::geteuid().as_raw();
+        let my_gid = nix::unistd::getegid().as_raw();
+        let identity = test_identity(me);
+        let root = private_tempdir();
+        let parent = root.path().join("shared");
+        let state = parent.join("state");
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            state_dir_checks(&state, Some(identity))[0].status,
+            CheckStatus::Ok
+        );
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        let world = state_dir_checks(&state, Some(identity));
+        assert_eq!(world[0].status, CheckStatus::Fail, "{:?}", world[0]);
+        assert!(world[0].detail.contains("shared"), "{:?}", world[0]);
+        let missing = state_dir_checks(&parent.join("absent"), Some(identity));
+        assert_eq!(missing[0].status, CheckStatus::Fail, "{:?}", missing[0]);
+        assert!(missing[0].detail.contains("shared"), "{:?}", missing[0]);
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(
+            state_dir_checks(&state, Some(identity))[0].status,
+            CheckStatus::Ok,
+            "a sticky shared parent is accepted"
+        );
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(
+            state_dir_checks(&state, Some(identity))[0].status,
+            CheckStatus::Ok,
+            "the daemon's own group may write an ancestor"
+        );
+        let other_group = DaemonIdentity {
+            uid: me,
+            gid: my_gid.wrapping_add(1),
+        };
+        let shared = state_dir_checks(&state, Some(other_group));
+        assert_eq!(shared[0].status, CheckStatus::Fail, "{:?}", shared[0]);
+        assert!(shared[0].detail.contains("chmod go-w"), "{:?}", shared[0]);
+        let unknown = state_dir_checks(&state, None);
+        assert_eq!(unknown[0].status, CheckStatus::Warn, "{:?}", unknown[0]);
+        assert!(
+            unknown[0].detail.contains("group is not known"),
+            "{:?}",
+            unknown[0]
+        );
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// Only an absent path is "not created yet": a regular file or a dangling
@@ -12755,19 +13120,19 @@ paths = ["x"]
     fn state_dir_file_or_dangling_symlink_is_red_not_missing() {
         let root = private_tempdir();
         let me = nix::unistd::geteuid().as_raw();
-        let missing = state_dir_checks(&root.path().join("absent"), Some(me));
+        let missing = state_dir_checks(&root.path().join("absent"), Some(test_identity(me)));
         assert_eq!(missing[0].status, CheckStatus::Warn, "{missing:?}");
         assert!(missing[0].detail.contains("does not exist yet"));
 
         let file = root.path().join("file");
         fs::write(&file, b"").unwrap();
-        let judged = state_dir_checks(&file, Some(me));
+        let judged = state_dir_checks(&file, Some(test_identity(me)));
         assert_eq!(judged[0].status, CheckStatus::Fail, "{judged:?}");
         assert!(judged[0].detail.contains("fails the daemon's rule"));
 
         let dangling = root.path().join("dangling");
         std::os::unix::fs::symlink(root.path().join("absent"), &dangling).unwrap();
-        let judged = state_dir_checks(&dangling, Some(me));
+        let judged = state_dir_checks(&dangling, Some(test_identity(me)));
         assert_eq!(judged[0].status, CheckStatus::Fail, "{judged:?}");
         assert!(judged[0].detail.contains("not a symlink"));
     }
@@ -12783,7 +13148,7 @@ paths = ["x"]
         let owner_check = |mode: u32, uid: u32| {
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
             let metadata = fs::symlink_metadata(dir.path()).unwrap();
-            state_dir_owner_check(dir.path(), Some(&metadata), false, Some(uid))
+            state_dir_owner_check(dir.path(), Some(&metadata), false, Some(test_identity(uid)))
         };
         if me != 0 {
             let unsearchable = owner_check(0o600, me);
@@ -12795,7 +13160,13 @@ paths = ["x"]
         // A root daemon keeps today's behavior: root needs no owner bits.
         let root_dir = fs::symlink_metadata("/").unwrap();
         assert_eq!(
-            state_dir_owner_check(Path::new("/"), Some(&root_dir), false, Some(0)).status,
+            state_dir_owner_check(
+                Path::new("/"),
+                Some(&root_dir),
+                false,
+                Some(test_identity(0))
+            )
+            .status,
             CheckStatus::Ok
         );
     }
@@ -12808,9 +13179,11 @@ paths = ["x"]
         let dir = private_tempdir();
         let me = nix::unistd::geteuid().as_raw();
         let metadata = fs::symlink_metadata(dir.path()).unwrap();
-        let writable = state_dir_owner_check(dir.path(), Some(&metadata), false, Some(me));
+        let writable =
+            state_dir_owner_check(dir.path(), Some(&metadata), false, Some(test_identity(me)));
         assert_eq!(writable.status, CheckStatus::Ok, "{writable:?}");
-        let read_only = state_dir_owner_check(dir.path(), Some(&metadata), true, Some(me));
+        let read_only =
+            state_dir_owner_check(dir.path(), Some(&metadata), true, Some(test_identity(me)));
         assert_eq!(read_only.status, CheckStatus::Fail, "{read_only:?}");
         assert!(
             read_only.detail.contains("read-only filesystem"),
@@ -16686,6 +17059,25 @@ paths = ["x"]
         let check = upgrade_settlement_check(Err("metrics RPC failed: status: Unavailable"));
         assert_eq!(check.status, CheckStatus::Fail);
         assert_detail_mentions(&check, &["metrics RPC failed", "never a green"]);
+    }
+
+    #[test]
+    fn pre_upgrade_settlement_check_rejects_malformed_metric_lines() {
+        for metrics in [
+            "bgp_runtime_config_settlement_active{fence_reason=\"none\",kind=\"apply\",phase=\"mutating\"} garbage\n",
+            "bgp_runtime_config_settlement_active garbage\n",
+            "bgp_runtime_config_settlement_active{fence_reason=\"none\" 0\n",
+            "bgp_runtime_config_settlement_active{fence_reason=\"none\"} 0\n\
+             bgp_runtime_config_settlement_active garbage\n",
+            "bgp_runtime_config_settlement_active\n",
+        ] {
+            let check = upgrade_settlement_check(Ok(metrics));
+            assert_eq!(check.status, CheckStatus::Fail, "{metrics:?}: {check:?}");
+            assert!(
+                check.detail.contains("malformed settlement metric"),
+                "{metrics:?}: {check:?}"
+            );
+        }
     }
 
     #[test]

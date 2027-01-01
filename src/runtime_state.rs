@@ -194,28 +194,28 @@ fn verify_runtime_state_ancestors(
     use nix::sys::stat::Mode;
 
     let check = |metadata: &std::fs::Metadata, ancestor: &dyn std::fmt::Display| {
+        use rustbgpd_api::credential_file::{
+            RuntimeStateAncestorVerdict, judge_runtime_state_ancestor,
+        };
         let mode = metadata.mode();
-        let foreign_owner = metadata.uid() != 0 && metadata.uid() != daemon_user;
-        let shared_writable = (mode & 0o002 != 0
-            || (mode & 0o020 != 0 && metadata.gid() != daemon_group))
-            && mode & 0o1000 == 0;
-        if foreign_owner || shared_writable {
-            return Err(format!(
+        match judge_runtime_state_ancestor(metadata, daemon_user, Some(daemon_group)) {
+            RuntimeStateAncestorVerdict::Accepted => Ok(()),
+            verdict => Err(format!(
                 "{role} {} is reachable through {ancestor} (uid={}, mode={:o}), which a \
                  user other than root or the daemon user could replace; it must be owned by root \
                  or the daemon user and not writable by others unless sticky; {}",
                 path.display(),
                 metadata.uid(),
                 mode & 0o7777,
-                if foreign_owner {
+                if verdict == RuntimeStateAncestorVerdict::ForeignOwner {
                     "correct the owner or choose another directory"
                 } else {
                     "for a private directory, run chmod go-w on it"
                 }
-            ));
+            )),
         }
-        Ok(())
     };
+
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
