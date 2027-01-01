@@ -2,7 +2,7 @@
 //! snapshot rather than patching it: a route deletion need not identify
 //! which of several paths with the same prefix and metric disappeared.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::warn;
 
+use super::l3_adoption::route_metric;
 use super::request::{DUMP_TIMEOUT, FdbRequest};
 use super::routes;
 use crate::error::DataplaneError;
@@ -72,12 +73,28 @@ pub fn eligible(table: u32, row: &RouteMessage) -> Option<EvpnIpPrefixValue> {
     allowed.then_some(prefix)
 }
 
+/// Whether Linux skips this row and takes the next metric. It marks a link
+/// that is only down as dead too when `ignore_routes_with_linkdown` is set.
+fn dead(row: &RouteMessage) -> bool {
+    row.header.flags.contains(RouteFlags::Dead)
+        || row.attributes.iter().any(|attr| {
+            matches!(attr, RouteAttribute::MultiPath(paths)
+                if paths.iter().all(|p| p.flags.contains(RouteNextHopFlags::Dead)))
+        })
+}
+
+/// Prefixes with a usable row behind a route that is not exported. The
+/// published set lacks them, so the listener needs them to see that the
+/// route in front went away.
+type Hidden = Arc<std::sync::Mutex<BTreeSet<EvpnIpPrefixValue>>>;
+
 /// The listener must not keep either the observer task or its snapshot alive.
 /// Refer to the published prefix set directly instead of indexing it twice.
 struct Subscription {
     wake: watch::Sender<()>,
     snapshot: std::sync::Weak<watch::Sender<VrfPrefixes>>,
     running: Arc<AtomicBool>,
+    hidden: Hidden,
 }
 
 /// A wake for one table observer plus the flag that marks its snapshot in
@@ -86,6 +103,7 @@ struct Subscription {
 pub(super) struct RouteWake {
     receiver: watch::Receiver<()>,
     running: Arc<AtomicBool>,
+    hidden: Hidden,
 }
 
 impl Deref for RouteWake {
@@ -106,6 +124,7 @@ impl From<watch::Receiver<()>> for RouteWake {
         Self {
             receiver,
             running: Arc::new(AtomicBool::new(false)),
+            hidden: Hidden::default(),
         }
     }
 }
@@ -159,14 +178,17 @@ impl RouteEvents {
         });
         let (wake, rx) = watch::channel(());
         let running = Arc::new(AtomicBool::new(false));
+        let hidden = Hidden::default();
         tables.entry(table).or_default().push(Subscription {
             wake,
             snapshot: Arc::downgrade(state),
             running: Arc::clone(&running),
+            hidden: Arc::clone(&hidden),
         });
         RouteWake {
             receiver: rx,
             running,
+            hidden,
         }
     }
 
@@ -198,6 +220,13 @@ impl RouteEvents {
         // A replacement can arrive as only NEWROUTE. Even an excluded
         // protocol can displace a prefix that is currently being exported.
         let new_candidate = eligible(table, row).is_some();
+        // A rejected row can be the effective route that hides a static one;
+        // its delete or replacement must wake the observer to re-read.
+        let rejected = row.header.kind != RouteType::Unicast
+            || row
+                .header
+                .flags
+                .intersects(RouteFlags::Dead | RouteFlags::Linkdown);
         let replacement = if new_candidate {
             None
         } else {
@@ -205,7 +234,15 @@ impl RouteEvents {
         };
         for watcher in watchers {
             let wake = new_candidate
+                || rejected
                 || watcher.running.load(Ordering::SeqCst)
+                || replacement.is_some_and(|prefix| {
+                    watcher
+                        .hidden
+                        .lock()
+                        .expect("hidden prefixes")
+                        .contains(&prefix)
+                })
                 || watcher
                     .snapshot
                     .upgrade()
@@ -233,9 +270,61 @@ pub(super) fn polling_events() -> RouteWake {
 /// The reader stops when the last receiver is dropped.
 pub type VrfRouteObserver = watch::Receiver<VrfPrefixes>;
 
-async fn snapshot(request: &mut FdbRequest, table: u32) -> Result<VrfPrefixes, DataplaneError> {
+/// The effective row for each prefix, including excluded competitors. Linux
+/// selects the lowest metric; a tie with any excluded row cannot prove the
+/// advertised route wins. A dead row does not compete. Neither does a local
+/// one: the prefix stays reachable, and every IPv6 address has such a row
+/// beside its connected route.
+#[derive(Default)]
+struct EffectiveRoutes {
+    routes: BTreeMap<EvpnIpPrefixValue, (u32, bool)>,
+    usable: BTreeSet<EvpnIpPrefixValue>,
+}
+
+impl EffectiveRoutes {
+    fn observe(&mut self, table: u32, row: &RouteMessage) {
+        if row.header.source_prefix_length != 0
+            || row.header.tos != 0
+            || routes::extract_table_id(row) != table
+            || matches!(
+                row.header.kind,
+                RouteType::Local | RouteType::Anycast | RouteType::Broadcast | RouteType::Multicast
+            )
+            || dead(row)
+        {
+            return;
+        }
+        let Some(prefix) = routes::extract_prefix(row) else {
+            return;
+        };
+        let metric = route_metric(row);
+        let usable = eligible(table, row).is_some();
+        if usable {
+            self.usable.insert(prefix);
+        }
+        let entry = self.routes.entry(prefix).or_insert((metric, usable));
+        if metric < entry.0 {
+            *entry = (metric, usable);
+        } else if metric == entry.0 {
+            entry.1 &= usable;
+        }
+    }
+
+    /// The exported prefixes, and the usable ones that another route hides.
+    fn split(self) -> (BTreeSet<EvpnIpPrefixValue>, BTreeSet<EvpnIpPrefixValue>) {
+        self.usable
+            .into_iter()
+            .partition(|prefix| self.routes[prefix].1)
+    }
+}
+
+async fn snapshot(
+    request: &mut FdbRequest,
+    table: u32,
+    hidden: &Hidden,
+) -> Result<VrfPrefixes, DataplaneError> {
     let deadline = Instant::now() + DUMP_TIMEOUT;
-    let mut prefixes = BTreeSet::new();
+    let mut routes = EffectiveRoutes::default();
     for family in [AddressFamily::Inet, AddressFamily::Inet6] {
         // A route builder defaults to main/boot/unicast. Set only family and
         // RTA_TABLE so strict dump checking does not filter connected rows.
@@ -248,27 +337,34 @@ async fn snapshot(request: &mut FdbRequest, table: u32) -> Result<VrfPrefixes, D
                 RouteNetlinkMessage::GetRoute(query).into(),
                 |row| matches!(row, RouteNetlinkMessage::NewRoute(_)),
                 deadline,
-                &mut prefixes,
+                &mut routes,
                 |row, out| {
-                    if let RouteNetlinkMessage::NewRoute(msg) = row
-                        && let Some(prefix) = eligible(table, msg)
-                    {
-                        out.insert(prefix);
+                    if let RouteNetlinkMessage::NewRoute(msg) = row {
+                        out.observe(table, msg);
                     }
                 },
             )
             .await?;
     }
-    Ok(VrfPrefixes::Known(prefixes))
+    let (exported, behind) = routes.split();
+    *hidden.lock().expect("hidden prefixes") = behind;
+    Ok(VrfPrefixes::Known(exported))
 }
 
-async fn read(request: &mut FdbRequest, table: u32, warn_on_failure: bool) -> VrfPrefixes {
-    snapshot(request, table).await.unwrap_or_else(|error| {
-        if warn_on_failure {
-            warn!(table, %error, "VRF route snapshot failed; retrying");
-        }
-        VrfPrefixes::Unknown
-    })
+async fn read(
+    request: &mut FdbRequest,
+    table: u32,
+    hidden: &Hidden,
+    warn_on_failure: bool,
+) -> VrfPrefixes {
+    snapshot(request, table, hidden)
+        .await
+        .unwrap_or_else(|error| {
+            if warn_on_failure {
+                warn!(table, %error, "VRF route snapshot failed; retrying");
+            }
+            VrfPrefixes::Unknown
+        })
 }
 
 /// Subscribe before the first dump. Each new dump covers all invalidations
@@ -283,8 +379,9 @@ pub(super) async fn spawn(
     let RouteWake {
         receiver: mut events,
         running,
+        hidden,
     } = events.into();
-    let initial = read(&mut source, table, true).await;
+    let initial = read(&mut source, table, &hidden, true).await;
     state.send_replace(initial);
     let rx = state.subscribe();
     tokio::spawn(async move {
@@ -310,7 +407,7 @@ pub(super) async fn spawn(
             running.store(true, Ordering::SeqCst);
             let next = tokio::select! {
                 () = state.closed() => return,
-                result = read(&mut source, table, known) => result,
+                result = read(&mut source, table, &hidden, known) => result,
             };
             state.send_if_modified(|current| {
                 if *current == next {
@@ -359,6 +456,10 @@ mod tests {
         msg.header.address_family = family;
         msg.header.destination_prefix_length = len;
         msg.attributes.push(RouteAttribute::Destination(addr));
+        msg
+    }
+    fn with_metric(mut msg: RouteMessage, metric: u32) -> RouteMessage {
+        msg.attributes.push(RouteAttribute::Priority(metric));
         msg
     }
     fn dump(rows: Vec<RouteMessage>) -> Vec<scripted_socket::Reply> {
@@ -859,5 +960,113 @@ mod tests {
         tokio::time::advance(Duration::from_secs(10)).await;
         let empty = VrfPrefixes::Known(BTreeSet::new());
         assert_eq!(wait_until(&mut state, &empty).await, empty);
+    }
+
+    async fn snapshot_of(v4_rows: Vec<RouteMessage>) -> VrfPrefixes {
+        let request = request_with(vec![dump(v4_rows), dump(Vec::new())]);
+        let (_events, rx) = watch::channel(());
+        let observer = spawn(TABLE, request, rx, initial_state()).await;
+        observer.borrow().clone()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_exports_only_the_effective_route_including_excluded_rows() {
+        let prefix = v4([192, 0, 2, 0], 24);
+        let exported = VrfPrefixes::Known(BTreeSet::from([prefix]));
+        let hidden = VrfPrefixes::Known(BTreeSet::new());
+
+        // A lower-metric unreachable, blackhole or foreign route wins the
+        // Linux lookup, so a higher-metric static route is not effective.
+        for kind in [RouteType::Unreachable, RouteType::BlackHole] {
+            let mut competing = with_metric(row(TABLE, prefix), 100);
+            competing.header.kind = kind;
+            let show = with_metric(row(TABLE, prefix), 200);
+            assert_eq!(snapshot_of(vec![competing, show]).await, hidden, "{kind:?}");
+        }
+        let mut bgp = with_metric(row(TABLE, prefix), 100);
+        bgp.header.protocol = RouteProtocol::Bgp;
+        let show = with_metric(row(TABLE, prefix), 200);
+        assert_eq!(snapshot_of(vec![bgp, show.clone()]).await, hidden);
+
+        // An excluded route at a higher metric does not hide the static one.
+        let mut unreachable = with_metric(row(TABLE, prefix), 300);
+        unreachable.header.kind = RouteType::Unreachable;
+        let show = with_metric(row(TABLE, prefix), 200);
+        assert_eq!(snapshot_of(vec![unreachable, show.clone()]).await, exported);
+        assert_eq!(
+            snapshot_of(vec![show.clone(), with_metric(row(TABLE, prefix), 100)]).await,
+            exported,
+            "two usable rows at different metrics keep the prefix exported"
+        );
+
+        // An excluded row at the same metric makes the effective row uncertain.
+        let mut blackhole = with_metric(row(TABLE, prefix), 200);
+        blackhole.header.kind = RouteType::BlackHole;
+        assert_eq!(snapshot_of(vec![show, blackhole]).await, hidden);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rows_linux_skips_or_delivers_locally_hide_nothing() {
+        let prefix = v4([192, 0, 2, 0], 24);
+        let exported = VrfPrefixes::Known(BTreeSet::from([prefix]));
+        let backup = with_metric(row(TABLE, prefix), 200);
+
+        let mut dead = with_metric(row(TABLE, prefix), 100);
+        dead.header.flags = RouteFlags::Dead | RouteFlags::Linkdown;
+        assert_eq!(snapshot_of(vec![dead, backup.clone()]).await, exported);
+
+        let mut dead_paths = with_metric(row(TABLE, prefix), 100);
+        let mut path = RouteNextHop::default();
+        path.flags = RouteNextHopFlags::Dead;
+        dead_paths
+            .attributes
+            .push(RouteAttribute::MultiPath(vec![path.clone(), path]));
+        assert_eq!(
+            snapshot_of(vec![dead_paths, backup.clone()]).await,
+            exported
+        );
+
+        // Without `ignore_routes_with_linkdown` Linux still takes this one.
+        let mut linkdown = with_metric(row(TABLE, prefix), 100);
+        linkdown.header.flags = RouteFlags::Linkdown;
+        assert_eq!(
+            snapshot_of(vec![linkdown, backup]).await,
+            VrfPrefixes::Known(BTreeSet::new())
+        );
+
+        // An IPv6 address adds a local row at metric 0 beside its /128.
+        let address = v6([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 128);
+        for kind in [RouteType::Local, RouteType::Anycast] {
+            let mut local = with_metric(row(TABLE, address), 0);
+            local.header.kind = kind;
+            let connected = with_metric(row(TABLE, address), 256);
+            assert_eq!(
+                snapshot_of(vec![local, connected]).await,
+                VrfPrefixes::Known(BTreeSet::from([address])),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removal_of_a_foreign_route_wakes_for_the_static_one_behind_it() {
+        let prefix = v4([192, 0, 2, 0], 24);
+        let mut foreign = with_metric(row(TABLE, prefix), 100);
+        foreign.header.protocol = RouteProtocol::Bgp;
+        let hidden = with_metric(row(TABLE, prefix), 200);
+        let request = request_with(vec![
+            dump(vec![foreign.clone(), hidden.clone()]),
+            dump(Vec::new()),
+            dump(vec![hidden]),
+            dump(Vec::new()),
+        ]);
+        let events = RouteEvents::default();
+        let published = initial_state();
+        let wake = events.subscribe(TABLE, &published);
+        let mut state = spawn(TABLE, request, wake, published).await;
+        assert_eq!(*state.borrow(), VrfPrefixes::Known(BTreeSet::new()));
+        events.notify_route(&foreign);
+        // Well before the periodic read.
+        wait_until(&mut state, &VrfPrefixes::Known(BTreeSet::from([prefix]))).await;
     }
 }

@@ -1637,7 +1637,9 @@ async fn netns_replaced_vrf_inner() {
             assert!(owner.withdraw().await);
             assert!(owner.cleanup(true).await);
         } else {
-            receipt::cleanup_orphans(&mut kernel, &plan(""))
+            receipt::Orphans::discover(&kernel.receipts, &plan(""))
+                .unwrap()
+                .retry(&mut kernel, &plan(""))
                 .await
                 .unwrap();
         }
@@ -1696,4 +1698,275 @@ async fn pending_sid_check_withdraws_only_known_losses_during_an_edit() {
         assert!(vrf.verified);
     }
     assert_eq!(*lab.events.lock().unwrap(), ["withdraw", "withdraw"]);
+}
+
+#[tokio::test]
+async fn startup_shows_a_locked_orphan_until_the_last_receipt_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = directory(&dir);
+    let receipts = Receipts::new(pinned.clone()).unwrap();
+    let claim = receipts
+        .open(
+            "fd00:1:1:a::".parse().unwrap(),
+            Behavior::Dt46,
+            10,
+            Some((7, 3)),
+        )
+        .unwrap()
+        .unwrap();
+    let (rib, _rx) = mpsc::channel(1);
+    let empty = Arc::new(plan(""));
+    let (tx, plans) = watch::channel(empty.clone());
+    let mut owner = spawn(plans, true, &rib, &pinned);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        owner.status.wait_for(|rows| {
+            rows.len() == 1
+                && rows[0].table_id == 10
+                && !rows[0].ready
+                && rows[0].reason.contains("retained")
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    receipts.forget(&claim).unwrap();
+    tx.send_replace(empty);
+    tokio::time::timeout(Duration::from_secs(5), owner.status.wait_for(Vec::is_empty))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(owner.withdraw().await);
+    assert!(owner.cleanup(true).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconcile_injection_shares_one_deadline_and_keeps_possible_route_for_cleanup() {
+    use tokio::time::{Duration, Instant, advance};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let mut vrf = Vrf::resolve(plan(EDGE)).remove(0);
+    let (tx, mut rx) = mpsc::channel(1);
+    let slot = tx.reserve().await.unwrap();
+    let start = Instant::now();
+    let ((), held) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(step(&mut vrf, &mut lab, &tx), async {
+            advance(Duration::from_secs(4)).await;
+            drop(slot);
+            let Some(RibUpdate::InjectVpn { reply, .. }) = rx.recv().await else {
+                panic!("missing injection");
+            };
+            reply
+        })
+    })
+    .await
+    .expect("reconcile waited past the RIB deadline");
+    assert_eq!(start.elapsed(), crate::evpn_ack::RIB_ACK_TIMEOUT);
+    assert!(!vrf.status.ready);
+    assert!(
+        vrf.status.reason.contains("timed out"),
+        "{}",
+        vrf.status.reason
+    );
+    assert_eq!(vrf.claims.len(), vrf.services.len());
+    assert!(
+        lab.rows
+            .iter()
+            .all(|row| matches!(row, Route::Local { .. }))
+    );
+    assert!(vrf.announced.contains(&prefix()));
+    drop(held);
+    let key = vrf.key(prefix());
+    let withdrawn = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(vrf.drain(&mut lab, &tx), async {
+            let Some(RibUpdate::WithdrawVpn { key: got, reply }) = rx.recv().await else {
+                panic!("missing withdrawal");
+            };
+            assert_eq!(got, key);
+            reply.send(Ok(())).unwrap();
+        })
+    })
+    .await
+    .expect("cleanup waited past the RIB deadline");
+    withdrawn.0.unwrap();
+    assert!(vrf.claims.is_empty());
+    assert!(vrf.announced.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconcile_injection_admission_timeout_keeps_claims() {
+    use tokio::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let mut vrf = Vrf::resolve(plan(EDGE)).remove(0);
+    let (tx, mut rx) = mpsc::channel(1);
+    let slot = tx.reserve().await.unwrap();
+    let start = Instant::now();
+    tokio::time::timeout(Duration::from_secs(6), step(&mut vrf, &mut lab, &tx))
+        .await
+        .expect("reconcile waited past the RIB deadline");
+    assert_eq!(start.elapsed(), crate::evpn_ack::RIB_ACK_TIMEOUT);
+    assert!(!vrf.status.ready);
+    assert!(
+        vrf.status.reason.contains("admission timed out"),
+        "{}",
+        vrf.status.reason
+    );
+    assert!(vrf.announced.is_empty());
+    assert_eq!(vrf.claims.len(), vrf.services.len());
+    assert!(
+        lab.rows
+            .iter()
+            .any(|row| matches!(row, Route::Local { .. }))
+    );
+    assert!(rx.try_recv().is_err());
+    drop(slot);
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdrawal_timeout_retains_announcement_and_claims_for_a_retry() {
+    use tokio::time::{Duration, Instant, advance};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let mut vrf = Vrf::resolve(plan(EDGE)).remove(0);
+    let rib = lab.rib();
+    step(&mut vrf, &mut lab, &rib).await;
+    assert!(vrf.status.ready);
+    assert!(vrf.announced.contains(&prefix()));
+    lab.source.send_replace(VrfPrefixes::Known(BTreeSet::new()));
+    let (tx, mut rx) = mpsc::channel(1);
+    let start = Instant::now();
+    let ((), held) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(step(&mut vrf, &mut lab, &tx), async {
+            advance(Duration::from_millis(250)).await;
+            let Some(RibUpdate::WithdrawVpn { reply, .. }) = rx.recv().await else {
+                panic!("missing withdrawal");
+            };
+            reply
+        })
+    })
+    .await
+    .expect("withdrawal waited past the RIB deadline");
+    assert_eq!(start.elapsed(), crate::evpn_ack::RIB_ACK_TIMEOUT);
+    assert!(!vrf.status.ready);
+    assert!(
+        vrf.status.reason.contains("timed out"),
+        "{}",
+        vrf.status.reason
+    );
+    assert!(vrf.announced.contains(&prefix()));
+    assert_eq!(vrf.claims.len(), vrf.services.len());
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(step(&mut vrf, &mut lab, &tx), async {
+            let Some(RibUpdate::WithdrawVpn { reply, .. }) = rx.recv().await else {
+                panic!("missing retried withdrawal");
+            };
+            reply.send(Ok(())).unwrap();
+        })
+    })
+    .await
+    .expect("retried withdrawal waited past the RIB deadline");
+    assert!(vrf.status.ready);
+    assert!(vrf.announced.is_empty());
+    assert_eq!(vrf.claims.len(), vrf.services.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_withdrawal_reinjects_when_the_prefix_returns() {
+    use tokio::time::{Duration, advance};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let mut vrf = Vrf::resolve(plan(EDGE)).remove(0);
+    let rib = lab.rib();
+    step(&mut vrf, &mut lab, &rib).await;
+    assert!(vrf.status.ready);
+    assert!(vrf.announced.contains(&prefix()));
+    lab.source.send_replace(VrfPrefixes::Known(BTreeSet::new()));
+    let (tx, mut rx) = mpsc::channel(1);
+    let ((), held) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(step(&mut vrf, &mut lab, &tx), async {
+            advance(Duration::from_millis(250)).await;
+            let Some(RibUpdate::WithdrawVpn { reply, .. }) = rx.recv().await else {
+                panic!("missing withdrawal");
+            };
+            reply
+        })
+    })
+    .await
+    .expect("withdrawal waited past the RIB deadline");
+    assert!(
+        vrf.status.reason.contains("timed out"),
+        "{}",
+        vrf.status.reason
+    );
+    assert!(vrf.announced.contains(&prefix()));
+    assert_eq!(vrf.claims.len(), vrf.services.len());
+    drop(held);
+    lab.source
+        .send_replace(VrfPrefixes::Known(BTreeSet::from([prefix()])));
+    tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(step(&mut vrf, &mut lab, &tx), async {
+            let Some(RibUpdate::InjectVpn { reply, .. }) = rx.recv().await else {
+                panic!("missing reinjection after a timed-out withdrawal");
+            };
+            reply.send(Ok(())).unwrap();
+        })
+    })
+    .await
+    .expect("reinjection waited past the RIB deadline");
+    assert!(vrf.status.ready);
+    assert!(vrf.announced.contains(&prefix()));
+    assert_eq!(vrf.claims.len(), vrf.services.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_rib_gets_every_prefix_over_several_turns() {
+    use tokio::time::{Duration, sleep};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let mut vrf = Vrf::resolve(plan(EDGE)).remove(0);
+    let rib = lab.rib();
+    let subnet = |n: u8| Prefix::V4(Ipv4Prefix::new([10, 0, n, 0].into(), 24));
+    let many: BTreeSet<_> = (0..12).map(subnet).collect();
+    lab.source.send_replace(VrfPrefixes::Known(many.clone()));
+    step(&mut vrf, &mut lab, &rib).await;
+    assert_eq!(vrf.announced, many);
+
+    // The attributes of all routes change and one prefix goes away. The RIB
+    // answers, but not all of it fits into the time of one turn.
+    vrf.republish = true;
+    let gone = subnet(3);
+    let want: BTreeSet<_> = many.iter().copied().filter(|p| *p != gone).collect();
+    lab.source.send_replace(VrfPrefixes::Known(want.clone()));
+    let (tx, mut rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        while let Some(op) = rx.recv().await {
+            let (RibUpdate::InjectVpn { reply, .. } | RibUpdate::WithdrawVpn { reply, .. }) = op
+            else {
+                panic!("unexpected RIB command");
+            };
+            sleep(Duration::from_secs(1)).await;
+            let _ = reply.send(Ok(()));
+        }
+    });
+    for _ in 0..5 {
+        step(&mut vrf, &mut lab, &tx).await;
+    }
+    assert!(vrf.status.ready, "{}", vrf.status.reason);
+    assert_eq!(vrf.announced, want);
+}
+
+#[test]
+fn retained_evidence_is_not_retried_every_second() {
+    use crate::kernel_route_notify::absence::{BACKOFF, UNCLEAR};
+
+    assert_eq!(super::retry_after(receipt::RETAINED), BACKOFF);
+    assert_eq!(super::retry_after(&format!("red: {UNCLEAR}")), BACKOFF);
+    assert_eq!(super::retry_after("table disappeared"), PROBE_INTERVAL);
 }

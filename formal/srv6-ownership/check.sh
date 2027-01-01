@@ -65,6 +65,7 @@ for rule in keep-on-unknown keep-survivor expire-survivor check-source match-bin
     seed "$rule" Converged
 done
 seed promote-retry NothingStuck
+seed unknown-new Authorized
 seed forget-expiry ExpiredStaysExpired
 seed undo-preserves-expiry ExpiredStaysExpired
 

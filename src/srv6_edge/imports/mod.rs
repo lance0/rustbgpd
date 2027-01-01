@@ -28,6 +28,9 @@ use super::{
 use crate::config::{ResolvedSrv6, Srv6Encapsulation, srv6_import::ImportPolicy};
 
 pub(super) const PAGE: usize = 256;
+// Bound one turn's sequential proof and probe reads so failed lookups cannot
+// hold the owner for a whole page of kernel timeouts.
+pub(super) const READ_BUDGET: Duration = Duration::from_secs(1);
 // The initial empty Loc-RIB precedes session establishment. An empty scan
 // is not an EOR. Keep unmatched restart rows for a bounded replay interval.
 const REPLAY: Duration = Duration::from_secs(30);
@@ -37,6 +40,7 @@ pub(super) struct Imports {
     drift: drift::Drift,
     tables: BTreeMap<u32, Table>,
     import_key: ImportKey,
+    after_table: Bound<u32>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -199,6 +203,7 @@ impl Imports {
             drift: drift::Drift::new(events),
             tables,
             import_key,
+            after_table: Unbounded,
         }))
     }
 
@@ -208,8 +213,9 @@ impl Imports {
         rib: &Rib,
         kernel: &mut Linux,
         stop: &super::CancellationToken,
+        vrfs: &[Vrf],
     ) -> Result<(), String> {
-        Self::reconfigure_with(current, plan, rib, kernel, Some(stop)).await
+        Self::reconfigure_with(current, plan, rib, kernel, Some(stop), vrfs).await
     }
 
     async fn reconfigure_with<H: Host>(
@@ -218,6 +224,7 @@ impl Imports {
         rib: &Rib,
         host: &mut H,
         stop: Option<&super::CancellationToken>,
+        vrfs: &[Vrf],
     ) -> Result<(), String> {
         let mode = mode_of(plan.encapsulation);
         let desired = desired_tables(plan);
@@ -242,7 +249,7 @@ impl Imports {
         for id in removals {
             let result = {
                 let table = imports.tables.get_mut(&id).expect("present removal");
-                drain_table(table, host, stop).await
+                drain_table(table, host, stop, vrfs).await
             };
             match result {
                 Ok(()) => {
@@ -414,7 +421,10 @@ impl Imports {
         {
             return Ok(());
         }
-        for table in self.tables.values_mut() {
+        // A slow table must yield to the owner and resume at its successor.
+        let deadline = Instant::now() + READ_BUDGET;
+        let after = std::mem::replace(&mut self.after_table, Unbounded);
+        for (&id, table) in self.tables.range_mut((after, Unbounded)) {
             if stop.is_cancelled() {
                 break;
             }
@@ -429,23 +439,28 @@ impl Imports {
             let vrf = &mut vrfs[table.index];
             table.flush(kernel, Some(vrf), Some(stop)).await;
             table.publish(&mut vrf.status);
+            if Instant::now() >= deadline {
+                self.after_table = Excluded(id);
+                break;
+            }
         }
         tokio::task::yield_now().await;
         Ok(())
     }
 
-    pub async fn drain(&mut self, kernel: &mut Linux) -> Result<(), String> {
-        drain_with(&mut self.tables, kernel).await
+    pub async fn drain(&mut self, kernel: &mut Linux, vrfs: &[Vrf]) -> Result<(), String> {
+        drain_with(&mut self.tables, kernel, vrfs).await
     }
 }
 
 async fn drain_with<H: Host>(
     tables: &mut BTreeMap<u32, Table>,
     host: &mut H,
+    vrfs: &[Vrf],
 ) -> Result<(), String> {
     let mut errors = Vec::new();
     for table in tables.values_mut() {
-        if let Err(error) = drain_table(table, host, None).await {
+        if let Err(error) = drain_table(table, host, None, vrfs).await {
             errors.push(error);
         }
     }
@@ -460,15 +475,25 @@ async fn drain_table<H: Host>(
     table: &mut Table,
     host: &mut H,
     stop: Option<&super::CancellationToken>,
+    vrfs: &[Vrf],
 ) -> Result<(), String> {
-    table.pending.clear();
+    // Continue a page interrupted by the read budget before scanning again.
     table.retry.clear();
     table.sweep();
-    while table.scan.is_some() {
+    while table.scan.is_some() || !table.pending.is_empty() {
         table.queue_page();
         host.flush(table, stop).await;
         if stop.is_some_and(super::CancellationToken::is_cancelled) {
             return Err("stopping during VRF removal".into());
+        }
+        // A live removal gives the owner its turn and continues at the next
+        // retry. A planned stop has no retry, and its caller bounds the time.
+        if stop.is_some() && !table.pending.is_empty() {
+            return Err(format!(
+                "table {}: {} imports waiting for a read",
+                table.id,
+                table.pending.len()
+            ));
         }
     }
     if table.counts.installed_routes != 0 {
@@ -477,11 +502,21 @@ async fn drain_table<H: Host>(
             table.id, table.counts.installed_routes
         ));
     }
+    if !table.unanswered.is_empty() {
+        return Err(format!(
+            "table {}: {} imports unanswered",
+            table.id,
+            table.unanswered.len()
+        ));
+    }
     if table.book.as_ref().is_none_or(EncapBook::has_slots) {
-        // The receipts on disk also name any row of an unanswered write.
+        // Reopen the on-disk book for rows not yet recovered by the owner.
         table.book = None;
-        table.unanswered.clear();
-        super::receipt::drain_unbound(table.id, host, stop)
+        let held = vrfs
+            .get(table.index)
+            .filter(|v| v.status.table_id == table.id)
+            .map_or(&[][..], |v| v.claims.as_slice());
+        super::receipt::drain_unbound(table.id, host, stop, held)
             .await
             .map_err(|error| format!("table {}: {error}", table.id))?;
     }
@@ -618,7 +653,7 @@ impl Table {
             return Err(reason.clone());
         }
         self.recovery_wait = None;
-        super::receipt::drain_unbound(self.id, kernel, Some(stop))
+        super::receipt::drain_unbound(self.id, kernel, Some(stop), &[])
             .await
             .map_err(|error| {
                 let reason = format!("table {}: import cleanup: {error}", self.id);
@@ -830,20 +865,27 @@ impl Table {
     }
     async fn probe_page(&mut self, io: &mut impl write::KernelIo, stop: &super::CancellationToken) {
         let Some(after) = self.probe else { return };
+        let deadline = Instant::now() + READ_BUDGET;
         let mut seen = 0;
         let mut changed = false;
+        let mut interrupted = false;
         for (&sid, state) in self.endpoints.range_mut((after, Unbounded)).take(PAGE) {
-            if stop.is_cancelled() {
+            if stop.is_cancelled() || Instant::now() >= deadline {
+                interrupted = true;
                 break;
             }
-            if let Ok(up) = io.reachable(sid).await {
+            let Some(result) = write::read_until_stop(Some(stop), io.reachable(sid)).await else {
+                interrupted = true;
+                break;
+            };
+            if let Ok(up) = result {
                 changed |= state.up != Some(up);
                 state.up = Some(up);
             }
             seen += 1;
             self.probe = Some(Excluded(sid));
         }
-        if seen < PAGE {
+        if !interrupted && seen < PAGE {
             self.probe = None;
         }
         if changed {
@@ -864,24 +906,25 @@ fn backlogged(tables: &BTreeMap<u32, Table>) -> bool {
         .any(|t| !t.draining && (!t.pending.is_empty() || t.scan.is_some()))
 }
 
-// Never admit a second feed page while the first page is queued. Retry
-// passes are different: poll the feed before promoting the failed keys,
+// Poll the feed before promoting the failed keys,
 // even if a single verification already took longer than a probe period.
 async fn next_page<T>(
     tables: &BTreeMap<u32, Table>,
     feed: impl Future<Output = Result<T, String>>,
 ) -> Result<Option<T>, String> {
-    // Alternate scan pages with ready VPN work. Pending writes still
-    // drain before admitting another page, even when the feed is hot.
+    // After a timed-out proof, give a ready withdrawal a turn. Never let
+    // this exception stack more than one extra page behind pending work.
     if tables.values().any(|t| {
         !t.draining
-            && (!t.pending.is_empty() || t.scan.as_ref().is_some_and(|scan| !scan.feed_turn))
+            && ((!t.pending.is_empty()
+                && (t.retry_state != RetryState::Due || t.pending.len() > PAGE))
+                || t.scan.as_ref().is_some_and(|scan| !scan.feed_turn))
     }) {
         return Ok(None);
     }
     tokio::select! {
         biased;
         page = feed => page.map(Some),
-        () = std::future::ready(()), if tables.values().any(|t| !t.draining && (t.scan.is_some() || t.probe.is_some() || t.retry_state == RetryState::Due)) => Ok(None),
+        () = std::future::ready(()), if tables.values().any(|t| t.busy() || (!t.draining && t.retry_state == RetryState::Due)) => Ok(None),
     }
 }

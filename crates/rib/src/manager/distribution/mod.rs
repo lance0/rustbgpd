@@ -6337,6 +6337,7 @@ impl RibManager {
         // left stale would refuse a later removed-RTBH withdrawal.
         let private_admission_complete = self.private_common_admission_complete(peer);
         let held_policy_suppressed = self.filter_held_policy_release(peer, &mut batch);
+        self.withdraw_replaced_local_vpn_rows(peer, &mut batch);
         self.filter_deferred_unicast_recovery(peer, &mut batch);
         let gated = batch
             .end_of_rib
@@ -6396,7 +6397,7 @@ impl RibManager {
                     .vpn_withdraw
                     .iter()
                     .inspect(|_| super::gate_row_checkpoint(self))
-                    .any(|key| self.selection_deferred(key.afi_safi()))
+                    .any(|key| self.vpn_withdrawal_held(peer, key))
                 || batch
                     .labeled_announce
                     .iter()
@@ -15088,7 +15089,7 @@ impl RibManager {
         let mut owed = Vec::new();
         batch.vpn_withdraw.retain(|key| {
             super::gate_row_checkpoint(self);
-            let held = self.selection_deferred(key.afi_safi());
+            let held = self.vpn_withdrawal_held(peer, key);
             partial |= held;
             if held && grouped {
                 owed.push(key.nlri_key);

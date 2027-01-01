@@ -353,6 +353,7 @@ struct MockIo {
     sid_up: bool,
     lookup_fails: bool,
     lookups: usize,
+    read_time: Duration,
     fail_delete: Option<(u32, IpAddr)>,
     // The next write gets no answer. The value says whether it landed.
     silent: Option<bool>,
@@ -368,6 +369,7 @@ impl MockIo {
             sid_up: true,
             lookup_fails: false,
             lookups: 0,
+            read_time: Duration::ZERO,
             fail_delete: None,
             silent: None,
             unreadable: false,
@@ -395,6 +397,9 @@ impl write::KernelIo for MockIo {
     }
     async fn encap_state(&mut self, route: &Route) -> Result<EncapState, DataplaneError> {
         tokio::task::yield_now().await;
+        if !self.read_time.is_zero() {
+            tokio::time::sleep(self.read_time).await;
+        }
         if self.unreadable {
             return Err(DataplaneError::Unconfirmed("dump interrupted".into()));
         }
@@ -502,7 +507,7 @@ impl super::super::receipt::EncapCleanup for MockHost {
     }
     async fn encap_snapshot(&mut self, table: u32) -> Result<Vec<Route>, String> {
         tokio::task::yield_now().await;
-        if self.snapshot_error {
+        if self.snapshot_error || self.kernel.unreadable {
             return Err("snapshot failed".into());
         }
         Ok(self
@@ -624,7 +629,7 @@ async fn retarget_walk_preserves_installed_rows_until_selection_and_only_differs
     }
     let watches = host.watch_calls.len();
     let page_before = *pages.lock().unwrap();
-    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None, &[])
         .await
         .unwrap();
     {
@@ -655,7 +660,7 @@ async fn retarget_walk_preserves_installed_rows_until_selection_and_only_differs
     assert_eq!(host.kernel.ops("replace"), 0);
     host.kernel.log.clear();
     let page_settled = *pages.lock().unwrap();
-    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None, &[])
         .await
         .unwrap();
     {
@@ -704,7 +709,7 @@ async fn removing_a_table_drains_only_it_updates_indices_and_drops_silently() {
     host.kernel.log.clear();
     let page_before = *pages.lock().unwrap();
     assert_eq!(host.watch_calls.len(), 1);
-    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None, &[])
         .await
         .unwrap();
     assert_eq!(host.kernel.ops("delete"), 1);
@@ -729,7 +734,7 @@ async fn removing_a_table_drains_only_it_updates_indices_and_drops_silently() {
     }
     assert_eq!(*pages.lock().unwrap(), page_before);
     let empty = plan("");
-    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None, &[])
         .await
         .unwrap();
     assert!(current.is_none());
@@ -746,12 +751,12 @@ async fn removing_a_table_drains_only_it_updates_indices_and_drops_silently() {
             .has_slots()
     );
     let watches = host.watch_calls.len();
-    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None, &[])
         .await
         .unwrap();
     assert!(current.is_none());
     assert_eq!(host.watch_calls.len(), watches);
-    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None, &[])
         .await
         .unwrap();
     settle(current.as_mut().unwrap(), &rib).await;
@@ -794,7 +799,7 @@ async fn failed_drain_keeps_remaining_table_and_retry_finishes_without_walk() {
     host.kernel.log.clear();
     host.kernel.fail_delete = Some((11, [10, 0, 2, 0].into()));
     let empty = plan("");
-    let error = Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+    let error = Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None, &[])
         .await
         .unwrap_err();
     assert!(error.contains("table 11"), "{error}");
@@ -820,7 +825,9 @@ async fn failed_drain_keeps_remaining_table_and_retry_finishes_without_walk() {
     }
     {
         let imports = current.as_mut().unwrap();
-        drain_with(&mut imports.tables, &mut host).await.unwrap();
+        drain_with(&mut imports.tables, &mut host, &[])
+            .await
+            .unwrap();
     }
     assert_eq!(host.kernel.ops("delete"), 2);
     assert_eq!(host.kernel.rows, []);
@@ -831,7 +838,7 @@ async fn failed_drain_keeps_remaining_table_and_retry_finishes_without_walk() {
         0
     );
     let pages_before = *pages.lock().unwrap();
-    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None, &[])
         .await
         .unwrap();
     assert!(current.is_none());
@@ -881,7 +888,7 @@ async fn full_mode_change_replaces_rows_only_after_sweep_without_a_walk() {
     host.kernel.log.clear();
     let page_before = *pages.lock().unwrap();
     let watches = host.watch_calls.len();
-    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None, &[])
         .await
         .unwrap();
     {
@@ -917,7 +924,7 @@ async fn full_mode_change_replaces_rows_only_after_sweep_without_a_walk() {
     assert_eq!(host.kernel.ops("replace"), 1);
     assert_eq!(host.kernel.ops("delete") + host.kernel.ops("add"), 0);
     host.kernel.log.clear();
-    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None, &[])
         .await
         .unwrap();
     {
@@ -955,7 +962,7 @@ async fn partial_drain_undo_reinstalls_missing_import_without_a_walk() {
     assert_eq!(host.kernel.rows.len(), 2);
     host.kernel.log.clear();
     host.kernel.fail_delete = Some((10, [10, 0, 2, 0].into()));
-    let error = Imports::reconfigure_with(&mut current, &removing_plan, &rib, &mut host, None)
+    let error = Imports::reconfigure_with(&mut current, &removing_plan, &rib, &mut host, None, &[])
         .await
         .unwrap_err();
     assert!(error.contains("table 10"), "{error}");
@@ -969,7 +976,7 @@ async fn partial_drain_undo_reinstalls_missing_import_without_a_walk() {
         assert!(table.scan.is_some());
     }
     let page_before = *pages.lock().unwrap();
-    Imports::reconfigure_with(&mut current, &old_plan, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &old_plan, &rib, &mut host, None, &[])
         .await
         .unwrap();
     {
@@ -1053,7 +1060,7 @@ async fn removing_unready_import_tables_drains_receipted_rows_with_identity_proo
         assert!(imports.tables[&11].book.is_none());
     }
     host.snapshot_error = true;
-    Imports::reconfigure_with(&mut current, &plan(""), &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &plan(""), &rib, &mut host, None, &[])
         .await
         .unwrap_err();
     assert_eq!(host.kernel.rows, [red, blue]);
@@ -1061,7 +1068,7 @@ async fn removing_unready_import_tables_drains_receipted_rows_with_identity_proo
     // Two interfaces in one table, and a book without a recorded identity.
     host.links.insert(10, BTreeSet::from([3, 99]));
     host.links.insert(11, BTreeSet::from([98]));
-    Imports::reconfigure_with(&mut current, &plan(""), &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &plan(""), &rib, &mut host, None, &[])
         .await
         .unwrap_err();
     assert_eq!(host.kernel.rows, [red, blue]);
@@ -1069,7 +1076,7 @@ async fn removing_unready_import_tables_drains_receipted_rows_with_identity_proo
     host.links.insert(11, BTreeSet::from([4]));
     host.kernel.fail_delete = Some((10, [10, 0, 1, 0].into()));
     let empty = plan("");
-    let error = Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+    let error = Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None, &[])
         .await
         .unwrap_err();
     assert!(error.contains("table 10"), "{error}");
@@ -1084,7 +1091,7 @@ async fn removing_unready_import_tables_drains_receipted_rows_with_identity_proo
             .unwrap()
             .has_slots()
     );
-    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None, &[])
         .await
         .unwrap();
     assert!(current.is_none());
@@ -1157,7 +1164,7 @@ async fn replacing_the_drift_receiver_audits_retained_tables_for_lost_invalidati
         current: None,
     };
     sender.send(Some(target)).unwrap();
-    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None, &[])
         .await
         .unwrap();
 
@@ -1196,7 +1203,7 @@ async fn failed_import_removal_does_not_block_a_retained_withdrawal() {
     }
     assert_eq!(host.kernel.rows.len(), 2);
     host.kernel.fail_delete = Some((11, [10, 0, 2, 0].into()));
-    Imports::reconfigure_with(&mut current, &next, &rib, &mut host, None)
+    Imports::reconfigure_with(&mut current, &next, &rib, &mut host, None, &[])
         .await
         .unwrap_err();
     let imports = current.as_mut().unwrap();
@@ -1551,7 +1558,7 @@ async fn routes_with_our_own_sid_are_rejected_and_a_locator_change_selects_again
         (&moved, None, Some(&1)),
         (&plan, Some(service()), None),
     ] {
-        Imports::reconfigure_with(&mut current, plan, &rib, &mut host, None)
+        Imports::reconfigure_with(&mut current, plan, &rib, &mut host, None, &[])
             .await
             .unwrap();
         settle(current.as_mut().unwrap(), &rib).await;
@@ -1644,6 +1651,141 @@ async fn a_stop_ends_a_walk_over_many_rds_and_each_rd_is_asked_once() {
     let keys: Vec<_> = asked.concat();
     assert_eq!(keys.len(), 2000);
     assert!(keys.is_sorted_by(|a, b| a.route_distinguisher < b.route_distinguisher));
+}
+
+// One turn that the RIB does not answer in time. Returns the open question.
+async fn late_turn(
+    imports: &mut Imports,
+    keys: Vec<rustbgpd_wire::VpnRouteKey>,
+    rib: &Rib,
+    requests: &mut mpsc::Receiver<RibUpdate>,
+) -> RibUpdate {
+    let start = tokio::time::Instant::now();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let turn = imports.project_page(keys, rib, &stop);
+    let turn = tokio::time::timeout(Duration::from_secs(60), turn).await;
+    assert_eq!(turn.expect("unbounded wait"), Ok(true));
+    assert_eq!(start.elapsed(), crate::evpn_ack::RIB_ACK_TIMEOUT);
+    let question = requests.try_recv().unwrap();
+    assert!(requests.try_recv().is_err(), "asked twice");
+    question
+}
+
+// One turn with the answer at hand. It asks nothing new.
+async fn answered_turn(imports: &mut Imports, rib: &Rib) {
+    let start = tokio::time::Instant::now();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let turn = imports.project_page(Vec::new(), rib, &stop);
+    assert_eq!(turn.await, Ok(true));
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+fn page_question(question: RibUpdate) -> (Option<usize>, PageReply) {
+    let RibUpdate::QueryVpnBestPage { after, reply } = question else {
+        panic!("expected a page question")
+    };
+    (after, reply)
+}
+type PageReply = tokio::sync::oneshot::Sender<(Vec<VpnRibRoute>, Option<usize>)>;
+
+fn key_question(question: RibUpdate, n: u8) -> tokio::sync::oneshot::Sender<Vec<VpnRibRoute>> {
+    let RibUpdate::QueryVpnBest { keys, reply } = question else {
+        panic!("expected a key question")
+    };
+    assert_eq!(keys, [row(n).nlri.key()]);
+    reply
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_rib_answer_keeps_the_owner_and_the_feed_position() {
+    let (rib, mut requests) = mpsc::channel(1);
+    let (events, rx) = broadcast::channel(4);
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = MockHost::new(&dir);
+    let plan = fixture();
+    let start = Imports::start_with(&plan, &rib, &mut host);
+    let mut imports = tokio::time::timeout(Duration::from_secs(60), start)
+        .await
+        .expect("unbounded wait")
+        .unwrap()
+        .unwrap();
+    let Ok(RibUpdate::SubscribeVpnChanges { reply }) = requests.try_recv() else {
+        panic!("expected the subscription")
+    };
+    reply.send(rx).unwrap();
+
+    // Both pages late: the cursor moves once per answer.
+    let (after, reply) =
+        page_question(late_turn(&mut imports, Vec::new(), &rib, &mut requests).await);
+    assert_eq!(after, None);
+    reply.send((vec![row(1)], Some(7))).unwrap();
+    answered_turn(&mut imports, &rib).await;
+    let (after, reply) =
+        page_question(late_turn(&mut imports, Vec::new(), &rib, &mut requests).await);
+    assert_eq!(after, Some(7));
+    reply.send((Vec::new(), None)).unwrap();
+    answered_turn(&mut imports, &rib).await;
+
+    // A change during the late selection read is not lost.
+    let reply = key_question(
+        late_turn(&mut imports, Vec::new(), &rib, &mut requests).await,
+        1,
+    );
+    events.send(row(2).nlri.key()).unwrap();
+    assert_eq!(imports.feed.next().await.unwrap(), []);
+    reply.send(vec![row(1)]).unwrap();
+    answered_turn(&mut imports, &rib).await;
+    assert_eq!(imports.tables[&10].counts.imported_routes, 1);
+
+    // Full queue, then a late answer: the key is asked once.
+    let keys = imports.feed.next().await.unwrap();
+    assert_eq!(keys, [row(2).nlri.key()]);
+    let (reply, _other) = tokio::sync::oneshot::channel();
+    rib.try_send(RibUpdate::SubscribeVpnChanges { reply })
+        .unwrap();
+    let other = late_turn(&mut imports, keys, &rib, &mut requests).await;
+    assert!(matches!(other, RibUpdate::SubscribeVpnChanges { .. }));
+    let reply = key_question(
+        late_turn(&mut imports, Vec::new(), &rib, &mut requests).await,
+        2,
+    );
+    reply.send(vec![row(2)]).unwrap();
+    answered_turn(&mut imports, &rib).await;
+    assert_eq!(imports.tables[&10].counts.imported_routes, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_walk_drops_a_late_answer_and_still_retires_its_route() {
+    let (rib, routes, _, changes) = fake_rib();
+    routes.lock().unwrap().push(row(1));
+    let dir = tempfile::tempdir().unwrap();
+    let mut imports = Imports::start_with(&fixture(), &rib, &mut MockHost::new(&dir))
+        .await
+        .unwrap()
+        .unwrap();
+    settle(&mut imports, &rib).await;
+    assert_eq!(imports.tables[&10].counts.imported_routes, 1);
+
+    let (slow, mut requests) = mpsc::channel(4);
+    for walk in [false, true] {
+        changes.send(row(1).nlri.key()).unwrap();
+        let keys = imports.feed.next().await.unwrap();
+        let reply = key_question(late_turn(&mut imports, keys, &slow, &mut requests).await, 1);
+        if walk {
+            // The old answer still has the route, the RIB no longer does.
+            imports.feed.rewalk();
+            assert!(reply.send(vec![row(1)]).is_err(), "answer still awaited");
+            routes.lock().unwrap().clear();
+            settle(&mut imports, &rib).await;
+            assert_eq!(imports.tables[&10].counts.imported_routes, 0);
+        } else {
+            // The last table of the destination goes while its read is open.
+            imports.feed.prune_tables(&BTreeSet::new());
+            reply.send(vec![row(1)]).unwrap();
+            answered_turn(&mut imports, &rib).await;
+            assert_eq!(imports.tables[&10].counts.imported_routes, 1);
+        }
+    }
 }
 
 #[test]
@@ -1765,4 +1907,69 @@ fn first_interrupted_source_check_preserves_only_matching_recovered_tunnels() {
         Err(DataplaneError::InvalidArgument("wrong source".into())),
     );
     assert_eq!(table.desired(&vrf, old), Err("source_unavailable"));
+}
+
+#[tokio::test]
+async fn drain_fails_while_a_first_add_is_unanswered() {
+    let dir = tempfile::tempdir().unwrap();
+    let vrf = Vrf::resolve(fixture()).remove(0);
+    let mut host = MockHost::new(&dir);
+    let mut table = Table::new(0, 10, Mode::EncapRed);
+    bind(&mut table, &host.kernel.receipts, 3);
+    table.select(prefix(1), Some(service()), vec![]);
+    host.kernel.silent = Some(true);
+    table.queue_page();
+    table.flush(&mut host.kernel, Some(&vrf), None).await;
+    assert_eq!(table.unanswered.len(), 1);
+    assert_eq!(table.counts.installed_routes, 0);
+    assert_eq!(host.kernel.rows.len(), 1);
+    host.kernel.unreadable = true;
+    let mut tables = BTreeMap::from([(10, table)]);
+    let error = drain_with(&mut tables, &mut host, &[]).await.unwrap_err();
+    assert!(error.contains("table 10"), "{error}");
+    let table = &tables[&10];
+    assert_eq!(table.unanswered.len(), 1);
+    assert!(table.book.is_some());
+    assert!(table.book.as_ref().unwrap().has_slots());
+    assert_eq!(host.kernel.rows.len(), 1);
+    assert!(table.entries.contains_key(&prefix(1)));
+    host.kernel.unreadable = false;
+    drain_with(&mut tables, &mut host, &[]).await.unwrap();
+    assert_eq!(tables[&10].unanswered.len(), 0);
+    assert_eq!(tables[&10].counts.installed_routes, 0);
+    assert_eq!(host.kernel.rows, []);
+}
+
+#[tokio::test]
+async fn a_slow_sync_leaves_time_for_the_writes_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let vrf = Vrf::resolve(fixture()).remove(0);
+    let mut io = MockIo::new(&dir);
+    let mut table = Table::new(0, 10, Mode::EncapRed);
+    bind(&mut table, &io.receipts, 3);
+    table.select(prefix(1), Some(service()), vec![]);
+    table.book.as_mut().unwrap().slow = READ_BUDGET;
+    table.queue_page();
+    table.flush(&mut io, Some(&vrf), None).await;
+    assert_eq!(io.rows.len(), 1);
+    assert_eq!(table.counts.installed_routes, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_planned_stop_removes_a_page_that_takes_longer_than_one_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let vrf = Vrf::resolve(fixture()).remove(0);
+    let mut host = MockHost::new(&dir);
+    let mut table = Table::new(0, 10, Mode::EncapRed);
+    bind(&mut table, &host.kernel.receipts, 3);
+    for n in 1..=8 {
+        table.select(prefix(n), Some(service()), vec![]);
+    }
+    flush_table(&mut table, &mut host.kernel, &vrf).await;
+    assert_eq!(host.kernel.rows.len(), 8);
+    host.kernel.read_time = Duration::from_millis(300);
+    let mut tables = BTreeMap::from([(10, table)]);
+    drain_with(&mut tables, &mut host, &[]).await.unwrap();
+    assert_eq!(host.kernel.rows, []);
+    assert_eq!(tables[&10].counts.installed_routes, 0);
 }

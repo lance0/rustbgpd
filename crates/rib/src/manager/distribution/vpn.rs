@@ -52,11 +52,81 @@ impl RibManager {
                 "local VPN route {nlri_key:?} not found"
             )));
         }
-        self.recompute_vpn_keys(&HashSet::from([key.clone()]));
+        self.recompute_and_distribute_vpn_inner(&HashSet::from([key.clone()]), None, None, true);
         self.retire_exact_export_rejections([ExactExportKey::Vpn(key)]);
         self.defer_attr_gc(1);
         self.sync_attr_intern_gauge();
         Ok(())
+    }
+}
+
+impl RibManager {
+    /// Whether an outbound VPN withdrawal must wait for an armed selection hold.
+    /// That of a local route does not: its SID goes away. The peer's own row
+    /// says whose route it has. A member of an update group has no such row,
+    /// but it only has best routes, and a local one that was removed during
+    /// the hold has left the Loc-RIB.
+    pub(in crate::manager) fn vpn_withdrawal_held(
+        &self,
+        peer: PeerId,
+        key: &VpnRibRouteKey,
+    ) -> bool {
+        if !self.selection_deferred(key.afi_safi()) {
+            return false;
+        }
+        match self
+            .adj_ribs_out
+            .get(&peer)
+            .and_then(|rib| rib.get_vpn(key))
+        {
+            Some(old) => old.peer != LOCAL_PEER,
+            None => self.loc_rib.get_vpn(&key.nlri_key).is_some(),
+        }
+    }
+
+    /// A local route that is withdrawn during the hold can have a received one
+    /// behind it, and a peer with its own ranking then gets that one under the
+    /// same path ID. The hold keeps the announcement back. Withdraw the local
+    /// path instead, and leave the other paths as they are: the release
+    /// selects the key again for every peer.
+    pub(super) fn withdraw_replaced_local_vpn_rows(
+        &self,
+        peer: PeerId,
+        batch: &mut super::OutboundCommitBatch<'_>,
+    ) {
+        if batch.vpn_announce.is_empty() || !self.selection_deferred_any() {
+            return;
+        }
+        let gone = |key: &VpnRibRouteKey| {
+            let local = VpnRibRouteKey {
+                nlri_key: key.nlri_key,
+                path_id: 0,
+            };
+            let old = self
+                .adj_ribs_out
+                .get(&peer)
+                .and_then(|rib| rib.get_vpn(key));
+            old.is_some_and(|old| old.peer == LOCAL_PEER)
+                && (self.ribs.get(&LOCAL_PEER)).is_none_or(|rib| rib.get_vpn(&local).is_none())
+        };
+        let replaced: Vec<_> = (batch.vpn_announce.iter())
+            .inspect(|_| self.replacement_checkpoint(false))
+            .filter(|route| self.selection_deferred(route.afi_safi()))
+            .map(VpnRibRoute::key)
+            .filter(gone)
+            .collect();
+        if replaced.is_empty() {
+            return;
+        }
+        let kept: Vec<_> = (batch.vpn_announce.iter())
+            .filter(|route| !self.selection_deferred(route.afi_safi()))
+            .cloned()
+            .collect();
+        batch.vpn_announce = kept.into();
+        batch.vpn_withdraw.extend(replaced);
+        batch
+            .vpn_withdraw
+            .retain(|key| !self.vpn_withdrawal_held(peer, key));
     }
 }
 
@@ -1296,15 +1366,25 @@ impl RibManager {
     ///
     /// `restage` names affected keys to stage into the update groups even if
     /// their winner did not change. Only a selection release passes it.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "VPN recompute keeps the candidate choice, loc-rib selection and the Loc-RIB tap together"
-    )]
     pub(in crate::manager) fn recompute_and_distribute_vpn(
         &mut self,
         affected: &HashSet<VpnRibRouteKey>,
         source: Option<super::ReceiveSource>,
         restage: Option<&HashSet<VpnRouteKey>>,
+    ) {
+        self.recompute_and_distribute_vpn_inner(affected, source, restage, false);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "VPN recompute keeps the candidate choice, loc-rib selection and the Loc-RIB tap together"
+    )]
+    fn recompute_and_distribute_vpn_inner(
+        &mut self,
+        affected: &HashSet<VpnRibRouteKey>,
+        source: Option<super::ReceiveSource>,
+        restage: Option<&HashSet<VpnRouteKey>>,
+        local_withdrawal: bool,
     ) {
         let readiness = self.replacement_readiness.clone();
         let mut checkpoint = || {
@@ -1328,7 +1408,7 @@ impl RibManager {
             affected
                 .iter()
                 .inspect(|_| checkpoint())
-                .filter(|key| !self.selection_deferred(key.afi_safi()))
+                .filter(|key| local_withdrawal || !self.selection_deferred(key.afi_safi()))
                 .map(|key| key.nlri_key),
         );
         #[cfg(test)]
@@ -1420,6 +1500,13 @@ impl RibManager {
                     .filter_map(|&(_, path_id)| rib.get_vpn(&path(path_id)))
                     .inspect(|_| checkpoint());
                 self.loc_rib.challenge_vpn(*key, challengers)
+            } else if local_withdrawal && self.selection_deferred(vpn_afi_safi(key)) {
+                // A local winner leaves during the hold; a frozen remote
+                // winner is left untouched, never reread from Adj-RIB-In.
+                self.loc_rib
+                    .get_vpn(key)
+                    .is_some_and(|best| best.peer == LOCAL_PEER)
+                    && self.loc_rib.recompute_vpn(*key, std::iter::empty())
             } else {
                 let vpn_ribs = vpn_ribs.get_or_insert_with(|| {
                     self.ribs

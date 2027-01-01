@@ -35,7 +35,8 @@ Ready ==
      bind |-> 0,                    \* current binding indices, or 0
      source |-> "unknown",          \* no completed check on this binding
      up |-> Sids,                   \* reachable SIDs (probe truth)
-     notice |-> "none"]             \* none, event, overrun
+     notice |-> "none",             \* none, event, overrun
+     unauthorized |-> FALSE]        \* ghost: a write installed under an unknown source
 
 VARIABLES s
 vars == <<s>>
@@ -60,7 +61,9 @@ Want(x) ==
     IF x.sid # 0 THEN
         IF x.bind = 0
            \/ (x.source = "invalid" /\ Rule("check-source"))
-           \/ (x.source = "unknown" /\ x.installed # Row(x.sid, x.bind))
+           \/ (x.source = "unknown"
+               /\ x.installed # Row(x.sid, x.bind)
+               /\ Rule("unknown-new"))
            \/ x.sid \notin x.up
         THEN 0
         ELSE Row(x.sid, x.bind)
@@ -177,7 +180,9 @@ Applied(y, write_fail) ==
        ELSE
            [y EXCEPT !.kern = want, !.installed = want, !.slot = want,
                      !.retry = FALSE, !.verify = FALSE,
-                     !.survivor = FALSE, !.claim = 0]
+                     !.survivor = FALSE, !.claim = 0,
+                     !.unauthorized =
+                         @ \/ (y.source = "unknown")]
 
 Flush ==
     /\ s.phase = "live" /\ s.pending
@@ -315,6 +320,10 @@ Quiet ==
 
 \* A settled kernel holds the selected row, the live survivor, or nothing.
 Converged == Quiet => s.kern = Target(s)
+
+\* A recovered row may stay while its source is still unknown, but no write
+\* installs a new row until a completed source check authorizes it.
+Authorized == ~s.unauthorized
 
 \* Expiry is a fact of this process only. A fresh process must forget it
 \* before recovery arms replay again; undo may not rearm an expired claim.

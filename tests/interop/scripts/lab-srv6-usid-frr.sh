@@ -93,15 +93,24 @@ EXTRA_RB_HOST_V6="fd10:30::1"
 SID_METRIC=42760
 
 usid_scenario_teardown() {
-  local c v
+  local c v failed=0
   if [ "${KEEP_LAB:-0}" = "1" ]; then
     if [ "${#USID_CONTAINERS[@]}" -gt 0 ] || [ "${#USID_VOLUMES[@]}" -gt 0 ]; then
       printf 'KEEP_LAB=1: retained containers [%s], volumes [%s]\n' \
         "${USID_CONTAINERS[*]:-}" "${USID_VOLUMES[*]:-}" >&2
     fi
+    for c in "${USID_CONTAINERS[@]:-}"; do
+      [ -n "$c" ] || continue
+      if ! timeout 20 docker network disconnect -f "$USID_NET" "$c" \
+        >/dev/null 2>&1; then
+        printf 'KEEP_LAB=1: failed to disconnect container %s from %s\n' \
+          "$c" "$USID_NET" >&2
+        failed=1
+      fi
+    done
     USID_CONTAINERS=()
     USID_VOLUMES=()
-    return 0
+    return "$failed"
   fi
   for c in "${USID_CONTAINERS[@]:-}"; do
     [ -n "$c" ] && timeout 20 docker rm -f "$c" >/dev/null 2>&1 || true
@@ -114,9 +123,12 @@ usid_scenario_teardown() {
 }
 
 usid_cleanup() {
-  local status=$?
+  local status=$? teardown_status=0
   trap - EXIT INT TERM HUP
-  usid_scenario_teardown
+  usid_scenario_teardown || teardown_status=$?
+  if [ "$status" -eq 0 ] && [ "$teardown_status" -ne 0 ]; then
+    status=$teardown_status
+  fi
   if [ "${KEEP_LAB:-0}" = "1" ]; then
     if [ "$USID_NET_CREATED" = "1" ]; then
       printf 'KEEP_LAB=1: retained network %s\n' "$USID_NET" >&2

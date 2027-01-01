@@ -18,7 +18,9 @@ use crate::PinnedRuntimeStateDirectory;
 use crate::evpn_core_isolation::receipt::HostIdentity;
 
 mod orphans;
-pub(super) use orphans::{EncapCleanup, drain_unbound};
+pub(super) use orphans::{EncapCleanup, Orphans, drain_unbound};
+/// Cleanup found nothing more to do, but some ownership is not proven.
+pub(super) const RETAINED: &str = "ownership evidence retained";
 // The OPEN must be conservative before cleanup reads or validates a single
 // receipt. Names alone count, even for stale boots or unreadable records.
 pub(super) fn may_have_records(directory: &PinnedRuntimeStateDirectory) -> bool {
@@ -181,20 +183,6 @@ impl Receipts {
     }
 }
 
-pub(super) fn has_orphans(
-    receipts: &Receipts,
-    plan: &crate::config::ResolvedSrv6,
-) -> Result<bool, String> {
-    orphans::has_orphans(receipts, plan)
-}
-
-pub(super) async fn cleanup_orphans(
-    kernel: &mut super::Linux,
-    plan: &crate::config::ResolvedSrv6,
-) -> Result<(), String> {
-    orphans::cleanup_orphans(kernel, plan).await
-}
-
 fn indices(index: u32, vrf_index: u32) -> [u8; 8] {
     (u64::from(index) << 32 | u64::from(vrf_index)).to_be_bytes()
 }
@@ -242,6 +230,9 @@ pub(super) struct EncapBook {
     end: u64,
     free: Vec<u64>,
     vrf_index: u32,
+    /// A disk that needs this long for a sync.
+    #[cfg(test)]
+    pub slow: std::time::Duration,
 }
 
 const SLOT: u64 = 32;
@@ -307,6 +298,8 @@ impl EncapBook {
             end: length / SLOT,
             free: Vec::new(),
             vrf_index,
+            #[cfg(test)]
+            slow: std::time::Duration::ZERO,
         };
         book.verify(receipts)?;
         if length % SLOT != 0 {
@@ -505,6 +498,8 @@ impl EncapBook {
             .unwrap();
     }
     pub fn sync(&mut self) -> Result<(), String> {
+        #[cfg(test)]
+        std::thread::sleep(self.slow);
         if self.free.len() as u64 == self.end && self.end != 0 {
             self.file.set_len(0).map_err(|e| e.to_string())?;
             self.end = 0;
