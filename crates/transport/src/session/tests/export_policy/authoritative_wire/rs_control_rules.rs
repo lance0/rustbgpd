@@ -499,3 +499,90 @@ async fn rs_control_rules_batch_matches_authoritative_receiver_wire() {
         assert_eq!(batch, authoritative, "every member's UPDATEs, pcb={pcb}");
     }
 }
+
+/// Two route-server clients: client A announces `RS:0:0` and `RS:0:PEER_B`
+/// tagged with `[global].asn`, while client B peers with a `local_asn`
+/// override. Client B's `SessionEstablished` path must register `RS`
+/// (`global_asn`) in `SetPeerRsControl` so both tags suppress toward B and
+/// untagged routes still pass.
+#[tokio::test]
+async fn rs_control_rs_0_0_and_rs_0_peer_suppress_toward_local_asn_client() {
+    let (primary, rx) = mpsc::channel(64);
+    let (query, queries) = mpsc::channel(8);
+    let actor = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, queries, None, None, BgpMetrics::new()).run(),
+    );
+
+    let announcer_ip = ADDRESSES[0];
+    let announcer_peer = PeerId::from_ipv4(announcer_ip);
+    let target_ip = ADDRESSES[1];
+    let target_asn = ASNS[1];
+
+    // Target RS client uses `local_asn = 64499` while the route server's global ASN is `RS` (65001).
+    let (mut target_session, _target_socket) = shared_group_member(RS).await;
+    target_session.rib_tx = primary.clone();
+    target_session.peer_ip = target_ip.into();
+    target_session.config.peer =
+        PeerConfig::new(RS, target_asn, Ipv4Addr::new(10, 0, 0, 1)).with_local_asn(64_499);
+    target_session.config.route_server_client = true;
+    target_session.config.rs_control_communities = true;
+    target_session
+        .execute_actions(vec![Action::SessionEstablished(Box::new(
+            negotiated_session(target_asn, false),
+        ))])
+        .await;
+    assert_eq!(
+        next_export(&mut target_session.outbound_rx)
+            .await
+            .end_of_rib,
+        [(Afi::Ipv4, Safi::Unicast)]
+    );
+
+    // Announcing client sends three routes: RS:0:0, RS:0:PEER, and one plain route.
+    register_test_source(&primary, announcer_peer, 1).await;
+    let tagged = |index: u8, lc: Option<LargeCommunity>| {
+        let mut r = make_sourced_route(announcer_ip, v4_prefix(index), ASNS[0]);
+        if let Some(lc) = lc {
+            AttrSet::edit(&mut r.attributes, |attrs| {
+                attrs.push(PathAttribute::LargeCommunities(vec![lc]));
+            });
+        }
+        r
+    };
+    primary
+        .send(RibUpdate::RoutesReceived {
+            peer: announcer_peer,
+            session_id: 1,
+            announced: vec![
+                tagged(1, Some(large(0, 0))),
+                tagged(2, Some(large(0, target_asn))),
+                tagged(3, None),
+            ],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        })
+        .await
+        .unwrap();
+
+    let batch = next_export(&mut target_session.outbound_rx).await;
+    let prefixes: Vec<Ipv4Prefix> = batch
+        .announce
+        .iter()
+        .filter_map(|r| match r.prefix {
+            Prefix::V4(p) => Some(p),
+            Prefix::V6(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        prefixes,
+        vec![v4_prefix(3)],
+        "RS:0:0 and RS:0:PEER must both suppress toward a local_asn RS client"
+    );
+
+    drop((target_session, primary, query));
+    actor.await.unwrap();
+}

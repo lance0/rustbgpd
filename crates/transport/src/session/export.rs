@@ -382,12 +382,14 @@ impl SessionExportProfile {
     }
 
     fn outbound_as_prepend(&self) -> Vec<u32> {
-        if self.local_asn != self.global_asn
+        let include_global = self.local_asn != self.global_asn
             && matches!(
                 self.local_asn_mode,
                 LocalAsnMode::KeepGlobal | LocalAsnMode::PrependBoth
             )
-        {
+            && (self.remove_private_as == RemovePrivateAs::Disabled
+                || !is_private_asn(self.global_asn));
+        if include_global {
             vec![self.local_asn, self.global_asn]
         } else {
             vec![self.local_asn]

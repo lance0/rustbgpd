@@ -6712,3 +6712,56 @@ protocol bgp via_chain from child_tpl {
         Some(65100)
     );
 }
+
+#[test]
+fn import_frr_local_as_ibgp_and_group_global_member_warn() {
+    let source = "router bgp 65001
+ bgp router-id 192.0.2.1
+ neighbor MIG peer-group
+ neighbor MIG local-as 65100
+ neighbor 192.0.2.2 remote-as 65100
+ neighbor 192.0.2.2 local-as 65100
+ neighbor 192.0.2.3 peer-group MIG
+ neighbor 192.0.2.3 remote-as 65001
+ neighbor 192.0.2.4 peer-group MIG
+ neighbor 192.0.2.4 remote-as 65004
+!
+";
+    let imported = import_source(SourceFormat::Frr, "frr.conf", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid TOML");
+    let neighbors = doc["neighbors"].as_array().expect("neighbors array");
+    let by_addr = |addr: &str| {
+        neighbors
+            .iter()
+            .find(|n| n["address"].as_str() == Some(addr))
+            .unwrap()
+    };
+    // Direct iBGP over old AS: warns and omits local_asn/local_asn_mode.
+    assert!(by_addr("192.0.2.2").get("local_asn").is_none());
+    assert!(by_addr("192.0.2.2").get("local_asn_mode").is_none());
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("192.0.2.2") && w.contains("65100")),
+        "expected warning for FRR iBGP over local-as, got: {:?}",
+        imported.report.warnings
+    );
+    // Group member in global AS: warns so import is not reported as clean.
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("192.0.2.3") && w.contains("65100") && w.contains("65001")),
+        "expected warning for group local-as member in global AS, got: {:?}",
+        imported.report.warnings
+    );
+    // Normal eBGP member still inherits group local_asn cleanly.
+    assert_eq!(
+        doc["peer_groups"]["MIG"]["local_asn"].as_integer(),
+        Some(65100)
+    );
+    assert_eq!(by_addr("192.0.2.4")["peer_group"].as_str(), Some("MIG"));
+}

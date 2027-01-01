@@ -334,7 +334,8 @@ rule again.
 RFC 7947 §2.3.2 member-set control communities let a member with a selective
 peering policy steer what the route server redistributes on its behalf by
 tagging announcements for the *target* member's ASN — the same convention the
-major IXPs document. `RS` below is the route server's ASN, `PEER` the target
+major IXPs document. `RS` below is always the route server's `[global].asn`
+(including for a client peering via `local_asn`), `PEER` the target
 member's ASN. A standard form exists when every ASN in it fits 16 bits: with a
 4-byte `RS`, `0:PEER` still works for a 2-byte `PEER`, but `0:RS` and `RS:PEER`
 do not exist. The RFC 8195 large-community forms work for 4-byte ASNs.

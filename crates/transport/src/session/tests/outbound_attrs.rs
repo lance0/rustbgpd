@@ -2324,3 +2324,85 @@ fn local_asn_mode_two_byte_peer_emits_as4_path_for_four_byte_global() {
         );
     }
 }
+
+#[test]
+fn local_asn_remove_private_as_omits_private_global_and_keeps_public_global() {
+    let mut public_route = make_route(100);
+    public_route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![64_496])],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+    ]);
+
+    for mode in [
+        rustbgpd_fsm::LocalAsnMode::KeepGlobal,
+        rustbgpd_fsm::LocalAsnMode::PrependBoth,
+    ] {
+        // Private 2-byte and 4-byte global ASNs are omitted whenever any
+        // remove_private_as mode is enabled.
+        for global_asn in [64_600_u32, 4_200_000_001_u32] {
+            for remove_mode in [
+                RemovePrivateAs::Remove,
+                RemovePrivateAs::All,
+                RemovePrivateAs::Replace,
+            ] {
+                let mut session = make_test_session(global_asn, 64_497);
+                session.config.peer = session
+                    .config
+                    .peer
+                    .clone()
+                    .with_local_asn(64_499)
+                    .with_local_asn_mode(mode);
+                session.config.remove_private_as = remove_mode;
+                let attrs = session.prepare_outbound_attributes(
+                    &public_route,
+                    true,
+                    Ipv4Addr::new(10, 0, 0, 1),
+                    None,
+                );
+                let as_path = attrs
+                    .iter()
+                    .find_map(|a| match a {
+                        PathAttribute::AsPath(p) => Some(p),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    as_path.segments,
+                    vec![AsPathSegment::AsSequence(vec![64_499, 64_496])],
+                    "mode={mode:?}, global={global_asn}, remove={remove_mode:?}: private global AS must be omitted"
+                );
+            }
+        }
+
+        // Public global ASN stays in [local_asn, global_asn, ...] even with remove_private_as = All.
+        let mut session = make_test_session(64_500, 64_497);
+        session.config.peer = session
+            .config
+            .peer
+            .clone()
+            .with_local_asn(64_499)
+            .with_local_asn_mode(mode);
+        session.config.remove_private_as = RemovePrivateAs::All;
+        let attrs = session.prepare_outbound_attributes(
+            &public_route,
+            true,
+            Ipv4Addr::new(10, 0, 0, 1),
+            None,
+        );
+        let as_path = attrs
+            .iter()
+            .find_map(|a| match a {
+                PathAttribute::AsPath(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            as_path.segments,
+            vec![AsPathSegment::AsSequence(vec![64_499, 64_500, 64_496])],
+            "mode={mode:?}: public global AS must stay under remove_private_as = All"
+        );
+    }
+}

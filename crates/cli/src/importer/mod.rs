@@ -755,6 +755,34 @@ fn finish(
                 }
                 _ => None,
             };
+        } else if format == SourceFormat::Frr {
+            let group_local_asn = group.and_then(|g| g.local_asn);
+            let effective_local_asn = neighbor.local_asn.or(group_local_asn);
+            let effective_rr = neighbor
+                .route_reflector_client
+                .or_else(|| group.and_then(|g| g.route_reflector_client))
+                == Some(true);
+            if let Some(las) = effective_local_asn {
+                let is_internal_or_rr = las == 0
+                    || neighbor.remote_asn == Some(RemoteAsn::Number(las))
+                    || neighbor.remote_asn == Some(RemoteAsn::Number(local_asn))
+                    || effective_rr;
+                if is_internal_or_rr {
+                    if neighbor.local_asn.is_some() {
+                        model.warnings.push(format!(
+                            "neighbor {}: local-as {las} on an internal/RR session (global AS {local_asn}) is not supported; rustbgpd `local_asn` is eBGP-only — run a separate daemon for AS {las} or adjust remote_asn by hand (emitted without local_asn)",
+                            neighbor.address
+                        ));
+                        neighbor.local_asn = None;
+                        neighbor.local_asn_mode = None;
+                    } else {
+                        model.warnings.push(format!(
+                            "neighbor {}: inherits peer-group local_asn {las} on an internal/RR session (global AS {local_asn}); rustbgpd `local_asn` is eBGP-only — move this neighbor to a group without local_asn before running `rustbgpd --check`",
+                            neighbor.address
+                        ));
+                    }
+                }
+            }
         }
         if neighbor
             .route_reflector_client
