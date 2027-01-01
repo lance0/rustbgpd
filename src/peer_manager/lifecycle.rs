@@ -12,7 +12,9 @@ use rustbgpd_api::peer_types::{
 };
 use rustbgpd_rib::{RibCommandError, RibUpdate};
 use rustbgpd_transport::handle::{FinalStop, ImportLimits};
-use rustbgpd_transport::{MaxPrefixAction, PeerCommand, PeerCommandError, PrefixLimitFamily};
+use rustbgpd_transport::{
+    MaxPrefixAction, PeerCommand, PeerCommandError, PrefixLimitFamily, RefreshAnswer,
+};
 use rustbgpd_transport::{PeerHandle, SessionIdentity, TcpAoKeyring};
 use rustbgpd_wire::{Afi, Safi};
 use tokio::sync::oneshot;
@@ -5418,7 +5420,9 @@ impl SoftResetTarget {
             )
             .await;
             match answer {
-                Ok(()) => refreshed.push(family),
+                // A skipped family was not asked and is not delivery.
+                Ok(RefreshAnswer::NothingToSend) => {}
+                Ok(_) => refreshed.push(family),
                 // ADR-0112: "everything" is bounded by the *negotiated* set,
                 // not the configured one. A configured family the peer did not
                 // negotiate has no `AdjRibIn` to re-evaluate, so refusing to

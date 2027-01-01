@@ -360,7 +360,7 @@ async fn honor_graceful_shutdown_hot_apply_targets_ebgp_only() {
                     }
                     PeerCommand::SendRouteRefresh { reply, .. } => {
                         refresh_calls.fetch_add(1, Ordering::SeqCst);
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     }
                     PeerCommand::Shutdown => break,
                     _ => {}
@@ -551,7 +551,7 @@ async fn import_apply_failure_on_established_peer_bails_without_refresh() {
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     route_refresh_calls_in_task.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::Shutdown => break,
                 _ => {}
@@ -756,7 +756,7 @@ async fn import_apply_failure_on_idle_peer_bails_and_sets_pending_refresh() {
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     route_refresh_calls_in_task.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::Shutdown => break,
                 _ => {}
@@ -955,7 +955,7 @@ async fn export_apply_failure_bails_without_advancing_bookkeeping() {
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     route_refresh_calls_in_task.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::Shutdown => break,
                 _ => {}
@@ -1185,7 +1185,7 @@ async fn import_succeeds_export_fails_then_retry_fires_refresh() {
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     route_refresh_calls_in_task.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::Shutdown => break,
                 _ => {}
@@ -1436,7 +1436,7 @@ async fn rib_failure_preserves_pending_refresh_for_retry() {
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     route_refresh_calls_in_task.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::Shutdown => break,
                 _ => {}
@@ -1663,10 +1663,12 @@ pub(super) fn import_probe_handle(
                 PeerCommand::SendRouteRefresh { mut reply, .. } => {
                     let index = probe.requests.fetch_add(1, Ordering::Relaxed);
                     let result = match answer {
-                        RefreshAnswer::Accepted | RefreshAnswer::AfterStall(_) => Ok(()),
+                        RefreshAnswer::Accepted | RefreshAnswer::AfterStall(_) => {
+                            Ok(rustbgpd_transport::RefreshAnswer::Requested)
+                        }
                         RefreshAnswer::FirstFamilyOnly if index == 0 => {
                             tokio::time::sleep(Duration::from_millis(300)).await;
-                            Ok(())
+                            Ok(rustbgpd_transport::RefreshAnswer::Requested)
                         }
                         RefreshAnswer::Silent | RefreshAnswer::FirstFamilyOnly => {
                             reply.closed().await;

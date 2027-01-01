@@ -462,7 +462,7 @@ fn scripted(
                     }
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::CheckLinks => {
                     seen.lock().unwrap().push(("link check", Accept));

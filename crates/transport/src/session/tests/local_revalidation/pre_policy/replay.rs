@@ -4,7 +4,7 @@
 use super::sweep::{fill, mid_sweep, nth, store};
 use super::*;
 use crate::PeerCommandError;
-use crate::handle::ImportPolicyInstall;
+use crate::handle::{ImportPolicyInstall, RefreshAnswer};
 use crate::session::validation_retention::REPLAY_CHUNK;
 
 /// Deny these prefixes and permit the rest.
@@ -43,10 +43,24 @@ impl Fixture {
     }
 
     /// Ask for one family's replay, as it does second.
-    pub(super) async fn replay(
+    pub(super) async fn replay(&mut self, family: (Afi, Safi)) -> Result<(), PeerCommandError> {
+        self.replay_family(family, false).await.map(|_| ())
+    }
+
+    /// Ask only for a replay the connection still owes, as a changed import
+    /// chain does.
+    async fn replay_owed(
+        &mut self,
+        family: (Afi, Safi),
+    ) -> Result<RefreshAnswer, PeerCommandError> {
+        self.replay_family(family, true).await
+    }
+
+    async fn replay_family(
         &mut self,
         (afi, safi): (Afi, Safi),
-    ) -> Result<(), PeerCommandError> {
+        only_if_owed: bool,
+    ) -> Result<RefreshAnswer, PeerCommandError> {
         let (reply, answer) = oneshot::channel();
         let _ = self
             .session
@@ -54,7 +68,7 @@ impl Fixture {
                 afi,
                 safi,
                 replay_retained: true,
-                only_if_owed: false,
+                only_if_owed,
                 ticket: crate::CommandTicket::default(),
                 reply,
             })
@@ -754,10 +768,26 @@ async fn unasked_family_overflow_does_not_discard_the_other_family() {
     assert!(!f.session.import_replay_awaits_end_of_rib());
     assert!(!f.rib_routes().1.contains(&v6));
     assert!(matches!(
-        f.replay(V4).await,
+        f.replay_owed(V4).await,
         Err(PeerCommandError::RouteRefreshUnsupported)
     ));
-    f.replay(V6).await.unwrap();
+    assert_eq!(f.replay_owed(V6).await.unwrap(), RefreshAnswer::KeptRoutes);
     f.drain().await;
     assert!(f.rib_routes().1.contains(&v6));
+    assert_eq!(
+        f.replay_owed(V6).await.unwrap(),
+        RefreshAnswer::NothingToSend,
+        "IPv6 finished its owed replay"
+    );
+    assert!(
+        f.session
+            .gr_retained_connection
+            .import_replay_owed(|family| family == V4),
+        "IPv4 still owes its refresh"
+    );
+    assert!(
+        !f.session
+            .gr_retained_connection
+            .import_replay_owed(|family| family == V6)
+    );
 }

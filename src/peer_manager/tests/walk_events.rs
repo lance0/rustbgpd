@@ -91,7 +91,7 @@ fn walk_session(
                 }
                 Some(PeerCommand::SendRouteRefresh { reply, .. }) => {
                     counters.refreshes.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 Some(PeerCommand::QueryState { reply }) => {
                     let mut state = policy_test_peer_state(addr, SessionState::Established);

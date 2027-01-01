@@ -52,7 +52,9 @@ fn slow_refresh_peer(
                         }
                         acks.fetch_add(1, Ordering::Relaxed);
                     }
-                    reply.send(Ok(())).unwrap();
+                    reply
+                        .send(Ok(rustbgpd_transport::RefreshAnswer::Requested))
+                        .unwrap();
                 }
                 PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));

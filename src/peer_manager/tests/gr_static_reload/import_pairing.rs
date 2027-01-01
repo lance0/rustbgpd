@@ -53,7 +53,11 @@ async fn fixture(initial: &Config) -> (Retained, TcpStream) {
 fn sibling_hold(
     mgr: &mut PeerManager,
     old_import: Option<PolicyChain>,
-) -> mpsc::UnboundedReceiver<oneshot::Sender<Result<(), rustbgpd_transport::PeerCommandError>>> {
+) -> mpsc::UnboundedReceiver<
+    oneshot::Sender<
+        Result<rustbgpd_transport::RefreshAnswer, rustbgpd_transport::PeerCommandError>,
+    >,
+> {
     let (tx, mut rx) = mpsc::channel(8);
     let (gate, held) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
@@ -123,7 +127,9 @@ async fn candidate_chain_cannot_admit_before_the_lowered_block_bound() {
                 tokio::task::yield_now().await;
             }
             let reply = held.recv().await.expect("sibling refresh is held");
-            reply.send(Ok(())).unwrap();
+            reply
+                .send(Ok(rustbgpd_transport::RefreshAnswer::Requested))
+                .unwrap();
         };
         tokio::join!(reload, drive)
     })

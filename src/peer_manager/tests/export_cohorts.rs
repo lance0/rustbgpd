@@ -35,7 +35,7 @@ fn import_ack_loss_policy_handle(
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     refreshes.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::Shutdown | PeerCommand::Stop { .. } | PeerCommand::CollisionDump => {
                     break;
@@ -99,7 +99,7 @@ async fn content_equal_policy_fanout_skips_unaffected_peers() {
                     }
                     PeerCommand::SendRouteRefresh { reply, .. } => {
                         counters_in_task.refreshes.fetch_add(1, Ordering::SeqCst);
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     }
                     PeerCommand::QueryState { reply } => {
                         let _ = reply.send(PeerSessionState {
@@ -4174,7 +4174,7 @@ fn slow_refresh_policy_handle(peer_addr: IpAddr, delay: Duration) -> PeerHandle 
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     tokio::time::sleep(delay).await;
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::Shutdown | PeerCommand::Stop { .. } | PeerCommand::CollisionDump => {
                     break;

@@ -64,6 +64,18 @@ impl ImportPolicyInstall {
     }
 }
 
+/// What a [`PeerCommand::SendRouteRefresh`] did for its family.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefreshAnswer {
+    /// The kept routes are evaluated again instead of asking the peer.
+    KeptRoutes,
+    /// The peer is asked for its routes.
+    Requested,
+    /// Nothing was sent or replayed: the family is never requested, or the
+    /// connection owes no replay for it.
+    NothingToSend,
+}
+
 /// Error returned by a peer-session command round-trip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerCommandError {
@@ -963,8 +975,8 @@ pub enum PeerCommand {
         /// Withdrawn by a caller whose wait ended: the command is then a
         /// no-op.
         ticket: CommandTicket,
-        /// Reply channel for success/failure.
-        reply: oneshot::Sender<Result<(), PeerCommandError>>,
+        /// Reply with what settled the family.
+        reply: oneshot::Sender<Result<RefreshAnswer, PeerCommandError>>,
     },
     /// RFC 9324: a validation snapshot changed. The session answers at once
     /// whether it can re-evaluate locally, then replays the affected
@@ -4177,7 +4189,7 @@ impl PeerHandle {
 
     /// Send a ROUTE-REFRESH message for the given address family.
     ///
-    /// Returns `Ok(())` only if the message was actually sent on the wire.
+    /// Returns `Ok(())` for a queued request or a family that needs no request.
     /// Returns an error if the session is not Established, the peer lacks
     /// the Route Refresh capability, or the family is not negotiated.
     ///
@@ -4197,7 +4209,10 @@ impl PeerHandle {
             })
             .await
             .map_err(|_| PeerCommandError::SessionExited)?;
-        reply_rx.await.map_err(|_| PeerCommandError::ReplyDropped)?
+        reply_rx
+            .await
+            .map_err(|_| PeerCommandError::ReplyDropped)?
+            .map(|_| ())
     }
 
     /// Schedule one explicit wire replay within a bounded command deadline.
@@ -4260,6 +4275,7 @@ impl PeerHandle {
     ) -> Result<(), PeerCommandError> {
         Self::send_route_refresh_with(self.commands.clone(), afi, safi, false, false, deadline)
             .await
+            .map(|_| ())
     }
 
     /// Driver-side variant of [`Self::send_route_refresh_timeout`] that takes
@@ -4277,7 +4293,7 @@ impl PeerHandle {
         replay_retained: bool,
         only_if_owed: bool,
         deadline: Duration,
-    ) -> Result<(), PeerCommandError> {
+    ) -> Result<RefreshAnswer, PeerCommandError> {
         Self::send_ticketed_command_until(
             commands,
             |reply, ticket| PeerCommand::SendRouteRefresh {
@@ -6469,10 +6485,10 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(!wedged_ticket.claim());
-        claimed_reply.send(Ok(())).unwrap();
+        claimed_reply.send(Ok(RefreshAnswer::Requested)).unwrap();
 
         let (claimed_res, wedged_res) = fleet.await.unwrap();
-        assert_eq!(claimed_res, Ok(()));
+        assert_eq!(claimed_res, Ok(RefreshAnswer::Requested));
         assert!(matches!(
             wedged_res,
             Err(PeerCommandError::TimedOut {

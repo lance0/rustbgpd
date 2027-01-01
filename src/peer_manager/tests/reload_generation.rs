@@ -223,7 +223,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                         .lock()
                         .unwrap()
                         .pop_front()
-                        .map_or(Ok(()), Err);
+                        .map_or(Ok(rustbgpd_transport::RefreshAnswer::Requested), Err);
                     let _ = reply.send(outcome);
                 }
                 PeerCommand::QueryImportPolicyTermHits { reply } => {
@@ -3444,7 +3444,7 @@ async fn a_rollback_that_resets_a_session_names_it() {
         let counters = Arc::clone(&harness.counters[&"10.0.0.9".parse::<IpAddr>().unwrap()]);
         let restore = Arc::clone(&counters);
         *counters.on_refresh.lock().unwrap() = Some(Box::new(move |reply| {
-            let _ = reply.send(Ok(()));
+            let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
             let mut failures = restore.refresh_failures.lock().unwrap();
             failures.push_back(RouteRefreshUnsupported);
         }));

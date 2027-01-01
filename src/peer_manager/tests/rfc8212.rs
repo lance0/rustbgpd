@@ -448,7 +448,7 @@ fn scripted_policy_handle(
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     if route_refresh {
                         refreshes.fetch_add(1, Ordering::SeqCst);
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     } else {
                         let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));
                     }

@@ -3,7 +3,9 @@ use rustbgpd_rib::ImportRollbackTeardown as Observation;
 use rustbgpd_transport::PeerCommandError;
 use tokio::time::Instant;
 
-pub(super) type RefreshHook = Box<dyn FnOnce(oneshot::Sender<Result<(), PeerCommandError>>) + Send>;
+pub(super) type RefreshHook = Box<
+    dyn FnOnce(oneshot::Sender<Result<rustbgpd_transport::RefreshAnswer, PeerCommandError>>) + Send,
+>;
 pub(super) type DownHook = Box<dyn FnOnce(oneshot::Sender<Observation>) + Send>;
 
 fn members() -> [PeerKey; 2] {
@@ -121,7 +123,9 @@ async fn down_import_edit_then_reconnect_replays_installed_and_published_data() 
     let (tx, rx) = oneshot::channel();
     *session.on_refresh.lock().unwrap() = Some(Box::new(move |reply| {
         tx.send(live.pin().generation).unwrap();
-        reply.send(Ok(())).unwrap();
+        reply
+            .send(Ok(rustbgpd_transport::RefreshAnswer::Requested))
+            .unwrap();
     }));
     let clean = h.counters[&other.address].clone();
     let before = clean.state_queries.load(Ordering::SeqCst);
@@ -230,7 +234,9 @@ async fn refused_sibling_keeps_only_unfinished_work_and_later_rollback_is_clean(
                 .peer
                 .families = vec![(Afi::Ipv4, Safi::Unicast)];
             *first.on_refresh.lock().unwrap() = Some(Box::new(|reply| {
-                reply.send(Ok(())).unwrap();
+                reply
+                    .send(Ok(rustbgpd_transport::RefreshAnswer::Requested))
+                    .unwrap();
             }));
         }
         first.refresh_failures.lock().unwrap().push_back(reject());
@@ -471,7 +477,10 @@ async fn silent_refresh_shares_one_window_serves_readiness_and_retries() {
     });
     refused(&outcome, "import");
     assert_eq!(start.elapsed(), CLEAN_STATE_QUERY_WINDOW);
-    assert!(late.send(Ok(())).is_err());
+    assert!(
+        late.send(Ok(rustbgpd_transport::RefreshAnswer::Requested))
+            .is_err()
+    );
     h.assert_old(&second);
     assert!(!h.mgr.peers[&first].pending_refresh);
     let outcome = h.change_members(&fixture).await;
@@ -494,7 +503,9 @@ async fn incomplete_family_refresh_and_a_flap_during_ack_cannot_settle() {
     let counters = transport.neighbor_counters.clone();
     let session = h.counters[&peer.address].clone();
     *session.on_refresh.lock().unwrap() = Some(Box::new(|reply| {
-        reply.send(Ok(())).unwrap();
+        reply
+            .send(Ok(rustbgpd_transport::RefreshAnswer::Requested))
+            .unwrap();
     }));
     session
         .refresh_failures
@@ -506,7 +517,9 @@ async fn incomplete_family_refresh_and_a_flap_during_ack_cannot_settle() {
     assert_eq!(session.route_refreshes.load(Ordering::SeqCst), 2);
     *session.on_refresh.lock().unwrap() = Some(Box::new(move |reply| {
         counters.record_flap();
-        reply.send(Ok(())).unwrap();
+        reply
+            .send(Ok(rustbgpd_transport::RefreshAnswer::Requested))
+            .unwrap();
     }));
     refused(&h.change_members(&fixture).await, "import");
     h.assert_old(peer);
