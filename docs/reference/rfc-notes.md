@@ -1225,15 +1225,17 @@ Interpretation decisions:
 
 ### §9.1.2.1 — Route Resolvability Condition
 
-- Not implemented. The RFC excludes a route from selection when its next
-  hop cannot be resolved. rustbgpd does not look up next hops in the
-  host's routing table, so such a route can stay best and be reflected
-  until it is withdrawn or removed. The end of its session removes it,
-  unless graceful restart retains it: retained routes keep their normal
-  preference until the restart time ends. FRR and OpenBGPD exclude
-  unresolvable unicast routes, and BIRD ranks them last. FRR does not
-  check VPN routes that it only reflects. SRv6 service routes have a
-  check of their own here.
+- Not implemented as the RFC writes it. The RFC excludes a route from
+  selection when its next hop cannot be resolved. By default rustbgpd does
+  not look up next hops in the host's routing table, so such a route can
+  stay best and be reflected until it is withdrawn or removed. The end of
+  its session removes it, unless graceful restart retains it: retained
+  routes keep their normal preference until the restart time ends. FRR and
+  OpenBGPD exclude unresolvable unicast routes, and BIRD ranks them last.
+  FRR does not check VPN routes that it only reflects. On Linux, the opt-in
+  [next-hop tracking](configuration.md#next-hop-tracking) (alpha) ranks
+  unicast and VPN routes with a lost next hop last, but does not exclude
+  them. SRv6 service routes have a check of their own here.
   [Optimal route reflection](#rfc-9552-and-rfc-9107--orr-topology-scope) uses the
   BGP-LS topology only to compare interior cost, after `LOCAL_PREF`. See the
   [reflector guide](../cookbook/route-reflector.md#failure-modes) for

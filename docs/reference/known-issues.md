@@ -1400,8 +1400,8 @@ resolved.
 
 ## Limitations (by design, not bugs)
 
-- **A reflector keeps a route whose next hop left the IGP.** Best-path
-  selection does not check whether a next hop resolves
+- **By default, a reflector keeps a route whose next hop left the IGP.**
+  Best-path selection does not check whether a next hop resolves
   ([RFC 4271 §9.1.2.1](rfc-notes.md#9121--route-resolvability-condition)).
   If BGP stays up, both reflectors can keep advertising only the
   unreachable path indefinitely. After a silent crash, the hold timer
@@ -1410,7 +1410,12 @@ resolved.
   but not when a default or static route still resolved the next hop.
   Before replacing both reflectors, [test Add-Path and multihop
   BFD](../cookbook/route-reflector.md#prepare-for-the-failure-of-an-exit).
-  A next-hop check is planned after 1.0, without a date.
+  On Linux, the alpha [next-hop
+  tracking](configuration.md#next-hop-tracking) ranks unicast and VPN paths
+  behind reachable ones when the main table lost their next hop. It is off
+  by default and needs a pure reflector and a restart. It does not cover
+  labeled unicast or EVPN, and a path without a reachable alternative is
+  still advertised.
 
 - **An export-policy change can finish after the reload returns.** With
   at least 10,000 unicast routes, eligible clients outside update groups
