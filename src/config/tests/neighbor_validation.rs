@@ -3390,4 +3390,21 @@ fn local_asn_mode_peer_group_explicit_replace_must_be_noop() {
     );
     let cfg_diff = crate::config::diff_config(&old, &new);
     assert_eq!(cfg_diff.peer_groups.changed, Vec::<String>::new());
+
+    // Combining explicit default "replace" with another group field change
+    // must still report the group as changed via raw struct equality.
+    let explicit_plus_hold = local_asn_base_toml(
+        "[peer_groups.migrated]\nlocal_asn = 65100\nlocal_asn_mode = \"replace\"\nhold_time = 60\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"migrated\"\n",
+    );
+    let with_hold = parse(&explicit_plus_hold).unwrap();
+    let hold_diff = crate::config::diff_peer_groups(&old.peer_groups, &with_hold.peer_groups);
+    assert_eq!(hold_diff.changed, vec!["migrated"]);
+
+    // Changing from implicit default to a non-default mode still counts.
+    let keep_global = parse(&local_asn_base_toml(
+        "[peer_groups.migrated]\nlocal_asn = 65100\nlocal_asn_mode = \"keep-global\"\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"migrated\"\n",
+    ))
+    .unwrap();
+    let mode_diff = crate::config::diff_peer_groups(&old.peer_groups, &keep_global.peer_groups);
+    assert_eq!(mode_diff.changed, vec!["migrated"]);
 }

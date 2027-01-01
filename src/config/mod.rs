@@ -8943,6 +8943,21 @@ fn dynamic_range_effective_impact(
     out
 }
 
+fn peer_group_changed(old_pg: &PeerGroupConfig, new_pg: &PeerGroupConfig) -> bool {
+    if old_pg == new_pg {
+        return false;
+    }
+    if old_pg.local_asn_mode != new_pg.local_asn_mode
+        && old_pg.local_asn_mode.as_deref().unwrap_or("replace")
+            == new_pg.local_asn_mode.as_deref().unwrap_or("replace")
+    {
+        let mut normalized = old_pg.clone();
+        normalized.local_asn_mode.clone_from(&new_pg.local_asn_mode);
+        return normalized != *new_pg;
+    }
+    true
+}
+
 /// Compare two peer group maps and return names of added/removed/changed groups.
 pub fn diff_peer_groups(
     old: &HashMap<String, PeerGroupConfig>,
@@ -8954,7 +8969,7 @@ pub fn diff_peer_groups(
         match old.get(name) {
             None => added.push(name.clone()),
             Some(old_pg) => {
-                if !describe_peer_group_changes(old_pg, new_pg).is_empty() {
+                if peer_group_changed(old_pg, new_pg) {
                     changed.push(name.clone());
                 }
             }
