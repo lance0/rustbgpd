@@ -549,6 +549,13 @@ impl NextHopAction {
     /// refuses `set_next_hop = "self"` on those families
     /// ([`set_next_hop_self_reaching`]).
     ///
+    /// No action applies to a `FlowSpec` route (`ipv4-flowspec`,
+    /// `ipv6-flowspec`, `vpnv4-flowspec`, `vpnv6-flowspec`): `MP_REACH_NLRI`
+    /// carries next-hop length 0 (RFC 8955/8956), so evaluation, explain,
+    /// import, and export all omit `set next-hop`. Config validation still
+    /// classifies `FlowSpec` as [`ExportNextHopSupport::Allowed`] so shared
+    /// policies carrying `set next-hop` can bind to `FlowSpec` peers.
+    ///
     /// An IPv4 address does not apply to an IPv6 unicast route, whose
     /// `MP_REACH_NLRI` next hop must be IPv6 (RFC 2545 §3), as with FRR's
     /// `set ip next-hop`. An IPv6 address on an IPv4 route applies (RFC 8950).
@@ -560,6 +567,12 @@ impl NextHopAction {
             Some(ExportNextHopSupport::Refused) => false,
             Some(ExportNextHopSupport::ExplicitOnly) => !matches!(self, Self::Self_),
             _ => match ctx.family {
+                Some(
+                    RouteFamily::Ipv4Flowspec
+                    | RouteFamily::Ipv6Flowspec
+                    | RouteFamily::Vpnv4Flowspec
+                    | RouteFamily::Vpnv6Flowspec,
+                ) => false,
                 Some(RouteFamily::Ipv6Unicast) => !matches!(self, Self::Specific(IpAddr::V4(_))),
                 _ => true,
             },

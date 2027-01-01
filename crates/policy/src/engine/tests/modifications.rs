@@ -826,6 +826,19 @@ fn set_next_hop_applies_by_family() {
         (v4_route, RouteFamily::BgpLsVpn, &ipv4, true),
         (v4_route, RouteFamily::BgpLsVpn, &ipv6, true),
         (v4_route, RouteFamily::BgpLsVpn, &self_, false),
+        // FlowSpec routes carry no wire next hop (NH-Len 0, RFC 8955/8956).
+        (v4_route, RouteFamily::Ipv4Flowspec, &ipv4, false),
+        (v4_route, RouteFamily::Ipv4Flowspec, &ipv6, false),
+        (v4_route, RouteFamily::Ipv4Flowspec, &self_, false),
+        (v6_route, RouteFamily::Ipv6Flowspec, &ipv4, false),
+        (v6_route, RouteFamily::Ipv6Flowspec, &ipv6, false),
+        (v6_route, RouteFamily::Ipv6Flowspec, &self_, false),
+        (v4_route, RouteFamily::Vpnv4Flowspec, &ipv4, false),
+        (v4_route, RouteFamily::Vpnv4Flowspec, &ipv6, false),
+        (v4_route, RouteFamily::Vpnv4Flowspec, &self_, false),
+        (v6_route, RouteFamily::Vpnv6Flowspec, &ipv4, false),
+        (v6_route, RouteFamily::Vpnv6Flowspec, &ipv6, false),
+        (v6_route, RouteFamily::Vpnv6Flowspec, &self_, false),
     ] {
         let mut statement = stmt(None, PolicyAction::Permit, vec![]);
         statement.modifications.set_next_hop = Some(action.clone());
