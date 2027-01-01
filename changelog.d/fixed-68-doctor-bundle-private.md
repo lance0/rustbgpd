@@ -9,8 +9,9 @@
   lines with `passphrase`, `api_key`, `apikey` or `key_hex`.
 - Doctor times outages from the first attempt, marks backward times unknown,
   reports paging failures and preserves redacted errors' gRPC codes. It skips
-  pipes during config discovery and saves local evidence without repeated RPC
-  waits on an unresponsive Unix socket.
+  pipes during config discovery. If a daemon on a Unix socket has no free file
+  descriptors and does not answer, doctor saves local evidence without
+  waiting for each RPC.
 - Doctor probes scoped IPv6 and uses the IPv6 port for `listen_port = 0`.
   After a successful bind, check firewall and kernel limits. It flags
   incomplete session history, names caches with record refusals since startup

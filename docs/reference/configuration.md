@@ -485,6 +485,11 @@ honor_blackhole = true
 install_blackhole_discard = true
 ```
 
+The discard routes go to the Linux `main` table. If you also use
+`[[fib_tables]]`, add the
+[rules that check `main` first](#forward-traffic-through-a-table). Otherwise
+a route in your table can bypass the discard.
+
 The FIB path is conservative. It only considers accepted best routes that
 still carry `BLACKHOLE` after import policy, only installs routes learned
 from EBGP, and only installs IPv4 `/32` or IPv6 `/128` host routes unless
@@ -4074,11 +4079,11 @@ complete:
   routes without a ROUTE-REFRESH for that family. You can change import policy
   on a connected peer without Route Refresh if every negotiated family is
   IPv4 or IPv6 unicast and the daemon can replay each one.
-- For RPKI or ASPA changes the daemon checks both unicast families together.
-  If it lacks input needed for validation in either negotiated family, it asks
-  a peer with Route Refresh to resend all receive families, even a complete
-  one. Otherwise it rechecks unicast locally, even with `local_revalidation`
-  off. The exceptions below explain which partial stores still suffice.
+- For RPKI or ASPA changes the daemon rechecks each complete unicast family
+  locally, even with `local_revalidation` off. If a negotiated unicast family
+  lacks input needed for validation, it asks a peer with Route Refresh to
+  resend that family and the received families that are never kept, such as
+  VPN. The exceptions below explain which partial stores still suffice.
 - `rbgp rib received PEER --pre-policy` lists what the peer sends.
 - `rbgp policy compare --direction import` compares a candidate import policy
   with the installed one before it is applied.
@@ -7158,14 +7163,47 @@ installed. The default also applies to routes from
 `install_blackhole_discard`. See
 [host sizing with full feeds](../how-to/size-a-host.md#small-routers-with-full-internet-feeds).
 
-rustbgpd does not write to the Linux `main` table (`254`). To forward traffic
-through a configured table, add a routing policy rule, for example
-`ip rule add lookup 1000`, or a `[RoutingPolicyRule]` section in
-`systemd-networkd` so that it survives reboots.
-
 `ip link set DEV down` makes Linux remove the routes through that interface,
 also with `ManageForeignRoutes=no`. rustbgpd installs them again when the
 interface returns.
+
+### Forward traffic through a table
+
+`[[fib_tables]]` routes never go to the Linux `main` table (`254`). Linux
+forwards with them only after you add a routing policy rule for each address
+family:
+
+```sh
+sudo ip -4 rule add priority 1000 lookup 1000
+sudo ip -6 rule add priority 1000 lookup 1000
+```
+
+These rules are gone after a reboot, and `systemd-networkd` can remove them
+when it restarts. On hosts that run it, put them in a `.network` file instead.
+Without `Family=both` it adds only the IPv4 rule:
+
+```ini
+[RoutingPolicyRule]
+Family=both
+Priority=1000
+Table=1000
+```
+
+**With `install_blackhole_discard`, let Linux check `main` first.** The discard
+routes are in `main`. The rules above look in table 1000 before that, so any
+matching route there, even a shorter prefix, forwards the traffic you want to
+drop. Add two more rules with a lower priority number:
+
+```sh
+sudo ip -4 rule add priority 999 lookup main suppress_prefixlength 0
+sudo ip -6 rule add priority 999 lookup main suppress_prefixlength 0
+```
+
+Linux then uses table 1000 only if `main` has no match other than its default
+route. Connected and static routes in `main` also come before BGP routes. In a
+`.network` file, add a second section with `Family=both`, `Priority=999`,
+`Table=main` and `SuppressPrefixLength=0`. Check with `ip route get ADDRESS`:
+for a discarded address it fails with `Invalid argument`.
 
 ### Start after a crash
 
@@ -7287,10 +7325,10 @@ table A at runtime and restart with only A, rustbgpd may withdraw B's
 matching routes. The saved record cannot distinguish removing B offline
 from a crash before the configuration containing B was saved.
 
-If restart is not possible, stop rustbgpd and inspect both address
-families. Remove only entries you can verify against the receipt, including
-the table, metric, prefix, protocol and next hops. A flush by protocol can
-delete other writers' routes at any metric.
+If restart is not possible, stop rustbgpd and
+[remove the leftover routes](../how-to/deployment.md#remove-leftover-kernel-routes)
+of both address families. Never flush by protocol alone: that deletes other
+programs' routes at any metric.
 
 ### Fields
 

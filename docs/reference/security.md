@@ -139,8 +139,10 @@ Preferred posture:
 - **Certificate key types.** Use ECDSA P-384 for broad client compatibility.
   Choose ML-DSA-65 when every client and proxy supports it. Native gRPC
   mTLS accepts ML-DSA-44, ML-DSA-65 and ML-DSA-87 for the CA, server and
-  client. ECDSA P-256, P-384 and P-521, and Ed25519 still work. RSA (2048–8192 bits)
-  is expected to work through the rustls provider; the repository has no RSA test. Negotiating a hybrid key exchange does not imply support for
+  client. ECDSA P-256, P-384 and P-521, and Ed25519 still work.
+  The TLS library also accepts RSA keys from 2048 to 8192 bits. The automated
+  mTLS test uses 2048-bit RSA for the CA, server and client; larger RSA keys
+  are not tested. Negotiating a hybrid key exchange does not imply support for
   ML-DSA signatures.
 
   With OpenSSL 3.5, generate a server key and send the signing request to

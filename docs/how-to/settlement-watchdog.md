@@ -496,13 +496,13 @@ routing through a single route server or reflector.
   understand (pull the fence reason and the owning operation's log
   trail), not an emergency. A lost acknowledgement under extreme load
   or a transient storage error can legitimately produce one.
-- **Repeat fail-stops:** the unit caps recovery at
-  `StartLimitBurst=5` starts per `StartLimitIntervalSec=10min`. Five
-  starts inside ten minutes — counting planned `systemctl start`/`restart`
-  calls (such as upgrade/rollback cycles) as well as automatic failure
-  restarts — leave the unit **down** in start-limit-hit state. Repeated
-  fail-stops hitting this limit are a page. A deterministic fault (an
-  unwritable config directory, a broken read-only bind mount, a
+- **Repeat fail-stops:** the unit allows five starts in ten minutes
+  (`StartLimitBurst=5`, `StartLimitIntervalSec=10min`). systemd refuses the
+  sixth and leaves the unit **down** with `start-limit-hit`. Automatic
+  restarts count, and so do planned starts and restarts, for example during
+  an upgrade or rollback. `systemctl start` on a running service does not
+  count. Repeated fail-stops hitting this limit are a page.
+  A deterministic fault (an unwritable config directory, a broken read-only bind mount, a
   failing disk) will re-fence every attempt; the rate limit exists so
   it cannot flap every five seconds forever. Fix the root cause,
   then:
