@@ -6992,6 +6992,13 @@ configured tables. It preserves foreign routes. Check `rbgp rib fib` or
 Before a stop, check whether to [keep routes for replay](#prepared-restart)
 or [withdraw them](#shutdown-and-table-retirement).
 
+Do not use the table of a Linux VRF here if the VRF and the global table
+have overlapping subnets. rustbgpd gives the kernel only the next-hop address
+of a route from a global neighbor. The kernel looks that address up in the
+configured table first, then in the global tables. With overlapping subnets
+the route can use an interface on the wrong side, and that can change when an
+interface loses its address.
+
 After a complete kernel read, rustbgpd can update just the prefixes whose
 install candidates changed. It uses a separate route and interface
 subscription to check that no kernel change intervened. A lost event, a busy
