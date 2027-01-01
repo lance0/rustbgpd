@@ -130,8 +130,9 @@ const MANDATORY_ATTRS: &[u8] = &[attr_type::ORIGIN, attr_type::AS_PATH];
 ///
 /// Checks duplicate attribute types, unrecognized well-known attributes,
 /// mandatory attributes when NLRI is present, `NEXT_HOP` and `MP_REACH_NLRI`
-/// next hops, and empty `AS_PATH` segments. `FlowSpec` next hops (SAFI 133 and
-/// 134) are not checked, because RFC 8955 §4 tells receivers to ignore them.
+/// next hops, and empty `AS_PATH` segments. `NEXT_HOP` is not checked without
+/// IPv4 NLRI in the body (RFC 4760 §3), nor are `FlowSpec` next hops (SAFI 133
+/// and 134, RFC 8955 §4), because receivers ignore them.
 ///
 /// # Errors
 ///
@@ -186,7 +187,9 @@ pub fn validate_update_attributes_with_context(
     }
     for attr in attrs {
         match attr {
-            PathAttribute::NextHop(addr) => check_body_next_hop(*addr),
+            // RFC 4760 §3: ignore NEXT_HOP in an UPDATE without body NLRI. An
+            // unusable address there affects no route.
+            PathAttribute::NextHop(addr) if has_body_nlri => check_body_next_hop(*addr),
             PathAttribute::AsPath(path) => check_as_path(path),
             // RFC 8955 §4, erratum 7654: send a zero-length MP_REACH next
             // hop and ignore the field on receipt. The decoder's 0.0.0.0
@@ -512,11 +515,7 @@ mod tests {
                 1,
             ),
             (vec![], true, 1),
-            (
-                vec![PathAttribute::NextHop(Ipv4Addr::UNSPECIFIED)],
-                false,
-                3,
-            ),
+            (basic_attrs(Ipv4Addr::UNSPECIFIED), true, 3),
         ] {
             let options = UpdateValidationOptions::default();
             let legacy =
@@ -527,6 +526,13 @@ mod tests {
                     .unwrap_err();
             assert_eq!(context.type_code, type_code);
             assert_eq!(context.error, legacy);
+        }
+    }
+    #[test]
+    fn next_hop_without_body_nlri_is_ignored() {
+        let attrs = basic_attrs(Ipv4Addr::UNSPECIFIED);
+        for has_nlri in [true, false] {
+            assert_eq!(validate_update_attributes(&attrs, has_nlri, false), Ok(()));
         }
     }
 

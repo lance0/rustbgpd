@@ -23,6 +23,11 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   `NEXT_HOP` attribute (flags, type, length and value) in `UpdateError::data`
   for invalid body next hops, as RFC 4271 §6.3 requires. Before, `data` carried
   only the four address octets. The subcode and disposition are unchanged.
+- **Validation behavior:** the same three functions ignore the address in
+  `NEXT_HOP` when `has_body_nlri` is false, as RFC 4760 §3 recommends. Before,
+  an unusable address such as `0.0.0.0` returned `INVALID_NEXT_HOP` for an
+  UPDATE that only announced MP routes or only withdrew routes. With body NLRI
+  the error is unchanged, and a wrong `NEXT_HOP` length still fails decoding.
 - **Decode error classification:** A malformed PMSI Tunnel attribute now
   returns `DecodeError::UpdateAttributeError` with
   `ATTRIBUTE_LENGTH_ERROR` or `OPTIONAL_ATTRIBUTE_ERROR` and the received

@@ -988,14 +988,12 @@ mod tests {
         let mut reserved = clean;
         reserved[9] = 3;
         assert!(state(&[&row, &announcement(&reserved, 7), &marker]).exact());
-        // The expected MP row and MED still decode alongside an invalid NEXT_HOP.
+        // The expected MP row and MED still decode alongside an unrecognized
+        // well-known attribute, which the receiver must refuse.
         let mut invalid = mp_update(14, 1, 4, &clean, Some(7));
-        invalid.path_attributes = [
-            invalid.path_attributes.as_ref(),
-            &[0x40, 3, 4, 127, 0, 0, 1],
-        ]
-        .concat()
-        .into();
+        invalid.path_attributes = [invalid.path_attributes.as_ref(), &[0x40, 99, 1, 0]]
+            .concat()
+            .into();
         assert!(!state(&[&Message::Update(invalid), &marker]).exact());
         let mut two_labels = clean.to_vec();
         two_labels[6] += 24;
