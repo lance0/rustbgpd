@@ -539,6 +539,7 @@ and route-reflector starter files land under
 
 ```sh
 sudo $EDITOR /etc/rustbgpd/config.toml   # set ASN, router_id, neighbors
+# If the daemon programs kernel routes, install the dataplane drop-in below first.
 sudo systemctl enable --now rustbgpd
 ```
 
@@ -551,9 +552,19 @@ into `/etc/systemd/system/rustbgpd.service.d/` only for deployments
 that program the kernel (see below). The host-network container unit ships
 as documentation at
 `/usr/share/doc/rustbgpd/examples/rustbgpd-container.service`.
-On Ubuntu images that ship `/etc/dpkg/dpkg.cfg.d/excludes`, dpkg skips man pages
-and most `/usr/share/doc` files on install; the package payload contains them,
-and they appear where that exclusion is not configured.
+On Ubuntu images with `/etc/dpkg/dpkg.cfg.d/excludes`, dpkg skips man pages
+and most of `/usr/share/doc`. If the drop-in is missing, extract the same
+`.deb` without installing it again. For a kernel dataplane, run this before
+starting the service:
+
+```sh
+tmp=$(mktemp -d) &&
+dpkg-deb -x ./rustbgpd_X.Y.Z_amd64.deb "$tmp" &&
+sudo install -D -m 0644 "$tmp/usr/share/doc/rustbgpd/examples/rustbgpd-dataplane.conf" \
+  /etc/systemd/system/rustbgpd.service.d/rustbgpd-dataplane.conf &&
+sudo systemctl daemon-reload
+```
+
 `/etc/rustbgpd` is packaged as
 `0750 rustbgpd:rustbgpd` (owned by the service user, with no group or
 other write) because the commit-confirmed v3 journal requires a private

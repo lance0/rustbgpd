@@ -1083,11 +1083,10 @@ Before rolling any versions:
     ```
 
 12. **Verify GitHub release notes**: check that the release created by CI has
-    accurate notes. The `release` workflow extracts the matching
-    `## [X.Y.Z]` block out of `CHANGELOG.md` via awk and fails the tag build
-    if the section is missing; if GitHub shows the auto-generated commit list
-    anyway, fix the CHANGELOG heading and either re-tag or edit the release
-    body.
+    accurate notes. The `release` workflow runs `scripts/reflow-release-notes.py`
+    on `CHANGELOG.md` and fails before publication if `## [X.Y.Z]` is missing
+    or empty. Compare the published body with the pre-tag preview. If GitHub
+    shows the auto-generated commit list instead, edit the release body.
 
 After the tag publishes:
 
