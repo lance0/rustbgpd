@@ -228,7 +228,7 @@ impl Harness {
 
     /// The peers at `address`, in key order.
     fn peers_at(&self, address: Ipv6Addr) -> Vec<PeerKey> {
-        let mut keys = self.mgr.peer_keys_for_address(IpAddr::V6(address));
+        let mut keys = self.mgr.peer_keys_for_address(IpAddr::V6(address), None);
         keys.sort();
         keys
     }

@@ -119,7 +119,7 @@ async fn scoped_honor_keeps_named_policy_for_exact_address_and_bound_interface_o
         }
         let rows = crate::reload::scoped_honor_rows_for_test(&applied);
         for (port, marker) in [("swp1", "bound"), ("swp2", "unbound")] {
-            let row = &rows[&(None, Some(port.to_owned()))];
+            let row = &rows[&(None, Some(port.to_owned()), None)];
             assert_eq!(row.import_names, [format!("{marker}-in")]);
             assert_eq!(row.export_names, [format!("{marker}-out")]);
         }

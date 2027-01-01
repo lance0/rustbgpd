@@ -256,6 +256,51 @@ async fn add_duplicate_returns_error() {
     handle.await.unwrap();
 }
 
+/// What only carries an address, as a BFD session does, means the global
+/// neighbor, whether or not a VRF has a neighbor at that address.
+#[tokio::test]
+async fn neighbors_at_one_address_in_two_tables_are_found_apart() {
+    let (_tx, rx) = mpsc::channel(16);
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    let mut mgr = PeerManager::new(
+        rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    );
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let global = PeerKey::new(addr, None, None);
+    let blue = PeerKey::new(addr, None, Some("blue".into()));
+    let in_blue = PeerManagerNeighborConfig {
+        vrf: Some("blue".into()),
+        ..make_config(addr, 65002)
+    };
+    mgr.add_peer(in_blue).await.unwrap();
+    assert_eq!(mgr.unique_peer_key_for_address(addr), None);
+    assert_eq!(mgr.peer_keys_for_address(addr, None), []);
+
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
+    assert_eq!(
+        mgr.unique_peer_key_for_address(addr),
+        Some(global.clone()),
+        "the neighbor in the VRF must not make the address ambiguous"
+    );
+    assert_eq!(
+        mgr.peer_keys_for_address(addr, Some("blue")),
+        std::slice::from_ref(&blue)
+    );
+    assert_ne!(mgr.rib_peer_of(&global), mgr.rib_peer_of(&blue));
+
+    mgr.delete_peer(global.clone(), false).await.unwrap();
+    assert!(!mgr.peers.contains_key(&global));
+    assert!(mgr.peers.contains_key(&blue), "the other one stays");
+    mgr.delete_peer(blue, false).await.unwrap();
+}
+
 #[tokio::test]
 async fn delete_peer_removes() {
     let (tx, rx) = mpsc::channel(16);

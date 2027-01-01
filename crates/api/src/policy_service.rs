@@ -3197,7 +3197,7 @@ fn route_source_key(route: &rustbgpd_rib::Route, peers: &rustbgpd_rib::PeerScope
     PeerKey::new(
         peers.addr(route.peer),
         route.peer_interface().map(|name| name.to_string()),
-        None,
+        peers.endpoint(route.peer).and_then(|endpoint| endpoint.vrf),
     )
 }
 

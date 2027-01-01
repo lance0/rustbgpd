@@ -171,7 +171,7 @@ fn used_events(
 }
 
 struct PolicyNeighborIndex<'a> {
-    addressed: BTreeMap<(&'a str, Option<&'a str>), &'a crate::config::Neighbor>,
+    addressed: BTreeMap<crate::config::NeighborKey<'a>, &'a crate::config::Neighbor>,
     interface_only: BTreeMap<&'a str, &'a crate::config::Neighbor>,
 }
 
@@ -180,10 +180,7 @@ impl<'a> PolicyNeighborIndex<'a> {
         let mut addressed = BTreeMap::new();
         for neighbor in &config.neighbors {
             record_definition_work(1);
-            addressed.insert(
-                (neighbor.address.as_str(), neighbor.interface.as_deref()),
-                neighbor,
-            );
+            addressed.insert(crate::config::neighbor_key(neighbor), neighbor);
         }
         let mut interface_only = BTreeMap::new();
         for neighbor in config.neighbors.interface_only() {
@@ -201,10 +198,11 @@ impl<'a> PolicyNeighborIndex<'a> {
     fn record(&self, peer_key: &PeerKey) -> Option<std::borrow::Cow<'_, crate::config::Neighbor>> {
         record_definition_work(1);
         let address = peer_key.address.to_string();
-        if let Some(neighbor) = self
-            .addressed
-            .get(&(address.as_str(), peer_key.interface.as_deref()))
-        {
+        if let Some(neighbor) = self.addressed.get(&(
+            address.as_str(),
+            peer_key.interface.as_deref(),
+            peer_key.vrf.as_deref(),
+        )) {
             return Some(std::borrow::Cow::Borrowed(*neighbor));
         }
         let IpAddr::V6(learned) = peer_key.address else {
@@ -9437,7 +9435,7 @@ impl PeerManager {
             #[cfg(test)]
             let rows = &mut honor_work::TracedRows(rows, peer);
             let row = rows
-                .remove(&(Some(peer.address), peer.interface.clone()))
+                .remove(&(Some(peer.address), peer.interface.clone(), peer.vrf.clone()))
                 .or_else(|| {
                     let port = peer.interface.as_ref()?;
                     #[cfg(test)]
@@ -9446,7 +9444,7 @@ impl PeerManager {
                     }
                     (matches!(peer.address, IpAddr::V6(ip) if ip.is_unicast_link_local())
                         && self.unnumbered_bound_peer(port).as_ref() == Some(peer))
-                    .then(|| rows.remove(&(None, Some(port.clone()))))
+                    .then(|| rows.remove(&(None, Some(port.clone()), None)))
                     .flatten()
                 })?;
             #[cfg(test)]

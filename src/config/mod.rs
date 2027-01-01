@@ -3462,17 +3462,16 @@ pub(crate) fn transaction_keeps_session(changes: &[FieldChange]) -> bool {
 /// pins the unsupported edit rather than rebuilding one peer against stale
 /// listener MKTs.
 pub fn diff_neighbors(old: &[Neighbor], new: &[Neighbor]) -> NeighborDiff {
-    let key = |n: &Neighbor| (n.address.clone(), n.interface.clone());
-    let old_map: std::collections::HashMap<(String, Option<String>), &Neighbor> =
-        old.iter().map(|n| (key(n), n)).collect();
-    let new_keys: std::collections::HashSet<(String, Option<String>)> =
-        new.iter().map(key).collect();
+    let old_map: std::collections::HashMap<NeighborKey<'_>, &Neighbor> =
+        old.iter().map(|n| (neighbor_key(n), n)).collect();
+    let new_keys: std::collections::HashSet<NeighborKey<'_>> =
+        new.iter().map(neighbor_key).collect();
 
     // In file order, so reports and session starts do not change between runs.
     let mut added = Vec::new();
     let mut changed = Vec::new();
     for new_n in new {
-        match old_map.get(&key(new_n)) {
+        match old_map.get(&neighbor_key(new_n)) {
             None => added.push(new_n.clone()),
             Some(old_n) => {
                 if !neighbor_runtime_equal(old_n, new_n) {
@@ -3484,7 +3483,7 @@ pub fn diff_neighbors(old: &[Neighbor], new: &[Neighbor]) -> NeighborDiff {
 
     let removed: Vec<rustbgpd_api::peer_types::PeerKey> = old
         .iter()
-        .filter(|neighbor| !new_keys.contains(&key(neighbor)))
+        .filter(|neighbor| !new_keys.contains(&neighbor_key(neighbor)))
         .filter_map(|neighbor| {
             neighbor.address.parse::<IpAddr>().ok().map(|address| {
                 rustbgpd_api::peer_types::PeerKey::new(
@@ -3504,8 +3503,7 @@ pub fn diff_neighbors(old: &[Neighbor], new: &[Neighbor]) -> NeighborDiff {
 }
 
 fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
-    old.address == new.address
-        && old.interface == new.interface
+    neighbor_key(old) == neighbor_key(new)
         && old.remote_asn == new.remote_asn
         && old.description == new.description
         && old.peer_group == new.peer_group
@@ -4149,6 +4147,9 @@ pub struct EffectiveNeighborImpact {
     /// of several neighbors that share a link-local address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface: Option<String>,
+    /// The VRF of the neighbor, absent for the global table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
     pub reasons: Vec<String>,
     /// Operator-visible impact kind. `policy_chain` commits through the
     /// live-policy executor; `session_reshape` commits through the session
@@ -4176,6 +4177,15 @@ pub struct EffectiveNeighborImpact {
 }
 
 impl EffectiveNeighborImpact {
+    /// The static neighbor this names, as [`neighbor_key`] does.
+    pub(crate) fn key(&self) -> NeighborKey<'_> {
+        (
+            self.address.as_str(),
+            self.interface.as_deref(),
+            self.vrf.as_deref(),
+        )
+    }
+
     /// Whether this impact is for the static neighbor `neighbor`.
     /// The impact on the `[[dynamic_neighbors]]` range `prefix`.
     fn dynamic_range(
@@ -4187,6 +4197,7 @@ impl EffectiveNeighborImpact {
         Self {
             address: prefix,
             interface: None,
+            vrf: None,
             reasons,
             kind,
             is_dynamic_range: true,
@@ -4196,27 +4207,37 @@ impl EffectiveNeighborImpact {
     }
 
     pub fn names(&self, neighbor: &Neighbor) -> bool {
-        !self.is_dynamic_range
-            && self.address == neighbor.address
-            && self.interface == neighbor.interface
+        !self.is_dynamic_range && self.key() == neighbor_key(neighbor)
     }
 
     /// The address, scoped to its interface for a link-local neighbor.
     pub fn label(&self) -> String {
-        scoped_neighbor_label(&self.address, self.interface.as_deref())
+        scoped_neighbor_label(self.key())
     }
 }
 
-/// A static neighbor's identity: its address and, when scoped, interface.
-pub(crate) fn neighbor_key(neighbor: &Neighbor) -> (&str, Option<&str>) {
-    (neighbor.address.as_str(), neighbor.interface.as_deref())
+/// Address, interface and VRF.
+pub(crate) type NeighborKey<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+
+/// A static neighbor's identity: its address and, when it has them, its
+/// interface and VRF.
+pub(crate) fn neighbor_key(neighbor: &Neighbor) -> NeighborKey<'_> {
+    (
+        neighbor.address.as_str(),
+        neighbor.interface.as_deref(),
+        neighbor.vrf_name(),
+    )
 }
 
-/// `address`, or `address%interface` for an interface-scoped neighbor.
-fn scoped_neighbor_label(address: &str, interface: Option<&str>) -> String {
+/// `address`, or `address%interface` for an interface-scoped neighbor, after
+/// `vrf=NAME/` for one in a VRF.
+pub(crate) fn scoped_neighbor_label((address, interface, vrf): NeighborKey<'_>) -> String {
+    let vrf = vrf.map_or_else(String::new, |vrf| {
+        format!("{}{vrf}/", rustbgpd_telemetry::VRF_LABEL_PREFIX)
+    });
     match interface {
-        Some(interface) => format!("{address}%{interface}"),
-        None => address.to_string(),
+        Some(interface) => format!("{vrf}{address}%{interface}"),
+        None => format!("{vrf}{address}"),
     }
 }
 
@@ -4235,11 +4256,25 @@ pub struct NeighborAddSummary {
     /// The interface of a link-local neighbor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface: Option<String>,
+    /// The VRF of the neighbor, absent for the global table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
     /// The resolved ASN: the number, `global.asn` for `internal`, 0 for
     /// `external`. `remote_asn_mode` says which.
     pub remote_asn: u32,
     /// `numeric`, `external` or `internal`.
     pub remote_asn_mode: &'static str,
+}
+
+impl NeighborAddSummary {
+    /// The static neighbor this names, as [`neighbor_key`] does.
+    pub(crate) fn key(&self) -> NeighborKey<'_> {
+        (
+            self.address.as_str(),
+            self.interface.as_deref(),
+            self.vrf.as_deref(),
+        )
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -4248,6 +4283,9 @@ pub struct NeighborChangeSummary {
     /// The interface of a link-local neighbor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface: Option<String>,
+    /// The VRF of the neighbor, absent for the global table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
     pub changes: Vec<FieldChange>,
     /// Whether a SIGHUP of the diff ends the session.
     #[serde(skip)]
@@ -4259,6 +4297,15 @@ pub struct NeighborChangeSummary {
 }
 
 impl NeighborChangeSummary {
+    /// The static neighbor this names, as [`neighbor_key`] does.
+    pub(crate) fn key(&self) -> NeighborKey<'_> {
+        (
+            self.address.as_str(),
+            self.interface.as_deref(),
+            self.vrf.as_deref(),
+        )
+    }
+
     /// Whether the neighbor resolves to the settings that it already has.
     pub(crate) fn config_only(&self) -> bool {
         self.config_only
@@ -4510,7 +4557,7 @@ impl ConfigDiff {
 
     /// A dynamic range can have zero or many live members at commit.
     fn reset_counts(&self) -> (usize, usize) {
-        let mut entries: std::collections::BTreeSet<(&str, Option<&str>)> = self
+        let mut entries: std::collections::BTreeSet<NeighborKey<'_>> = self
             .neighbors
             .changed
             .iter()
@@ -4521,7 +4568,7 @@ impl ConfigDiff {
                     change.resets_session
                 }
             })
-            .map(|change| (change.address.as_str(), change.interface.as_deref()))
+            .map(NeighborChangeSummary::key)
             .collect();
         let mut ranges = 0;
         for impact in &self.effective_neighbor_impact {
@@ -4534,14 +4581,14 @@ impl ConfigDiff {
                 if impact.is_dynamic_range {
                     ranges += 1;
                 } else {
-                    entries.insert((impact.address.as_str(), impact.interface.as_deref()));
+                    entries.insert(impact.key());
                 }
             }
         }
         entries.extend(
             self.interface_only_rebinds
                 .iter()
-                .map(|label| (label.as_str(), None)),
+                .map(|label| (label.as_str(), None, None)),
         );
         (entries.len(), ranges)
     }
@@ -4657,7 +4704,7 @@ pub(crate) fn plan_summary_line(diff: &ConfigDiff) -> String {
     if !diff.applied_by_transaction {
         for peer in &diff.neighbors.changed {
             if peer.config_only && peer.resets_session {
-                let label = scoped_neighbor_label(&peer.address, peer.interface.as_deref());
+                let label = scoped_neighbor_label(peer.key());
                 let _ = write!(line, " · {label} resets at the group step");
             }
         }
@@ -6238,14 +6285,14 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
     let changed: Vec<(String, Vec<&str>)> = (diff.neighbors.changed.iter())
         .map(|neighbor| {
             let fields = neighbor.changes.iter().map(|change| change.field.as_ref());
-            let name = scoped_neighbor_label(&neighbor.address, neighbor.interface.as_deref());
+            let name = scoped_neighbor_label(neighbor.key());
             (name, fields.collect())
         })
         .collect();
     let own_policy = (changed.iter().flat_map(|(_, fields)| fields))
         .any(|field| field.starts_with("import_policy") || field.starts_with("export_policy"));
-    let added = (diff.neighbors.added.iter())
-        .map(|new| scoped_neighbor_label(&new.address, new.interface.as_deref()) + " (added)");
+    let added =
+        (diff.neighbors.added.iter()).map(|new| scoped_neighbor_label(new.key()) + " (added)");
     let removed = (diff.neighbors.removed.iter()).map(|old| format!("{old} (removed)"));
     let neighbors: Vec<String> = (changed.iter())
         .map(|(neighbor, fields)| format!("{neighbor} ({})", fields.join(", ")))
@@ -6422,11 +6469,10 @@ fn session_reshape_transaction(diff: &ConfigDiff) -> bool {
     }
     diff.neighbors.changed.iter().all(|neighbor| {
         neighbor.config_only()
-            || diff.effective_neighbor_impact.iter().any(|impact| {
-                !impact.is_dynamic_range
-                    && impact.address == neighbor.address
-                    && impact.interface == neighbor.interface
-            })
+            || diff
+                .effective_neighbor_impact
+                .iter()
+                .any(|impact| !impact.is_dynamic_range && impact.key() == neighbor.key())
     })
 }
 
@@ -6482,7 +6528,7 @@ impl ConfigTransactionSectionClassification {
             .neighbors
             .added
             .iter()
-            .map(|n| (n.address.as_str(), n.interface.as_deref()))
+            .map(NeighborAddSummary::key)
             .collect();
         let mut groups = HashSet::new();
         let mut definitions = HashSet::new();
@@ -6846,7 +6892,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
                     out,
                     "    {} {} (AS {})",
                     style.add_marker,
-                    scoped_neighbor_label(&n.address, n.interface.as_deref()),
+                    scoped_neighbor_label(n.key()),
                     if n.remote_asn_mode == "external" {
                         "external".to_string()
                     } else {
@@ -6858,7 +6904,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
                 let _ = writeln!(out, "    {} {addr}", style.remove_marker);
             }
             for n in &diff.neighbors.changed {
-                let label = scoped_neighbor_label(&n.address, n.interface.as_deref());
+                let label = scoped_neighbor_label(n.key());
                 let _ = writeln!(out, "    {} {label}:", style.change_marker);
                 for change in &n.changes {
                     let _ = writeln!(out, "        {}", change.render());
@@ -7449,7 +7495,7 @@ pub fn diff_config_running(
         .or_else(|| fib_table_handoff_error(&reload_new, old));
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
-    let old_map: HashMap<(&str, Option<&str>), &Neighbor> =
+    let old_map: HashMap<NeighborKey<'_>, &Neighbor> =
         old.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
 
     // diff_neighbors deliberately ignores keyring-only edits. A live
@@ -7470,6 +7516,7 @@ pub fn diff_config_running(
             .map(|n| NeighborAddSummary {
                 address: n.address.clone(),
                 interface: n.interface.clone(),
+                vrf: n.vrf_name().map(str::to_owned),
                 remote_asn: n.remote_asn.resolve(reload_new.global.asn),
                 remote_asn_mode: n.remote_asn.mode(),
             })
@@ -7483,18 +7530,17 @@ pub fn diff_config_running(
             .changed
             .iter()
             .filter_map(|n| {
-                old_map
-                    .get(&(n.address.as_str(), n.interface.as_deref()))
-                    .map(|old_n| {
-                        let changes = describe_neighbor_changes(old_n, n);
-                        NeighborChangeSummary {
-                            address: n.address.clone(),
-                            interface: n.interface.clone(),
-                            config_only: false,
-                            resets_session: changes.iter().any(FieldChange::resets_session),
-                            changes,
-                        }
-                    })
+                old_map.get(&neighbor_key(n)).map(|old_n| {
+                    let changes = describe_neighbor_changes(old_n, n);
+                    NeighborChangeSummary {
+                        address: n.address.clone(),
+                        interface: n.interface.clone(),
+                        vrf: n.vrf_name().map(str::to_owned),
+                        config_only: false,
+                        resets_session: changes.iter().any(FieldChange::resets_session),
+                        changes,
+                    }
+                })
             })
             .collect(),
     };
@@ -7691,7 +7737,7 @@ fn expect_sequential_group_resets(diff: &mut ConfigDiff, old: &Config, new: &Con
     let mut comparison = NeighborComparison::default();
     let old_by_key: HashMap<_, _> = old.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
     for change in &mut diff.neighbors.changed {
-        let member = old_by_key[&(change.address.as_str(), change.interface.as_deref())];
+        let member = old_by_key[&change.key()];
         change.resets_session |= member.peer_group.as_ref().is_some_and(|name| {
             diff.peer_groups.changed.binary_search(name).is_ok()
                 && !peer_group_change_hot_applicable_in(
@@ -7713,7 +7759,7 @@ fn expect_sequential_group_resets(diff: &mut ConfigDiff, old: &Config, new: &Con
         .collect();
     let changed = &diff.peer_groups.changed;
     for impact in &mut diff.effective_neighbor_impact {
-        let key = (impact.address.as_str(), impact.interface.as_deref());
+        let key = impact.key();
         if let Some(Some(name)) = groups.get(&key)
             && changed.binary_search(name).is_ok()
         {
@@ -7915,10 +7961,7 @@ pub(crate) fn bfd_member_attachments_changed(old: &Config, new: &Config) -> bool
             .all()
             .filter_map(|neighbor| {
                 let bfd = member_bfd(config, neighbor)?;
-                Some((
-                    (neighbor.address.clone(), neighbor.interface.clone()),
-                    (neighbor.bfd.clone(), bfd.clone()),
-                ))
+                Some((neighbor.identity(), (neighbor.bfd.clone(), bfd.clone())))
             })
             .collect()
     };
@@ -7982,7 +8025,8 @@ pub(crate) fn dynamic_ranges_changed_apart_from_bfd(old: &Config, new: &Config) 
     without_bfd(old) != without_bfd(new)
 }
 
-type StaticNeighborKey = (String, Option<String>);
+/// Owned [`neighbor_key`].
+pub(crate) type StaticNeighborKey = (String, Option<String>, Option<Arc<str>>);
 
 fn static_tcp_mss(neighbor: &Neighbor, groups: &HashMap<String, PeerGroupConfig>) -> Option<u16> {
     neighbor
@@ -7996,10 +8040,7 @@ fn effective_static_neighbor_tcp_mss(config: &Config) -> BTreeMap<StaticNeighbor
         .iter()
         .filter_map(|neighbor| {
             let tcp_mss = static_tcp_mss(neighbor, &config.peer_groups)?;
-            Some((
-                (neighbor.address.clone(), neighbor.interface.clone()),
-                tcp_mss,
-            ))
+            Some((neighbor.identity(), tcp_mss))
         })
         .collect()
 }
@@ -8052,17 +8093,12 @@ pub(crate) fn pin_tcp_mss_startup_only_runtime(new_config: &mut Config, current:
     let current_by_key: BTreeMap<StaticNeighborKey, &Neighbor> = current
         .neighbors
         .iter()
-        .map(|neighbor| {
-            (
-                (neighbor.address.clone(), neighbor.interface.clone()),
-                neighbor,
-            )
-        })
+        .map(|neighbor| (neighbor.identity(), neighbor))
         .collect();
     let mut pinned_peer_groups = BTreeSet::new();
     let restored_groups = &new_config.peer_groups;
     new_config.neighbors.retain_mut(|neighbor| {
-        let key = (neighbor.address.clone(), neighbor.interface.clone());
+        let key = neighbor.identity();
         // Moving to another group with the same clamp can lose it when
         // that group's restart-only setting is pinned above.
         let running = live_effective.get(&key).copied();
@@ -8084,10 +8120,10 @@ pub(crate) fn pin_tcp_mss_startup_only_runtime(new_config: &mut Config, current:
     let mut new_keys: HashSet<StaticNeighborKey> = new_config
         .neighbors
         .iter()
-        .map(|neighbor| (neighbor.address.clone(), neighbor.interface.clone()))
+        .map(Neighbor::identity)
         .collect();
     for (startup_index, neighbor) in current.neighbors.iter().enumerate() {
-        let key = (neighbor.address.clone(), neighbor.interface.clone());
+        let key = neighbor.identity();
         if live_effective.contains_key(&key) && new_keys.insert(key) {
             pinned_peer_groups.extend(neighbor.peer_group.iter().cloned());
             let index = startup_index.min(new_config.neighbors.len());
@@ -8429,9 +8465,9 @@ pub(crate) fn rfc8212_posture_requires_restart(desired: &Config, current: &Confi
 }
 
 fn neighbor_tcp_ao_restart_required_changed(old: &Config, new: &Config) -> bool {
-    let old_by_key: HashMap<(&str, Option<&str>), &Neighbor> =
+    let old_by_key: HashMap<NeighborKey<'_>, &Neighbor> =
         old.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
-    let new_by_key: HashMap<(&str, Option<&str>), &Neighbor> =
+    let new_by_key: HashMap<NeighborKey<'_>, &Neighbor> =
         new.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
 
     for new_neighbor in &new.neighbors {
@@ -9211,13 +9247,14 @@ fn compute_effective_neighbor_impact(
         .iter_mut()
         .map(|n| {
             (
-                (n.address.as_str(), n.interface.as_deref()),
+                // Not `key()`, which would borrow the fields changed here.
+                (n.address.as_str(), n.interface.as_deref(), n.vrf.as_deref()),
                 (&mut n.changes, &mut n.resets_session, &mut n.config_only),
             )
         })
         .collect();
     let pg_changed = peer_groups.affected_names();
-    let new_by_key: HashMap<(&str, Option<&str>), &Neighbor> =
+    let new_by_key: HashMap<NeighborKey<'_>, &Neighbor> =
         new.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
 
     let mut out: Vec<EffectiveNeighborImpact> = Vec::new();
@@ -9306,6 +9343,7 @@ fn compute_effective_neighbor_impact(
             out.push(EffectiveNeighborImpact {
                 address: old_neighbor.address.clone(),
                 interface: old_neighbor.interface.clone(),
+                vrf: old_neighbor.vrf_name().map(str::to_owned),
                 reasons,
                 kind,
                 is_dynamic_range: false,
@@ -9378,6 +9416,7 @@ fn interface_only_policy_impact(old: &Config, new: &Config) -> Vec<EffectiveNeig
                 // Named by `interface_only`; this field scopes a static
                 // link-local neighbor.
                 interface: None,
+                vrf: None,
                 reasons,
                 kind: EffectiveNeighborImpactKind::PolicyChain,
                 is_dynamic_range: false,
@@ -9973,23 +10012,14 @@ fn conditional_advertisement_changes(old: &Config, new: &Config) -> Vec<String> 
             .iter()
             .filter_map(|neighbor| {
                 let effective = config.effective_conditional_advertisements(neighbor);
-                (!effective.is_empty()).then(|| {
-                    (
-                        (neighbor.address.clone(), neighbor.interface.clone()),
-                        effective.to_vec(),
-                    )
-                })
+                (!effective.is_empty()).then(|| (neighbor.identity(), effective.to_vec()))
             })
             .collect::<BTreeMap<_, _>>()
     };
     let (old_attachments, new_attachments) = (attachments(old), attachments(new));
     // A removed neighbor takes its attachments with it; only neighbors that
     // remain in the candidate carry attachment state the route must commit.
-    let retained: BTreeSet<_> = new
-        .neighbors
-        .iter()
-        .map(|neighbor| (neighbor.address.clone(), neighbor.interface.clone()))
-        .collect();
+    let retained: BTreeSet<_> = new.neighbors.iter().map(Neighbor::identity).collect();
     let mut peers: Vec<_> = old_attachments
         .keys()
         .chain(new_attachments.keys())
@@ -9998,11 +10028,10 @@ fn conditional_advertisement_changes(old: &Config, new: &Config) -> Vec<String> 
         .collect();
     peers.sort();
     peers.dedup();
-    changes.extend(
-        peers
-            .into_iter()
-            .map(|(address, _)| format!("neighbor {address} conditional_advertisements")),
-    );
+    changes.extend(peers.into_iter().map(|(address, _, vrf)| {
+        let neighbor = scoped_neighbor_label((address, None, vrf.as_deref()));
+        format!("neighbor {neighbor} conditional_advertisements")
+    }));
     changes
 }
 

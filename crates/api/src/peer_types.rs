@@ -1141,9 +1141,11 @@ pub struct HonorPolicyRow {
     pub export: Vec<PolicyStatementDefinition>,
 }
 
-/// An absent address denotes an interface-only stanza.
-pub type HonorPolicyRows =
-    std::collections::BTreeMap<(Option<IpAddr>, Option<String>), HonorPolicyRow>;
+/// Address, interface and VRF of a neighbor stanza. An absent address denotes
+/// an interface-only one.
+pub type HonorPolicyKey = (Option<IpAddr>, Option<String>, Option<Arc<str>>);
+
+pub type HonorPolicyRows = std::collections::BTreeMap<HonorPolicyKey, HonorPolicyRow>;
 
 pub enum SequentialHonor {
     GracefulShutdown(bool),

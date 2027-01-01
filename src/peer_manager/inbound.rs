@@ -752,7 +752,7 @@ impl PeerManager {
         if peer_key.is_none() {
             // A link-local inbound that did not match a configured scoped peer
             // must not fall through to dynamic acceptance: dynamic peers are
-            // keyed by bare address (`PeerKey::new(ip, None)`), so accepting a
+            // keyed by bare address (`PeerKey::new(ip, None, None)`), so accepting a
             // `fe80::` source here would create an unscoped link-local peer and
             // re-introduce the RFC 4007 ambiguity that scoped static peers exist
             // to remove. v1 requires link-local peers to be statically
