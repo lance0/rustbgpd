@@ -5089,6 +5089,12 @@ than installing a gateway. GoBGP (v3.37.0 and v4.10.0) also treats an
 unspecified `AddPath` next hop as the session's local address for eBGP and
 iBGP peers, but sends it unchanged to route-server clients.
 
+A route-server client gets the injected `as_path` unchanged, because a route
+server does not add its own AS number. Without an `as_path` the client receives
+an empty AS_PATH. BIRD and FRR accept that; GoBGP drops the route. Set `as_path`
+(`rbgp rib add --as-path`) to at least one ASN, such as the route server's own,
+for routes injected at a route server.
+
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d '{
