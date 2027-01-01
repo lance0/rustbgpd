@@ -102,6 +102,18 @@ fn malformed_decode_reason(error: &rustbgpd_wire::DecodeError) -> MalformedUpdat
     }
 }
 
+/// How often `asn` appears in the path, `AS_SET` members included.
+fn occurrences(as_path: &rustbgpd_wire::AsPath, asn: u32) -> usize {
+    (as_path.segments.iter())
+        .map(|segment| match segment {
+            rustbgpd_wire::AsPathSegment::AsSequence(asns)
+            | rustbgpd_wire::AsPathSegment::AsSet(asns) => {
+                asns.iter().filter(|&&member| member == asn).count()
+            }
+        })
+        .sum()
+}
+
 /// The first path attribute of `type_code` exactly as received (flags,
 /// type, length and value), for NOTIFICATION data. `None` if the framing
 /// ends first, which the decoder has already rejected for MP attributes.
@@ -3499,14 +3511,16 @@ impl PeerSession {
             return;
         }
         // AS_PATH loop detection (RFC 4271 §9.1.2): discard all
-        // announcements if our local ASN appears in the AS_PATH.
-        // Withdrawals are still processed normally.
+        // announcements if our local ASN appears in the AS_PATH more often
+        // than `allow_own_as` permits (default: not at all). Each of our ASNs
+        // has its own count. Withdrawals are still processed normally.
+        let own_as_limit = usize::from(self.config.session_options.allow_own_as.unwrap_or(0));
         let as_path_loop = parsed.attributes.iter().any(|a| {
             if let PathAttribute::AsPath(as_path) = a {
-                as_path.contains_asn(self.config.peer.local_asn)
+                occurrences(as_path, self.config.peer.local_asn) > own_as_limit
                     || (self.config.peer.global_asn != 0
                         && self.config.peer.global_asn != self.config.peer.local_asn
-                        && as_path.contains_asn(self.config.peer.global_asn))
+                        && occurrences(as_path, self.config.peer.global_asn) > own_as_limit)
             } else {
                 false
             }

@@ -1,4 +1,4 @@
-reviewed: a4092c8de645444c
+reviewed: 683ef7ba6ad92f52
 src/config/mod.rs plan_reload_peer_actions 901afb5afb9d84a3
 src/config/mod.rs transport_session_change da112f6d8a173c1d
 src/config/mod.rs PreparedDatasetGeneration::rebind 19174dabff867814
@@ -12,7 +12,7 @@ src/peer_manager/generation.rs PeerManager::unwind_reload_generation 2481a778086
 src/peer_manager/unnumbered.rs PeerManager::binding_needs_replacement 9a9879b0641be7ad
 src/peer_manager/unnumbered.rs PeerManager::install_binding_gate 7298aca265fc2f73
 src/peer_manager/inbound.rs ManagedPeerState::dynamic_policy_deferred 60ab2208d005923d
-src/peer_manager/policy.rs PeerManager::peer_group_hot_cohort aea7ccb97d3f8b7e
+src/peer_manager/policy.rs PeerManager::peer_group_hot_cohort 949568b44fa47cd9
 src/peer_manager/lifecycle.rs PeerManager::hot_export_holds 9c01d1fe130e6f38
 src/peer_manager/lifecycle.rs ImportLimitPair::for_install e819cde10112258d
 src/peer_manager/lifecycle.rs copy_import_limits b9d83d3b4911e295

@@ -965,6 +965,7 @@ pub(crate) fn parse_presence_aware_create(
                 })
         })
         .transpose()?;
+    let session_options = session_options_from_proto(config.allow_own_as, config.as_override)?;
     if config.hold_time > 0 && config.hold_time < 3 {
         return Err(Status::invalid_argument("hold_time must be 0 or >= 3"));
     }
@@ -1044,6 +1045,7 @@ pub(crate) fn parse_presence_aware_create(
         local_address,
         local_asn,
         local_asn_mode,
+        session_options,
         hold_time,
         min_hold_time,
         send_hold_time: config.send_hold_time,
@@ -1065,6 +1067,21 @@ pub(crate) fn parse_presence_aware_create(
             .then_some(config.strict_role),
         add_path,
     }))
+}
+
+/// Session options of a neighbor or peer-group request. The config layer
+/// checks the values; only ones its types cannot hold are refused here.
+pub(crate) fn session_options_from_proto(
+    allow_own_as: Option<u32>,
+    as_override: Option<bool>,
+) -> Result<rustbgpd_transport::SessionOptions, Status> {
+    Ok(rustbgpd_transport::SessionOptions {
+        allow_own_as: allow_own_as
+            .map(u8::try_from)
+            .transpose()
+            .map_err(|_| Status::invalid_argument("allow_own_as must be between 0 and 10"))?,
+        as_override,
+    })
 }
 
 /// `remote_asn_mode` on a create request: UNSPECIFIED is NUMERIC, and an
@@ -1154,6 +1171,8 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
         local_address: info.local_address.map(|addr| addr.to_string()),
         local_asn: info.local_asn,
         local_asn_mode: info.local_asn_mode.map(|mode| mode.as_str().to_string()),
+        allow_own_as: info.session_options.allow_own_as.map(u32::from),
+        as_override: info.session_options.as_override,
         description: info.description.clone(),
         hold_time: info.hold_time.map_or(0, u32::from),
         min_hold_time: info.min_hold_time.map(u32::from),
@@ -6818,6 +6837,8 @@ mod tests {
         info.families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
         info.required_families = vec![(Afi::Ipv6, Safi::Unicast)];
         info.remove_private_as = RemovePrivateAs::All;
+        info.session_options.allow_own_as = Some(3);
+        info.session_options.as_override = Some(true);
         info.local_role = Some(BgpRole::RouteServer);
         info.strict_role = true;
         info.remote_role = Some(BgpRole::RouteServerClient);
@@ -6833,6 +6854,8 @@ mod tests {
         assert_eq!(config.min_hold_time, Some(30));
         assert_eq!(config.required_families, vec!["ipv6_unicast"]);
         assert_eq!(config.remove_private_as, "all");
+        assert_eq!(config.allow_own_as, Some(3));
+        assert_eq!(config.as_override, Some(true));
         assert_eq!(config.role, "route_server");
         assert!(config.strict_role);
         assert_eq!(state.local_role, "route_server");

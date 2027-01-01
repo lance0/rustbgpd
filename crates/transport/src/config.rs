@@ -910,6 +910,18 @@ impl PartialEq for DiagnosticUpdates {
 
 impl Eq for DiagnosticUpdates {}
 
+/// Optional session settings of one neighbor. `None` is the default behavior,
+/// also where the operator writes the default value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionOptions {
+    /// How often each of our AS numbers may appear in a received `AS_PATH`.
+    /// Default: not at all.
+    pub allow_own_as: Option<u8>,
+    /// Put our AS in place of the neighbor's in the `AS_PATH` of exported
+    /// routes. eBGP only, and not for a route-server client.
+    pub as_override: Option<bool>,
+}
+
 /// Transport-layer configuration for a single BGP peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
@@ -924,6 +936,8 @@ pub struct TransportConfig {
     /// Exact local source for active opens. `None` leaves source selection to
     /// the kernel for legacy wildcard-listener deployments.
     pub local_address: Option<IpAddr>,
+    /// Optional settings that most neighbors leave at their defaults.
+    pub session_options: SessionOptions,
     /// Configured interface for IPv6 link-local / unnumbered peers.
     pub peer_interface: Option<String>,
     /// VRF the neighbor belongs to, `None` for the global table.
@@ -1243,6 +1257,7 @@ impl TransportConfig {
             peer,
             remote_addr,
             local_address: None,
+            session_options: SessionOptions::default(),
             peer_interface: None,
             vrf: None,
             interface_only: false,

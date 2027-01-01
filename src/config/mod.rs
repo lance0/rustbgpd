@@ -3134,6 +3134,8 @@ fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)>
         "route_reflector_client"
         | "orr_vantage"
         | "route_server_client"
+        | "allow_own_as"
+        | "as_override"
         | "send_non_transitive_extended_communities"
         | "per_client_best"
         | "next_hop_ownership"
@@ -3334,6 +3336,8 @@ pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldCha
     cmp_field!(local_address);
     cmp_field!(local_asn);
     cmp_field!(local_asn_mode);
+    cmp_field!(allow_own_as);
+    cmp_field!(as_override);
     cmp_field!(local_ipv6_nexthop);
     cmp_field!(route_reflector_client);
     cmp_field!(orr_vantage);
@@ -3552,6 +3556,8 @@ fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
         && old.local_address == new.local_address
         && old.local_asn == new.local_asn
         && old.local_asn_mode == new.local_asn_mode
+        && old.allow_own_as == new.allow_own_as
+        && old.as_override == new.as_override
         && old.local_ipv6_nexthop == new.local_ipv6_nexthop
         && old.route_reflector_client == new.route_reflector_client
         && old.orr_vantage == new.orr_vantage
@@ -5121,6 +5127,12 @@ impl Config {
             } else {
                 None
             };
+            neighbor.allow_own_as = neighbor
+                .allow_own_as
+                .or_else(|| group.and_then(|group| group.allow_own_as));
+            neighbor.as_override = neighbor
+                .as_override
+                .or_else(|| group.and_then(|group| group.as_override));
             neighbor.route_reflector_client = Some(
                 neighbor
                     .route_reflector_client
@@ -9730,6 +9742,7 @@ pub fn diff_peer_groups(
 }
 
 /// Describe which fields changed between two `PeerGroupConfig` values.
+#[expect(clippy::too_many_lines, reason = "one comparison per field")]
 pub fn describe_peer_group_changes(
     old: &PeerGroupConfig,
     new: &PeerGroupConfig,
@@ -9799,6 +9812,8 @@ pub fn describe_peer_group_changes(
             &new.local_asn_mode,
         ));
     }
+    cmp_field!(allow_own_as);
+    cmp_field!(as_override);
     cmp_field!(local_ipv6_nexthop);
     cmp_field!(route_reflector_client);
     cmp_field!(orr_vantage);
@@ -9911,6 +9926,8 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
         local_address: _,
         local_asn: _,
         local_asn_mode: _,
+        allow_own_as: _,
+        as_override: _,
         local_ipv6_nexthop: _,
         route_reflector_client: _,
         orr_vantage: _,
@@ -10107,10 +10124,12 @@ fn inbound_checks_follow_policy(
         let accept_origin = (neighbor.and_then(|n| n.accept_origin_validation_state))
             .or(group.accept_origin_validation_state);
         let ownership = (neighbor.and_then(|n| n.next_hop_ownership)).or(group.next_hop_ownership);
+        let own_as = (neighbor.and_then(|n| n.allow_own_as)).or(group.allow_own_as);
         (
             normalized_discard_path_attributes(discard).cloned(),
             accept_origin.unwrap_or(false),
             ownership,
+            own_as.unwrap_or(0),
         )
     };
     // An accepted dynamic member can outlive its range, so a group that no
@@ -10192,6 +10211,7 @@ fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str
                 || a.local_asn_mode != b.local_asn_mode
                 || a.local_ipv6_nexthop != b.local_ipv6_nexthop
                 || a.remove_private_as != b.remove_private_as
+                || a.as_override != b.as_override
                 || a.send_non_transitive_extended_communities
                     != b.send_non_transitive_extended_communities
                 || a.role != b.role

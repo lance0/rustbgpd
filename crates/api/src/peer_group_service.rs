@@ -142,6 +142,10 @@ fn proto_definition_to_input(
     // literal "peer_address", and the config layer owns both the syntax
     // rejection (`ConfigError::InvalidOrrVantage`) and the per-peer collapse.
     let orr_vantage = definition.orr_vantage.clone();
+    let session_options = crate::neighbor_service::session_options_from_proto(
+        definition.allow_own_as,
+        definition.as_override,
+    )?;
     let paths_limit_receive_max = definition
         .paths_limit_receive_max
         .map(|value| {
@@ -191,6 +195,7 @@ fn proto_definition_to_input(
         local_address: definition.local_address,
         local_asn: definition.local_asn,
         local_asn_mode: definition.local_asn_mode,
+        session_options,
         local_ipv6_nexthop: definition.local_ipv6_nexthop,
         route_reflector_client: definition.route_reflector_client,
         orr_vantage,
@@ -258,6 +263,8 @@ fn input_definition_to_proto(definition: &PeerGroupDefinition) -> proto::PeerGro
         local_address: definition.local_address.clone(),
         local_asn: definition.local_asn,
         local_asn_mode: definition.local_asn_mode.clone(),
+        allow_own_as: definition.session_options.allow_own_as.map(u32::from),
+        as_override: definition.session_options.as_override,
         local_ipv6_nexthop: definition.local_ipv6_nexthop.clone(),
         route_reflector_client: definition.route_reflector_client,
         orr_vantage: definition.orr_vantage.clone(),
@@ -1201,6 +1208,25 @@ mod tests {
         assert_eq!(input.send_hold_time, Some(500));
         let back = input_definition_to_proto(&input);
         assert_eq!(back.send_hold_time, Some(500));
+    }
+
+    /// A written default stays, because a group has to show it.
+    #[test]
+    fn session_options_round_trip_with_their_presence() {
+        for (times, on) in [(None, None), (Some(0), Some(false)), (Some(3), Some(true))] {
+            let mut definition = sample_definition();
+            definition.allow_own_as = times;
+            definition.as_override = on;
+            let input = proto_definition_to_input(definition).unwrap();
+            let back = input_definition_to_proto(&input);
+            assert_eq!((back.allow_own_as, back.as_override), (times, on));
+        }
+        // 257 must not wrap around to 1.
+        let mut invalid = sample_definition();
+        invalid.allow_own_as = Some(257);
+        let err = proto_definition_to_input(invalid).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("allow_own_as"));
     }
 
     #[test]

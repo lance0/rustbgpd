@@ -48,6 +48,10 @@ and [limitations](../reference/limitations.md).
 Per-RFC conformance notes: [RFC implementation notes](../reference/rfc-notes.md).
 
 Each neighbor can set its own `local_address`, and for eBGP a `local_asn` override with a `local_asn_mode` ([configuration](../reference/configuration.md#local-asn-override-local_asn-and-local_asn_mode)).
+Sites that share an AS behind a provider can accept each other's routes with
+[`allow_own_as`](../reference/configuration.md#own-as-in-a-received-path-allow_own_as),
+or the provider rewrites their paths with
+[`as_override`](../reference/configuration.md#as-override-on-export-as_override).
 
 ## Origin and path validation
 

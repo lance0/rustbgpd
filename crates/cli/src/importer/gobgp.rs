@@ -307,6 +307,7 @@ struct Session {
     local_address: super::LocalAddress,
     group_name: Option<String>,
     remote_asn: Option<u32>,
+    options: super::Options,
     route_reflector_client: Option<bool>,
     cluster_id: Option<String>,
     graceful_restart: Option<bool>,
@@ -397,6 +398,7 @@ fn session(
                 RPOL_GUIDANCE,
             ),
             "route-reflector" => route_reflector(model, source, label, val, &mut s),
+            "as-path-options" => as_path_options(model, source, label, val, &mut s),
             "route-server" => {
                 let enabled = |key: &str| {
                     val.get("config")
@@ -570,6 +572,40 @@ fn session_config(
                 &format!("{label}: config.{other}"),
                 GENERIC_GUIDANCE,
             ),
+        }
+    }
+}
+
+fn as_path_options(
+    model: &mut Model,
+    source: &str,
+    label: &str,
+    value: &toml::Value,
+    s: &mut Session,
+) {
+    let label = format!("{label}: as-path-options");
+    let dropped = "dropped — set allow_own_as by hand";
+    let Some(config) = value.get("config").and_then(toml::Value::as_table) else {
+        return skip_key(model, source, "as-path-options", &label, GENERIC_GUIDANCE);
+    };
+    for (key, val) in config {
+        let field = format!("{label}.config.{key}");
+        match key.as_str() {
+            "allow-own-as" => match as_u32(val).and_then(|times| u8::try_from(times).ok()) {
+                Some(times) if times <= 10 => s.options.allow_own_as = Some(times),
+                _ => warn_wrong_type(model, &field, val, "a number from 0 to 10", dropped),
+            },
+            "replace-peer-as" => match val.as_bool() {
+                Some(on) => s.options.as_override = Some(on),
+                None => warn_wrong_type(
+                    model,
+                    &field,
+                    val,
+                    "true or false",
+                    "dropped — set as_override by hand",
+                ),
+            },
+            _ => skip_key(model, source, key, &field, GENERIC_GUIDANCE),
         }
     }
 }
@@ -992,6 +1028,7 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
         local_asn: None,
         local_asn_mode: None,
+        options: s.options,
         local_address: s.local_address,
         route_reflector_client: s.route_reflector_client,
         cluster_id: s.cluster_id,
@@ -1060,6 +1097,7 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
         local_asn: None,
         local_asn_mode: None,
+        options: s.options,
         local_address: s.local_address,
         route_reflector_client: s.route_reflector_client,
         cluster_id: s.cluster_id,

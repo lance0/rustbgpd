@@ -750,6 +750,7 @@ async fn add_peer_and_reload_still_refuse_missing_link_local_interface() {
                 local_address: None,
                 local_asn: None,
                 local_asn_mode: None,
+                session_options: rustbgpd_transport::SessionOptions::default(),
                 hold_time: None,
                 min_hold_time: None,
                 send_hold_time: None,

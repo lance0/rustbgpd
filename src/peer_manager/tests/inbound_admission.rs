@@ -1056,6 +1056,7 @@ async fn a_deleted_static_neighbor_ends_a_dead_lettered_graceful_shutdown() {
             local_address: None,
             local_asn: None,
             local_asn_mode: None,
+            session_options: rustbgpd_transport::SessionOptions::default(),
             hold_time: None,
             min_hold_time: None,
             send_hold_time: None,

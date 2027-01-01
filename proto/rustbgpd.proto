@@ -701,6 +701,15 @@ message NeighborConfig {
   // to "replace"). On reads, reports the effective mode when local_asn is set
   // (absent when local_asn is not set).
   optional string local_asn_mode = 26;
+  // Accept a received route whose AS_PATH holds our own AS, up to this many
+  // times (0 to 10, default 0: refuse it as a loop). On AddNeighbor, omit to
+  // inherit any peer_group value. On reads, the effective value, absent when
+  // it is 0.
+  optional uint32 allow_own_as = 27;
+  // Put our AS in place of the neighbor's in the AS_PATH of exported routes
+  // (eBGP only). Omitted inherits the peer group's value, or false. Reads
+  // omit it when it is false.
+  optional bool as_override = 28;
 }
 
 // A neighbor's remote ASN matching mode (TOML remote_asn = a number,
@@ -1749,6 +1758,12 @@ message PeerGroupDefinition {
   // Optional AS_PATH mode for local_asn ("replace", "keep-global", or
   // "prepend-both"). Only valid together with local_asn.
   optional string local_asn_mode = 34;
+  // How often our own AS may appear in a received AS_PATH, inherited by
+  // neighbors (including dynamic neighbors) in this group. See NeighborConfig.
+  optional uint32 allow_own_as = 35;
+  // Put our AS in place of the neighbor's in the AS_PATH of exported routes
+  // (eBGP only), inherited by neighbors in this group.
+  optional bool as_override = 36;
 }
 
 message NamedPeerGroup {

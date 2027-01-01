@@ -1306,6 +1306,8 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `local_address`        | string   | no       | --      | Optional local source IP for active opens and required local destination IP for passive opens (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit it from their peer group). Must be a usable unicast IP matching the neighbor's address family (unspecified, multicast, IPv4 broadcast, IPv4-mapped IPv6, and IPv6 link-local are rejected). Refused for IPv6 link-local and unnumbered (interface-only) neighbors. Active opens bind without `IP_FREEBIND` and retry with a readable error if the address is not assigned yet; inbound connections arriving on any other local address are closed, throttled in logs, and counted under `bgp_inbound_connections_dropped_total{reason="unconfigured"}`. Omit `[global].listen_addresses` (wildcard) or include the address in `listen_addresses` so incoming connections can reach it. This option does not choose the source address of BFD sessions (multihop BFD uses the global per-family source; single-hop BFD uses OS selection). See [session reset rules](reload-matrix.md#neighbors). |
 | `local_asn`            | u32      | no       | --      | Optional per-neighbor local ASN override (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit from their peer group). eBGP-only: must be non-zero and differ from `[global].asn` and `remote_asn`; refused with `remote_asn = "internal"`, `route_reflector_client`, `orr_vantage`, or an export policy using `prepend as self` (in import policy, `self` stays `[global].asn`). OPEN, RFC 9234 OTC, and `remove_private_as = "replace"` use `local_asn`; `AS_PATH` handling on send and receive is selected by `local_asn_mode` (default `"replace"`). Inbound loop detection on this session rejects routes containing either `local_asn` or `[global].asn`; another session does not check this override unless it uses the same local ASN. Changing the effective value resets static sessions immediately (only that neighbor); accepted dynamic members keep their running AS until they reconnect |
 | `local_asn_mode`       | string   | no       | `"replace"` | Inherits from `peer_group` and requires `local_asn`. See [local ASN modes](#local-asn-override-local_asn-and-local_asn_mode) for path handling. Route-server clients allow only `"replace"`. An effective mode change resets that static session. Dynamic members adopt the mode on reconnect |
+| `allow_own_as`         | u8       | no       | 0       | Accept a received route whose `AS_PATH` holds our own AS, up to this many times (1 to 10); 0 refuses it as a loop. Inherits from `peer_group`; the neighbor's value wins. See [own AS in a received path](#own-as-in-a-received-path-allow_own_as). A change resets that static session. Dynamic members adopt it on reconnect |
+| `as_override`          | bool     | no       | `false` | Put our AS in place of the neighbor's in the `AS_PATH` of exported routes, for sites that share an AS. eBGP only; refused with `route_server_client`. Inherits from `peer_group`; the neighbor's value wins. See [AS override on export](#as-override-on-export-as_override). A change resets that static session. Dynamic members adopt it on reconnect |
 | `local_ipv6_nexthop`   | string   | no       | --      | Override IPv6 next-hop for eBGP and next-hop-self exports (must not be a link-local, loopback, multicast, or unspecified address); also the import `next-hop self` address for IPv6 routes on a session over IPv4 transport |
 | `import_policy_chain`  | [string] | no       | --      | Named policy chain for import (mutually exclusive with inline import_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
 | `export_policy_chain`  | [string] | no       | --      | Named policy chain for export (mutually exclusive with inline export_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
@@ -2632,6 +2634,103 @@ When migrating from another router:
 - iBGP over the old AS and `dual-as` are not supported.
 - A member of a peer group that sets `local_asn` cannot override back to `[global].asn`; put that neighbor in a separate peer group.
 
+### Own AS in a received path (`allow_own_as`)
+
+A route that already went through our AS is a loop, and rustbgpd refuses it.
+Two sites that use the same AS and reach each other only through a provider
+need those routes. Accept them per neighbor or peer group:
+
+```toml
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 64500
+allow_own_as = 1
+```
+
+The value is how often each of our AS numbers, `[global].asn` and the
+session's `local_asn`, may appear in the received `AS_PATH`: 1 to 10. Use the
+lowest value that works, because this check is what stops a route from going
+around. The default, 0, refuses every such route. A neighbor can write 0 to
+leave a group's setting.
+
+- It applies to every address family of the session.
+- An accepted route looks like any other in `rbgp rib`, `rbgp policy explain`
+  and the policy's view. Our AS stays in the path that is stored and sent on.
+- Our own routes can come back this way too, when the provider has more than
+  one router. Do not let import policy give them a higher `LOCAL_PREF` than
+  the original has: the returned route then wins, we withdraw the original, the
+  returned route disappears, and this repeats without end. Refuse our own
+  prefixes in the import policy of the session, or leave `LOCAL_PREF` alone.
+  The shorter path of the original then wins.
+- A route over the limit is refused as before. `rbgp rib received PEER
+  --rejected` lists it with the reason `as_path_loop`, and it counts in
+  `bgp_as_path_loop_detected_total`. Import policy does not run for it, so
+  `rbgp policy explain --direction import` answers `not_seen`.
+- The option also works on iBGP sessions. Other routers in our AS see the same
+  path and refuse it too, so each of them needs its own setting for the
+  session that brings the route.
+- The reflection checks on `ORIGINATOR_ID` and `CLUSTER_LIST` do not change.
+- If you run the provider, [`as_override`](#as-override-on-export-as_override)
+  on its side does the same without any setting at the sites.
+
+Other names for it are `allowas-in` (FRR; 3 when no number is given),
+`allow local as N` (BIRD) and `allow-own-as` (GoBGP). The
+[importer](../cookbook/route-server-migration.md) translates all three. Junos
+`loops N` counts one higher: `loops 2` is `allow_own_as = 1`.
+
+### AS override on export (`as_override`)
+
+A provider that connects two sites in the same AS can rewrite the path, so
+that each site accepts the other's routes without a setting of its own:
+
+```toml
+[[neighbors]]
+address = "192.0.2.10"
+remote_asn = 65010
+as_override = true
+```
+
+Every occurrence of the neighbor's AS in an exported `AS_PATH` becomes our AS,
+the one that this session uses: `local_asn` when it is set, else
+`[global].asn`. The path keeps its length, so best-path selection at the site
+does not change. The steps run in this order:
+
+1. Export policy, with its `prepend`, sees and changes the original path.
+2. `remove_private_as` takes out or replaces private AS numbers. A private
+   neighbor AS that is removed here is not there for the next step.
+3. `as_override` replaces the neighbor's AS.
+4. The automatic prepend of the [local AS mode](#local-asn-override-local_asn-and-local_asn_mode)
+   goes in front.
+
+With `[global].asn = 64500` and neighbor AS 65010, a route with the path
+`65010 3333` leaves as:
+
+| `local_asn` | `local_asn_mode` | Path sent |
+|---|---|---|
+| not set | | `64500 64500 3333` |
+| 64510 | `"replace"` | `64510 64510 3333` |
+| 64510 | `"keep-global"` or `"prepend-both"` | `64510 64500 64510 3333` |
+
+- The option needs eBGP and cannot be used with `route_server_client`, which
+  sends the path unchanged. A group member can write `false` to leave its
+  group's setting. A wildcard dynamic range whose group sets it accepts only
+  external AS numbers.
+- The neighbor's own routes can come back to it with the same path that
+  another site's routes have, because the override removes what its loop check
+  looks for. Where a site has two links to the provider, mark its routes with
+  a community on import and refuse that community on export to the same site.
+- It applies to every address family of the session.
+- The rewrite happens when the message is written. `rbgp rib advertised`,
+  explain output and export policy show the path before it. BMP `rib_out_post`
+  shows the path as sent.
+- A route that starts in the neighbor's AS arrives with our AS as its origin.
+  A site that drops RPKI-invalid routes then needs a ROA for our AS as well.
+
+The option is called `as-override` in FRR and `replace-peer-as` in GoBGP; BIRD
+has no equivalent. FRR differs in two points: it always puts in the AS of its
+`router bgp` line, also on a session with `local-as`, and its
+`remove-private-AS` leaves the neighbor's AS in the path.
+
 ### Peer groups
 
 Peer groups are reusable neighbor templates defined at the top level under
@@ -2672,7 +2771,7 @@ prefix limits (`max_prefixes`, `max_prefixes_ipv4_unicast`, `max_prefixes_ipv6_u
 GR/LLGR, Add-Path, route-server / RR flags, BGP Role / strict-role defaults,
 receive-side Prefix ORF, `disable_ipv4_unicast`, `link_local_next_hop`,
 private-AS handling, MD5/GTSM, BFD, `tcp_mss`, `local_address`,
-`local_asn`, `local_asn_mode`, `local_ipv6_nexthop`, `log_level`,
+`local_asn`, `local_asn_mode`, `allow_own_as`, `as_override`, `local_ipv6_nexthop`, `log_level`,
 `route_flap_dampening`, slow-peer
 detection (`slow_peer_threshold_pct`, `slow_peer_duration`, `slow_peer_isolation`),
 `fast_external_failover`, and import/export inline policy or named chains, and
@@ -2902,14 +3001,14 @@ Dynamic peers:
 | `bfd`         | table  | no       | --      | Single-hop BFD for every accepted session, `{ profile = "..." }`; see [Dynamic-range BFD](#dynamic-range-bfd) |
 
 With `remote_asn = 0`, a group that sets `route_server_client = true`,
-`role`, `next_hop_ownership`, `remove_private_as`, or `local_asn` accepts
-only external ASNs. An OPEN with `[global].asn` (or with `local_asn` when
+`role`, `next_hop_ownership`, `remove_private_as`, `local_asn`, or
+`as_override = true` accepts only external ASNs. An OPEN with `[global].asn` (or with `local_asn` when
 `local_asn` is set) gets **Bad Peer AS**. Without these settings the
 wildcard still accepts the local ASN. A nonzero `remote_asn` always
 requires an exact match.
 
 Adding `role`, `route_server_client = true`, `next_hop_ownership`,
-`remove_private_as`, or `local_asn` to a wildcard group through SIGHUP or
+`remove_private_as`, `local_asn`, or `as_override = true` to a wildcard group through SIGHUP or
 `SetPeerGroup` leaves existing same-AS sessions up. The new OPEN check
 refuses them on their next connection.
 
@@ -2961,7 +3060,8 @@ Validation rules:
 - static `[[neighbors]]` cannot use `remote_asn = 0`; that sentinel is reserved for `[[dynamic_neighbors]]`
 - inherited RR/ORR settings require a fixed local-AS `remote_asn`; wildcard
   `0` is external and cannot form an iBGP route-reflector session
-- inherited route-server mode, BGP Roles and `remove_private_as` require eBGP
+- inherited route-server mode, BGP Roles, `remove_private_as` and `as_override`
+  require eBGP
   (`0` remains valid, but a range pinned to the local ASN is invalid);
   `per_client_best` and `next_hop_ownership` require route-server mode, while
   `strict_role` requires a role
@@ -9047,8 +9147,8 @@ seconds old. `--json` exposes the same record for automation.
    - edits `[policy.route_flap_dampening]`;
    - changes inbound prefix limits or their action alongside an import-policy
      change;
-   - changes `discard_path_attributes`, `accept_origin_validation_state`, or
-     `next_hop_ownership` for a neighbor whose import policy also changes
+   - changes `discard_path_attributes`, `accept_origin_validation_state`,
+     `next_hop_ownership`, or `allow_own_as` for a neighbor whose import policy also changes
      through its peer group, a named policy or set, or the global chain;
    - changes both policy (definitions, inline rules or chain attachments) and
      export settings (such as `route_server_client`, `remove_private_as`,
@@ -9182,6 +9282,7 @@ quoting it:
 | `link_local_next_hop = true` requires an interface-bound IPv6 link-local neighbor; a `[[dynamic_neighbors]]` peer group must not enable it | `invalid neighbor config` / `invalid dynamic neighbor` |
 | `role` is only valid on eBGP neighbors; `strict_role = true` requires `role` | `invalid neighbor config` |
 | `remove_private_as` must be `"remove"`, `"all"`, or `"replace"` (eBGP only) | `invalid remove_private_as` |
+| `as_override` is only valid on eBGP neighbors without `route_server_client` | `invalid neighbor config` |
 | A non-empty effective `discard_path_attributes` on a neighbor or range requires `route_server_client = true`. Type 0 and protected types 1/2/3/6/7/14/15/17/18/33/35 are rejected even on unused groups | `invalid neighbor config ... discard_path_attributes` / `invalid route server config` |
 | With `honor_blackhole = true`, the effective `discard_path_attributes` on a neighbor or range cannot include Communities (8) | `honor_blackhole conflicts with discard_path_attributes containing Communities (8)` |
 | MRT `output_dir` must not be empty or whitespace-only | `mrt.output_dir must not be empty` |
@@ -9264,5 +9365,7 @@ only the warnings of the file it came from.
 | `link_local_next_hop` | `false` |
 | `role` / `strict_role` | disabled / `false` |
 | `remove_private_as` | disabled (absent) |
+| `allow_own_as` | 0 |
+| `as_override` | `false` |
 | `discard_path_attributes` | empty (disabled) |
 | Policy default action | permit (when no entry matches); a named policy can change it with `default_action` |

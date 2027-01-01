@@ -2540,6 +2540,7 @@ mod rib_park;
 mod rpki_aspa;
 mod rtc_bgpls;
 mod run_loop;
+mod session_options;
 mod shared_group_encode;
 mod shared_group_operator;
 mod state_query;

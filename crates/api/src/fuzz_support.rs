@@ -458,6 +458,7 @@ fn fuzz_peer_info(
         local_address: None,
         local_asn: None,
         local_asn_mode: None,
+        session_options: rustbgpd_transport::SessionOptions::default(),
         state,
         enabled: true,
         admin_down_reason: None,

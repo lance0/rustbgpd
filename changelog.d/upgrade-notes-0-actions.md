@@ -118,8 +118,8 @@
   ```
 - For [rollback](../docs/how-to/deployment.md#rollback), check the saved
   file with the old binary **before stopping**. Reconcile later edits.
-  Remove `local_address`, `local_asn` and `local_asn_mode` from neighbors
-  and peer groups and `rank_by_validation` from `[rpki]` (even `false`).
+  Remove `local_address`, `local_asn`, `local_asn_mode`, `allow_own_as` and
+  `as_override` from neighbors and peer groups and `rank_by_validation` from `[rpki]` (even `false`).
   Omit `protocol` from `[[fib_tables]]` even for 186. Remove `rib_in_post`
   from each BMP collector's `monitor` list. If it was the only view, remove
   that collector or choose a view that 0.90.4 supports. Install the rollback
@@ -743,8 +743,8 @@
   the maximum is 1,000. Follow nonempty tokens even on empty pages.
   Restart on `WALK_INVALIDATED`. Before the first snapshot, expect
   `UNAVAILABLE` for a configured source and `FAILED_PRECONDITION` without one.
-- Preserve `local_address`, `local_asn` and `local_asn_mode` in
-  `NeighborConfig` and `PeerGroupDefinition` when editing existing peers.
+- Preserve `local_address`, `local_asn`, `local_asn_mode`,
+  `allow_own_as` and `as_override` in `NeighborConfig` and `PeerGroupDefinition` when editing existing peers.
 - Regenerate `SighupReloadRecord` clients. Replace `applied_count` and
   `unapplied_count` with `applied_total` and `unapplied_total` (JSON:
   `appliedCount` and `unappliedCount` become `appliedTotal` and `unappliedTotal`).

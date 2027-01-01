@@ -232,6 +232,7 @@ struct BgpAcc {
     address: Option<String>,
     remote_asn: Option<u32>,
     local_asn: Option<u32>,
+    options: super::Options,
     local_address: super::LocalAddress,
     route_reflector_client: Option<bool>,
     cluster_id: Option<String>,
@@ -567,6 +568,9 @@ fn bgp_guidance(words: &[&str]) -> &'static str {
             "rustbgpd has no such setting; min_hold_time set to three times this value has the \
              same effect"
         }
+        ["allow", "local", "as", ..] => {
+            "rustbgpd always limits how often its own AS may appear: set allow_own_as to 1 to 10"
+        }
         ["allow", "as", "sets", ..] => {
             "rustbgpd treats a route with an AS_SET as withdrawn and has no switch to accept it; \
              replace such aggregates with ordinary AS sequences"
@@ -673,6 +677,9 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: us
             Ok(hold) => acc.hold_time = Some(hold),
             Err(_) => skip(model, line, text, GENERIC_GUIDANCE),
         },
+        ["allow", "local", "as", times] if matches!(times.parse(), Ok(0..=10_u8)) => {
+            acc.options.allow_own_as = times.parse().ok();
+        }
         ["keepalive", "time", value] => match value.parse() {
             Ok(keepalive) => acc.keepalive = Some(keepalive),
             Err(_) => skip(model, line, text, GENERIC_GUIDANCE),
@@ -844,6 +851,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
             remote_asn: acc.remote_asn.map(super::RemoteAsn::Number),
             local_asn,
             local_asn_mode: None,
+            options: acc.options,
             local_address: acc.local_address,
             omit_local_address: false,
             route_reflector_client: acc.route_reflector_client,
@@ -878,6 +886,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         remote_asn: acc.remote_asn.map(super::RemoteAsn::Number),
         local_asn,
         local_asn_mode: None,
+        options: acc.options,
         local_address: acc.local_address,
         route_reflector_client: acc.route_reflector_client,
         cluster_id: acc.cluster_id,

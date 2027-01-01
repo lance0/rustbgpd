@@ -241,6 +241,7 @@ async fn a_deleted_neighbor_added_again_has_no_outbound_limit() {
             local_address: None,
             local_asn: None,
             local_asn_mode: None,
+            session_options: rustbgpd_transport::SessionOptions::default(),
             hold_time: None,
             min_hold_time: None,
             send_hold_time: None,

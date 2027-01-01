@@ -1964,6 +1964,34 @@ define_neighbor_and_peer_group_configs! {
                 /// `local_asn`; route-server clients allow only `"replace"`.
             }
         }
+        allow_own_as: Option<u8> {
+            neighbor {
+                /// Accept a received route whose `AS_PATH` holds our own AS, up
+                /// to this many times (0..=10). Overrides any value inherited
+                /// from `peer_group`. Default 0: refuse such a route as a loop.
+                #[schemars(range(max = 10))]
+            }
+            peer_group {
+                /// How often our own AS may appear in a received `AS_PATH`,
+                /// inherited by neighbors (and dynamic neighbors) in this
+                /// group. See neighbor `allow_own_as`.
+                #[schemars(range(max = 10))]
+            }
+        }
+        as_override: Option<bool> {
+            neighbor {
+                /// Put our AS in place of the neighbor's in the `AS_PATH` of
+                /// exported routes, so that a site accepts the routes of
+                /// another site in the same AS. eBGP only, and not with
+                /// `route_server_client`. Overrides any value inherited from
+                /// `peer_group`. Default false.
+            }
+            peer_group {
+                /// Put our AS in place of the neighbor's in the `AS_PATH` of
+                /// exported routes, inherited by neighbors (and dynamic
+                /// neighbors) in this group. See neighbor `as_override`.
+            }
+        }
         local_ipv6_nexthop: Option<String> {
             neighbor {
                 /// Explicit IPv6 next-hop for eBGP advertisements when the TCP session
@@ -2402,6 +2430,8 @@ impl fmt::Debug for Neighbor {
             .field("local_address", &self.local_address)
             .field("local_asn", &self.local_asn)
             .field("local_asn_mode", &self.local_asn_mode)
+            .field("allow_own_as", &self.allow_own_as)
+            .field("as_override", &self.as_override)
             .field("local_ipv6_nexthop", &self.local_ipv6_nexthop)
             .field("route_reflector_client", &self.route_reflector_client)
             .field("orr_vantage", &self.orr_vantage)
@@ -2693,6 +2723,8 @@ impl fmt::Debug for PeerGroupConfig {
             .field("local_address", &self.local_address)
             .field("local_asn", &self.local_asn)
             .field("local_asn_mode", &self.local_asn_mode)
+            .field("allow_own_as", &self.allow_own_as)
+            .field("as_override", &self.as_override)
             .field("local_ipv6_nexthop", &self.local_ipv6_nexthop)
             .field("route_reflector_client", &self.route_reflector_client)
             .field("orr_vantage", &self.orr_vantage)

@@ -9388,6 +9388,8 @@ impl PeerManager {
             local_address: None,
             local_asn: None,
             local_asn_mode: None,
+            allow_own_as: None,
+            as_override: None,
             local_ipv6_nexthop: None,
             route_reflector_client: None,
             orr_vantage: None,
@@ -9911,6 +9913,7 @@ impl PeerManager {
             local_address: resolved.local_address,
             local_asn: resolved.local_asn,
             local_asn_mode: resolved.local_asn_mode,
+            session_options: tc.session_options,
             admin_down: resolved.admin_down,
             restore_admin_enabled: None,
             restore_graceful_shutdown: false,
@@ -10734,6 +10737,7 @@ impl PeerManager {
                 next.local_address = prior.local_address;
                 next.local_asn = prior.local_asn;
                 next.local_asn_mode = prior.local_asn_mode;
+                next.session_options = prior.session_options;
                 next.local_ipv6_nexthop = prior.local_ipv6_nexthop;
                 next.remove_private_as = prior.remove_private_as;
                 next.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);

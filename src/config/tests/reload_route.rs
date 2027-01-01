@@ -650,6 +650,7 @@ fn sequential_export_pairing_checks_raw_edits_even_on_different_peers() {
     for field in [
         "remove_private_as = \"all\"",
         "local_ipv6_nexthop = \"2001:db8::1\"",
+        "as_override = true",
     ] {
         let inherited = policy.replace("hold_time = 90", &format!("hold_time = 90\n{field}"));
         assert!(matches!(
@@ -692,6 +693,7 @@ fn sequential_export_pairing_checks_raw_edits_even_on_different_peers() {
         (|peer| peer.discard_path_attributes = Some([8].into())) as fn(&mut Neighbor),
         |peer| peer.accept_origin_validation_state = Some(true),
         |peer| peer.next_hop_ownership = Some(crate::config::NextHopOwnershipConfig::StrictPeer),
+        |peer| peer.allow_own_as = Some(1),
     ] {
         let conflict = |toml: &str| {
             let mut next = rs(toml);

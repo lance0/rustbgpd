@@ -1582,6 +1582,7 @@ impl PeerManager {
             local_address: managed.configured_local_address,
             local_asn: managed.configured_local_asn,
             local_asn_mode: managed.configured_local_asn_mode,
+            session_options: tc.session_options,
             admin_down: managed.admin_down.clone(),
             restore_admin_enabled: Some(managed.enabled),
             restore_graceful_shutdown: managed.advertise_graceful_shutdown,
