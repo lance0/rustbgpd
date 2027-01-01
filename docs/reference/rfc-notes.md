@@ -1201,7 +1201,7 @@ Interpretation decisions:
     announcement, plus NEXT_HOP for classic IPv4 body NLRI
   - (3,4) Attribute Flags Error — well-known with wrong Optional/Transitive
   - (3,8) Invalid NEXT_HOP Attribute — reserved/multicast/loopback address,
-    for classic IPv4 body NLRI only
+    in NEXT_HOP for classic IPv4 body NLRI or in MP_REACH_NLRI
   - (3,11) Malformed AS_PATH — empty segment, refused before an AS4_PATH is
     merged in
 - Validation is separate from decode (ADR-0012). Withdrawal-only UPDATEs
