@@ -4143,6 +4143,86 @@ impl NeighborChangeSummary {
 }
 
 impl ConfigDiff {
+    /// A sequential reload can replace the .rpol registry, then stop before
+    /// installing the TOML definition an existing chain still names. Check
+    /// raw references, not just changes to chains that resolved both ways.
+    pub(crate) fn existing_catalog_reference(&self, running: &Config) -> Option<String> {
+        // Diff names are sorted. Walk owners once per kind, not once per
+        // addition. Pick a stable name even when owners come from a map.
+        fn conflict<'a>(
+            kind: &str,
+            added: &[String],
+            references: impl Iterator<Item = &'a String>,
+        ) -> Option<String> {
+            if added.is_empty() {
+                return None;
+            }
+            let name = references
+                .filter(|name| added.binary_search(name).is_ok())
+                .min()?;
+            Some(format!(
+                "New {kind} {name:?} is already referenced by the running configuration. \
+                 Resolve the existing reference before adding neighbors."
+            ))
+        }
+
+        let policy = &running.policy;
+        let groups = running
+            .neighbors
+            .all()
+            .filter_map(|n| n.peer_group.as_ref())
+            .chain(
+                running
+                    .dynamic_neighbors
+                    .iter()
+                    .map(|range| &range.peer_group),
+            )
+            .chain(
+                policy
+                    .neighbor_sets
+                    .values()
+                    .flat_map(|set| &set.peer_groups),
+            )
+            .chain(
+                running
+                    .fib_tables
+                    .iter()
+                    .flat_map(|table| &table.allowed_peer_groups),
+            );
+        let definitions = policy
+            .import_chain
+            .iter()
+            .chain(&policy.export_chain)
+            .chain(running.neighbors.all().flat_map(direct_policy_names))
+            .chain(running.peer_groups.values().flat_map(|group| {
+                group
+                    .import_policy_chain
+                    .iter()
+                    .chain(&group.export_policy_chain)
+            }))
+            .chain(policy.conditional_advertisements.values().flat_map(|gate| {
+                std::iter::once(&gate.advertise_policy).chain(&gate.condition_policy)
+            }));
+        let statements = policy
+            .definitions
+            .values()
+            .flat_map(|definition| &definition.statements)
+            .chain(
+                running
+                    .peer_groups
+                    .values()
+                    .flat_map(|group| group.import_policy.iter().chain(&group.export_policy)),
+            );
+        let sets = running
+            .neighbors
+            .all()
+            .flat_map(inline_neighbor_sets)
+            .chain(statements.filter_map(|statement| statement.match_neighbor_set.as_ref()));
+        conflict("peer group", &self.peer_groups.added, groups)
+            .or_else(|| conflict("policy", &self.policy.definitions_added, definitions))
+            .or_else(|| conflict("neighbor set", &self.policy.neighbor_sets_added, sets))
+    }
+
     /// The planner accepts one ordered generation across all owners or pins
     /// the changed keyrings. Only SIGHUP can execute a live generation.
     fn live_tcp_ao_rotation(&self) -> bool {
@@ -6085,9 +6165,8 @@ impl ConfigTransactionSectionClassification {
             && self.restart_required_sections.is_empty()
     }
 
-    /// Both documents have validated references. An unchanged owner cannot
-    /// name a newly added object. Walk from the new peers to reject unrelated
-    /// additions too, including policies hidden by a member override.
+    /// Check that the new neighbors use every addition, taking account of
+    /// member overrides. The manager checks the running owners separately.
     pub(crate) fn new_neighbor_catalog(&self, diff: &ConfigDiff, candidate: &Config) -> bool {
         let policy = &diff.policy;
         if !self.only_mixed_families()

@@ -841,7 +841,10 @@ impl PeerManager {
                     operational_diff.peer_groups.added.iter(),
                 )
         };
-        if private_catalog {
+        let conflict = (private_catalog && !restore)
+            .then(|| operational_diff.existing_catalog_reference(&self.current_config))
+            .flatten();
+        if private_catalog && conflict.is_none() {
             classification.unsupported_sections.clear();
         }
         if writes_file && classification.is_noop() {
@@ -875,6 +878,10 @@ impl PeerManager {
             &classification.unsupported_sections,
             &classification.restart_required_sections,
         ));
+        if let Some(reason) = conflict {
+            human_text.push_str(&reason);
+            human_text.push('\n');
+        }
         human_text.push_str(&crate::config::mixed_transaction_note(
             operational_diff,
             &classification.unsupported_sections,

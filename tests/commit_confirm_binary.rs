@@ -2193,6 +2193,108 @@ fn gnmi_set_refused_by_the_file_or_the_running_config_changes_nothing() {
     assert_eq!(running["global"]["asn"], 65001);
 }
 
+/// Registry sync removes P before the neighbor-set step can install its
+/// replacement. The running group still names P even with no members.
+#[test]
+fn new_neighbor_catalog_cannot_fill_an_existing_chain_after_partial_reload() {
+    for live in [false, true] {
+        let policy = PolicyLab::new(64);
+        let lab = &policy.lab;
+        let rpol = &policy.rpol;
+        std::fs::write(
+            rpol,
+            "policy P { term all { add community 65000:100; accept } }\n",
+        )
+        .unwrap();
+        let base = base_toml(
+            lab.journal_path.parent().unwrap(),
+            r#"
+import_policy_chain = ["P"]
+[[dynamic_neighbors]]
+prefix = "127.9.4.0/24"
+peer_group = "ix-members"
+remote_asn = 64601
+[[neighbors]]
+address = "192.0.2.99"
+remote_asn = 64999
+"#,
+        )
+        .replace(
+            "listen_port = 0",
+            "listen_port = 0\nlisten_addresses = [\"127.0.0.1\"]\nebgp_requires_policy = false",
+        );
+        let base = format!("config_epoch = 1\n{base}");
+        let old = format!("{base}\n[policy]\nrpol_files = [{rpol:?}]\n");
+        std::fs::write(&lab.config_path, old).unwrap();
+        let daemon = if live {
+            policy.start()
+        } else {
+            lab.spawn("daemon.stderr.log")
+        };
+        let catalog = r#"
+[policy.neighbor_sets.extra]
+remote_asns = [64601]
+[policy.definitions.P]
+default_action = "permit"
+[[policy.definitions.P.statements]]
+action = "permit"
+match_neighbor_set = "extra"
+set_community_add = ["65000:200"]
+"#;
+        // The listener change selects the sequential reload path.
+        let file = format!("{base}ttl_security = true\n{catalog}");
+        std::fs::write(&lab.config_path, &file).unwrap();
+        let reload = lab.reload(&daemon);
+        assert_eq!(reload["outcome"], "known_partial", "{reload}");
+        assert_eq!(reload["failure_bucket"], "neighbor_set.add", "{reload}");
+        let before = lab.effective();
+        assert_eq!(
+            before["peer_groups"]["ix-members"]["import_policy_chain"][0],
+            "P"
+        );
+        assert!(before["policy"]["definitions"]["P"].is_null());
+        assert_eq!(before["policy"]["rpol_files"], serde_json::json!([]));
+
+        let candidate = format!(
+            "{base}{catalog}\n[[neighbors]]\naddress = \"127.9.5.64\"\nremote_asn = 65011\nimport_policy_chain = [\"P\"]\n"
+        );
+        std::fs::write(&lab.candidate_path, candidate).unwrap();
+        let path = lab.candidate_path.to_str().unwrap();
+        let plan = rbgp(&lab.grpc_addr, &["--json", "config", "plan", path]);
+        let reply: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+        let token = reply["runtime_snapshot_token"].as_str().unwrap();
+        let apply = rbgp(
+            &lab.grpc_addr,
+            &[
+                "--json",
+                "config",
+                "apply",
+                path,
+                "--expected-runtime-snapshot-token",
+                token,
+            ],
+        );
+        for output in [plan, apply] {
+            assert_eq!(output.status.code(), Some(3), "live={live}: {output:?}");
+            let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(reply["status"], "rejected");
+            assert!(
+                reply["human_text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("policy \"P\" is already referenced"),
+                "{reply}"
+            );
+        }
+        assert_eq!(lab.effective(), before);
+        assert_eq!(std::fs::read_to_string(&lab.config_path).unwrap(), file);
+        if live {
+            let rib = rbgp_json(&lab.grpc_addr, &["--json", "rib"]);
+            assert!(rib.to_string().contains("65000:100"), "{rib}");
+        }
+    }
+}
+
 /// A reload that applied only in part leaves its other edits in the accepted
 /// file. A Set and a cancel keep them there, and none starts to run.
 #[test]

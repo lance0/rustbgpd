@@ -3126,13 +3126,16 @@ async fn apply_config_transaction_locked_with_preloaded(
         }
         RuntimeConfigTransactionStatus::Rejected => {
             let mut response = rejected_response(plan.runtime_snapshot_token);
-            if typed_plan
+            if crate::config::neighbor_catalog_sections(
+                &plan.supported_sections,
+                TRANSACTION_NEIGHBOR_ADD_SECTION,
+            ) || (typed_plan
                 && crate::config::neighbor_catalog_sections(
                     &plan.supported_sections,
                     TRANSACTION_NEIGHBOR_DELETE_SECTION,
-                )
+                ))
             {
-                // A history entry has no candidate file to pass to Plan.
+                // Explain an existing owner on add and the two-step inverse on rollback.
                 response.human_text = plan.human_text;
             }
             return Ok((response, SessionReport::default()));
