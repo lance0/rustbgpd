@@ -84,7 +84,7 @@ The table shows the longest wait for an unrelated IPv4 update, taking the higher
 | 200,000 | 152 ms | 144 ms | 826 ms |
 | 500,000 | 441 ms | 432 ms | 2,805 ms |
 
-With 200,000 labeled unicast routes, the longest wait when the fourth client joined was 228 ms for IPv4 and 248 ms for IPv6.
+Before labeled unicast joins used pages, the longest wait when the fourth client joined with 200,000 routes was 228 ms for IPv4 and 248 ms for IPv6. Those numbers do not measure the paged path.
 
 Replay your busiest day, including a reload and a large peer reconnect. Check both the service's memory group (cgroup), which includes TCP buffers, and the process's resident memory (RSS), which can include shared pages charged elsewhere. Use this planning rule, not a guarantee:
 

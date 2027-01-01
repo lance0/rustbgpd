@@ -219,6 +219,10 @@ resolved.
     families continue to be served inside the hold.
     An EVPN family owned by an update group, and a receiver in a private
     handoff, keep the recovery path and its complete feed.
+  - A fresh client gets a [large labeled-unicast table](rib-lifecycle.md#session-comes-up)
+    in pages, even with RT-Constrain. Labeled Add-Path send, outbound
+    prefix limits at registration and recovery with prior state can
+    still hold up other clients for the whole table.
   - Labeled-unicast whole-family sends, fixed in v0.84.0:
     IPv4 and IPv6 labeled unicast owed whole are sent as EVPN is, from one
     shared list per address family, at most 1,024 prefixes per step, each
@@ -245,7 +249,8 @@ resolved.
     membership changes, rustbgpd compares and sends only VPN and EVPN routes
     (using a membership-delta walk for a VPN group member); only a receiver
     that is behind, waiting for a restart to finish, or still receiving a table
-    in pages is resynced as a whole peer. The evidence is
+    in pages may need a whole-peer resync. A labeled first table alone
+    does not require one. The evidence is
     work counts and wire content in unit-level tests; no timed run has
     been made.
   - FlowSpec recovery now uses [charged cursor steps](rib-lifecycle.md#receiver-falls-behind)

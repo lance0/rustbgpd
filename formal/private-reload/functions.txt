@@ -1,4 +1,4 @@
-reviewed: 757858c8ff1d7aca
+reviewed: cd84ed163d3db9f5
 crates/rib/src/manager/distribution/mod.rs RibManager::replace_peer_export_policy 893ea8cb832ca37d
 crates/rib/src/manager/distribution/mod.rs RibManager::apply_export_policy_replacements_synchronously_inner 208607bf7028d2c5
 crates/rib/src/manager/distribution/mod.rs RibManager::distribute_changes_with_readiness d290fe09eafdd775
@@ -17,7 +17,7 @@ crates/rib/src/manager/outbound_owing.rs RibManager::start_private_reload 2622d0
 crates/rib/src/manager/outbound_owing.rs RibManager::restart_first_table 80058dae0d3c3828
 crates/rib/src/manager/outbound_owing.rs RibManager::rewind_first_table 85926cee2f16be49
 crates/rib/src/manager/outbound_owing.rs RibManager::owe_whole_family 37c516ca8f386d8d
-crates/rib/src/manager/outbound_owing.rs RibManager::owing_resync_covered bddf2fba1d36b208
+crates/rib/src/manager/outbound_owing.rs RibManager::owing_resync_covered 4808d9a5f78ba97b
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_gate 242bfb27afd92f6a
 crates/rib/src/manager/outbound_owing.rs RibManager::log_owed_rows 689883ce0e17f568
 crates/rib/src/manager/outbound_owing.rs OwedRows::touch 0d48d32ef9c83ee2
@@ -33,7 +33,7 @@ crates/rib/src/manager/outbound_owing.rs RibManager::owed_family_drainable b81bc
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_peer_step e195baecca744abc
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_drain_step 5bd3a76bb95b5460
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_keyed_step b69edf655beddbf6
-crates/rib/src/manager/outbound_owing.rs RibManager::owing_cursor_step 920062173fb15a7c
+crates/rib/src/manager/outbound_owing.rs RibManager::owing_cursor_step 7d228d87456a1d36
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_family_settled 551c51d5d0b962c7
 crates/rib/src/manager/outbound_owing.rs RibManager::owes_before_marker 77b3d02be1927f7e
 crates/rib/src/manager/outbound_owing.rs RibManager::check_owed_absorption 9d28915f6544823c
@@ -45,7 +45,7 @@ crates/rib/src/manager/eor_hold.rs RibManager::settle_free_eor 05dcc6ff19747c04
 crates/rib/src/manager/eor_hold.rs RibManager::eor_retry_precedes_data 4fefe585efd4f9cb
 crates/rib/src/manager/initial_member_replay.rs RibManager::owes_first_table 653c928973371598
 crates/rib/src/manager/update_groups.rs RibManager::resync_pending d228decd9fed463e
-crates/rib/src/manager/update_groups/membership.rs RibManager::recompute_update_group_inner e743b211e390859d
+crates/rib/src/manager/update_groups/membership.rs RibManager::recompute_update_group_inner 0e14c192a969ee2d
 crates/rib/src/manager/route_refresh.rs RibManager::send_route_refresh_response_with_readiness 15d4070fe8e6b01a
 crates/rib/src/manager/mod.rs RibManager::outbound_convergence 0ad703a51d8f9f1d
 crates/rib/src/manager/queries.rs RibManager::outbound_resync_state 355f8c9806f43fce

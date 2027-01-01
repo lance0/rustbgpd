@@ -1261,3 +1261,197 @@ fn labeled_marker_under_churn() {
 
 mod hold_states;
 mod presize;
+
+/// Join with a converged table, not a selection release or a simulated debt.
+fn joining(m: &mut RibManager, families: &[(Afi, Safi)], slots: usize) -> Receiver {
+    let peer = receiver(0);
+    let rx = up(m, peer, 0, slots, families, 0);
+    assert!(m.owes(peer, L4), "synchronous labeled initial table");
+    Receiver {
+        peer,
+        rx,
+        wire: Wire::default(),
+    }
+}
+
+#[test]
+fn labeled_join_work_is_one_bucket_page() {
+    use crate::loc_rib::{REGISTRATION_PAGE_SIZE, REGISTRATION_VISITS};
+    let sizes = if std::env::var_os("VPN_WORK_FULL").is_some() {
+        [50_000, 500_000]
+    } else {
+        [4_000, 16_000]
+    };
+    for rows in sizes {
+        let mut m = manager(4 * CHUNK_ROWS);
+        m.initial_member_replays.min_routes = Some(1);
+        for i in 0..rows {
+            m.loc_rib
+                .insert_labeled(route_from(SOURCE, L4, i, 100, 200));
+        }
+        REGISTRATION_VISITS.set((0, 0));
+        let mut client = joining(&mut m, &[L4], 2);
+        assert_eq!(REGISTRATION_VISITS.get().0, 0);
+        assert!(m.owing_peer_step(client.peer));
+        client.write();
+        let visits = REGISTRATION_VISITS.get().0;
+        eprintln!("labeled rows={rows} first step buckets={visits}");
+        assert_eq!(visits, REGISTRATION_PAGE_SIZE);
+        assert!((1..=CHUNK_ROWS).contains(&client.wire.table.len()));
+        assert_eq!(client.wire.markers, [0, 0]);
+        assert_eq!(client.wire.uncharged + client.wire.latched, 0);
+    }
+}
+
+#[test]
+fn labeled_join_keeps_changes_behind_a_blocked_page_and_refresh_follows_eor() {
+    let prior = crate::loc_rib::TEST_PAGE_ROWS.replace(32);
+    let mut m = manager(CREDIT);
+    m.initial_member_replays.min_routes = Some(1);
+    sources_up(&mut m);
+    let mut rows = all(48);
+    received(&mut m, &rows, &[]);
+    let mut client = joining(&mut m, &[L4], 1);
+    let peer = client.peer;
+    assert!(m.owing_peer_step(peer));
+    assert_eq!(client.rx.capacity(), 0);
+    assert!(!m.owing_peer_step(peer));
+    let (reply, mut result) = oneshot::channel();
+    m.handle_update(RibUpdate::QueryLabeledRoutesPage {
+        scope: RouteQueryScope::Advertised { peer },
+        filter: None,
+        after: None,
+        expected_version: None,
+        page_size: 100,
+        reply,
+    });
+    let admitted = result.try_recv().unwrap().unwrap().routes;
+    assert_eq!(admitted.len(), STEP);
+    let index = |row: &LabeledRibRoute| {
+        rows.iter()
+            .find(|(i, _)| prefix(L4, *i) == row.nlri.prefix)
+            .unwrap()
+            .0
+    };
+    let (changed, gone) = (index(&admitted[0]), index(&admitted[1]));
+    received(&mut m, &[(changed, 222)], &[gone]);
+    rows[changed as usize].1 = 222;
+    rows.remove(gone as usize);
+    m.handle_update(RibUpdate::RouteRefreshRequest {
+        peer,
+        session_id: 0,
+        afi: L4.0,
+        safi: L4.1,
+        queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    client.write();
+    assert_eq!(
+        client.wire.table,
+        admitted.iter().map(|row| entry(row, 0)).collect()
+    );
+    assert_eq!(client.wire.markers, [0, 0]);
+    for _ in 0..64 {
+        tick(&mut m, std::slice::from_mut(&mut client));
+        if client.wire.markers[0] == 1 {
+            break;
+        }
+    }
+    assert_eq!(client.wire.table, table(&rows));
+    assert_eq!(client.wire.count(changed), (2, 0));
+    assert_eq!(client.wire.count(gone), (1, 1));
+    drain(&mut m, std::slice::from_mut(&mut client));
+    assert_eq!(
+        client.wire.sent,
+        [Sent::Rows, Sent::Eor, Sent::Answer(rows.len())]
+    );
+    assert_eq!(client.wire.rows_after_marker, [0, 0]);
+    assert_eq!(client.wire.table, table(&rows));
+    assert_paced_fallbacks(&m.metrics, &[]);
+    crate::loc_rib::TEST_PAGE_ROWS.set(prior);
+}
+
+#[test]
+fn labeled_join_preserves_add_path_and_limit_fallbacks() {
+    let prior = crate::loc_rib::TEST_PAGE_ROWS.replace(2);
+    for paths in [0, 2] {
+        let mut m = manager(CREDIT);
+        m.initial_member_replays.min_routes = Some(1);
+        sources_up(&mut m);
+        let peer = receiver(0);
+        if paths == 0 {
+            install_limit(&mut m, peer);
+        }
+        received(&mut m, &all(4), &[]);
+        send(
+            &mut m,
+            SECOND,
+            (0..4)
+                .map(|i| route_from(SECOND, L4, i, 300, 100))
+                .collect(),
+            vec![],
+        );
+        let mut rx = up(&mut m, peer, 0, 16, &[V4, L4], paths);
+        let mut wire = Wire::default();
+        wire.write(&mut rx);
+        let expected = if paths == 0 {
+            table(&all(4))
+        } else {
+            (0..4)
+                .flat_map(|i| {
+                    [
+                        entry(&route_from(SOURCE, L4, i, 100, 200), 1),
+                        entry(&route_from(SECOND, L4, i, 300, 100), 2),
+                    ]
+                })
+                .collect()
+        };
+        assert_eq!(wire.table, expected);
+        assert_eq!(wire.markers, [1, 0]);
+        assert_paced_fallbacks(&m.metrics, &[("initial_replay", "ineligible_shape", 1.0)]);
+    }
+    crate::loc_rib::TEST_PAGE_ROWS.set(prior);
+}
+
+fn install_limit(m: &mut RibManager, peer: PeerId) {
+    use super::outbound_prefix_limits::{apply, limit_config, prepare};
+    prepare(m, 1, limit_config(&[(peer, Some(2), None)], &[])).unwrap();
+    apply(m, 1, true).unwrap();
+}
+
+/// A refresh in the middle of a first table waits for its End-of-RIB also
+/// when the writer has room, and a resync ends the pages.
+#[test]
+fn labeled_first_pages_meet_a_refresh_with_room_and_a_resync() {
+    let prior = crate::loc_rib::TEST_PAGE_ROWS.replace(32);
+    for resync in [false, true] {
+        let mut m = manager(CREDIT);
+        m.initial_member_replays.min_routes = Some(1);
+        sources_up(&mut m);
+        received(&mut m, &all(48), &[]);
+        let mut client = joining(&mut m, &[L4], 16);
+        let peer = client.peer;
+        assert!(m.owing_peer_step(peer));
+        client.write();
+        if resync {
+            m.mark_outbound_dirty(peer);
+            drain_resync_ticks(&mut m);
+            assert!(!m.private_discovery_open(peer));
+        } else {
+            m.handle_update(RibUpdate::RouteRefreshRequest {
+                peer,
+                session_id: 0,
+                afi: L4.0,
+                safi: L4.1,
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+        }
+        drain(&mut m, std::slice::from_mut(&mut client));
+        assert_eq!(client.wire.table, table(&all(48)));
+        assert_eq!(client.wire.markers, [1, 0]);
+        assert_eq!(client.wire.rows_after_marker, [0, 0]);
+        if !resync {
+            assert_eq!(client.wire.sent, [Sent::Rows, Sent::Eor, Sent::Answer(48)]);
+        }
+    }
+    crate::loc_rib::TEST_PAGE_ROWS.set(prior);
+}

@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::SystemTime;
 
-use rustbgpd_wire::{Afi, AsPath, EvpnRouteKey, Prefix};
+use rustbgpd_wire::{Afi, AsPath, EvpnRouteKey, Prefix, Safi};
 #[cfg(test)]
 use rustbgpd_wire::{Origin, PathAttribute};
 // FxHash (rustc-hash) on the route-bearing maps — see `adj_rib_in` for the
@@ -103,9 +103,26 @@ struct RegistrationScans {
     cohorts: BTreeMap<u32, RegistrationScan>,
     // The first tables and policy reloads of private clients.
     first_tables: BTreeMap<PeerId, FirstTable>,
-    // Private VPNv4, VPNv6 and EVPN use distinct AFIs. The shared owed
-    // logs carry changes while each family reads its initial buckets.
-    vpn_tables: BTreeMap<(PeerId, u16), RegistrationScan>,
+    // Each private AFI/SAFI subscribes to its own owed log before discovery.
+    vpn_tables: BTreeMap<(PeerId, u16, u8), RegistrationScan>,
+}
+
+impl RegistrationScans {
+    // Both AFIs of a SAFI share one map. Even replacing a winner can split it.
+    fn rewind_private<K: Copy + std::hash::Hash, V>(
+        &mut self,
+        safi: Safi,
+        routes: &ShardedMap<K, V>,
+        key: K,
+    ) {
+        if !self.vpn_tables.is_empty() && routes.insert_may_move_own_shard(&key) {
+            for (&(_, _, family), scan) in &mut self.vpn_tables {
+                if family == safi as u8 {
+                    scan.rewind_before_insert(routes, key);
+                }
+            }
+        }
+    }
 }
 
 /// The first table of a private client, or its whole table again after an
@@ -259,10 +276,10 @@ impl RegistrationScan {
     }
 
     /// Read without advancing: a refused envelope retries the same page.
-    fn buckets(
+    fn buckets<K, V>(
         &self,
-        routes: &RouteIndex,
-        mut take: impl FnMut(u32) -> bool,
+        routes: &ShardedMap<K, V>,
+        mut take: impl FnMut(&K, &V) -> bool,
     ) -> Option<(usize, usize)> {
         let (mut shard, mut bucket) = (self.shard, self.bucket);
         let shards = routes.shards();
@@ -276,8 +293,8 @@ impl RegistrationScan {
                 shard += 1;
                 bucket = 0;
             }
-            if let Some(&(_, slot)) = entry
-                && !take(slot)
+            if let Some((key, value)) = entry
+                && !take(key, value)
             {
                 break;
             }
@@ -1423,13 +1440,23 @@ impl LocRib {
         }
     }
 
-    pub(crate) fn vpn_scan_rewinds(&self, peer: PeerId, afi: Afi) -> Option<u16> {
+    pub(crate) fn vpn_scan_rewinds(&self, peer: PeerId, (afi, safi): (Afi, Safi)) -> Option<u16> {
         let scans = self.registration_scans.as_ref()?;
-        Some(scans.vpn_tables.get(&(peer, afi as u16))?.rewinds)
+        Some(
+            scans
+                .vpn_tables
+                .get(&(peer, afi as u16, safi as u8))?
+                .rewinds,
+        )
     }
 
-    pub(crate) fn set_vpn_scan(&mut self, peer: PeerId, afi: Afi, next: Option<(usize, usize)>) {
-        let key = (peer, afi as u16);
+    pub(crate) fn set_vpn_scan(
+        &mut self,
+        peer: PeerId,
+        (afi, safi): (Afi, Safi),
+        next: Option<(usize, usize)>,
+    ) {
+        let key = (peer, afi as u16, safi as u8);
         if let Some(position) = next {
             let scans = self.registration_scans.get_or_insert_with(Box::default);
             let scan = scans.vpn_tables.entry(key).or_default();
@@ -1440,31 +1467,47 @@ impl LocRib {
         }
     }
 
+    /// Read the table for `peer` from the start again. Counts as a rewind,
+    /// unless no page was read yet.
+    pub(crate) fn restart_vpn_scan(&mut self, peer: PeerId, (afi, safi): (Afi, Safi)) {
+        let scans = self.registration_scans.get_or_insert_with(Box::default);
+        let scan = scans
+            .vpn_tables
+            .entry((peer, afi as u16, safi as u8))
+            .or_default();
+        if (scan.shard, scan.bucket) != (0, 0) {
+            scan.rewinds = scan.rewinds.saturating_add(1);
+            (scan.shard, scan.bucket) = (0, 0);
+        }
+    }
+
     pub(crate) fn vpn_scan_page(
         &self,
         peer: PeerId,
-        afi: Afi,
+        (afi, safi): (Afi, Safi),
         mut take_l3: impl FnMut(rustbgpd_wire::VpnRouteKey) -> bool,
         mut take_evpn: impl FnMut(EvpnRouteKey) -> bool,
+        mut take_labeled: impl FnMut(Prefix) -> bool,
     ) -> Option<(usize, usize)> {
-        let scan = &self.registration_scans.as_ref()?.vpn_tables[&(peer, afi as u16)];
-        if afi == Afi::L2Vpn {
-            scan.buckets(&self.evpn_routes, |slot| {
+        let scan = &self.registration_scans.as_ref()?.vpn_tables[&(peer, afi as u16, safi as u8)];
+        match safi {
+            Safi::LabeledUnicast => scan.buckets(&self.labeled_routes, |&key, _| take_labeled(key)),
+            Safi::Evpn => scan.buckets(&self.evpn_routes, |_, &slot| {
                 take_evpn(
                     self.evpn_bodies
                         .get(slot)
                         .expect("route index names a live slot")
                         .key(),
                 )
-            })
-        } else {
-            scan.buckets(&self.vpn_routes, |slot| {
+            }),
+            Safi::MplsVpn => scan.buckets(&self.vpn_routes, |_, &slot| {
                 let (route, _) = self
                     .vpn_bodies
                     .get(slot)
                     .expect("route index names a live slot");
                 take_l3(route.nlri.key())
-            })
+            }),
+            _ => unreachable!("no private bucket scan for this family"),
         }
     }
 
@@ -2018,19 +2061,8 @@ impl LocRib {
                     if matches!(key, EvpnRouteKey::Es { .. }) {
                         self.evpn_es_keys.insert(key);
                     }
-                    // Asked once: an insert that moves nothing costs the same
-                    // however many tables are being read.
-                    if let Some(scans) = &mut self.registration_scans
-                        && !scans.vpn_tables.is_empty()
-                        && self
-                            .evpn_routes
-                            .insert_may_move_own_shard(&Fingerprint::of(&key))
-                    {
-                        for (&(_, afi), scan) in &mut scans.vpn_tables {
-                            if afi == Afi::L2Vpn as u16 {
-                                scan.rewind_before_insert(&self.evpn_routes, Fingerprint::of(&key));
-                            }
-                        }
+                    if let Some(scans) = &mut self.registration_scans {
+                        scans.rewind_private(Safi::Evpn, &self.evpn_routes, Fingerprint::of(&key));
                     }
                     self.evpn_routes
                         .insert_route(&mut self.evpn_bodies, &key, new_best, |_| ());
@@ -2224,20 +2256,8 @@ impl LocRib {
 
     /// The one VPN insert path, keeping the VPN-IPv6 count in step.
     fn store_vpn(&mut self, key: rustbgpd_wire::VpnRouteKey, route: VpnRibRoute) {
-        // Asked once: an insert that moves nothing costs the same however many
-        // tables are being read.
-        if let Some(scans) = &mut self.registration_scans
-            && !scans.vpn_tables.is_empty()
-            && self
-                .vpn_routes
-                .insert_may_move_own_shard(&Fingerprint::of(&key))
-        {
-            // Both AFIs share the map, so either can move the other's keys.
-            for (&(_, afi), scan) in &mut scans.vpn_tables {
-                if afi != Afi::L2Vpn as u16 {
-                    scan.rewind_before_insert(&self.vpn_routes, Fingerprint::of(&key));
-                }
-            }
+        if let Some(scans) = &mut self.registration_scans {
+            scans.rewind_private(Safi::MplsVpn, &self.vpn_routes, Fingerprint::of(&key));
         }
         let v6 = matches!(key.prefix, rustbgpd_wire::VpnPrefix::V6 { .. });
         let added = self
@@ -2366,9 +2386,7 @@ impl LocRib {
                         || old.attributes != new_best.attributes
                 });
                 if changed {
-                    let v6 = matches!(key, Prefix::V6(_));
-                    let added = self.labeled_routes.insert(key, new_best.clone()).is_none();
-                    track(&mut self.second_family.labeled, v6, added, false);
+                    self.store_labeled(key, new_best.clone());
                 }
                 changed
             }
@@ -2391,13 +2409,19 @@ impl LocRib {
         else {
             return false;
         };
-        self.labeled_routes.insert(key, winner.clone());
+        self.store_labeled(key, winner.clone());
         true
     }
 
     /// Insert or replace the selected labeled route for a key.
     pub fn insert_labeled(&mut self, route: LabeledRibRoute) {
-        let key = route.nlri.key();
+        self.store_labeled(route.nlri.key(), route);
+    }
+
+    fn store_labeled(&mut self, key: Prefix, route: LabeledRibRoute) {
+        if let Some(scans) = &mut self.registration_scans {
+            scans.rewind_private(Safi::LabeledUnicast, &self.labeled_routes, key);
+        }
         let v6 = matches!(key, Prefix::V6(_));
         let added = self.labeled_routes.insert(key, route).is_none();
         track(&mut self.second_family.labeled, v6, added, false);

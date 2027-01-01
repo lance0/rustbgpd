@@ -100,6 +100,10 @@ are relative to `crates/rib/src/manager/` unless they start with `crates/`.
 | `Plain`, `Operator`, `Release` | `selection_deferral.rs::finish_selection_marker_peer` settles the marker before `finish_selection_refresh`. `distribution/mod.rs::owe_operator_refresh` marks an operator command owed only for families not behind the peer's ORF gate; it leaves an RTC membership wait untouched and does not reopen an unrequested ORF family. See `tests/selection_deferral_orf_edges.rs::withheld_orf_family_refreshed_under_selection_keeps_its_refresh_markers` and `tests/refresh.rs::an_operator_refresh_respects_the_outbound_filter`. |
 | `Queue`, `Read` | `route_refresh.rs` stages explicit withdrawals against the real advertised view. `eor_hold.rs` retains refused markers. `crates/transport/src/session/outbound.rs::send_route_update_slice` orders frames. The receiving table is an independent observer. |
 
+A client without a group whose VPN table is still owed whole, beside a
+labeled one, is outside the model: `mod.rs::set_rt_membership` starts its own
+scan over and sends nothing itself. Its End-of-RIB waits for that scan.
+
 For a paged first table, the private RT-Constrain table goes first.
 Before the VPN turn, `Membership` changes the wanted view but the writer
 has admitted no VPN keys. The VPN turn reads the current view. The model's

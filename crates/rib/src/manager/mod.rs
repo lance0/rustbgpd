@@ -7946,9 +7946,7 @@ impl RibManager {
             }
             #[cfg(feature = "history-pages")]
             RibUpdate::HistoryVpnScanPending { peer, reply } => {
-                let pending = [Afi::Ipv4, Afi::Ipv6, Afi::L2Vpn]
-                    .into_iter()
-                    .any(|afi| self.loc_rib.vpn_scan_rewinds(peer, afi).is_some());
+                let pending = self.private_discovery_open(peer);
                 let _ = reply.send(pending);
             }
             #[cfg(feature = "bench-internals")]
@@ -9805,16 +9803,21 @@ impl RibManager {
             self.distribute_scoped_resync([peer], HashMap::new(), false);
             return;
         } else if restages_vpn {
-            let mut keys: HashSet<rustbgpd_wire::VpnRouteKey> = HashSet::new();
-            let sent = self.adj_ribs_out.get(&peer);
-            keys.extend(
-                (self.loc_rib.iter_vpn())
-                    .chain(sent.into_iter().flat_map(AdjRibOut::iter_vpn))
-                    .inspect(|_| checkpoint())
-                    .map(|route| route.nlri.key()),
-            );
-            self.distribute_vpn_changes(&keys, &keys, Some(&HashSet::from([peer])));
-            retire_hash_set(&mut keys, &mut checkpoint);
+            // A concurrent labeled join can keep VPN discovery live here.
+            let families = self.restart_vpn_scans(peer);
+            if !families.is_empty() {
+                let mut keys: HashSet<rustbgpd_wire::VpnRouteKey> = HashSet::new();
+                let sent = self.adj_ribs_out.get(&peer);
+                keys.extend(
+                    (self.loc_rib.iter_vpn())
+                        .chain(sent.into_iter().flat_map(AdjRibOut::iter_vpn))
+                        .inspect(|_| checkpoint())
+                        .map(|route| route.nlri.key())
+                        .filter(|key| families.contains(&outbound_owing::OwedFamily::vpn_of(key))),
+                );
+                self.distribute_vpn_changes(&keys, &keys, Some(&HashSet::from([peer])));
+                retire_hash_set(&mut keys, &mut checkpoint);
+            }
         }
         // Negotiated RTC excludes EVPN group ownership even when UC/VPN
         // remain grouped, so the VPN delta walk does not cover EVPN:
