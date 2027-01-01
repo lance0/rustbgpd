@@ -327,7 +327,7 @@ impl RpkiServiceTrait for RpkiService {
             let version = table.version();
             let token = token?;
             if token.as_ref().is_some_and(|token| token.version != version) {
-                return Err(Status::aborted(
+                return Err(crate::injection_service::walk_invalidated(
                     "VRP table changed during pagination; restart with an empty page_token",
                 ));
             }
@@ -1395,6 +1395,14 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), Code::Aborted);
+        assert!(
+            !error.details().is_empty(),
+            "ABORTED from a paged listing has no google.rpc.ErrorInfo: {error:?}"
+        );
+        assert_eq!(
+            crate::injection_service::error_info_reason(&error, Code::Aborted),
+            "WALK_INVALIDATED"
+        );
         assert!(
             error
                 .message()
