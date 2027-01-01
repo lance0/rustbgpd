@@ -54,7 +54,7 @@ looking-glass = "observer"
 # RPKI — annotate every route with validation state
 [rpki]
 [[rpki.cache_servers]]
-address = "127.0.0.1:3323"
+address = "127.0.0.1:3323"       # IP:port or host:port
 
 # MRT periodic dumps for offline analysis and archival
 # Compatible with bgpdump, BGPKIT parser, RouteViews/RIPE RIS tooling

@@ -3163,38 +3163,37 @@ fn rpki_vrp_table_check(configured_caches: &[String], metrics: Option<&str>) -> 
     };
     let count = crate::commands::control::rpki_vrp_count_sum(metrics);
     let readiness = crate::commands::control::rpki_cache_end_of_data_readiness(metrics);
-    let configured = configured_caches
-        .iter()
-        .map(|cache| cache.parse::<std::net::SocketAddr>())
-        .collect::<Result<Vec<_>, _>>();
-    let (status, detail) = match (count, readiness, configured) {
-        (None, _, _) => (
+    let (status, detail) = match (count, readiness) {
+        (None, _) => (
             CheckStatus::Warn,
             "RPKI caches are configured but bgp_rpki_vrps is absent or malformed; \
              inspect /metrics and RTR synchronization"
                 .to_string(),
         ),
-        (_, None, _) => (
+        (_, None) => (
             CheckStatus::Warn,
             "RPKI caches are configured but bgp_rpki_cache_end_of_data_ready is malformed; \
              inspect /metrics and RTR synchronization"
                 .to_string(),
         ),
-        (_, _, Err(_)) => (
-            CheckStatus::Warn,
-            "A configured RPKI cache address is invalid; expected IP:port or [IPv6]:port"
-                .to_string(),
-        ),
-        (Some(count), Some(readiness), Ok(configured)) => {
+        (Some(count), Some(readiness)) => {
+            let configured = configured_caches
+                .iter()
+                .map(|cache| {
+                    let key = crate::commands::control::rpki_cache_label_key(cache)
+                        .unwrap_or_else(|| cache.clone());
+                    (cache.as_str(), key)
+                })
+                .collect::<Vec<_>>();
             let not_ready = configured
                 .iter()
-                .filter(|cache| readiness.get(cache) == Some(&false))
-                .map(ToString::to_string)
+                .filter(|(_, key)| readiness.get(key) == Some(&false))
+                .map(|(cache, _)| (*cache).to_string())
                 .collect::<Vec<_>>();
             let missing = configured
                 .iter()
-                .filter(|cache| !readiness.contains_key(cache))
-                .map(ToString::to_string)
+                .filter(|(_, key)| !readiness.contains_key(key))
+                .map(|(cache, _)| (*cache).to_string())
                 .collect::<Vec<_>>();
             if count > 0 && not_ready.is_empty() && missing.is_empty() {
                 (
@@ -3245,11 +3244,13 @@ fn rpki_cache_session_checks(
         .iter()
         .map(|configured| {
             let row = inventory.as_ref().ok().and_then(|inventory| {
-                let addr = configured.parse::<std::net::SocketAddr>().ok()?;
                 inventory
                     .caches
                     .iter()
-                    .find(|row| row.address.parse::<std::net::SocketAddr>() == Ok(addr))
+                    .find(|row| {
+                        let key = crate::commands::control::rpki_cache_label_key;
+                        key(configured).is_some_and(|cache| key(&row.address) == Some(cache))
+                    })
             });
             let (status, detail) = match (inventory, row) {
                 (Err(error), _) => (
@@ -3282,22 +3283,37 @@ fn rpki_cache_session_checks(
                         CheckStatus::Ok,
                         "RTR session established; no End of Data accepted yet".to_string(),
                     ),
-                    (false, Some(accepted)) => (
-                        CheckStatus::Warn,
-                        format!(
-                            "RTR session down; the contribution accepted {}s ago is retained and \
-                             still used for validation until a reconnect replaces or flushes it \
-                             or the effective expire (bgp_rpki_cache_effective_expire_seconds \
-                             in rbgp metrics) passes; run rbgp rpki caches",
-                            accepted.age_seconds
-                        ),
-                    ),
-                    (false, None) => (
-                        CheckStatus::Warn,
-                        "RTR session down and no contribution is retained (flushed, expired, or \
-                         never synchronized); run rbgp rpki caches"
-                            .to_string(),
-                    ),
+                    (false, Some(accepted)) => {
+                        let last_error = row
+                            .last_error
+                            .as_deref()
+                            .map(|error| format!("; last error: {error}"))
+                            .unwrap_or_default();
+                        (
+                            CheckStatus::Warn,
+                            format!(
+                                "RTR session down; the contribution accepted {}s ago is retained and \
+                                 still used for validation until a reconnect replaces or flushes it \
+                                 or the effective expire (bgp_rpki_cache_effective_expire_seconds \
+                                 in rbgp metrics) passes{last_error}; run rbgp rpki caches",
+                                accepted.age_seconds
+                            ),
+                        )
+                    }
+                    (false, None) => {
+                        let last_error = row
+                            .last_error
+                            .as_deref()
+                            .map(|error| format!("; last error: {error}"))
+                            .unwrap_or_default();
+                        (
+                            CheckStatus::Warn,
+                            format!(
+                                "RTR session down and no contribution is retained (flushed, expired, or \
+                                 never synchronized){last_error}; run rbgp rpki caches"
+                            ),
+                        )
+                    }
                 },
             };
             Check {
@@ -3337,15 +3353,17 @@ fn rpki_cache_record_checks(configured: &[String], metrics: Option<&str>) -> Vec
     let totals = totals.unwrap_or_default();
     let caches = configured
         .iter()
-        .filter_map(|cache| Some((cache, cache.parse::<std::net::SocketAddr>().ok()?)));
-    let largest = caches
-        .clone()
-        .filter_map(|(_, addr)| totals.get(&addr))
-        .max();
-    for (cache, addr) in caches {
+        .map(|cache| {
+            let key = crate::commands::control::rpki_cache_label_key(cache)
+                .unwrap_or_else(|| cache.clone());
+            (cache.as_str(), key)
+        })
+        .collect::<Vec<_>>();
+    let largest = caches.iter().filter_map(|(_, key)| totals.get(key)).max();
+    for (cache, key) in &caches {
         if let (Some(&age), Some(&expire)) = (
-            ages.as_ref().and_then(|rows| rows.get(&addr)),
-            intervals.as_ref().and_then(|rows| rows.get(&addr)),
+            ages.as_ref().and_then(|rows| rows.get(key)),
+            intervals.as_ref().and_then(|rows| rows.get(key)),
         ) && expire > 0
             && u128::from(age) * 4 > u128::from(expire) * 3
         {
@@ -3355,14 +3373,14 @@ fn rpki_cache_record_checks(configured: &[String], metrics: Option<&str>) -> Vec
                 detail: format!("RTR cache {cache}: End of Data age {age}s exceeds 75% of the reported {expire}s expire interval; check refresh with `rbgp rpki caches`"),
             });
         }
-        if drops.get(&addr) == Some(&true) {
+        if drops.get(key) == Some(&true) {
             checks.push(Check {
                 name: format!("rpki.cache.{cache}.record_drop"),
                 status: CheckStatus::Warn,
                 detail: format!("RTR cache {cache}: accepted record count fell by more than 2%; check `rbgp rpki caches` and the validator logs"),
             });
         }
-        if let (Some(&count), Some(&max)) = (totals.get(&addr), largest)
+        if let (Some(&count), Some(&max)) = (totals.get(key), largest)
             && count * 100 < max * (100 - DISAGREEMENT_PERCENT)
         {
             checks.push(Check {
@@ -3398,10 +3416,10 @@ fn rpki_cache_record_limit_checks(
     };
     let mut checks = Vec::new();
     for configured in configured_caches {
-        let Ok(addr) = configured.parse::<std::net::SocketAddr>() else {
+        let Some(key) = crate::commands::control::rpki_cache_label_key(configured) else {
             continue;
         };
-        let Some(limits) = refusals.get(&addr) else {
+        let Some(limits) = refusals.get(&key) else {
             continue;
         };
         let mut parts = Vec::new();
@@ -11590,7 +11608,7 @@ paths = ["x"]
              bgp_rpki_cache_records{{cache=\"{addr}\",kind=\"aspa\"}} 2\n"
             )
         };
-        let a = "[2001:db8::1]:3323";
+        let a = "[2001:0db8::1]:3323";
         let b = "192.0.2.2:3323";
         let low = sample(a, 10, 1);
         let other = sample(b, 20, 0);
@@ -11683,7 +11701,7 @@ paths = ["x"]
         let metrics = "bgp_rpki_vrps{afi=\"ipv4\"} 10\n\
                        bgp_rpki_vrps{afi=\"ipv6\"} 20\n\
                        bgp_rpki_cache_end_of_data_ready{cache=\"192.0.2.1:8282\"} 1\n\
-                       bgp_rpki_cache_end_of_data_ready{cache=\"[2001:db8::1]:8282\"} 1";
+                       bgp_rpki_cache_end_of_data_ready{cache=\"[2001:0db8::1]:8282\"} 1";
         assert_eq!(
             rpki_vrp_table_check(&caches, Some(metrics)).unwrap().status,
             CheckStatus::Ok
@@ -11703,11 +11721,13 @@ paths = ["x"]
                     address: "192.0.2.1:8282".to_string(),
                     connected: true,
                     accepted: accepted(30),
+                    last_error: None,
                 },
                 crate::proto::RpkiCacheState {
                     address: "[2001:db8::1]:8282".to_string(),
                     connected: false,
                     accepted: accepted(900),
+                    last_error: Some("DNS lookup failed: no such host".to_string()),
                 },
             ],
             complete: true,
@@ -11728,6 +11748,11 @@ paths = ["x"]
         assert!(checks[1].detail.contains("accepted 900s ago is retained"));
         assert!(checks[1].detail.contains("rbgp rpki caches"));
         assert!(checks[1].detail.contains("in rbgp metrics"));
+        assert!(
+            checks[1]
+                .detail
+                .contains("last error: DNS lookup failed: no such host")
+        );
 
         // Down with nothing retained, a missing row, and a failed RPC all
         // warn rather than pass silently.
@@ -12182,7 +12207,7 @@ paths = ["x"]
             &caches,
             Some(&format!(
                 "{base}bgp_rpki_cache_end_of_data_ready{{cache=\"192.0.2.1:8282\"}} 1\n\
-                 bgp_rpki_cache_end_of_data_ready{{cache=\"[2001:0db8::1]:8282\"}} 0\n\
+                 bgp_rpki_cache_end_of_data_ready{{cache=\"[2001:db8::1]:8282\"}} 0\n\
                  bgp_rpki_cache_end_of_data_ready{{cache=\"198.51.100.9:8282\"}} 1"
             )),
         )
@@ -12208,26 +12233,21 @@ paths = ["x"]
         let malformed = rpki_vrp_table_check(
             &caches,
             Some(&format!(
-                "{base}bgp_rpki_cache_end_of_data_ready{{cache=\"bad\"}} 1"
+                "{base}bgp_rpki_cache_end_of_data_ready{{cache=\"\"}} 1"
             )),
         )
         .unwrap();
         assert_eq!(malformed.status, CheckStatus::Warn);
         assert!(malformed.detail.contains("is malformed"));
 
-        let invalid_config = rpki_vrp_table_check(
+        let named = rpki_vrp_table_check(
             &["cache.example:8282".to_string()],
             Some(&format!(
-                "{base}bgp_rpki_cache_end_of_data_ready{{cache=\"192.0.2.1:8282\"}} 1"
+                "{base}bgp_rpki_cache_end_of_data_ready{{cache=\"cache.example:8282\"}} 1"
             )),
         )
         .unwrap();
-        assert_eq!(invalid_config.status, CheckStatus::Warn);
-        assert!(
-            invalid_config
-                .detail
-                .contains("configured RPKI cache address is invalid")
-        );
+        assert_eq!(named.status, CheckStatus::Ok);
     }
 
     #[tokio::test]
@@ -18308,7 +18328,7 @@ paths = ["x"]
             rpki_cache_record_checks(
                 &["[2001:db8::1]:3323".into()],
                 Some(&format!(
-                    "bgp_rpki_cache_end_of_data_age_seconds{{cache=\"[2001:0db8::1]:3323\"}} {age}\n\
+                    "bgp_rpki_cache_end_of_data_age_seconds{{cache=\"[2001:db8::1]:3323\"}} {age}\n\
                  bgp_rpki_cache_effective_expire_seconds{{cache=\"{address}\"}} 120"
                 )),
             )

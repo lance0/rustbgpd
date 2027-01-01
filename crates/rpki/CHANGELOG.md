@@ -12,6 +12,10 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   `VRP_LIST_SCAN_BUDGET` rows, so a page can be empty and still have a `next`
   row to continue from.
 
+- **Fixed:** `RtrClient` sends a Reset Query when a dialer from `with_dialer`
+  reaches another address than the connection before. It sent the held
+  session ID and serial, which mean nothing to another cache.
+
 - **Fixed:** `RtrClient` removes expired data before reconnecting without
   delaying the next attempt by another retry interval. A wrong-length IPv4
   or IPv6 Prefix PDU now flushes that cache's data even when its declared

@@ -22,6 +22,8 @@ struct JsonCache<'a> {
     address: &'a str,
     connected: bool,
     accepted: Option<JsonAcceptedCache>,
+    /// Null from a daemon that predates the field or has no recorded failure.
+    last_error: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -363,6 +365,9 @@ fn render_caches_human(response: &ListRpkiCachesResponse) -> String {
                 )
                 .unwrap();
             }
+            if let Some(last_error) = &cache.last_error {
+                writeln!(rendered, "  Last error: {last_error}").unwrap();
+            }
         }
     }
     if response.complete {
@@ -395,6 +400,7 @@ fn caches_json(response: &ListRpkiCachesResponse) -> serde_json::Value {
                 age_seconds: state.age_seconds,
                 effective_expire_seconds: state.effective_expire_seconds,
             }),
+            last_error: cache.last_error.as_deref(),
         })
         .collect();
     serde_json::json!({ "caches": rows, "complete": response.complete, "omitted": response.omitted })
@@ -873,6 +879,7 @@ mod tests {
                     age_seconds: 4,
                     effective_expire_seconds: Some(7200),
                 }),
+                last_error: None,
             }],
             complete: false,
             omitted: 1,
@@ -899,11 +906,13 @@ mod tests {
                     "address": "192.0.2.1:3323", "connected": false,
                     "accepted": { "protocol_version": 2, "session_id": 7, "serial": 11,
                         "vrp_v4_count": 10, "vrp_v6_count": 20, "aspa_count": 3, "age_seconds": 4,
-                        "effective_expire_seconds": 7200 }
+                        "effective_expire_seconds": 7200 },
+                    "last_error": null
                 }],
                 "complete": false, "omitted": 1
             })
         );
+
         assert_eq!(
             render_caches_human(&ListRpkiCachesResponse::default()),
             "RPKI caches: none\nListing: incomplete (0 omitted)\n"
@@ -914,6 +923,7 @@ mod tests {
                 address: "[2001:db8::1]:3323".to_string(),
                 connected: false,
                 accepted: None,
+                last_error: None,
             }],
             complete: true,
             omitted: 0,
@@ -926,6 +936,40 @@ mod tests {
                 "Listing: complete\n",
             )
         );
+    }
+
+    #[test]
+    fn cache_last_error_follows_its_row() {
+        let response = ListRpkiCachesResponse {
+            caches: vec![
+                crate::proto::RpkiCacheState {
+                    address: "rtr.example.net:3323".to_string(),
+                    connected: false,
+                    accepted: None,
+                    last_error: Some("DNS lookup failed: no such host".to_string()),
+                },
+                crate::proto::RpkiCacheState {
+                    address: "192.0.2.1:3323".to_string(),
+                    connected: false,
+                    accepted: None,
+                    last_error: None,
+                },
+            ],
+            complete: true,
+            omitted: 0,
+        };
+        let human = render_caches_human(&response);
+        let lines: Vec<_> = human.lines().collect();
+        assert!(lines[1].starts_with("rtr.example.net:3323"));
+        assert_eq!(lines[2], "  Last error: DNS lookup failed: no such host");
+        assert!(lines[3].starts_with("192.0.2.1:3323"));
+        assert_eq!(lines.len(), 5);
+        let json = caches_json(&response);
+        assert_eq!(
+            json["caches"][0]["last_error"],
+            "DNS lookup failed: no such host"
+        );
+        assert!(json["caches"][1]["last_error"].is_null());
     }
 
     #[derive(Clone)]

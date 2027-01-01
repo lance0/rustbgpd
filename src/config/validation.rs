@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[path = "../rpki_address.rs"]
+mod rpki_address;
+use rpki_address::{RpkiCacheAddress, parse_rpki_cache_address};
 use std::path::Path;
 
 use rustbgpd_api::authz::{LOCAL_OPERATOR_PRINCIPAL, uds_mode_is_owner_only};
@@ -1997,27 +2000,18 @@ impl Config {
             }
             let mut cache_addresses = HashMap::new();
             for (i, server) in rpki.cache_servers.iter().enumerate() {
-                let address = server.address.parse::<SocketAddr>().map_err(|e| {
+                let rpki_address = parse_rpki_cache_address(&server.address).map_err(|reason| {
                     ConfigError::InvalidRpkiConfig {
                         reason: format!(
-                            "cache_servers[{i}]: invalid address {:?}: {e}",
+                            "cache_servers[{i}]: invalid address {:?}: {reason}",
                             server.address
                         ),
                     }
                 })?;
-                if address.port() == 0 {
+                if let Some(previous) = cache_addresses.insert(rpki_address, i) {
                     return Err(ConfigError::InvalidRpkiConfig {
                         reason: format!(
-                            "cache_servers[{i}]: invalid address {:?}: port must be > 0",
-                            server.address
-                        ),
-                    });
-                }
-                if let Some(previous) = cache_addresses.insert(address, i) {
-                    return Err(ConfigError::InvalidRpkiConfig {
-                        reason: format!(
-                            "cache_servers[{i}]: duplicate address {:?}; canonical {address} \
-                             matches cache_servers[{previous}]",
+                            "cache_servers[{i}]: duplicate address {:?}; matches cache_servers[{previous}]",
                             server.address
                         ),
                     });
@@ -2036,6 +2030,24 @@ impl Config {
                     return Err(ConfigError::InvalidRpkiConfig {
                         reason: format!("cache_servers[{i}]: expire_interval must be > 0"),
                     });
+                }
+                if matches!(rpki_address, RpkiCacheAddress::Named(_)) {
+                    if server.md5_password.is_some() {
+                        return Err(ConfigError::InvalidRpkiConfig {
+                            reason: format!(
+                                "cache_servers[{i}]: md5_password is not supported for a DNS \
+                                 hostname address; use a numeric IP address"
+                            ),
+                        });
+                    }
+                    if server.tcp_ao.is_some() {
+                        return Err(ConfigError::InvalidRpkiConfig {
+                            reason: format!(
+                                "cache_servers[{i}]: tcp_ao is not supported for a DNS hostname \
+                                 address; use a numeric IP address"
+                            ),
+                        });
+                    }
                 }
                 if let Some(reason) = server
                     .md5_password

@@ -7183,9 +7183,17 @@ if no cache is configured. A received empty snapshot is authoritative and return
 This surface does not expose cache provenance, readiness, raw RTR data, or cache
 management.
 
-`ListCaches` exposes configured RTR endpoints in canonical address order,
-current transport connectivity, and the latest atomically accepted End of Data
-epoch. `accepted` is present for an accepted empty table and absent before the
+`ListCaches` exposes one row per configured RTR cache, current transport
+connectivity, and the latest atomically accepted End of Data epoch. Rows are
+ordered deterministically: numeric addresses in socket order and host names in
+configuration order. `address` is the configured `address`: a numeric
+`IP:port` in canonical form, or a host name and port as written. A host-name cache keeps that
+identity across DNS answer changes; two configured entries that resolve to the
+same server have separate rows. `last_error` (field 4) is present only for a
+host-name cache whose latest connection attempt failed, with the lookup or
+dial reason; a later successful connection clears it, and numeric caches and
+older daemons omit it.
+`accepted` is present for an accepted empty table and absent before the
 first accepted epoch or after expiry/fatal flush. Protocol version, session ID,
 and serial are set on every accepted epoch; the message keeps them `optional`
 for wire compatibility. Counts are derived from the retained per-cache

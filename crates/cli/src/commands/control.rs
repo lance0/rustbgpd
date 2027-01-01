@@ -10,7 +10,6 @@ use crate::proto::{
     PrepareRestartResponse, PreparedRestartNeighbor, ShutdownRequest, TriggerMrtDumpRequest,
 };
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 
 /// The daemon-gate reason (`DAEMON_SHUTTING_DOWN`,
 /// `RUNTIME_CONFIG_RECOVERY_FENCE`, ...) of a `GetHealth` `UNAVAILABLE`:
@@ -71,19 +70,33 @@ pub(crate) fn rpki_vrp_count_sum(prometheus_text: &str) -> Option<u64> {
     by_family[0]?.checked_add(by_family[1]?)
 }
 
+#[path = "../../../../src/rpki_address.rs"]
+mod rpki_address;
+
+/// Normalize and validate a cache identity from an RPKI metric label without
+/// DNS. Numeric endpoints become canonical `SocketAddr` text so equivalent
+/// spellings collide; a DNS `host:port` keeps its exact configured text.
+pub(crate) fn rpki_cache_label_key(label: &str) -> Option<String> {
+    use rpki_address::RpkiCacheAddress;
+    Some(match rpki_address::parse_rpki_cache_address(label).ok()? {
+        RpkiCacheAddress::Numeric(addr) => addr.to_string(),
+        RpkiCacheAddress::Named(text) => text.to_owned(),
+    })
+}
+
 /// Parse the exact per-cache retained End-of-Data readiness gauge family.
 /// Any malformed exact-name row invalidates the snapshot; similarly-prefixed
 /// metric families are unrelated and ignored.
 pub(crate) fn rpki_cache_end_of_data_readiness(
     prometheus_text: &str,
-) -> Option<BTreeMap<SocketAddr, bool>> {
+) -> Option<BTreeMap<String, bool>> {
     rpki_cache_flags(prometheus_text, "bgp_rpki_cache_end_of_data_ready")
 }
 
 pub(crate) fn rpki_cache_flags(
     prometheus_text: &str,
     name: &str,
-) -> Option<BTreeMap<SocketAddr, bool>> {
+) -> Option<BTreeMap<String, bool>> {
     rpki_cache_samples(prometheus_text, name, |value| match value {
         "0" => Some(false),
         "1" => Some(true),
@@ -95,7 +108,7 @@ pub(crate) fn rpki_cache_samples<T>(
     prometheus_text: &str,
     name: &str,
     parse: impl Fn(&str) -> Option<T>,
-) -> Option<BTreeMap<SocketAddr, T>> {
+) -> Option<BTreeMap<String, T>> {
     let mut samples = BTreeMap::new();
 
     for line in prometheus_text.lines().map(str::trim) {
@@ -118,7 +131,7 @@ pub(crate) fn rpki_cache_samples<T>(
         {
             return None;
         }
-        let cache = cache.parse::<SocketAddr>().ok()?;
+        let cache = rpki_cache_label_key(cache)?;
         let mut fields = value_text.split_ascii_whitespace();
         let value = parse(fields.next()?)?;
         if fields.next().is_some() || samples.insert(cache, value).is_some() {
@@ -133,7 +146,7 @@ pub(crate) fn rpki_cache_samples<T>(
 /// metric families are unrelated and ignored.
 pub(crate) fn rpki_rtr_record_limit_refusals(
     prometheus_text: &str,
-) -> Option<BTreeMap<SocketAddr, BTreeMap<&'static str, u64>>> {
+) -> Option<BTreeMap<String, BTreeMap<&'static str, u64>>> {
     rpki_cache_values(
         prometheus_text,
         "bgp_rpki_rtr_record_limit_refusals_total",
@@ -143,7 +156,7 @@ pub(crate) fn rpki_rtr_record_limit_refusals(
 }
 
 /// Sum complete contributions only. A missing family is not a zero count.
-pub(crate) fn rpki_cache_record_totals(text: &str) -> Option<BTreeMap<SocketAddr, u128>> {
+pub(crate) fn rpki_cache_record_totals(text: &str) -> Option<BTreeMap<String, u128>> {
     let kinds = ["ipv4", "ipv6", "aspa"];
     rpki_cache_values(text, "bgp_rpki_cache_records", "kind", &kinds)?
         .into_iter()
@@ -159,8 +172,8 @@ fn rpki_cache_values(
     name: &str,
     label: &str,
     allowed: &[&'static str],
-) -> Option<BTreeMap<SocketAddr, BTreeMap<&'static str, u64>>> {
-    let mut samples: BTreeMap<SocketAddr, BTreeMap<&'static str, u64>> = BTreeMap::new();
+) -> Option<BTreeMap<String, BTreeMap<&'static str, u64>>> {
+    let mut samples: BTreeMap<String, BTreeMap<&'static str, u64>> = BTreeMap::new();
 
     for line in prometheus_text.lines().map(str::trim) {
         let Some(rest) = line.strip_prefix(name) else {
@@ -187,7 +200,7 @@ fn rpki_cache_values(
             let value = value.strip_prefix('"')?.strip_suffix('"')?;
             match key {
                 "cache" => {
-                    if cache.replace(value.parse::<SocketAddr>().ok()?).is_some() {
+                    if cache.replace(rpki_cache_label_key(value)?).is_some() {
                         return None;
                     }
                 }
@@ -721,23 +734,16 @@ unrelated_metric 7
         )
         .unwrap();
         assert_eq!(parsed.len(), 2);
-        assert_eq!(
-            parsed[&"192.0.2.1:8282".parse().unwrap()].get("per_cache"),
-            Some(&2)
-        );
-        assert_eq!(
-            parsed[&"192.0.2.1:8282".parse().unwrap()].get("total"),
-            Some(&0)
-        );
-        assert_eq!(
-            parsed[&"[2001:db8::1]:8282".parse().unwrap()].get("total"),
-            Some(&3)
-        );
+        assert_eq!(parsed["192.0.2.1:8282"].get("per_cache"), Some(&2));
+        assert_eq!(parsed["192.0.2.1:8282"].get("total"), Some(&0));
+        assert_eq!(parsed["[2001:db8::1]:8282"].get("total"), Some(&3));
         for invalid in [
             "bgp_rpki_rtr_record_limit_refusals_total 1",
             "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\"} 1",
             "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"other\"} 1",
             "bgp_rpki_rtr_record_limit_refusals_total{cache=\"not-an-address\",limit=\"total\"} 1",
+            "bgp_rpki_rtr_record_limit_refusals_total{cache=\"cache.example:0\",limit=\"total\"} 1",
+            "bgp_rpki_rtr_record_limit_refusals_total{cache=\"cache.example\",limit=\"total\"} 1",
             "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"total\",extra=\"x\"} 1",
             "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"total\"} -1",
             "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"total\"} 1 extra",
@@ -753,20 +759,26 @@ unrelated_metric 7
         let parsed = rpki_cache_end_of_data_readiness(
             "bgp_rpki_cache_end_of_data_ready{cache=\"192.0.2.1:8282\"} 1\n\
              bgp_rpki_cache_end_of_data_ready{cache=\"[2001:db8::1]:8282\"} 0\n\
+             bgp_rpki_cache_end_of_data_ready{cache=\"rtr.example.net:8282\"} 1\n\
              bgp_rpki_cache_end_of_data_ready_total{cache=\"192.0.2.1:8282\"} 9",
         )
         .unwrap();
-        assert_eq!(parsed.len(), 2);
-        assert!(parsed[&"192.0.2.1:8282".parse().unwrap()]);
-        assert!(!parsed[&"[2001:db8::1]:8282".parse().unwrap()]);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed["192.0.2.1:8282"]);
+        assert!(!parsed["[2001:db8::1]:8282"]);
+        assert!(parsed["rtr.example.net:8282"]);
 
         for invalid in [
             "bgp_rpki_cache_end_of_data_ready 1",
             "bgp_rpki_cache_end_of_data_ready{cache=\"192.0.2.1:8282\",extra=\"x\"} 1",
             "bgp_rpki_cache_end_of_data_ready{other=\"192.0.2.1:8282\"} 1",
             "bgp_rpki_cache_end_of_data_ready{cache=\"not-an-address\"} 1",
+            "bgp_rpki_cache_end_of_data_ready{cache=\"cache.example:0\"} 1",
+            "bgp_rpki_cache_end_of_data_ready{cache=\"cache.example\"} 1",
             "bgp_rpki_cache_end_of_data_ready{cache=\"192.0.2.1:8282\"} 2",
             "bgp_rpki_cache_end_of_data_ready{cache=\"192.0.2.1:8282\"} 1 extra",
+            "bgp_rpki_cache_end_of_data_ready{cache=\"192.0.2.1:8282\"} 1\n\
+             bgp_rpki_cache_end_of_data_ready{cache=\"192.0.2.1:8282\"} 1",
             "bgp_rpki_cache_end_of_data_ready{cache=\"[2001:db8::1]:8282\"} 1\n\
              bgp_rpki_cache_end_of_data_ready{cache=\"[2001:0db8:0:0:0:0:0:1]:8282\"} 1",
         ] {

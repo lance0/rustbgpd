@@ -57,7 +57,7 @@ log_format = "json"
 # filter local AddPath injections. Check those in the provisioning system.
 [rpki]
 [[rpki.cache_servers]]
-address = "127.0.0.1:3323"
+address = "127.0.0.1:3323"       # IP:port or host:port
 
 # Reject a route whose RPKI origin or ASPA path validation state is Invalid.
 # iBGP routes carry ASPA state "unknown", so that statement covers any eBGP

@@ -2453,6 +2453,23 @@ The client starts with `retry_interval` (default 600 seconds) and
 replace these values, subject to protocol limits and the configured
 `max_expire_interval` ceiling on expiry.
 
+A cache configured by host name looks up the name with the system resolver
+before each connection attempt (see [Cache host names](configuration.md#cache-host-names)).
+Startup, config checks, and established sessions do not wait for a lookup. All
+returned addresses are tried in order within one attempt, with at most 10
+seconds per address and 30 seconds for the whole attempt including the
+lookup. A failed or empty lookup, or a failed connect to every address, counts
+as a failed connection attempt: it follows the same retry schedule, retained
+data expires as usual, the failure is logged, and the reason appears in
+`rbgp rpki caches` (`Last error: ...`) and `ListCaches` `last_error` until a
+later connection succeeds.
+
+Log lines about a host-name cache have an internal key such as `[::2]:0` in
+their `server` field: the number, in hexadecimal, is the position of the entry
+in `[[rpki.cache_servers]]`. Lines from its RTR session also carry the name, as
+`cache` in the `rtr` span. The `spawning RTR client for RPKI cache` line at
+startup shows both.
+
 A cache that sends more records than `max_records_per_cache` allows, or
 that would take all caches past `max_records_total`, is refused the same way:
 its last accepted data stays, and it reconnects to ask for a full table. See
@@ -2507,12 +2524,17 @@ ranking step needs `[rpki] rank_by_validation`. Watch the session itself:
   when `Age(s)` reaches `Expire(s)`. The cache's End of Data can replace your
   `expire_interval`. Set [`max_expire_interval`](configuration.md#rpki) to limit
   it. The RTR client's latest interval is also
-  `bgp_rpki_cache_effective_expire_seconds` in `rbgp metrics`.
+  `bgp_rpki_cache_effective_expire_seconds` in `rbgp metrics`. A host-name
+  cache whose latest dial failed also prints `Last error: ...` under its row,
+  and JSON reports the same text as `last_error` (`null` when there is none or
+  the daemon predates the field).
 
 `rbgp doctor` reads the same inventory from the daemon (`ListCaches`). The
 daemon-side `rpki.cache.<addr>.session` check is green while the session is
 established and warns when it is down, stating whether a contribution is
-still retained and its age. That check needs a token that can read RPKI
+still retained and its age. It matches the `ListCaches` row by the cache's
+configured address, and a down detail includes that row's
+`last_error` when present. That check needs a token that can read RPKI
 cache state; without one it warns that the state is unavailable. The
 daemon-side `rpki.vrp_table` check is green only when the merged VRP count is
 nonzero and every configured cache reports retained accepted complete
@@ -2520,10 +2542,12 @@ End-of-Data readiness; it names configured caches whose readiness is `0`
 separately from caches missing from the metric snapshot. Doctor also probes
 every configured cache from the `rbgp` process
 (`rpki.cache.<addr>.reachable_from_cli`); that raw connect reflects only the
-CLI's network vantage and warns on failure. It sends no TCP MD5 or TCP-AO
-credentials. A cache that requires them can drop this probe even while the
-daemon's authenticated session is healthy. Check `.session` before treating
-the warning as an outage.
+CLI's network vantage and warns on failure. It resolves a host name with the
+CLI's resolver and sends no TCP MD5 or TCP-AO credentials. A cache that
+requires them can drop this probe. Different DNS answers can also cause
+the probe to fail while the daemon is connected. Check `.session` before treating the
+warning as an outage. In these check names, `<addr>` is the configured
+address text.
 
 `bgp_rpki_cache_end_of_data_ready{cache}` is `0` at startup, becomes `1` only
 after an accepted, complete, validated End of Data (including an empty table),
@@ -5088,13 +5112,18 @@ the RIB checks all its paths against the new snapshot, including retained
 paths. The `validation` turn covers installation and the first batch; later
 batches run between messages.
 
+The `cache` label in every RPKI cache metric is the configured `address`: a
+numeric `IP:port` in canonical form, or a host name and port as written. A host-name cache keeps
+one label and one set of series across address changes. Two configured entries
+that resolve to the same server remain two series.
+
 | Metric | What it tells you |
 |--------|-------------------|
 | `bgp_rpki_vrps{afi="ipv4"}` | IPv4 VRP entries loaded. `rbgp rpki list` can show fewer rows: it merges entries that differ only in maximum length. |
 | `bgp_rpki_vrps{afi="ipv6"}` | IPv6 VRP entries loaded |
-| `bgp_rpki_cache_records{cache,kind}` | Distinct retained `ipv4` VRPs, `ipv6` VRPs or `aspa` customers per cache (`IP:port`), before merging. Absent without an accepted contribution. |
+| `bgp_rpki_cache_records{cache,kind}` | Distinct retained `ipv4` VRPs, `ipv6` VRPs or `aspa` customers per cache, before merging. Absent without an accepted contribution. |
 | `bgp_rpki_cache_record_drop{cache}` | `1` during a [large record loss](#rpki-cache-loses-records), otherwise `0` while the cache has an accepted contribution. |
-| `bgp_rpki_cache_effective_expire_seconds{cache}` | Effective RTR expire per cache (`IP:port`): the cache-advertised expire after the RFC 8210 two-day maximum and the configured `max_expire_interval` ceiling. Set at client start and after every End of Data |
+| `bgp_rpki_cache_effective_expire_seconds{cache}` | Effective RTR expire per cache: the cache-advertised expire after the RFC 8210 two-day maximum and the configured `max_expire_interval` ceiling. Set at client start and after every End of Data |
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Per-cache retained End-of-Data readiness: `0` at startup and after flush/expiry; `1` after validated End of Data, including an empty table, and through reconnect/resync |
 | `bgp_rpki_cache_connected{cache}` | Per-cache RTR session state: `1` while a session to that configured cache is established, `0` at startup and whenever it is down, whether or not a contribution is still retained (compare `bgp_rpki_cache_end_of_data_ready`) |
 | `bgp_rpki_rtr_client_restarts_total{cache}` | Times that cache's RTR client panicked and restarted its session. `0` from startup for each configured cache. The client retains data as for an ordinary disconnect and sends a Reset Query on the [ordinary retry schedule](#rpki-cache-unreachable) |
@@ -5769,10 +5798,10 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 |-------|----------------|-------------------|
 | `bgp.listener` | Daemon up: compare configured endpoints with the startup binds in `GetGlobal`, then probe TCP. In a verified shared network namespace, skip missing loopback addresses for wildcard listeners. The daemon counts the probe as a dropped unconfigured connection and logs it as a connection from this host, at info level and throttled. Older daemons report no binds: a successful connection only proves that something answers. Daemon down: test-bind each `[global].listen_addresses` entry on the listen port, or both `0.0.0.0` and `[::]` by default, then release the sockets | With the defaults, one working family is enough if the host lacks the other. A busy port, even on both families, or an unexplained missing startup bind on one family is yellow. No family usable for another reason is red. A missing explicit bind or failed local explicit-address probe is red. If the address was bound at startup, check the current listener, firewall and [kernel limits](../how-to/size-a-host.md#plan-for-simultaneous-connections-on-linux). Remote CLI reachability failures are yellow. On a test-bind, an unassigned explicit address is red, a busy explicit address is yellow, and ports below 1024 need `CAP_NET_BIND_SERVICE` |
 | `rpki.vrp_table` | With configured caches and a reachable daemon, requires a nonzero complete IPv4 + IPv6 `bgp_rpki_vrps` snapshot and retained accepted complete End-of-Data readiness for every configured cache | yellow when the merged table is zero/missing/malformed/unavailable or a configured cache is not ready/missing from the readiness snapshot; this is retained readiness, not current RTR connectivity |
-| `rpki.cache.<addr>.session` | With configured caches and a reachable daemon, the daemon's `ListCaches` row for each `[rpki] cache_servers` entry | yellow when the RTR session is down (the detail says whether a contribution is still retained and its age), when the cache has no inventory row, or when `ListCaches` fails, for example because the token cannot read RPKI cache state |
-| `rpki.cache.<addr>.record_drop` | Per-cache loss warning from `bgp_rpki_cache_record_drop` | yellow while the count remains more than 2% below its pre-drop value |
+| `rpki.cache.<addr>.session` | With configured caches and a reachable daemon, the daemon's `ListCaches` row for each `[rpki] cache_servers` entry, matched by configured address (`<addr>`) | yellow when the RTR session is down (the detail says whether a contribution is still retained and its age, plus the row's `last_error` when present), when the cache has no inventory row, or when `ListCaches` fails, for example because the token cannot read RPKI cache state |
+| `rpki.cache.<addr>.record_drop` | Per-cache loss warning from `bgp_rpki_cache_record_drop`, keyed by configured address | yellow while the count remains more than 2% below its pre-drop value |
 | `rpki.cache.<addr>.record_disagreement` | Sum of `bgp_rpki_cache_records` across all three kinds per configured cache | yellow for a cache more than 10% below the largest retained total |
-| `rpki.cache.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[rpki] cache_servers` entry | yellow on failure because this is CLI-network-vantage evidence, not daemon-side connectivity; use `rpki.cache.<addr>.session` and `rpki.vrp_table` for the daemon's state |
+| `rpki.cache.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[rpki] cache_servers` entry; host names are resolved by the `rbgp` process | yellow on failure because this is CLI-network-vantage evidence, not daemon-side connectivity; use `rpki.cache.<addr>.session` and `rpki.vrp_table` for the daemon's state |
 | `evpn.es.<interface>.auto_esi` | With a reachable daemon, the `evpn_es_auto_esi_state` series at 1 for each `esi = "auto-lacp"` segment in the effective config | yellow when the segment is not ready, no readiness is reported yet, or the metrics snapshot is unavailable. With `reconverge_failed`, the previous ESI binding and its routes may still be active until a retry succeeds. For any other not-ready reason, such as `no_partner` or `down`, the segment originates nothing and is absent from `rbgp evpn es list` |
 | `evpn.es.<interface>.core_isolation` | With `[evpn_core_isolation] enabled = true`, the `evpn_es_core_isolation_state` series at 1 for each bound segment in the effective config | yellow for `isolated`, `backstop_released`, `suppressed_no_peer` or `overridden`, when no state is reported yet, or when the metrics snapshot is unavailable; red for `action_failed`, `ownership_ambiguous` or `uplink_overlap`. Doctor reports `action_failed` and `ownership_ambiguous` even after you disable the table or remove the binding because a failed release can leave a link down. For `ownership_ambiguous`, doctor prints `rustbgpd --release-core-isolation --runtime-state-dir DIR` with the instance's directory. If it cannot read the effective config, it asks you to check the instance's `runtime_state_dir` instead. |
 | `evpn.core_isolation.uplinks` | With `uplinks` configured, `evpn_core_isolated{signal="uplinks"}` at 1 while `signal="sessions"` reads 0 | yellow: every configured uplink lacks carrier while EVPN sessions are up, which points to a wrong `uplinks` list |

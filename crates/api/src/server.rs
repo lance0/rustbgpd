@@ -73,7 +73,6 @@ use crate::runtime_config_settlement::{
 };
 use crate::vrf_service::{VrfService, VrfStateProvider};
 use rustbgpd_rib::{RibReadinessQuery, RibSummaryQuery, RibUpdate};
-use rustbgpd_rpki::CacheQueryHandle;
 use rustbgpd_telemetry::reason_labels::GrpcTlsHandshakeFailureReason;
 use rustbgpd_telemetry::{BgpMetrics, LogThrottles};
 
@@ -1289,7 +1288,7 @@ pub struct ServeConfig {
     /// returning. An absent table means no authoritative data for that table.
     pub validation_snapshot: ValidationSnapshotFn,
     /// Bounded actor-owned RTR cache inventory query lane.
-    pub rpki_cache_queries: Option<CacheQueryHandle>,
+    pub rpki_cache_queries: Option<crate::rpki_service::CacheQueries>,
     /// Optional MRT dump trigger channel (None if MRT not configured).
     pub mrt_trigger_tx: Option<MrtTriggerTx>,
     /// Live count provider for locally-originated Type 2 MAC routes
@@ -2169,7 +2168,7 @@ async fn run_tcp_listener(
     rib_readiness_tx: mpsc::Sender<RibReadinessQuery>,
     rib_summary_tx: mpsc::Sender<RibSummaryQuery>,
     validation_snapshot: ValidationSnapshotFn,
-    rpki_cache_queries: Option<CacheQueryHandle>,
+    rpki_cache_queries: Option<crate::rpki_service::CacheQueries>,
     peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
     peer_mgr_readiness_tx: mpsc::Sender<PeerManagerReadinessQuery>,
     peer_mgr_operator_tx: mpsc::Sender<EnqueuedOperatorQuery>,
@@ -2523,7 +2522,7 @@ async fn run_uds_listener(
     rib_readiness_tx: mpsc::Sender<RibReadinessQuery>,
     rib_summary_tx: mpsc::Sender<RibSummaryQuery>,
     validation_snapshot: ValidationSnapshotFn,
-    rpki_cache_queries: Option<CacheQueryHandle>,
+    rpki_cache_queries: Option<crate::rpki_service::CacheQueries>,
     peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
     peer_mgr_readiness_tx: mpsc::Sender<PeerManagerReadinessQuery>,
     peer_mgr_operator_tx: mpsc::Sender<EnqueuedOperatorQuery>,

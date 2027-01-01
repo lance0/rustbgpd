@@ -574,7 +574,7 @@ impl RpkiConfig {
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CacheServer {
-    /// Numeric RTR cache endpoint as IPv4 `address:port` or bracketed IPv6 `[address]:port`.
+    /// RTR cache endpoint as a numeric IPv4 `address:port`, bracketed IPv6 `[address]:port`, or DNS hostname `host:port`. Hostnames are resolved with the system resolver before each connection attempt; TCP MD5 and TCP-AO require a numeric address.
     pub address: String,
     /// TCP MD5 password (RFC 2385) installed on the RTR socket before
     /// connect; the cache must hold the same key. Mutually exclusive with

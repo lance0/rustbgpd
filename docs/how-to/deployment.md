@@ -2275,7 +2275,7 @@ does not prove the other end switched.
 | BGP TCP-AO | Install a non-preferred successor on both ends, select it as RNext, then delete the deprecated key. Use a separate SIGHUP per step. The second key needs array tables: change `[neighbors.tcp_ao]`, the form in which the daemon saves a single key, to `[[neighbors.tcp_ao]]`. | Check [live KeyIDs and counters](../reference/operations.md#check-tcp-ao-readiness). At `awaiting_peer`, get traffic on the successor and repeat the identical reload. Wait for `idle` and matching desired/applied generations. Delete only when neither Current nor RNext uses the old key. |
 | API token | Replace the file at the same path and send SIGHUP. Supply the new token on the next RPC, even on an open connection. | Try `rbgp --token-file NEW health`, then check that the old token fails. An open watch survives. A refused `RenewLease` does not extend the deadline. |
 | API server key, certificate or client CA bundle | Replace files at the same paths and send SIGHUP. Rebuild clients with their new identity and trust roots. | Test fresh connections with both identities. Check [certificate dates and handshake logs](../reference/operations.md#native-grpc-certificate-expiry), not a running `WatchEvents` stream. |
-| [RTR](../reference/configuration.md#transport-authentication) MD5 or TCP-AO | Coordinate with the cache and restart rustbgpd. Native RTR uses TCP, not TLS or SSH. | Check `rbgp rpki caches` for a new accepted data set. A key mismatch prevents the handshake. |
+| [RTR](../reference/configuration.md#transport-authentication) MD5 or TCP-AO | Coordinate with the cache and restart rustbgpd. Native RTR uses TCP, not TLS or SSH, and both keys require a numeric `address`. A host-name cache uses the system resolver before each dial and cannot use either key. | Check `rbgp rpki caches` for a new accepted data set and any `Last error` line. A key mismatch prevents the handshake. |
 
 Tested client-side commands for BGP key rotation:
 
@@ -3193,8 +3193,10 @@ short version for first deployment:
   per-cache `md5_password` or `tcp_ao` authentication; they are never
   encrypted. Set a key when the cache supports one; otherwise run caches on
   loopback or a trusted segment, or tunnel the session (WireGuard, an SSH or
-  stunnel forward).
-  A remote cache reached over an untrusted path is a validation-integrity
+  stunnel forward). A host-name cache resolves the name with the system
+  resolver before each connection attempt, and cannot use `md5_password` or
+  `tcp_ao`; use a numeric address when you need TCP authentication. A remote
+  cache reached over an untrusted path is a validation-integrity
   problem: anything on the path can rewrite the VRPs the daemon validates
   against.
 - **Firewall.** Allow inbound TCP/179 only from configured peer

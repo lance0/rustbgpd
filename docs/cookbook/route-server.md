@@ -137,7 +137,7 @@ path = "/var/lib/rustbgpd/grpc.sock"
 # --- RPKI origin validation ---
 [rpki]
 [[rpki.cache_servers]]
-address = "127.0.0.1:3323"       # Routinator's default RTR port
+address = "127.0.0.1:3323"       # Routinator's default RTR port; IP:port or host:port
 
 # --- Import hygiene, applied to every member ---
 # reject-rpki-invalid, reject-long-prefixes, and prefer-rpki-valid are TOML
@@ -289,7 +289,8 @@ retained input replays locally even with `local_revalidation` off.
    The daemon marks routes with `aspa_state` without adding a community
    that would go to members.
 2. **Check the source.** Set `[[rpki.cache_servers]] address` to an RTR v2
-   listener. Keep `role = "route_server"` and `route_server_client = true`
+   listener, as a numeric `IP:port` or a host name and port. Keep
+   `role = "route_server"` and `route_server_client = true`
    on each member. Check and start as in [Quickstart](#quickstart).
    Changing `[rpki]` on a running daemon requires a restart.
    Run `rbgp --json rpki caches`: look for `connected: true`,

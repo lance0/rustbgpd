@@ -57,7 +57,7 @@ log_format = "json"
 
 [rpki]
 [[rpki.cache_servers]]
-address = "127.0.0.1:3323"       # Routinator, rpki-client, etc.
+address = "127.0.0.1:3323"       # numeric IP:port or host:port, e.g. rtr.example.net:3323
 
 # --- Named policy definitions ---
 

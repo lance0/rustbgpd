@@ -1590,6 +1590,9 @@ pub struct RpkiCacheLine {
     /// the first complete download. Data of a disconnected cache stays in use
     /// until it expires.
     pub accepted: Option<AcceptedRpkiCacheLine>,
+    /// Last failed connection attempt reason; `null` after a successful
+    /// connection, when no attempt has failed, or from an older daemon.
+    pub last_error: Option<String>,
 }
 
 /// RPKI caches, in the shape of `rbgp rpki caches --json`.
@@ -1621,6 +1624,7 @@ fn rpki_caches_result(response: proto::ListRpkiCachesResponse) -> ListRpkiCaches
                     age_seconds: accepted.age_seconds,
                     effective_expire_seconds: accepted.effective_expire_seconds,
                 }),
+                last_error: cache.last_error,
             })
             .collect(),
         complete: response.complete,
@@ -2310,9 +2314,10 @@ impl RustbgpdMcp {
     #[tool(
         name = "rbgp_list_rpki_caches",
         description = "List the RPKI caches: whether each is connected, the age and expiry of \
-                       its data, and its VRP and ASPA counts. Use it to judge whether RPKI \
-                       and ASPA validation states are current. An empty list with `complete: \
-                       true` means that no cache is configured."
+                       its data, its VRP and ASPA counts, and its last failed connection \
+                       reason. Use it to judge whether RPKI and ASPA validation states are \
+                       current. An empty list with `complete: true` means that no cache is \
+                       configured."
     )]
     pub async fn list_rpki_caches(
         &self,
@@ -3859,11 +3864,13 @@ mod tests {
                         age_seconds: 60,
                         effective_expire_seconds: Some(7200),
                     }),
+                    last_error: None,
                 },
                 proto::RpkiCacheState {
                     address: "192.0.2.11:323".into(),
                     connected: true,
                     accepted: None,
+                    last_error: Some("DNS lookup failed: no such host".into()),
                 },
             ],
             complete: false,
@@ -3886,8 +3893,14 @@ mod tests {
                             "age_seconds": 60,
                             "effective_expire_seconds": 7200,
                         },
+                        "last_error": null,
                     },
-                    { "address": "192.0.2.11:323", "connected": true, "accepted": null },
+                    {
+                        "address": "192.0.2.11:323",
+                        "connected": true,
+                        "accepted": null,
+                        "last_error": "DNS lookup failed: no such host"
+                    },
                 ],
                 "complete": false,
                 "omitted": 2,

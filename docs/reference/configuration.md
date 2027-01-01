@@ -4899,11 +4899,14 @@ Point rustbgpd at an RTR listener. If your validator writes a file, as
 [rpki-client](https://www.rpki-client.org/) and
 [OctoRPKI](https://github.com/cloudflare/cfrpki) do, run an RTR server
 that reads the file. Use the address and port configured on that server.
+A host name with a port, such as `rtr.example.net:3323`, is accepted; see
+[Cache host names](#cache-host-names).
 
 RTR runs over TCP. Per cache server, `md5_password` (RFC 2385) or `tcp_ao`
 (RFC 5925) authenticates the session at the TCP layer on Linux; the cache must
-hold the same key. Without either the session is plain TCP: keep such caches on
-loopback or a trusted segment, or tunnel the session; see the
+hold the same key and the address must be numeric. Without either the session
+is plain TCP: keep such caches on loopback or a trusted segment, or tunnel the
+session; see the
 [security checklist](../how-to/deployment.md#security-checklist) in the deployment guide.
 RTR over TLS or SSH is not implemented.
 
@@ -4951,12 +4954,23 @@ address = "127.0.0.1:3323"
 
 ### Multiple cache servers (redundancy)
 
-For production, connect to 2+ caches. Addresses must be numeric IP endpoints;
-DNS hostnames are not supported, and IPv6 addresses must be bracketed.
-rustbgpd uses the union of the caches' accepted VRPs. Configuration order
-does not give one cache priority over another. After an ordinary
-disconnect, that cache's data still counts until rustbgpd replaces or
-flushes it, or it expires.
+For production, connect to 2+ caches. Addresses are numeric `IP:port` endpoints
+or host names with a port: IPv4 `192.0.2.10:3323`, bracketed IPv6
+`[2001:db8::10]:3323`, or `rtr.example.net:3323`. A bare address or name without
+a port is rejected when the configuration is loaded or checked. rustbgpd uses
+the union of the caches' accepted VRPs. Configuration order does not give one
+cache priority over another. After an ordinary disconnect, that cache's data
+still counts until rustbgpd replaces or flushes it, or it expires.
+
+Each entry needs its own configured address. Two numeric entries are compared
+after canonicalization, so two forms of the same `IP:port` are rejected as
+duplicates. Named entries are compared by their exact configured text. Two
+names that resolve to the same server are therefore accepted as distinct
+caches: each dials and runs its own RTR session, has its own metrics and
+`ListCaches` row under its configured text, and keeps its own contribution;
+the merged validation table collapses duplicate VRPs and ASPAs. Each counts as
+its own cache toward the record limits. Configuration validation and
+`rustbgpd --check` never resolve names.
 
 ```toml
 [rpki]
@@ -4965,19 +4979,47 @@ address = "192.0.2.10:3323"
 
 [[rpki.cache_servers]]
 address = "[2001:db8::10]:3323"
+
+[[rpki.cache_servers]]
+address = "rtr.example.net:3323"
 ```
+
+### Cache host names
+
+For a host-name cache, rustbgpd looks up the name with the system resolver
+before each connection attempt. It does not look up the name during config validation or
+`rustbgpd --check`, or while an RTR session is up.
+A changed address is used at the next reconnect, where rustbgpd asks the new
+server for its full table. Startup never waits for DNS,
+and stopping does not wait for a lookup in progress.
+
+The addresses returned by the lookup are tried in order. One attempt is limited
+to 30 seconds in total including the lookup. Each address gets at most 10
+seconds, and less if the remaining time has to cover more than three. A lookup failure, an empty answer, or a connect
+failure on every address counts as a failed connection attempt: it uses the same retry
+schedule, and retained data expires as for any other failed attempt (see
+[RPKI cache unreachable](operations.md#rpki-cache-unreachable)). The failure is
+logged and its reason stays in the cache's `last_error` field in
+[`ListCaches`](api.md#rpkiservice) and `rbgp rpki caches`; a later successful
+connection clears it.
+
+Host-name caches cannot use `md5_password` or `tcp_ao`: TCP authentication
+keys are installed for a numeric address, and a resolved address can change
+between connections. Configuration validation rejects a name with either key.
+Use the numeric address when you need TCP MD5 or TCP-AO. RTR over TLS or SSH is
+not implemented, so there is no server-name check.
 
 ### Cache server options
 
 | Field | Type | Required | Default | Description |
 |-------|------|:--------:|:-------:|-------------|
-| `address` | string | yes | -- | Numeric cache server `IP:port` (port 1–65535); bracket IPv6 addresses. Each cache needs a distinct address and port pair |
+| `address` | string | yes | -- | Cache server endpoint: numeric `IP:port` (port 1–65535; bracket IPv6) or `hostname:port`. A bare address or name without a port is rejected. Numeric duplicates are rejected after canonicalization; host names are compared by exact configured text and cannot use `md5_password` or `tcp_ao` |
 | `refresh_interval` | u64 | no | 3600 | Seconds between polls until the cache supplies a refresh interval. Must be positive |
 | `retry_interval` | u64 | no | 600 | Seconds before reconnecting after a failure until the cache supplies a retry interval. Must be positive. The runtime caps it at 7200, but validation compares `max_expire_interval` with the configured value before that cap |
 | `expire_interval` | u64 | no | 7200 | Seconds before discarding stale VRPs, until the cache's End of Data supplies its own expire. Must be positive and at least `refresh_interval` |
 | `max_expire_interval` | u64 | no | unset | Ceiling on the effective expire, in seconds: the cache-advertised expire (and `expire_interval`) is clamped down to it, so this cache's VRPs are discarded once older than this no matter what the cache advertises. Must be <= 172800 and > both `refresh_interval` and `retry_interval`. Unset: only the two-day maximum applies |
-| `md5_password` | string | no | unset | TCP MD5 key (RFC 2385, 1..=80 bytes) installed on the RTR socket before connect. Mutually exclusive with `tcp_ao` |
-| `tcp_ao` | table or array of tables | no | unset | TCP-AO keyring (RFC 5925) installed on the RTR socket before connect, in the same shape and with the same validation as a neighbor `tcp_ao`. Mutually exclusive with `md5_password` |
+| `md5_password` | string | no | unset | TCP MD5 key (RFC 2385, 1..=80 bytes) installed on the RTR socket before connect. Requires a numeric `address`. Mutually exclusive with `tcp_ao` |
+| `tcp_ao` | table or array of tables | no | unset | TCP-AO keyring (RFC 5925) installed on the RTR socket before connect, in the same shape and with the same validation as a neighbor `tcp_ao`. Requires a numeric `address`. Mutually exclusive with `md5_password` |
 
 ### Record limits
 
@@ -5060,7 +5102,8 @@ address = "[2001:db8::10]:3323"
 tcp_ao = { key = "shared-with-the-cache", send_id = 1, recv_id = 2, algorithm = "hmac(sha256)" }
 ```
 
-The key is installed on the socket before the SYN leaves. Key material the
+The key is installed on the socket for a numeric `address` before the SYN
+leaves; a host-name cache cannot set either key. Key material the
 kernel refuses (an oversized password, TCP-AO on a kernel without
 `CONFIG_TCP_AO`) is a startup error. With a key configured on rustbgpd,
 a mismatch prevents the TCP handshake. The client waits up to 10 seconds,
@@ -9071,7 +9114,8 @@ quoting it:
 | RPKI `refresh_interval`, `retry_interval`, `expire_interval` must be > 0 | `must be > 0` |
 | RPKI `expire_interval` must be >= `refresh_interval` | `expire_interval (...) must be >= refresh_interval` |
 | RPKI `max_expire_interval`, when set, must be <= 172800 and > both `refresh_interval` and `retry_interval` | `max_expire_interval ... must be <= 172800` / `must be > refresh_interval` / `must be > retry_interval` |
-| RPKI cache addresses must be unique numeric `IP:port` endpoints (bracketed for IPv6, port 1–65535) | `invalid address` / `duplicate address` / `port must be > 0` |
+| RPKI cache `address` must be numeric `IP:port` (bracketed IPv6, port 1–65535) or a valid `hostname:port`. A bare name or address without a port is rejected. Numeric entries are compared after canonicalization; host names are compared by exact configured text, so exact duplicates are rejected even if they could resolve alike | `missing port` / `invalid DNS hostname` / `invalid IPv4 address` / `invalid port` / `invalid address` / `port must be > 0` / `duplicate address` |
+| RPKI `md5_password` and `tcp_ao` require a numeric `address` | `md5_password is not supported for a DNS hostname address` / `tcp_ao is not supported for a DNS hostname address` |
 | RPKI `max_records_per_cache` and `max_records_total` must be >= 1, and the per-cache limit must not exceed the total | `must be >= 1` / `max_records_per_cache (...) must be <= max_records_total (...)` |
 | Named policy referenced in chain must exist in `[policy.definitions]` or a loaded `.rpol` file | `undefined policy` |
 | A `match_neighbor_set` must name a defined neighbor set | `undefined neighbor set` |
