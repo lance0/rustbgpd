@@ -11916,6 +11916,11 @@ mod tests {
             Some(1.0)
         );
         wait_for_rpki_cache_gauges(&metrics, cache, 0.0, 0.0, false).await;
+        // Expiry ended the lookup, which is then the last failure.
+        assert_eq!(
+            endpoints[&addr].last_error.lock().unwrap().as_deref(),
+            Some("DNS lookup canceled before it finished")
+        );
         assert_eq!(attempts.recv().await, Some(3));
         client.abort();
         assert!(

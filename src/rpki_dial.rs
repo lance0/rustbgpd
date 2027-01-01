@@ -61,6 +61,23 @@ async fn resolve(
     rx.await.map_err(|_| io::Error::other("resolver stopped"))?
 }
 
+/// Publishes how an attempt ended when it is dropped. The RTR client drops an
+/// attempt still in progress when its held data expires; that one failed too.
+struct Outcome<'a> {
+    endpoint: &'a CacheEndpoint,
+    error: Option<String>,
+}
+
+impl Drop for Outcome<'_> {
+    fn drop(&mut self) {
+        *self
+            .endpoint
+            .last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.error.take();
+    }
+}
+
 pub(super) async fn connect(
     endpoint: &CacheEndpoint,
     slot: Arc<Semaphore>,
@@ -81,6 +98,10 @@ pub(super) async fn dial<
     lookup: impl Future<Output = io::Result<I>>,
     connect: impl Fn(SocketAddr) -> F,
 ) -> io::Result<TcpStream> {
+    let mut outcome = Outcome {
+        endpoint,
+        error: Some("DNS lookup canceled before it finished".into()),
+    };
     let mut resolving = true;
     let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
     let attempt = async {
@@ -89,6 +110,7 @@ pub(super) async fn dial<
             .map_err(|e| io::Error::new(e.kind(), format!("DNS lookup failed: {e}")))?
             .collect();
         resolving = false;
+        outcome.error = Some("RTR connection attempt canceled before it finished".into());
         let mut last = io::Error::other("DNS lookup returned no addresses");
         for (tried, &address) in addresses.iter().enumerate() {
             // Share what is left: the resolver sorts the same way each time,
@@ -119,11 +141,7 @@ pub(super) async fn dial<
     if let Err(error) = &result {
         tracing::warn!(cache = %endpoint.address, %error, "named RTR cache dial failed");
     }
-    *endpoint
-        .last_error
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        result.as_ref().err().map(ToString::to_string);
+    outcome.error = result.as_ref().err().map(ToString::to_string);
     result
 }
 
@@ -268,5 +286,31 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("no addresses"));
+    }
+
+    /// The RTR client ends an attempt when its held data expires.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_ended_by_its_caller_replaces_the_last_error() {
+        let endpoint = endpoint();
+        let address = SocketAddr::from(([127, 0, 0, 1], 1));
+        for (resolved, error) in [
+            (false, "DNS lookup canceled before it finished"),
+            (true, "RTR connection attempt canceled before it finished"),
+        ] {
+            *endpoint.last_error.lock().unwrap() = Some("older".into());
+            let lookup = async {
+                if !resolved {
+                    std::future::pending::<()>().await;
+                }
+                Ok(std::iter::once(address))
+            };
+            timeout(
+                Duration::from_secs(1),
+                dial(&endpoint, lookup, |_| std::future::pending()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(endpoint.last_error.lock().unwrap().as_deref(), Some(error));
+        }
     }
 }
