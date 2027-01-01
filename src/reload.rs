@@ -16771,6 +16771,53 @@ remote_asn = 65002
     }
 
     #[tokio::test]
+    async fn bfd_catalog_detach_partial_authority_advises_only_without_runtime_user() {
+        let initial = format!(
+            "{}\n[[bfd_profiles]]\nname = \"fast\"\n[peer_groups.edge]\nbfd = {{ profile = \"fast\" }}\n",
+            baseline_toml()
+        );
+        let desired = format!("{}\n[peer_groups.edge]\n", baseline_toml());
+        for retains_user in [true, false] {
+            let trace: SighupReloadTraceHandle = Arc::default();
+            let (mut outcomes, _) =
+                drive_reloads_traced(&initial, &desired, 1, Some(trace.clone())).await;
+            let mut authority = outcomes.pop().unwrap().expect("detach projected");
+            authority.completion = SighupCompletion::KnownPartial {
+                failures: vec![ReloadStepFailure {
+                    bucket: "peer_group.set",
+                    target: "edge".to_string(),
+                    error: ReloadStepError::Rejected("injected".to_string()),
+                }],
+            };
+            if retains_user {
+                authority.runtime = load_config_from_toml("bfd-partial-old", &initial);
+            }
+            let log = CapturedLog::default();
+            let _guard = log.capture();
+            settle_bfd_reload_again(&trace, &authority);
+            let record = crate::last_sighup_record(
+                std::time::SystemTime::now(),
+                &Ok(Ok(authority)),
+                &trace.lock().unwrap(),
+            );
+            assert_eq!(
+                record
+                    .pending_restart_required_fields
+                    .iter()
+                    .any(|field| field == config::BFD_PROFILES_RELOAD_AGAIN),
+                !retains_user,
+                "retains_user={retains_user}: {record:?}"
+            );
+            let text = log.text();
+            assert_eq!(
+                text.contains("Reload again to apply their edits"),
+                !retains_user,
+                "retains_user={retains_user}: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn bfd_catalog_first_profile_can_attach_now_or_later() {
         let first = format!("{}\n[[bfd_profiles]]\nname = \"fast\"\n", baseline_toml());
         let attached = first.replace(
