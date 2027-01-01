@@ -16,7 +16,7 @@ daemon's `jemalloc` feature. The allocation-counting builds
 the tracking allocator their source declares.
 For the consolidated operator-facing proof index that rolls benchmark, memory,
 interop, dataplane, and soak receipts together, see
-[`OPERATIONAL_PROOF.md`](operational-proof.md).
+[`operational-proof.md`](operational-proof.md).
 
 ## Current evaluator evidence
 
@@ -228,7 +228,7 @@ needed — an uncontended `flock` is free on a laptop / dev box, and an
 earlier skip-when-absent escape hatch silently disabled the mutex on
 the shared runner. The sudo / `$HOME` trap (running soak as
 root moves the lock to `/root/...` and bypasses the guard) is covered
-in `tests/soak/README.md` under "Host mutex"; exporting
+in the host mutex section at the top of `tests/soak/README.md`; exporting
 `RUSTBGPD_HOST_LOCK` explicitly is the fix, and every call site honors it.
 
 ## Running
@@ -487,7 +487,7 @@ When a pull request claims a durable performance gain, check in a receipt under
 `docs/perf/` with the exact refs, environment, command, sampling parameters,
 confidence bounds, and correctness fence. Also check in a compact
 machine-readable CSV or JSON summary and index the receipt from
-[`RECEIPTS.md`](receipts.md). A PR description or raw files left only under
+[`receipts.md`](receipts.md). A PR description or raw files left only under
 `target/criterion/` are useful review evidence, but they are not a durable
 project receipt.
 
@@ -1630,8 +1630,8 @@ Receipts, gates, and artifacts:
 [`soaks/soak-rs-flagship-24h.md`](soaks/soak-rs-flagship-24h.md) and
 [`soaks/soak-rr-flagship-24h.md`](soaks/soak-rr-flagship-24h.md); both are
 indexed with the rest of the operational evidence in
-[`OPERATIONAL_PROOF.md`](operational-proof.md) and
-[`RECEIPTS.md`](receipts.md). The intern gauge
+[`operational-proof.md`](operational-proof.md) and
+[`receipts.md`](receipts.md). The intern gauge
 (`bgp_rib_attr_intern_global_size`) was pinned across both runs, and the RR
 run closed on an exact terminal reflected-delivery receipt — 99,900 non-self
 prefixes to every observer, zero parse errors, zero session flaps — so those
@@ -2171,7 +2171,7 @@ be presented as a reproduction of its medians or ordering controls.
 ### Prerequisites
 
 - Docker running
-- bgperf2 checked out (e.g. `~/projects/bgperf2`)
+- bgperf2 checked out (e.g. `<bgperf2-checkout>`)
 - Python virtualenv with bgperf2 dependencies
 
 ### Build the Docker image

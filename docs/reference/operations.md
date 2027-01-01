@@ -5131,7 +5131,10 @@ For a point check against the daemon's current authoritative table, run:
 rbgp rpki validate 203.0.113.0/24 64496
 rbgp rpki aspa 64497
 rbgp rpki verify-path --role peer --neighbor-asn 64496 "64496 64497"
+rbgp rpki list 203.0.113.0/24 --below
 ```
+
+The `rpki list` command pages through the effective VRP table; see [RpkiService](api.md#rpkiservice).
 
 The verdict always uses the complete table. The accompanying list is capped at
 256 effective covering VRPs and reports `complete` plus exact `omitted`; AS0

@@ -10,9 +10,9 @@ question about any operation is: how long is the longest single turn, and
 what waits behind it? The answer depends on the shape of the session. This
 page gives it per shape and per stage.
 
-It was written for v0.84.0. Later changes, through v0.90.0, updated the
-sections they touched; the [policy](#policy-or-config-change) and
-[restart](#restart) sections were last checked in full against v0.87.0.
+It was written for v0.84.0. Later changes updated the sections they touched;
+the [policy](#policy-or-config-change) and [restart](#restart) sections were
+last checked in full against v0.87.0.
 rustbgpd is public alpha overall; nothing here is a compatibility promise.
 The [stability guide](stability.md) says which route-server and
 route-reflector surfaces carry the narrow v1 contract and which families
@@ -115,7 +115,8 @@ What backs each **paced** and **bounded turns** mark:
   policy-free plain-unicast group build, unrelated UPDATE latency fell from
   2,209 ms to 0.60 ms. The same receipt times the single-turn initial
   replay for that policy-free shape. The group-shareable export-policy row
-  uses the work-count and synchronous-result tests described below.
+  uses the work-count and synchronous-result tests described below. The
+  paged replay is backed by those work counts and is not timed.
 - *Comes up, Add-Path send.* `an_add_path_first_table_reads_one_page_per_step`
   in [`tests/add_path_first_table.rs`](../../crates/rib/src/manager/tests/add_path_first_table.rs)
   counts the candidate paths each step of the drain reads: at most one page of

@@ -11,8 +11,8 @@ behavior, and that evidence is checked in. This page is the single index of
 those receipts: the M-series interop labs, the performance and scale
 measurements, the archived long-running soaks, and the CI schedules that keep
 re-proving all of it. The operator-facing roll-up (what has been proved, in
-prose) is [`OPERATIONAL_PROOF.md`](operational-proof.md); detailed procedures
-and per-test assertions live in [`INTEROP.md`](interop.md). Receipts must
+prose) is [`operational-proof.md`](operational-proof.md); detailed procedures
+and per-test assertions live in [`interop.md`](interop.md). Receipts must
 satisfy the [M-series proof quality
 contract](interop.md#m-series-proof-quality-contract): target-scoped
 assertions, kernel evidence for kernel claims, rerunnable cleanup-safe
@@ -55,7 +55,7 @@ id names its milestone, and several jobs run multiple receipts (`m85` also
 runs M93 and M95; `m26_m27_m28_m59_m91` runs five; the FRR bundles
 `m1_m13_m14_m15_m80`, `m25_m29_m34_m35_m57`, `m35b_m35c_m41_m45_m64`, and
 `m55_m114_m115_m116` run four or five). Full procedures:
-[`INTEROP.md`](interop.md).
+[`interop.md`](interop.md).
 
 Peer stacks below describe the current CI configuration. The 2026-10-05
 current-pin local smokes used rustbgpd 0.72.0 for M76 (35/0), M77 (83/0),
@@ -177,7 +177,7 @@ each scenario still deploys, tests and proves teardown in turn.
 
 Documented drivers that stay off PR CI (long wall clock, extra fixtures, or
 covered by later CI receipts). Procedures and results:
-[`INTEROP.md`](interop.md).
+[`interop.md`](interop.md).
 
 | Receipt | Proves | Peer stack |
 |---------|--------|------------|
@@ -260,7 +260,7 @@ covered by later CI receipts). Procedures and results:
 | Authoritative reload-batch discriminator | Two fresh 320-member × 183,040-route roots reproduce later-reload growth at 271.88% / 283.02% and localize 101.53% / 99.40% of the delta to registration/membership, but stable 320-peer work counts leave the mechanism unresolved; the retained pair JSON and phase CSV mechanically preserve this checked negative result, not an optimization claim | [`perf/reload-authoritative-batch-discriminator-2026-08.md`](perf/reload-authoritative-batch-discriminator-2026-08.md), [`retained adjudicator`](perf/artifacts/reload-authoritative-batch-discriminator-2026-08/authoritative-pair.json), [`phase rows`](perf/artifacts/reload-authoritative-batch-discriminator-2026-08/authoritative-batch-phases.csv) |
 | Realistic-mix IRR reload (announcement overlap) | Eight fresh sealed roots (four per overlap point, A/B/B/A) at the same 320 × 183,040 shape with a seeded announcement-overlap dimension at F = 0.1 / 0.5 bracketing the published route-server path-diversity evidence: per-client best-path delivers exactly the 18,304 / 91,520 runner-up (member, prefix) pairs the overlap allocates (pointwise-subset verified observer-side, identical A/B repeats), at a steady-state completion cost that scales with overlap (p50 ~87 s at F = 0.1, ~135–143 s at F = 0.5) while BIRD (~12–13 s), OpenBGPD (~58–65 s), and the grouped control (~4.5 s) hold flat across F; instrumented reload phases are flat and the F-scaling per-client-best pre-fan-out span is published as under investigation; one environmental red root (host default-route flap invalidating OpenBGPD nexthops) preserved and disclosed | [`perf/irr-reload-realistic-mix-2026-08.md`](perf/irr-reload-realistic-mix-2026-08.md), [`artifacts`](perf/artifacts/irr-reload-realistic-mix-2026-08/README.md) |
 | Grouped per-client-best IRR reload (ADR-0126 acceptance) | Eight fresh sealed roots at one clean commit (four per overlap point, A/B/B/A) rerun the realistic-mix per-client-best cells with the fleet grouped after the ADR-0126 classifier flip: every comparison root's received view is byte-identical to the sealed ungrouped baseline's capture (received-view-delta exact at 18,304 / 91,520 pairs, both repeats, both overlap points) while steady-state reload completion p50 drops from ~87–143 s to 3.25–3.77 s and sampler RSS peak from 10,534–11,315 MiB to 1,972–2,098 MiB (5.28–5.50×) — passing both acceptance-gate prongs and closing the baseline's under-investigation F-scaling span (SIGHUP-to-snapshot now 1.38–1.54 s, flat); the campaign's four halted roots and superseded green roots (three real daemon defects, fixed in-window) are preserved and disclosed | [`perf/irr-reload-grouped-per-client-best-2026-08.md`](perf/irr-reload-grouped-per-client-best-2026-08.md), [`artifacts`](perf/artifacts/irr-reload-grouped-per-client-best-2026-08/README.md) |
-| RIB operations (Criterion) | Ingest, best-path, distribution microbenchmarks with pinned A/B compare methodology | [`BENCHMARKS.md`](benchmarks.md#rib-operations) |
+| RIB operations (Criterion) | Ingest, best-path, distribution microbenchmarks with pinned A/B compare methodology | [`benchmarks.md`](benchmarks.md#rib-operations) |
 | Unicast prefix announcer index | Exact allocator-byte comparison at 100k prefixes plus three admitted, counterbalanced throughput campaigns (six pairs per rung); independently verified no-regression gate | [`perf/unicast-prefix-announcer-index-2026-08.md`](perf/unicast-prefix-announcer-index-2026-08.md), [`artifacts`](perf/artifacts/unicast-prefix-announcer-index-2026-08/README.md) |
 | RIB operations prefix-fixture audit | Bounded audit of the pre-#1374 repeating prefix fixture: exactly three archived rows are duplicate-shaped; their July evidence is non-confident or absolute-only, while independent route-paging and high-N memory generators remain valid | [`perf/rib-ops-prefix-fixture-audit-2026-08.md`](perf/rib-ops-prefix-fixture-audit-2026-08.md) |
 | Attribute-intern hashing noise-floor recheck | Same-source A/B/B/A rerun of all 35 retained Criterion rows with a pinned core and frequency trace: the rich/shared decision rows are stable, but six other controls exceed the unchanged range/CV gates, so attribution remains not evaluated and no fingerprint prototype is authorized | [`perf/attr-intern-hashing-recheck-2026-08.md`](perf/attr-intern-hashing-recheck-2026-08.md), [`raw rows`](perf/artifacts/attr-intern-hashing-recheck-2026-08.csv) |
@@ -299,10 +299,10 @@ covered by later CI receipts). Procedures and results:
 | Cross-stack bgperf2 v0.67.0 refresh | Counterbalanced 80-cell same-host campaign against fresh pinned rustbgpd v0.67.0, BIRD 2.19.2, FRR 10.7.0, and GoBGP 4.8.0 builds. Seventy-nine cells reached the full table; the one rustbgpd 100-peer failure is disclosed beside three later balanced passes and one fresh-bridge pass. Successful-run medians cover five shapes; raw rows and exact image/source provenance are retained without making a CPU claim | [`perf/competitive-bgperf2-v0670-2026-08.md`](perf/competitive-bgperf2-v0670-2026-08.md), [`raw rows`](perf/artifacts/competitive-bgperf2-v0670-2026-08/results.csv) |
 | Cross-stack bgperf2 historical output | **Historical July harness output only; no current cross-daemon ranking is supported.** The five-shape four-daemon raw rows remain archived, but targets ran in fixed rustbgpd → BIRD → GoBGP → FRR order while earlier one-second samplers remained active. Only rustbgpd has a retained fresh no-cache build receipt; competitor provenance is incomplete, and FRR was gcov-instrumented. No ranking, ratio, slope, or sampler-derived memory correction is supported. The rustbgpd 30p × 1k raw-cgroup observations remain the measured 86.0 / 108.5 / 131.1 MiB range. OpenBGPD is an uncollected harness-defect cell, not a daemon result | [`perf/competitive-bgperf2-2026-07.md`](perf/competitive-bgperf2-2026-07.md), [`artifacts`](perf/artifacts/competitive-bgperf2-2026-07/README.md) |
 | Session-notification flapstorm depth | One host and one 700-session, 400,400-prefix run across three 50-session flap rounds. Ten phase checkpoints drain the notification accounting population to zero with zero parse/send/correctness errors; daemon-lifetime high-water rises from 8 to 30. This proves dequeue accounting only, not a per-round peak, capacity, latency, memory, bound, or optimization | [`artifacts`](perf/artifacts/session-notification-flapstorm-2026-08/README.md) |
-| End-to-end bgperf2 | Same-host convergence/total-time medians for rustbgpd, BIRD, GoBGP, and FRR, current at v0.84.0, plus historical CPU/peak raw cgroup-usage rows; no CPU or memory ranking | [`BENCHMARKS.md`](benchmarks.md#end-to-end-system-benchmarks) |
-| High-N RIB memory | Structural memory at 100k/500k/900k prefixes; A/B via `bench/compare-rib-memory.sh` under the shared host lock | [`BENCHMARKS.md`](benchmarks.md#memory-footprint), [`../bench/README.md`](../bench/README.md) |
+| End-to-end bgperf2 | Same-host convergence/total-time medians for rustbgpd, BIRD, GoBGP, and FRR, current at v0.84.0, plus historical CPU/peak raw cgroup-usage rows; no CPU or memory ranking | [`benchmarks.md`](benchmarks.md#end-to-end-system-benchmarks) |
+| High-N RIB memory | Structural memory at 100k/500k/900k prefixes; A/B via `bench/compare-rib-memory.sh` under the shared host lock | [`benchmarks.md`](benchmarks.md#memory-footprint), [`../bench/README.md`](../bench/README.md) |
 | Interned attribute-container layout | Pinned negative structural + DHAT receipt: at one unique set per seven prefixes, a slice Arc would add 17.7 MiB at 900k full RIB and 31.4 MiB at RR fanout, so the production migration is rejected | [`perf/attribute-layout-2026-08.md`](perf/attribute-layout-2026-08.md) |
-| EVPN M33 load gate | 50k reflected Type 2 routes + 60 s of 1k-rps churn | [`BENCHMARKS.md`](benchmarks.md#evpn-rr-scale-m33) |
+| EVPN M33 load gate | 50k reflected Type 2 routes + 60 s of 1k-rps churn | [`benchmarks.md`](benchmarks.md#evpn-rr-scale-m33) |
 | EVPN core-isolation transition loss | M121 lab topology, one 2,000 frames/s CE flow hashed to rustbgpd's all-active member, rustbgpd's underlay cut: with `[evpn_core_isolation]` the loss window median is 15 ms (`ac5a1b8d5`) and 15.5 ms (`090022493`) over 24 valid cycles each in a same-night A/B, worst 35.5 ms; with the action disabled every valid cycle loses the flow for the whole 8 s window (censored). One host and probe rate, uplink-carrier signal only; no hardware claim | [`perf/evpn-core-isolation-loss-2026-10-20.md`](perf/evpn-core-isolation-loss-2026-10-20.md), [`artifacts`](perf/artifacts/evpn-core-isolation-loss-2026-10-20/README.md) |
 
 ## Soak receipts
@@ -373,9 +373,9 @@ injected PR crash is required for that scheduling conclusion.
 ## Adding a receipt
 
 Write the detailed source document first (interop procedure in
-[`INTEROP.md`](interop.md), soak postmortem as `docs/soaks/soak-*.md` with artifacts
+[`interop.md`](interop.md), soak postmortem as `docs/soaks/soak-*.md` with artifacts
 under `docs/artifacts/soak/<run-id>/`, perf receipt under `docs/perf/`), then
-add the row here and in [`OPERATIONAL_PROOF.md`](operational-proof.md).
+add the row here and in [`operational-proof.md`](operational-proof.md).
 
 Keep the evidence proportional to the claim: retain the raw CSV or log, exact
 source commit, workload and environment, and an explicit sentence bounding

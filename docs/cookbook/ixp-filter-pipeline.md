@@ -87,8 +87,7 @@ PeeringDB numbers can be far above what a member sends.
 [`rbgp neighbor prefix-limits --clients-yml`](../reference/operations.md#prefix-limits-far-above-real-use)
 prints lower limits, based on current counts, as `clients.yml` entries to merge.
 
-The command's output format is arouteserver's, not ours: 1.23.2 through
-1.27.0, the [supported versions](../../tools/rs-config-render/README.md#input-formats),
+The command's output format is arouteserver's, not ours: 1.23.2 and 1.24.0 through 1.27.0, the [supported versions](../../tools/rs-config-render/README.md#input-formats),
 emit a *sectioned report* (per-key heading plus a YAML fragment). The
 renderer auto-detects and ingests that form directly, alongside the
 single-document YAML equivalent its fixtures use — no conversion step.

@@ -638,7 +638,7 @@ doing real work — the Criterion and RIB-memory compare scripts directly,
 the soak harnesses via the shared `tests/soak/host-lock.sh` helper. If
 the lock is already held the script exits with a clear error rather than
 producing useless numbers next to a busy soak (and vice versa). See
-`tests/soak/README.md` ("Host mutex") for the sudo / `$HOME` trap —
+the host mutex section at the top of `tests/soak/README.md` for the sudo / `$HOME` trap —
 running soak as root moves the lock under `/root/...` and bypasses
 the guard.
 

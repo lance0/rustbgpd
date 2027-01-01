@@ -83,6 +83,7 @@ wire decode results to its callers, so also read the
   reports it: `Absent` (no Role capability), `Assigned(BgpRole)` (the first
   assigned value), or `Unrecognized(Bytes)` (only unassigned or wrong-length
   values; holds the first one's raw bytes). `#[non_exhaustive]`
+- **`LocalAsnMode`**, **`PeerConfig::global_asn`** and **`PeerConfig::local_asn_mode`** — the per-neighbor local ASN override (`replace`, `keep-global`, `prepend-both`).
 - **`NegotiatedSession`** — post-OPEN capabilities: families, Add-Path modes
   (use `NegotiatedSession::add_path_receive_args()` to pass the receive flags to
   `UpdateMessage::parse` / `parse_revised`), `peer_paths_limits` /

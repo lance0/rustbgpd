@@ -50,8 +50,8 @@ for the distinction from malformed Prefix-SID handling and the
 ## Best-path explain
 
 Run `rbgp rib --prefix PREFIX --explain` to compare the winner with each
-alternative. If the earlier staleness checks tie, and validation when
-`rank_by_validation` is set, higher local preference wins before shorter AS path.
+alternative. After the staleness checks and, when `rank_by_validation` is set,
+the RPKI and ASPA checks, higher local preference wins before shorter AS path.
 
 Best-path and export explanations infer IPv4 or IPv6 from the exact prefix.
 An optional `--family` must be a matching IPv4/IPv6 unicast alias; conflicting

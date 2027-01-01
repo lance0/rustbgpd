@@ -304,8 +304,8 @@ member individually.
     `ttl_security` with `ttl_security_hops` on a peer that also transmits GTSM
     TTL / Hop Limit 255 when the distance should be bounded. This describes the
     mechanism, not an interoperability receipt.
-    See [CONFIGURATION.md](../reference/configuration.md) and
-    [LIMITATIONS.md](../reference/limitations.md).
+    See [configuration.md](../reference/configuration.md) and
+    [limitations.md](../reference/limitations.md).
 
 [^multihop-frr]: [FRR latest](https://docs.frrouting.org/en/latest/bgp.html#clicmd-neighbor-PEER-ebgp-multihop)
     documents `neighbor PEER ebgp-multihop` and states that "when the neighbor
@@ -431,7 +431,7 @@ member individually.
 [^lg]: This row records a looking-glass surface the project itself
     ships. rustbgpd's is the in-tree `examples/birdwatcher-adapter`, which
     serves Birdwatcher-shaped endpoints for Alice-LG from the gRPC API
-    ([OPERATIONS.md](../reference/operations.md#looking-glass-birdwatcher-shaped-rest-subset));
+    ([operations.md](../reference/operations.md#looking-glass-birdwatcher-shaped-rest-subset));
     OpenBGPD ships `bgplgd` in its portable tree. FRR, BIRD, and GoBGP
     rely on third-party frontends:
     [Alice-LG](https://github.com/alice-lg/alice-lg) has backends for
@@ -520,6 +520,8 @@ member individually.
     export through the ADR-0061 reconciler, including ECMP / weighted multipath
     and runtime `SetFibTable` / `DeleteFibTable` / `ListFibTables` CRUD. It is
     not a default-on full routing-suite FIB manager or Zebra replacement.
+    The route protocol is set per table, and kernel routes can be kept across a
+    [prepared restart](../reference/configuration.md#prepared-restart).
 
 [^unnum]: Interface-scoped BGP over IPv6 link-local carrying IPv4 unicast via
     RFC 8950. rustbgpd ships static interface-bound neighbors (operator supplies
@@ -745,7 +747,7 @@ the route-heavy shape primarily to the three-layer RIB model
 (Adj-RIB-In + Loc-RIB + Adj-RIB-Out) and its route-map / prefix-index
 storage. OpenBGPD is absent because a bgperf2 harness defect prevented it
 from starting, not because of a daemon result. See
-[BENCHMARKS.md](../benchmarks.md) for the full cross-stack tables and
+[benchmarks.md](../benchmarks.md) for the full cross-stack tables and
 [the cross-stack receipt](../perf/competitive-bgperf2-2026-07.md) for
 per-run values, plus the [controlled attribution
 receipt](../perf/per-peer-rss-attribution-2026-07.md) for the correction.

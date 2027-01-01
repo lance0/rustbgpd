@@ -280,13 +280,15 @@ rbgp config import <source> [--format bird|frr|gobgp] [--out <path>]
 
 ### Peers and BFD
 
+The `neighbor add` line shows common options; `rbgp neighbor <addr> add --help` lists them all. The `--local-asn-mode` values are defined in [Local ASN override](../../docs/reference/configuration.md#local-asn-override-local_asn-and-local_asn_mode).
+
 ```bash
 rbgp neighbor
 rbgp neighbor --wide                        # add Source/MsgRcvd/MsgSent/Flaps/RRC/Slow/State/PfxRcd columns
 rbgp summary                                # alias for neighbor list
 rbgp neighbor <addr>
 rbgp neighbor <addr> --compare <NEIGHBOR>   # compare live update-group membership
-rbgp neighbor <addr> add --remote-asn <asn> [--peer-group <name>] [--families <list>] [--route-server-client|--no-route-server-client] [--per-client-best|--no-per-client-best] [--role <role>] [--strict-role|--no-strict-role] [--no-add-path]
+rbgp neighbor <addr> add --remote-asn <asn> [--peer-group <name>] [--families <list>] [--route-server-client|--no-route-server-client] [--per-client-best|--no-per-client-best] [--role <role>] [--strict-role|--no-strict-role] [--no-add-path] [--local-address <ip>] [--local-asn <asn> [--local-asn-mode replace|keep-global|prepend-both]]
 rbgp neighbor <addr> enable
 rbgp neighbor <addr> disable --reason "maintenance"
 rbgp neighbor <addr> reset [--reason "maintenance"]   # Cease/Administrative Reset; static peers retry, dynamic peers reconnect inbound

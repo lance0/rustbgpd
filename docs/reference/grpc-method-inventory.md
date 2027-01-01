@@ -71,6 +71,8 @@ the JSON artifact.
 
 ## Classification scheme
 
+Compatibility is classified only by v1-stable-surface.json; a missing outside-v1 note is not a promise.
+
 Every RPC is tagged with exactly one of four tiers. The criteria are
 **worst-case effect on any accepted gRPC credential or principal**, not
 nominal use.

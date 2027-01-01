@@ -1,5 +1,7 @@
 # Older BGP neighbors
 
+> **Document class: REFERENCE.**
+
 These 28 releases exchanged IPv4 and IPv6 unicast routes as members of a
 rustbgpd route server and as clients of a rustbgpd route reflector. Two manual
 labs used Linux containers on one Ethernet segment: the first tested 22

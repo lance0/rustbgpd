@@ -335,7 +335,7 @@ values are derived from them:
   paths hold. The terminal action is a bare `_exit(70)` — no handlers,
   no unwinding, no allocation — so nothing a wedged owner is stuck on
   can postpone it.
-- **`TimeoutStopSec=32min` in the shipped unit** exists so systemd
+- **`TimeoutStopSec=32min` in the shipped host units** (33 minutes in the container unit) exists so systemd
   never SIGKILLs a legitimately settling transaction: an explicit
   `systemctl stop` on a daemon that owns a mutation waits for
   settlement or the watchdog (30 minutes + 5 seconds), and 32 minutes
