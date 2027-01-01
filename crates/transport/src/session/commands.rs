@@ -2484,6 +2484,11 @@ impl PeerSession {
                 self.start_outbound_replay(reply).await;
                 ControlFlow::Continue(())
             }
+            PeerCommand::SetBmpViews { tx, filter, reply } => {
+                let result = self.apply_bmp_views(tx, filter);
+                let _ = reply.send(result);
+                ControlFlow::Continue(())
+            }
             PeerCommand::SendRouteRefresh { ticket, .. } if !ticket.claim() => {
                 info!(
                     peer = %self.peer_label,

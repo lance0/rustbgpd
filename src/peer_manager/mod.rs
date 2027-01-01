@@ -42,6 +42,7 @@ use crate::policy_admin::{
 
 mod admission;
 mod bfd;
+mod bmp;
 mod conditional;
 mod configured_owners;
 mod connection_log;
@@ -972,6 +973,8 @@ pub struct PeerManager {
     /// The daemon-wide bound on bulk route input queued for the RIB, handed
     /// to every session it spawns beside `rib_tx`.
     fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
+    bmp_queries: Option<mpsc::Sender<RibUpdate>>,
+    bmp_runtime: Option<Box<bmp::Runtime>>,
     /// Optional BMP event sender (None when BMP not configured).
     bmp_tx: Option<mpsc::Sender<BmpEvent>>,
     /// RPKI/ASPA validation snapshot receiver, cloned to each peer session.
@@ -2511,6 +2514,8 @@ impl PeerManager {
             rib_tx,
             fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest::disabled(),
             bmp_tx,
+            bmp_queries: None,
+            bmp_runtime: None,
             validation_rx,
             session_notify_tx,
             session_notify_rx,
@@ -2679,14 +2684,6 @@ impl PeerManager {
         None
     }
 
-    fn bmp_monitor_enabled(&self, view: crate::config::BmpMonitorView) -> bool {
-        self.current_config.bmp.as_ref().is_some_and(|bmp| {
-            bmp.collectors
-                .iter()
-                .any(|collector| collector.monitor.contains(&view))
-        })
-    }
-
     #[expect(
         clippy::too_many_lines,
         reason = "maps every per-peer config field into TransportConfig in one audited place"
@@ -2811,15 +2808,11 @@ impl PeerManager {
         transport.reject_retention_capacity = diagnostics.reject_retention_capacity;
         // RFC 9324: `[rpki]` is restart-required, so construction-time reads hold.
         transport.local_revalidation = self.local_revalidation();
-        // RFC 8671: tap outbound UPDATEs for BMP only when some collector
-        // actually monitors the post-policy Adj-RIB-Out stream ([bmp]
-        // changes require a restart, so read-at-construction is
-        // authoritative for the session's lifetime).
-        transport.bmp_rib_in_pre =
-            self.bmp_monitor_enabled(crate::config::BmpMonitorView::RibInPre);
-        transport.bmp_rib_in_post =
-            self.bmp_monitor_enabled(crate::config::BmpMonitorView::RibInPost);
-        transport.bmp_rib_out = self.bmp_monitor_enabled(crate::config::BmpMonitorView::RibOutPost);
+        // A staged snapshot can still roll back. Use only published taps.
+        let views = self.active_bmp_views();
+        transport.bmp_rib_in_pre = views.rib_in_pre;
+        transport.bmp_rib_in_post = views.rib_in_post;
+        transport.bmp_rib_out = views.rib_out_post;
         transport
     }
 
@@ -2939,14 +2932,12 @@ impl PeerManager {
             }
         }
         let refuse =
-            self.bmp_identity_conflict() == Some(crate::config::BmpIdentityConflict::Refuse);
+            candidate.bmp_identity_conflict() == Some(crate::config::BmpIdentityConflict::Refuse);
         for keys in by_address.values().filter(|keys| keys.len() > 1) {
-            // Configuration validation refuses two static neighbors at one
-            // address under a refusing collector, so the new one meets a
-            // live endpoint here.
+            // Enabling a refusing collector can expose an already live pair.
             if refuse
-                && let Some(new) = keys.iter().find(|key| !self.peers.contains_key(key))
                 && let Some(holder) = keys.iter().find(|key| self.peers.contains_key(key))
+                && let Some(new) = keys.iter().find(|key| *key != holder)
             {
                 return Err(format!(
                     "bmp_identity_conflict: neighbor {new} uses {}, which {holder} holds, \
@@ -3545,6 +3536,9 @@ impl PeerManager {
                 if result.is_ok() {
                     self.metrics.record_policy_generation_loaded();
                 }
+                if result.is_ok() {
+                    self.publish_bmp();
+                }
                 let _ = reply.send(result.map_err(|failure| failure.code));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
@@ -3958,6 +3952,7 @@ impl PeerManager {
                         error!(%error, "peer shutdown worker failed");
                     }
                 }
+                boxed(|| self.shutdown_bmp()).await;
                 // Final lifetime-0 Router Advertisements (RFC 4861 §6.2.5).
                 self.unnumbered_runtime.clear_gtsm_in_flight();
                 if let Some(unnumbered) = self.unnumbered.take() {
@@ -4153,22 +4148,22 @@ impl PeerManager {
             error!(%error, "initial configured-owner publication failed");
             return;
         }
-        let mut bmp_stats_interval = self.bmp_tx.as_ref().map(|_| {
-            let mut interval =
-                tokio::time::interval(std::time::Duration::from_secs(BMP_STATS_INTERVAL_SECS));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval
-        });
-        // Consume the immediate first tick so the first report is emitted
-        // after one full interval.
-        if let Some(interval) = bmp_stats_interval.as_mut() {
-            interval.tick().await;
-        }
+        self.publish_bmp();
+        let mut bmp_stats_interval = None;
 
         // Publish the configured sessions with the startup admin overlay.
         self.republish_bfd_desired();
 
         loop {
+            if self.bmp_tx.is_some() != bmp_stats_interval.is_some() {
+                bmp_stats_interval = self.bmp_tx.as_ref().map(|_| {
+                    let period = Duration::from_secs(BMP_STATS_INTERVAL_SECS);
+                    let mut interval =
+                        tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    interval
+                });
+            }
             if self.dampening_control_failed {
                 tracing::error!(
                     "dampening source retirement is unacknowledged; terminating peer manager"
@@ -4333,9 +4328,12 @@ impl PeerManager {
                         // (the daemon re-accepted the artifacts). A rejected
                         // reload aborts before this command is ever sent.
                         self.metrics.record_policy_generation_loaded();
-                            let result = boxed(|| self.settle_snapshot_imports()).await;
+                            let result = match boxed(|| self.settle_snapshot_imports()).await {
+                                Ok(()) => {self.publish_bmp(); Ok(())},
+                                Err(failed) => Err(failed.join("; ")),
+                            };
                             if let Some(ack) = ack {
-                                let _ = ack.send(result.map_err(|failed| failed.join("; ")));
+                                let _ = ack.send(result);
                             }
                         }
                         Some(InternalCommand::PlanAcceptedTransactionConfig {
@@ -4552,6 +4550,7 @@ impl PeerManager {
                         None => std::future::pending::<()>().await,
                     }
                 } => self.check_due_retained_dynamic(),
+                step = bmp::progress(&mut self.bmp_runtime) => self.advance_bmp(step),
                 answer = Self::receive_retention_pass(&mut self.retention.pass) => {
                     self.finish_retention_pass(answer);
                 }

@@ -1696,3 +1696,104 @@ fn transaction_v1_refuses_changes_no_executor_applies() {
         assert!(!class.is_committable(), "{section}: {class:?}");
     }
 }
+
+#[test]
+fn transaction_v1_bmp_is_live_alone_mixed_and_on_rollback() {
+    let absent = parse(valid_toml()).unwrap();
+    let with_collector = format!(
+        "{}\n[bmp]\nsys_name = \"edge\"\n[[bmp.collectors]]\naddress = \"192.0.2.20:5000\"\nmonitor = [\"loc_rib\"]\n",
+        valid_toml()
+    );
+    let present = parse(&with_collector).unwrap();
+
+    for (old, new) in [(&absent, &present), (&present, &absent)] {
+        let diff = diff_config(old, new);
+        assert!(diff.bmp_changed);
+        assert!(diff.has_reload_applied_changes());
+        assert!(!diff.has_restart_required_changes());
+        assert!(
+            diff.bmp_changes
+                .iter()
+                .all(|change| { change.impact == Some(ConfigFieldImpact::HotApplied) })
+        );
+        let class = classify_config_transaction_v1(&diff);
+        assert_eq!(class.supported_sections, [TRANSACTION_BMP_SECTION]);
+        assert!(class.unsupported_sections.is_empty(), "{class:?}");
+        assert!(class.restart_required_sections.is_empty(), "{class:?}");
+        assert!(class.is_committable(), "{class:?}");
+        let json = config_diff_json_value(&diff);
+        assert_eq!(json["reload_applied"]["bmp_changed"], true);
+        assert!(json["restart_required"]["bmp_changed"].is_null());
+        let text = format_config_diff(&diff);
+        assert!(text.contains("[bmp] collectors reconciled"), "{text}");
+        assert!(!text.contains("Restart-required changes:"), "{text}");
+    }
+
+    // Collector identity is the configured address text, so reordering the
+    // list is not a change.
+    let two = |order: &[&str]| {
+        let collector = |address: &str| {
+            format!("[[bmp.collectors]]\naddress = \"{address}\"\nmonitor = [\"rib_in_pre\"]\n")
+        };
+        parse(&format!(
+            "{}\n[bmp]\n{}",
+            valid_toml(),
+            order
+                .iter()
+                .map(|address| collector(address))
+                .collect::<String>()
+        ))
+        .unwrap()
+    };
+    let first = two(&["192.0.2.20:5000", "192.0.2.21:5000"]);
+    let reversed = two(&["192.0.2.21:5000", "192.0.2.20:5000"]);
+    let reorder = diff_config(&first, &reversed);
+    assert!(!reorder.has_any_changes(), "{:?}", reorder.bmp_changes);
+    assert!(classify_config_transaction_v1(&reorder).is_noop());
+
+    // `sys_name` alone is still a live BMP change.
+    let mut renamed = present.clone();
+    renamed.bmp.as_mut().unwrap().sys_name = "edge-2".to_string();
+    let diff = diff_config(&present, &renamed);
+    assert!(diff.bmp_changed);
+    assert_eq!(
+        classify_config_transaction_v1(&diff).supported_sections,
+        [TRANSACTION_BMP_SECTION]
+    );
+    assert!(classify_config_transaction_v1(&diff).is_committable());
+
+    // A BMP edit mixes with a neighbor edit and stays one full-snapshot family.
+    let added_neighbor =
+        format!("{with_collector}\n[[neighbors]]\naddress = \"10.0.0.3\"\nremote_asn = 65003\n");
+    let mixed = parse(&added_neighbor).unwrap();
+    let diff = diff_config(&absent, &mixed);
+    let class = classify_config_transaction_v1(&diff);
+    assert_eq!(
+        class.supported_sections,
+        ["[[neighbors]] add", TRANSACTION_BMP_SECTION]
+    );
+    assert!(class.is_committable(), "{class:?}");
+    assert!(class.restart_required_sections.is_empty(), "{class:?}");
+
+    // The FIB executor does not adopt the full candidate, so BMP plus FIB is
+    // refused as mixed families.
+    let with_fib = |metric: u32, sys_name: &str| {
+        format!(
+            "{}\n[bmp]\nsys_name = \"{sys_name}\"\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = {metric}\nfamilies = [\"ipv4_unicast\"]\n",
+            valid_toml()
+        )
+    };
+    let fib_old = parse(&with_fib(100, "edge")).unwrap();
+    let fib_new = parse(&with_fib(200, "edge-2")).unwrap();
+    let diff = diff_config(&fib_old, &fib_new);
+    let class = classify_config_transaction_v1(&diff);
+    assert!(
+        class
+            .unsupported_sections
+            .iter()
+            .any(|section| section == "mixed transaction families"),
+        "{class:?}"
+    );
+    assert!(!class.is_committable(), "{class:?}");
+    assert!(class.restart_required_sections.is_empty(), "{class:?}");
+}

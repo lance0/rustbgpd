@@ -1191,9 +1191,7 @@ impl PeerSession {
                     self.read_buf
                         .set_max_message_len(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN);
                     // Cache raw OPEN PDU for BMP Peer Up
-                    if self.bmp_tx.is_some() {
-                        self.local_open_pdu = Some(encoded.clone());
-                    }
+                    self.local_open_pdu = Some(encoded.clone());
                     let gtsm_baseline = if self.inbound_gtsm_gate_pending {
                         self.inbound_gtsm_gate_pending = false;
                         match self.prepare_inbound_gtsm_open_ack_baseline() {

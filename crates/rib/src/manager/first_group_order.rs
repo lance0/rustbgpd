@@ -102,6 +102,8 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::SetPeerSessionExportPolicy { .. }
         | RibUpdate::SetPeerSourceContext { .. }
         | RibUpdate::SetPeerBmpRibInPostContext { .. }
+        | RibUpdate::SetLiveBmpContext { .. }
+        | RibUpdate::SetBmpSources { .. }
         | RibUpdate::SetPeerPolicyContext { .. }
         | RibUpdate::SetPeerExportPolicyCounters { .. }
         | RibUpdate::SetPeerExportContext { .. }

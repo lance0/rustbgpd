@@ -119,6 +119,8 @@ impl BmpReplay {
 /// The event queue may be full, so eviction cannot use that queue.
 #[derive(Debug, Default)]
 pub struct BmpPeerEpoch {
+    /// This Peer Up follows a gap in the live mirror, not a fresh BGP OPEN.
+    pub(crate) recover_pre: bool,
     sent: std::sync::Mutex<bool>,
     abandoned: std::sync::atomic::AtomicBool,
     wake: std::sync::OnceLock<Option<std::sync::Arc<tokio::sync::Notify>>>,
@@ -138,6 +140,16 @@ pub trait BmpPreSource: std::fmt::Debug + Send + Sync {
 }
 
 impl BmpPeerEpoch {
+    /// Start an epoch after lost mirror events. Existing collectors need the
+    /// retained input as well as Peer Up to rebuild their pre-policy view.
+    #[must_use]
+    pub fn after_loss() -> Self {
+        Self {
+            recover_pre: true,
+            ..Self::default()
+        }
+    }
+
     /// Let collectors read the session's pre-policy table from now on. The
     /// session calls this when it starts to keep that input, also under a Peer
     /// Up that it has sent; only the first call counts.
@@ -681,6 +693,16 @@ pub struct BmpMonitorFilter {
     pub loc_rib: bool,
 }
 
+impl BmpMonitorFilter {
+    pub(crate) const fn monitors_input(self, post_policy: bool) -> bool {
+        if post_policy {
+            self.rib_in_post
+        } else {
+            self.rib_in_pre
+        }
+    }
+}
+
 impl Default for BmpMonitorFilter {
     /// Pre-RFC 8671 behavior: Adj-RIB-In monitoring only.
     fn default() -> Self {
@@ -704,6 +726,31 @@ pub struct BmpClientConfig {
     pub reconnect_interval: u64,
     /// BMP wire version framed for this collector (default: v3).
     pub version: BmpVersion,
+}
+
+/// Desired configuration of one live BMP collector.
+///
+/// The manager reconciles its active collector set against a complete list
+/// of these specs without restarting BGP sessions. `address` is the
+/// configured address text that identifies the collector across updates;
+/// `identity` carries the serialized full collector configuration so any
+/// other configuration change replaces the collector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BmpCollectorSpec {
+    /// Configured collector address text, parsed as a numeric `SocketAddr`.
+    pub address: String,
+    /// Route-monitoring views selected for this collector.
+    pub filter: BmpMonitorFilter,
+    /// BMP wire version framed for this collector.
+    pub version: BmpVersion,
+    /// Maximum delay between reconnection attempts, in seconds.
+    pub reconnect_interval: u64,
+    /// `sysName` information TLV sent in this collector's Initiation.
+    pub sys_name: String,
+    /// `sysDescr` information TLV sent in this collector's Initiation.
+    pub sys_descr: String,
+    /// Serialized full collector configuration.
+    pub identity: String,
 }
 
 #[cfg(test)]

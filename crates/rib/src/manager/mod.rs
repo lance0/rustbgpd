@@ -4770,6 +4770,79 @@ impl RibManager {
         self
     }
 
+    /// Install or replace the live BMP event taps. A stream absent from the
+    /// update is disconnected and releases the framing it owned; re-enabling
+    /// rebuilds framing from `SetLiveBmpContext` or a new session's `PeerUp`.
+    fn handle_set_bmp_sources(
+        &mut self,
+        loc_rib: Option<(
+            mpsc::Sender<rustbgpd_bmp::BmpEvent>,
+            Arc<tokio::sync::Notify>,
+        )>,
+        rib_in_post: Option<(
+            mpsc::Sender<rustbgpd_bmp::BmpEvent>,
+            Arc<tokio::sync::Notify>,
+        )>,
+    ) {
+        let (bmp_tx, bmp_loss) = match loc_rib {
+            Some((tx, loss)) => (Some(tx), Some(loss)),
+            None => (None, None),
+        };
+        self.bmp_tx = bmp_tx;
+        self.bmp_loc_rib_loss = bmp_loss;
+        let (post_tx, post_loss) = match rib_in_post {
+            Some((tx, loss)) => (Some(tx), Some(loss)),
+            None => (None, None),
+        };
+        self.bmp_in_post_tx = post_tx;
+        self.bmp_in_post_loss = post_loss;
+        if self.bmp_in_post_tx.is_none() {
+            self.bmp_in_post_peers.clear();
+            self.pending_peer_bmp_in_post_context = PendingSessionMap::default();
+            for sessions in self.live_sessions.values_mut() {
+                for record in sessions {
+                    record.bmp_in_post_context = None;
+                }
+            }
+        }
+    }
+
+    /// Install or replace the post-policy BMP framing of an established
+    /// session while post-policy monitoring is enabled. A stale or
+    /// unregistered session is ignored; a displaced live session updates only
+    /// its record so a collision failback restores it. A context for a
+    /// session whose registration has not installed waits in that record for
+    /// `register_active_session`.
+    fn handle_set_live_bmp_context(
+        &mut self,
+        peer: PeerId,
+        session_id: u64,
+        context: crate::update::PeerBmpRibInPostContext,
+    ) {
+        if !self.bmp_in_post_wanted() {
+            return;
+        }
+        let current = self.current_session_id(peer) == Some(session_id);
+        let registered = self.outbound_session_ids.get(&peer) == Some(&session_id)
+            || (self.pending_initial_registrations.contains(&peer)
+                && self
+                    .source_departure
+                    .as_ref()
+                    .is_none_or(|departure| departure.source != peer));
+        let Some(record) = self.live_sessions.get_mut(&peer).and_then(|sessions| {
+            sessions
+                .iter_mut()
+                .find(|record| record.session_id == session_id)
+        }) else {
+            return;
+        };
+        record.bmp_in_post_context = Some(context.clone());
+        if current && registered {
+            self.metrics.seed_bmp_rib_source_drops(&peer.label());
+            self.bmp_in_post_peers.insert(peer, context);
+        }
+    }
+
     /// Install the startup-frozen RFC 4724 restarting-speaker waiter roster.
     /// Called before the actor starts; cold starts leave the gate absent.
     #[must_use]
@@ -7592,15 +7665,42 @@ impl RibManager {
                 four_octet_as,
                 add_path_receive_families,
             } => {
-                self.pending_peer_bmp_in_post_context.insert(
-                    (peer, session_id),
-                    crate::update::PeerBmpRibInPostContext {
-                        connection_id,
-                        four_octet_as,
-                        add_path_receive_families,
-                    },
-                );
+                // A late staging message after post-policy monitoring was
+                // disabled must not resurrect framing for a session.
+                if self.bmp_in_post_wanted() {
+                    self.pending_peer_bmp_in_post_context.insert(
+                        (peer, session_id),
+                        crate::update::PeerBmpRibInPostContext {
+                            connection_id,
+                            four_octet_as,
+                            add_path_receive_families,
+                        },
+                    );
+                }
             }
+            RibUpdate::SetBmpSources {
+                loc_rib,
+                rib_in_post,
+                reply,
+            } => {
+                self.handle_set_bmp_sources(loc_rib, rib_in_post);
+                let _ = reply.send(());
+            }
+            RibUpdate::SetLiveBmpContext {
+                peer,
+                session_id,
+                connection_id,
+                four_octet_as,
+                add_path_receive_families,
+            } => self.handle_set_live_bmp_context(
+                peer,
+                session_id,
+                crate::update::PeerBmpRibInPostContext {
+                    connection_id,
+                    four_octet_as,
+                    add_path_receive_families,
+                },
+            ),
             RibUpdate::SetPeerWithheldFamilies {
                 peer,
                 session_id,

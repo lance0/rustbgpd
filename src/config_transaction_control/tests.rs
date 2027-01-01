@@ -15423,6 +15423,20 @@ fn interface_only_sections_join_the_snapshot_staging_families() {
         let sections = [others, vec![section("[policy.explain]")]].concat();
         assert_eq!(apply_family(&sections), Some(family), "{sections:?}");
     }
+    for (others, family) in [
+        (vec![], ApplyFamily::CatalogSnapshot),
+        (
+            vec![section(TRANSACTION_NEIGHBOR_ADD_SECTION)],
+            ApplyFamily::StaticNeighbors,
+        ),
+        (
+            vec![section(TRANSACTION_DYNAMIC_SECTION)],
+            ApplyFamily::DynamicNeighbors,
+        ),
+    ] {
+        let sections = [others, vec![section(TRANSACTION_BMP_SECTION)]].concat();
+        assert_eq!(apply_family(&sections), Some(family), "{sections:?}");
+    }
     assert_eq!(
         apply_family(&[section(TRANSACTION_INTERFACE_ONLY_SECTION)]),
         Some(ApplyFamily::CatalogSnapshot)
@@ -17982,5 +17996,197 @@ mod bfd_catalog {
             );
             assert_eq!(profiles(&c).await, before);
         }
+    }
+}
+
+mod bmp_switch {
+    use super::*;
+
+    fn bmp_candidate_toml() -> String {
+        base_toml(
+            r#"
+[bmp]
+sys_name = "edge"
+
+[[bmp.collectors]]
+address = "192.0.2.20:5000"
+monitor = ["loc_rib"]
+"#,
+        )
+    }
+
+    fn bmp_controller(
+        previous_toml: String,
+        metrics: BgpMetrics,
+    ) -> (
+        ConfigTransactionController,
+        Arc<Mutex<String>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let snapshot_toml = Arc::new(Mutex::new(previous_toml));
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let (peer_tx, peer_rx) = mpsc::channel(8);
+        tokio::spawn(fake_snapshot_peer_manager(
+            peer_rx,
+            plan(
+                RuntimeConfigTransactionStatus::Committable,
+                vec!["[bmp]".to_string()],
+            ),
+            snapshot_toml.clone(),
+            peers,
+        ));
+        let (config_tx, config_rx) = mpsc::channel(8);
+        let ack_task = tokio::spawn(ack_config_transaction_commits(config_rx));
+        let controller = with_test_preloaded_plan(
+            ConfigTransactionController::new(
+                FibTableControlDeps {
+                    confirm_journal_path: None,
+                    ..deps_value(None, peer_tx, Some(config_tx), Vec::new())
+                },
+                metrics,
+            ),
+            plan(
+                RuntimeConfigTransactionStatus::Committable,
+                vec!["[bmp]".to_string()],
+            ),
+            snapshot_toml.clone(),
+        );
+        (controller, snapshot_toml, ack_task)
+    }
+
+    #[tokio::test]
+    async fn bmp_apply_reports_running_switch_only_while_pending() {
+        let candidate_toml = bmp_candidate_toml();
+        for pending in [false, true] {
+            let metrics = BgpMetrics::new();
+            metrics.set_bmp_switch_pending(pending);
+            let (controller, snapshot_toml, ack_task) = bmp_controller(base_toml(""), metrics);
+            let response = controller
+                .clone()
+                .apply(plain_transaction_request(candidate_toml.clone()))
+                .await
+                .expect("BMP transaction must be accepted");
+            assert_eq!(
+                response.status,
+                proto::ConfigTransactionPlanStatus::Committable as i32
+            );
+            assert_eq!(
+                response.human_text.matches(BMP_SWITCH_PENDING_NOTE).count(),
+                usize::from(pending),
+                "{pending}: {}",
+                response.human_text
+            );
+            if pending {
+                assert!(
+                    response
+                        .human_text
+                        .contains("BMP collector switch had not finished"),
+                    "{}",
+                    response.human_text
+                );
+            }
+            assert_snapshot_matches_config(&snapshot_toml.lock().await, &candidate_toml);
+            ack_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_bmp_apply_and_confirm_report_running_switch() {
+        let metrics = BgpMetrics::new();
+        metrics.set_bmp_switch_pending(true);
+        let previous_toml = base_toml("");
+        let candidate_toml = bmp_candidate_toml();
+        let (controller, snapshot_toml, ack_task) = bmp_controller(previous_toml, metrics);
+        let response = controller
+            .clone()
+            .apply(confirmed_dynamic_request(
+                candidate_toml.clone(),
+                "deploy-bmp",
+                60,
+            ))
+            .await
+            .expect("confirmed BMP apply must be accepted");
+        assert_eq!(
+            response.human_text.matches(BMP_SWITCH_PENDING_NOTE).count(),
+            1,
+            "{}",
+            response.human_text
+        );
+        assert!(
+            response
+                .human_text
+                .contains("Confirmed transaction pending")
+        );
+        let confirmed = controller
+            .clone()
+            .confirm(proto::ConfirmConfigTransactionRequest {
+                confirm_id: "deploy-bmp".to_string(),
+            })
+            .await
+            .expect("confirm must accept the settled transaction");
+        assert!(confirmed.human_text.contains("committed permanently"));
+        assert_eq!(
+            confirmed
+                .human_text
+                .matches(BMP_SWITCH_PENDING_NOTE)
+                .count(),
+            1,
+            "{}",
+            confirmed.human_text
+        );
+        assert!(
+            confirmed
+                .confirmation
+                .as_ref()
+                .expect("confirmation record")
+                .human_text
+                .contains(BMP_SWITCH_PENDING_NOTE)
+        );
+        let status = controller.status().await.expect("status must succeed");
+        assert_eq!(status.human_text, confirmed.human_text);
+        assert_snapshot_matches_config(&snapshot_toml.lock().await, &candidate_toml);
+        ack_task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bmp_timer_undo_reports_running_switch() {
+        let metrics = BgpMetrics::new();
+        metrics.set_bmp_switch_pending(true);
+        let previous_toml = base_toml("");
+        let candidate_toml = bmp_candidate_toml();
+        let (controller, snapshot_toml, ack_task) = bmp_controller(previous_toml.clone(), metrics);
+        controller
+            .clone()
+            .apply(confirmed_dynamic_request(
+                candidate_toml.clone(),
+                "deploy-bmp",
+                1,
+            ))
+            .await
+            .expect("confirmed BMP apply must be accepted");
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        drop(controller.deps.lock.acquire().await.expect("coordinator"));
+        let status = controller.status().await.expect("status must succeed");
+        let confirmation = status.confirmation.as_ref().expect("confirmation record");
+        assert_eq!(
+            proto::ConfigTransactionConfirmationStatus::try_from(confirmation.status),
+            Ok(proto::ConfigTransactionConfirmationStatus::AutoReverted)
+        );
+        assert!(
+            status
+                .human_text
+                .contains("timed out and was automatically rolled back"),
+            "{}",
+            status.human_text
+        );
+        assert_eq!(
+            status.human_text.matches(BMP_SWITCH_PENDING_NOTE).count(),
+            1,
+            "{}",
+            status.human_text
+        );
+        assert!(confirmation.human_text.contains(BMP_SWITCH_PENDING_NOTE));
+        assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
+        ack_task.abort();
     }
 }

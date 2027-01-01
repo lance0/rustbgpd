@@ -1567,6 +1567,67 @@ fn outbound_resync_check(identity: &str, n: &crate::proto::NeighborState) -> Opt
     })
 }
 
+/// `bmp.switch_pending`: the live BMP collector switch gauge from the metrics
+/// scrape. Absent on daemons that predate it, green at 0, yellow at 1 because
+/// the accepted configuration may not yet be applied to every collector.
+fn bmp_switch_pending_check(metrics: Option<&str>) -> Option<Check> {
+    let metrics = metrics?;
+    const NAME: &str = "bmp.switch_pending";
+    let mut pending = None;
+    let mut malformed = false;
+    for line in metrics.lines().map(str::trim_start) {
+        let Some(rest) = line.strip_prefix("bmp_switch_pending") else {
+            continue;
+        };
+        if !rest.starts_with([' ', '\t']) {
+            continue;
+        }
+        let mut fields = rest.split_ascii_whitespace();
+        let value = fields
+            .next()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite());
+        let timestamp_ok = match fields.next() {
+            Some(timestamp) => timestamp.parse::<i64>().is_ok(),
+            None => true,
+        };
+        let Some(value) = value else {
+            malformed = true;
+            continue;
+        };
+        if !timestamp_ok || fields.next().is_some() || pending.replace(value).is_some() {
+            malformed = true;
+        }
+    }
+    if malformed {
+        return Some(Check {
+            name: NAME.to_string(),
+            status: CheckStatus::Warn,
+            detail: "bmp_switch_pending is malformed or duplicated; inspect /metrics".to_string(),
+        });
+    }
+    let value = pending?;
+    if value != 0.0 {
+        Some(Check {
+            name: NAME.to_string(),
+            status: CheckStatus::Warn,
+            detail: "a live BMP collector change is still being applied: the configuration was \
+                     accepted and BGP sessions continue, but collectors may still use earlier \
+                     settings; wait for bmp_switch_pending to clear before assuming the new \
+                     configuration is live, and inspect the daemon logs if it stays set"
+                .to_string(),
+        })
+    } else {
+        Some(Check {
+            name: NAME.to_string(),
+            status: CheckStatus::Ok,
+            detail: "no live BMP collector switch is pending; accepted BMP configuration has been \
+                     applied"
+                .to_string(),
+        })
+    }
+}
+
 fn fib_kernel_check(metrics: &str) -> Option<Check> {
     let failed = metrics.lines().any(|line| {
         line.strip_prefix("bgp_fib_kernel_failures_total{")
@@ -6697,6 +6758,7 @@ async fn run_with_deadlines(
                     for check in [
                         fib_kernel_check(&text),
                         update_group_recovery_check(Some(&text)),
+                        bmp_switch_pending_check(Some(&text)),
                         retained_dynamic_neighbors_check(Some(&text), now_unix_seconds()),
                     ]
                     .into_iter()
@@ -10606,6 +10668,51 @@ remote_asn = 65003
     }
 
     #[test]
+    fn bmp_switch_pending_check_reports_pending_and_settled() {
+        assert!(bmp_switch_pending_check(None).is_none());
+        assert!(bmp_switch_pending_check(Some("")).is_none());
+        assert!(
+            bmp_switch_pending_check(Some("bmp_switch_pending_total 1\n")).is_none(),
+            "a lookalike family is not the gauge"
+        );
+
+        let pending = bmp_switch_pending_check(Some("bmp_switch_pending 1\n")).unwrap();
+        assert_eq!(pending.name, "bmp.switch_pending");
+        assert_eq!(pending.status, CheckStatus::Warn);
+        assert!(
+            pending.detail.contains("still being applied"),
+            "{}",
+            pending.detail
+        );
+        assert!(
+            pending.detail.contains("bmp_switch_pending"),
+            "{}",
+            pending.detail
+        );
+
+        let settled = bmp_switch_pending_check(Some("bmp_switch_pending 0\n")).unwrap();
+        assert_eq!(settled.name, "bmp.switch_pending");
+        assert_eq!(settled.status, CheckStatus::Ok);
+        assert!(
+            settled
+                .detail
+                .contains("no live BMP collector switch is pending"),
+            "{}",
+            settled.detail
+        );
+
+        for malformed in [
+            "bmp_switch_pending nope\n",
+            "bmp_switch_pending 1 2 3\n",
+            "bmp_switch_pending 1\nbmp_switch_pending 0\n",
+        ] {
+            let check = bmp_switch_pending_check(Some(malformed)).unwrap();
+            assert_eq!(check.status, CheckStatus::Warn, "{malformed:?}");
+            assert!(check.detail.contains("malformed"), "{}", check.detail);
+        }
+    }
+
+    #[test]
     fn stale_peer_is_warn() {
         let checks = peer_checks(
             "10.0.0.2",
@@ -14328,6 +14435,35 @@ paths = ["x"]
             serde_json::from_str(find(&files, "manifest.json")).unwrap();
         assert_eq!(manifest["sections"]["system"], "collected");
         assert_eq!(server.state.metrics_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_bmp_switch_pending_then_settled() {
+        let server = spawn_mock_server(None).await;
+        let dir = private_tempdir();
+        *server.state.metrics_text.lock().await = Some("bmp_switch_pending 1\n".to_string());
+        let (_, pending) = run_doctor(&server.addr, &dir.path().join("pending.tar.gz"), None).await;
+        let check = manifest_check(&pending, "bmp.switch_pending");
+        assert_eq!(check["status"], "warn", "{check}");
+        assert!(
+            check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("still being applied"),
+            "{check}"
+        );
+
+        *server.state.metrics_text.lock().await = Some("bmp_switch_pending 0\n".to_string());
+        let (_, settled) = run_doctor(&server.addr, &dir.path().join("settled.tar.gz"), None).await;
+        let check = manifest_check(&settled, "bmp.switch_pending");
+        assert_eq!(check["status"], "ok", "{check}");
+        assert!(
+            check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("no live BMP collector switch is pending"),
+            "{check}"
+        );
     }
 
     #[tokio::test]

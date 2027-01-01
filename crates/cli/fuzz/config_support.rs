@@ -122,10 +122,13 @@ pub fn uses_external_files(source: &str) -> bool {
 }
 
 /// Reverse every configured collection whose order is documented as
-/// presentation-only: neighbors, named BFD profiles, EVPN L2/L3 rows, and FIB
-/// tables.
+/// presentation-only: neighbors, named BFD profiles, BMP collectors, EVPN L2/L3
+/// rows, and FIB tables.
 pub fn reorder_order_independent(config: &mut Config) {
     config.bfd_profiles.reverse();
+    if let Some(bmp) = &mut config.bmp {
+        bmp.collectors.reverse();
+    }
     config.evpn_instances.reverse();
     config.evpn_ip_vrfs.reverse();
     config.fib_tables.reverse();
@@ -149,6 +152,9 @@ pub fn normalize(config: &mut Config) {
         rows.sort_by_cached_key(|row| format!("{row:?}"));
     }
     sort(&mut config.bfd_profiles);
+    if let Some(bmp) = &mut config.bmp {
+        sort(&mut bmp.collectors);
+    }
     sort(&mut config.evpn_instances);
     sort(&mut config.evpn_ip_vrfs);
     sort(&mut config.fib_tables);

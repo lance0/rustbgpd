@@ -55,8 +55,8 @@ use tracing::{error, info, warn};
 
 use crate::config::{
     AcceptedConfigSnapshot, Config, EffectiveNeighborImpactKind, EvpnActors, Neighbor,
-    TRANSACTION_CONFIG_FILE_SECTION, TRANSACTION_DYNAMIC_SECTION, TRANSACTION_FIB_SECTION,
-    TRANSACTION_INTERFACE_ONLY_SECTION, TRANSACTION_NEIGHBOR_ADD_SECTION,
+    TRANSACTION_BMP_SECTION, TRANSACTION_CONFIG_FILE_SECTION, TRANSACTION_DYNAMIC_SECTION,
+    TRANSACTION_FIB_SECTION, TRANSACTION_INTERFACE_ONLY_SECTION, TRANSACTION_NEIGHBOR_ADD_SECTION,
     TRANSACTION_NEIGHBOR_DELETE_SECTION, TRANSACTION_NEIGHBOR_MODIFY_SECTION,
     TRANSACTION_NEXT_SESSION_SECTIONS, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
     TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
@@ -86,6 +86,12 @@ const CONFIG_TRANSACTION_COORDINATOR_ACQUIRE_TIMEOUT: Duration = Duration::from_
 /// first warning and two reminders before the watchdog resolves such a hold.
 const AUTO_REVERT_OVERDUE_INTERVAL: Duration = CONFIG_TRANSACTION_COORDINATOR_ACQUIRE_TIMEOUT;
 const DEFAULT_CONFIRM_TIMEOUT_SECONDS: u32 = 600;
+
+/// Tells an operator that the accepted BMP configuration is live while the
+/// collector switch continues in the background. Confirmation records keep this
+/// text after the switch ends, so it speaks of the moment it was written.
+const BMP_SWITCH_PENDING_NOTE: &str =
+    "BMP collector switch had not finished at this point; see bmp_switch_pending.";
 
 #[derive(Clone)]
 pub struct ConfigTransactionController {
@@ -1234,6 +1240,34 @@ impl ConfigTransactionController {
         }
     }
 
+    /// Add the BMP pending-switch notice to an accepted apply or rollback
+    /// response, once, while the live switch gauge is held. The configuration is
+    /// already accepted; the notice names background convergence, not a failure.
+    fn append_bmp_switch_pending(&self, response: &mut proto::ConfigTransactionApplyResponse) {
+        if !self.metrics.bmp_switch_pending()
+            || response.status != i32::from(proto::ConfigTransactionPlanStatus::Committable)
+            || response.human_text.contains(BMP_SWITCH_PENDING_NOTE)
+        {
+            return;
+        }
+        if !response.human_text.is_empty() && !response.human_text.ends_with('\n') {
+            response.human_text.push('\n');
+        }
+        response.human_text.push_str(BMP_SWITCH_PENDING_NOTE);
+        response.human_text.push('\n');
+    }
+
+    /// Inline variant for one-line rollback outcome records and status text.
+    fn append_bmp_switch_pending_inline(&self, text: &mut String) {
+        if !self.metrics.bmp_switch_pending() || text.contains(BMP_SWITCH_PENDING_NOTE) {
+            return;
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push(' ');
+        }
+        text.push_str(BMP_SWITCH_PENDING_NOTE);
+    }
+
     async fn apply_locked(
         &self,
         request: proto::ApplyConfigTransactionRequest,
@@ -1267,7 +1301,7 @@ impl ConfigTransactionController {
         } else {
             self.reject_if_pending("ConfigService.ApplyConfigTransaction")
                 .await?;
-            apply_config_transaction_locked(
+            let mut response = apply_config_transaction_locked(
                 &self.deps,
                 request,
                 document,
@@ -1276,7 +1310,9 @@ impl ConfigTransactionController {
                 verify_external_inputs,
             )
             .await
-            .map_err(ApplyFailure::into_apply_error)
+            .map_err(ApplyFailure::into_apply_error)?;
+            self.append_bmp_switch_pending(&mut response);
+            Ok(response)
         }
     }
 
@@ -1626,6 +1662,7 @@ impl ConfigTransactionController {
         response.human_text.push_str(
             "Confirmed transaction pending; call ConfirmConfigTransaction before the timeout or it will be rolled back.\n",
         );
+        self.append_bmp_switch_pending(&mut response);
         Ok(response)
     }
 
@@ -1694,6 +1731,11 @@ impl ConfigTransactionController {
             )
             .await?;
         }
+        let mut human_text = "Confirmed config transaction committed permanently.".to_string();
+        if self.metrics.bmp_switch_pending() {
+            human_text.push(' ');
+            human_text.push_str(BMP_SWITCH_PENDING_NOTE);
+        }
         let record = ConfirmedTransactionRecord {
             confirm_id: pending.confirm_id,
             status: proto::ConfigTransactionConfirmationStatus::Confirmed,
@@ -1701,7 +1743,7 @@ impl ConfigTransactionController {
             deadline_unix_seconds: pending.deadline_unix_seconds,
             committed_sections: pending.committed_sections,
             runtime_snapshot_token: pending.runtime_snapshot_token,
-            human_text: "Confirmed config transaction committed permanently.".to_string(),
+            human_text: human_text.clone(),
         };
         let confirmation = record_confirmation_proto(&record);
         self.set_last_record(record).await;
@@ -1710,7 +1752,7 @@ impl ConfigTransactionController {
             .record_config_transaction_lifecycle("confirm", "success");
         Ok(proto::ConfirmConfigTransactionResponse {
             confirmation: Some(confirmation),
-            human_text: "Confirmed config transaction committed permanently.\n".to_string(),
+            human_text: format!("{human_text}\n"),
         })
     }
 
@@ -1751,17 +1793,20 @@ impl ConfigTransactionController {
         progress.begin_settling();
         match self.rollback_pending_locked(&pending, progress).await {
             Ok((response, sessions)) => {
-                let outcome = self.remove_pending_after_rollback(
-                    &confirm_id,
-                    proto::ConfigTransactionConfirmationStatus::Aborted,
-                    response.runtime_snapshot_token.clone(),
-                    rollback_outcome(
-                        "Aborted confirmed config transaction and restored the previous runtime config",
-                        &sessions,
-                    ),
-                    true,
-                )
-                .await?;
+                let mut outcome = rollback_outcome(
+                    "Aborted confirmed config transaction and restored the previous runtime config",
+                    &sessions,
+                );
+                self.append_bmp_switch_pending_inline(&mut outcome);
+                let outcome = self
+                    .remove_pending_after_rollback(
+                        &confirm_id,
+                        proto::ConfigTransactionConfirmationStatus::Aborted,
+                        response.runtime_snapshot_token.clone(),
+                        outcome,
+                        true,
+                    )
+                    .await?;
                 self.metrics
                     .record_config_transaction_lifecycle("abort", "success");
                 Ok(proto::AbortConfigTransactionResponse {
@@ -2097,6 +2142,7 @@ impl ConfigTransactionController {
                         entry.sha256.as_deref().unwrap_or("unavailable")
                     );
                 }
+                self_.append_bmp_switch_pending(&mut response);
                 Ok(response)
             },
         )
@@ -2360,15 +2406,17 @@ impl ConfigTransactionController {
                     .await
                 {
                     Ok((response, sessions)) => {
+                        let mut outcome = rollback_outcome(
+                            "Confirmed config transaction timed out and was automatically rolled back",
+                            &sessions,
+                        );
+                        controller.append_bmp_switch_pending_inline(&mut outcome);
                         controller
                             .remove_pending_after_rollback(
                                 &confirm_id,
                                 proto::ConfigTransactionConfirmationStatus::AutoReverted,
                                 response.runtime_snapshot_token,
-                                rollback_outcome(
-                                    "Confirmed config transaction timed out and was automatically rolled back",
-                                    &sessions,
-                                ),
+                                outcome,
                                 false,
                             )
                             .await?;
@@ -3920,6 +3968,7 @@ fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
     // writes the config file.
     let (next_session, others): (Vec<_>, Vec<_>) = (sections.iter().cloned()).partition(|s| {
         TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str())
+            || s == TRANSACTION_BMP_SECTION
             || s.starts_with(TRANSACTION_CONFIG_FILE_SECTION)
     });
     if crate::config::neighbor_catalog_sections(sections, TRANSACTION_NEIGHBOR_ADD_SECTION)
@@ -4188,6 +4237,7 @@ async fn commit_static_neighbors_locked(
                 && s != TRANSACTION_NEIGHBOR_MODIFY_SECTION
                 && s != TRANSACTION_SESSION_RESHAPE_SECTION
                 && !TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str())
+                && s != TRANSACTION_BMP_SECTION
         })
     {
         let error = ConfigTransactionApplyError::Internal(

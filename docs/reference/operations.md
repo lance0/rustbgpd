@@ -2606,6 +2606,24 @@ coincides with shutdown, check for Loc-RIB Peer Down and Termination,
 then compare the fresh dump after reconnect with the current RIB. A
 closed channel during normal operation needs investigation.
 
+### BMP collector switch still settling
+
+A SIGHUP or config transaction that changes `[bmp]` collectors reports
+configuration success once the new configuration is accepted; the daemon
+applies it in the background, retrying across the RIB, BGP sessions and BMP
+manager until the newest settings are in place. During that window
+`bmp_switch_pending` is 1 and `rbgp doctor` reports `bmp.switch_pending`
+yellow. BGP sessions continue throughout, and unchanged collectors keep their
+sessions. Wait for the gauge to clear before assuming changed or added
+collectors and views are live.
+
+A step that takes longer than five seconds logs one warning that names it
+(`RIB`, `session` or `collectors`). A large table can keep the RIB busy
+for longer than that; the daemon keeps waiting and the switch finishes when the
+RIB has caught up. The reload or transaction record says that the switch had
+not finished when the record was written. It is not updated later, so use the
+gauge for the current state.
+
 ### gNMI dial-out collector unreachable
 
 Each `[gnmi_dialout]` target dials independently, retries with capped exponential backoff (`backoff_initial`, doubling to `backoff_max`), logs one `warn` per outage and one `info` on connect, and never affects BGP operation when down; repeated retries log at `debug`.
@@ -4372,6 +4390,7 @@ and the daemon logs are the durable record.
 | Metric | What it tells you |
 |--------|-------------------|
 | `bmp_stream_diverged{peer}` | 1 while Peer Up is pending or a dropped Route Monitoring event requires a Peer Down/Peer Up reset. Clears when Peer Up is queued or the session ends. Removed when the peer is deleted |
+| `bmp_switch_pending` | 1 from the moment a SIGHUP or config transaction accepts a changed BMP collector set until the background switch applies the newest settings to the RIB, BGP sessions and BMP manager; 0 at startup and once settled. Exported on every instance. A reload or transaction reports configuration success while it is 1; `rbgp doctor` reports the same state as `bmp.switch_pending` |
 | `bmp_loc_rib_source_drops_total{event,reason}` | Loc-RIB source losses across all collectors. `route_monitoring` with `encode_error` counts each live or dump announcement that could not be encoded. A withdrawal replaces it, but the selected route still counts in statistics. A failed live handoff (`channel_full` or `channel_closed`) invalidates Loc-RIB collector connections so they can restart with a fresh dump. A `stats` loss skips one periodic report only. |
 | `bmp_collector_drops_total{collector,phase,reason}` | A bounded collector queue or table dump failure. `phase="loc_rib_dump"` ends that view until the next reconnect; `phase="rib_in_post_dump"`, which also covers the `rib_in_pre` table, closes the connection, and the client gets a fresh table when it reconnects. `phase="fan_out"` with `channel_full` or `channel_closed` automatically fences only that collector generation: TCP closes without BMP Termination, the client retries after one second, cached Peer Up state is replayed, and configured Loc-RIB state is rebuilt through a fresh dump and EoR before live deltas. Healthy collectors are unaffected. Repeated increases identify a collector that cannot drain at the live event rate |
 | `bmp_control_event_drops_total{collector,kind,reason}` | Collector lifecycle transitions that failed to reach the BMP manager. `kind` is `collector_connected`, `collector_bootstrap_complete`, or `collector_disconnected`; `reason` is `channel_full`, `channel_closed`, or (for the connected and bootstrap kinds only) `channel_timeout`. Any increase means manager state may not match the collector connection lifecycle |
@@ -5841,6 +5860,7 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 | `evpn.es.<interface>.core_isolation` | With `[evpn_core_isolation] enabled = true`, the `evpn_es_core_isolation_state` series at 1 for each bound segment in the effective config | yellow for `isolated`, `backstop_released`, `suppressed_no_peer` or `overridden`, when no state is reported yet, or when the metrics snapshot is unavailable; red for `action_failed`, `ownership_ambiguous` or `uplink_overlap`. Doctor reports `action_failed` and `ownership_ambiguous` even after you disable the table or remove the binding because a failed release can leave a link down. For `ownership_ambiguous`, doctor prints `rustbgpd --release-core-isolation --runtime-state-dir DIR` with the instance's directory. If it cannot read the effective config, it asks you to check the instance's `runtime_state_dir` instead. |
 | `evpn.core_isolation.uplinks` | With `uplinks` configured, `evpn_core_isolated{signal="uplinks"}` at 1 while `signal="sessions"` reads 0 | yellow: every configured uplink lacks carrier while EVPN sessions are up, which points to a wrong `uplinks` list |
 | `bmp.collector.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[bmp] collectors` entry | yellow on failure because the daemon may have a different network vantage; inspect rustbgpd and collector logs for actual export state |
+| `bmp.switch_pending` | With a reachable daemon whose metrics include `bmp_switch_pending`, whether an accepted live BMP collector change is still being applied | yellow while 1: the configuration was accepted and BGP continues, but collectors may still use earlier settings; wait for the gauge to clear before assuming the new configuration is live. Omitted on a daemon that predates the gauge; green at 0 |
 | `mrt.retention` | Whether `[mrt]` lacks `max_files` in the effective config or local fallback described above, not the `--pre-upgrade` candidate | yellow: every periodic and on-demand dump is kept until removed externally; set `[mrt] max_files` (restart-required) or place `output_dir` on its own filesystem. This warning alone leaves exit status 0. |
 | `gnmi_dialout.<name>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[gnmi_dialout] targets` entry | yellow on failure because the daemon may have a different network vantage; inspect `gnmi_dialout_connected` and daemon logs for actual dial-out state |
 | `state_dir.writable` / `state_dir.disk` | Local daemon only: `runtime_state_dir` against the daemon's startup rule (a directory, not a symlink, owned by the daemon user and not writable by group or others), owner read, write and search permission for a non-root daemon user, the same ancestor rule as the daemon (every existing parent must be owned by root or the daemon user and not writable by others, or by a group other than the daemon's, without the sticky bit; a group-writable parent is only yellow when the daemon's group is unknown), and free space (yellow < 1 GiB, red < 100 MiB). The daemon user is the verified Unix-socket peer's effective user; without one, doctor judges for the invoking user and says so. A trailing `/` or `/.` does not let a symlink through. Doctor checks the host's view of the path; systemd sandboxing such as `ProtectSystem=` and `ReadWritePaths=` can give the daemon a different view | yellow only when nothing exists at the path yet; red when the daemon refuses what is there (including a regular file or a dangling symlink), the path ends in `..`, the owner lacks read, write or search permission, or the directory is on a read-only filesystem; yellow when only the owner differs and no verified daemon shows who will run it. The commit-confirm journal and crash reports write there |

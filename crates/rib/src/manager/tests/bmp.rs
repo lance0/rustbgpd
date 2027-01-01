@@ -3378,6 +3378,400 @@ fn post_unicast_rows_have_the_receive_time_of_their_route() {
     }
 }
 
+/// A changed BMP source generation is swapped on the actor in order: the
+/// reply follows installation, old taps stop receiving, new taps receive the
+/// next changes, and turning both streams off synthesizes nothing.
+#[tokio::test]
+async fn set_bmp_sources_swaps_live_taps_and_orders_generations() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    tx.send(registering_peer_up(peer, 1)).await.unwrap();
+
+    let (loc1_tx, mut loc1_rx) = mpsc::channel(64);
+    let (post1_tx, mut post1_rx) = mpsc::channel(64);
+    switch_sources(&tx, Some(loc1_tx), Some(post1_tx)).await;
+    tx.send(RibUpdate::SetLiveBmpContext {
+        peer,
+        session_id: 1,
+        connection_id: 11,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    })
+    .await
+    .unwrap();
+
+    let route = |last: u8| {
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 30, last, 0), 24));
+        let mut route = crate::test_support::make_route_with_path_id(prefix, 5);
+        route.peer = peer;
+        route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        route
+    };
+    send_bmp_test_route(&tx, peer, 1, route(0)).await;
+    let event = tokio::time::timeout(Duration::from_secs(2), post1_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let BmpEvent::RibInPostRouteMonitoring {
+        neighbor,
+        connection_id,
+        update_pdu,
+        ..
+    } = event
+    else {
+        panic!("expected post RM, got {event:?}");
+    };
+    assert_eq!(neighbor, peer.to_raw());
+    assert_eq!(connection_id, 11);
+    assert_eq!(
+        decode_post_pdu(&update_pdu, true, true).announced[0].path_id,
+        5
+    );
+    let (pdu, _, _) = recv_loc_rib_rm(&mut loc1_rx).await;
+    assert_eq!(
+        decode_pdu(&pdu).announced[0].prefix,
+        Ipv4Prefix::new(Ipv4Addr::new(10, 30, 0, 0), 24)
+    );
+
+    let (loc2_tx, mut loc2_rx) = mpsc::channel(64);
+    let (post2_tx, mut post2_rx) = mpsc::channel(64);
+    switch_sources(&tx, Some(loc2_tx), Some(post2_tx)).await;
+
+    send_bmp_test_route(&tx, peer, 1, route(1)).await;
+    let BmpEvent::RibInPostRouteMonitoring {
+        connection_id,
+        update_pdu,
+        ..
+    } = tokio::time::timeout(Duration::from_secs(2), post2_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected post RM on the new generation");
+    };
+    assert_eq!(connection_id, 11);
+    assert_eq!(
+        decode_post_pdu(&update_pdu, true, true).announced[0].path_id,
+        5
+    );
+    let (pdu, _, _) = recv_loc_rib_rm(&mut loc2_rx).await;
+    assert_eq!(
+        decode_pdu(&pdu).announced[0].prefix,
+        Ipv4Prefix::new(Ipv4Addr::new(10, 30, 1, 0), 24)
+    );
+    assert_no_bmp_event(&mut loc1_rx);
+    assert_no_bmp_event(&mut post1_rx);
+
+    switch_sources(&tx, None, None).await;
+    send_bmp_test_route(&tx, peer, 1, route(2)).await;
+    let _ = query_vpn_routes(&tx).await;
+    assert_no_bmp_event(&mut loc2_rx);
+    assert_no_bmp_event(&mut post2_rx);
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// An established session that started without post-policy BMP gains its
+/// live framing through `SetLiveBmpContext`; unknown session identities never
+/// overwrite it.
+#[test]
+fn live_bmp_context_streams_established_peer_and_ignores_unknown_session() {
+    let (_tx, rx) = mpsc::channel(1);
+    let (bmp_tx, mut bmp_rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_bmp_in_post_tx(bmp_tx);
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    manager.handle_update(registering_peer_up(peer, 1));
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 40, 0, 0), 24));
+    let mut route = crate::test_support::make_route_with_path_id(prefix, 7);
+    route.peer = peer;
+    route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    manager
+        .ribs
+        .entry(peer)
+        .or_insert_with(|| AdjRibIn::new(peer))
+        .insert(route);
+
+    manager.emit_bmp_in_post_changes(peer, &[(prefix, 7)], &[]);
+    assert_no_bmp_event(&mut bmp_rx);
+
+    let context = |connection_id, families| crate::update::PeerBmpRibInPostContext {
+        connection_id,
+        four_octet_as: true,
+        add_path_receive_families: families,
+    };
+    manager.handle_update(RibUpdate::SetLiveBmpContext {
+        peer,
+        session_id: 1,
+        connection_id: 21,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    });
+    assert_eq!(
+        manager.bmp_in_post_peers.get(&peer),
+        Some(&context(21, vec![(Afi::Ipv4, Safi::Unicast)]))
+    );
+    manager.emit_bmp_in_post_changes(peer, &[(prefix, 7)], &[]);
+    let Ok(BmpEvent::RibInPostRouteMonitoring {
+        neighbor,
+        connection_id,
+        update_pdu,
+        ..
+    }) = bmp_rx.try_recv()
+    else {
+        panic!("no live post row after live context");
+    };
+    assert_eq!(neighbor, peer.to_raw());
+    assert_eq!(connection_id, 21);
+    assert_eq!(
+        decode_post_pdu(&update_pdu, true, true).announced[0].path_id,
+        7
+    );
+
+    manager.handle_update(RibUpdate::SetLiveBmpContext {
+        peer,
+        session_id: 99,
+        connection_id: 99,
+        four_octet_as: false,
+        add_path_receive_families: Vec::new(),
+    });
+    assert_eq!(
+        manager.bmp_in_post_peers.get(&peer),
+        Some(&context(21, vec![(Afi::Ipv4, Safi::Unicast)]))
+    );
+    manager.emit_bmp_in_post_changes(peer, &[(prefix, 7)], &[]);
+    let Ok(BmpEvent::RibInPostRouteMonitoring { connection_id, .. }) = bmp_rx.try_recv() else {
+        panic!("live context must survive an unknown session");
+    };
+    assert_eq!(connection_id, 21);
+}
+
+/// A live context for a displaced collision session updates only that
+/// session's record; the active successor keeps its own framing and a
+/// failback restores the survivor's latest context.
+#[test]
+fn live_bmp_context_updates_displaced_session_without_replacing_successor() {
+    let (_tx, rx) = mpsc::channel(1);
+    let (bmp_tx, _bmp_rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_bmp_in_post_tx(bmp_tx);
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let (first_tx, _first_rx) = mpsc::channel(64);
+    let (second_tx, _second_rx) = mpsc::channel(64);
+    manager.handle_update(registration_with_sender(peer, 1, first_tx));
+    manager.handle_update(registration_with_sender(peer, 2, second_tx));
+    assert!(manager.bmp_in_post_peers.is_empty());
+
+    let set_live = |manager: &mut RibManager, session_id, connection_id| {
+        manager.handle_update(RibUpdate::SetLiveBmpContext {
+            peer,
+            session_id,
+            connection_id,
+            four_octet_as: true,
+            add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        });
+    };
+    set_live(&mut manager, 1, 21);
+    assert!(
+        manager.bmp_in_post_peers.is_empty(),
+        "a displaced session must not publish over the active successor"
+    );
+    set_live(&mut manager, 2, 31);
+    assert_eq!(
+        manager
+            .bmp_in_post_peers
+            .get(&peer)
+            .map(|c| c.connection_id),
+        Some(31)
+    );
+    set_live(&mut manager, 1, 41);
+    assert_eq!(
+        manager
+            .bmp_in_post_peers
+            .get(&peer)
+            .map(|c| c.connection_id),
+        Some(31)
+    );
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 2,
+    });
+    assert_eq!(
+        manager
+            .bmp_in_post_peers
+            .get(&peer)
+            .map(|c| c.connection_id),
+        Some(41),
+        "collision failback must restore the survivor's live context"
+    );
+    set_live(&mut manager, 2, 51);
+    assert_eq!(
+        manager
+            .bmp_in_post_peers
+            .get(&peer)
+            .map(|c| c.connection_id),
+        Some(41),
+        "a retired session's late context must be ignored"
+    );
+}
+
+/// Removing the post-policy source releases every framing context. A later
+/// enable starts without framing until the established session supplies a
+/// fresh live context, so disabled deployments retain nothing.
+#[test]
+fn removing_post_bmp_source_releases_framing_and_reenable_needs_live_context() {
+    let (_tx, rx) = mpsc::channel(1);
+    let (bmp_tx, mut bmp_rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_bmp_in_post_tx(bmp_tx);
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    manager.handle_update(registering_peer_up(peer, 1));
+    manager.handle_update(RibUpdate::SetLiveBmpContext {
+        peer,
+        session_id: 1,
+        connection_id: 21,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    });
+    let peer2 = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+        peer: peer2,
+        session_id: 5,
+        connection_id: 6,
+        four_octet_as: true,
+        add_path_receive_families: Vec::new(),
+    });
+    assert!(manager.bmp_in_post_peers.contains_key(&peer));
+    assert!(
+        manager
+            .pending_peer_bmp_in_post_context
+            .contains_key(&(peer2, 5))
+    );
+
+    manager.handle_set_bmp_sources(None, None);
+    assert!(manager.bmp_in_post_tx.is_none());
+    assert!(!manager.bmp_in_post_wanted());
+    assert!(manager.bmp_in_post_peers.is_empty());
+    assert!(manager.pending_peer_bmp_in_post_context.is_empty());
+    assert!(manager.live_sessions.get(&peer).is_some_and(|sessions| {
+        sessions
+            .iter()
+            .all(|record| record.bmp_in_post_context.is_none())
+    }));
+
+    // Late live or staged framing after deactivation must not resurrect
+    // contexts, including one whose PeerUp follows.
+    manager.handle_update(RibUpdate::SetLiveBmpContext {
+        peer,
+        session_id: 1,
+        connection_id: 23,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    });
+    manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+        peer: peer2,
+        session_id: 6,
+        connection_id: 7,
+        four_octet_as: true,
+        add_path_receive_families: Vec::new(),
+    });
+    manager.handle_update(registering_peer_up(peer2, 6));
+    assert!(manager.bmp_in_post_peers.is_empty());
+    assert!(manager.pending_peer_bmp_in_post_context.is_empty());
+    assert!(manager.live_sessions.get(&peer).is_some_and(|sessions| {
+        sessions
+            .iter()
+            .all(|record| record.bmp_in_post_context.is_none())
+    }));
+    assert!(manager.live_sessions.get(&peer2).is_some_and(|sessions| {
+        sessions
+            .iter()
+            .all(|record| record.bmp_in_post_context.is_none())
+    }));
+
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 50, 0, 0), 24));
+    let mut route = crate::test_support::make_route_with_path_id(prefix, 7);
+    route.peer = peer;
+    route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    manager
+        .ribs
+        .entry(peer)
+        .or_insert_with(|| AdjRibIn::new(peer))
+        .insert(route);
+    manager.emit_bmp_in_post_changes(peer, &[(prefix, 7)], &[]);
+    assert_no_bmp_event(&mut bmp_rx);
+
+    let (sender, mut resumed) = mpsc::channel(64);
+    manager.handle_set_bmp_sources(None, Some((sender, Arc::default())));
+    manager.emit_bmp_in_post_changes(peer, &[(prefix, 7)], &[]);
+    assert_no_bmp_event(&mut resumed);
+
+    manager.handle_update(RibUpdate::SetLiveBmpContext {
+        peer,
+        session_id: 1,
+        connection_id: 22,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    });
+    manager.emit_bmp_in_post_changes(peer, &[(prefix, 7)], &[]);
+    let Ok(BmpEvent::RibInPostRouteMonitoring { connection_id, .. }) = resumed.try_recv() else {
+        panic!("re-established live context must resume the stream");
+    };
+    assert_eq!(connection_id, 22);
+    assert_no_bmp_event(&mut bmp_rx);
+}
+
+fn assert_no_bmp_event(rx: &mut mpsc::Receiver<BmpEvent>) {
+    match rx.try_recv() {
+        Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {}
+        other => panic!("unexpected BMP event: {other:?}"),
+    }
+}
+
+async fn send_bmp_test_route(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    session_id: u64,
+    route: crate::route::Route,
+) {
+    tx.send(RibUpdate::RoutesReceived {
+        peer,
+        session_id,
+        announced: vec![route],
+        withdrawn: Vec::new(),
+        flowspec_announced: Vec::new(),
+        flowspec_withdrawn: Vec::new(),
+        evpn_announced: Vec::new(),
+        evpn_withdrawn: Vec::new(),
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+}
+
+async fn switch_sources(
+    tx: &mpsc::Sender<RibUpdate>,
+    loc: Option<mpsc::Sender<BmpEvent>>,
+    post: Option<mpsc::Sender<BmpEvent>>,
+) {
+    let (reply, ack) = oneshot::channel();
+    tx.send(RibUpdate::SetBmpSources {
+        loc_rib: loc.map(|sender| (sender, Arc::default())),
+        rib_in_post: post.map(|sender| (sender, Arc::default())),
+        reply,
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), ack)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 fn numbered_prefix(i: u32) -> Ipv4Prefix {
     Ipv4Prefix::new(Ipv4Addr::from(0x0A00_0000 + (i << 8)), 24)
 }

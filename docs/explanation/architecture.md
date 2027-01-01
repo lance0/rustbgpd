@@ -300,9 +300,10 @@ The ordering is a contract, asserted by
    binds the BGP listener socket(s) and optional metrics/readiness socket. This
    reserves every configured address and fails fast, but neither accept loop is
    running yet.
-3. It wires and starts the optional BMP manager and collector clients, then
-   RibManager, the optional RPKI VRP/ASPA manager and RTR clients, the optional
-   MRT manager, and PeerManager.
+3. It starts RibManager, the optional RPKI VRP/ASPA manager and RTR clients,
+   the optional MRT manager, and PeerManager. PeerManager starts the BMP
+   manager and clients when the first collector is configured, at startup
+   or later.
 4. It starts the remaining pre-gRPC runtime actors, then the gRPC API server.
    BFD uses its prepared sockets, or waits without sockets until SIGHUP enables
    the first member.
@@ -418,10 +419,11 @@ Daemon restart-required fields stay pinned to their live values on every route.
    closing sessions. PeerManager sends Cease (Administrative Shutdown)
    except to plain GR neighbors on a prepared restart with a renewed marker.
    Without renewal, even a prepared restart sends Cease to all neighbors.
+   After the sessions stop, PeerManager drains BMP and sends Termination
+   to the collectors.
 6. BLACKHOLE discard routes, general FIB routes, BFD sessions, and the EVPN
    Linux dataplane drain.
-7. The BMP manager sends Termination messages to collectors and drains.
-8. The gRPC server stops.
+7. The gRPC server stops.
 
 [Coordinated Shutdown](design.md#coordinated-shutdown) covers the bounds and
 ordering rationale.

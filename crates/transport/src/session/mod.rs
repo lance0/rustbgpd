@@ -18,6 +18,7 @@ macro_rules! quiet_log {
 
 #[cfg(feature = "bench-internals")]
 pub(crate) mod bench_outbound;
+mod bmp_live;
 mod bmp_pre;
 mod commands;
 pub(crate) mod export;
@@ -684,8 +685,7 @@ pub(crate) struct PeerSession {
     /// The current BGP connection in BMP. A redial keeps the session identity,
     /// and the RIB can still work through the changes of the old connection.
     bmp_connection: u64,
-    /// Weak route back to this session for BMP pre-policy pages. Only set when
-    /// a collector monitors pre-policy input.
+    /// Weak route back to this session for BMP pre-policy pages.
     bmp_pre_commands: Option<mpsc::WeakSender<PeerCommand>>,
     /// RPKI/ASPA validation snapshot for import policy evaluation.
     /// `None` when RPKI not configured or in tests.
@@ -3580,7 +3580,11 @@ impl PeerSession {
                         remote.map_or(0, |a| a.port()),
                     )
                 });
-        let epoch = Arc::default();
+        let epoch = if self.bmp_stream_diverged {
+            Arc::new(rustbgpd_bmp::types::BmpPeerEpoch::after_loss())
+        } else {
+            Arc::default()
+        };
         self.attach_bmp_pre_source(&epoch);
         BmpEvent::PeerUp {
             epoch,

@@ -3042,18 +3042,24 @@ fn restart_section_diffs_name_nested_fields_and_withhold_sensitive_values() {
         let json = super::config_diff_json_value(&diff);
         let text =
             super::format_config_diff_with_style(&diff, &super::ConfigDiffTextStyle::default());
-        let names = super::classify_config_transaction_v1(&diff).restart_required_sections;
-        for (section, fields) in [
-            ("rpki", &diff.rpki_changes),
-            ("bmp", &diff.bmp_changes),
-            ("mrt", &diff.mrt_changes),
-        ] {
+        let class = super::classify_config_transaction_v1(&diff);
+        let names = class.restart_required_sections;
+        for (section, fields) in [("rpki", &diff.rpki_changes), ("mrt", &diff.mrt_changes)] {
             assert!(names.contains(&format!("[{section}]")));
             for change in fields {
                 assert!(names.contains(&format!("[{section}].{}", change.field)));
                 assert!(text.contains(&change.render()));
                 assert_eq!(change.impact, Some(ConfigFieldImpact::RestartRequired));
             }
+        }
+        assert!(class.supported_sections.contains(&"[bmp]".to_string()));
+        assert!(diff.bmp_changed);
+        assert_eq!(json["reload_applied"]["bmp_changed"], true);
+        assert!(json["restart_required"]["bmp_changed"].is_null());
+        for change in &diff.bmp_changes {
+            assert!(!names.iter().any(|name| name.starts_with("[bmp]")));
+            assert!(text.contains(&change.render()));
+            assert_eq!(change.impact, Some(ConfigFieldImpact::HotApplied));
         }
         for (section, field) in [
             ("rpki", "cache_servers[0].md5_password"),
@@ -3095,9 +3101,9 @@ fn restart_section_diff_prints_classified_values() {
             "cache_servers[1].tcp_ao[0].deprecated": false
         },
         "bmp_changes": {
-            "collectors[0].address": "192.0.2.3:11019",
-            "collectors[0].reconnect_interval": 30, "collectors[0].monitor": ["rib_in_pre"],
-            "collectors[0].version": 3, "collectors[0].on_identity_conflict": "refuse"
+            "collectors[192.0.2.3:11019].address": "192.0.2.3:11019",
+            "collectors[192.0.2.3:11019].reconnect_interval": 30, "collectors[192.0.2.3:11019].monitor": ["rib_in_pre"],
+            "collectors[192.0.2.3:11019].version": 3, "collectors[192.0.2.3:11019].on_identity_conflict": "refuse"
         },
         "mrt_changes": {"dump_interval": 7200, "compress": false, "max_files": 3}
     });

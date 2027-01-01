@@ -1519,6 +1519,7 @@ struct BgpMetricsInner {
     bmp_control_event_drops: IntCounterVec,
     bmp_loc_rib_dump_live_buffer_depth: IntGaugeVec,
     bmp_loc_rib_dump_live_buffer_high_watermark: IntGaugeVec,
+    bmp_switch_pending: IntGauge,
 
     // ── MRT dump export ────────────────────────────────────────
     mrt_dump_interval_seconds: IntGauge,
@@ -4131,6 +4132,12 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
+        let bmp_switch_pending = IntGauge::new(
+            "bmp_switch_pending",
+            "1 while an accepted live BMP collector change is still being applied; 0 once the newest configuration is applied, including from startup.",
+        )
+        .expect("valid metric definition");
+
         // ── MRT dump export ──────────────────────────────────────
         let mrt_dump_interval_seconds = IntGauge::new(
             "mrt_dump_interval_seconds",
@@ -4978,6 +4985,9 @@ impl BgpMetrics {
             ))
             .expect("metric not already registered");
         registry
+            .register(Box::new(bmp_switch_pending.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(mrt_dump_interval_seconds.clone()))
             .expect("metric not already registered");
         registry
@@ -5271,6 +5281,7 @@ impl BgpMetrics {
             bmp_control_event_drops,
             bmp_loc_rib_dump_live_buffer_depth,
             bmp_loc_rib_dump_live_buffer_high_watermark,
+            bmp_switch_pending,
             mrt_dump_interval_seconds,
             mrt_last_dump_success_timestamp,
             mrt_last_dump_duration_milliseconds,
@@ -9238,6 +9249,20 @@ impl BgpMetrics {
             .inc();
     }
 
+    /// Publish whether the accepted BMP configuration still awaits live
+    /// application. The peer manager sets this true synchronously when a
+    /// reload or transaction changes the target, and the reconciliation worker
+    /// clears it when the newest revision is applied.
+    pub fn set_bmp_switch_pending(&self, pending: bool) {
+        self.0.bmp_switch_pending.set(i64::from(pending));
+    }
+
+    /// Whether the accepted BMP configuration still awaits live application.
+    #[must_use]
+    pub fn bmp_switch_pending(&self) -> bool {
+        self.0.bmp_switch_pending.get() != 0
+    }
+
     /// Reset live-buffer gauges for a newly validated collector generation.
     pub fn reset_bmp_loc_rib_dump_live_buffer(&self, collector: &str) {
         self.0
@@ -13138,6 +13163,33 @@ mod tests {
                 .with_label_values(&["10.0.0.4", "no_stats_available"])
                 .get();
         assert_eq!(no_stats, 1);
+    }
+
+    #[test]
+    fn bmp_switch_pending_tracks_pending_and_settled() {
+        let m = BgpMetrics::new();
+        assert!(!m.bmp_switch_pending());
+        let text = gather_text(&m);
+        assert!(
+            text.lines().any(|line| line == "bmp_switch_pending 0"),
+            "unlabelled gauge must be exported at 0 from startup: {text}"
+        );
+
+        m.set_bmp_switch_pending(true);
+        assert!(m.bmp_switch_pending());
+        let text = gather_text(&m);
+        assert!(
+            text.lines().any(|line| line == "bmp_switch_pending 1"),
+            "pending switch must be visible at 1: {text}"
+        );
+
+        m.set_bmp_switch_pending(false);
+        assert!(!m.bmp_switch_pending());
+        let text = gather_text(&m);
+        assert!(
+            text.lines().any(|line| line == "bmp_switch_pending 0"),
+            "settled switch must return to 0: {text}"
+        );
     }
 
     #[test]

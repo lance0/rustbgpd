@@ -1,9 +1,36 @@
 # ADR-0134: Reload-Apply BMP Collectors, RPKI Cache Endpoints, and MRT Dumps
 
-**Status:** Proposed (no runtime behavior is shipped by this ADR)
+**Status:** Accepted for BMP; proposed for RPKI and MRT
 **Date:** 2026-09-15
 
-Line citations refer to main at `2db490acb`.
+## BMP decision, 2027-01-01
+
+The original proposal below describes main at `2db490acb`. This amendment
+supersedes its BMP scope, integration, and bootstrap rules. The RPKI and
+MRT proposals remain open.
+
+- The peer manager publishes `[bmp]` from the accepted SIGHUP snapshot or
+  the durably committed transaction snapshot, never from a provisional
+  generation. Explicit rollback and timer expiry use that same path.
+  The configuration owner still follows the
+  [settlement watchdog](../how-to/settlement-watchdog.md). Monitoring is not
+  a settlement step. The peer manager retires obsolete collectors, switches
+  RIB and session taps, then starts new collectors. It retries late steps
+  alongside session work. A newer acceptance replaces the unfinished switch
+  and reapplies every stage, even when undo returns to the previous file.
+- The first collector starts the exporter. The last removal turns off
+  session and RIB taps and periodic reports. Sessions keep the two OPENs
+  for a later Peer Up. No BGP reset or Route Refresh is needed.
+- Match configured address text, not vector positions or parsed socket
+  addresses. Retire changed and removed generations, cancel their dumps
+  and send administrative Termination under a bounded drain. The local
+  acknowledgment does not wait on TCP. An unchanged entry keeps its
+  stream and receives no second bootstrap.
+- A fresh connection can receive retained pre-policy unicast input,
+  post-policy input and Loc-RIB tables. Post-policy output and unretained
+  input remain live only. See the [view boundaries](../reference/configuration.md#bmp).
+
+## Original proposal
 
 ## Context
 

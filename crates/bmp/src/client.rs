@@ -4,6 +4,8 @@
 //! Reconnects with backoff on failure. Sends pre-encoded BMP
 //! messages received via an mpsc channel.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -40,6 +42,7 @@ pub struct BmpClient {
     control_tx: mpsc::Sender<BmpControlEvent>,
     metrics: BgpMetrics,
     reconnect_shutdown: Option<watch::Receiver<bool>>,
+    termination_reason: Option<Arc<AtomicU16>>,
 }
 
 impl BmpClient {
@@ -151,7 +154,16 @@ impl BmpClient {
     where
         W: AsyncWrite + Unpin,
     {
-        let term = codec::encode_termination(0, "daemon shutting down", self.config.version);
+        let reason = self
+            .termination_reason
+            .as_ref()
+            .map_or(0, |reason| reason.load(Ordering::SeqCst));
+        let (code, text) = if reason == 4 {
+            (4, "collector removed from configuration")
+        } else {
+            (0, "daemon shutting down")
+        };
+        let term = codec::encode_termination(code, text, self.config.version);
         let _ = Self::write_all_with_timeout(stream, &term).await;
         let _ = Self::flush_with_timeout(stream).await;
     }
@@ -235,6 +247,7 @@ impl BmpClient {
             control_tx,
             metrics,
             reconnect_shutdown: None,
+            termination_reason: None,
         }
     }
 
@@ -247,6 +260,14 @@ impl BmpClient {
     #[must_use]
     pub fn with_reconnect_shutdown(mut self, shutdown: watch::Receiver<bool>) -> Self {
         self.reconnect_shutdown = Some(shutdown);
+        self
+    }
+
+    /// Set the Termination reason written when a manager-owned stop signal
+    /// ends this client's connection (4 for removed collectors, 0 otherwise).
+    #[must_use]
+    pub(crate) fn with_termination_reason(mut self, reason: Arc<AtomicU16>) -> Self {
+        self.termination_reason = Some(reason);
         self
     }
 

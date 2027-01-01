@@ -2096,3 +2096,111 @@ async fn inactive_bmp_replay_and_reader_fit_the_original_session_slot() {
             <= size_of::<Option<PendingReplay>>()
     );
 }
+
+#[tokio::test]
+async fn live_bmp_filter_change_keeps_stream_and_stages_post_context() {
+    let (mut session, mut rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    assert_eq!(session.fsm.state(), SessionState::Established);
+    assert!(matches!(bmp_rx.try_recv(), Ok(BmpEvent::PeerUp { .. })));
+    while rib_rx.try_recv().is_ok() {}
+    let tx = session.bmp_tx.clone().unwrap();
+    let filter = rustbgpd_bmp::BmpMonitorFilter {
+        rib_in_pre: false,
+        rib_in_post: true,
+        rib_out_post: true,
+        loc_rib: false,
+    };
+    let (reply, ack) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::SetBmpViews {
+            tx: Some(tx),
+            filter,
+            reply,
+        })
+        .await;
+    assert!(ack.await.unwrap().is_ok());
+    assert!(
+        bmp_rx.try_recv().is_err(),
+        "same active channel must keep its stream without a second Peer Up"
+    );
+    assert!(!session.config.bmp_rib_in_pre);
+    assert!(session.config.bmp_rib_in_post);
+    assert!(session.config.bmp_rib_out);
+    let mut saw_context = false;
+    while let Ok(update) = rib_rx.try_recv() {
+        if let RibUpdate::SetLiveBmpContext {
+            session_id,
+            connection_id,
+            four_octet_as,
+            ..
+        } = update
+        {
+            assert_eq!(session_id, session.session_identity.id);
+            assert_eq!(connection_id, session.bmp_connection);
+            assert!(four_octet_as);
+            saw_context = true;
+        }
+    }
+    assert!(saw_context, "post enable must stage live RIB context");
+}
+
+#[tokio::test]
+async fn live_bmp_disable_then_enable_closes_and_reopens_stream() {
+    let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.remote_open_pdu = Some(Bytes::from_static(b"received OPEN"));
+    establish_test_session(&mut session, 65002).await;
+    assert_eq!(session.fsm.state(), SessionState::Established);
+    let Ok(BmpEvent::PeerUp {
+        local_open: initial_local,
+        remote_open: initial_remote,
+        ..
+    }) = bmp_rx.try_recv()
+    else {
+        panic!("expected initial PeerUp");
+    };
+    assert!(!initial_local.is_empty() && !initial_remote.is_empty());
+    let (reply, ack) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::SetBmpViews {
+            tx: None,
+            filter: rustbgpd_bmp::BmpMonitorFilter::default(),
+            reply,
+        })
+        .await;
+    assert!(ack.await.unwrap().is_ok());
+    assert!(matches!(
+        bmp_rx.try_recv(),
+        Ok(BmpEvent::PeerDown {
+            reason: rustbgpd_bmp::PeerDownReason::MonitoringStopped,
+            ..
+        })
+    ));
+    assert!(session.bmp_tx.is_none());
+    let (new_tx, mut new_rx) = mpsc::channel(4);
+    let (reply, ack) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::SetBmpViews {
+            tx: Some(new_tx),
+            filter: rustbgpd_bmp::BmpMonitorFilter::default(),
+            reply,
+        })
+        .await;
+    assert!(ack.await.unwrap().is_ok());
+    match new_rx.try_recv() {
+        Ok(BmpEvent::PeerUp {
+            local_open,
+            remote_open,
+            ..
+        }) => {
+            assert_eq!(local_open, initial_local, "exact sent OPEN replayed");
+            assert_eq!(remote_open, initial_remote, "exact received OPEN replayed");
+        }
+        other => panic!("expected fresh PeerUp after re-enable, got {other:?}"),
+    }
+    assert!(session.config.bmp_rib_in_pre);
+}

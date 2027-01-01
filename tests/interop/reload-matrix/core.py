@@ -76,6 +76,42 @@ def frame(sock):
     return wire.parse_msg(head + exact(sock, int.from_bytes(head[16:18]) - 19))
 
 
+def bmp_message(sock):
+    head = exact(sock, 6)
+    version, kind = head[0], head[5]
+    length = int.from_bytes(head[1:5], "big")
+    assert length >= 6, head
+    return version, kind, exact(sock, length - 6)
+
+
+def bmp_tlvs(body):
+    out, offset = [], 0
+    while offset < len(body):
+        assert offset + 4 <= len(body), body[offset:]
+        kind = int.from_bytes(body[offset:offset + 2], "big")
+        length = int.from_bytes(body[offset + 2:offset + 4], "big")
+        value = body[offset + 4:offset + 4 + length]
+        assert len(value) == length, body[offset:]
+        out.append((kind, value))
+        offset += 4 + length
+    return out
+
+
+def bmp_init_sys_name(body):
+    for kind, value in bmp_tlvs(body):
+        if kind == 2:
+            return value.decode("utf-8", "replace")
+    return None
+
+
+def bmp_termination_reason(body):
+    for kind, value in bmp_tlvs(body):
+        if kind == 1:
+            assert len(value) == 2, value
+            return int.from_bytes(value, "big")
+    return None
+
+
 class Daemon:
     def __init__(self, path):
         self.path = path
@@ -92,6 +128,8 @@ class Daemon:
                          dict(address='127.0.0.3', remote_asn=65002)]}
         self.sockets = {}
         self.proc = self.channel = self.collector = None
+        self.bmp_listener = None
+        self.bmp_address = None
 
     def expand(self, patch):
         return json.loads(json.dumps(patch).replace('@DIR@', str(self.path))
@@ -109,6 +147,55 @@ class Daemon:
             cfg['neighbors'].append(scoped)
         return cfg
 
+    def _bmp_address(self, bmp):
+        collectors = (bmp or {}).get("collectors") or []
+        return collectors[0]["address"] if collectors else None
+
+    def _bind_bmp_listener(self, address):
+        if self.bmp_listener is not None and self.bmp_address == address:
+            return
+        if self.bmp_listener is not None:
+            self.bmp_listener.close()
+            self.bmp_listener = None
+            self.bmp_address = None
+        if address is None:
+            return
+        host, port_number = address.rsplit(":", 1)
+        listener = socket.create_server((host.strip("[]"), int(port_number)))
+        listener.settimeout(3)
+        self.bmp_listener = listener
+        self.bmp_address = address
+
+    def _accept_bmp(self, bmp):
+        assert self.bmp_listener is not None, self.bmp_address
+        stream, _ = self.bmp_listener.accept()
+        stream.settimeout(3)
+        version, kind, body = bmp_message(stream)
+        assert version in (3, 4), version
+        assert kind == 4, kind  # BMP Initiation
+        assert bmp_init_sys_name(body) == ((bmp or {}).get("sys_name") or "rustbgpd"), body
+        self.collector = stream
+
+    def _reconcile_bmp(self, new_bmp):
+        if self.collector is not None:
+            while True:
+                version, kind, body = bmp_message(self.collector)
+                if kind == 5:
+                    assert version in (3, 4), version
+                    assert bmp_termination_reason(body) == 4, body
+                    break
+            try:
+                tail = self.collector.recv(1)
+            except (ConnectionResetError, BrokenPipeError):
+                tail = b""
+            assert tail == b"", ("collector stream stayed open after Termination", tail)
+            self.collector.close()
+            self.collector = None
+        address = self._bmp_address(new_bmp)
+        if address is not None:
+            assert self.bmp_listener is not None and self.bmp_address == address, (self.bmp_address, address)
+            self._accept_bmp(new_bmp)
+
     def start(self, patch):
         self.config = self.model(patch)
         self.file.write_text(tomli_w.dumps(self.config))
@@ -116,10 +203,7 @@ class Daemon:
         uds = telemetry['grpc_uds']
         path = Path(uds['path'])
         path.unlink(missing_ok=True)
-        if 'bmp' in self.config:
-            host, port_number = self.config['bmp']['collectors'][0]['address'].split(':')
-            self.collector = socket.create_server((host, int(port_number)))
-            self.collector.settimeout(3)
+        self._bind_bmp_listener(self._bmp_address(self.config.get("bmp")))
         with (self.path / 'log').open('w') as log:
             self.proc = subprocess.Popen([BIN / 'rustbgpd', self.file], stdout=log, stderr=log)
         def listening():
@@ -146,17 +230,17 @@ class Daemon:
             self.rpc('GetGlobal')
         for i in (0, 1):
             self.connect(i)
-        if self.collector:
-            with self.collector:
-                stream, _ = self.collector.accept()
-            self.collector = stream
-            stream.settimeout(3)
-            assert exact(stream, 6)[5] == 4  # BMP Initiation
+        if self.bmp_listener is not None:
+            self._accept_bmp(self.config.get("bmp"))
 
     def stop(self):
         if self.collector:
             self.collector.close()
             self.collector = None
+        if self.bmp_listener:
+            self.bmp_listener.close()
+            self.bmp_listener = None
+            self.bmp_address = None
         if self.channel:
             self.channel.close()
         if self.proc:
@@ -259,6 +343,9 @@ class Daemon:
         scoped = until(lambda: self.session_id(2)) if 'scoped' in patch else None
         candidate = self.model(patch)
         text = tomli_w.dumps(candidate)
+        old_bmp = self.config.get("bmp")
+        new_bmp = candidate.get("bmp")
+        bmp_changed = old_bmp != new_bmp
         if mode != 'api':
             plan = self.plan(text)
             if plan_status:
@@ -272,6 +359,9 @@ class Daemon:
             elif mode == 'hup' and plan['restart_required_sections'] and case.hup == 'restart':
                 # Some startup options distinguish None from Some(default).
                 impact = 'restart'
+        apply_bmp = bmp_changed and impact not in ("restart", "reject") and not (mode == "api" and case.transient)
+        if apply_bmp:
+            self._bind_bmp_listener(self._bmp_address(new_bmp))
         if mode == 'tx':
             result = self.rpc('ApplyConfigTransaction', candidate_toml=text,
                               expected_runtime_snapshot_token=plan['runtime_snapshot_token'])
@@ -311,6 +401,8 @@ class Daemon:
             assert old[0] != new[0] and (case.name == 'neighbors.address' or new[1] == old[1] + int(bool(old[0]))), (old, new)
         else:
             assert old == new, (old, new)
+        if apply_bmp:
+            self._reconcile_bmp(new_bmp)
         self.check()
         if case.probe and impact not in ('restart', 'reject'):
             case.probe(self, patch)
@@ -336,8 +428,13 @@ class Daemon:
         assert set(live.bound_listeners) == {
             f'[{ip}]:{g["listen_port"]}' if ':' in ip else f'{ip}:{g["listen_port"]}'
             for ip in g.get('listen_addresses', ['0.0.0.0', '::'])}, live
-        if self.collector:
-            assert self.collector.getsockname()[0] == self.config['bmp']['collectors'][0]['address'].split(':')[0]
+        bmp_address = self._bmp_address(self.config.get("bmp"))
+        if bmp_address is None:
+            assert self.collector is None and self.bmp_listener is None
+        else:
+            assert self.bmp_listener is not None and self.bmp_address == bmp_address
+            assert self.collector is not None
+            assert self.collector.getsockname()[0] == bmp_address.split(":")[0]
         if 'bfd_profiles' in self.config:
             assert bool(self.rpc('GetBfdSessions').sessions) == bool(n.get('bfd'))
         if 'rpki' in self.config:

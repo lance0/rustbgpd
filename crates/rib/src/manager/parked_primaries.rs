@@ -182,6 +182,9 @@ fn classify(update: &RibUpdate, shape: RouteInput) -> Parked<'_> {
         | RibUpdate::SetPeerBmpRibInPostContext {
             peer, session_id, ..
         }
+        | RibUpdate::SetLiveBmpContext {
+            peer, session_id, ..
+        }
         | RibUpdate::SetPeerPolicyContext {
             peer, session_id, ..
         }

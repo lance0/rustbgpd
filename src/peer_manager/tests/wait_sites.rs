@@ -2622,6 +2622,11 @@ fn wait_call_sites(file: &str, source: &str) -> BTreeMap<String, usize> {
 /// goes unanswered for the whole wait.
 const BARE_RIB_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
+        "bmp.rs::publish_bmp",
+        1,
+        "RIB switch future is polled in the main select alongside readiness, never awaited in a command",
+    ),
+    (
         "lifecycle.rs::run_outbound_refresher",
         2,
         "a detached task, not the actor: it waits for RIB acceptance and overlaps up to \
@@ -2982,6 +2987,11 @@ fn session_sweep_call_sites_are_listed() {
 /// actor awaits a session command bare it serves no readiness query, and a
 /// session that is slow to answer costs the whole command deadline.
 const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
+    (
+        "bmp.rs::advance_bmp",
+        1,
+        "session switches are polled in the main select alongside readiness, not awaited in the command",
+    ),
     (
         "dampening_control.rs::disable_dampening_capacity",
         1,

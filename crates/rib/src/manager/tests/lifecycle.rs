@@ -3209,7 +3209,9 @@ fn source_context_seeds_rib_counters_before_the_first_drop_or_gr_expiry() {
 fn bmp_in_post_framing_survives_collision_failback() {
     use crate::update::PeerBmpRibInPostContext;
     let (_tx, rx) = mpsc::channel(64);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let (tap, _events) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_bmp_in_post_tx(tap);
     let peer = PeerId::from_addr("192.0.2.1".parse().unwrap());
     let first = PeerBmpRibInPostContext {
         connection_id: 11,

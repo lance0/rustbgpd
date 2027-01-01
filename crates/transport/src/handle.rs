@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use rustbgpd_bmp::BmpEvent;
+use rustbgpd_bmp::{BmpEvent, BmpMonitorFilter};
 use rustbgpd_fsm::SessionState;
 use rustbgpd_policy::PolicyChain;
 use rustbgpd_rib::update::RetainedRedial;
@@ -956,6 +956,15 @@ pub enum PeerCommand {
     /// Schedule an explicit complete IPv4/IPv6 unicast wire replay.
     ReplayOutbound {
         /// Scheduling acknowledgement; terminal BMP `EoRs` certify completion.
+        reply: oneshot::Sender<Result<(), PeerCommandError>>,
+    },
+    /// Switch this session's BMP event channel and monitored route views.
+    SetBmpViews {
+        /// BMP event sender, or `None` to stop BMP emission.
+        tx: Option<mpsc::Sender<BmpEvent>>,
+        /// Union of route-monitoring views selected by configured collectors.
+        filter: BmpMonitorFilter,
+        /// Result of applying the swap and queuing any live RIB context.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
     /// Send a ROUTE-REFRESH message to the peer (RFC 2918).
@@ -3281,7 +3290,7 @@ impl PeerHandle {
         fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
     ) -> Self {
         let (tx, rx) = mpsc::channel(COMMAND_BUFFER);
-        let bmp_pre_commands = (config.bmp_rib_in_pre && bmp_tx.is_some()).then(|| tx.downgrade());
+        let bmp_pre_commands = Some(tx.downgrade());
         let (import_publication, import_policy_counters) = watch::channel(None);
         let gr_retained_connection = RetainedConnectionState::default();
         let retained_connection = gr_retained_connection.clone();
@@ -3487,7 +3496,7 @@ impl PeerHandle {
         fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
     ) -> Self {
         let (tx, rx) = mpsc::channel(COMMAND_BUFFER);
-        let bmp_pre_commands = (config.bmp_rib_in_pre && bmp_tx.is_some()).then(|| tx.downgrade());
+        let bmp_pre_commands = Some(tx.downgrade());
         let (import_publication, import_policy_counters) = watch::channel(None);
         let gr_retained_connection = RetainedConnectionState::default();
         let retained_connection = gr_retained_connection.clone();
@@ -4262,6 +4271,34 @@ impl PeerHandle {
             .await
             .map_err(|_| PeerCommandError::SessionExited)?;
         result.await.map_err(|_| PeerCommandError::ReplyDropped)?
+    }
+
+    /// Switch this session's BMP event channel and monitored route views
+    /// without resetting the BGP session.
+    ///
+    /// A filter change on the same active channel keeps its existing BMP
+    /// stream (no second Peer Up). A newly installed channel sends a fresh
+    /// Peer Up on an established session. Enabling post-policy Adj-RIB-In
+    /// live stages its connection context in the RIB before this returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns a session exit, dropped acknowledgement, or session refusal.
+    pub async fn set_bmp_views_with(
+        commands: &mpsc::Sender<PeerCommand>,
+        tx: Option<mpsc::Sender<BmpEvent>>,
+        filter: BmpMonitorFilter,
+    ) -> Result<(), PeerCommandError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        commands
+            .send(PeerCommand::SetBmpViews {
+                tx,
+                filter,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| PeerCommandError::SessionExited)?;
+        reply_rx.await.map_err(|_| PeerCommandError::ReplyDropped)?
     }
 
     /// Send a ROUTE-REFRESH command with a bounded deadline.
