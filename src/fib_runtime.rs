@@ -934,6 +934,14 @@ async fn run_loop<F>(
 ///   The cost is that a replace with the same protocol is
 ///   indistinguishable from our own echo and rides the periodic
 ///   backstop.
+/// - **`RTM_NEWROUTE` of an on-link route** (no gateway) also wakes when
+///   the next hop of an owned route lies in its prefix. Linux drops every
+///   IPv4 route of an interface that goes down without an `RTM_DELROUTE`,
+///   so this is the first sign that such a route is gone and can be
+///   installed again. It arrives with the interface's address, also after
+///   the interface was deleted and created anew. Link messages alone cannot
+///   tell: an IPv4 next hop carries no interface. Our own routes always
+///   have a gateway, so an install never wakes this way.
 ///
 /// Anything else — host churn in `main`, other daemons' tables, other
 /// protocols — must not wake the actor.
@@ -965,6 +973,16 @@ fn kernel_route_drift_wakes(
         }
         KernelRouteEventKind::New => {
             key.is_some_and(|key| recorded(&key).is_some_and(|row| row.protocol != event.protocol))
+                || event.on_link
+                    && event.route_type == KernelRouteType::Unicast
+                    && event.prefix.is_some_and(|prefix| {
+                        owned.routes.values().any(|route| {
+                            route.target.next_hops.iter().any(|next_hop| {
+                                next_hop.scope.is_none()
+                                    && prefix_contains_addr(prefix, next_hop.addr)
+                            })
+                        })
+                    })
         }
         KernelRouteEventKind::LinkUp => event.oif.is_some_and(|oif| {
             owned.routes.values().any(|route| {
@@ -15503,6 +15521,7 @@ metric = 200
             metric,
             prefix,
             oif: None,
+            on_link: false,
             protocol: if protocol_is_bgp {
                 DEFAULT_FIB_PROTOCOL
             } else {
@@ -16462,6 +16481,7 @@ metric = 200
             metric: 0,
             prefix: None,
             oif: Some(7),
+            on_link: false,
             protocol: 0,
             route_type: KernelRouteType::Other,
         };
@@ -16579,6 +16599,45 @@ metric = 200
     }
 
     #[test]
+    fn drift_new_on_link_route_wakes_only_for_an_owned_next_hop_in_it() {
+        let owned = owned_with(v4(24)); // via 192.0.2.1
+        let nothing_owned = FibOwnedState::default();
+        let subnet =
+            |a, b, c, len| Some(Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(a, b, c, 0), len)));
+        let event = |prefix| KernelRouteEvent {
+            oif: Some(7),
+            on_link: true,
+            ..drift_event(KernelRouteEventKind::New, 254, 0, prefix, false)
+        };
+        let back = event(subnet(192, 0, 2, 24));
+        let wakes = |event, owned| kernel_route_drift_wakes(&event, &config().tables, owned);
+        assert!(wakes(back, &owned));
+        assert!(!wakes(back, &nothing_owned));
+        // A container bridge, an IPv6 subnet and a message without a prefix.
+        for prefix in [subnet(172, 17, 0, 16), Some(v6(64)), None] {
+            assert!(!wakes(event(prefix), &owned));
+        }
+        for other in [
+            // An IGP route that covers the next hop cannot resolve it.
+            KernelRouteEvent {
+                on_link: false,
+                ..back
+            },
+            // The address and broadcast routes of the same interface.
+            KernelRouteEvent {
+                route_type: KernelRouteType::Other,
+                ..back
+            },
+            KernelRouteEvent {
+                kind: KernelRouteEventKind::Del,
+                ..back
+            },
+        ] {
+            assert!(!wakes(other, &owned));
+        }
+    }
+
+    #[test]
     fn drift_link_up_wakes_only_for_matching_scoped_link_local_route() {
         let mut scoped = fib_route(v4(24), ip("fe80::2"));
         scoped.target = FibRouteTarget::from_set_with_best_hop(
@@ -16594,6 +16653,7 @@ metric = 200
             metric: 0,
             prefix: None,
             oif,
+            on_link: false,
             protocol: 0,
             route_type: KernelRouteType::Other,
         };
@@ -20642,6 +20702,164 @@ metric = 200
         shutdown.cancel();
         handle.shutdown().await;
         assert_eq!(route_show(1000, v4_text).trim(), "");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the scenario takes one running actor through each way an interface leaves and returns"
+    )]
+    async fn netns_general_unicast_fib_ipv4_recovers_after_silent_link_loss() {
+        // Next hops on the interface, on a VLAN of it, and behind a static
+        // on-link route.
+        const ROUTES: [(&str, &str); 3] = [
+            ("203.0.113.0/24", "192.0.2.1"),
+            ("203.0.113.0/25", "198.51.100.1"),
+            ("203.0.113.0/26", "198.18.0.1"),
+        ];
+
+        fn installed(&(prefix, via): &(&str, &str)) -> bool {
+            route_show(1000, prefix).contains(&format!("via {via} "))
+        }
+
+        async fn wait_installed(routes: &[(&str, &str)], after: &str) {
+            tokio::time::timeout(EVENT_WAKE_BUDGET, async {
+                while !routes.iter().all(installed) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                let shown = ROUTES.map(|(prefix, _)| route_show(1000, prefix));
+                panic!("no recovery after {after}: {shown:?}")
+            });
+        }
+
+        async fn wait_idle(passes: &AtomicUsize) -> usize {
+            loop {
+                let seen = passes.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                if passes.load(Ordering::SeqCst) == seen {
+                    return seen;
+                }
+            }
+        }
+
+        fn set_up_links() {
+            for args in [
+                "link set fib0 up",
+                "link set fib-peer up",
+                "link add link fib0 name fib0.10 type vlan id 10",
+                "addr add 198.51.100.2/24 dev fib0.10",
+                "link set fib0.10 up",
+                "route add 198.18.0.0/24 dev fib0",
+            ] {
+                run("ip", &args.split(' ').collect::<Vec<_>>());
+            }
+        }
+
+        fn flap(down: Duration) {
+            run("ip", &["link", "set", "fib0", "down"]);
+            assert!(!ROUTES.iter().any(installed), "the routes left");
+            std::thread::sleep(down);
+            run("ip", &["link", "set", "fib0", "up"]);
+        }
+
+        if !netns_gate() {
+            eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run the privileged link loss FIB test");
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("v4-link-loss");
+            setup_unicast_netns(&ns);
+            run_inner_netns(
+                &ns,
+                "netns_general_unicast_fib_ipv4_recovers_after_silent_link_loss",
+            );
+            return;
+        }
+
+        set_up_links();
+        let routes = ROUTES.iter().zip(24..);
+        let routes = routes.map(|((_, via), len)| route(v4(len), ip(via)));
+        let (rib_tx, passes, _candidates_tx) = rib_with_events(routes.collect());
+        let fib = LinuxUnicastFib::connect(metrics()).expect("LinuxUnicastFib::connect");
+        let (status_tx, _status_rx) = watch::channel(Arc::new(FibStatusRows::default()));
+        let shutdown = CancellationToken::new();
+        let handle = spawn_with_fib(
+            config(),
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            metrics(),
+            status_tx,
+            broadcast::channel(16).0,
+            shutdown.clone(),
+            None,
+        );
+        wait_installed(&ROUTES, "the start").await;
+
+        // Shorter and longer than the wait before a pass. The static route
+        // leaves too, and returns when something adds it again.
+        for down in [Duration::ZERO, Duration::from_millis(600)] {
+            wait_idle(&passes).await;
+            flap(down);
+            wait_installed(&ROUTES[..2], "a flap").await;
+            wait_idle(&passes).await;
+            assert!(!installed(&ROUTES[2]));
+            run("ip", &["route", "add", "198.18.0.0/24", "dev", "fib0"]);
+            wait_installed(&ROUTES, "the return of the static route").await;
+        }
+
+        // The same name with another interface index.
+        wait_idle(&passes).await;
+        run("ip", &["link", "del", "fib0"]);
+        assert!(!ROUTES.iter().any(installed), "the routes left");
+        for args in [
+            "link add fib0 type veth peer name fib-peer",
+            "addr add 192.0.2.2/24 dev fib0",
+        ] {
+            run("ip", &args.split(' ').collect::<Vec<_>>());
+        }
+        set_up_links();
+        wait_installed(&ROUTES, "the interface was created again").await;
+
+        // Repeated flaps cost at most one pass per wait and don't postpone it.
+        let before = wait_idle(&passes).await;
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            flap(Duration::ZERO);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let during = passes.load(Ordering::SeqCst) - before;
+        assert!(during > 1, "the flaps starve the pass");
+        wait_installed(&ROUTES[..2], "repeated flaps").await;
+        let most = started.elapsed().as_millis() / ROUTE_EVENT_DEBOUNCE.as_millis() + 1;
+        assert!(during as u128 <= most, "{during} passes, at most {most}");
+
+        // A link that no owned route uses, as on a host with containers. No
+        // route waits for its next hop, which any covering route would wake.
+        run("ip", &["route", "add", "198.18.0.0/24", "dev", "fib0"]);
+        wait_installed(&ROUTES, "the last flap").await;
+        let before = wait_idle(&passes).await;
+        for args in [
+            "link add br0 type bridge",
+            "link add cont0 type veth peer name cont1",
+            "link set cont0 master br0",
+            "link set cont1 up",
+            "link set cont0 up",
+            "addr add 172.17.0.1/16 dev br0",
+            "link set br0 up",
+            "route add default via 192.0.2.254",
+        ] {
+            run("ip", &args.split(' ').collect::<Vec<_>>());
+        }
+        assert_eq!(wait_idle(&passes).await, before, "an unrelated link");
+
+        shutdown.cancel();
+        handle.shutdown().await;
+        assert!(!ROUTES.iter().any(installed), "the drain left a route");
     }
 
     #[cfg(target_os = "linux")]

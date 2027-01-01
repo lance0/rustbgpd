@@ -116,6 +116,9 @@ pub(crate) struct KernelRouteEvent {
     /// Output interface index (`RTA_OIF` on route notifications, or
     /// `ifi_index` on `LinkUp` notifications).
     pub oif: Option<u32>,
+    /// A route straight to an interface, without a gateway, such as the
+    /// route of an interface address. Addresses in its prefix are neighbors.
+    pub on_link: bool,
     /// Linux route protocol byte; zero for link notifications.
     pub protocol: u8,
     /// Reduced route type.
@@ -333,8 +336,12 @@ pub(crate) fn parse_kernel_route_event(
     let mut metric = 0;
     let mut destination = None;
     let mut oif = None;
+    let mut gateway = false;
     for attr in &msg.attributes {
         match attr {
+            RouteAttribute::Gateway(_) | RouteAttribute::Via(_) | RouteAttribute::MultiPath(_) => {
+                gateway = true;
+            }
             RouteAttribute::Table(id) => table_id = *id,
             RouteAttribute::Priority(value) => metric = *value,
             RouteAttribute::Destination(addr) => destination = Some(addr),
@@ -369,6 +376,7 @@ pub(crate) fn parse_kernel_route_event(
         metric,
         prefix,
         oif,
+        on_link: oif.is_some() && !gateway,
         protocol: u8::from(msg.header.protocol),
         route_type: match msg.header.kind {
             RouteType::Unicast => KernelRouteType::Unicast,
@@ -390,6 +398,7 @@ pub(crate) fn parse_kernel_link_up_event(
         metric: 0,
         prefix: None,
         oif: Some(msg.header.index),
+        on_link: false,
         protocol: 0,
         route_type: KernelRouteType::Other,
     }
@@ -603,6 +612,17 @@ mod tests {
                 parse_kernel_route_event(KernelRouteEventKind::New, &bare).oif,
                 None
             );
+
+            // Only a route without a gateway reaches its prefix by itself.
+            assert!(parse_kernel_route_event(KernelRouteEventKind::New, &with_oif).on_link);
+            assert!(!parse_kernel_route_event(KernelRouteEventKind::New, &bare).on_link);
+            let mut gateway = with_oif;
+            gateway
+                .attributes
+                .push(RouteAttribute::Gateway(RouteAddress::Inet(
+                    std::net::Ipv4Addr::new(192, 0, 2, 1),
+                )));
+            assert!(!parse_kernel_route_event(KernelRouteEventKind::New, &gateway).on_link);
 
             let mut link = netlink_packet_route::link::LinkMessage::default();
             link.header.index = 17;
