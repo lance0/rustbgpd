@@ -24,6 +24,16 @@ The [measurements](../perf/artifacts/host-sizing-2026-12/README.md) show the hig
 
 **CPU:** Start with two cores for a small exchange and four for the other examples. Only the synthetic exchanges ran on one, two, four and eight cores. Loading 150 members took about 1.4 seconds on one core and 0.9 seconds on four. Eight gave no clear gain. Reloads took about 0.9 seconds at all four settings.
 
+## Install a full table in Linux
+
+**Do not plan on a 2 GiB host for a full feed with `[[fib_tables]]`.** Budget for the kernel routes and any network manager that tracks them, in addition to the daemon. Check the host's `MemAvailable` during route changes, not just the daemon's RSS after import.
+
+In December 2026 we installed 1,082,684 IPv4 and 257,449 IPv6 routes in a Debian 13 VM with two vCPUs, 2 GiB of RAM and no swap. With the kernel routes alone and no BGP daemon, we measured 982 MiB available with stock systemd-networkd and 1,382 MiB with `ManageForeignRoutes=no`. That setting changes how networkd manages routes it did not create. Check your routing policy before changing it.
+
+Even with the larger budget, one feed exhausted memory. The daemon completed import, peer loss and return, a policy reload and a restart. Linux killed it about four minutes into the route changes. In a separate 8 GiB VM with the same networkd setting, we measured peak daemon RSS of 1,453 MiB for one feed and 1,943 MiB for two during import and the next 65 seconds. These December development build measurements exclude later churn and do not establish a safe minimum.
+
+Before stopping the daemon, [withdraw the table and check both address families](../reference/configuration.md#fib_tables) if routes must stop forwarding. A full table can take longer than the five-second shutdown window to drain.
+
 ## Size for many neighbors
 
 These [0.90.4 measurements](../perf/artifacts/many-neighbors-2026-12/measurements.json) used real TCP sessions on loopback, not a full Internet feed. The daemon and test peers shared a 16-CPU, 32 GiB container without swap. Each row is one run. **The table shows daemon RSS, not a tested memory limit.** The container peak includes the receivers' own copies of the routes.

@@ -556,19 +556,28 @@ pub(crate) fn policy_event(peer: Option<IpAddr>) -> PolicyEvent {
     }
 }
 
-pub(crate) fn fib_status(state: proto::FibRouteState) -> proto::FibRouteStatus {
-    proto::FibRouteStatus {
-        table_name: "blue".to_string(),
-        table_id: 100,
-        metric: 20,
-        prefix: "203.0.113.0".to_string(),
-        prefix_length: 24,
-        next_hop: "192.0.2.1".to_string(),
-        peer_address: "10.0.0.1".to_string(),
-        state: state as i32,
-        reason: "test".to_string(),
-        ..Default::default()
-    }
+pub(crate) fn fib_status(state: proto::FibRouteState) -> crate::fib_status::FibRuntimeStatus {
+    use crate::fib_status::{
+        FibNextHops, FibRuntimeState, FibRuntimeStatus, FibStatusText, FibStatusValue,
+    };
+    use rustbgpd_rib::route::AspaContextId;
+    use rustbgpd_wire::Ipv4Prefix;
+    let prefix = Prefix::V4(Ipv4Prefix::new("203.0.113.0".parse().unwrap(), 24));
+    FibRuntimeStatus::new(
+        prefix,
+        FibStatusValue {
+            table_name: FibStatusText::new("blue"),
+            table_id: 100,
+            metric: 20,
+            next_hop: Some("192.0.2.1".parse().unwrap()),
+            next_hops: FibNextHops::Single("192.0.2.1".parse().unwrap()),
+            peer: Some("10.0.0.1".parse().unwrap()),
+            peer_scope: AspaContextId::DEFAULT,
+            state: FibRuntimeState::from_proto_i32(state as i32).expect("fixture state"),
+            reason: FibStatusText::new("test"),
+            sampling: None,
+        },
+    )
 }
 
 pub(crate) fn dataplane_route_event(

@@ -12,6 +12,11 @@ use tonic::{Request, Response, Status};
 use crate::actor_read::{KnownPeerQueries, neighbor_rib_peer, rib_manager_read};
 use crate::audit::set_request_target;
 use crate::authz::ResolvedPrincipal;
+use crate::fib_status::{
+    FibRuntimeStatus, cmp_next_hop_display, cmp_peer_display, cmp_peer_display_to_str,
+    cmp_peer_interface_display, cmp_peer_interface_display_to_str, cmp_prefix_display,
+    cmp_prefix_display_to_str, fib_status_to_proto,
+};
 use crate::import_roster::ImportRosterReader;
 use crate::peer_types::PeerKey;
 use crate::proto;
@@ -111,7 +116,7 @@ impl Default for FibRouteSnapshotReader {
 /// order, so pages need only two binary searches and their returned rows.
 #[derive(Debug)]
 pub struct FibRouteSnapshot {
-    rows: Arc<Vec<proto::FibRouteStatus>>,
+    rows: Arc<Vec<FibRuntimeStatus>>,
     indexes: Arc<[OnceLock<Vec<usize>>; 64]>,
     varying: usize,
     summary: crate::event_service::dataplane::DataplaneSummary,
@@ -142,10 +147,11 @@ impl Default for FibRouteSnapshot {
 impl FibRouteSnapshot {
     /// Prepare only the unfiltered order before publication.
     #[must_use]
-    pub fn new(rows: Vec<proto::FibRouteStatus>) -> Self {
+    pub fn new(rows: Arc<Vec<FibRuntimeStatus>>) -> Self {
+        let summary = crate::event_service::dataplane::count_fib_statuses(rows.as_slice());
         let mut snapshot = Self {
-            summary: crate::event_service::dataplane::count_fib_statuses(&rows),
-            rows: Arc::new(rows),
+            rows,
+            summary,
             ..Self::default()
         };
         let Some(first) = snapshot.rows.first() else {
@@ -230,7 +236,7 @@ impl FibRouteSnapshot {
         let total_count = u64::try_from(matching.len()).unwrap_or(u64::MAX);
         let Some(page) = page else {
             let routes = if matching.len() == self.rows.len() {
-                self.rows.as_ref().clone()
+                self.rows.iter().map(fib_status_to_proto).collect()
             } else {
                 let mut original_order = matching.to_vec();
                 #[cfg(test)]
@@ -238,7 +244,7 @@ impl FibRouteSnapshot {
                 original_order.sort_unstable();
                 original_order
                     .into_iter()
-                    .map(|i| self.rows[i].clone())
+                    .map(|i| fib_status_to_proto(&self.rows[i]))
                     .collect()
             };
             return Ok(proto::ListFibRoutesResponse {
@@ -262,7 +268,7 @@ impl FibRouteSnapshot {
         Ok(proto::ListFibRoutesResponse {
             routes: matching[page.offset..end]
                 .iter()
-                .map(|&i| self.rows[i].clone())
+                .map(|&i| fib_status_to_proto(&self.rows[i]))
                 .collect(),
             next_page_token,
             total_count,
@@ -271,7 +277,7 @@ impl FibRouteSnapshot {
 }
 
 impl std::ops::Deref for FibRouteSnapshot {
-    type Target = [proto::FibRouteStatus];
+    type Target = [FibRuntimeStatus];
 
     fn deref(&self) -> &Self::Target {
         &self.rows
@@ -279,29 +285,32 @@ impl std::ops::Deref for FibRouteSnapshot {
 }
 
 fn compare_fib_filters(
-    a: &proto::FibRouteStatus,
-    b: &proto::FibRouteStatus,
+    a: &FibRuntimeStatus,
+    b: &FibRuntimeStatus,
     mask: usize,
 ) -> std::cmp::Ordering {
     let mut result = std::cmp::Ordering::Equal;
     if mask & 1 != 0 {
-        result = result.then_with(|| a.table_name.cmp(&b.table_name));
+        result = result.then_with(|| a.table_name.as_str().cmp(b.table_name.as_str()));
     }
     if mask & 2 != 0 {
-        result = result.then_with(|| a.state.cmp(&b.state));
+        result = result.then_with(|| a.state.as_proto_i32().cmp(&b.state.as_proto_i32()));
     }
     if mask & 4 != 0 {
-        result = result.then_with(|| a.reason.cmp(&b.reason));
+        result = result.then_with(|| a.reason.as_str().cmp(b.reason.as_str()));
     }
     if mask & 8 != 0 {
-        result =
-            result.then_with(|| (&a.prefix, a.prefix_length).cmp(&(&b.prefix, b.prefix_length)));
+        result = result.then_with(|| {
+            cmp_prefix_display(a.prefix, b.prefix).then_with(|| {
+                u32::from(a.prefix.prefix_len()).cmp(&u32::from(b.prefix.prefix_len()))
+            })
+        });
     }
     if mask & 16 != 0 {
-        result = result.then_with(|| a.peer_address.cmp(&b.peer_address));
+        result = result.then_with(|| cmp_peer_display(a, b));
     }
     if mask & 32 != 0 {
-        result = result.then_with(|| a.peer_interface.cmp(&b.peer_interface));
+        result = result.then_with(|| cmp_peer_interface_display(a, b));
     }
     result
 }
@@ -1416,39 +1425,42 @@ impl FibRouteFilters {
             | (usize::from(self.peer_interface.is_some()) << 5)
     }
 
-    fn compare(&self, row: &proto::FibRouteStatus, mask: usize) -> std::cmp::Ordering {
+    fn compare(&self, row: &FibRuntimeStatus, mask: usize) -> std::cmp::Ordering {
         #[cfg(test)]
         FIB_FILTER_VISITS.with(|visits| visits.set(visits.get() + 1));
         let mut result = std::cmp::Ordering::Equal;
         if mask & 1 != 0
             && let Some(value) = &self.table_name
         {
-            result = result.then_with(|| row.table_name.cmp(value));
+            result = result.then_with(|| row.table_name.as_str().cmp(value));
         }
         if mask & 2 != 0
             && let Some(value) = self.state
         {
-            result = result.then_with(|| row.state.cmp(&(value as i32)));
+            result = result.then_with(|| row.state.as_proto_i32().cmp(&(value as i32)));
         }
         if mask & 4 != 0
             && let Some(value) = &self.reason
         {
-            result = result.then_with(|| row.reason.cmp(value));
+            result = result.then_with(|| row.reason.as_str().cmp(value));
         }
         if mask & 8 != 0
             && let Some((prefix, length)) = &self.prefix
         {
-            result = result.then_with(|| (&row.prefix, row.prefix_length).cmp(&(prefix, *length)));
+            result = result.then_with(|| {
+                cmp_prefix_display_to_str(row.prefix, prefix)
+                    .then_with(|| u32::from(row.prefix.prefix_len()).cmp(length))
+            });
         }
         if mask & 16 != 0
             && let Some(value) = &self.peer_address
         {
-            result = result.then_with(|| row.peer_address.cmp(value));
+            result = result.then_with(|| cmp_peer_display_to_str(row, value));
         }
         if mask & 32 != 0
             && let Some(value) = &self.peer_interface
         {
-            result = result.then_with(|| row.peer_interface.cmp(value));
+            result = result.then_with(|| cmp_peer_interface_display_to_str(row, value));
         }
         result
     }
@@ -1545,17 +1557,18 @@ fn parse_fib_page_params(
     }))
 }
 
-fn compare_fib_routes(a: &proto::FibRouteStatus, b: &proto::FibRouteStatus) -> std::cmp::Ordering {
+fn compare_fib_routes(a: &FibRuntimeStatus, b: &FibRuntimeStatus) -> std::cmp::Ordering {
     a.table_name
-        .cmp(&b.table_name)
+        .as_str()
+        .cmp(b.table_name.as_str())
         .then_with(|| a.table_id.cmp(&b.table_id))
         .then_with(|| a.metric.cmp(&b.metric))
-        .then_with(|| a.prefix.cmp(&b.prefix))
-        .then_with(|| a.prefix_length.cmp(&b.prefix_length))
-        .then_with(|| a.next_hop.cmp(&b.next_hop))
-        .then_with(|| a.peer_address.cmp(&b.peer_address))
-        .then_with(|| a.state.cmp(&b.state))
-        .then_with(|| a.reason.cmp(&b.reason))
+        .then_with(|| cmp_prefix_display(a.prefix, b.prefix))
+        .then_with(|| u32::from(a.prefix.prefix_len()).cmp(&u32::from(b.prefix.prefix_len())))
+        .then_with(|| cmp_next_hop_display(a, b))
+        .then_with(|| cmp_peer_display(a, b))
+        .then_with(|| a.state.as_proto_i32().cmp(&b.state.as_proto_i32()))
+        .then_with(|| a.reason.as_str().cmp(b.reason.as_str()))
 }
 
 fn prefix_parts(prefix: Prefix) -> (String, u32) {
@@ -5368,12 +5381,16 @@ fn test_flowspec_page<T>(routes: Vec<T>, peer_scope: PeerScope) -> rustbgpd_rib:
 #[cfg(test)]
 mod tests {
     use rustbgpd_rib::PeerId;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
     use std::time::Instant;
 
     use bytes::Bytes;
 
+    use crate::fib_status::{
+        FibNextHops, FibRuntimeState, FibStatusText, FibStatusValue, projection_count,
+        reset_projection_count,
+    };
     use rustbgpd_rib::AttrSet;
     use rustbgpd_wire::{
         Aggregator, AsPath, Ipv4Prefix, Ipv6Prefix, RawAttribute, bgpls::decode_bgpls_vpn_nlri,
@@ -9235,28 +9252,49 @@ mod tests {
         route_page_query_identity(req.afi_safi, &filters, req.live_paging)
     }
 
-    fn fib_snapshot_provider(rows: Vec<proto::FibRouteStatus>) -> FibRouteSnapshotReader {
-        FibRouteSnapshotReader::new(tokio::sync::watch::channel(FibRouteSnapshot::new(rows)).1)
+    fn fib_prefix(prefix: &str, prefix_length: u32) -> Prefix {
+        let addr: IpAddr = prefix.parse().expect("fixture prefix");
+        let len = u8::try_from(prefix_length).expect("fixture prefix length");
+        match addr {
+            IpAddr::V4(addr) => Prefix::V4(Ipv4Prefix { addr, len }),
+            IpAddr::V6(addr) => Prefix::V6(Ipv6Prefix { addr, len }),
+        }
+    }
+
+    fn fib_scope(interface: &str) -> rustbgpd_rib::route::AspaContextId {
+        if interface.is_empty() {
+            rustbgpd_rib::route::AspaContextId::DEFAULT
+        } else {
+            rustbgpd_rib::route::AspaContextId::intern_scoped(
+                rustbgpd_wire::AspaValidationContext::default(),
+                Some(interface),
+            )
+        }
+    }
+
+    fn fib_snapshot_provider(rows: Vec<FibRuntimeStatus>) -> FibRouteSnapshotReader {
+        FibRouteSnapshotReader::new(
+            tokio::sync::watch::channel(FibRouteSnapshot::new(Arc::new(rows))).1,
+        )
+    }
+
+    fn fib_proto_rows(rows: &[FibRuntimeStatus]) -> Vec<proto::FibRouteStatus> {
+        rows.iter().map(fib_status_to_proto).collect()
     }
 
     #[test]
     fn fib_prepared_summary_keeps_the_legacy_three_state_counts() {
         let rows = [
-            proto::FibRouteState::Installed as i32,
-            proto::FibRouteState::Installed as i32,
-            proto::FibRouteState::Rejected as i32,
-            proto::FibRouteState::Failed as i32,
-            proto::FibRouteState::Unresolved as i32,
-            proto::FibRouteState::Unspecified as i32,
-            -1,
+            proto::FibRouteState::Installed,
+            proto::FibRouteState::Installed,
+            proto::FibRouteState::Rejected,
+            proto::FibRouteState::Failed,
+            proto::FibRouteState::Unresolved,
         ]
         .into_iter()
-        .map(|state| proto::FibRouteStatus {
-            state,
-            ..Default::default()
-        })
+        .map(|state| fib_status("edge", "203.0.113.0", 24, "198.51.100.1", state, "owned"))
         .collect();
-        let snapshot = FibRouteSnapshot::new(rows);
+        let snapshot = FibRouteSnapshot::new(Arc::new(rows));
         assert_eq!(
             snapshot.summary(),
             crate::event_service::dataplane::DataplaneSummary {
@@ -9271,15 +9309,20 @@ mod tests {
 
     #[tokio::test]
     async fn fib_publication_prepares_only_requested_filter_indexes() {
-        let rows = (0..16)
-            .map(|i| proto::FibRouteStatus {
-                table_name: format!("table{}", i % 2),
-                peer_address: format!("198.51.100.{}", i % 4 + 1),
-                prefix: format!("203.0.113.{i}"),
-                prefix_length: 32,
-                state: i % 3 + 1,
-                reason: format!("reason{}", i % 2),
-                ..Default::default()
+        let rows = (0_usize..16)
+            .map(|i| {
+                fib_status(
+                    &format!("table{}", i % 2),
+                    &format!("203.0.113.{i}"),
+                    32,
+                    &format!("198.51.100.{}", i % 4 + 1),
+                    [
+                        proto::FibRouteState::Installed,
+                        proto::FibRouteState::Rejected,
+                        proto::FibRouteState::Failed,
+                    ][i % 3],
+                    &format!("reason{}", i % 2),
+                )
             })
             .collect();
         let reader = fib_snapshot_provider(rows);
@@ -9348,7 +9391,7 @@ mod tests {
             entered: tokio::sync::Notify::new(),
             release: std::sync::Mutex::new(released),
         });
-        let mut snapshot = FibRouteSnapshot::new(
+        let mut snapshot = FibRouteSnapshot::new(Arc::new(
             ["198.51.100.1", "198.51.100.2"]
                 .into_iter()
                 .map(|peer| {
@@ -9361,8 +9404,8 @@ mod tests {
                         "owned",
                     )
                 })
-                .collect(),
-        );
+                .collect::<Vec<_>>(),
+        ));
         snapshot.build_gate = Some(gate.clone());
         let retired_rows = Arc::downgrade(&snapshot.rows);
         let (publisher, receiver) = tokio::sync::watch::channel(snapshot);
@@ -9398,7 +9441,7 @@ mod tests {
         );
         let (completed, completion) = tokio::sync::oneshot::channel();
         let publisher = tokio::task::spawn_blocking(move || {
-            publisher.send_replace(FibRouteSnapshot::new(vec![next]));
+            publisher.send_replace(FibRouteSnapshot::new(Arc::new(vec![next])));
             completed.send(()).unwrap();
             publisher
         });
@@ -9446,68 +9489,91 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one scoped walk covers every filter mask, expected order and page tokens"
+    )]
     fn fib_scoped_indexes_preserve_filter_combinations_and_page_order() {
         let rows: Vec<_> = (0..96)
             .rev()
-            .map(|i| proto::FibRouteStatus {
-                table_name: format!("table{}", i % 3),
-                table_id: i % 3,
-                metric: i % 2,
-                prefix: format!("192.0.2.{}", i % 8),
-                prefix_length: 32,
-                next_hop: format!("198.51.100.{}", i % 2 + 1),
-                peer_address: format!("fe80::{:x}", i % 4 + 1),
-                peer_interface: format!("eth{}", i % 3),
-                state: i32::try_from(i % 4 + 1).unwrap(),
-                reason: format!("reason{}", i % 2),
-                ..Default::default()
+            .map(|i| {
+                let next_hop: IpAddr = format!("198.51.100.{}", i % 2 + 1).parse().unwrap();
+                FibRuntimeStatus::new(
+                    fib_prefix(&format!("192.0.2.{}", i % 8), 32),
+                    FibStatusValue {
+                        table_name: format!("table{}", i % 3).into(),
+                        table_id: i % 3,
+                        metric: i % 2,
+                        next_hop: Some(next_hop),
+                        next_hops: FibNextHops::Single(next_hop),
+                        peer: Some(format!("fe80::{:x}", i % 4 + 1).parse().unwrap()),
+                        peer_scope: fib_scope(&format!("eth{}", i % 3)),
+                        state: FibRuntimeState::from_proto_i32(i32::try_from(i % 4 + 1).unwrap())
+                            .unwrap(),
+                        reason: format!("reason{}", i % 2).into(),
+                        sampling: None,
+                    },
+                )
             })
             .collect();
-        let snapshot = FibRouteSnapshot::new(rows.clone());
+        let snapshot = FibRouteSnapshot::new(Arc::new(rows.clone()));
         for mask in 0..16 {
             for selected in [&rows[0], &rows[37]] {
+                let selected_peer = selected.peer.expect("fixture peer");
+                let selected_interface = selected
+                    .peer_interface()
+                    .expect("fixture peer interface")
+                    .to_string();
                 let request = proto::ListFibRoutesRequest {
                     table_name: if mask & 1 != 0 {
-                        selected.table_name.clone()
+                        selected.table_name.as_str().to_string()
                     } else {
                         String::new()
                     },
-                    state: if mask & 2 != 0 { selected.state } else { 0 },
+                    state: if mask & 2 != 0 {
+                        selected.state.as_proto_i32()
+                    } else {
+                        0
+                    },
                     reason: if mask & 4 != 0 {
-                        selected.reason.clone()
+                        selected.reason.as_str().to_string()
                     } else {
                         String::new()
                     },
                     prefix: if mask & 8 != 0 {
-                        selected.prefix.clone()
+                        selected.prefix.addr_string()
                     } else {
                         String::new()
                     },
                     prefix_length: if mask & 8 != 0 {
-                        selected.prefix_length
+                        u32::from(selected.prefix.prefix_len())
                     } else {
                         0
                     },
-                    peer_address: format!("{}%{}", selected.peer_address, selected.peer_interface),
+                    peer_address: format!("{selected_peer}%{selected_interface}"),
                     ..Default::default()
                 };
                 let filters = FibRouteFilters::from_request(&request, None).unwrap();
                 let mut expected: Vec<_> = rows
                     .iter()
                     .filter(|row| {
-                        row.peer_address == selected.peer_address
-                            && row.peer_interface == selected.peer_interface
+                        row.peer == selected.peer
+                            && row.peer_interface() == selected.peer_interface()
                             && (request.table_name.is_empty()
-                                || row.table_name == request.table_name)
-                            && (request.state == 0 || row.state == request.state)
-                            && (request.reason.is_empty() || row.reason == request.reason)
+                                || row.table_name.as_str() == request.table_name.as_str())
+                            && (request.state == 0 || row.state.as_proto_i32() == request.state)
+                            && (request.reason.is_empty()
+                                || row.reason.as_str() == request.reason.as_str())
                             && (request.prefix.is_empty()
-                                || (row.prefix == request.prefix
-                                    && row.prefix_length == request.prefix_length))
+                                || (row.prefix.addr_string() == request.prefix
+                                    && u32::from(row.prefix.prefix_len()) == request.prefix_length))
                     })
                     .cloned()
                     .collect();
-                assert_eq!(snapshot.list(&filters, None).unwrap().routes, expected);
+                assert_eq!(
+                    snapshot.list(&filters, None).unwrap().routes,
+                    fib_proto_rows(&expected)
+                );
                 expected.sort_by(compare_fib_routes);
                 for offset in 0..=expected.len() {
                     FIB_FILTER_VISITS.with(|visits| visits.set(0));
@@ -9523,7 +9589,7 @@ mod tests {
                     assert_eq!(page.total_count, expected.len() as u64);
                     assert_eq!(
                         page.routes,
-                        expected[offset..(offset + 2).min(expected.len())]
+                        fib_proto_rows(&expected[offset..(offset + 2).min(expected.len())])
                     );
                     assert!(FIB_FILTER_VISITS.with(std::cell::Cell::get) <= 32);
                 }
@@ -9550,16 +9616,21 @@ mod tests {
                 )
             })
             .collect();
-        let snapshot = FibRouteSnapshot::new(rows.clone());
+        let proto_rows = fib_proto_rows(&rows);
+        let snapshot = FibRouteSnapshot::new(Arc::new(rows));
         for (request, expected, reordered) in [
-            (proto::ListFibRoutesRequest::default(), rows.clone(), 0),
+            (
+                proto::ListFibRoutesRequest::default(),
+                proto_rows.clone(),
+                0,
+            ),
             (
                 proto::ListFibRoutesRequest {
                     table_name: "edge".into(),
                     reason: "owned".into(),
                     ..Default::default()
                 },
-                rows.clone(),
+                proto_rows.clone(),
                 0,
             ),
             (
@@ -9567,7 +9638,7 @@ mod tests {
                     state: proto::FibRouteState::Installed as i32,
                     ..Default::default()
                 },
-                vec![rows[2].clone(), rows[3].clone()],
+                vec![proto_rows[2].clone(), proto_rows[3].clone()],
                 2,
             ),
             (
@@ -9617,48 +9688,60 @@ mod tests {
     fn fib_indexes_preserve_all_filter_combinations_and_original_order() {
         let rows: Vec<_> = (0..96)
             .rev()
-            .map(|i| proto::FibRouteStatus {
-                table_name: format!("table{}", i % 3),
-                table_id: i % 3,
-                metric: i % 2,
-                prefix: format!("192.0.2.{}", i % 8),
-                prefix_length: 32,
-                next_hop: format!("198.51.100.{}", i % 2 + 1),
-                peer_address: format!("203.0.113.{}", i % 4 + 1),
-                state: i32::try_from(i % 4 + 1).unwrap(),
-                reason: format!("reason{}", i % 2),
-                peer_interface: format!("interface{i}"),
-                ..Default::default()
+            .map(|i| {
+                let next_hop: IpAddr = format!("198.51.100.{}", i % 2 + 1).parse().unwrap();
+                FibRuntimeStatus::new(
+                    fib_prefix(&format!("192.0.2.{}", i % 8), 32),
+                    FibStatusValue {
+                        table_name: format!("table{}", i % 3).into(),
+                        table_id: i % 3,
+                        metric: i % 2,
+                        next_hop: Some(next_hop),
+                        next_hops: FibNextHops::Single(next_hop),
+                        peer: Some(format!("203.0.113.{}", i % 4 + 1).parse().unwrap()),
+                        peer_scope: fib_scope(&format!("interface{i}")),
+                        state: FibRuntimeState::from_proto_i32(i32::try_from(i % 4 + 1).unwrap())
+                            .unwrap(),
+                        reason: format!("reason{}", i % 2).into(),
+                        sampling: None,
+                    },
+                )
             })
             .collect();
-        let snapshot = FibRouteSnapshot::new(rows.clone());
+        let snapshot = FibRouteSnapshot::new(Arc::new(rows.clone()));
         assert_eq!(snapshot.varying, 63);
         for mask in 0..32 {
             for selected in [&rows[0], &rows[37]] {
                 let req = proto::ListFibRoutesRequest {
                     table_name: if mask & 1 != 0 {
-                        selected.table_name.clone()
+                        selected.table_name.as_str().to_string()
                     } else {
                         String::new()
                     },
-                    state: if mask & 2 != 0 { selected.state } else { 0 },
+                    state: if mask & 2 != 0 {
+                        selected.state.as_proto_i32()
+                    } else {
+                        0
+                    },
                     reason: if mask & 4 != 0 {
-                        selected.reason.clone()
+                        selected.reason.as_str().to_string()
                     } else {
                         String::new()
                     },
                     prefix: if mask & 8 != 0 {
-                        selected.prefix.clone()
+                        selected.prefix.addr_string()
                     } else {
                         String::new()
                     },
                     prefix_length: if mask & 8 != 0 {
-                        selected.prefix_length
+                        u32::from(selected.prefix.prefix_len())
                     } else {
                         0
                     },
                     peer_address: if mask & 16 != 0 {
-                        selected.peer_address.clone()
+                        selected
+                            .peer
+                            .map_or_else(String::new, |peer| peer.to_string())
                     } else {
                         String::new()
                     },
@@ -9668,19 +9751,23 @@ mod tests {
                 let mut expected: Vec<_> = rows
                     .iter()
                     .filter(|row| {
-                        (req.table_name.is_empty() || req.table_name == row.table_name)
-                            && (req.state == 0 || req.state == row.state)
-                            && (req.reason.is_empty() || req.reason == row.reason)
+                        (req.table_name.is_empty()
+                            || req.table_name.as_str() == row.table_name.as_str())
+                            && (req.state == 0 || req.state == row.state.as_proto_i32())
+                            && (req.reason.is_empty() || req.reason.as_str() == row.reason.as_str())
                             && (req.prefix.is_empty()
-                                || (req.prefix == row.prefix
-                                    && req.prefix_length == row.prefix_length))
-                            && (req.peer_address.is_empty() || req.peer_address == row.peer_address)
+                                || (req.prefix.as_str() == row.prefix.addr_string().as_str()
+                                    && req.prefix_length == u32::from(row.prefix.prefix_len())))
+                            && (req.peer_address.is_empty()
+                                || row
+                                    .peer
+                                    .is_some_and(|peer| peer.to_string() == req.peer_address))
                     })
                     .cloned()
                     .collect();
                 assert_eq!(
                     snapshot.list(&filters, None).unwrap().routes,
-                    expected,
+                    fib_proto_rows(&expected),
                     "unpaged mask={mask}"
                 );
                 expected.sort_by(compare_fib_routes);
@@ -9701,7 +9788,7 @@ mod tests {
                         let end = (offset + 2).min(expected.len());
                         assert_eq!(
                             result.routes,
-                            expected[offset..end],
+                            fib_proto_rows(&expected[offset..end]),
                             "paged mask={mask} offset={offset}"
                         );
                         assert_eq!(result.total_count, expected.len() as u64);
@@ -9731,7 +9818,7 @@ mod tests {
                 "owned",
             )],
         ] {
-            let snapshot = FibRouteSnapshot::new(rows);
+            let snapshot = FibRouteSnapshot::new(Arc::new(rows));
             assert_eq!(snapshot.varying, 0);
             for req in [
                 proto::ListFibRoutesRequest::default(),
@@ -9787,19 +9874,23 @@ mod tests {
         peer_address: &str,
         state: proto::FibRouteState,
         reason: &str,
-    ) -> proto::FibRouteStatus {
-        proto::FibRouteStatus {
-            table_name: table_name.to_string(),
-            table_id: 1000,
-            metric: 200,
-            prefix: prefix.to_string(),
-            prefix_length,
-            next_hop: "192.0.2.1".to_string(),
-            peer_address: peer_address.to_string(),
-            state: state as i32,
-            reason: reason.to_string(),
-            ..Default::default()
-        }
+    ) -> FibRuntimeStatus {
+        let next_hop = "192.0.2.1".parse().unwrap();
+        FibRuntimeStatus::new(
+            fib_prefix(prefix, prefix_length),
+            FibStatusValue {
+                table_name: FibStatusText::from(table_name),
+                table_id: 1000,
+                metric: 200,
+                next_hop: Some(next_hop),
+                next_hops: FibNextHops::Single(next_hop),
+                peer: Some(peer_address.parse().expect("fixture peer")),
+                peer_scope: rustbgpd_rib::route::AspaContextId::DEFAULT,
+                state: FibRuntimeState::from_proto_i32(state as i32).expect("fixture state"),
+                reason: FibStatusText::from(reason),
+                sampling: None,
+            },
+        )
     }
 
     #[tokio::test]
@@ -10742,20 +10833,14 @@ mod tests {
         let svc = RibService::with_status_snapshots(
             tx,
             Arc::new(Vec::new),
-            fib_snapshot_provider({
-                vec![proto::FibRouteStatus {
-                    table_name: "edge".to_string(),
-                    table_id: 1000,
-                    metric: 200,
-                    prefix: "203.0.113.0".to_string(),
-                    prefix_length: 24,
-                    next_hop: "192.0.2.1".to_string(),
-                    peer_address: "198.51.100.1".to_string(),
-                    state: proto::FibRouteState::Installed as i32,
-                    reason: "owned".to_string(),
-                    ..Default::default()
-                }]
-            }),
+            fib_snapshot_provider(vec![fib_status(
+                "edge",
+                "203.0.113.0",
+                24,
+                "198.51.100.1",
+                proto::FibRouteState::Installed,
+                "owned",
+            )]),
         );
 
         let resp = svc
@@ -10823,6 +10908,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fib_page_projection_renders_only_returned_rows() {
+        let (tx, _rx) = mpsc::channel(16);
+        let rows: Vec<_> = (0..1_000)
+            .map(|i| {
+                fib_status(
+                    "edge",
+                    &Ipv4Addr::from(0x0a00_0000 + i).to_string(),
+                    32,
+                    "198.51.100.1",
+                    proto::FibRouteState::Installed,
+                    "owned",
+                )
+            })
+            .collect();
+        let svc =
+            RibService::with_status_snapshots(tx, Arc::new(Vec::new), fib_snapshot_provider(rows));
+        reset_projection_count();
+        let response = svc
+            .list_fib_routes(Request::new(proto::ListFibRoutesRequest {
+                page_size: 10,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.routes.len(), 10);
+        assert_eq!(
+            projection_count(),
+            10,
+            "page listing projected rows outside the returned page"
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "large FIB page-walk measurement"]
     async fn fib_full_page_walk_receipt() {
         let count: u32 = std::env::var("FIB_READ_RECEIPT_ROUTES")
@@ -10841,22 +10960,22 @@ mod tests {
                     "owned",
                 );
                 if shape != "single" {
-                    row.peer_address = format!("198.51.100.{}", i % 8 + 1);
+                    row.peer = Some(format!("198.51.100.{}", i % 8 + 1).parse().unwrap());
                 }
                 if shape == "all" {
-                    row.table_name = format!("table{}", i % 4);
+                    row.table_name = format!("table{}", i % 4).into();
                     row.state = [
-                        proto::FibRouteState::Installed,
-                        proto::FibRouteState::Rejected,
-                        proto::FibRouteState::Failed,
-                    ][i as usize % 3] as i32;
-                    row.reason = format!("reason{}", i % 2);
+                        FibRuntimeState::Installed,
+                        FibRuntimeState::Rejected,
+                        FibRuntimeState::Failed,
+                    ][i as usize % 3];
+                    row.reason = format!("reason{}", i % 2).into();
                 }
                 row
             })
             .collect();
         let started = std::time::Instant::now();
-        let snapshot = FibRouteSnapshot::new(rows);
+        let snapshot = FibRouteSnapshot::new(Arc::new(rows));
         let indexes = snapshot
             .indexes
             .iter()
@@ -10920,17 +11039,22 @@ mod tests {
                 ["203.0.113.0", "203.0.113.64", "198.51.100.0"]
                     .into_iter()
                     .zip(["fe80::1", "fe80::1", "192.0.2.1"])
-                    .map(|(prefix, peer)| proto::FibRouteStatus {
-                        table_name: "edge".to_string(),
-                        prefix: prefix.to_string(),
-                        prefix_length: 26,
-                        peer_address: peer.to_string(),
-                        peer_interface: if peer == "fe80::1" {
-                            "eth0".to_string()
-                        } else {
-                            String::new()
-                        },
-                        ..Default::default()
+                    .map(|(prefix, peer)| {
+                        FibRuntimeStatus::new(
+                            fib_prefix(prefix, 26),
+                            FibStatusValue {
+                                table_name: "edge".into(),
+                                table_id: 0,
+                                metric: 0,
+                                next_hop: None,
+                                next_hops: FibNextHops::None,
+                                peer: Some(peer.parse().unwrap()),
+                                peer_scope: fib_scope(if peer == "fe80::1" { "eth0" } else { "" }),
+                                state: FibRuntimeState::Installed,
+                                reason: "".into(),
+                                sampling: None,
+                            },
+                        )
                     })
                     .collect()
             }),
@@ -11016,28 +11140,38 @@ mod tests {
         // Both changed-filter queries match enough rows that a stale
         // offset is in range: with the old scope-only binding they
         // would return rows at the wrong offset instead of failing.
-        let installed = |table_name: &str, prefix: &str, state: i32| proto::FibRouteStatus {
-            table_name: table_name.to_string(),
-            prefix: prefix.to_string(),
-            prefix_length: 26,
-            state,
-            ..Default::default()
+        let installed = |table_name: &str, prefix: &str, state: proto::FibRouteState| {
+            FibRuntimeStatus::new(
+                fib_prefix(prefix, 26),
+                FibStatusValue {
+                    table_name: table_name.into(),
+                    table_id: 0,
+                    metric: 0,
+                    next_hop: None,
+                    next_hops: FibNextHops::None,
+                    peer: None,
+                    peer_scope: rustbgpd_rib::route::AspaContextId::DEFAULT,
+                    state: FibRuntimeState::from_proto_i32(state as i32).expect("fixture state"),
+                    reason: "".into(),
+                    sampling: None,
+                },
+            )
         };
         let edge_installed = ["203.0.113.0", "203.0.113.64", "198.51.100.0"]
             .into_iter()
-            .map(|prefix| installed("edge", prefix, proto::FibRouteState::Installed as i32))
+            .map(|prefix| installed("edge", prefix, proto::FibRouteState::Installed))
             .collect::<Vec<_>>();
         let mut rows = edge_installed;
         for _ in 0..3 {
             rows.push(installed(
                 "core",
                 "192.0.2.0",
-                proto::FibRouteState::Installed as i32,
+                proto::FibRouteState::Installed,
             ));
             rows.push(installed(
                 "edge",
                 "198.18.0.0",
-                proto::FibRouteState::Rejected as i32,
+                proto::FibRouteState::Rejected,
             ));
         }
         let svc =
@@ -11124,16 +11258,17 @@ mod tests {
             ("198.51.100.0", "192.0.2.1", ""),
         ]
         .into_iter()
-        .map(|(prefix, peer, interface)| proto::FibRouteStatus {
-            peer_interface: interface.to_string(),
-            ..fib_status(
+        .map(|(prefix, peer, interface)| {
+            let mut row = fib_status(
                 "edge",
                 prefix,
                 32,
                 peer,
                 proto::FibRouteState::Installed,
                 "owned",
-            )
+            );
+            row.peer_scope = fib_scope(interface);
+            row
         })
         .collect();
         let (tx, _rx) = mpsc::channel(1);
@@ -11185,16 +11320,20 @@ mod tests {
                 }
                 let mut expected: Vec<_> = rows
                     .iter()
-                    .filter(|row| row.peer_interface == interface)
+                    .filter(|row| row.peer_interface().as_deref() == Some(interface))
                     .cloned()
                     .collect();
                 if page_size != 0 {
                     expected.sort_by(compare_fib_routes);
                 }
-                assert_eq!(actual, expected);
+                assert_eq!(actual, fib_proto_rows(&expected));
             }
         }
-        for (peer_address, expected) in [("", rows.clone()), ("192.0.2.1", vec![rows[5].clone()])] {
+        let all_rows = fib_proto_rows(&rows);
+        for (peer_address, expected) in [
+            ("", all_rows.clone()),
+            ("192.0.2.1", fib_proto_rows(&rows[5..6])),
+        ] {
             let response = service
                 .list_fib_routes(Request::new(proto::ListFibRoutesRequest {
                     peer_address: peer_address.to_string(),

@@ -34,8 +34,9 @@ async fn fib_snapshot_reader_maps_closed_slot_and_panicking_build_to_status() {
         ..Default::default()
     };
 
-    let reader =
-        FibRouteSnapshotReader::new(tokio::sync::watch::channel(FibRouteSnapshot::new(rows())).1);
+    let reader = FibRouteSnapshotReader::new(
+        tokio::sync::watch::channel(FibRouteSnapshot::new(Arc::new(rows()))).1,
+    );
     reader.build_slot.close();
     let error = reader
         .list(FibRouteFilters::from_request(&request, None).unwrap(), None)
@@ -46,7 +47,7 @@ async fn fib_snapshot_reader_maps_closed_slot_and_panicking_build_to_status() {
 
     let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
     drop(gate_tx);
-    let mut snapshot = FibRouteSnapshot::new(rows());
+    let mut snapshot = FibRouteSnapshot::new(Arc::new(rows()));
     snapshot.build_gate = Some(Arc::new(FibIndexBuildGate {
         entered: tokio::sync::Notify::new(),
         release: std::sync::Mutex::new(gate_rx),
