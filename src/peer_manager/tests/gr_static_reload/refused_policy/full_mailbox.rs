@@ -544,9 +544,11 @@ fn fails_when_released(mgr: &mut PeerManager, address: IpAddr) -> Gate {
                     state.negotiated_session = Some(test_negotiated_session(true));
                     let _ = reply.send(state);
                 }
-                PeerCommand::UpdateImportPolicy { reply, .. }
-                | PeerCommand::SendRouteRefresh { reply, .. } => {
+                PeerCommand::UpdateImportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
+                }
+                PeerCommand::SendRouteRefresh { reply, .. } => {
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::UpdateExportPolicy { reply, .. } => {
                     if pass(&mut gate).await.is_ok() {
@@ -1803,8 +1805,10 @@ fn refuses_conditional_sibling(mgr: &mut PeerManager, address: IpAddr) -> Gate {
                         .map_err(|_| PeerCommandError::RouteRefreshUnsupported);
                     let _ = reply.send(result);
                 }
-                PeerCommand::SendRouteRefresh { reply, .. }
-                | PeerCommand::UpdateExportPolicy { reply, .. } => {
+                PeerCommand::SendRouteRefresh { reply, .. } => {
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
+                }
+                PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
                 PeerCommand::UpdateRuntimeConfig { reply, .. } => {

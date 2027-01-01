@@ -1406,10 +1406,8 @@ fn command_kind(command: &PeerCommand) -> &'static str {
 }
 
 pub(super) fn answer_session(command: PeerCommand, addr: IpAddr, established: bool, fail: bool) {
-    let failed = || {
-        Err(rustbgpd_transport::PeerCommandError::CommandFailed(
-            "test: injected failure".to_string(),
-        ))
+    let failure = || {
+        rustbgpd_transport::PeerCommandError::CommandFailed("test: injected failure".to_string())
     };
     match command {
         PeerCommand::QueryState { reply } => {
@@ -1427,9 +1425,15 @@ pub(super) fn answer_session(command: PeerCommand, addr: IpAddr, established: bo
         PeerCommand::UpdateExportPolicy { reply, .. }
         | PeerCommand::UpdateImportPolicy { reply, .. }
         | PeerCommand::ReplayOutbound { reply }
-        | PeerCommand::UpdateGracefulShutdown { reply, .. }
-        | PeerCommand::SendRouteRefresh { reply, .. } => {
-            let _ = reply.send(if fail { failed() } else { Ok(()) });
+        | PeerCommand::UpdateGracefulShutdown { reply, .. } => {
+            let _ = reply.send(if fail { Err(failure()) } else { Ok(()) });
+        }
+        PeerCommand::SendRouteRefresh { reply, .. } => {
+            let _ = reply.send(if fail {
+                Err(failure())
+            } else {
+                Ok(rustbgpd_transport::RefreshAnswer::Requested)
+            });
         }
         PeerCommand::UpdateRuntimeConfig { config, reply, .. } => {
             // A newly configured IPv6 next hop unlocks the withheld family,
@@ -1438,9 +1442,7 @@ pub(super) fn answer_session(command: PeerCommand, addr: IpAddr, established: bo
             // so IPv6 unicast was withheld; this stub answers it for any
             // session whose update carries a next hop.
             let _ = reply.send(if fail {
-                Err(rustbgpd_transport::PeerCommandError::CommandFailed(
-                    "test: injected failure".to_string(),
-                ))
+                Err(failure())
             } else {
                 Ok(config.local_ipv6_nexthop.is_some())
             });

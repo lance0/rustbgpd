@@ -319,7 +319,7 @@ async fn kept_input_settles_the_slot_without_route_refresh() {
 /// a request and a family that is never requested apart.
 #[tokio::test]
 async fn the_answer_says_what_settled_a_family() {
-    use crate::session::commands::RefreshAnswer::{KeptRoutes, NothingToSend, Requested};
+    use crate::handle::RefreshAnswer::{KeptRoutes, NothingToSend, Requested};
     let mut f = session_with(false, true).await;
     for (safi, want) in [
         (Safi::Unicast, Requested),

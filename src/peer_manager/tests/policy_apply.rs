@@ -74,7 +74,9 @@ fn sequenced_policy_state_handle(
                 PeerCommand::SendRouteRefresh {
                     afi, safi, reply, ..
                 } => {
-                    if reply.send(Ok(())).is_ok()
+                    if reply
+                        .send(Ok(rustbgpd_transport::RefreshAnswer::Requested))
+                        .is_ok()
                         && restoring
                         && let Some(acks) = &old_refresh
                     {
@@ -146,9 +148,11 @@ fn export_fails_once_policy_handle(peer_addr: IpAddr, state: SessionState) -> Pe
                         notification_idle_failures: 0,
                     });
                 }
-                PeerCommand::UpdateImportPolicy { reply, .. }
-                | PeerCommand::SendRouteRefresh { reply, .. } => {
+                PeerCommand::UpdateImportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
+                }
+                PeerCommand::SendRouteRefresh { reply, .. } => {
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::UpdateExportPolicy { reply, .. } => {
                     if export_failed.swap(true, Ordering::SeqCst) {
@@ -340,71 +344,31 @@ fn route_refresh_failing_handle(peer_addr: IpAddr, state: SessionState) -> PeerH
     PeerHandle::from_parts(session_tx, task)
 }
 
-/// A peer handle that acks policy hot-applies, reports Established, and acks the
-/// FIRST Route Refresh but fails every subsequent one. Drives the compound
-/// rollback path: the forward apply succeeds (peer captured
-/// `forward_completed = true`), but the refresh issued while rolling back fails,
-/// exercising `RefreshFailureHandling::BestEffortRearm`.
-fn route_refresh_failing_after_first_handle(peer_addr: IpAddr, state: SessionState) -> PeerHandle {
-    use rustbgpd_transport::{PeerCommand, PeerCommandError};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+/// Return the selected outcome once, then fail every subsequent refresh.
+fn route_refresh_failing_after_first_handle(
+    peer_addr: IpAddr,
+    first: rustbgpd_transport::RefreshAnswer,
+    failure: rustbgpd_transport::PeerCommandError,
+) -> PeerHandle {
+    use rustbgpd_transport::PeerCommand;
     let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(8);
-    let refresh_calls = Arc::new(AtomicU32::new(0));
+    let mut first = Some(first);
     let task = tokio::spawn(async move {
         while let Some(cmd) = session_rx.recv().await {
             match cmd {
                 PeerCommand::QueryState { reply } => {
-                    let _ = reply.send(PeerSessionState {
-                        fsm_state: state,
-                        connection_accepted: false,
-                        open_unanswered: false,
-                        peer_ip: peer_addr,
-                        peer_asn: None,
-                        prefix_count: 0,
-                        rejected_routes_retained: 0,
-                        policy_reject_counts: None,
-                        pre_policy_route_counts: None,
-                        max_prefix: MaxPrefixState::default(),
-                        four_octet_as: None,
-                        remote_router_id: None,
-                        negotiated_session: None,
-                        local_role: None,
-                        remote_role: None,
-                        role_negotiated: false,
-                        peer_paths_limits: Vec::new(),
-                        effective_add_path_send_limits: Vec::new(),
-                        updates_received: 0,
-                        updates_sent: 0,
-                        notifications_received: 0,
-                        notifications_sent: 0,
-                        messages_received: 0,
-                        messages_sent: 0,
-                        otc_routes_blocked: 0,
-                        import_policy_routes_permitted: 0,
-                        import_policy_routes_denied: 0,
-                        flap_count: 0,
-                        uptime_secs: 0,
-                        last_error: String::new(),
-                        last_error_unix_ms: 0,
-                        tcp_ao_info: None,
-                        tcp_ao_protected: false,
-                        slow_peer: false,
-                        reconnect_in_secs: 0,
-                        notification_idle_failures: 0,
-                    });
+                    let _ =
+                        reply.send(policy_test_peer_state(peer_addr, SessionState::Established));
                 }
                 PeerCommand::UpdateImportPolicy { reply, .. }
                 | PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
-                    if refresh_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                        let _ = reply.send(Ok(()));
+                    if let Some(answer) = first.take() {
+                        let _ = reply.send(Ok(answer));
                     } else {
-                        let _ = reply.send(Err(PeerCommandError::CommandFailed(
-                            "transient route refresh failure".to_string(),
-                        )));
+                        let _ = reply.send(Err(failure.clone()));
                     }
                 }
                 PeerCommand::Shutdown | PeerCommand::Stop { .. } | PeerCommand::CollisionDump => {
@@ -1786,16 +1750,32 @@ async fn owned_hot_update_import_edit_for_a_peer_without_route_refresh_has_no_ef
 
 #[tokio::test]
 async fn apply_resolved_policy_snapshot_rearms_refresh_on_compound_rollback_failure() {
+    compound_refresh_failure(None, false).await;
+}
+
+#[tokio::test]
+async fn a_skipped_family_does_not_rearm_pending_refresh_on_rollback() {
+    use rustbgpd_transport::PeerCommandError;
+    // A closing session restores the prior flag. On a live session even
+    // an unsolicited UPDATE may have passed under the short-lived policy,
+    // so failure to refresh the restored chain still leaves work.
+    compound_refresh_failure(Some(PeerCommandError::NotEstablished), false).await;
+    compound_refresh_failure(Some(PeerCommandError::CommandFailed("live".into())), true).await;
+}
+
+async fn compound_refresh_failure(
+    after_skip: Option<rustbgpd_transport::PeerCommandError>,
+    expect_pending: bool,
+) {
     use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+    use rustbgpd_transport::RefreshAnswer;
 
     // Compound failure: peer A's forward apply fully succeeds (its AdjRibIn is
     // moved to the new policy via a successful Route Refresh), then peer B's
     // forward refresh fails and forces a rollback. While restoring A, its
     // rollback-time refresh also fails. Because A's forward completed, its
     // AdjRibIn is stale at the new policy, so pending_refresh must be RE-ARMED
-    // (true) — whereas B never completed, so B restores its prior pending state
-    // (false). Pins the RefreshFailureHandling::BestEffortRearm vs
-    // BestEffortRestorePrior asymmetry under a rollback-time refresh failure.
+    // (true). B delivered nothing; only an unconfirmed live restore leaves debt.
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
     let rib_drainer = tokio::spawn(async move {
@@ -1842,17 +1822,30 @@ async fn apply_resolved_policy_snapshot_rearms_refresh_on_compound_rollback_fail
     insert_test_managed_peer(
         &mut mgr,
         a,
-        route_refresh_failing_after_first_handle(a, SessionState::Established),
+        route_refresh_failing_after_first_handle(
+            a,
+            RefreshAnswer::Requested,
+            rustbgpd_transport::PeerCommandError::CommandFailed("rollback refresh".into()),
+        ),
         false,
     );
     // Peer B: applied second; its forward refresh fails, forcing the rollback.
     let b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
-    insert_test_managed_peer(
-        &mut mgr,
-        b,
-        route_refresh_failing_handle(b, SessionState::Established),
-        false,
-    );
+    let skip_first = after_skip.is_some();
+    let handle = if let Some(error) = after_skip {
+        route_refresh_failing_after_first_handle(b, RefreshAnswer::NothingToSend, error)
+    } else {
+        route_refresh_failing_handle(b, SessionState::Established)
+    };
+    insert_test_managed_peer(&mut mgr, b, handle, false);
+    if skip_first {
+        mgr.peers
+            .get_mut(&key(b))
+            .unwrap()
+            .transport_config
+            .peer
+            .families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    }
     let prior = validation_policy_chain(ImportValidationDependency::Rpki);
     for p in [a, b] {
         mgr.peers.get_mut(&key(p)).unwrap().import_policy = Some(prior.clone());
@@ -1875,19 +1868,13 @@ async fn apply_resolved_policy_snapshot_rearms_refresh_on_compound_rollback_fail
     );
 
     let a_peer = mgr.peers.get(&key(a)).unwrap();
-    assert_eq!(
-        format!("{:?}", a_peer.import_policy),
-        format!("{:?}", Some(prior.clone())),
-        "peer A's import policy must be restored to its prior chain"
-    );
+    assert_eq!(a_peer.import_policy, Some(prior.clone()));
+    assert_eq!(mgr.peers[&key(b)].import_policy, Some(prior));
     assert!(
         a_peer.pending_refresh,
         "peer A completed its forward apply, so a failed rollback refresh must re-arm pending_refresh"
     );
-    assert!(
-        !mgr.peers.get(&key(b)).unwrap().pending_refresh,
-        "peer B never completed its forward apply, so it must restore prior pending_refresh, not re-arm"
-    );
+    assert_eq!(mgr.peers[&key(b)].pending_refresh, expect_pending);
     rib_drainer.abort();
 }
 
@@ -1961,7 +1948,7 @@ async fn back_to_back_updates_do_not_lose_pending_refresh() {
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     refresh_calls_in_task.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::Shutdown => break,
                 _ => {}
@@ -2351,7 +2338,7 @@ fn route_evaluating_session(
                         held.push(reply);
                     } else {
                         rib_tx.send(evaluate(accepted)).await.unwrap();
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     }
                 }
                 PeerCommand::Shutdown | PeerCommand::Stop { .. } | PeerCommand::CollisionDump => {

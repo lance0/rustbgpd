@@ -3,10 +3,12 @@
 
 use super::*;
 use rustbgpd_api::peer_types::PeerLifecycleError;
-use rustbgpd_transport::{PeerCommand, PeerCommandError, PeerHandle};
+use rustbgpd_transport::{PeerCommand, PeerCommandError, PeerHandle, RefreshAnswer};
 
 enum Reply {
     Ok,
+    /// The connection owes no replay for the family.
+    Skip,
     Err(PeerCommandError),
     Drop,
     /// The session ends without answering.
@@ -23,7 +25,8 @@ fn manager_with_session(replies: Vec<Reply>) -> (PeerManager, PeerKey) {
         while let Some(command) = rx.recv().await {
             if let PeerCommand::SendRouteRefresh { reply, .. } = command {
                 match replies.lock().unwrap().remove(0) {
-                    Reply::Ok => reply.send(Ok(())).unwrap(),
+                    Reply::Ok => reply.send(Ok(RefreshAnswer::Requested)).unwrap(),
+                    Reply::Skip => reply.send(Ok(RefreshAnswer::NothingToSend)).unwrap(),
                     Reply::Err(error) => reply.send(Err(error)).unwrap(),
                     Reply::Drop => drop(reply),
                     Reply::End => {
@@ -147,6 +150,29 @@ async fn a_later_named_family_refused_after_delivery_is_internal() {
     .await;
     assert!(
         matches!(status, PeerLifecycleError::Internal(_)),
+        "{status}"
+    );
+}
+
+/// A family the session skipped is not delivery: the first real refusal is
+/// still a failed precondition.
+#[tokio::test]
+async fn a_later_family_refused_after_a_skip_is_precondition() {
+    let (mut mgr, peer) = manager_with_session(vec![
+        Reply::Skip,
+        Reply::Err(PeerCommandError::FamilyNotNegotiated {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+        }),
+    ]);
+    let status = reset_status(
+        &mut mgr,
+        peer,
+        vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+    )
+    .await;
+    assert!(
+        matches!(status, PeerLifecycleError::Precondition(_)),
         "{status}"
     );
 }

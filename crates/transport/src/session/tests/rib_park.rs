@@ -1960,7 +1960,10 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
         .await
         .unwrap();
     poll_parked_commands(&mut session).await;
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::RefreshAnswer::Requested)
+    );
     let Some(Message::RouteRefresh(refresh)) = next_frame_after_handshake(&mut server).await else {
         panic!("the accepted refresh must reach the wire before RIB admission");
     };

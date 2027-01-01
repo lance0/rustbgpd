@@ -236,7 +236,7 @@ fn established_policy_handle(peer: IpAddr, acks: EstablishedPolicyPeerAcks) -> P
                         continue;
                     }
                     route_refresh = !acks.lose_route_refresh;
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::AdministrativeReset { .. } => {
                     let installed = acks.import_chains.lock().unwrap().len();

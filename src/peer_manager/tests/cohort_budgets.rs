@@ -822,9 +822,11 @@ async fn forward_walk_rib_budget_starts_after_session_apply() {
                     tokio::time::sleep(Duration::from_millis(400)).await;
                     let _ = reply.send(Ok(()));
                 }
-                PeerCommand::UpdateImportPolicy { reply, .. }
-                | PeerCommand::SendRouteRefresh { reply, .. } => {
+                PeerCommand::UpdateImportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
+                }
+                PeerCommand::SendRouteRefresh { reply, .. } => {
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 _ => {}
             }

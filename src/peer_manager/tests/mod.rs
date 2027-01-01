@@ -922,7 +922,7 @@ fn rollback_ordering_policy_session(
                             .await;
                         let _ = marker_rx.await;
                     }
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::Shutdown => break,
                 _ => {}
@@ -1310,7 +1310,7 @@ fn fake_peer_handle_with_route_refresh_reply(
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     counters.route_refresh.fetch_add(1, Ordering::SeqCst);
                     if reply_to_route_refresh {
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     } else {
                         pending_route_refresh_replies.push(reply);
                     }
@@ -1831,7 +1831,7 @@ fn import_recording_handle(
                         // The peer reconnects without the capability once the
                         // change it took has been refreshed.
                         route_refresh &= !lose_route_refresh_on_install;
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     } else {
                         let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));
                     }
@@ -2009,7 +2009,7 @@ fn acking_counted_policy_handle(peer_addr: IpAddr, counters: Arc<FakePeerCounter
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     counters.route_refresh.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::UpdateImportPolicy { reply, .. }
                 | PeerCommand::UpdateExportPolicy { reply, .. } => {
@@ -2121,9 +2121,11 @@ fn acking_policy_handle(peer_addr: IpAddr, state: SessionState) -> PeerHandle {
                     });
                 }
                 PeerCommand::UpdateImportPolicy { reply, .. }
-                | PeerCommand::UpdateExportPolicy { reply, .. }
-                | PeerCommand::SendRouteRefresh { reply, .. } => {
+                | PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
+                }
+                PeerCommand::SendRouteRefresh { reply, .. } => {
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::Shutdown | PeerCommand::Stop { .. } | PeerCommand::CollisionDump => {
                     break;

@@ -760,13 +760,52 @@ async fn a_new_established_epoch_clears_an_unbound_claim() {
             })
             .await;
         match answer.await.unwrap() {
-            Ok(()) => assert!(settled, "{armed} {only_if_owed}"),
+            Ok(answer) => {
+                assert!(settled, "{armed} {only_if_owed}");
+                assert_eq!(
+                    answer,
+                    crate::RefreshAnswer::NothingToSend,
+                    "{armed} {only_if_owed}"
+                );
+            }
             Err(error) => assert!(
                 !settled && matches!(error, crate::PeerCommandError::RouteRefreshUnsupported),
                 "{armed} {only_if_owed}: {error}"
             ),
         }
     }
+}
+
+/// Both command paths report a family the connection owes nothing for as
+/// `NothingToSend`, so a caller does not count the skip as delivery.
+#[tokio::test]
+async fn both_command_paths_report_a_family_that_owes_nothing() {
+    let (mut session, _commands, _rib) = make_test_session_with_channels(65001, 65002, 8);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    for via_control_head in [false, true] {
+        let (reply, answer) = oneshot::channel();
+        let command = PeerCommand::SendRouteRefresh {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            replay_retained: true,
+            only_if_owed: true,
+            ticket: crate::CommandTicket::default(),
+            reply,
+        };
+        if via_control_head {
+            session.handle_read_during_wait(command);
+        } else {
+            let _ = session.handle_command(command).await;
+        }
+        assert_eq!(
+            answer.await.unwrap(),
+            Ok(crate::RefreshAnswer::NothingToSend),
+            "via_control_head={via_control_head}"
+        );
+    }
+    assert!(session.deferred_commands.is_empty());
 }
 
 /// The RIB manager's outbound-registration failback asks the session to

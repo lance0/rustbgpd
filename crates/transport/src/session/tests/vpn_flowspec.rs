@@ -424,7 +424,10 @@ async fn rib_requested_refresh_skips_vpn_flowspec_on_the_direct_path() {
 }
 
 /// One `SendRouteRefresh` through command dispatch, as a soft reset sends it.
-async fn refresh(session: &mut PeerSession, safi: Safi) -> Result<(), PeerCommandError> {
+async fn refresh(
+    session: &mut PeerSession,
+    safi: Safi,
+) -> Result<crate::RefreshAnswer, PeerCommandError> {
     let (reply, response) = tokio::sync::oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::SendRouteRefresh {
@@ -450,7 +453,10 @@ async fn soft_reset_of_vpn_flowspec_needs_no_route_refresh_capability() {
     negotiated.negotiated_families =
         vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::FlowSpecVpn)];
     session.negotiated = Some(Arc::new(negotiated));
-    assert!(refresh(&mut session, Safi::FlowSpecVpn).await.is_ok());
+    assert_eq!(
+        refresh(&mut session, Safi::FlowSpecVpn).await,
+        Ok(crate::RefreshAnswer::NothingToSend)
+    );
     assert!(matches!(
         refresh(&mut session, Safi::Unicast).await,
         Err(PeerCommandError::RouteRefreshUnsupported)

@@ -68,11 +68,11 @@ pub use handle::{
     CommandTicket, ImportPolicyInstall, ImportPolicyTermHits, ImportRevalidation,
     NegotiatedGracefulRestartState, NegotiatedSessionState, OwedImportRefresh, PeerCommand,
     PeerCommandError, PeerHandle, PeerSessionState, PeerShutdownError, PolicyRejectCounts,
-    PrePolicyRouteCounts, PreparedRestartClose, SessionEndRetention, SessionIdentity,
-    SessionLifecycleNotification, SessionNotification, SessionNotificationDirection,
-    SessionNotificationEvent, SessionNotificationReceiver, SessionNotificationSender,
-    SessionQueryOutcome, SessionRole, SessionTaskExitNotice, StateQueryOutcome, ValidationDelta,
-    WarmCheckpointSessionState, session_notification_channel,
+    PrePolicyRouteCounts, PreparedRestartClose, RefreshAnswer, SessionEndRetention,
+    SessionIdentity, SessionLifecycleNotification, SessionNotification,
+    SessionNotificationDirection, SessionNotificationEvent, SessionNotificationReceiver,
+    SessionNotificationSender, SessionQueryOutcome, SessionRole, SessionTaskExitNotice,
+    StateQueryOutcome, ValidationDelta, WarmCheckpointSessionState, session_notification_channel,
 };
 pub use import_rollback::ImportRollbackTeardown;
 pub use link::{InterfaceAddress, LinkDown, LinkDownCause, LinkSnapshot, LinkState, LinkStateFeed};

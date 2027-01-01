@@ -124,7 +124,7 @@ async fn dataset_refresh_distinguishes_partial_delivery_from_lost_acknowledgemen
                 if let PeerCommand::SendRouteRefresh { reply, .. } = command {
                     calls += 1;
                     if accepted_first && calls == 1 {
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     } else if !drop_reply {
                         let error = if report_timeout {
                             rustbgpd_transport::PeerCommandError::TimedOut {
@@ -200,7 +200,7 @@ async fn a_refused_family_does_not_stop_the_refresh_of_the_next() {
                     } else if scripted.contains(&(afi, safi)) {
                         Err(PeerCommandError::RouteRefreshUnsupported)
                     } else {
-                        Ok(())
+                        Ok(rustbgpd_transport::RefreshAnswer::Requested)
                     });
                 }
             }
@@ -1557,7 +1557,7 @@ async fn owned_policy_failure_diagnostic_never_carries_session_secret_text() {
                     let _ = reply.send(policy_test_peer_state(peer, SessionState::Established));
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::Shutdown => break,
                 _ => {}
@@ -3352,7 +3352,7 @@ fn revalidating_peer_handle(
                     afi, safi, reply, ..
                 } => {
                     route_refresh.lock().unwrap().push((afi, safi));
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 _ => {}
             }
@@ -3474,7 +3474,7 @@ async fn local_revalidation_refreshes_a_peer_with_an_unfired_policy_refresh() {
                         let _ = reply.send(Err(PeerCommandError::NotEstablished));
                     } else {
                         sent.lock().unwrap().push((afi, safi));
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     }
                 }
                 PeerCommand::RevalidateImport { reply, .. } => {

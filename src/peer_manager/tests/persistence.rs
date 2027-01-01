@@ -1009,7 +1009,7 @@ async fn soft_reset_in_skips_configured_families_the_peer_never_negotiated() {
                 } => {
                     if (afi, safi) == (Afi::Ipv4, Safi::Unicast) {
                         counted.fetch_add(1, Ordering::SeqCst);
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     } else {
                         let _ =
                             reply.send(Err(PeerCommandError::FamilyNotNegotiated { afi, safi }));
@@ -1092,7 +1092,7 @@ async fn rollback_arms_retry_when_a_partially_delivered_refresh_cannot_be_undone
                 } => {
                     if (afi, safi) == (Afi::Ipv4, Safi::Unicast) {
                         counted.fetch_add(1, Ordering::SeqCst);
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     } else {
                         let _ = reply
                             .send(Err(PeerCommandError::SendFailed("link wedged".to_string())));

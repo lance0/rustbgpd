@@ -344,7 +344,10 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
             reply,
         })
         .await;
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::RefreshAnswer::Requested)
+    );
     let frame = priority_frames.try_recv().expect("request queued");
     assert_eq!(route_refresh_kind(frame), "refresh:0");
 
@@ -361,7 +364,10 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
             reply,
         })
         .await;
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::RefreshAnswer::Requested)
+    );
     assert!(priority_frames.try_recv().is_err(), "coalesced request");
 
     let (reply, mut response) = oneshot::channel();

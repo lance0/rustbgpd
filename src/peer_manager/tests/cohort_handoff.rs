@@ -90,7 +90,7 @@ fn import_tolerant_cohort_test_session_with_states(
                 } if counters.loses_route_refresh
                     && counters.import_installs.load(Ordering::SeqCst) == 1 =>
                 {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::NothingToSend));
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     counters.refreshes.fetch_add(1, Ordering::SeqCst);
@@ -100,7 +100,7 @@ fn import_tolerant_cohort_test_session_with_states(
                         {
                             Err(rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported)
                         } else {
-                            Ok(())
+                            Ok(rustbgpd_transport::RefreshAnswer::Requested)
                         },
                     );
                 }
@@ -154,9 +154,11 @@ fn clean_state_test_session(
         while let Some(command) = session_rx.recv().await {
             match command {
                 PeerCommand::UpdateImportPolicy { reply, .. }
-                | PeerCommand::UpdateExportPolicy { reply, .. }
-                | PeerCommand::SendRouteRefresh { reply, .. } => {
+                | PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
+                }
+                PeerCommand::SendRouteRefresh { reply, .. } => {
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::QueryState { reply } => {
                     let query = queries.fetch_add(1, Ordering::SeqCst) + 1;
@@ -254,7 +256,7 @@ fn shared_clean_state_test_session(
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     probe.refreshes.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                 }
                 PeerCommand::QueryState { reply } => {
                     let query = probe.queries.fetch_add(1, Ordering::SeqCst) + 1;
@@ -3057,7 +3059,7 @@ fn deferred_dispatch_test_session(
                             "injected route refresh rejection".to_string(),
                         ))
                     } else {
-                        Ok(())
+                        Ok(rustbgpd_transport::RefreshAnswer::Requested)
                     };
                     let _ = reply.send(result);
                     if let Some(signal) = &refresh_signal {
@@ -4240,7 +4242,7 @@ fn restore_recording_session(
                     log.refreshes.fetch_add(1, Ordering::SeqCst);
                     match refresh {
                         RefreshAnswer::Sent => {
-                            let _ = reply.send(Ok(()));
+                            let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                         }
                         RefreshAnswer::Unsupported => {
                             let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));
@@ -4775,7 +4777,7 @@ fn post_commit_rollback_test_session(
                             "injected post-commit route refresh rejection".to_string(),
                         ))
                     } else {
-                        Ok(())
+                        Ok(rustbgpd_transport::RefreshAnswer::Requested)
                     };
                     let _ = reply.send(result);
                     continue;

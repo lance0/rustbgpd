@@ -302,7 +302,7 @@ async fn a_connection_that_comes_up_during_the_change_owes_nothing() {
                     ..
                 } => {
                     let _ = reply.send(if only_if_owed {
-                        Ok(())
+                        Ok(rustbgpd_transport::RefreshAnswer::NothingToSend)
                     } else {
                         Err(rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported)
                     });

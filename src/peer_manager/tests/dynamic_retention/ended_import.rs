@@ -54,8 +54,10 @@ fn gate_peer(
                     }
                     let _ = reply.send(result);
                 }
-                PeerCommand::SendRouteRefresh { reply, .. }
-                | PeerCommand::UpdateExportPolicy { reply, .. } => {
+                PeerCommand::SendRouteRefresh { reply, .. } => {
+                    let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
+                }
+                PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
                 PeerCommand::Shutdown => break,
@@ -488,7 +490,10 @@ async fn supervised_source(
                         events.send(announce(id, session_id, [7])).await.unwrap();
                         let _ = reply.send(Ok(()));
                     }
-                    PeerCommand::SendRouteRefresh { reply, .. } | PeerCommand::UpdateExportPolicy { reply, .. } => { let _ = reply.send(Ok(())); }
+                    PeerCommand::SendRouteRefresh { reply, .. } => {
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
+                    }
+                    PeerCommand::UpdateExportPolicy { reply, .. } => { let _ = reply.send(Ok(())); }
                     _ => {}
                 }
             }

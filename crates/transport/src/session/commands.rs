@@ -10,7 +10,7 @@ use super::{
 };
 use crate::config::PrefixLimitFamily;
 use crate::handle::{
-    FinalStop, ImportLimits, ImportPolicyInstall, MaxPrefixState, PeerCommandError,
+    FinalStop, ImportLimits, ImportPolicyInstall, MaxPrefixState, PeerCommandError, RefreshAnswer,
     WarmCheckpointSessionState,
 };
 
@@ -183,17 +183,6 @@ fn sorted_family_limits<T>(
     let mut limits: Vec<_> = limits.collect();
     limits.sort_by_key(|((afi, safi), _)| (*afi as u16, *safi as u8));
     limits
-}
-
-/// What settled an inbound refresh of one family.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RefreshAnswer {
-    /// The kept routes are evaluated again instead of asking the peer.
-    KeptRoutes,
-    /// The peer is asked for its routes.
-    Requested,
-    /// The family is never requested.
-    NothingToSend,
 }
 
 impl PeerSession {
@@ -2490,7 +2479,7 @@ impl PeerSession {
                 ..
             } => {
                 let answer = self.answer_refresh_command(afi, safi, replay_retained, only_if_owed);
-                let _ = reply.send(answer.map(|_| ()));
+                let _ = reply.send(answer);
                 ControlFlow::Continue(())
             }
             PeerCommand::RevalidateImport { delta, reply } => {

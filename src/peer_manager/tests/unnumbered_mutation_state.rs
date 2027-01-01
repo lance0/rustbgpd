@@ -804,9 +804,11 @@ async fn policy_timeout_requires_convergence(path: PolicyMutation) {
                         *accepted_by_session.lock().unwrap() = policy.map(|policy| *policy);
                         let _ = reply.send(Ok(()));
                     }
-                    PeerCommand::UpdateImportPolicy { reply, .. }
-                    | PeerCommand::SendRouteRefresh { reply, .. } => {
+                    PeerCommand::UpdateImportPolicy { reply, .. } => {
                         let _ = reply.send(Ok(()));
+                    }
+                    PeerCommand::SendRouteRefresh { reply, .. } => {
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     }
                     PeerCommand::QueryState { reply } => {
                         queries_seen += 1;

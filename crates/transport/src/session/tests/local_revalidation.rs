@@ -786,7 +786,7 @@ async fn parked_validation_keeps_refresh_delivery(complete: bool) {
                 })
                 .await
                 .unwrap();
-            assert_eq!(response.await.unwrap(), Ok(()));
+            assert_eq!(response.await.unwrap(), Ok(crate::RefreshAnswer::Requested));
             let Message::RouteRefresh(refresh) = read_single_bgp_message(&mut server).await else {
                 panic!("validation's required Route Refresh must reach the wire while parked");
             };

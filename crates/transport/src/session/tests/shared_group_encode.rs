@@ -4386,7 +4386,7 @@ async fn shared_group_elected_encoder_keeps_mutation_before_later_route_refresh(
         let actor = member.run();
         tokio::pin!(actor);
         tokio::select! {
-            reply = &mut response => reply.unwrap().unwrap(),
+            reply = &mut response => assert_eq!(reply.unwrap(), Ok(crate::RefreshAnswer::Requested)),
             stopped = &mut actor => panic!("actor stopped before the refresh reply: {stopped:?}"),
         }
         mutation

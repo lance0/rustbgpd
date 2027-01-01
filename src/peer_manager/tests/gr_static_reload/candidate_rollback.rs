@@ -17,7 +17,9 @@ fn sibling(
     mgr: &mut PeerManager,
     prior: Option<PolicyChain>,
     failure: Failure,
-) -> mpsc::UnboundedReceiver<oneshot::Sender<Result<(), PeerCommandError>>> {
+) -> mpsc::UnboundedReceiver<
+    oneshot::Sender<Result<rustbgpd_transport::RefreshAnswer, PeerCommandError>>,
+> {
     let (tx, mut rx) = mpsc::channel(8);
     let (gate, held) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
@@ -33,7 +35,7 @@ fn sibling(
                     if first || failure == Failure::BeforeRestoredReplay {
                         gate.send(reply).unwrap();
                     } else {
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(rustbgpd_transport::RefreshAnswer::Requested));
                     }
                     first = false;
                 }
@@ -142,7 +144,9 @@ async fn rollback(llgr: bool, failure: Failure) {
         send_bgp_message(&mut source, &peer_update([198, 51, 100, 0], None)).await;
         observer.await_advertised(prefix()).await;
         if failure == Failure::BeforeRestoredReplay {
-            reply.send(Ok(())).unwrap();
+            reply
+                .send(Ok(rustbgpd_transport::RefreshAnswer::Requested))
+                .unwrap();
             reply = held.recv().await.unwrap();
             read_refresh(&mut source, &mut buf).await;
         }
@@ -154,7 +158,7 @@ async fn rollback(llgr: bool, failure: Failure) {
             .send(if failure == Failure::Policy {
                 Err(PeerCommandError::RouteRefreshUnsupported)
             } else {
-                Ok(())
+                Ok(rustbgpd_transport::RefreshAnswer::Requested)
             })
             .unwrap();
     };
