@@ -5,6 +5,10 @@
 use super::*;
 
 async fn session_with(local: bool, route_refresh: bool) -> Fixture {
+    negotiate(local, route_refresh, true).await
+}
+
+async fn negotiate(local: bool, route_refresh: bool, unicast: bool) -> Fixture {
     let mut peer = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
     peer.families = vec![
         (Afi::Ipv4, Safi::Unicast),
@@ -16,6 +20,7 @@ async fn session_with(local: bool, route_refresh: bool) -> Fixture {
     let mut capabilities = peer
         .families
         .iter()
+        .filter(|(_, safi)| unicast || *safi != Safi::Unicast)
         .map(|&(afi, safi)| Capability::MultiProtocol { afi, safi })
         .collect::<Vec<_>>();
     capabilities.push(Capability::FourOctetAs { asn: 65002 });
@@ -53,7 +58,10 @@ async fn session_with(local: bool, route_refresh: bool) -> Fixture {
         .await;
     session.drive_fsm(Event::KeepaliveReceived).await;
     assert_eq!(session.fsm.state(), SessionState::Established);
-    assert_eq!(session.negotiated_families().len(), 5);
+    assert_eq!(
+        session.negotiated_families().len(),
+        if unicast { 5 } else { 4 }
+    );
     read_single_bgp_message(&mut server).await;
     read_single_bgp_message(&mut server).await;
     let mut fixture = Fixture {
@@ -406,4 +414,30 @@ async fn the_slot_forgets_every_family_once_it_is_emptied() {
     assert_eq!(f.session.owed_import_refresh.take(), Some(true));
     f.session.owed_import_refresh.ask(false);
     assert_eq!(asks_in(&mut f).await, 1, "taken by a new connection");
+}
+
+/// Unicast was configured but the peer offered only labeled, VPN and
+/// `FlowSpec` families. No unicast refresh will ever arrive to complete a
+/// store started after OPEN. Only ordinary `FlowSpec` needs the VRP change.
+#[tokio::test]
+async fn late_retention_without_negotiated_unicast_refreshes_only_flowspec() {
+    for local in [false, true] {
+        let mut f = negotiate(local, true, false).await;
+        if local {
+            f.session.install_import_policy(None);
+            f.session.install_import_policy(Some(deny_invalid(true)));
+        } else {
+            f.session.set_retain_pre_policy(true);
+        }
+        assert_eq!(
+            f.session.revalidate_import(&ValidationDelta::Rpki(None)),
+            ImportRevalidation::Local {
+                refresh_families: vec![(Afi::Ipv4, Safi::FlowSpec)],
+            }
+        );
+        f.session.owed_import_refresh.ask(false);
+        assert_eq!(asks_in(&mut f).await, 1, "validation change");
+        f.session.owed_import_refresh.ask(true);
+        assert_eq!(asks_in(&mut f).await, 3, "policy change");
+    }
 }
