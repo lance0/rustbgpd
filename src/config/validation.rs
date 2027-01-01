@@ -2149,7 +2149,7 @@ impl Config {
                     ),
                 })?;
             if let Some(raw_local) = group.local_address.as_deref() {
-                if matches!(addr, IpAddr::V6(v6) if is_ipv6_link_local_addr(&v6)) {
+                if is_ipv6_link_local_prefix(key.0, key.1) {
                     return Err(ConfigError::InvalidDynamicNeighbor {
                         reason: format!(
                             "dynamic_neighbors[{i}] prefix {:?} via peer_group {:?}: \
@@ -5357,6 +5357,11 @@ fn validate_bfd(config: &Config) -> Result<(), ConfigError> {
 fn is_ipv6_link_local_addr(addr: &std::net::Ipv6Addr) -> bool {
     let octets = addr.octets();
     octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80
+}
+
+/// True when the normalized prefix `(network, len)` lies inside `fe80::/10`.
+fn is_ipv6_link_local_prefix(network: IpAddr, len: u8) -> bool {
+    len >= 10 && matches!(network, IpAddr::V6(v6) if is_ipv6_link_local_addr(&v6))
 }
 
 impl Config {
