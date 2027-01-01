@@ -1051,18 +1051,52 @@ admin_down = true
     daemon.commit(&before).await;
     occupied.dynamic_neighbors.clear();
     assert_eq!(daemon.plan(&occupied).await.status, Status::Rejected);
+    let dynamic = outside.clone();
     outside.dynamic_neighbors.clear();
-    let trial = daemon
-        .apply(&outside, "customer", async { true })
-        .await
-        .unwrap();
-    assert_eq!(
-        trial.status,
-        proto::ConfigTransactionPlanStatus::Committable as i32
+    let mut fib = outside.clone();
+    fib.fib_tables
+        .push(crate::test_support::basic_fib_table("edge", 1000));
+    let mut restart = outside.clone();
+    restart.global.listen_port = 1179;
+    for next in [&dynamic, &fib, &restart] {
+        let plan = daemon.plan(next).await;
+        assert_eq!(plan.status, Status::Rejected, "{plan:?}");
+        assert!(
+            plan.unsupported_sections
+                .iter()
+                .any(|s| s == "mixed transaction families")
+        );
+    }
+    assert!(
+        daemon
+            .plan(&restart)
+            .await
+            .restart_required_sections
+            .iter()
+            .any(|s| s == "[global]")
     );
-    assert_eq!(daemon.plan(&before).await.status, Status::Rejected);
-    daemon.abort("customer").await.unwrap();
-    assert_eq!(daemon.plan(&before).await.status, Status::Noop);
+
+    let mut explain = outside.clone();
+    explain.policy.explain.enabled = !before.policy.explain.enabled;
+    let mut retention = outside.clone();
+    retention.policy.reject_retention.enabled = !before.policy.reject_retention.enabled;
+    for next in [&outside, &explain, &retention] {
+        let plan = daemon.plan(next).await;
+        assert_eq!(plan.status, Status::Committable, "{plan:?}");
+        let trial = daemon
+            .apply(next, "customer", async { true })
+            .await
+            .unwrap();
+        assert_eq!(
+            trial.status,
+            proto::ConfigTransactionPlanStatus::Committable as i32
+        );
+        assert_eq!(trial.committed_sections, plan.supported_sections);
+        assert_eq!(daemon.plan(next).await.status, Status::Noop);
+        assert_eq!(daemon.plan(&before).await.status, Status::Rejected);
+        daemon.abort("customer").await.unwrap();
+        assert_eq!(daemon.plan(&before).await.status, Status::Noop);
+    }
     assert!(target_reaches(&daemon.rib_tx, &mut socket).await);
     daemon.stop();
 }

@@ -6062,17 +6062,19 @@ fn session_reshape_transaction(diff: &ConfigDiff) -> bool {
 /// undo. The section names alone do not prove ownership; the planner checks
 /// the documents and the peer manager's membership before admitting the add.
 pub(crate) fn neighbor_catalog_sections(sections: &[String], operation: &str) -> bool {
-    sections.len() > 1
-        && sections.iter().any(|section| section == operation)
-        && sections.iter().all(|section| {
-            section == operation
-                || matches!(
-                    section.as_str(),
-                    TRANSACTION_PEER_GROUP_CATALOG_SECTION
-                        | TRANSACTION_POLICY_DEFINITIONS_SECTION
-                        | TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION
-                )
-        })
+    let mut has_operation = false;
+    let mut has_catalog = false;
+    for section in sections.iter().map(String::as_str) {
+        match section {
+            TRANSACTION_PEER_GROUP_CATALOG_SECTION
+            | TRANSACTION_POLICY_DEFINITIONS_SECTION
+            | TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION => has_catalog = true,
+            s if s == operation => has_operation = true,
+            s if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s) => {}
+            _ => return false,
+        }
+    }
+    has_operation && has_catalog
 }
 
 impl ConfigTransactionSectionClassification {
