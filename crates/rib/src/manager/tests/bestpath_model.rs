@@ -140,7 +140,7 @@ impl Candidate {
             },
             peer_router_id: Ipv4Addr::from_bits(router_id.parse().unwrap()),
             is_stale: stale == "1",
-            is_llgr_stale: llgr_stale == "1",
+            status: (llgr_stale == "1").into(),
             path_id: path_id.parse().unwrap(),
             validation_state: match rpki {
                 "valid" => RpkiValidation::Valid,
@@ -166,7 +166,7 @@ impl Candidate {
                 route.origin_type = unicast.origin_type;
                 route.peer_router_id = unicast.peer_router_id;
                 route.is_stale = unicast.is_stale;
-                route.is_llgr_stale = unicast.is_llgr_stale;
+                route.set_llgr_stale(unicast.is_llgr_stale());
                 route.path_id = unicast.path_id;
                 route
             }};

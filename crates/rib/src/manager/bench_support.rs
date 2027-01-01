@@ -1274,7 +1274,7 @@ fn scan_common_route(spec: RecoveryScanSpec, n: usize, at: std::time::Instant) -
             origin_type: RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::LOCALHOST,
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
             validation_state: rustbgpd_wire::RpkiValidation::default(),
             aspa_state: rustbgpd_wire::AspaValidation::default(),
             received_as_path: None,
@@ -1296,7 +1296,7 @@ fn scan_common_route(spec: RecoveryScanSpec, n: usize, at: std::time::Instant) -
             origin_type: RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::LOCALHOST,
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
         }),
     }
 }

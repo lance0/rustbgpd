@@ -5050,6 +5050,12 @@ pub enum RibUpdate {
         /// Subsequent address family identifier.
         safi: Safi,
     },
+    /// Publish a complete set of unreachable next hops. An absent address
+    /// is neutral; delivery shares the validation walk's ordering fence.
+    NextHopSnapshot {
+        /// Received global addresses, after import policy.
+        down: std::sync::Arc<std::collections::HashSet<std::net::IpAddr>>,
+    },
     /// The RPKI caches changed one or both validation tables. Tables that
     /// changed together arrive together, so that no route is judged with a
     /// pair that never existed.
@@ -5814,7 +5820,9 @@ impl RibUpdate {
             | Self::WithdrawVpn { .. }
             | Self::InjectEvpn { .. }
             | Self::WithdrawEvpn { .. } => RibActorTurnKind::Injection,
-            Self::ValidationTables { .. } => RibActorTurnKind::Validation,
+            Self::NextHopSnapshot { .. } | Self::ValidationTables { .. } => {
+                RibActorTurnKind::Validation
+            }
             Self::PublishDampeningOwners { .. }
             | Self::PrepareDampeningEnable { .. }
             | Self::CompleteDampeningEnable { .. } => RibActorTurnKind::Dampening,

@@ -507,7 +507,7 @@ fn build_route(peer: u8, prefix: u8, path_id: u8, variant: u8, received_at: Inst
         },
         peer_router_id: Ipv4Addr::new(192, 0, 2, peer),
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: u32::from(path_id),
         validation_state: RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -716,7 +716,7 @@ fn apply(manager: &mut RibManager, channels: &mut Channels, op: &Op, received_at
                 .get(&peer)
                 .into_iter()
                 .flat_map(AdjRibIn::iter)
-                .filter(|route| route.is_stale || route.is_llgr_stale)
+                .filter(|route| route.is_stale || route.status.is_llgr_stale())
                 .map(|route| (route.prefix, route.path_id))
                 .collect();
             manager.handle_end_of_rib(peer, FAMILY.0, FAMILY.1);
@@ -841,7 +841,7 @@ fn same_route(a: &Route, b: &Route) -> bool {
         && a.next_hop_scope == b.next_hop_scope
         && a.peer_router_id == b.peer_router_id
         && a.is_stale == b.is_stale
-        && a.is_llgr_stale == b.is_llgr_stale
+        && a.status.is_llgr_stale() == b.status.is_llgr_stale()
         && a.origin_type == b.origin_type
         && a.validation_state == b.validation_state
         && a.aspa_state == b.aspa_state

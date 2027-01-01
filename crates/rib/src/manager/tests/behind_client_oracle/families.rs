@@ -135,6 +135,8 @@ struct Peer {
 
 #[derive(Clone, Copy, Debug)]
 struct Config {
+    /// Shared next hops and short validation pages for in-flight changes.
+    hop_page: Option<usize>,
     peers: [Peer; PEERS],
     credit: Option<usize>,
     paced_from: Option<usize>,
@@ -178,6 +180,7 @@ enum Op {
     Inject(u8, Body),
     Uninject(u8),
     Topology(bool),
+    NextHop(u16),
 }
 
 /// A session's encoder. Only the length of a route and the session's limit
@@ -322,7 +325,7 @@ fn vpn_row(row: &VpnRibRoute) -> (Key, String) {
             row.peer,
             row.next_hop,
             &row.attributes,
-            row.is_llgr_stale,
+            row.status.is_llgr_stale(),
             &row.nlri.labels,
         ),
     )
@@ -389,7 +392,7 @@ fn unicast_row(row: &Route) -> (Key, String) {
             row.peer,
             row.next_hop,
             &row.attributes,
-            row.is_llgr_stale,
+            row.status.is_llgr_stale(),
             (),
         ),
     )
@@ -762,6 +765,7 @@ fn base(fam: F, index: u8) -> (u8, u32) {
 /// One received UPDATE for one family.
 #[expect(clippy::too_many_lines, reason = "one arm per family")]
 fn message(
+    shared_hops: bool,
     peer: usize,
     role: Role,
     session_id: u64,
@@ -770,6 +774,13 @@ fn message(
     withdraw: &[u8],
 ) -> RibUpdate {
     let source = addr(peer);
+    let hop = |body: Body| {
+        if shared_hops {
+            addr((peer + usize::from(body.size)) % PEERS)
+        } else {
+            source
+        }
+    };
     macro_rules! list {
         ($make:expr) => {
             announce
@@ -814,7 +825,11 @@ fn message(
             };
             match fam {
                 F::V4 => {
-                    *announced = list!(|index, _| make_route_with_lp(v4(index), source, 100));
+                    *announced = list!(|index, body| {
+                        let mut route = make_route_with_lp(v4(index), source, 100);
+                        route.next_hop = hop(body).into();
+                        route
+                    });
                     let keys = withdraw.iter().map(|&index| (Prefix::V4(v4(index)), 0));
                     *withdrawn = keys.collect();
                 }
@@ -849,7 +864,9 @@ fn message(
                 let mut row = make_vpn_rib_route(source, at, 100 + u32::from(body.label), 100);
                 if fam == F::Vpn6 {
                     row.nlri.prefix = VpnPrefix::v6(net6(at).addr, 48).unwrap();
-                    row.next_hop = IpAddr::V6(source.to_ipv6_mapped());
+                    row.next_hop = IpAddr::V6(hop(body).to_ipv6_mapped());
+                } else {
+                    row.next_hop = hop(body).into();
                 }
                 row.path_id = path;
                 row
@@ -1048,6 +1065,10 @@ impl Harness {
         }
         small_pages::prepare(&mut manager);
         manager.actor_turn_check = None;
+        if let Some(rows) = config.hop_page {
+            crate::loc_rib::TEST_PAGE_ROWS.set(rows);
+            manager.actor_turn_check = Some(check_hop_winners);
+        }
         let refusals = Arc::new(Mutex::new(Refusals::new()));
         let last = Arc::clone(&refusals);
         let recorder = manager.metrics.rib_actor_slice_recorder();
@@ -1059,6 +1080,25 @@ impl Harness {
                 suspended,
             )
             .await;
+            if config.hop_page.is_some() {
+                assert!(manager.validation_walk.is_none(), "repair unfinished");
+                let down = manager.down_next_hops.as_deref();
+                for rib in manager.ribs.values() {
+                    let check = |status: crate::route::PathStatus, origin, hop| {
+                        assert_eq!(
+                            status.next_hop_down(),
+                            down.is_some_and(|set| crate::manager::next_hop_down(set, origin, hop)),
+                            "unrepaired {hop}"
+                        );
+                    };
+                    for row in rib.iter() {
+                        check(row.status, row.origin_type, row.next_hop);
+                    }
+                    for row in rib.iter_vpn() {
+                        check(row.status, row.origin_type, row.next_hop);
+                    }
+                }
+            }
             if empties {
                 wide::leftovers(&manager);
             } else {
@@ -1209,8 +1249,16 @@ impl Harness {
         for fam in members(config.families) {
             let table = self.table(peer, fam);
             if !table.is_empty() {
-                self.send(message(peer, role, session_id, fam, &table, &[]))
-                    .await;
+                self.send(message(
+                    self.config.hop_page.is_some(),
+                    peer,
+                    role,
+                    session_id,
+                    fam,
+                    &table,
+                    &[],
+                ))
+                .await;
             }
         }
         if !hold {
@@ -1260,7 +1308,15 @@ impl Harness {
             return;
         }
         let role = self.roles[peer];
-        let update = message(peer, role, session_id, fam, &announced, &withdrawn);
+        let update = message(
+            self.config.hop_page.is_some(),
+            peer,
+            role,
+            session_id,
+            fam,
+            &announced,
+            &withdrawn,
+        );
         for index in withdrawn {
             self.routes[peer].remove(&(fam, index));
         }
@@ -1381,8 +1437,16 @@ impl Harness {
                 let table = self.table(peer, fam);
                 if !table.is_empty() {
                     let role = self.roles[peer];
-                    self.send(message(peer, role, session_id, fam, &table, &[]))
-                        .await;
+                    self.send(message(
+                        self.config.hop_page.is_some(),
+                        peer,
+                        role,
+                        session_id,
+                        fam,
+                        &table,
+                        &[],
+                    ))
+                    .await;
                 }
                 self.send(RibUpdate::EndRouteRefresh {
                     peer: from,
@@ -1507,6 +1571,19 @@ impl Harness {
                 .await;
             }
             Op::Topology(near) => self.topology(near).await,
+            Op::NextHop(mask) => {
+                let down = (0..PEERS)
+                    .flat_map(|peer| {
+                        let ip = addr(peer);
+                        [IpAddr::V4(ip), IpAddr::V6(ip.to_ipv6_mapped())]
+                    })
+                    .enumerate()
+                    .filter_map(|(i, hop)| (mask & (1 << i) != 0).then_some(hop));
+                self.send(RibUpdate::NextHopSnapshot {
+                    down: Arc::new(down.collect()),
+                })
+                .await;
+            }
         }
         Ok(())
     }
@@ -1713,7 +1790,7 @@ impl Harness {
 
     /// Compare each client with what the RIB says and, with `again`, with a
     /// new session of its own.
-    async fn check(&mut self, again: bool) -> Result<(), String> {
+    async fn check(&mut self, again: bool) -> Result<Vec<(usize, Table)>, String> {
         if !self.config.stays {
             for peer in self.restarted.clone() {
                 self.up(peer, 9, false).await;
@@ -1735,7 +1812,7 @@ impl Harness {
             self.check_reads(*client, held).await?;
         }
         if !again {
-            return Ok(());
+            return Ok(held);
         }
         let clients = held.iter().map(|row| row.0);
         let clients: Vec<_> = clients.filter(|&client| client < CLIENTS).collect();
@@ -1752,7 +1829,7 @@ impl Harness {
             let fresh = self.sessions[*client].as_ref().expect("reconnected");
             compare(held, &fresh.held).map_err(|what| format!("table: client {client} {what}"))?;
         }
-        Ok(())
+        Ok(held)
     }
 }
 
@@ -1792,7 +1869,7 @@ fn marks(manager: &RibManager) {
                 let same = (manager.ribs.get(&best.peer))
                     .and_then(|rib| rib.$get(&best.key()))
                     .is_some_and(|row| {
-                        (row.is_stale, row.is_llgr_stale) == (best.is_stale, best.is_llgr_stale)
+                        row.is_stale == best.is_stale
                             && row.attributes == best.attributes
                             && row.next_hop == best.next_hop
                             && row.origin_type == best.origin_type
@@ -1827,6 +1904,7 @@ fn marks(manager: &RibManager) {
         iter_vpn,
         get_vpn,
         |row: &VpnRibRoute| loc.get_vpn(&row.nlri.key()),
+        status,
         nlri,
         link_local_next_hop,
         next_hop_scope
@@ -1835,6 +1913,7 @@ fn marks(manager: &RibManager) {
         iter_labeled,
         get_labeled,
         |row: &LabeledRibRoute| loc.get_labeled(&row.nlri.key()),
+        is_llgr_stale,
         nlri,
         link_local_next_hop,
         next_hop_scope
@@ -1843,6 +1922,7 @@ fn marks(manager: &RibManager) {
         iter_evpn,
         get_evpn,
         |row: &EvpnRibRoute| loc.get_evpn(&row.key()),
+        is_llgr_stale,
         route,
         link_local_next_hop
     );
@@ -1850,6 +1930,7 @@ fn marks(manager: &RibManager) {
         iter_bgpls,
         get_bgpls,
         |row: &BgpLsRibRoute| loc.get_bgpls(&row.key()),
+        is_llgr_stale,
         family,
         nlri
     );
@@ -1857,6 +1938,7 @@ fn marks(manager: &RibManager) {
         iter_rtc,
         get_rtc,
         |row: &RtcRibRoute| loc.get_rtc(&row.key()),
+        is_llgr_stale,
         nlri
     );
     assert!(wrong.is_empty(), "marks: {wrong:#?}");
@@ -1988,6 +2070,7 @@ fn history(seed: u64) -> (Config, Vec<Op>) {
         }
     }
     let config = Config {
+        hop_page: None,
         peers,
         credit: rng.pick(&[Some(16), Some(16), Some(40), None]),
         paced_from: rng.pick(&[Some(1), Some(1), Some(32)]),
@@ -2048,8 +2131,8 @@ fn history(seed: u64) -> (Config, Vec<Op>) {
 }
 
 fn run(config: Config, ops: &[Op]) -> Result<usize, String> {
-    let (behind, kept) = run_once(config, ops, false)?;
-    let (_, fresh) = run_once(config, ops, true)?;
+    let (behind, kept, _) = run_once(config, ops, false)?;
+    let (_, fresh, _) = run_once(config, ops, true)?;
     if config.stays && kept != fresh {
         return Err(format!("refusals: {kept:?}, a new session has {fresh:?}"));
     }
@@ -2058,7 +2141,8 @@ fn run(config: Config, ops: &[Op]) -> Result<usize, String> {
 
 /// Returns the operations on a client that was behind and the refused routes.
 /// The clients start over before the end with `again`.
-fn run_once(config: Config, ops: &[Op], again: bool) -> Result<(usize, Refusals), String> {
+type HistoryResult = (usize, Refusals, Vec<(usize, Table)>);
+fn run_once(config: Config, ops: &[Op], again: bool) -> Result<HistoryResult, String> {
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -2071,7 +2155,7 @@ fn run_once(config: Config, ops: &[Op], again: bool) -> Result<(usize, Refusals)
             for &op in ops {
                 harness.apply(op).await?;
             }
-            harness.check(again).await?;
+            let held = harness.check(again).await?;
             if empties {
                 for peer in 0..PEERS {
                     harness.delete(peer).await;
@@ -2092,7 +2176,7 @@ fn run_once(config: Config, ops: &[Op], again: bool) -> Result<(usize, Refusals)
                 std::panic::resume_unwind(error.into_panic());
             }
             let refusals = std::mem::take(&mut *refusals.lock().unwrap());
-            Ok((behind, refusals))
+            Ok((behind, refusals, held))
         })
     }));
     checked.unwrap_or_else(|panic| {
@@ -2175,5 +2259,110 @@ fn reflected_families_end_with_a_new_sessions_table() {
         let seen = |count: &AtomicUsize| count.load(Ordering::Relaxed) > 0;
         assert!(seen(&behind) && seen(&LONG) && seen(&REFUSED));
         assert!(ROWS.iter().chain(&STALE[..1]).all(seen));
+    }
+}
+
+/// A turn can finish between destinations, not between their siblings.
+fn check_hop_winners(manager: &RibManager) {
+    if manager.source_departure.is_some() || !manager.pending_route_batches.is_empty() {
+        return;
+    }
+    let mut unicast = HashMap::new();
+    let mut vpn = HashMap::new();
+    for rib in manager.ribs.values() {
+        for row in rib.iter() {
+            let best = unicast.entry(row.prefix).or_insert(row);
+            if crate::best_path::best_path_cmp(row, best, crate::ValidationRanking::Off).is_lt() {
+                *best = row;
+            }
+        }
+        for row in rib.iter_vpn() {
+            let best = vpn.entry(row.nlri.key()).or_insert(row);
+            if crate::loc_rib::vpn_tiebreak(row, best).is_lt() {
+                *best = row;
+            }
+        }
+    }
+    if !manager.selection_deferred((Afi::Ipv4, Safi::Unicast)) && !manager.release_owns_selection()
+    {
+        for (key, want) in unicast {
+            let best = manager.loc_rib.get(&key).unwrap();
+            assert_eq!(
+                (best.peer, best.path_id, best.next_hop, best.status),
+                (want.peer, want.path_id, want.next_hop, want.status),
+                "{key:?}"
+            );
+        }
+    }
+    for (key, want) in vpn {
+        if manager.selection_deferred(want.afi_safi()) {
+            continue;
+        }
+        let best = manager.loc_rib.get_vpn(&key).unwrap();
+        assert_eq!(
+            (best.peer, best.path_id, best.next_hop, best.status),
+            (want.peer, want.path_id, want.next_hop, want.status),
+            "{key:?}"
+        );
+    }
+}
+
+/// Reuse the mixed histories, including RTC interest, GR, joins, refresh
+/// and policy changes. Only the final reachability snapshot is installed
+/// on the second daemon, before it learns any routes.
+#[test]
+fn next_hop_histories_match_a_fresh_reflector() {
+    // Bursts must queue behind a walk; a departed peer must not truncate
+    // discovery of the remaining sources. Include both orderings repeatedly.
+    for seed in (0_u64..48)
+        .chain(900_000..900_006)
+        .chain([900_028, 900_095])
+    {
+        let (mut config, ops) = history(seed);
+        let burst = seed >= 900_000;
+        let mut rng = if burst {
+            Rng(seed.wrapping_mul(0x9e37_79b9) ^ 0x51ce_b00c)
+        } else {
+            Rng(seed ^ 0xbcda_1042)
+        };
+        if burst {
+            config.hop_page = Some(rng.pick(&[1, 1, 2, 3, 7, 1024]));
+        }
+        let mut lived = Vec::new();
+        let mut last = 0;
+        for (at, &op) in ops.iter().enumerate() {
+            if burst && at > 8 && rng.one_in(3) {
+                for _ in 0..rng.pick(&[1, 1, 2, 4]) {
+                    last = match rng.below(6) {
+                        0 => 0,
+                        1 => (1 << (PEERS * 2)) - 1,
+                        _ => u16::try_from(rng.below(1 << (PEERS * 2))).unwrap(),
+                    };
+                    lived.push(Op::NextHop(last));
+                    if rng.one_in(2) {
+                        lived.push(Op::Turns(rng.byte(6)));
+                    }
+                }
+            } else if !burst && rng.one_in(4) {
+                last = u16::try_from(rng.below(1 << (PEERS * 2))).unwrap();
+                lived.push(Op::NextHop(last));
+            }
+            lived.push(op);
+        }
+        if burst {
+            run_once(config, &lived, false).unwrap_or_else(|why| panic!("seed {seed}: {why}"));
+        }
+        let mut fresh = vec![Op::NextHop(last)];
+        fresh.extend(ops);
+        let run = |steps: &[Op]| {
+            run_once(config, steps, true).unwrap_or_else(|why| panic!("seed {seed}: {why}"))
+        };
+        let (_, _, before) = run(&lived);
+        let (_, _, after) = run(&fresh);
+        assert_eq!(before.len(), after.len(), "seed {seed}");
+        for ((peer, held), (other, expected)) in before.iter().zip(&after) {
+            assert_eq!(peer, other, "seed {seed}");
+            compare(held, expected).unwrap_or_else(|why| panic!("seed {seed} peer {peer}: {why}"));
+        }
     }
 }

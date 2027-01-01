@@ -278,7 +278,7 @@ fn llgr_eor_reclaims_stale_clear_attr_intern_after_loc_rib_recompute() {
             .ribs
             .get(&peer)
             .and_then(|rib| rib.iter().next())
-            .is_some_and(|route| route.is_llgr_stale),
+            .is_some_and(|route| route.status.is_llgr_stale()),
         "GR expiry should promote the retained route into LLGR stale state"
     );
     assert_eq!(
@@ -307,7 +307,7 @@ fn llgr_eor_reclaims_stale_clear_attr_intern_after_loc_rib_recompute() {
             .ribs
             .get(&peer)
             .and_then(|rib| rib.iter().next())
-            .is_some_and(|route| !route.is_llgr_stale),
+            .is_some_and(|route| !route.status.is_llgr_stale()),
         "End-of-RIB should clear LLGR stale on the retained route"
     );
     assert_eq!(
@@ -366,7 +366,7 @@ fn llgr_promotion_preserves_global_attribute_sharing() {
         .iter_prefix(&Prefix::V4(prefixes[1]))
         .next()
         .expect("second promoted route");
-    assert!(first.is_llgr_stale && second.is_llgr_stale);
+    assert!(first.status.is_llgr_stale() && second.status.is_llgr_stale());
     assert!(
         Arc::ptr_eq(&first.attributes, &second.attributes),
         "identical LLGR_STALE transformations must remain globally interned"

@@ -40,7 +40,7 @@ fn vpn_route(peer: Ipv4Addr, prefix_index: u16, label: u32, local_pref: u32) -> 
         origin_type: crate::route::RouteOrigin::Ibgp,
         peer_router_id: peer,
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
     }
 }

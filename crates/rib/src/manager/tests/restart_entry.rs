@@ -67,7 +67,7 @@ fn seen(route: &Route) -> String {
         route.next_hop,
         route.attributes.iter().collect::<Vec<_>>(),
         route.is_stale,
-        route.is_llgr_stale,
+        route.status.is_llgr_stale(),
         route.validation_state,
         route.aspa_state,
     )
@@ -252,7 +252,7 @@ async fn direct_long_lived_stale_selects_each_row_once() {
         );
         assert!(!manager.gr_stale_deadlines.contains_key(&source));
         let kept = count as usize - 1;
-        let promoted = |route: &&Route| route.is_llgr_stale && route.peer == source;
+        let promoted = |route: &&Route| route.status.is_llgr_stale() && route.peer == source;
         assert_eq!(manager.ribs[&source].iter().filter(promoted).count(), kept);
         assert_eq!(
             manager.loc_rib.iter().filter(promoted).count(),
@@ -705,7 +705,7 @@ fn partial_replay_before_second_restart_retires_deleted_refusal() {
             let left = manager.retained_stale_count(source);
             if llgr {
                 assert_eq!((before, left), (total.into(), u64::from(total) - 1));
-                assert!(best(&manager, 0).is_llgr_stale);
+                assert!(best(&manager, 0).status.is_llgr_stale());
             } else {
                 assert_eq!((before, left), (refreshed.into(), 0));
             }

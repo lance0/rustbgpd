@@ -66,7 +66,7 @@ fn vpn(id: u16) -> VpnRibRoute {
         received_at: std::time::Instant::now(),
         path_id: 0,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
     }
 }
 

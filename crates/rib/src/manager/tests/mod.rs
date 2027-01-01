@@ -587,7 +587,7 @@ fn make_vpn_rib_route(
         origin_type: crate::route::RouteOrigin::Ibgp,
         peer_router_id: peer,
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
     }
 }
@@ -1837,7 +1837,7 @@ fn make_vpn6_rib_route_with_rts(
         origin_type: crate::route::RouteOrigin::Ibgp,
         peer_router_id: peer,
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
     }
 }
@@ -1964,7 +1964,7 @@ fn make_multipath_route(
         origin_type: crate::route::RouteOrigin::Ebgp,
         peer_router_id: session_router_id(IpAddr::V4(peer)),
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -1991,7 +1991,7 @@ fn make_route_with_as_path(prefix: Ipv4Prefix, peer: Ipv4Addr, asns: Vec<u32>) -
         origin_type: crate::route::RouteOrigin::Ebgp,
         peer_router_id: session_router_id(IpAddr::V4(peer)),
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,

@@ -4,14 +4,14 @@
 
 use std::collections::HashSet;
 use std::collections::hash_set::IntoIter;
-#[cfg(test)]
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(test)]
 use rustbgpd_rpki::VrpTable;
 use rustbgpd_rpki::{AspaTable, AspaTableUpdate, RpkiTableUpdate, ValidationTableUpdate, VrpEntry};
-use rustbgpd_wire::{AspaValidation, Prefix};
+use rustbgpd_wire::{AspaValidation, Prefix, VpnRouteKey};
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::flowspec_validation::prefix_covers;
@@ -22,8 +22,8 @@ use super::helpers::{
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::{PeerId, RibManager, RibUpdate, RoutePageVersion, intake};
 use crate::fast_hash::FastSet;
-use crate::loc_rib::REGISTRATION_PAGE_SIZE;
-use crate::route::{AspaContextId, AspaContexts, Route};
+use crate::loc_rib::registration_page_rows;
+use crate::route::{AspaContextId, AspaContexts, Route, VpnRibRouteKey};
 
 #[cfg(test)]
 thread_local! {
@@ -108,18 +108,70 @@ pub(super) struct ValidationWalk {
     aspa: Option<AspaScan>,
     ranges: Discovery,
     sweep: Discovery,
+    /// Present for a reachability pass only. The unicast half uses sweep.
+    vpn: Option<Box<Discovery<VpnRouteKey>>>,
     routes: u64,
 }
 
-#[derive(Default)]
-struct Discovery {
+struct Discovery<K = Prefix> {
     sources: Vec<(PeerId, usize)>,
-    ready: IntoIter<Prefix>,
+    ready: IntoIter<K>,
     delta: Option<Vec<VrpEntry>>,
     entry: usize,
     after: Option<Prefix>,
     visited: usize,
     slot: usize,
+}
+
+impl<K> Default for Discovery<K> {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            ready: IntoIter::default(),
+            delta: None,
+            entry: 0,
+            after: None,
+            visited: 0,
+            slot: 0,
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq> Discovery<K> {
+    fn pending(&self) -> bool {
+        !self.sources.is_empty() || self.ready.len() != 0
+    }
+
+    /// A changed path can be on any source, including a non-representative
+    /// Add-Path sibling. Charge holes, vanished sources and duplicate keys.
+    fn mismatches(
+        &mut self,
+        manager: &RibManager,
+        mut changed: impl FnMut(&crate::adj_rib_in::AdjRibIn, usize) -> Option<K>,
+    ) {
+        if self.ready.len() != 0 {
+            return;
+        }
+        let mut budget = registration_page_rows();
+        let mut keys = HashSet::new();
+        while budget != 0
+            && let Some(&(peer, end)) = self.sources.last()
+        {
+            if let Some(rib) = manager.ribs.get(&peer)
+                && self.slot < end
+            {
+                let stop = end.min(self.slot + budget);
+                budget -= stop - self.slot;
+                keys.extend((self.slot..stop).filter_map(|slot| changed(rib, slot)));
+                self.slot = stop;
+            } else {
+                budget -= 1;
+                self.sources.pop();
+                self.slot = 0;
+            }
+        }
+        self.ready = keys.into_iter();
+    }
 }
 
 impl Discovery {
@@ -134,10 +186,6 @@ impl Discovery {
                 .is_some_and(|first| first.path_id == route.path_id)
     }
 
-    fn pending(&self) -> bool {
-        !self.sources.is_empty() || self.ready.len() != 0
-    }
-
     fn reset(&mut self, entry: usize) {
         self.entry = entry;
         self.after = None;
@@ -149,8 +197,16 @@ impl Discovery {
         if self.ready.len() != 0 {
             return;
         }
+        if !full_vrp && let Some(aspa) = aspa.as_mut() {
+            let table = manager.aspa_table.as_deref().expect("installed ASPA table");
+            self.mismatches(manager, |rib, slot| {
+                let r = rib.unicast_slot(slot)?;
+                (aspa.verdict(r, table, true) != r.aspa_state).then_some(r.prefix)
+            });
+            return;
+        }
         let mut keys = HashSet::new();
-        let mut budget = REGISTRATION_PAGE_SIZE;
+        let mut budget = registration_page_rows();
         while budget > 0
             && let Some(&(peer, end)) = self.sources.last()
         {
@@ -229,15 +285,7 @@ impl Discovery {
                 };
                 if let Some(aspa) = &mut aspa {
                     let table = manager.aspa_table.as_deref().expect("installed ASPA table");
-                    let changed = aspa.verdict(route, table, true) != route.aspa_state;
-                    if !full_vrp {
-                        // Any source can carry the changed customer. The owner
-                        // rule below is only valid for an unfiltered walk.
-                        if changed {
-                            keys.insert(route.prefix);
-                        }
-                        continue;
-                    }
+                    aspa.verdict(route, table, true);
                 }
                 if range.is_none_or(|p| {
                     prefix_covers(p, route.prefix) && Some(route.prefix) > self.after
@@ -261,10 +309,55 @@ impl RibManager {
     pub(super) fn validation_waits(&self, update: &RibUpdate) -> bool {
         matches!(
             intake::operation(update),
-            RibUpdate::ValidationTables { .. }
+            RibUpdate::ValidationTables { .. } | RibUpdate::NextHopSnapshot { .. }
         ) && (self.release_owns_selection()
             || self.validation_walk.is_some()
             || self.waiting_validation.is_some())
+    }
+
+    pub(super) fn start_next_hop_walk(&mut self, down: Arc<HashSet<IpAddr>>) {
+        debug_assert!(!self.release_owns_selection() && self.validation_walk.is_none());
+        if self.down_next_hops.is_none() && down.is_empty() {
+            return;
+        }
+        self.down_next_hops = Some(down);
+        let mut job = Box::<ValidationWalk>::default();
+        let mut vpn = Box::<Discovery<VpnRouteKey>>::default();
+        for (&peer, rib) in &self.ribs {
+            if !rib.is_empty() {
+                job.sweep.sources.push((peer, rib.unicast_slot_count()));
+            }
+            if rib.vpn_len() != 0 {
+                vpn.sources.push((peer, rib.vpn_slot_count()));
+            }
+        }
+        job.vpn = Some(vpn);
+        self.validation_walk = Some(job);
+        self.publish_validation_page();
+    }
+
+    pub(super) fn refreshing_next_hops(&self) -> bool {
+        self.validation_walk
+            .as_ref()
+            .is_some_and(|walk| walk.vpn.is_some())
+    }
+
+    pub(super) fn refresh_vpn_hops(&mut self, key: &VpnRouteKey) -> (u64, bool) {
+        let down = self
+            .down_next_hops
+            .as_deref()
+            .expect("installed next-hop snapshot");
+        let mut visited = 0;
+        let mut changed = false;
+        for rib in self.ribs.values_mut().filter(|r| r.vpn_len() != 0) {
+            rib.refresh_vpn_hops(key, |r| {
+                visited += 1;
+                let bit = super::next_hop_down(down, r.origin_type, r.next_hop);
+                changed |= r.status.next_hop_down() != bit;
+                r.status.set_next_hop_down(bit);
+            });
+        }
+        (visited, changed)
     }
 
     /// Install every table that changed, then publish the first page. Both
@@ -394,16 +487,22 @@ impl RibManager {
             ASPA_PREFIX_REFRESHES.set(ASPA_PREFIX_REFRESHES.get() + 1);
         }
         let mut changed = 0;
-        let mut aspa_changed = 0;
+        let mut other_changed = 0;
+        let down = job.vpn.as_ref().and(self.down_next_hops.as_deref());
         let mut visited_routes = 0_u64;
         for peer in self.unicast_prefix_peers.peers(prefix) {
             let Some(rib) = self.ribs.get_mut(&peer) else {
                 continue;
             };
-            let before = changed + aspa_changed;
+            let before = changed + other_changed;
             let visited = rib.revalidate_prefix(
                 prefix,
                 |route| {
+                    if let Some(down) = down {
+                        let bit = super::next_hop_down(down, route.origin_type, route.next_hop);
+                        other_changed += u64::from(route.status.next_hop_down() != bit);
+                        route.status.set_next_hop_down(bit);
+                    }
                     let state = table.map_or(route.validation_state, |t| {
                         #[cfg(test)]
                         VALIDATION_WORK.set((VALIDATION_WORK.get().0 + 1, VALIDATION_WORK.get().1));
@@ -414,14 +513,14 @@ impl RibManager {
                     let aspa = job.aspa.as_mut().map_or(route.aspa_state, |a| {
                         a.verdict(route, self.aspa_table.as_deref().unwrap(), false)
                     });
-                    aspa_changed += u64::from(route.aspa_state != aspa);
+                    other_changed += u64::from(route.aspa_state != aspa);
                     (state, aspa)
                 },
                 |_| changed += 1,
             );
             job.routes += visited;
             visited_routes = visited_routes.saturating_add(visited);
-            if changed + aspa_changed != before {
+            if changed + other_changed != before {
                 rib.last_unicast_write = stamp;
             }
         }
@@ -433,10 +532,10 @@ impl RibManager {
             }
         }
         if let Some(aspa) = &mut job.aspa {
-            aspa.publication.changed += aspa_changed;
-            aspa.publication.affected += usize::from(aspa_changed != 0);
+            aspa.publication.changed += other_changed;
+            aspa.publication.affected += usize::from(other_changed != 0);
         }
-        changed + aspa_changed != 0
+        changed + other_changed != 0
     }
 
     pub(super) fn validation_walk_runnable(&self) -> bool {
@@ -459,14 +558,72 @@ impl RibManager {
     }
 
     fn publish_validation_page(&mut self) -> (u64, u64) {
-        let mut job = self.validation_walk.take().expect("validation pending");
+        let job = self.validation_walk.take().expect("validation pending");
+        if job.vpn.is_some() && !job.sweep.pending() {
+            return self.publish_vpn_page(job);
+        }
+        self.publish_unicast_page(job)
+    }
+
+    fn publish_vpn_page(&mut self, mut job: Box<ValidationWalk>) -> (u64, u64) {
+        let vpn = job.vpn.as_mut().expect("VPN discovery pending");
+        let down = self
+            .down_next_hops
+            .as_deref()
+            .expect("installed next-hop snapshot");
+        vpn.mismatches(self, |rib, slot| {
+            let r = rib.vpn_slot(slot)?;
+            (r.status.next_hop_down() != super::next_hop_down(down, r.origin_type, r.next_hop))
+                .then(|| r.nlri.key())
+        });
+        let mut affected = HashSet::new();
+        let before = job.routes;
+        for key in vpn.ready.by_ref() {
+            let (visited, changed) = self.refresh_vpn_hops(&key);
+            job.routes += visited;
+            if changed {
+                affected.insert(VpnRibRouteKey {
+                    nlri_key: key,
+                    path_id: 0,
+                });
+            }
+            if job.routes - before >= registration_page_rows() as u64 {
+                break;
+            }
+        }
+        let result = (job.routes, 0);
+        if !affected.is_empty() {
+            self.recompute_vpn_keys(&affected);
+        }
+        if vpn.pending() {
+            self.validation_walk = Some(job);
+        } else {
+            self.finish_validation_conditions();
+        }
+        result
+    }
+
+    fn publish_unicast_page(&mut self, mut job: Box<ValidationWalk>) -> (u64, u64) {
         let ranges = job.ranges.pending();
         let full_vrp = job.vrp.is_some() && job.ranges.delta.is_none();
         let scan = if ranges {
             job.ranges.discover(self, None, false);
             &mut job.ranges
         } else {
-            job.sweep.discover(self, job.aspa.as_mut(), full_vrp);
+            if job.vpn.is_some() {
+                let down = self
+                    .down_next_hops
+                    .as_deref()
+                    .expect("installed next-hop snapshot");
+                job.sweep.mismatches(self, |rib, slot| {
+                    let r = rib.unicast_slot(slot)?;
+                    (r.status.next_hop_down()
+                        != super::next_hop_down(down, r.origin_type, r.next_hop))
+                    .then_some(r.prefix)
+                });
+            } else {
+                job.sweep.discover(self, job.aspa.as_mut(), full_vrp);
+            }
             &mut job.sweep
         };
         // Discovery bounds slots and holes. Independently charge the live
@@ -480,7 +637,7 @@ impl RibManager {
             if self.refresh_prefix(&mut job, &key, stamp, ranges || full_vrp) {
                 affected.insert(key);
             }
-            if job.routes - before >= REGISTRATION_PAGE_SIZE as u64 {
+            if job.routes - before >= registration_page_rows() as u64 {
                 break;
             }
         }
@@ -489,7 +646,9 @@ impl RibManager {
         } else {
             job.sweep.ready = keys;
         }
-        let more = job.ranges.pending() || job.sweep.pending();
+        let more = job.ranges.pending()
+            || job.sweep.pending()
+            || job.vpn.as_deref().is_some_and(Discovery::pending);
         let counts = (job.routes, job.vrp.as_ref().map_or(0, |v| v.changed));
         let changed = (!affected.is_empty()).then(|| {
             self.advance_all_route_pages_except_flowspec();

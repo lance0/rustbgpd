@@ -68,6 +68,7 @@ pub fn path_marking_reason_code(reason: BestPathReason) -> Option<u16> {
         BestPathReason::Srv6SidInvalid
         | BestPathReason::StalePreference
         | BestPathReason::LlgrStaleCommunity
+        | BestPathReason::NextHopUnreachable
         | BestPathReason::RpkiPreference
         | BestPathReason::AspaPreference
         | BestPathReason::ShorterClusterList
@@ -626,7 +627,7 @@ mod tests {
             origin_type: RouteOrigin::Ebgp,
             peer_router_id: crate::test_support::session_router_id(next_hop),
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -662,7 +663,7 @@ mod tests {
             origin_type: RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
             path_id: 0,
         }
     }

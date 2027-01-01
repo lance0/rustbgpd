@@ -993,7 +993,7 @@ impl Input {
             attributes: Arc::clone(&self.shared),
             origin_type: self.origin,
             peer_router_id: ROUTER_ID,
-            is_llgr_stale: self.stale,
+            status: (self.stale).into(),
             path_id: self.key.1,
             ..make_route(0)
         }
@@ -1012,7 +1012,7 @@ impl Input {
             attributes: Arc::clone(&self.shared),
             origin_type: self.origin,
             peer_router_id: ROUTER_ID,
-            is_llgr_stale: self.stale,
+            status: (self.stale).into(),
             ..vpn_route(self.index, self.key.1)
         }
     }

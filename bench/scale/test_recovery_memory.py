@@ -584,6 +584,7 @@ class RecoveryReceiptTests(unittest.TestCase):
         for path in (entrypoint, harness):
             self.assertNotIn("PeerId", path.read_text(encoding="utf-8"))
             self.assertNotIn("supersedes", path.read_text(encoding="utf-8"))
+            self.assertNotIn("PathStatus", path.read_text(encoding="utf-8"))
 
     def test_control_api_refuses_peer_id_uses_without_a_one_to_one_mapping(self) -> None:
         for main in (

@@ -64,7 +64,7 @@ fn vpn_route(source: PeerId, ip: Ipv4Addr, index: u32, path_id: u32) -> VpnRibRo
         origin_type: crate::route::RouteOrigin::Ebgp,
         peer_router_id: ip,
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id,
     }
 }

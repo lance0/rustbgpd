@@ -560,7 +560,7 @@ async fn assert_injected_unicast_readiness_during_deferral(leased: bool) {
         (retained[0].prefix, retained[0].path_id),
         (Prefix::V4(injected_prefix), 17)
     );
-    assert!(!retained[0].is_stale && !retained[0].is_llgr_stale);
+    assert!(!retained[0].is_stale && !retained[0].status.is_llgr_stale());
     drop(tx);
     drop(query_tx);
     drop(readiness_tx);

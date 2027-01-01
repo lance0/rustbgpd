@@ -154,7 +154,7 @@ fn route(prefix: Prefix, peer: IpAddr, attributes: Arc<AttrSet>) -> Route {
         origin_type: RouteOrigin::Ebgp,
         peer_router_id: Ipv4Addr::new(192, 0, 2, 99),
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,

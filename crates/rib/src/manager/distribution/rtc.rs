@@ -196,7 +196,7 @@ impl RibManager {
             }
 
             let mut modified = best.clone();
-            modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
+            modified.is_llgr_stale |= best.attributes.summary().llgr_stale();
             if !result.modifications.is_empty() {
                 checkpoint();
                 let nh = export

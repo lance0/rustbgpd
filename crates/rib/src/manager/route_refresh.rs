@@ -490,7 +490,9 @@ impl RibManager {
             }
             if safi == Safi::MplsVpn {
                 for route in rib.iter_vpn_slots().inspect(|_| inventory()).flatten() {
-                    if route.afi_safi() == family && swept(route.is_stale, route.is_llgr_stale) {
+                    if route.afi_safi() == family
+                        && swept(route.is_stale, route.status.is_llgr_stale())
+                    {
                         vpn_affected.insert(route.key());
                     }
                 }
@@ -1007,7 +1009,7 @@ impl RibManager {
                 )
             } else if safi == Safi::MplsVpn {
                 let live = |route: &&crate::route::VpnRibRoute| {
-                    route.afi_safi() == family && !route.is_stale && !route.is_llgr_stale
+                    route.afi_safi() == family && !route.is_stale && !route.status.is_llgr_stale()
                 };
                 self.refresh_stale_vpn.entry(peer).or_default().begin(
                     family,
@@ -1070,7 +1072,7 @@ impl RibManager {
                 let live = |route: &&crate::route::Route| {
                     prefix_family(&route.prefix) == family
                         && !route.is_stale
-                        && !route.is_llgr_stale
+                        && !route.status.is_llgr_stale()
                 };
                 self.refresh_stale_routes.entry(peer).or_default().begin(
                     family,

@@ -69,7 +69,7 @@ fn row(ip: Ipv4Addr, source: Ipv4Addr, attrs: &Arc<AttrSet>) -> Route {
         origin_type: RouteOrigin::Ebgp,
         peer_router_id: source,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,

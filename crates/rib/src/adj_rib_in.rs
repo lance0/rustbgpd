@@ -342,7 +342,7 @@ trait RetainedRoute {
 
 impl RetainedRoute for Route {
     fn stale_flags(&self) -> (bool, bool) {
-        (self.is_stale, self.is_llgr_stale)
+        (self.is_stale, self.status.is_llgr_stale())
     }
     fn family(&self) -> (Afi, Safi) {
         match self.prefix {
@@ -381,7 +381,7 @@ impl RetainedRoute for BgpLsRibRoute {
 
 impl RetainedRoute for VpnRibRoute {
     fn stale_flags(&self) -> (bool, bool) {
-        (self.is_stale, self.is_llgr_stale)
+        (self.is_stale, self.status.is_llgr_stale())
     }
     fn family(&self) -> (Afi, Safi) {
         self.afi_safi()
@@ -1850,6 +1850,38 @@ impl AdjRibIn {
         self.routes.slot_count()
     }
 
+    pub(crate) fn vpn_slot(&self, slot: usize) -> Option<&VpnRibRoute> {
+        self.vpn_routes.routes.get(u32::try_from(slot).ok()?)
+    }
+
+    /// Mutate rank only. A received path ID of zero has a separate index,
+    /// even when nonzero siblings exist for the same destination.
+    pub(crate) fn refresh_vpn_hops(
+        &mut self,
+        key: &rustbgpd_wire::VpnRouteKey,
+        mut visit: impl FnMut(&mut VpnRibRoute),
+    ) {
+        let table = &mut self.vpn_routes;
+        if !self.vpn_zero.is_empty()
+            && let Some(route) = self.vpn_zero.lookup_mut(
+                &mut table.routes,
+                &VpnRibRouteKey {
+                    nlri_key: *key,
+                    path_id: 0,
+                },
+            )
+        {
+            visit(route);
+        }
+        if let Some(ids) = table.index.get(key) {
+            for (_, handle) in ids.iter() {
+                if let Some(route) = table.routes.get_mut(handle) {
+                    visit(route);
+                }
+            }
+        }
+    }
+
     pub(crate) fn unicast_slot(&self, slot: usize) -> Option<&Route> {
         self.routes.get(u32::try_from(slot).ok()?)
     }
@@ -1859,7 +1891,7 @@ impl AdjRibIn {
     pub(crate) fn revalidate_prefix(
         &mut self,
         prefix: &Prefix,
-        mut validate: impl FnMut(&Route) -> (RpkiValidation, rustbgpd_wire::AspaValidation),
+        mut validate: impl FnMut(&mut Route) -> (RpkiValidation, rustbgpd_wire::AspaValidation),
         mut on_changed: impl FnMut(Prefix),
     ) -> u64 {
         let Self {
@@ -2144,7 +2176,7 @@ impl AdjRibIn {
             if ends(generation)
                 && self
                     .get(&prefix, path_id)
-                    .is_some_and(|route| route.is_stale || route.is_llgr_stale)
+                    .is_some_and(|route| route.is_stale || route.status.is_llgr_stale())
             {
                 keys.push((prefix, path_id));
             }
@@ -2208,14 +2240,14 @@ impl AdjRibIn {
             if route_matches_family(route, family) {
                 let key = (route.prefix, route.path_id);
                 let tagged = self.llgr_stale_local_tags.contains_key(&key);
-                if (route.is_stale && !llgr_only) || route.is_llgr_stale || tagged {
+                if (route.is_stale && !llgr_only) || route.status.is_llgr_stale() || tagged {
                     changed.push(key);
                 }
                 let before = route.retention();
                 if !llgr_only {
                     route.is_stale = false;
                 }
-                route.is_llgr_stale = false;
+                route.status.set_llgr_stale(false);
                 self.unicast_stale.shift(before, route.retention());
                 if tagged {
                     clear_local_llgr.push(key);
@@ -2342,8 +2374,11 @@ impl AdjRibIn {
                 .inspect(|_| checkpoint())
                 .flatten()
                 .filter(|r| {
-                    (if llgr { r.is_llgr_stale } else { r.is_stale })
-                        && route_matches_family(r, family)
+                    (if llgr {
+                        r.status.is_llgr_stale()
+                    } else {
+                        r.is_stale
+                    }) && route_matches_family(r, family)
                 })
                 .map(|r| (r.prefix, r.path_id)),
         );
@@ -2401,7 +2436,7 @@ impl AdjRibIn {
         for route in self.routes.iter_slots().inspect(|_| checkpoint()).flatten() {
             if route_matches_family(route, family) {
                 let key = (route.prefix, route.path_id);
-                if route.is_stale || route.is_llgr_stale {
+                if route.is_stale || route.status.is_llgr_stale() {
                     stale.push(key);
                 } else if self.llgr_stale_local_tags.contains_key(&key) {
                     clear_local_llgr.push(key);
@@ -2457,7 +2492,7 @@ impl AdjRibIn {
                 continue;
             };
             let key = (*prefix, path_id);
-            if (llgr && route.is_llgr_stale) || (gr && route.is_stale) {
+            if (llgr && route.status.is_llgr_stale()) || (gr && route.is_stale) {
                 stale.push(key);
             } else if llgr && self.llgr_stale_local_tags.contains_key(&key) {
                 tagged.push(key);
@@ -2610,7 +2645,7 @@ impl AdjRibIn {
         let stale: Vec<(Prefix, u32)> = self
             .routes
             .iter()
-            .filter(|r| r.is_llgr_stale)
+            .filter(|r| r.status.is_llgr_stale())
             .map(|r| (r.prefix, r.path_id))
             .collect();
         let mut prefixes = Vec::new();
@@ -3491,7 +3526,7 @@ impl AdjRibIn {
         // neither delete nor re-mark them; the original deadline governs).
         self.vpn_routes
             .for_each_mut_with_checkpoint(checkpoint, |route| {
-                if route.afi_safi() == family && !route.is_llgr_stale {
+                if route.afi_safi() == family && !route.status.is_llgr_stale() {
                     route.is_stale = true;
                 }
             });
@@ -3527,7 +3562,7 @@ impl AdjRibIn {
                     if !llgr_only {
                         route.is_stale = false;
                     }
-                    route.is_llgr_stale = false;
+                    route.status.set_llgr_stale(false);
                     if !tags.is_empty() {
                         let key = route.key();
                         if tags.contains_key(&key) {
@@ -3587,7 +3622,11 @@ impl AdjRibIn {
                 .inspect(|_| checkpoint())
                 .flatten()
                 .filter(|r| {
-                    (if llgr { r.is_llgr_stale } else { r.is_stale }) && r.afi_safi() == family
+                    (if llgr {
+                        r.status.is_llgr_stale()
+                    } else {
+                        r.is_stale
+                    }) && r.afi_safi() == family
                 })
                 .map(VpnRibRoute::key),
         );
@@ -3666,7 +3705,7 @@ impl AdjRibIn {
             if route.is_stale && route.afi_safi() == family {
                 let before = route.retention();
                 route.is_stale = false;
-                route.is_llgr_stale = true;
+                route.status.set_llgr_stale(true);
                 counts.shift(before, route.retention());
                 checkpoint();
                 if AttrSet::edit(&mut route.attributes, add_llgr_stale_community) {
@@ -3689,7 +3728,7 @@ impl AdjRibIn {
         let stale: Vec<VpnRibRouteKey> = self
             .vpn_routes
             .iter()
-            .filter(|r| r.is_llgr_stale)
+            .filter(|r| r.status.is_llgr_stale())
             .map(VpnRibRoute::key)
             .collect();
         for key in &stale {
@@ -4772,14 +4811,14 @@ fn mark_unicast_route(
     stale: &mut StaleCounters,
 ) {
     if let Some(generation) = inherit
-        && (route.is_stale || route.is_llgr_stale)
+        && (route.is_stale || route.status.is_llgr_stale())
     {
         inherited
             .get_or_insert_default()
             .entry((route.prefix, route.path_id))
             .or_insert(generation);
     }
-    if !route.is_llgr_stale {
+    if !route.status.is_llgr_stale() {
         let before = route.retention();
         route.is_stale = true;
         stale.shift(before, route.retention());
@@ -4796,7 +4835,7 @@ fn promote_unicast_route(
 ) {
     let before = route.retention();
     route.is_stale = false;
-    route.is_llgr_stale = true;
+    route.status.set_llgr_stale(true);
     stale.shift(before, route.retention());
     checkpoint();
     if AttrSet::edit(&mut route.attributes, add_llgr_stale_community) {
@@ -5448,9 +5487,9 @@ mod tests {
             for id in 0..16 {
                 let (mut unicast, mut vpn, mut labeled) = crowded_path_routes(id);
                 unicast.is_stale = !llgr;
-                unicast.is_llgr_stale = llgr;
+                unicast.status.set_llgr_stale(llgr);
                 vpn.is_stale = !llgr;
-                vpn.is_llgr_stale = llgr;
+                vpn.status.set_llgr_stale(llgr);
                 labeled.is_stale = !llgr;
                 labeled.is_llgr_stale = llgr;
                 rib.insert(unicast);
@@ -5577,7 +5616,7 @@ mod tests {
         let mut route = make_route(Ipv4Prefix::new(addr, 32), peer);
         route.attributes = Arc::clone(&attrs);
         route.is_stale = stale;
-        route.is_llgr_stale = llgr;
+        route.status.set_llgr_stale(llgr);
         rib.insert(route);
 
         let mut route = make_flowspec_route(peer);
@@ -5606,7 +5645,7 @@ mod tests {
         let mut route = make_vpn_route(vpn_nlri(addr.octets(), 32, 100), 1);
         route.attributes = Arc::clone(&attrs);
         route.is_stale = stale;
-        route.is_llgr_stale = llgr;
+        route.status.set_llgr_stale(llgr);
         rib.insert_vpn(route);
 
         let mut route = make_labeled_route(labeled_nlri(addr.octets(), 32, 100), 1);
@@ -5932,7 +5971,7 @@ mod tests {
             origin_type: crate::route::RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::new(192, 0, 2, peer_oct),
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
             path_id: 0,
         }
     }
@@ -6518,7 +6557,7 @@ mod tests {
         // The secondary prefix index is maintained through the deletion.
         assert_eq!(rib.iter_prefix(&Prefix::V4(gr_prefix)).count(), 0);
         let retained = rib.get(&Prefix::V4(llgr_prefix), 0).unwrap();
-        assert!(retained.is_llgr_stale);
+        assert!(retained.status.is_llgr_stale());
         assert!(!retained.is_stale, "LLGR-stale must not be re-marked");
         assert!(
             retained
@@ -6545,7 +6584,7 @@ mod tests {
         let assert_coupled = |rib: &AdjRibIn, step: &str| {
             for route in rib.iter() {
                 assert!(
-                    !route.is_llgr_stale
+                    !route.status.is_llgr_stale()
                         || route
                             .communities()
                             .contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE),
@@ -6562,17 +6601,17 @@ mod tests {
 
         rib.promote_to_llgr_stale(family, &mut crate::attr_intern::AttrInternTable::new()); // GR timer expiry
         assert_coupled(&rib, "promote_to_llgr_stale");
-        assert!(rib.iter().any(|r| r.is_llgr_stale));
+        assert!(rib.iter().any(|r| r.status.is_llgr_stale()));
 
         rib.mark_stale(family); // consecutive reset: LLGR-stale retained
         assert_coupled(&rib, "mark_stale on LLGR-stale");
-        assert!(rib.iter().any(|r| r.is_llgr_stale));
+        assert!(rib.iter().any(|r| r.status.is_llgr_stale()));
 
         // Re-advertisement replaces the entry, clearing the flag with the
         // (locally added) community gone from the fresh attributes.
         rib.insert(make_route(prefix, Ipv4Addr::new(10, 0, 0, 1)));
         assert_coupled(&rib, "re-advertisement insert");
-        assert!(rib.iter().all(|r| !r.is_llgr_stale));
+        assert!(rib.iter().all(|r| !r.status.is_llgr_stale()));
 
         // Second cycle ending in End-of-RIB hygiene: both clear paths drop
         // the flag together with the locally injected community.
@@ -6580,13 +6619,13 @@ mod tests {
         rib.promote_to_llgr_stale(family, &mut crate::attr_intern::AttrInternTable::new());
         rib.clear_llgr_stale(family);
         assert_coupled(&rib, "clear_llgr_stale");
-        assert!(rib.iter().all(|r| !r.is_llgr_stale));
+        assert!(rib.iter().all(|r| !r.status.is_llgr_stale()));
 
         rib.mark_stale(family);
         rib.promote_to_llgr_stale(family, &mut crate::attr_intern::AttrInternTable::new());
         rib.clear_stale(family);
         assert_coupled(&rib, "clear_stale");
-        assert!(rib.iter().all(|r| !r.is_llgr_stale));
+        assert!(rib.iter().all(|r| !r.status.is_llgr_stale()));
     }
 
     /// End-of-RIB recomputes only what the stale clears return, so each
@@ -6653,7 +6692,7 @@ mod tests {
             let mut rib = setup();
             for route in rib.routes.iter_mut() {
                 route.is_stale = false;
-                route.is_llgr_stale = false;
+                route.status.set_llgr_stale(false);
             }
             let changed = if clear_llgr {
                 rib.clear_llgr_stale(family)
@@ -6713,7 +6752,7 @@ mod tests {
                         route.prefix = prefix;
                         route.path_id = path_id;
                         route.is_stale = matches!(path_id, 0 | 11);
-                        route.is_llgr_stale = matches!(path_id, 7 | 11);
+                        route.status.set_llgr_stale(matches!(path_id, 7 | 11));
                         route.validation_state = match path_id {
                             0 | 23 => RpkiValidation::Valid,
                             7 | 31 => RpkiValidation::Invalid,
@@ -6774,7 +6813,7 @@ mod tests {
                         rib.get(&prefix, path_id).map(|route| {
                             (
                                 route.is_stale,
-                                route.is_llgr_stale,
+                                route.status.is_llgr_stale(),
                                 route.validation_state,
                                 route.attributes.iter().cloned().collect::<Vec<_>>(),
                             )
@@ -6808,13 +6847,13 @@ mod tests {
             Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
         ));
         rib.for_each_route_mut_accounting_rpki(|route| {
-            route.is_llgr_stale = true;
+            route.status.set_llgr_stale(true);
         });
 
         let swept = rib.sweep_llgr_stale_family((Afi::Ipv4, Safi::Unicast));
         assert_eq!(swept, vec![Prefix::V4(v4)]);
         assert_eq!(rib.len(), 1, "v6 LLGR-stale route must survive a v4 sweep");
-        assert!(rib.get(&Prefix::V6(v6), 0).unwrap().is_llgr_stale);
+        assert!(rib.get(&Prefix::V6(v6), 0).unwrap().status.is_llgr_stale());
     }
 
     #[test]
@@ -6969,7 +7008,7 @@ mod tests {
         let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
 
         let mut route = make_route(prefix, Ipv4Addr::new(10, 0, 0, 1));
-        route.is_llgr_stale = true;
+        route.status.set_llgr_stale(true);
         AttrSet::edit(&mut route.attributes, |attrs| {
             attrs.push(PathAttribute::Communities(vec![COMMUNITY_LLGR_STALE]));
         });
@@ -6977,7 +7016,7 @@ mod tests {
 
         rib.clear_llgr_stale((Afi::Ipv4, Safi::Unicast));
         let route = rib.get(&Prefix::V4(prefix), 0).unwrap();
-        assert!(!route.is_llgr_stale);
+        assert!(!route.status.is_llgr_stale());
         assert!(route.communities().contains(&COMMUNITY_LLGR_STALE));
     }
 
@@ -7004,7 +7043,7 @@ mod tests {
 
         rib.clear_llgr_stale((Afi::Ipv4, Safi::Unicast));
         let route = rib.get(&Prefix::V4(prefix), 0).unwrap();
-        assert!(!route.is_llgr_stale);
+        assert!(!route.status.is_llgr_stale());
         assert!(!route.communities().contains(&COMMUNITY_LLGR_STALE));
     }
 
@@ -7827,7 +7866,7 @@ mod tests {
         assert_eq!(deleted, vec![gr_key]);
         assert_eq!(rib.vpn_len(), 1);
         let retained = rib.get_vpn(&llgr_key).unwrap();
-        assert!(retained.is_llgr_stale && !retained.is_stale);
+        assert!(retained.status.is_llgr_stale() && !retained.is_stale);
         assert!(
             retained
                 .communities()
@@ -7844,14 +7883,14 @@ mod tests {
         rib.mark_stale_vpn(VPN_V4);
         rib.promote_to_llgr_stale_vpn(VPN_V4, &mut crate::attr_intern::AttrInternTable::new());
         let promoted = rib.get_vpn(&key).unwrap();
-        assert!(promoted.is_llgr_stale);
+        assert!(promoted.status.is_llgr_stale());
         assert!(promoted.communities().contains(&COMMUNITY_LLGR_STALE));
         assert!(rib.vpn_llgr_stale_local_tags.contains_key(&key));
 
         rib.clear_stale_vpn(VPN_V4);
         let route = rib.get_vpn(&key).unwrap();
         assert!(!route.is_stale);
-        assert!(!route.is_llgr_stale);
+        assert!(!route.status.is_llgr_stale());
         assert!(!route.communities().contains(&COMMUNITY_LLGR_STALE));
     }
 
@@ -7910,7 +7949,7 @@ mod tests {
         // NO_LLGR route removed entirely (RFC 9494 §4.2)
         assert!(rib.get_vpn(&no_llgr_key).is_none());
         // Other v4 route promoted, community injected, local tag recorded
-        assert!(rib.get_vpn(&keep_key).unwrap().is_llgr_stale);
+        assert!(rib.get_vpn(&keep_key).unwrap().status.is_llgr_stale());
         assert!(!rib.get_vpn(&keep_key).unwrap().is_stale);
         assert!(
             rib.get_vpn(&keep_key)
@@ -7923,7 +7962,7 @@ mod tests {
         assert!(affected.contains(&no_llgr_key));
         // v6 tuple untouched: still GR-stale, not promoted
         assert!(rib.get_vpn(&v6_key).unwrap().is_stale);
-        assert!(!rib.get_vpn(&v6_key).unwrap().is_llgr_stale);
+        assert!(!rib.get_vpn(&v6_key).unwrap().status.is_llgr_stale());
         assert!(!affected.contains(&v6_key));
 
         // LLGR expiry sweep removes only the promoted route.
@@ -8994,7 +9033,7 @@ mod tests {
                     }
                     route.attributes = AttrSet::new(attrs);
                     route.is_stale = state.stale;
-                    route.is_llgr_stale = state.llgr;
+                    route.set_llgr_stale(state.llgr);
                     route
                 }
 
@@ -9010,7 +9049,7 @@ mod tests {
                     (
                         route.key(),
                         route.is_stale,
-                        route.is_llgr_stale,
+                        route.is_llgr_stale(),
                         route.local_pref_attr(),
                         route.communities().contains(&COMMUNITY_LLGR_STALE),
                     )
@@ -9570,7 +9609,8 @@ mod tests {
                         return;
                     }
                     route.attributes = attr_set;
-                    (route.is_stale, route.is_llgr_stale) = (stale, llgr);
+                    route.is_stale = stale;
+                    route.set_llgr_stale(llgr);
                     rib.insert(route);
                 }
                 (afi, safi @ (Safi::FlowSpec | Safi::FlowSpecVpn)) => {
@@ -9631,7 +9671,8 @@ mod tests {
                         return;
                     }
                     route.attributes = attr_set;
-                    (route.is_stale, route.is_llgr_stale) = (stale, llgr);
+                    route.is_stale = stale;
+                    route.set_llgr_stale(llgr);
                     rib.insert_vpn(route);
                 }
                 (afi, Safi::LabeledUnicast) => {
@@ -9844,7 +9885,7 @@ mod tests {
         let mut intern = crate::attr_intern::AttrInternTable::new();
         assert!(rib.promote_prefix_to_llgr_stale(&key, &mut intern, &mut |_| {}, &mut || {}));
         let ordinary = rib.get(&key, 0).expect("ordinary route must be promoted");
-        assert!(ordinary.is_llgr_stale);
+        assert!(ordinary.status.is_llgr_stale());
         assert!(!ordinary.is_stale);
         assert!(rib.get(&key, 1).is_none(), "NO_LLGR route must be removed");
     }

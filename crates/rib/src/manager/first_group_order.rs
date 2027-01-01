@@ -124,6 +124,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::BeginRouteRefresh { .. }
         | RibUpdate::EndRouteRefresh { .. }
         | RibUpdate::RouteRefreshTimeout { .. }
+        | RibUpdate::NextHopSnapshot { .. }
         | RibUpdate::ValidationTables { .. }
         | RibUpdate::InjectFlowSpec { .. }
         | RibUpdate::WithdrawFlowSpec { .. }

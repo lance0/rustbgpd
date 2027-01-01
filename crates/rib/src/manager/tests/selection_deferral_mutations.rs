@@ -280,7 +280,7 @@ fn removing_blackhole_from_same_key(prefix: Prefix, leased: bool) {
     );
     assert_eq!(retained.len(), 1);
     assert_eq!((retained[0].peer, retained[0].path_id), (source, 91));
-    assert!(!retained[0].is_stale && !retained[0].is_llgr_stale);
+    assert!(!retained[0].is_stale && !retained[0].status.is_llgr_stale());
     assert!(manager.selection_deferred(family));
 
     assert_eq!(

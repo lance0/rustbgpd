@@ -18,7 +18,7 @@ fn insert_snapshot_routes(rib: &mut AdjRibIn, index: u32, stale: bool, llgr: boo
     let prefix = Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + index), 32);
     let mut route = make_route(prefix, peer);
     route.is_stale = stale;
-    route.is_llgr_stale = llgr;
+    route.status.set_llgr_stale(llgr);
     rib.insert(route);
 
     let mut route = make_flowspec_route(peer);
@@ -43,7 +43,7 @@ fn insert_snapshot_routes(rib: &mut AdjRibIn, index: u32, stale: bool, llgr: boo
     let mut route = make_vpn_rib_route(peer, 0, 100, 100);
     route.nlri.prefix = VpnPrefix::v4(prefix.addr, prefix.len).unwrap();
     route.is_stale = stale;
-    route.is_llgr_stale = llgr;
+    route.status.set_llgr_stale(llgr);
     rib.insert_vpn(route);
 
     let mut route = make_labeled_rib_route(peer, 0, 100, 100);
@@ -171,7 +171,9 @@ fn borr_actual_caller_services_snapshot_and_retirement_readiness() {
         }
         manager.ribs.insert(peer, rib);
         for route in manager.ribs[&peer].iter().filter(|route| {
-            matches!(route.prefix, Prefix::V4(_)) && !route.is_stale && !route.is_llgr_stale
+            matches!(route.prefix, Prefix::V4(_))
+                && !route.is_stale
+                && !route.status.is_llgr_stale()
         }) {
             manager
                 .loc_rib

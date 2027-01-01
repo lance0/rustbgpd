@@ -269,7 +269,7 @@ fn fixture_vpn_route(family: usize, index: usize) -> VpnRibRoute {
         origin_type: RouteOrigin::Ibgp,
         peer_router_id: source_addr(0),
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
     }
 }

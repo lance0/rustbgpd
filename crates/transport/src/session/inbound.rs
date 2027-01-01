@@ -4275,7 +4275,7 @@ impl PeerSession {
                             .as_ref()
                             .map_or(Ipv4Addr::UNSPECIFIED, |n| n.peer_router_id),
                         is_stale: false,
-                        is_llgr_stale: false,
+                        status: rustbgpd_rib::route::PathStatus::default(),
                         path_id: entry.path_id,
                         validation_state: rpki_state,
                         aspa_state: body_aspa_state,
@@ -4648,7 +4648,7 @@ impl PeerSession {
                                         .as_ref()
                                         .map_or(Ipv4Addr::UNSPECIFIED, |n| n.peer_router_id),
                                     is_stale: false,
-                                    is_llgr_stale: false,
+                                    status: rustbgpd_rib::route::PathStatus::default(),
                                     path_id: entry.path_id,
                                 });
                             } else {
@@ -4934,7 +4934,7 @@ impl PeerSession {
                                     .as_ref()
                                     .map_or(Ipv4Addr::UNSPECIFIED, |n| n.peer_router_id),
                                 is_stale: false,
-                                is_llgr_stale: false,
+                                status: rustbgpd_rib::route::PathStatus::default(),
                                 path_id: entry.path_id,
                                 validation_state: mp_rpki_state,
                                 aspa_state: mp_aspa_state,

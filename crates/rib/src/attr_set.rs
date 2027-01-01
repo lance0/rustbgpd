@@ -40,10 +40,16 @@ pub struct SelectionSummary {
     pub origin: Origin,
     /// Whether the first COMMUNITIES attribute carries `LLGR_STALE`
     /// (RFC 9494 §4.3).
-    pub llgr_stale: bool,
+    pub(crate) llgr_rank: crate::route::PathStatus,
 }
 
 impl SelectionSummary {
+    /// Whether the first community list carries `LLGR_STALE`.
+    #[must_use]
+    pub fn llgr_stale(&self) -> bool {
+        self.llgr_rank.is_llgr_stale()
+    }
+
     fn compute(attrs: &[PathAttribute]) -> Self {
         let mut local_pref = None;
         let mut med = None;
@@ -86,7 +92,7 @@ impl SelectionSummary {
             cluster_list_len: cluster_list_len.unwrap_or(0),
             originator_id,
             origin: origin.unwrap_or(Origin::Incomplete),
-            llgr_stale: llgr_stale.unwrap_or(false),
+            llgr_rank: llgr_stale.unwrap_or(false).into(),
         }
     }
 }
@@ -412,7 +418,7 @@ mod tests {
                 cluster_list_len: 0,
                 originator_id: None,
                 origin: Origin::Incomplete,
-                llgr_stale: true,
+                llgr_rank: true.into(),
             }
         );
     }
@@ -505,9 +511,9 @@ mod tests {
             attrs.push(PathAttribute::Communities(vec![COMMUNITY_LLGR_STALE]));
         });
         assert_eq!(set.summary().local_pref, 200);
-        assert!(set.summary().llgr_stale);
+        assert!(set.summary().llgr_stale());
         assert_eq!(shared.summary().local_pref, 50);
-        assert!(!shared.summary().llgr_stale);
+        assert!(!shared.summary().llgr_stale());
     }
 
     #[test]

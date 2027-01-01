@@ -69,6 +69,25 @@ mod source_departure;
 mod update_groups;
 mod vrp_validation;
 
+pub(crate) fn next_hop_down(
+    down: &HashSet<std::net::IpAddr>,
+    origin: crate::route::RouteOrigin,
+    hop: std::net::IpAddr,
+) -> bool {
+    use std::net::IpAddr;
+    if origin == crate::route::RouteOrigin::Local
+        || match hop {
+            IpAddr::V4(ip) => ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_unicast_link_local(),
+        }
+    {
+        return false;
+    }
+    #[cfg(test)]
+    record_work("next_hop_lookups", 1);
+    down.contains(&hop)
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -1499,6 +1518,7 @@ pub struct RibManager {
     /// Current RPKI VRP table for origin validation. `None` = no RPKI data.
     vrp_table: Option<Arc<VrpTable>>,
     validation_walk: Option<Box<vrp_validation::ValidationWalk>>,
+    down_next_hops: Option<Arc<HashSet<std::net::IpAddr>>>,
     /// The admitted table change behind an older startup release.
     waiting_validation: Option<Box<RibUpdate>>,
     /// Current ASPA table for path verification. `None` = no ASPA data.
@@ -3767,6 +3787,14 @@ fn log_orr_input_transition(
 }
 
 impl RibManager {
+    #[cfg(test)]
+    fn set_down_next_hops(&mut self, down: impl IntoIterator<Item = std::net::IpAddr>) {
+        self.handle_update(RibUpdate::NextHopSnapshot {
+            down: Arc::new(down.into_iter().collect()),
+        });
+        while self.advance_validation_walk() {}
+    }
+
     /// Immediately reclaim unused attributes at teardown and explicit sweep seams.
     fn gc_attr_intern(&mut self) {
         self.gc_attr_intern_with_checkpoint(&mut || {});
@@ -4193,6 +4221,7 @@ impl RibManager {
             local_as: None,
             vrp_table: None,
             validation_walk: None,
+            down_next_hops: None,
             waiting_validation: None,
             aspa_table: None,
             route_events_tx,
@@ -8336,6 +8365,7 @@ impl RibManager {
                     self.ensure_all_route_pages_advanced(peer, page_versions);
                 }
             }
+            RibUpdate::NextHopSnapshot { down } => self.start_next_hop_walk(down),
             RibUpdate::ValidationTables { update, admission } => {
                 self.start_validation_walk(update, admission);
             }
@@ -9410,9 +9440,18 @@ impl RibManager {
     fn handle_vpn_routes_received(
         &mut self,
         peer: PeerId,
-        announced: Vec<crate::route::VpnRibRoute>,
+        mut announced: Vec<crate::route::VpnRibRoute>,
         withdrawn: Vec<crate::route::VpnRibRouteKey>,
     ) {
+        if let Some(down) = &self.down_next_hops {
+            for route in &mut announced {
+                route.status.set_next_hop_down(next_hop_down(
+                    down,
+                    route.origin_type,
+                    route.next_hop,
+                ));
+            }
+        }
         let active_refresh = self
             .refresh_in_progress
             .get(&peer)
@@ -9420,7 +9459,7 @@ impl RibManager {
             .unwrap_or_default();
         let mut affected: HashSet<crate::route::VpnRibRouteKey> = HashSet::new();
         let mut removed_stale_counts: HashMap<(Afi, Safi), usize> = HashMap::new();
-        let replay = self.may_refresh_gr(peer);
+        let replay = self.may_refresh_gr(peer) && !self.refreshing_next_hops();
         let mut refreshed = false;
         let mut displaced = 0usize;
         // Between two pages of a departure a stored best can be a route of the

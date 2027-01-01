@@ -122,7 +122,7 @@ async fn takeover(clients: u8, rows: u32, pcb: bool) -> [usize; 2] {
     assert_eq!(
         end.ribs[&peer_v4(SOURCE)]
             .iter()
-            .filter(|route| route.is_llgr_stale)
+            .filter(|route| route.status.is_llgr_stale())
             .count(),
         rows as usize
     );

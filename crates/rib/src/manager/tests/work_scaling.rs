@@ -2950,7 +2950,7 @@ fn deferred_unicast_received_replay(size: usize) -> Work {
     let selected: Vec<_> = manager.loc_rib.iter().collect();
     assert_eq!(selected.len(), 1);
     assert_eq!((selected[0].peer, selected[0].path_id), (LOCAL_PEER, 17));
-    assert!(!selected[0].is_stale && !selected[0].is_llgr_stale);
+    assert!(!selected[0].is_stale && !selected[0].status.is_llgr_stale());
     for receiver in &mut receivers {
         let mut announcements = Vec::new();
         while let Ok(update) = receiver.try_recv() {
@@ -3109,7 +3109,10 @@ fn deferred_unicast_local_replay(size: usize) -> Work {
     );
     assert_eq!(manager.loc_rib.len(), size * ROUTES);
     assert!(manager.loc_rib.iter().all(|route| {
-        route.peer == LOCAL_PEER && route.path_id == 17 && !route.is_stale && !route.is_llgr_stale
+        route.peer == LOCAL_PEER
+            && route.path_id == 17
+            && !route.is_stale
+            && !route.status.is_llgr_stale()
     }));
     let mut announcements = Vec::new();
     while let Ok(update) = receivers[0].try_recv() {
@@ -3364,7 +3367,7 @@ fn deferred_initial_admission_local_replay(size: usize) -> Work {
         manager
             .loc_rib
             .iter()
-            .all(|route| !route.is_stale && !route.is_llgr_stale)
+            .all(|route| !route.is_stale && !route.status.is_llgr_stale())
     );
     let local: BTreeSet<_> = (0..count)
         .map(|index| Prefix::V4(prefix(200, index)))
@@ -3471,7 +3474,7 @@ fn post_miss_drain(
                 );
                 for route in update.announce.iter() {
                     assert_eq!(route.path_id, 0);
-                    assert!(!route.is_stale && !route.is_llgr_stale);
+                    assert!(!route.is_stale && !route.status.is_llgr_stale());
                     wire.insert(route.prefix, route.clone());
                 }
                 for family in update.end_of_rib {
@@ -3630,7 +3633,7 @@ fn deferred_post_miss_rtbh_replay(size: usize) -> Work {
         manager
             .loc_rib
             .iter()
-            .all(|route| !route.is_stale && !route.is_llgr_stale)
+            .all(|route| !route.is_stale && !route.status.is_llgr_stale())
     );
     assert!(manager.selection_deferred(family));
     assert!(manager.dirty_peers.contains(&observer));
@@ -3789,7 +3792,7 @@ fn incremental_policy_rejection_updates(size: usize) -> Work {
         manager
             .loc_rib
             .iter()
-            .all(|route| !route.is_stale && !route.is_llgr_stale)
+            .all(|route| !route.is_stale && !route.status.is_llgr_stale())
     );
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::QueryAdvertisedCount {
@@ -4264,7 +4267,7 @@ fn late_private_arm(size: usize) -> Work {
                     assert!(wire.remove(&key).is_some());
                 }
                 for route in update.announce.iter() {
-                    assert!(!route.is_stale && !route.is_llgr_stale);
+                    assert!(!route.is_stale && !route.status.is_llgr_stale());
                     wire.insert((route.prefix, route.path_id), route.clone());
                 }
             }

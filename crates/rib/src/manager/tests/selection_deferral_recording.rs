@@ -256,7 +256,7 @@ fn recording_manager(families: Vec<(Afi, Safi)>) -> RibManager {
     for (octet, is_stale, is_llgr_stale) in [(253, true, false), (254, false, true)] {
         let mut route = make_route(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, octet), 32), SOURCE);
         route.is_stale = is_stale;
-        route.is_llgr_stale = is_llgr_stale;
+        route.status.set_llgr_stale(is_llgr_stale);
         let prefix = route.prefix;
         manager
             .ribs

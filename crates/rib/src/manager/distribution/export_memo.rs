@@ -390,7 +390,9 @@ impl ExportMemo {
         mods: &RouteModifications,
     ) -> (Route, Option<NextHopAction>) {
         let mut modified = route.clone();
-        modified.is_llgr_stale |= route.attributes.summary().llgr_stale;
+        modified.status.set_llgr_stale(
+            modified.status.is_llgr_stale() || route.attributes.summary().llgr_stale(),
+        );
         if mods.is_empty() {
             return (modified, None);
         }
@@ -633,7 +635,7 @@ mod tests {
             origin_type: RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::new(192, 0, 2, 10),
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,

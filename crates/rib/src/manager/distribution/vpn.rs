@@ -7,7 +7,7 @@ use super::{
 use crate::PeerId;
 use crate::adj_rib_out::AdjRibOut;
 use crate::fast_hash::{AddrMap, FastMap};
-use crate::loc_rib::vpn_tiebreak_orr;
+use crate::loc_rib::vpn_cmp_chain;
 use crate::manager::is_constrained_target;
 use crate::manager::update_groups::{GroupEvalAccumulator, GroupRibOut, rt_passes};
 use crate::route::{VpnRibRoute, VpnRibRouteKey};
@@ -582,6 +582,7 @@ impl RibManager {
             export_pol,
             force,
         } = context;
+
         let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string);
         // `None` for group staging: split horizon is applied per member
         // at emit time by the VPN source-flip matrix.
@@ -678,16 +679,18 @@ impl RibManager {
                 match orr_ctx {
                     Some((orr_topology, orr_spf)) => candidates.sort_by(|a, b| {
                         checkpoint.borrow_mut()();
-                        vpn_tiebreak_orr(
+                        vpn_cmp_chain(
                             a,
                             b,
-                            orr_spf.cost_to(orr_topology, a.next_hop),
-                            orr_spf.cost_to(orr_topology, b.next_hop),
+                            Some((
+                                orr_spf.cost_to(orr_topology, a.next_hop),
+                                orr_spf.cost_to(orr_topology, b.next_hop),
+                            )),
                         )
                     }),
                     None => candidates.sort_by(|a, b| {
                         checkpoint.borrow_mut()();
-                        crate::loc_rib::vpn_tiebreak(a, b)
+                        vpn_cmp_chain(a, b, None)
                     }),
                 }
 
@@ -707,7 +710,7 @@ impl RibManager {
                     // must not occupy an Add-Path rank toward a non-LLGR
                     // eBGP peer. See `llgr_stale_export_suppressed`.
                     if super::llgr_stale_export_suppressed(
-                        candidate.is_llgr_stale,
+                        candidate.status.is_llgr_stale(),
                         candidate.communities(),
                         family,
                         target_is_ebgp,
@@ -782,7 +785,10 @@ impl RibManager {
                     }
 
                     let mut modified = (*candidate).clone();
-                    modified.is_llgr_stale |= candidate.attributes.summary().llgr_stale;
+                    modified.status.set_llgr_stale(
+                        modified.status.is_llgr_stale()
+                            || candidate.attributes.summary().llgr_stale(),
+                    );
                     if !result.modifications.is_empty() {
                         checkpoint.borrow_mut()();
                         let nh = export.get_or_insert_with(&mut *start_export).apply(
@@ -867,11 +873,13 @@ impl RibManager {
                     })
                     .min_by(|a, b| {
                         checkpoint.borrow_mut()();
-                        vpn_tiebreak_orr(
+                        vpn_cmp_chain(
                             a,
                             b,
-                            orr_spf.cost_to(orr_topology, a.next_hop),
-                            orr_spf.cost_to(orr_topology, b.next_hop),
+                            Some((
+                                orr_spf.cost_to(orr_topology, a.next_hop),
+                                orr_spf.cost_to(orr_topology, b.next_hop),
+                            )),
                         )
                     });
                 let Some(winner) = winner else {
@@ -928,7 +936,7 @@ impl RibManager {
             // RFC 9494 §4.3: LLGR-stale toward a non-LLGR eBGP peer is
             // suppressed. See `llgr_stale_export_suppressed`.
             if super::llgr_stale_export_suppressed(
-                best.is_llgr_stale,
+                best.status.is_llgr_stale(),
                 best.communities(),
                 family,
                 target_is_ebgp,
@@ -954,7 +962,7 @@ impl RibManager {
                 crate::update::ExportGateVerdict::Pass,
                 || {
                     super::llgr_stale_pass_detail(
-                        best.is_llgr_stale,
+                        best.status.is_llgr_stale(),
                         best.communities(),
                         family,
                         target_is_ebgp,
@@ -1156,7 +1164,7 @@ impl RibManager {
                 trace.modifications = super::effective_explain_modifications(
                     result.modifications.clone(),
                     &mut trace.gates,
-                    best.is_llgr_stale,
+                    best.status.is_llgr_stale(),
                     best.communities(),
                     family,
                     target_is_ebgp,
@@ -1179,7 +1187,9 @@ impl RibManager {
             }
 
             let mut modified = best.clone();
-            modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
+            modified.status.set_llgr_stale(
+                modified.status.is_llgr_stale() || best.attributes.summary().llgr_stale(),
+            );
             if !result.modifications.is_empty() {
                 checkpoint.borrow_mut()();
                 let nh = export.get_or_insert_with(&mut *start_export).apply(
@@ -1328,6 +1338,17 @@ impl RibManager {
             reserved_input,
             &affected_nlri,
         );
+
+        // A first touch ahead of the sweep can change several sources at
+        // once. Refresh all siblings before using any stored minimum.
+        let source = if self.refreshing_next_hops() {
+            for key in &affected_nlri {
+                self.refresh_vpn_hops(key);
+            }
+            None
+        } else {
+            source
+        };
 
         // The source's changed path IDs, grouped by key. Filled when the
         // first key needs it; a few IDs stay off the heap.

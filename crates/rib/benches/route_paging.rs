@@ -219,7 +219,7 @@ fn make_routes(count: usize) -> Vec<Route> {
                 },
                 peer_router_id: external_peer,
                 is_stale: false,
-                is_llgr_stale: false,
+                status: rustbgpd_rib::route::PathStatus::default(),
                 path_id: 0,
                 validation_state: RpkiValidation::NotFound,
                 aspa_state: rustbgpd_wire::AspaValidation::Unknown,

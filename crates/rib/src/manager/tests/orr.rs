@@ -2,6 +2,7 @@ use super::*;
 use crate::PeerId;
 use crate::test_support::peer_v4;
 
+mod next_hop;
 mod validation_ranking;
 
 /// Advance paused time by `ticks` backlog resync intervals and synchronize with
@@ -632,7 +633,7 @@ fn ibgp_route(prefix: Ipv4Prefix, peer: Ipv4Addr, next_hop: IpAddr) -> Route {
         origin_type: crate::route::RouteOrigin::Ibgp,
         peer_router_id: peer,
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
         validation_state: RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -2908,6 +2909,30 @@ async fn vpn_orr_rtc_filter_applies_to_vantage_winner() {
         !drain_final_vpn(&mut out_rx).contains_key(&key),
         "the gate must apply to the vantage winner's RTs, not the Loc-RIB best's"
     );
+
+    // The global best stays X throughout. Demoting only the closer Y now
+    // admits X at this client; restoring Y owes a withdrawal, not silence.
+    for down in [true, false] {
+        tx.send(RibUpdate::NextHopSnapshot {
+            down: Arc::new(down.then(orr_nh_y).into_iter().collect()),
+        })
+        .await
+        .unwrap();
+        let _ = query_vpn_routes(&tx).await;
+        let mut sent = Vec::new();
+        let mut withdrawn = Vec::new();
+        while let Ok(update) = out_rx.try_recv() {
+            sent.extend(update.vpn_announce.iter().map(|row| row.next_hop));
+            withdrawn.extend(update.vpn_withdraw.iter().cloned());
+        }
+        if down {
+            assert_eq!(sent, [orr_nh_x()]);
+            assert_eq!(withdrawn.len(), 0);
+        } else {
+            assert_eq!(withdrawn, std::slice::from_ref(&key));
+            assert_eq!(sent.len(), 0);
+        }
+    }
 
     // Interest in the WINNER's RT: the vantage best flows.
     send_rtc_interest(&tx, Ipv4Addr::new(10, 0, 0, 3), &[200]).await;

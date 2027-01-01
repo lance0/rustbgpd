@@ -1983,7 +1983,7 @@ fn advertised_stale_uses_source_consensus_not_outbound_rank() {
         .unwrap();
         let advertised = &page.routes[0];
         assert_eq!(advertised.path_id, 1);
-        (advertised.is_stale, advertised.is_llgr_stale)
+        (advertised.is_stale, advertised.status.is_llgr_stale())
     };
 
     // The selected route from another peer is not the advertised source.
@@ -2054,7 +2054,8 @@ fn advertised_stale_reads_only_the_group_members_page_and_stops_at_disagreement(
     let input = manager.ribs.get_mut(&source).unwrap();
     for id in 1..32 {
         path.path_id = id;
-        (path.is_stale, path.is_llgr_stale) = (true, true);
+        path.is_stale = true;
+        path.set_llgr_stale(true);
         input.insert(path.clone());
     }
     AdjRibIn::take_path_visits();

@@ -68,7 +68,10 @@ fn unrelated() -> Prefix {
 
 fn observe(manager: &RibManager) {
     let rows = manager.ribs.get(&peer_v4(SOURCE)).map_or([0; 3], |rib| {
-        let long_lived = rib.iter().filter(|route| route.is_llgr_stale).count();
+        let long_lived = rib
+            .iter()
+            .filter(|route| route.status.is_llgr_stale())
+            .count();
         let restarting = rib.gr_stale_family_len(FAMILY);
         [rib.len(), restarting, restarting + long_lived]
     });
@@ -221,7 +224,7 @@ async fn a_source_that_still_wins_is_promoted_in_pages() {
                 assert_eq!(total, [all, groups * all, all]);
                 assert!((0..count).all(|row| {
                     let winner = best(&end, row);
-                    winner.peer == peer_v4(SOURCE) && winner.is_llgr_stale
+                    winner.peer == peer_v4(SOURCE) && winner.status.is_llgr_stale()
                 }));
                 for (index, rx) in out.iter_mut().enumerate() {
                     let expected = if index % 2 == 0 { [all, 0] } else { [0, all] };
@@ -393,7 +396,7 @@ async fn a_small_table_is_promoted_beside_a_large_private_table() {
     assert_eq!(
         manager.ribs[&peer_v4(SOURCE)]
             .iter()
-            .filter(|route| route.is_llgr_stale)
+            .filter(|route| route.status.is_llgr_stale())
             .count(),
         8
     );
@@ -440,7 +443,7 @@ async fn the_restart_timer_promotes_in_pages_while_the_source_is_away() {
         assert_eq!(TURN.get().promoted(), 4096);
         drop(tx);
         let (end, peak, _) = driven.finish().await;
-        assert!((0..4096).all(|row| best(&end, row).is_llgr_stale));
+        assert!((0..4096).all(|row| best(&end, row).status.is_llgr_stale()));
         let deadline = (peer_v4(SOURCE), Afi::Ipv4, Safi::Unicast);
         assert!(end.llgr_stale_deadlines.contains_key(&deadline));
         if returned {
@@ -646,7 +649,7 @@ async fn a_read_of_the_family_waits_for_the_last_page() {
     assert!(found.unwrap().is_some());
     let listed = listed.unwrap();
     assert_eq!(listed.len(), 8192);
-    assert!(listed.iter().all(|route| route.is_llgr_stale));
+    assert!(listed.iter().all(|route| route.status.is_llgr_stale()));
     drop((tx, queries));
     driven.finish().await;
 }
@@ -823,7 +826,7 @@ async fn an_entry_that_selects_beside_a_hold_is_counted_once() {
     let mut promoted = held();
     promoted.handle_update(llgr_end(SOURCE));
     assert!(!promoted.paging_retention());
-    assert!((0..LARGE).all(|row| best(&promoted, row).is_llgr_stale));
+    assert!((0..LARGE).all(|row| best(&promoted, row).status.is_llgr_stale()));
     assert_paced_fallbacks(&promoted.metrics, &counted);
 
     for keep in [false, true] {
@@ -1352,7 +1355,7 @@ fn an_end_of_rib_page_ends_once_no_stale_route_is_owed() {
     assert!(
         manager.ribs[&source]
             .get(&long_lived, 0)
-            .is_some_and(|route| route.is_llgr_stale && !route.is_stale)
+            .is_some_and(|route| route.status.is_llgr_stale() && !route.is_stale)
     );
 }
 

@@ -157,7 +157,7 @@ fn received_vpn(key: &VpnRouteKey, peer: Ipv4Addr, local_pref: u32) -> VpnRibRou
         origin_type: RouteOrigin::Ibgp,
         peer_router_id: peer,
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
     }
 }

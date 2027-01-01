@@ -741,7 +741,11 @@ fn llgr_promotion_fences_only_that_source() {
     let (mut manager, a, b) = llgr_source();
     let after = fences_only(&mut manager, a, b, |manager| manager.sweep_gr_stale(a));
     assert_eq!(after.len(), 5);
-    assert!(after.iter().all(|r| r.is_llgr_stale && !r.is_stale));
+    assert!(
+        after
+            .iter()
+            .all(|r| r.status.is_llgr_stale() && !r.is_stale)
+    );
 }
 
 /// A live session of `peer` whose OPEN lists both families for graceful

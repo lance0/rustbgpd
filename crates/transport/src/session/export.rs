@@ -898,7 +898,7 @@ impl SessionExportProfile {
             Prefix::V6(_) => (Afi::Ipv6, Safi::Unicast),
         };
         self.attach_graceful_shutdown_if_enabled(&mut attrs);
-        let is_llgr_stale = route.is_llgr_stale || route.attributes.summary().llgr_stale;
+        let is_llgr_stale = route.status.is_llgr_stale() || route.attributes.summary().llgr_stale();
         self.apply_llgr_stale_export_form(&mut attrs, family, is_ebgp, is_llgr_stale);
         (attrs, missing_local_ipv4)
     }
@@ -964,7 +964,7 @@ impl SessionExportProfile {
         }
         self.apply_reflector_attributes(&mut attrs, origin_type, peer_router_id, is_ebgp);
         self.attach_graceful_shutdown_if_enabled(&mut attrs);
-        let is_llgr_stale = is_llgr_stale || attributes.summary().llgr_stale;
+        let is_llgr_stale = is_llgr_stale || attributes.summary().llgr_stale();
         self.apply_llgr_stale_export_form(&mut attrs, family, is_ebgp, is_llgr_stale);
         attrs
     }
@@ -1034,7 +1034,7 @@ impl SessionExportProfile {
             route.origin_type,
             route.peer_router_id,
             route.afi_safi(),
-            route.is_llgr_stale,
+            route.status.is_llgr_stale(),
         )
     }
 
@@ -1156,7 +1156,7 @@ impl SessionExportProfile {
         family: (Afi, Safi),
         is_llgr_stale: bool,
     ) -> Arc<Vec<PathAttribute>> {
-        let is_llgr_stale = is_llgr_stale || attributes.summary().llgr_stale;
+        let is_llgr_stale = is_llgr_stale || attributes.summary().llgr_stale();
         let key = MpAttrCacheKey {
             attrs_ptr: Arc::as_ptr(attributes) as usize,
             origin_type: Self::route_origin_key(origin_type),
@@ -1349,7 +1349,7 @@ impl SessionExportProfile {
             origin_type: Self::route_origin_key(route.origin_type),
             peer_router_id: route.peer_router_id,
             next_hop_override: next_hop_override.into(),
-            is_llgr_stale: route.is_llgr_stale || route.attributes.summary().llgr_stale,
+            is_llgr_stale: route.status.is_llgr_stale() || route.attributes.summary().llgr_stale(),
         }
     }
 
@@ -2301,7 +2301,7 @@ impl<'a> TypedProbe<'a> {
             (Vpn(a), Vpn(b)) => {
                 Arc::ptr_eq(&a.attributes, &b.attributes)
                     && a.origin_type == b.origin_type
-                    && a.is_llgr_stale == b.is_llgr_stale
+                    && a.status.is_llgr_stale() == b.status.is_llgr_stale()
                     && a.afi_safi() == b.afi_safi()
                     && a.next_hop.is_ipv4() == b.next_hop.is_ipv4()
                     && a.next_hop.is_unspecified() == b.next_hop.is_unspecified()
@@ -3462,7 +3462,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 7,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -3549,7 +3549,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -3808,7 +3808,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -3840,7 +3840,7 @@ mod tests {
                 origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
                 peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
                 is_stale: false,
-                is_llgr_stale: false,
+                status: rustbgpd_rib::route::PathStatus::default(),
                 path_id: 0,
                 validation_state: rustbgpd_wire::RpkiValidation::NotFound,
                 aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -4065,7 +4065,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -4123,7 +4123,7 @@ mod tests {
                 origin,
                 route.peer_router_id,
                 (Afi::L2Vpn, Safi::Evpn),
-                route.is_llgr_stale,
+                route.status.is_llgr_stale(),
             );
             for attrs in [classic, mp] {
                 let med = attrs.iter().find_map(|attr| match attr {
@@ -4971,7 +4971,7 @@ mod tests {
                 origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
                 peer_router_id: Ipv4Addr::new(192, 0, 2, 1),
                 is_stale: false,
-                is_llgr_stale: false,
+                status: rustbgpd_rib::route::PathStatus::default(),
                 path_id: 0,
             })
             .collect();

@@ -137,12 +137,14 @@ macro_rules! advertised_row {
                     let (stale, llgr_stale) = consensus(($paths).map(|path| {
                         (
                             path.is_stale,
-                            path.is_llgr_stale || path.attributes.summary().llgr_stale,
+                            path.is_llgr_stale() || path.attributes.summary().llgr_stale(),
                         )
                     }));
                     for rank in ranks {
                         rank.is_stale = stale.unwrap_or(rank.is_stale);
-                        rank.is_llgr_stale = llgr_stale.unwrap_or(rank.is_llgr_stale);
+                        if let Some(llgr) = llgr_stale {
+                            rank.set_llgr_stale(llgr);
+                        }
                     }
                 }
             }
@@ -161,12 +163,14 @@ impl AdvertisedRow for crate::route::Route {
             let (stale, llgr_stale) = consensus(rib.iter_prefix(&first.prefix).map(|path| {
                 (
                     path.is_stale,
-                    path.is_llgr_stale || path.attributes.summary().llgr_stale,
+                    path.status.is_llgr_stale() || path.attributes.summary().llgr_stale(),
                 )
             }));
             for row in ranks {
                 row.is_stale = stale.unwrap_or(row.is_stale);
-                row.is_llgr_stale = llgr_stale.unwrap_or(row.is_llgr_stale);
+                if let Some(llgr) = llgr_stale {
+                    row.set_llgr_stale(llgr);
+                }
                 if let Some(states) = manager.advertised_validation(peer, client_best, row) {
                     (row.validation_state, row.aspa_state) = states;
                 }
@@ -2606,7 +2610,7 @@ impl RibManager {
         weighted: bool,
         canceled: &mut impl FnMut() -> bool,
     ) -> Option<Vec<crate::route::FibInstallCandidate>> {
-        use crate::best_path::multipath_equal;
+        use crate::best_path::ranked_multipath_equal;
 
         if canceled() {
             debug!("FIB install-candidate query canceled before materialization");
@@ -2639,7 +2643,7 @@ impl RibManager {
                             );
                             return None;
                         }
-                        if multipath_equal(best, route, relax, ranking) {
+                        if ranked_multipath_equal(best, route, relax, ranking) {
                             siblings.push(route);
                         }
                     }
@@ -2665,7 +2669,7 @@ impl RibManager {
         observed_version: Option<RoutePageVersion>,
         canceled: &mut impl FnMut() -> bool,
     ) -> Option<Result<FibInstallCandidatesPage, DataplanePageError>> {
-        use crate::best_path::multipath_equal;
+        use crate::best_path::ranked_multipath_equal;
 
         if canceled() {
             return None;
@@ -2721,7 +2725,7 @@ impl RibManager {
                     if dataplane_visit(&mut sibling_visits, &mut *canceled) {
                         return None;
                     }
-                    if multipath_equal(best, route, relax, ranking) {
+                    if ranked_multipath_equal(best, route, relax, ranking) {
                         siblings.push(route);
                     }
                 }
@@ -2893,7 +2897,7 @@ impl RibManager {
             Result<ExactFibInstallCandidates, DataplaneExactQueryError>,
         >,
     ) {
-        use crate::best_path::multipath_equal;
+        use crate::best_path::ranked_multipath_equal;
         if reply.is_closed() || tokio::time::Instant::now() >= deadline {
             return;
         }
@@ -2956,7 +2960,7 @@ impl RibManager {
                     }) {
                         return;
                     }
-                    if multipath_equal(best, route, relax, ranking) {
+                    if ranked_multipath_equal(best, route, relax, ranking) {
                         siblings.push(route);
                     }
                 }
@@ -4917,8 +4921,8 @@ impl RibManager {
         reply: tokio::sync::oneshot::Sender<Option<ExplainBestPath>>,
     ) {
         use crate::best_path::{
-            BestPathReason, best_path_cmp, best_path_cmp_orr, best_path_cmp_orr_with_reason,
-            best_path_cmp_with_reason, best_path_reason_detail, orr_interior_cost_detail,
+            BestPathReason, orr_interior_cost_detail, ranked_cmp, ranked_cmp_orr,
+            ranked_cmp_orr_with_reason, ranked_cmp_with_reason, ranked_reason_detail,
         };
         use crate::manager::conditional_advertisement::ConditionalGate;
         use crate::manager::helpers::should_suppress_ibgp_inner;
@@ -4998,9 +5002,9 @@ impl RibManager {
         let ranking = self.loc_rib.validation_ranking();
         let compare = |a: &crate::route::Route, b: &crate::route::Route| {
             orr_ctx.map_or_else(
-                || best_path_cmp(a, b, ranking),
+                || ranked_cmp(a, b, ranking),
                 |(_, spf)| {
-                    best_path_cmp_orr(
+                    ranked_cmp_orr(
                         a,
                         b,
                         spf.cost_to(&self.orr.topology, a.next_hop),
@@ -5012,9 +5016,9 @@ impl RibManager {
         };
         let compare_with_reason = |a: &crate::route::Route, b: &crate::route::Route| {
             orr_ctx.map_or_else(
-                || best_path_cmp_with_reason(a, b, ranking),
+                || ranked_cmp_with_reason(a, b, ranking),
                 |(_, spf)| {
-                    best_path_cmp_orr_with_reason(
+                    ranked_cmp_orr_with_reason(
                         a,
                         b,
                         spf.cost_to(&self.orr.topology, a.next_hop),
@@ -5025,15 +5029,15 @@ impl RibManager {
             )
         };
         let reason_detail =
-            |reason: BestPathReason, a: &crate::route::Route, b: &crate::route::Route| {
-                if reason == BestPathReason::OrrInteriorCost {
+            |decision: (_, BestPathReason), a: &crate::route::Route, b: &crate::route::Route| {
+                if decision.1 == BestPathReason::OrrInteriorCost {
                     let (_, spf) = orr_ctx.expect("ORR reason requires a resolved vantage");
                     orr_interior_cost_detail(
                         spf.cost_to(&self.orr.topology, a.next_hop),
                         spf.cost_to(&self.orr.topology, b.next_hop),
                     )
                 } else {
-                    best_path_reason_detail(reason, a, b)
+                    ranked_reason_detail(decision, a, b)
                 }
             };
 
@@ -5330,10 +5334,11 @@ impl RibManager {
                     if !crate::srv6::unicast_eligible(&candidate) {
                         return srv6_ineligible_candidate(candidate, aspa_invalid_hop);
                     }
-                    let (ordering, reason) = compare_with_reason(&candidate, best_route);
-                    let vs_best_detail = reason_detail(reason, &candidate, best_route);
-                    let multipath =
-                        crate::best_path::multipath_eligibility(best_route, &candidate, ranking);
+                    let decision @ (ordering, reason) = compare_with_reason(&candidate, best_route);
+                    let vs_best_detail = reason_detail(decision, &candidate, best_route);
+                    let multipath = crate::best_path::ranked_multipath_eligibility(
+                        best_route, &candidate, ranking,
+                    );
                     let advertised_path_id = advertised_rank
                         .get(&(candidate.peer, candidate.path_id))
                         .copied()
@@ -5362,7 +5367,7 @@ impl RibManager {
         // The step that *won*: the comparison against the runner-up —
         // the closest competitor by best-path order — is the last
         // decision the winner had to survive. Re-derived on demand from
-        // the same explain-only ladder (`best_path_cmp_with_reason`);
+        // the same explain-only ladder (`ranked_cmp_with_reason`);
         // the hot-path comparator never records anything.
         let runner_up = candidates
             .iter()
@@ -5371,8 +5376,8 @@ impl RibManager {
             .min_by(|a, b| compare(a, b));
         let (best_reason, best_reason_detail) = match (&best, runner_up) {
             (Some(best_route), Some(runner_up)) => {
-                let (_, reason) = compare_with_reason(best_route, runner_up);
-                let detail = reason_detail(reason, best_route, runner_up);
+                let decision @ (_, reason) = compare_with_reason(best_route, runner_up);
+                let detail = reason_detail(decision, best_route, runner_up);
                 (Some(reason), detail)
             }
             // Single-path trivial winner or no best route at all.
@@ -5406,8 +5411,7 @@ impl RibManager {
         reply: tokio::sync::oneshot::Sender<Option<ExplainBestPath>>,
     ) {
         use crate::best_path::{
-            best_path_cmp, best_path_cmp_with_reason, best_path_reason_detail,
-            multipath_eligibility,
+            ranked_cmp, ranked_cmp_with_reason, ranked_multipath_eligibility, ranked_reason_detail,
         };
 
         let Some((prefix, best)) = self.loc_rib.longest_match(&query) else {
@@ -5437,12 +5441,12 @@ impl RibManager {
                 if !crate::srv6::unicast_eligible(&route) {
                     return srv6_ineligible_candidate(route, aspa_invalid_hop);
                 }
-                let (vs_best_ordering, vs_best_reason) =
-                    best_path_cmp_with_reason(&route, &best, ranking);
+                let decision @ (vs_best_ordering, vs_best_reason) =
+                    ranked_cmp_with_reason(&route, &best, ranking);
                 BestPathCandidate {
-                    vs_best_detail: best_path_reason_detail(vs_best_reason, &route, &best),
+                    vs_best_detail: ranked_reason_detail(decision, &route, &best),
                     aspa_invalid_hop,
-                    multipath: multipath_eligibility(&best, &route, ranking),
+                    multipath: ranked_multipath_eligibility(&best, &route, ranking),
                     route,
                     vs_best_reason,
                     vs_best_ordering,
@@ -5456,14 +5460,14 @@ impl RibManager {
                 candidate.vs_best_reason != crate::best_path::BestPathReason::Srv6SidInvalid
             })
             .map(|candidate| &candidate.route)
-            .min_by(|a, b| best_path_cmp(a, b, ranking))
+            .min_by(|a, b| ranked_cmp(a, b, ranking))
             .map_or_else(
                 || (None, String::new()),
                 |runner_up| {
-                    let (_, reason) = best_path_cmp_with_reason(&best, runner_up, ranking);
+                    let decision @ (_, reason) = ranked_cmp_with_reason(&best, runner_up, ranking);
                     (
                         Some(reason),
-                        best_path_reason_detail(reason, &best, runner_up),
+                        ranked_reason_detail(decision, &best, runner_up),
                     )
                 },
             );

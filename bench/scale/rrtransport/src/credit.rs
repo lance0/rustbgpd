@@ -368,7 +368,7 @@ fn unicast_route(index: usize, attrs: Arc<AttrSet>, source: Ipv4Addr) -> Route {
         origin_type: RouteOrigin::Ibgp,
         peer_router_id: source,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: RpkiValidation::NotFound,
         aspa_state: AspaValidation::Unknown,
@@ -461,7 +461,7 @@ fn vpn_route(
         origin_type: RouteOrigin::Ibgp,
         peer_router_id: SOURCE,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
     }
 }

@@ -86,7 +86,7 @@ fn routes(count: u32, shape: &str) -> Arc<Vec<Route>> {
             origin_type: RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -281,7 +281,7 @@ fn vpn_routes(count: u32, shape: &str) -> Arc<Vec<VpnRibRoute>> {
                 origin_type: base.origin_type,
                 peer_router_id: base.peer_router_id,
                 is_stale: false,
-                is_llgr_stale: false,
+                status: rustbgpd_rib::route::PathStatus::default(),
                 path_id: 0,
             }
         })

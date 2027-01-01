@@ -157,7 +157,7 @@ macro_rules! lines {
     ($routes:expr, flags) => {
         $routes.map(|route| {
             let attributes: Vec<_> = route.attributes.iter().collect();
-            let flags = [route.is_stale, route.is_llgr_stale];
+            let flags = [route.is_stale, route.is_llgr_stale()];
             format!("{:?} {} {flags:?} {attributes:?}", route.key(), route.peer)
         })
     };
@@ -563,9 +563,9 @@ macro_rules! differs {
             assert!(!old.gr_refreshed_by(&changed), "{}", stringify!($field));
         )+
         let mut long_lived = new.clone();
-        long_lived.is_llgr_stale = true;
+        long_lived.set_llgr_stale(true);
         assert!(!old.gr_refreshed_by(&long_lived), "long-lived stale");
-        old.is_llgr_stale = true;
+        old.set_llgr_stale(true);
         assert!(!old.gr_refreshed_by(&new), "was long-lived stale");
     }};
 }

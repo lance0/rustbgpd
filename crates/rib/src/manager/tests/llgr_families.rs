@@ -95,7 +95,7 @@ async fn vpn_llgr_gr_timer_promotes_to_llgr_stale() {
     assert_eq!(best[0].afi_safi(), (Afi::Ipv6, Safi::MplsVpn));
     assert_eq!(best[0].peer, peer_a, "both GR-stale: LOCAL_PREF tiebreak");
     assert!(best[0].is_stale);
-    assert!(!best[0].is_llgr_stale);
+    assert!(!best[0].status.is_llgr_stale());
 
     // Past A's GR timer only: A is promoted to LLGR-stale and now ranks
     // BELOW B's GR-stale route despite the higher LOCAL_PREF.
@@ -114,7 +114,7 @@ async fn vpn_llgr_gr_timer_promotes_to_llgr_stale() {
     assert_eq!(best.len(), 1);
     assert_eq!(best[0].peer, peer_a);
     assert!(!best[0].is_stale);
-    assert!(best[0].is_llgr_stale);
+    assert!(best[0].status.is_llgr_stale());
     assert!(
         best[0]
             .communities()
@@ -305,7 +305,7 @@ async fn vpn_llgr_timer_sweeps_llgr_stale_routes() {
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::task::yield_now().await;
     let promoted = query_vpn_routes(&tx).await;
-    assert!(promoted[0].is_llgr_stale);
+    assert!(promoted[0].status.is_llgr_stale());
 
     tokio::time::advance(Duration::from_secs(11)).await;
     tokio::task::yield_now().await;
@@ -455,7 +455,7 @@ async fn vpn_llgr_eor_clears_llgr_stale() {
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::task::yield_now().await;
     let promoted = query_vpn_routes(&tx).await;
-    assert!(promoted.iter().all(|r| r.is_llgr_stale));
+    assert!(promoted.iter().all(|r| r.status.is_llgr_stale()));
 
     // Only the two `kept` routes are re-advertised before End-of-RIB; the
     // tagged one still carries its peer-originated LLGR_STALE community.
@@ -486,7 +486,10 @@ async fn vpn_llgr_eor_clears_llgr_stale() {
         .iter()
         .find(|r| r.key() == kept_key)
         .expect("re-advertised VPN route survives EoR");
-    assert!(!plain.is_llgr_stale, "EoR must clear the LLGR-stale flag");
+    assert!(
+        !plain.status.is_llgr_stale(),
+        "EoR must clear the LLGR-stale flag"
+    );
     assert!(
         !plain
             .communities()
@@ -497,7 +500,7 @@ async fn vpn_llgr_eor_clears_llgr_stale() {
         .iter()
         .find(|r| r.key() == kept_tagged_key)
         .expect("re-advertised tagged VPN route survives EoR");
-    assert!(!tagged.is_llgr_stale);
+    assert!(!tagged.status.is_llgr_stale());
     assert!(
         tagged
             .communities()
@@ -955,7 +958,7 @@ async fn vpn_llgr_stale_reexport_carries_community() {
     // Sync point: promotion processed and distributed, then drain the
     // staged updates. The GR-entry restage may re-announce the still-plain
     // stale route first; the promotion restage must carry the community.
-    assert!(query_vpn_routes(&tx).await[0].is_llgr_stale);
+    assert!(query_vpn_routes(&tx).await[0].status.is_llgr_stale());
     let mut seen = false;
     while let Ok(update) = out_rx.try_recv() {
         if let Some(re) = update.vpn_announce.iter().find(|r| r.key() == key)
@@ -1158,7 +1161,7 @@ async fn llgr_families_split_promote_vs_purge_for_typed_families() {
 
     let vpn = query_vpn_routes(&tx).await;
     assert_eq!(vpn.len(), 1, "LLGR-covered VPN route must be retained");
-    assert!(vpn[0].is_llgr_stale);
+    assert!(vpn[0].status.is_llgr_stale());
     assert!(
         vpn[0]
             .communities()
@@ -1356,7 +1359,7 @@ async fn unicast_announce_and_promote_to_llgr(
 
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::task::yield_now().await;
-    assert!(query_best_routes(tx).await[0].is_llgr_stale);
+    assert!(query_best_routes(tx).await[0].status.is_llgr_stale());
 }
 
 /// RFC 9494 §4.3: an LLGR-stale route is withdrawn from (not announced
@@ -1552,7 +1555,7 @@ async fn fresh_routes_unaffected_by_peer_llgr_capability() {
         let update = fixture_delivery(out_rx.recv()).await.unwrap();
         assert_eq!(update.announce.len(), 1);
         assert_eq!(update.announce[0].prefix, Prefix::V4(prefix));
-        assert!(!update.announce[0].is_llgr_stale);
+        assert!(!update.announce[0].status.is_llgr_stale());
         assert!(
             !update.announce[0]
                 .communities()
@@ -1601,7 +1604,7 @@ async fn vpn_llgr_stale_suppressed_toward_ebgp_peer_without_llgr() {
     assert!(query_vpn_routes(&tx).await[0].is_stale);
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::task::yield_now().await;
-    assert!(query_vpn_routes(&tx).await[0].is_llgr_stale);
+    assert!(query_vpn_routes(&tx).await[0].status.is_llgr_stale());
 
     let mut withdrawn = false;
     while let Ok(update) = out_rx.try_recv() {
@@ -1674,7 +1677,7 @@ async fn vpn_llgr_stale_unchanged_toward_llgr_capable_ebgp_peer() {
     assert!(query_vpn_routes(&tx).await[0].is_stale);
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::task::yield_now().await;
-    assert!(query_vpn_routes(&tx).await[0].is_llgr_stale);
+    assert!(query_vpn_routes(&tx).await[0].status.is_llgr_stale());
 
     let mut reannounced = false;
     while let Ok(update) = out_rx.try_recv() {
@@ -1942,7 +1945,7 @@ async fn unicast_llgr_no_llgr_community_drops_route_on_promotion() {
         "the NO_LLGR route must be dropped on GR timer expiry"
     );
     assert_eq!(retained[0].prefix, Prefix::V4(kept));
-    assert!(retained[0].is_llgr_stale);
+    assert!(retained[0].status.is_llgr_stale());
 
     drop(tx);
     handle.await.unwrap();
@@ -2150,7 +2153,7 @@ async fn export_policy_cannot_strip_llgr_stale_from_received_tagged_route_unicas
     let v6_prefix = Prefix::V6(v6_prefix);
     for route in [&mut v4_route, &mut v6_route] {
         // Received already tagged from an upstream helper: local flag is false.
-        assert!(!route.is_llgr_stale);
+        assert!(!route.status.is_llgr_stale());
         AttrSet::edit(&mut route.attributes, |attrs| {
             attrs.push(PathAttribute::Communities(vec![
                 rustbgpd_wire::COMMUNITY_LLGR_STALE,
@@ -2176,7 +2179,7 @@ async fn export_policy_cannot_strip_llgr_stale_from_received_tagged_route_unicas
     assert_eq!(update.announce.len(), 2);
     for staged in update.announce.iter() {
         assert!(
-            staged.is_llgr_stale,
+            staged.status.is_llgr_stale(),
             "staged {:?} must preserve pre-policy LLGR staleness after policy strips 65535:6",
             staged.prefix
         );
@@ -2259,7 +2262,7 @@ async fn fresh_to_stale_transition_reannounces_when_export_policy_strips_llgr_st
     .unwrap();
     let first = fixture_delivery(out_rx.recv()).await.unwrap();
     assert_eq!(first.announce.len(), 1);
-    assert!(!first.announce[0].is_llgr_stale);
+    assert!(!first.announce[0].status.is_llgr_stale());
 
     // Same route now arrives carrying LLGR_STALE; export policy removes 65535:6,
     // leaving post-policy attributes identical to `fresh`. It MUST still re-announce.
@@ -2288,7 +2291,7 @@ async fn fresh_to_stale_transition_reannounces_when_export_policy_strips_llgr_st
         .expect("fresh -> stale must re-announce even when policy strips LLGR_STALE")
         .unwrap();
     assert_eq!(second.announce.len(), 1);
-    assert!(second.announce[0].is_llgr_stale);
+    assert!(second.announce[0].status.is_llgr_stale());
 
     drop(tx);
     handle.await.unwrap();
@@ -2414,7 +2417,7 @@ async fn vpn_export_policy_cannot_strip_llgr_stale_and_reannounces_fresh_to_stal
         origin_type: crate::RouteOrigin::Ibgp,
         peer_router_id: Ipv4Addr::new(10, 0, 0, 1),
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
     };
     tx.send(RibUpdate::VpnRoutesReceived {
@@ -2427,7 +2430,7 @@ async fn vpn_export_policy_cannot_strip_llgr_stale_and_reannounces_fresh_to_stal
     .unwrap();
     let first_vpn = fixture_delivery(out_rx.recv()).await.unwrap();
     assert_eq!(first_vpn.vpn_announce.len(), 1);
-    assert!(!first_vpn.vpn_announce[0].is_llgr_stale);
+    assert!(!first_vpn.vpn_announce[0].status.is_llgr_stale());
 
     let mut vpn_stale = vpn_fresh;
     AttrSet::edit(&mut vpn_stale.attributes, |attrs| {
@@ -2448,7 +2451,7 @@ async fn vpn_export_policy_cannot_strip_llgr_stale_and_reannounces_fresh_to_stal
         .expect("VPNv4 fresh -> stale must re-announce when policy strips LLGR_STALE")
         .unwrap();
     assert_eq!(second_vpn.vpn_announce.len(), 1);
-    assert!(second_vpn.vpn_announce[0].is_llgr_stale);
+    assert!(second_vpn.vpn_announce[0].status.is_llgr_stale());
 
     drop(tx);
     handle.await.unwrap();
@@ -2587,7 +2590,7 @@ async fn stripped_llgr_stale_reannounces_both_transitions_in_every_family() {
                 })
                 .unwrap();
             let update = delivered(update);
-            let staged: Vec<bool> = (update.vpn_announce.iter().map(|r| r.is_llgr_stale))
+            let staged: Vec<bool> = (update.vpn_announce.iter().map(|r| r.status.is_llgr_stale()))
                 .chain(update.labeled_announce.iter().map(|r| r.is_llgr_stale))
                 .chain(update.flowspec_announce.iter().map(|r| r.is_llgr_stale))
                 .chain(update.bgpls_announce.iter().map(|r| r.is_llgr_stale))

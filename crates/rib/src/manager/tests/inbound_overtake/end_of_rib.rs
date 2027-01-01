@@ -89,7 +89,7 @@ async fn stale_sweep_blocks_a_competing_update_but_not_an_independent_one() {
             manager.handle_update(registering_peer_up(peer, 1));
             let key = Prefix::V4(prefix(10));
             let old = manager.ribs[&peer].iter_prefix(&key).next().unwrap();
-            assert_eq!((old.is_stale, old.is_llgr_stale), (!llgr, llgr));
+            assert_eq!((old.is_stale, old.status.is_llgr_stale()), (!llgr, llgr));
             let index = if overlaps { 10 } else { 11 };
             let queue = vec![marker(from, 1, V4), rows(OTHER, index, 1)];
             let (manager, order) = Box::pin(run(tx, manager, &log, queue)).await;

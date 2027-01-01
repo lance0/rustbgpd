@@ -3406,7 +3406,7 @@ pub(crate) fn route_to_proto(route: &Route, best: bool) -> proto::Route {
         // route entries (LAN-347: unicast was the only family that
         // dropped them on conversion).
         stale: route.is_stale,
-        llgr_stale: route.is_llgr_stale,
+        llgr_stale: route.status.is_llgr_stale(),
         // Distinguishes "explicit LOCAL_PREF attribute" from "no
         // attribute" — required for the M35 interop test to assert
         // that the RFC 8326 implicit demotion actually fired on a
@@ -5043,7 +5043,7 @@ pub(crate) fn vpn_route_to_proto(route: &VpnRibRoute) -> proto::VpnRouteEntry {
         communities,
         extended_communities,
         stale: route.is_stale,
-        llgr_stale: route.is_llgr_stale,
+        llgr_stale: route.status.is_llgr_stale(),
         path_id: route.path_id,
         prefix_sid: prefix_sid_to_proto(
             &route.attributes,
@@ -6323,7 +6323,7 @@ mod tests {
             origin_type: common.3,
             peer_router_id: common.4,
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
         };
         let labeled = LabeledRibRoute {
@@ -8224,7 +8224,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
             is_stale: true,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
         };
 
@@ -8311,7 +8311,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
         };
         assert_extcomm_round_trip(&vpn_route_to_proto(&vpn).extended_communities);
@@ -8415,7 +8415,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::UNSPECIFIED,
             is_stale: true,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -8430,13 +8430,13 @@ mod tests {
         assert!(entry.stale);
         assert!(!entry.llgr_stale);
 
-        route.is_llgr_stale = true;
+        route.status.set_llgr_stale(true);
         let entry = route_to_proto(&route, false);
         assert!(entry.stale);
         assert!(entry.llgr_stale);
 
         route.is_stale = false;
-        route.is_llgr_stale = false;
+        route.status.set_llgr_stale(false);
         let entry = route_to_proto(&route, false);
         assert!(!entry.stale);
         assert!(!entry.llgr_stale);
@@ -10197,7 +10197,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::UNSPECIFIED,
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -10215,7 +10215,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::UNSPECIFIED,
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -12371,7 +12371,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::UNSPECIFIED,
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -12491,7 +12491,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::UNSPECIFIED,
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -12540,7 +12540,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::UNSPECIFIED,
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -12632,7 +12632,7 @@ mod tests {
             origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::UNSPECIFIED,
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,

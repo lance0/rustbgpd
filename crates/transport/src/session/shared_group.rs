@@ -684,7 +684,7 @@ pub(super) fn encode_shared_vpn_slice(
                     route.origin_type,
                     route.peer_router_id,
                     family,
-                    route.is_llgr_stale,
+                    route.status.is_llgr_stale(),
                 )
             })
             .ok()?;

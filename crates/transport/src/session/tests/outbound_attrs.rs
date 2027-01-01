@@ -57,7 +57,7 @@ fn route_server_client_ebgp_does_not_synthesize_as_path() {
         origin_type: rustbgpd_rib::RouteOrigin::Local,
         peer_router_id: Ipv4Addr::UNSPECIFIED,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -733,7 +733,7 @@ fn route_server_client_exports_graceful_shutdown_and_llgr_communities() {
         let mut session = make_test_session(65001, 65002);
         session.config.route_server_client = true;
         session.advertise_graceful_shutdown = true;
-        route.is_llgr_stale = true;
+        route.status.set_llgr_stale(true);
         AttrSet::edit(&mut route.attributes, |attrs| {
             attrs.push(PathAttribute::Communities(vec![ordinary]));
         });
@@ -841,7 +841,7 @@ fn ibgp_default_local_pref_when_missing() {
         origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
         peer_router_id: Ipv4Addr::UNSPECIFIED,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -872,7 +872,7 @@ fn rr_does_not_add_originator_or_cluster_for_local_route() {
         origin_type: rustbgpd_rib::RouteOrigin::Local,
         peer_router_id: Ipv4Addr::UNSPECIFIED,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -920,7 +920,7 @@ fn rr_adds_originator_and_cluster_for_ibgp_route() {
         origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
         peer_router_id: source_id,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -1421,7 +1421,7 @@ fn make_ibgp_llgr_route(prefix: Prefix, next_hop: IpAddr, is_llgr_stale: bool) -
         origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
         peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
         is_stale: false,
-        is_llgr_stale,
+        status: (is_llgr_stale).into(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -1555,7 +1555,7 @@ fn llgr_stale_flag_mp_ipv6_unicast_and_vpn_for_non_llgr_ibgp() {
         origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
         peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
         is_stale: false,
-        is_llgr_stale: true,
+        status: (true).into(),
         path_id: 0,
     };
     let vpn_attrs = session.prepare_outbound_attributes_vpn(&vpn_route, false);
@@ -1675,7 +1675,7 @@ fn prepared_attr_cache_separates_fresh_and_stale_routes_with_equal_post_policy_a
     fresh.attributes = Arc::clone(&shared_attrs);
     let mut stale = fresh.clone();
     stale.prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 128), 25));
-    stale.is_llgr_stale = true;
+    stale.status.set_llgr_stale(true);
 
     let mut cache = export::PreparedAttrCache::default();
     let fresh_attrs = profile
@@ -1795,14 +1795,14 @@ async fn shared_and_private_encoders_send_the_llgr_form_for_stripped_stale_route
             let fresh = make_ibgp_llgr_route(prefix(1), "10.0.0.2".parse().unwrap(), false);
             let mut stale = fresh.clone();
             stale.prefix = prefix(2);
-            stale.is_llgr_stale = true;
+            stale.status.set_llgr_stale(true);
             update.announce = vec![fresh, stale].into();
             update.next_hop_override = vec![None, None].into();
         } else if family == vpn {
             let fresh = make_vpn_rib_route(101);
             let mut stale = fresh.clone();
             stale.nlri.route_distinguisher = RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, 2]);
-            stale.is_llgr_stale = true;
+            stale.status.set_llgr_stale(true);
             update.vpn_announce = vec![fresh, stale].into();
         } else if family == evpn {
             let fresh = make_smet_route(2);

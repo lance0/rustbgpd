@@ -207,11 +207,15 @@ impl Watch {
         self.allowance6 = self.allowance6.min(least);
     }
 
-    fn set_limit6(&mut self, unread: usize, limit: u8, held: &Table) {
-        self.limits6.push_back((unread, most(limit)));
+    /// `unread` as for [`new_limit_from`].
+    fn set_limit6(&mut self, unread: [usize; 2], limit: u8, held: &Table) {
+        let limit = most(limit);
+        let old = self.limits6.back().map_or(limit, |last| last.1);
+        self.limits6
+            .push_back((new_limit_from(old, limit, unread), limit));
         start(&mut self.limits6);
         if self.limits6.len() == 1 {
-            self.allowance6 = most(limit).max(prefixes(held, Fam::V6).len());
+            self.allowance6 = limit.max(prefixes(held, Fam::V6).len());
         }
     }
 
@@ -507,7 +511,7 @@ impl Harness {
         let limit6 = self.limits6[client];
         let bits = setup.filters[client];
         let watch = &mut self.sessions[client].as_mut().unwrap().watch;
-        watch.set_limit6(0, limit6, &Table::new());
+        watch.set_limit6([0; 2], limit6, &Table::new());
         for (family, lists) in watch.lists.iter_mut().enumerate() {
             lists.push_back((0, Filter::default()));
             watch.closed[family] = bits & (1 << family) != 0;
@@ -612,9 +616,10 @@ impl Harness {
                     return Ok(());
                 }
                 let previous = std::mem::replace(&mut self.limits6[client], limit);
+                let before = self.sessions[client].as_ref().unwrap().rx.len();
                 if self.install_limits(None).await? {
                     let session = self.sessions[client].as_mut().unwrap();
-                    let unread = session.rx.len();
+                    let unread = [before, session.rx.len()];
                     session.watch.set_limit6(unread, limit, &session.held);
                 } else {
                     self.limits6[client] = previous;
@@ -994,7 +999,7 @@ fn announce(keys: &[u8]) -> OutboundRouteUpdate {
 
 fn watched_session() -> Link {
     let mut watch = Watch::default();
-    watch.set_limit6(0, 0, &Table::new());
+    watch.set_limit6([0; 2], 0, &Table::new());
     for lists in &mut watch.lists {
         lists.push_back((0, Filter::default()));
     }
@@ -1037,11 +1042,54 @@ fn a_new_prefix_above_a_lowered_limit_is_found() {
     for (gone, allowed) in [(1, false), (2, true)] {
         let mut client = watched_session();
         client.apply(&announce(&[0, 1, 2, 3])).unwrap();
-        client.watch.set_limit6(0, 3, &client.held);
+        client.watch.set_limit6([0; 2], 3, &client.held);
         let mut update = announce(&[4]);
         update.withdraw = (0..gone).map(|index| (v6(index), 0)).collect();
         let read = client.apply(&update);
         assert_eq!(read.is_ok(), allowed, "{gone} {read:?}");
+    }
+}
+
+#[test]
+fn a_page_beside_a_new_limit_may_use_the_larger_one() {
+    // Two envelopes of these sizes. The first was unread ahead of the
+    // request, both were unread behind its answer.
+    for (old, new, sizes, allowed) in [
+        (1, 3, [1, 2], true),
+        (1, 3, [2, 0], false),
+        (1, 3, [1, 3], false),
+        (3, 1, [1, 2], true),
+        (3, 1, [1, 3], false),
+    ] {
+        for six in [false, true] {
+            let mut client = watched_session();
+            let set = |client: &mut Link, unread, limit| {
+                if six {
+                    client.watch.set_limit6(unread, limit, &client.held);
+                } else {
+                    client.set_limit(unread, limit);
+                }
+            };
+            set(&mut client, [0; 2], old);
+            set(&mut client, [1, 2], new);
+            let mut next = 0..;
+            let read = sizes.into_iter().try_for_each(|size| {
+                let keys: Vec<u8> = next.by_ref().take(size).collect();
+                let mut update = announce(&keys);
+                if !six {
+                    let rows = Arc::make_mut(&mut update.announce);
+                    for (row, &index) in rows.iter_mut().zip(&keys) {
+                        row.prefix = Prefix::V4(v4(index));
+                    }
+                }
+                client.apply(&update)
+            });
+            assert_eq!(
+                read.is_ok(),
+                allowed,
+                "{old} to {new}, {sizes:?}, IPv6 {six}: {read:?}"
+            );
+        }
     }
 }
 

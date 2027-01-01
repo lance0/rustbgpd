@@ -1734,7 +1734,7 @@ fn graceful_session_with_one_route(peer: PeerId, addr: IpAddr) -> [RibUpdate; 4]
         origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
         peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,

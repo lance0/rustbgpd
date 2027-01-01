@@ -495,7 +495,7 @@ async fn gr_and_llgr_expiry_wait_for_the_ended_writers_pages() {
             manager.offer_paced_service();
             assert!(manager.stale_expiry.is_none());
             let retained = manager.loc_rib.get(&key).unwrap();
-            assert_eq!(retained.is_llgr_stale, llgr);
+            assert_eq!(retained.status.is_llgr_stale(), llgr);
             manager.poll_source_departure_turn();
         }
         let (reply, count) = oneshot::channel();

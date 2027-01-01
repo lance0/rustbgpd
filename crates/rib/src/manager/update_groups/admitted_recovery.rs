@@ -7213,7 +7213,7 @@ mod tests {
             origin_type: crate::route::RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::LOCALHOST,
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
         }
     }
 

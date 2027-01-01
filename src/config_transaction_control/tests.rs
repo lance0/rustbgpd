@@ -16517,7 +16517,7 @@ async fn first_gate_harness() -> (
                 origin_type: rustbgpd_rib::RouteOrigin::Local,
                 peer_router_id: Ipv4Addr::UNSPECIFIED,
                 is_stale: false,
-                is_llgr_stale: false,
+                status: rustbgpd_rib::route::PathStatus::default(),
                 path_id: 0,
                 validation_state: rustbgpd_wire::RpkiValidation::NotFound,
                 aspa_state: AspaValidation::Unknown,

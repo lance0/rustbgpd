@@ -318,6 +318,7 @@ HARNESS_SHARED_WITHDRAW_EMPTY = "            && update.shared_withdraw.is_empty(
 HARNESS_DRAINED_WITHDRAWALS = "update.unicast_withdrawals().count()"
 CONTROL_DRAINED_WITHDRAWALS = "update.withdraw.len()"
 SUPERSEDES_FIELD = "        supersedes: Option<"
+HARNESS_PATH_STATUS = "status: rustbgpd_rib::route::PathStatus::default(),"
 HARNESS_SUPERSEDES = re.compile(r"^[ \t]*supersedes: None,\n", re.M)
 ADD_PATH_SEND_MAX_FIELD = "        add_path_send_max: u32,\n"
 HARNESS_ADD_PATH_FAMILIES = re.compile(
@@ -415,7 +416,8 @@ def derive_control_api(tree: Path) -> None:
     `supersedes: None`: `None` is the collision handling, the only one such a
     control has. A control whose `PeerUp` still carries the scalar
     `add_path_send_max` field gets `add_path_send_max: 0`: the harness
-    negotiates no Add-Path families there.
+    negotiates no Add-Path families there. A control whose routes predate
+    `PathStatus` gets `is_llgr_stale: false`, the same default state.
     """
     update = (tree / "crates/rib/src/update.rs").read_text(encoding="utf-8")
     require(update.count(REEVALUATE_VARIANT) == 1, "unexpected export re-evaluation request")
@@ -462,6 +464,12 @@ def derive_control_api(tree: Path) -> None:
                 source,
             )
         text, main = add_scalar_limit(text), add_scalar_limit(main)
+    route = tree / "crates/rib/src/route.rs"
+    if not route.is_file() or "pub struct PathStatus" not in route.read_text(encoding="utf-8"):
+        text, main = (source.replace(HARNESS_PATH_STATUS, "is_llgr_stale: false,")
+                      for source in (text, main))
+        require("PathStatus" not in text + main,
+                "a historical control cannot set a path status")
     changes = [(harness, text), (entrypoint, main)]
     lib = (tree / "crates/rib/src/lib.rs").read_text(encoding="utf-8")
     if not exports_peer_id(lib):
