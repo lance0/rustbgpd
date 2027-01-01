@@ -17548,49 +17548,64 @@ async fn a_confirmed_rollback_without_changes_leaves_nothing_pending() {
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &current_toml);
 }
 
-#[tokio::test]
-async fn an_abort_stays_pending_until_the_journal_removal_is_durable() {
-    let harness = external_fib_harness(60, None).await;
-    let files = harness
-        .controller
-        .state
-        .lock()
-        .await
-        .pending
-        .as_ref()
-        .unwrap()
-        .v3_files
-        .clone()
-        .unwrap();
-    files.fail_locator_directory_sync_once_for_test();
-    let err = harness
-        .controller
-        .clone()
-        .abort(proto::AbortConfigTransactionRequest {
-            confirm_id: "external-fib".to_string(),
-        })
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            &err,
-            ConfigTransactionApplyError::RecoveryRequired {
-                reason: RuntimeConfigFenceReason::PublicationAmbiguous,
-                message,
-            } if message.contains("remains nonterminal because durable v3 locator removal failed")
-        ),
-        "{err:?}"
-    );
-    assert_eq!(*harness.fib_state.lock().await, vec![table("edge", 1000)]);
-    let state = harness.controller.state.lock().await;
-    let pending = state
-        .pending
-        .as_ref()
-        .expect("pending must remain after failed locator removal");
-    assert_eq!(pending.confirm_id, "external-fib");
-    assert_eq!(pending.rollback_failed, None);
-    drop(state);
-    harness.ack_task.abort();
+#[tokio::test(start_paused = true)]
+async fn undo_stays_fenced_until_the_journal_removal_is_durable() {
+    use proto::ConfigTransactionConfirmationStatus::{AbortFailed, AutoRevertFailed};
+    for expected in [AbortFailed, AutoRevertFailed] {
+        let harness = external_fib_harness(60, None).await;
+        let controller = &harness.controller;
+        let id = "external-fib";
+        {
+            let mut state = controller.state.lock().await;
+            let pending = state.pending.as_mut().unwrap();
+            pending
+                .v3_files
+                .as_ref()
+                .unwrap()
+                .fail_locator_directory_sync_once_for_test();
+            if expected == AutoRevertFailed {
+                pending.deadline = tokio::time::Instant::now();
+            }
+        }
+        let err = if expected == AbortFailed {
+            controller
+                .clone()
+                .abort(proto::AbortConfigTransactionRequest {
+                    confirm_id: id.to_string(),
+                })
+                .await
+                .unwrap_err()
+        } else {
+            let wait = auto_revert_wait(controller, id).await;
+            controller.clone().auto_revert(wait).await.unwrap_err()
+        };
+        assert!(
+            matches!(
+                &err,
+                ConfigTransactionApplyError::RecoveryRequired {
+                    reason: RuntimeConfigFenceReason::PublicationAmbiguous,
+                    message,
+                } if message.contains("remains nonterminal because durable v3 locator removal failed")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(*harness.fib_state.lock().await, vec![table("edge", 1000)]);
+        let status = controller.status().await.unwrap();
+        let confirmation = status.confirmation.unwrap();
+        assert_eq!(confirmation.confirm_id, id);
+        assert_eq!(confirmation.status, expected as i32);
+        assert!(
+            status.human_text.contains("recovery is required"),
+            "{}",
+            status.human_text
+        );
+        assert_eq!(confirmation.human_text, status.human_text.trim_end());
+        controller
+            .reject_if_pending("edit")
+            .await
+            .expect_err("pending must survive failed locator removal");
+        harness.ack_task.abort();
+    }
 }
 
 /// The peer manager took the command, so the neighbor may have changed even

@@ -10,8 +10,9 @@
   screens drop whole columns and wrap the footer. Scroll long help with
   arrows, `j`/`k` or Page Up/Down. Neighbors sort by address value.
   `TERM=dumb` disables color.
-- After a failed abort or automatic revert, `rbgp config` offers abort and
-  confirm instead of rollback. A confirmation ID without a state warns of
+- After a failed abort or automatic revert, `rbgp config` history previews
+  show the daemon's advice instead of offering another rollback.
+  A confirmation ID without a state warns of
   an unknown outcome: restart the daemon. Text `config status` prints
   pending commands on stderr.
 - Fish completes nested options. `rbgp neighbor --wide` aligns double-width

@@ -176,12 +176,14 @@ async fn history_preview_prints_redacted_plan_and_exits_zero_one_or_three() {
                 assert_eq!(output.status.code(), Some(1), "{output:?}");
                 let stdout = String::from_utf8(output.stdout).unwrap();
                 assert!(!stdout.contains("config rollback"), "{stdout}");
+                // A failed undo leaves neither action valid, only the status to read.
+                let pending = state == proto::ConfigTransactionConfirmationStatus::Pending;
                 for verb in ["confirm", "abort"] {
-                    assert!(
-                        stdout.contains(&format!("rbgp -s {} config {verb} deploy-1", server.addr)),
-                        "{stdout}"
-                    );
+                    let command = format!("rbgp -s {} config {verb} deploy-1", server.addr);
+                    assert_eq!(stdout.contains(&command), pending, "{stdout}");
                 }
+                let status = format!("rbgp -s {} config status", server.addr);
+                assert_eq!(stdout.contains(&status), !pending, "{stdout}");
             }
             // Pending without a deadline is still applying. Neither action is valid yet.
             *server.state.config_status_confirmation.lock().await =

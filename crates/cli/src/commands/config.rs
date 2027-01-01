@@ -780,9 +780,16 @@ fn confirm_window_footer(
             format_unix_utc_or_seconds(confirmation.deadline_unix_seconds)
         )),
         ConfigTransactionConfirmationStatus::AbortFailed
-        | ConfigTransactionConfirmationStatus::AutoRevertFailed => Some(format!(
-            "its rollback failed and the change is still active: retry rbgp{options} config abort {id} (keep the change: rbgp{options} config confirm {id})"
-        )),
+        | ConfigTransactionConfirmationStatus::AutoRevertFailed => {
+            // Only the daemon knows whether another mutation is safe. Keep a
+            // footer even without advice so history never offers rollback.
+            let advice = confirmation.human_text.trim();
+            Some(if advice.is_empty() {
+                format!("rollback failed; check rbgp{options} config status")
+            } else {
+                advice.to_owned()
+            })
+        }
         // An ID without a state: the daemon cannot tell which config runs.
         ConfigTransactionConfirmationStatus::None => Some(
             "its outcome is unknown: restart rustbgpd to return to the config before it".to_owned(),
@@ -866,7 +873,9 @@ pub async fn status(
         output::print_text(&resp.human_text)?;
         print_confirmation(resp.confirmation.as_ref(), "")?;
     }
-    if let Some(footer) = confirm_window_footer(resp.confirmation.as_ref(), connection_options) {
+    if let Some(footer) = confirm_window_footer(resp.confirmation.as_ref(), connection_options)
+        && footer != resp.human_text.trim()
+    {
         crate::output::print_next_step(json, &footer);
     }
     Ok(())
@@ -3631,19 +3640,27 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         assert!(confirm_window_footer(Some(&confirmed), "").is_none());
         assert!(confirm_window_footer(None, "").is_none());
 
-        // A failed rollback leaves the change active and other changes refused.
+        // History must not offer another rollback or contradict recovery advice.
         for status in [
             ConfigTransactionConfirmationStatus::AbortFailed,
             ConfigTransactionConfirmationStatus::AutoRevertFailed,
         ] {
             let mut failed = pending.clone();
             failed.status = status as i32;
-            let footer = confirm_window_footer(Some(&failed), "").unwrap();
-            assert!(
-                footer.contains("retry rbgp config abort deploy-1"),
-                "{footer}"
+            assert_eq!(
+                confirm_window_footer(Some(&failed), " -s addr").as_deref(),
+                Some("rollback failed; check rbgp -s addr config status")
             );
-            assert!(footer.contains("rbgp config confirm deploy-1"), "{footer}");
+            for advice in [
+                "Recovery is required. Config mutations are fenced.",
+                "The transaction is still pending: retry abort, confirm, or restart.",
+            ] {
+                failed.human_text = advice.to_owned();
+                assert_eq!(
+                    confirm_window_footer(Some(&failed), "").as_deref(),
+                    Some(advice)
+                );
+            }
         }
 
         // The daemon reports an ambiguous outcome as "none" with an ID.
