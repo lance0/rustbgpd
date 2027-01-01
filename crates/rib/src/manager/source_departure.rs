@@ -839,19 +839,24 @@ impl RibManager {
             progress: 0,
         });
         work.hold_later_families();
+        self.check_departure_head(&mut work, pages);
+        self.source_departure = Some(work);
+    }
+
+    fn check_departure_head(&mut self, work: &mut SourceDeparture, pages: usize) {
         // A queued head that cannot commute, such as the next PeerDown, waits
         // for the whole departure. Fence it now so the first page runs quiet.
         self.parked.peek(&mut self.rx);
         if let Some((update, shape)) = self.parked.classified_head() {
             let parked_head = self.parked.head_seq();
-            let input = self.ribs.get(&source);
+            let input = self.ribs.get(&work.source);
             work.primary = match work.classify(input, operation(update), shape, 0) {
                 PrimaryHead::Fenced => PrimaryTurn::Fenced,
                 PrimaryHead::Independent(next) | PrimaryHead::CheckFrom(next) => {
                     PrimaryTurn::with_head(pages, parked_head, next)
                 }
             };
-        } else if work.unicast.iter().zip(exporters).any(|(keys, kind)| {
+        } else if work.unicast.iter().zip(work.exporters).any(|(keys, kind)| {
             kind == Exporters::MixedPlain && !keys.is_empty() && keys.len() <= WIDE_KEYS_PER_PAGE
         }) {
             // With no inspected head, one mixed page can consume several
@@ -861,7 +866,6 @@ impl RibManager {
                 offset: 0,
             };
         }
-        self.source_departure = Some(work);
     }
 
     /// Nothing admissible waits behind the departure. A fenced FIFO head
