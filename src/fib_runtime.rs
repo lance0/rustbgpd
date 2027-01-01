@@ -261,7 +261,7 @@ impl FibRuntimeHandle {
 
 pub(crate) struct Startup {
     config: FibRuntimeConfig,
-    owned: FibOwnedState,
+    owned: Option<FibOwnedState>,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
 }
 
@@ -271,9 +271,26 @@ pub(crate) fn prepare(
     config: FibRuntimeConfig,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
 ) -> Startup {
-    let owned = load_owned_state(&config);
+    // Before the first acknowledged mutation both bits are already clear
+    // on a dual-family installer. Its worker loads before taking commands.
+    let owned = (!forwarding_state
+        .as_ref()
+        .is_some_and(|s| s.covers_both_unicast_families()))
+    .then(|| load_recovery(&config, forwarding_state.as_deref()));
+    Startup {
+        config,
+        owned,
+        forwarding_state,
+    }
+}
+
+fn load_recovery(
+    config: &FibRuntimeConfig,
+    forwarding_state: Option<&crate::forwarding_state::ForwardingState>,
+) -> FibOwnedState {
+    let owned = load_owned_state(config);
     if !owned.transition_tables.is_empty()
-        && let Some(state) = &forwarding_state
+        && let Some(state) = forwarding_state
     {
         // The reader admits only matching tables and transition withdrawals.
         // Shared signatures can appear in both generations, so test the key.
@@ -296,11 +313,7 @@ pub(crate) fn prepare(
         }
         state.record_fib_recovery(withdrawing);
     }
-    Startup {
-        config,
-        owned,
-        forwarding_state,
-    }
+    owned
 }
 
 /// Spawn the Linux-backed general FIB reconciler. Returns `None`
@@ -352,12 +365,15 @@ where
 {
     let Startup {
         config,
-        owned,
+        mut owned,
         forwarding_state,
     } = startup;
     let recovery_only = !config.enabled();
-    if recovery_only && owned.routes.is_empty() && owned.in_flight.is_empty() {
-        return None;
+    if recovery_only {
+        let rows = owned.get_or_insert_with(|| load_recovery(&config, forwarding_state.as_deref()));
+        if rows.routes.is_empty() && rows.in_flight.is_empty() {
+            return None;
+        }
     }
     match connect(metrics.clone()) {
         Ok(fib) => Some(spawn_with_fib_state(
@@ -374,6 +390,9 @@ where
             recovery_only,
         )),
         Err(e) => {
+            if owned.is_none() {
+                load_recovery(&config, forwarding_state.as_deref());
+            }
             metrics.record_fib_kernel_failure("setup");
             warn!(error = %e, "general FIB install requested, but netlink setup failed");
             None
@@ -411,7 +430,7 @@ where
         event_tx,
         shutdown,
         forwarding_state,
-        owned,
+        Some(owned),
         false,
     )
 }
@@ -430,7 +449,7 @@ fn spawn_with_fib_state<F>(
     event_tx: broadcast::Sender<FibRuntimeEvent>,
     shutdown: CancellationToken,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
-    owned: FibOwnedState,
+    owned: Option<FibOwnedState>,
     recovery_only: bool,
 ) -> FibRuntimeHandle
 where
@@ -442,6 +461,7 @@ where
     let drain_remaining = Arc::new(OnceLock::new());
     let task_remaining = Arc::clone(&drain_remaining);
     let task = tokio::spawn(async move {
+        let owned = owned.unwrap_or_else(|| load_recovery(&config, forwarding_state.as_deref()));
         run_loop(
             config,
             rib_tx,
@@ -3136,6 +3156,9 @@ fn preserve_stale_owned_state_copy(config: &FibRuntimeConfig, bytes: &[u8], reas
     }
 }
 
+#[cfg(test)]
+thread_local! { static OWNED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Read the owned-state receipt only if it is a regular file owned by this
 /// user and not group- or world-writable. It decides which kernel routes the
 /// daemon may replace or delete, so a symlink, a FIFO, or a file another user
@@ -3143,6 +3166,8 @@ fn preserve_stale_owned_state_copy(config: &FibRuntimeConfig, bytes: &[u8], reas
 fn read_owned_state_file(path: &Path, directory: Option<&std::fs::File>) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    #[cfg(test)]
+    OWNED_READS.set(OWNED_READS.get() + 1);
 
     let mut file = if let Some(directory) = directory {
         std::fs::File::from(
@@ -9520,6 +9545,60 @@ metric = 200
     }
 
     #[tokio::test]
+    async fn recovery_flag_both_families_defer_one_read_until_worker_start() {
+        use rustbgpd_transport::LocalForwardingState;
+        for blackhole in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fib-owned.json");
+            let a = table("a", 1000, 200, &["ipv4_unicast"]);
+            let b = table("b", 1001, 200, &["ipv6_unicast"]);
+            let c = table("c", 1002, 200, &["ipv6_unicast"]);
+            let row = fib_route_in("b", 1001, 200, v6(64), ip("2001:db8::2"));
+            let mut config: crate::config::Config = toml::from_str("[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n[global.telemetry]\nlog_format = \"json\"").unwrap();
+            config.fib_tables = vec![a];
+            if blackhole {
+                config.global.honor_blackhole = true;
+                config.global.install_blackhole_discard = true;
+            } else {
+                config.fib_tables.push(c);
+            }
+            let mut current = config.fib_tables.clone();
+            current.push(b);
+            let owned = FibOwnedState {
+                routes: BTreeMap::from([(row.key, row)]),
+                transition_tables: config.fib_tables.clone(),
+                ..Default::default()
+            };
+            write_owned_state(&path, &current, &owned).unwrap();
+            let state = Arc::new(crate::forwarding_state::ForwardingState::new(&config));
+            let mut cfg = config_with(config.fib_tables);
+            cfg.owned_state_path = Some(path);
+            OWNED_READS.set(0);
+            let startup = prepare(cfg, Some(state.clone()));
+            assert_eq!(state.kernel_families().len(), 2);
+            assert_eq!(OWNED_READS.get(), 0, "peers must not wait for receipt IO");
+            let (tx, _rx) = mpsc::channel(4);
+            let handle = spawn_with_connector(
+                startup,
+                tx.clone(),
+                tx,
+                metrics(),
+                watch::channel(Arc::default()).0,
+                broadcast::channel(16).0,
+                CancellationToken::new(),
+                |_| Ok::<_, std::io::Error>(FakeFib::default()),
+            )
+            .unwrap();
+            assert_eq!(OWNED_READS.get(), 0);
+            handle.shutdown().await;
+            assert_eq!(OWNED_READS.get(), 1);
+            state.publish_fib(&[]);
+            let families = state.kernel_families();
+            assert!(families.contains(&(Afi::Ipv6, Safi::Unicast)));
+            assert_eq!(families.contains(&(Afi::Ipv4, Safi::Unicast)), blackhole);
+        }
+    }
+    #[tokio::test]
     async fn recovery_flag_failed_connector() {
         use rustbgpd_transport::LocalForwardingState;
         let state = startup_roles(v6(64), true, StartupCase::FailedConnector);
@@ -10877,7 +10956,7 @@ metric = 200
             events,
             CancellationToken::new(),
             None,
-            owned,
+            Some(owned),
             false,
         );
         pending.await.unwrap();

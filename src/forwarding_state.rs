@@ -82,6 +82,14 @@ impl ForwardingState {
         }
     }
 
+    pub(crate) fn covers_both_unicast_families(&self) -> bool {
+        let roles = self
+            .roles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        roles.committed[0] && roles.committed[1]
+    }
+
     pub(crate) fn record_fib_recovery(&self, withdrawing: [bool; 2]) {
         let mut roles = self
             .roles
