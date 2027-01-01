@@ -150,7 +150,7 @@ TLC checks the models, not the Rust code. [functions.txt](functions.txt) tracks 
 
 | `FibTables` | `src/fib_runtime.rs`, or `src/fib.rs` where marked |
 |---|---|
-| `Start`, `Loaded` | `load_owned_state`; `spawn` for a start without tables. The restart runs add boot ID, the recorded absolute deadline, the per-table hold, and the released mark from the ownership file. `disk.kept` is `kept_on_purpose`. |
+| `Start`, `Loaded` | `load_owned_state`; `spawn` for a start without tables. Equal `sig` is `PersistedFibTableSignature::same_table`: both spellings of a default are one signature. The restart runs add boot ID, the recorded absolute deadline, the per-table hold, and the released mark from the ownership file. `disk.kept` is `kept_on_purpose`. |
 | `BeginPass`, `NoDump`, `Plan` | `reconcile_once_inner`; `keep_churn_op` for `defer` |
 | `Listed`, `Dumps` | `tables_to_dump`, `dump_configured_routes`, `ingest_route_message` |
 | `Unsettled`, `Read` | `dump_until_settled`; `unsettled_keys` and `update_key` in `fib.rs` |

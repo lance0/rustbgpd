@@ -13,14 +13,25 @@ fn config_check_executes_sibling_validator() {
     let cli = bin.join("rbgp");
     let daemon = bin.join("rustbgpd");
     fs::hard_link(binary, &cli).unwrap();
+    let path = bin.join("path");
+    fs::create_dir(&path).unwrap();
+    let decoy = path.join("rustbgpd");
+    fs::write(
+        &decoy,
+        b"#!/bin/sh\n: > decoy-ran\necho 'PATH validator'\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755)).unwrap();
     let run = |args: &[&str]| {
-        Command::new(&cli)
+        let output = Command::new(&cli)
             .current_dir(&bin)
-            .env("PATH", bin.join("empty-path"))
+            .env("PATH", &path)
             .args(["--no-color", "config", "check"])
             .args(args)
             .output()
-            .unwrap()
+            .unwrap();
+        assert!(!bin.join("decoy-ran").exists(), "{output:?}");
+        output
     };
 
     let missing = run(&["candidate.toml"]);

@@ -11395,27 +11395,28 @@ metric = 200
 
     #[test]
     fn writing_out_the_default_maximum_paths_keeps_a_v0_90_4_record() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state/v0.90.4");
+        let released = crate::config::Config::load_toml_with_diagnostics(
+            &std::fs::read_to_string(fixture.join("config.toml")).unwrap(),
+            "test",
+        )
+        .unwrap();
+        let record = std::fs::read_to_string(fixture.join("fib-owned.json")).unwrap();
+        let unset = r#""maximum_paths":null"#;
+        assert_eq!(record.matches(unset).count(), 1);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fib-owned.json");
-        let mut config = config();
+        let mut config = config_with(released.fib_tables);
         config.owned_state_path = Some(path.clone());
-        config.tables[0].families = vec!["ipv4_unicast".to_string()];
+        // The first record is the released one; the other has the default written out.
         for (saved, current, rows) in [
-            ("null", Some(1), 1),
-            ("1", None, 1),
-            ("1", Some(1), 1),
-            ("null", Some(2), 0),
+            (unset, None, 2),
+            (unset, Some(1), 2),
+            (unset, Some(2), 0),
+            (r#""maximum_paths":1"#, None, 2),
+            (r#""maximum_paths":1"#, Some(1), 2),
         ] {
-            let record = r#"{"version": 5, "tables": [{"name": "edge", "table_id": 1000,
-                "metric": 200, "families": ["ipv4_unicast"], "allowed_peer_groups": [],
-                "allowed_neighbors": [], "max_routes": null, "maximum_paths": SAVED,
-                "maximum_paths_ebgp": null, "maximum_paths_ibgp": null}], "routes": [
-                {"table_name": "edge", "table_id": 1000, "metric": 200,
-                "prefix_addr": "10.2.1.0", "prefix_len": 24, "next_hop": "192.0.2.2",
-                "next_hops": ["192.0.2.2"], "weights": [1], "next_hop_ifindexes": [0],
-                "peer": "127.0.0.2", "origin_type": "ebgp", "path_id": 0}]}"#
-                .replace("SAVED", saved);
-            write_private_fixture(&path, record.into_bytes()).unwrap();
+            write_private_fixture(&path, record.replace(unset, saved)).unwrap();
             config.tables[0].maximum_paths = current;
             let loaded = load_owned_state(&config);
             assert_eq!(loaded.routes.len(), rows, "{saved} then {current:?}");

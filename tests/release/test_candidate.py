@@ -188,17 +188,22 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual(set(images), expected)
 
     def test_outer_netns_success_cannot_hide_a_skipped_inner_test(self):
-        for skipped in candidate.NETNS_TESTS:
-            def receipt(log, command, skipped=skipped, **kwargs):
-                selector = command[-1]
-                inner = candidate.NETNS_TESTS[selector]
-                result = "ignored" if selector == skipped else "ok"
-                return f"test {inner} ... {result}\ntest outer ... ok\ntest result: ok. 1 passed;\n"
+        ends = {"srv6": ["srv6_inner", "forwarded_inner"], "vrf_routes": ["vrf_routes_inner"],
+                "replaced_vrf": ["srv6_edge::tests::netns_replaced_vrf_inner"]}
+        good = {inner: f"test {inner} ... ok\n" for inners in ends.values() for inner in inners}
 
-            with self.subTest(skipped=skipped), mock.patch.object(candidate, "image"), \
+        def lab(rows):
+            def receipt(log, command, **kwargs):
+                return "".join(rows[inner] for inner in ends[command[-1]]) + "test outer ... ok\n"
+            with mock.patch.object(candidate, "image"), \
                     mock.patch.object(candidate, "run", side_effect=receipt):
-                with self.assertRaisesRegex(ValueError, candidate.NETNS_TESTS[skipped]):
-                    candidate.lab(self.root, "srv6-netns", self.root, {})
+                return candidate.lab(self.root, "srv6-netns", self.root, {})
+
+        self.assertEqual(lab(good), "completed")
+        for inner in good:
+            for row in ("", f"test {inner}_renamed ... ok\n", f"test {inner} ... ignored\n"):
+                with self.subTest(inner=inner, row=row), self.assertRaisesRegex(ValueError, f"no completed {inner}$"):
+                    lab(good | {inner: row})
 
     def test_srv6_requires_final_summary_even_after_passing_probes(self):
         for name in candidate.SRV6_LABS:
@@ -244,6 +249,25 @@ class CandidateTests(unittest.TestCase):
                     run.return_value = inventory + "".join(broken) + summary
                     with self.assertRaisesRegex(ValueError, "incomplete"):
                         candidate.lab(self.root, name, self.root, {})
+
+    def test_reload_matrix_requires_each_selected_case_once(self):
+        cases = ["neighbors.hold_time", "neighbors.hold_time+neighbors.log_level", "invalid.hold_tiem"]
+        head = f"MATRIX 1 settings\nreload cases: {' '.join(cases)}\n"
+        rows = [f"PASS {case} {mode}\n" for case, mode in zip(cases, ("tx api hup", "mix", "invalid"))]
+        with mock.patch.object(candidate, "image"), mock.patch.object(candidate, "run") as run:
+            run.return_value = head + "".join(rows)
+            self.assertEqual(candidate.lab(self.root, "reload-matrix", self.root, {}), "completed")
+            for i, case in enumerate(cases):
+                others = rows[:i] + rows[i + 1:]
+                for broken in (others, [*others, f"PASS {case}_renamed hup\n"], [*others, f"SKIP {case}\n"],
+                               [*others, f"PASS {case} \n"], [*rows, rows[i]]):
+                    with self.subTest(case=case, broken=broken):
+                        run.return_value = head + "".join(broken)
+                        with self.assertRaisesRegex(ValueError, "incomplete reload-matrix"):
+                            candidate.lab(self.root, "reload-matrix", self.root, {})
+            run.return_value = "MATRIX 1 settings\n" + "".join(rows)
+            with self.assertRaisesRegex(ValueError, "incomplete reload-matrix"):
+                candidate.lab(self.root, "reload-matrix", self.root, {})
 
     def test_flowspec_histories_without_capacity_probe_do_not_qualify(self):
         partial = "PREFLIGHT invalid=111 token=ok\nPASS histories=3 elapsed=30.0s\n"
