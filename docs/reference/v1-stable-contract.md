@@ -62,10 +62,11 @@ reads: a listed or fetched neighbor reports its interface in
 scoped link-local neighbors. Setting `NeighborConfig.interface` in
 `AddNeighbor` and Router Advertisement discovery and binding remain alpha.
 
-In both unicast roles, selection ignores RPKI and ASPA state by default.
-Only an explicit [`rank_by_validation`](configuration.md#validation-states)
-setting in `[rpki]` makes selection compare these states before `LOCAL_PREF`.
-Import and export policies can match either state in both modes.
+In both unicast roles, selection compares RPKI and ASPA state before
+`LOCAL_PREF` only if you enable ranking. The `[rpki]` setting
+[`rank_by_validation`](configuration.md#validation-states) sets the default
+for both unicast families (off). Import and export policies can match either
+state in both modes.
 
 ### Route-server attribute handling
 
@@ -395,8 +396,9 @@ and follow the page tokens. An accepted membership counts even if another
 peer won `BEST` for that NLRI.
 
 These calls and the bounded EVPN calls below default `page_size` to 100 and
-clamp values above 1000 to 1000. They clone only the page's rows, but still
-scan the selected table; this bounds response allocation, not scan work.
+clamp values above 1000 to 1000. The effective size is an upper bound.
+Even after a short page, continue until `next_page_token` is empty.
+Paging bounds temporary row storage, not the work of scanning the table.
 Their process-local tokens bind scope and filters. A continuation is a live
 walk, not a snapshot: a table change between pages does not cause `ABORTED`.
 Advertised rows retain their source `peer_address` and prove outbound
@@ -665,6 +667,10 @@ and series. Metrics fall into three classes:
   v1. Additive optional fields, appended enum values with new numbers, and new
   RPCs are allowed; existing enum names, numbers and meanings remain unchanged.
   Removed field numbers and names stay reserved.
+  If ignoring a new field would change a write's target, preconditions or
+  effect, use a new RPC or an opt-in that older servers reject before acting.
+  Never retry that write without the opt-in or through the old RPC.
+  For example, `AddNeighbor` rejects unknown paths in `intent.override_mask`.
 - **Config:** a stable field may gain optional siblings with documented safe
   defaults. Removing, renaming, changing the type, changing the effective
   default, changing required-field membership, or changing whether unknown
@@ -689,7 +695,8 @@ and series. Metrics fall into three classes:
   optional fields and event kinds are additive. Ignore unknown fields, keep
   unknown enum numbers when forwarding, and reconcile affected state rather
   than treating an unknown kind or missing `oneof` payload as a known default.
-  Check server support before sending new filters.
+  Check server support before sending new filters. For a new scope filter,
+  require acknowledgment of the scope before using rows or counts.
 
 After the v1.0 tag freezes the inventory, breaking changes to that surface
 require a new contract major, a CHANGELOG entry, a migration guide, and a
@@ -783,8 +790,11 @@ older 1.x release wrote for the stable roles:
 | Graceful Restart marker | `gr-restart.toml` |
 | Pending commit-confirm transaction | `<config>.commit-confirm-locator.json`, `commit-confirm-v3-metadata.json`, `commit-confirm-v3-prior.toml` |
 
-The [upgrade procedure](../how-to/deployment.md#upgrade) still asks you to
-confirm or abort a pending transaction first. The promise does not cover:
+Give each live daemon its own writable config path and state directory.
+While confirmation is pending, restart with the same launch path and keep
+its parent pointing to the same directory so the daemon finds the locator.
+Before an [upgrade](../how-to/deployment.md#upgrade), confirm or abort first.
+The promise does not cover:
 
 - state of alpha features: `fib-owned.json`, `blackhole-owned.json` and
   `evpn-core-isolation-owned.json`;
@@ -900,6 +910,10 @@ omission still clears ordinary optional fields, file-only group settings
 survive, and [the MD5 rules](api.md#peergroupservice) stay the same.
 Wider writes require a new method or an explicit opt-in that older servers
 reject.
+
+`SetNeighborSet` replaces `addresses`, `remote_asns` and `peer_groups`.
+If those lists cannot represent an existing set in full, the server must
+refuse replacement with `FAILED_PRECONDITION`. Wider sets require a new RPC.
 
 Handler errors from `PlanConfigTransaction`, `ApplyConfigTransaction`,
 `ConfirmConfigTransaction` and `AbortConfigTransaction` carry one

@@ -1501,6 +1501,8 @@ service PolicyService {
   rpc DeletePolicy(DeletePolicyRequest) returns (DeletePolicyResponse);
   rpc ListNeighborSets(ListNeighborSetsRequest) returns (ListNeighborSetsResponse);
   rpc GetNeighborSet(GetNeighborSetRequest) returns (GetNeighborSetResponse);
+  // Replace addresses, remote_asns and peer_groups. If these lists cannot
+  // represent the existing set in full, refuse with FAILED_PRECONDITION.
   rpc SetNeighborSet(SetNeighborSetRequest) returns (SetNeighborSetResponse);
   rpc DeleteNeighborSet(DeleteNeighborSetRequest) returns (DeleteNeighborSetResponse);
   rpc GetGlobalPolicyChains(GetGlobalPolicyChainsRequest) returns (GlobalPolicyChains);
@@ -3511,8 +3513,9 @@ message LookupBestPathRequest {
 
 message BestPathCandidate {
   Route route = 1;
-  // Decisive best-path step in stable snake_case vocabulary, including
-  // lower_path_id when otherwise-equal routes came from one Add-Path peer.
+  // Decisive best-path step. New snake_case tokens may appear; existing
+  // meanings stay fixed. Use vs_best_ordering even for an unknown reason.
+  // lower_path_id breaks a tie between paths from one Add-Path peer.
   // An exact endpoint and path-id tie between two live handles of one
   // neighbor reports lower_peer_address, with the handle in the detail.
   // When the stale tier decides the comparison (RFC 9494 §4.3/§4.4),
@@ -3582,7 +3585,7 @@ message ExplainBestPathResponse {
   uint32 add_path_send_max = 6;
   // The decision step that selected the winner: the step at which the
   // runner-up — the last surviving competitor by best-path order — was
-  // eliminated. Same snake_case step vocabulary as vs_best_reason
+  // eliminated. Same open snake_case vocabulary as vs_best_reason
   // (stale_preference, llgr_stale_community, rpki_preference,
   // aspa_preference, higher_local_pref, shorter_as_path, lower_origin,
   // lower_med, ebgp_over_ibgp, lower_originator_id, lower_bgp_identifier,
@@ -3607,7 +3610,7 @@ message ExplainBestPathResponse {
   string peer_interface = 10;
   // Same evidence as BestPathCandidate.aspa_invalid_hop, for best_route.
   optional AspaInvalidHop best_aspa_invalid_hop = 11;
-  // Whether selection ranks by validation state ([rpki] rank_by_validation).
+  // Whether selection ranks by validation state for the queried family.
   // When false, no path wins or loses by rpki_preference or
   // aspa_preference. Absent from a daemon that predates the setting; that
   // daemon always ranks by validation state.
@@ -4015,9 +4018,8 @@ enum BgpEventType {
   BGP_EVENT_TYPE_STREAM_LAGGED = 100;
 }
 
-// Severity of a BgpEvent. The daemon emits INFO and WARNING only;
-// EVENT_SEVERITY_ERROR is reserved and never returned, and
-// EVENT_SEVERITY_UNSPECIFIED is not emitted by a current daemon.
+// Current event kinds use INFO or WARNING. Future kinds may use ERROR.
+// The daemon does not emit EVENT_SEVERITY_UNSPECIFIED.
 enum EventSeverity {
   EVENT_SEVERITY_UNSPECIFIED = 0;
   EVENT_SEVERITY_INFO = 1;
@@ -4350,7 +4352,7 @@ message BgpEvent {
   EventCategory category = 2;
   // Kind of event carried by payload; BGP_EVENT_TYPE_UNSPECIFIED is not emitted.
   BgpEventType event_type = 3;
-  // INFO or WARNING; ERROR is reserved and never returned.
+  // See EventSeverity for the levels used by current event kinds.
   EventSeverity severity = 4;
   string peer_address = 5;
   string previous_peer_address = 6;

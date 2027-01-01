@@ -204,9 +204,10 @@ the collector or dump path needs investigation before the next burst.
 **Events (watch, then snapshot):** the event stream is live only. A
 controller opens the watch first and buffers it, then reads the state it
 needs, then applies the buffered events, skipping any the snapshot already
-reflects. The daemon admits 64 concurrent `WatchEvents` calls across all gRPC
-listeners and refuses more with `RESOURCE_EXHAUSTED`, so share a watch between
-consumers where you can. After any reconnect the controller does the same again:
+reflects. Share a watch where you can: all listeners share the
+[`WatchEvents` limit](../reference/api.md#watch-unified-events) (currently
+64 calls). At capacity the daemon returns `RESOURCE_EXHAUSTED`. Repeat the
+sequence after reconnecting:
 
 ```console
 $ rbgp -j events watch --category route,session > events.ndjson &
