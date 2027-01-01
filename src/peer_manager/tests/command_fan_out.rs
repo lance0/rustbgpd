@@ -747,7 +747,9 @@ async fn rtr_delta_probes_wedged_dependents_in_one_window() {
     let (result, mgr) =
         one_readiness_serving_window(&readiness_tx, PEER_QUERY_TIMEOUT, async move {
             let result = mgr
-                .soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
+                .soft_reset_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(
+                    None,
+                ))
                 .await;
             (result, mgr)
         })
@@ -779,8 +781,10 @@ async fn rtr_delta_waits_one_window_per_64_wedged_dependents() {
             ))
             .await
         } else {
-            mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
-                .await
+            mgr.soft_reset_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(
+                None,
+            ))
+            .await
         };
         assert!(result.unwrap_err().contains("130 of 130"), "local={local}");
         assert_eq!(started.elapsed(), window * 3, "local={local}");

@@ -254,17 +254,9 @@ async fn rows(rib: &mpsc::Sender<RibUpdate>, scope: rustbgpd_rib::RouteQueryScop
         .collect()
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "one row of a table of cases"
-)]
-async fn observe(local: bool, rpki: bool, allow: bool, clean: bool) -> Delivered {
-    use rustbgpd_rib::RouteQueryScope;
-    let (rib, rx) = mpsc::channel(64);
-    let (_query_tx, query_rx) = mpsc::channel(8);
-    let task = tokio::spawn(
-        rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new()).run(),
-    );
+async fn register_client(
+    rib: &mpsc::Sender<RibUpdate>,
+) -> (PeerId, mpsc::Receiver<OutboundRouteUpdate>) {
     let addr = Ipv4Addr::new(10, 0, 0, 3);
     let peer = PeerId::from_ipv4(addr);
     let mut sink = make_test_session(65001, 65003);
@@ -302,6 +294,21 @@ async fn observe(local: bool, rpki: bool, allow: bool, clean: bool) -> Delivered
     .await
     .unwrap();
     assert!(output.recv().await.unwrap().end_of_rib.contains(&V4));
+    (peer, output)
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "one row of a table of cases"
+)]
+async fn observe(local: bool, rpki: bool, allow: bool, clean: bool) -> Delivered {
+    use rustbgpd_rib::RouteQueryScope;
+    let (rib, rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(8);
+    let task = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let (peer, mut output) = register_client(&rib).await;
     let good = data(65004, 65002);
     let bad = if rpki {
         data(65099, 65002)
@@ -755,4 +762,164 @@ async fn before_end_of_rib_only_a_new_policy_asks_a_peer_with_route_refresh() {
     collect(&mut f, &mut sent);
     assert!(sent.is_empty());
     assert!(!owed(&f.session));
+}
+
+/// Send the validation change through the session command the peer manager
+/// uses for retained input, without depending on the manager itself.
+async fn revalidate_through_command(
+    f: &mut Fixture,
+    snapshot: ValidationSnapshot,
+    delta: ValidationDelta,
+) {
+    let change = leading_to(&snapshot, delta);
+    f.validation.send_replace(snapshot);
+    let (reply, answer) = oneshot::channel();
+    let _ = f
+        .session
+        .handle_command(PeerCommand::RevalidateImport {
+            delta: change,
+            reply,
+        })
+        .await;
+    assert!(
+        matches!(answer.await.unwrap(), ImportRevalidation::Local { .. }),
+        "retained input covers a family that lacks only withheld routes"
+    );
+}
+
+/// A validation change withdraws the accepted route without waiting for
+/// a peer reply. The route withheld at the received limit stays missing.
+#[tokio::test]
+async fn partial_validation_change_withdraws_the_advertised_route_without_peer_reply() {
+    use rustbgpd_rib::RouteQueryScope;
+    for rpki in [true, false] {
+        let (rib, rx) = mpsc::channel(64);
+        let (_query_tx, query_rx) = mpsc::channel(8);
+        let task = tokio::spawn(
+            rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new()).run(),
+        );
+        let (peer, mut output) = register_client(&rib).await;
+        let good = data(65004, 65002);
+        let bad = if rpki {
+            data(65099, 65002)
+        } else {
+            data(65004, 65099)
+        };
+        let mut f = fixture_with(good.clone(), both(), |c| {
+            c.local_revalidation = false;
+            c.retain_pre_policy = true;
+            c.max_prefixes_received_ipv4 = Some(1);
+            c.max_prefix_action = MaxPrefixAction::Block;
+        })
+        .await;
+        let mut n = negotiated_session(65002, false);
+        n.negotiated_families = vec![V4];
+        n.peer_route_refresh = true;
+        n.peer_enhanced_route_refresh = false;
+        install_test_negotiated_session(&mut f.session, n);
+        register_test_source(&rib, f.session.rib_peer(), f.session.session_identity.id).await;
+        publish(&rib, &good).await;
+        send(&mut f, 65004).await;
+        f.session
+            .process_update(announce_from(OTHER, vec![65002, 65004]))
+            .await;
+        while let Ok(msg) = f.rib_rx.try_recv() {
+            rib.send(msg).await.unwrap();
+        }
+        let initial = rows(&rib, RouteQueryScope::Advertised { peer }).await;
+        assert_eq!(
+            initial.keys().copied().collect::<Vec<_>>(),
+            vec![Prefix::V4(prefix(VALID))],
+            "the accepted route only; the withheld route stays missing"
+        );
+        assert_eq!(
+            coverage(&f.session, Afi::Ipv4),
+            Coverage::Partial(PrePolicyGap::LimitWithheld)
+        );
+        publish(&rib, &bad).await;
+        let delta = if rpki {
+            ValidationDelta::Rpki(None)
+        } else {
+            ValidationDelta::Aspa(None)
+        };
+        revalidate_through_command(&mut f, bad.clone(), delta).await;
+        f.drain().await;
+        while let Ok(msg) = f.rib_rx.try_recv() {
+            rib.send(msg).await.unwrap();
+        }
+        let advertised = rows(&rib, RouteQueryScope::Advertised { peer }).await;
+        assert_eq!(advertised, fresh(bad, both(), 65004).await);
+        assert!(advertised.is_empty());
+        let mut delivered = BTreeSet::new();
+        let mut withdrawn = BTreeSet::new();
+        while let Ok(batch) = output.try_recv() {
+            for (key, _) in batch.unicast_withdrawals() {
+                delivered.remove(key);
+                withdrawn.insert(*key);
+            }
+            delivered.extend(batch.announce.iter().map(|r| r.prefix));
+        }
+        assert!(delivered.is_empty());
+        assert!(
+            withdrawn.contains(&Prefix::V4(prefix(VALID))),
+            "the accepted route is actually withdrawn from the client"
+        );
+        assert!(
+            !delivered.contains(&Prefix::V4(prefix(OTHER))),
+            "the withheld route stays missing, as documented"
+        );
+        f.assert_wire_silent().await;
+        task.abort();
+    }
+}
+
+/// A validation change left in the owed slot also uses retained input for a
+/// family missing only withheld routes. Only an outstanding policy change
+/// also requests a peer refresh.
+#[tokio::test]
+async fn owed_partial_validation_change_replays_locally_with_and_without_refresh() {
+    for (refresh, every_family) in [(true, false), (false, false), (true, true)] {
+        for rpki in [true, false] {
+            let mut f = fixture_with(data(65004, 65002), both(), |c| {
+                c.local_revalidation = false;
+                c.retain_pre_policy = true;
+                c.max_prefixes_received_ipv4 = Some(1);
+                c.max_prefix_action = MaxPrefixAction::Block;
+            })
+            .await;
+            let mut n = negotiated_session(65002, false);
+            n.negotiated_families = vec![V4];
+            n.peer_route_refresh = refresh;
+            n.peer_enhanced_route_refresh = false;
+            install_test_negotiated_session(&mut f.session, n);
+            send(&mut f, 65004).await;
+            f.session
+                .process_update(announce_from(OTHER, vec![65002, 65004]))
+                .await;
+            let mut sent = Delivered::new();
+            collect(&mut f, &mut sent);
+            assert_eq!(sent.len(), 1, "the accepted route only");
+            let after = if rpki {
+                data(65099, 65002)
+            } else {
+                data(65004, 65099)
+            };
+            f.validation.send_replace(after.clone());
+            f.session.settle_owed_import_refresh(every_family);
+            f.drain().await;
+            collect(&mut f, &mut sent);
+            let expected = fresh(after, both(), 65004).await;
+            assert!(expected.is_empty());
+            assert_eq!(sent, expected, "refresh={refresh}, rpki={rpki}");
+            assert!(
+                !sent.contains_key(&Prefix::V4(prefix(OTHER))),
+                "the withheld route stays missing, as documented"
+            );
+            if every_family {
+                assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
+            } else {
+                f.assert_wire_silent().await;
+            }
+        }
+    }
 }

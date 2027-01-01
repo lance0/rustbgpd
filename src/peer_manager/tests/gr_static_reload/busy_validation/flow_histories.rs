@@ -394,7 +394,9 @@ impl Side {
         self.tables
             .send_replace(ValidationSnapshot::new(Some(vrps), None));
         self.mgr
-            .soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
+            .soft_reset_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(
+                None,
+            ))
             .await
             .unwrap();
     }

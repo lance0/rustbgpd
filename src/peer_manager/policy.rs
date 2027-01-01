@@ -1611,8 +1611,73 @@ pub(super) async fn refresh_validation_dependent(
     Err(format!("{peer_key}: {error}"))
 }
 
+/// Re-evaluate one validation-dependent session from its retained input,
+/// falling back to Route Refresh for families it does not keep and for an
+/// incomplete store or an unfired import-policy refresh. The session answers
+/// before it re-evaluates, so the pass waits for command admission and the
+/// answer, not for the work.
+async fn run_local_validation_pass(
+    peer: PeerKey,
+    target: super::lifecycle::SoftResetTarget,
+    commands: tokio::sync::mpsc::Sender<rustbgpd_transport::PeerCommand>,
+    owed: std::sync::Arc<rustbgpd_transport::OwedImportRefresh>,
+    pending_refresh: bool,
+    delta: rustbgpd_transport::ValidationDelta,
+    dependency: ImportValidationDependency,
+) -> ValidationPass {
+    let answer = tokio::time::timeout(PEER_POLICY_UPDATE_TIMEOUT, async move {
+        let (reply, response) = oneshot::channel();
+        commands
+            .send(rustbgpd_transport::PeerCommand::RevalidateImport { delta, reply })
+            .await
+            .ok()?;
+        response.await.ok()
+    })
+    .await;
+    let (local, refresh_families) = match answer {
+        Err(_elapsed) => {
+            // Also when the command got in: it may find the kept input
+            // incomplete, with nobody left to ask the peer.
+            owed.ask(pending_refresh);
+            return ValidationPass::Unanswered;
+        }
+        Ok(None | Some(rustbgpd_transport::ImportRevalidation::NotEstablished)) => {
+            return ValidationPass::NotEstablished;
+        }
+        Ok(Some(rustbgpd_transport::ImportRevalidation::Local { refresh_families }))
+            if !pending_refresh =>
+        {
+            if refresh_families.is_empty() {
+                return ValidationPass::Local;
+            }
+            (true, refresh_families)
+        }
+        Ok(Some(
+            rustbgpd_transport::ImportRevalidation::Local { .. }
+            | rustbgpd_transport::ImportRevalidation::Incomplete,
+        )) => {
+            warn!(
+                peer = %peer,
+                ?dependency,
+                "retained validation input is incomplete; falling back to inbound Route Refresh"
+            );
+            (false, Vec::new())
+        }
+    };
+    // An empty list refreshes every negotiated family: like the import-policy
+    // path, an acknowledged full refresh discharges an unfired policy refresh,
+    // so later deltas answer locally again.
+    let full = refresh_families.is_empty();
+    ValidationPass::Refreshed {
+        local,
+        full,
+        result: refresh_validation_dependent(&peer, target, &owed, refresh_families, dependency)
+            .await,
+    }
+}
+
 /// The validation cache a delta belongs to.
-pub(super) fn validation_dependency(
+fn validation_dependency(
     delta: &rustbgpd_transport::ValidationDelta,
 ) -> ImportValidationDependency {
     match delta {
@@ -6695,17 +6760,22 @@ impl PeerManager {
     )]
     pub(super) async fn soft_reset_import_validation_dependents(
         &mut self,
-        dependency: ImportValidationDependency,
+        delta: rustbgpd_transport::ValidationDelta,
     ) -> Result<(), String> {
+        let dependency = validation_dependency(&delta);
         let candidates = self.import_validation_candidates(dependency);
 
+        let mut revalidated_locally = 0usize;
+        let mut fallback = 0usize;
         let mut refreshed = 0usize;
         let mut skipped_not_established = 0usize;
         let mut skipped_state_unknown = 0usize;
         let mut failures = Vec::new();
 
-        // Every dependent is probed, and refreshed once Established, 64 at a
-        // time (`bounded_fan_out`): sessions that stopped draining commands
+        // Every dependent is handled 64 at a time (`bounded_fan_out`): a
+        // session that keeps its pre-policy input re-evaluates it locally,
+        // even without `local_revalidation`, while the rest are probed and
+        // refreshed once Established. Sessions that stopped draining commands
         // cost one window per 64 of them, not one per dependent.
         let mut peers = Vec::with_capacity(candidates.len());
         let mut passes = Vec::with_capacity(candidates.len());
@@ -6717,8 +6787,22 @@ impl PeerManager {
             let commands = managed.handle().commands_sender();
             let owed = managed.handle().owed_import_refresh();
             let pending_refresh = managed.pending_refresh;
+            let keeps_input = managed.transport_config.retain_pre_policy;
             let peer = peer_key.clone();
+            let local_delta = keeps_input.then(|| delta.clone());
             passes.push(async move {
+                if let Some(delta) = local_delta {
+                    return run_local_validation_pass(
+                        peer,
+                        target,
+                        commands,
+                        owed,
+                        pending_refresh,
+                        delta,
+                        dependency,
+                    )
+                    .await;
+                }
                 match rustbgpd_transport::PeerHandle::query_state_outcome_with(
                     commands,
                     PEER_QUERY_TIMEOUT,
@@ -6750,32 +6834,54 @@ impl PeerManager {
                     }
                 }
             });
-            peers.push(peer_key);
+            peers.push((peer_key, keeps_input));
         }
         let passes = self
             .await_with_readiness(
                 super::bounded_fan_out(passes),
-                OperatorReadAdmission::Fenced {
-                    reason: "100 ms state probes and the Route Refresh requests they admit in a \
-                             validation-cache refresh fan-out",
-                },
+                OperatorReadAdmission::Fenced { reason: "state probes or local re-evaluation and any following Route Refresh during validation-cache fan-out" },
             )
             .await;
         self.drain_readiness_queries().await;
-        for (peer_key, pass) in peers.into_iter().zip(passes) {
+        for ((peer_key, keeps_input), pass) in peers.into_iter().zip(passes) {
             match pass {
                 ValidationPass::NotEstablished => skipped_not_established += 1,
                 ValidationPass::Unanswered => {
                     skipped_state_unknown += 1;
-                    failures.push(format!(
-                        "{peer_key}: state query timed out after {PEER_QUERY_TIMEOUT:?}"
-                    ));
+                    failures.push(if keeps_input {
+                        format!(
+                            "{peer_key}: local re-evaluation request timed out after {PEER_POLICY_UPDATE_TIMEOUT:?}"
+                        )
+                    } else {
+                        format!(
+                            "{peer_key}: state query timed out after {PEER_QUERY_TIMEOUT:?}"
+                        )
+                    });
                 }
-                ValidationPass::Refreshed { result, .. } => match result {
-                    Ok(()) => refreshed += 1,
-                    Err(error) => failures.push(error),
-                },
-                ValidationPass::Local => unreachable!("a soft reset never re-evaluates locally"),
+                ValidationPass::Local => revalidated_locally += 1,
+                ValidationPass::Refreshed {
+                    local,
+                    full,
+                    result,
+                } => {
+                    if keeps_input && local {
+                        revalidated_locally += 1;
+                    } else if keeps_input {
+                        fallback += 1;
+                    }
+                    match result {
+                        Ok(()) => {
+                            refreshed += 1;
+                            if keeps_input
+                                && full
+                                && let Some(managed) = self.peers.get_mut(peer_key)
+                            {
+                                managed.pending_refresh = false;
+                            }
+                        }
+                        Err(error) => failures.push(error),
+                    }
+                }
             }
         }
 
@@ -6788,6 +6894,21 @@ impl PeerManager {
             skipped_state_unknown,
             failures.len(),
         );
+        let dependency_label = import_validation_dependency_label(dependency);
+        if revalidated_locally > 0 {
+            self.metrics.record_validation_import_refresh(
+                dependency_label,
+                "revalidated_locally",
+                metric_count(revalidated_locally),
+            );
+        }
+        if fallback > 0 {
+            self.metrics.record_validation_import_refresh(
+                dependency_label,
+                "fallback_refresh",
+                metric_count(fallback),
+            );
+        }
 
         info!(
             ?dependency,
@@ -6879,66 +7000,15 @@ impl PeerManager {
             // the policy change were never re-evaluated under it, so the
             // retained input is not authoritative: refresh.
             let pending_refresh = managed.pending_refresh;
-            let delta = delta.clone();
-            let peer = peer_key.clone();
-            passes.push(async move {
-                let answer = tokio::time::timeout(PEER_POLICY_UPDATE_TIMEOUT, async move {
-                    let (reply, response) = oneshot::channel();
-                    commands
-                        .send(rustbgpd_transport::PeerCommand::RevalidateImport { delta, reply })
-                        .await
-                        .ok()?;
-                    response.await.ok()
-                })
-                .await;
-                let (local, refresh_families) = match answer {
-                    Err(_elapsed) => {
-                        // Also when the command got in: it may find the kept
-                        // input incomplete, with nobody left to ask the peer.
-                        owed.ask(pending_refresh);
-                        return ValidationPass::Unanswered;
-                    }
-                    Ok(None | Some(rustbgpd_transport::ImportRevalidation::NotEstablished)) => {
-                        return ValidationPass::NotEstablished;
-                    }
-                    Ok(Some(rustbgpd_transport::ImportRevalidation::Local {
-                        refresh_families,
-                    })) if !pending_refresh => {
-                        if refresh_families.is_empty() {
-                            return ValidationPass::Local;
-                        }
-                        (true, refresh_families)
-                    }
-                    Ok(Some(
-                        rustbgpd_transport::ImportRevalidation::Local { .. }
-                        | rustbgpd_transport::ImportRevalidation::Incomplete,
-                    )) => {
-                        warn!(
-                            peer = %peer,
-                            ?dependency,
-                            "retained validation input is incomplete; falling back to inbound Route Refresh"
-                        );
-                        (false, Vec::new())
-                    }
-                };
-                // An empty list refreshes every negotiated family: like the
-                // import-policy path, an acknowledged full refresh discharges
-                // an unfired policy refresh, so later deltas answer locally
-                // again.
-                let full = refresh_families.is_empty();
-                ValidationPass::Refreshed {
-                    local,
-                    full,
-                    result: refresh_validation_dependent(
-                        &peer,
-                        target,
-                        &owed,
-                        refresh_families,
-                        dependency,
-                    )
-                    .await,
-                }
-            });
+            passes.push(run_local_validation_pass(
+                peer_key.clone(),
+                target,
+                commands,
+                owed,
+                pending_refresh,
+                delta.clone(),
+                dependency,
+            ));
             peers.push(peer_key);
         }
         let passes = self
