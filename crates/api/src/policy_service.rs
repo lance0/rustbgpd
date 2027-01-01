@@ -2070,20 +2070,49 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         };
         let chain = std::sync::Arc::new(chain);
         let hits = chain.zero_term_hits();
+        let diagnostics = peer_key
+            .as_ref()
+            .filter(|key| {
+                peer_context
+                    .get(*key)
+                    .is_some_and(|peer| peer.asn.is_none())
+            })
+            .map(unknown_peer_asn_note)
+            .unwrap_or_default();
+        let reserved_diagnostics = if diagnostics.is_empty() && import && peer_key.is_none() {
+            let unknown_peers: Vec<_> = peer_context
+                .iter()
+                .filter(|(_, peer)| peer.asn.is_none())
+                .map(|(key, _)| key.to_string())
+                .collect();
+            if unknown_peers.is_empty() {
+                String::new()
+            } else {
+                let longest = unknown_peers
+                    .iter()
+                    .max_by_key(|label| label.len())
+                    .map_or("", String::as_str);
+                unknown_source_peers_asn_note(unknown_peers.len(), longest)
+            }
+        } else {
+            diagnostics.clone()
+        };
         let response = proto::TestPolicyResponse {
             compiled: true,
+            diagnostics,
             ..Default::default()
         };
-        // The samples share the reply with the term hits, sized here at their
-        // widest counts.
+        // The samples share the reply with the term hits and any note, sized
+        // here at their widest counts.
         let widest: Vec<_> = hits.iter().map(|hits| vec![u64::MAX; hits.len()]).collect();
         let used = proto::TestPolicyResponse {
+            diagnostics: reserved_diagnostics,
             term_hits: render_test_policy_term_hits(&chain, &widest),
             ..Default::default()
         }
         .encoded_len();
         let walk_chain = std::sync::Arc::clone(&chain);
-        let ((mut response, _), hits) = self
+        let ((mut response, _), hits, unknown_sources) = self
             .walk_dry_run_pages(
                 &slot,
                 DryRunSource::Rib {
@@ -2094,13 +2123,35 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 deadline,
                 page,
                 req.limit,
-                ((response, used), hits),
-                move |page, (progress, hits)| {
-                    run_test_policy_page(&walk_chain, page, &scope, &peer_context, progress, hits);
+                ((response, used), hits, std::collections::HashSet::new()),
+                move |page, (progress, hits, unknown_sources)| {
+                    run_test_policy_page(
+                        &walk_chain,
+                        page,
+                        &scope,
+                        &peer_context,
+                        progress,
+                        hits,
+                        unknown_sources,
+                    );
                     progress.0.routes_evaluated
                 },
             )
             .await?;
+        if response.diagnostics.is_empty() && !unknown_sources.is_empty() {
+            let first = unknown_sources
+                .iter()
+                .map(ToString::to_string)
+                .min()
+                .unwrap_or_default();
+            response.diagnostics = if unknown_sources.len() == 1 {
+                format!(
+                    "neighbor {first} remote AS is not known yet; peer.asn is absent in this dry run"
+                )
+            } else {
+                unknown_source_peers_asn_note(unknown_sources.len(), &first)
+            };
+        }
         response.term_hits = render_test_policy_term_hits(&chain, &hits);
         Ok(Response::new(response))
     }
@@ -2335,7 +2386,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             // The ASN and group the session evaluates import policy with.
             let context = page.peer_asn.map(|asn| {
                 let peer = DryRunPeer {
-                    asn,
+                    asn: (asn != 0).then_some(asn),
                     group: page.peer_group.clone(),
                     local_asn: None,
                     next_hop_self,
@@ -2689,7 +2740,13 @@ async fn dry_run_peer_context(
             (
                 PeerKey::new(info.address, info.interface),
                 DryRunPeer {
-                    asn: info.remote_asn,
+                    asn: match info.remote_asn_mode {
+                        crate::peer_types::RemoteAsnMode::Numeric => {
+                            (info.remote_asn != 0).then_some(info.remote_asn)
+                        }
+                        crate::peer_types::RemoteAsnMode::External
+                        | crate::peer_types::RemoteAsnMode::Internal => info.negotiated_remote_asn,
+                    },
                     group: info.peer_group,
                     local_asn: info.local_asn,
                     next_hop_self: info
@@ -3002,6 +3059,16 @@ struct TestPolicyScope {
     show_rejected: usize,
 }
 
+fn unknown_peer_asn_note(key: &PeerKey) -> String {
+    format!("neighbor {key} remote AS is not known yet; peer.asn is absent in this dry run")
+}
+
+fn unknown_source_peers_asn_note(count: usize, example: &str) -> String {
+    format!(
+        "{count} source neighbors have no known remote AS yet (for example {example}); peer.asn is absent for their routes in this dry run"
+    )
+}
+
 /// Evaluate the compiled candidate policy read-only over the route
 /// snapshot: counts, per-term hit counters, and up to
 /// `scope.show_changes` before/after diff samples. The progress is the
@@ -3014,6 +3081,7 @@ fn run_test_policy_page(
     peer_context: &DryRunPeerContext,
     (response, sample_bytes): &mut (proto::TestPolicyResponse, usize),
     hits: &mut [Vec<u64>],
+    unknown_sources: &mut std::collections::HashSet<PeerKey>,
 ) {
     use rustbgpd_policy::PolicyAction;
     let (routes, peers) = (&page.routes, &page.peer_scope);
@@ -3041,6 +3109,13 @@ fn run_test_policy_page(
         } else {
             scope.target_peer.as_ref()
         };
+        if scope.import
+            && scope.target_peer.is_none()
+            && let Some(key) = ctx_peer
+            && peer_context.get(key).is_some_and(|peer| peer.asn.is_none())
+        {
+            unknown_sources.insert(key.clone());
+        }
         let as_path_str = dry_run_as_path_string(route, needs_as_path_string);
         let ctx = dry_run_route_context(route, &as_path_str, ctx_peer, peer_context);
         response.routes_evaluated += 1;
@@ -3138,7 +3213,7 @@ fn route_source_key(route: &rustbgpd_rib::Route, peers: &rustbgpd_rib::PeerScope
 
 /// What a dry run knows of one neighbor.
 struct DryRunPeer {
-    asn: u32,
+    asn: Option<u32>,
     group: Option<String>,
     /// Per-neighbor `local_asn` override, when configured.
     local_asn: Option<u32>,
@@ -3175,7 +3250,7 @@ fn dry_run_route_context<'a>(
 
     let (peer_asn, peer_group) = ctx_peer
         .and_then(|key| peer_context.get(key))
-        .map_or((None, None), |peer| (Some(peer.asn), peer.group.as_deref()));
+        .map_or((None, None), |peer| (peer.asn, peer.group.as_deref()));
     RouteContext {
         prefix: Some(route.prefix),
         next_hop: Some(route.next_hop),
@@ -9906,7 +9981,7 @@ policy p3 { term t { prepend as 65002 106; accept } }
         .map(|(name, asn, group)| {
             let next_hop_self = None;
             let peer = DryRunPeer {
-                asn,
+                asn: Some(asn),
                 group,
                 local_asn: None,
                 next_hop_self,
@@ -9921,6 +9996,199 @@ policy p3 { term t { prepend as 65002 106; accept } }
         assert_eq!(ctx.peer_address, Some(link_local()));
         assert_eq!(ctx.peer_asn, Some(65_001));
         assert_eq!(ctx.peer_group, Some("fabric"));
+    }
+
+    /// A neighbor with `remote_asn = "external"` or `"internal"` whose session
+    /// has not negotiated an AS yet has no `peer.asn` in `TestPolicy`, and the
+    /// response notes that the AS is not known yet. Once negotiated, `peer.asn`
+    /// resolves to the negotiated AS with no note.
+    #[tokio::test]
+    async fn test_policy_unknown_peer_asn_is_absent_and_noted() {
+        let peer_ip: std::net::IpAddr = "198.51.100.1".parse().unwrap();
+        let rpol_exists =
+            "policy p { default-action reject; term t { if exists peer.asn { accept } } }";
+        let rpol_eq =
+            "policy p { default-action reject; term t { if peer.asn == 65002 { accept } } }";
+
+        // Unestablished remote_asn = "external": peer.asn is absent and noted.
+        let mut unestablished = crate::test_support::peer_info(peer_ip);
+        unestablished.remote_asn = 0;
+        unestablished.remote_asn_mode = crate::peer_types::RemoteAsnMode::External;
+        unestablished.negotiated_remote_asn = None;
+        let (svc, _) = policy_dry_run_service_with_peers(
+            vec![test_route("10.10.1.0", 24)],
+            None,
+            None,
+            vec![unestablished],
+        );
+        let resp = PolicyServiceRpc::test_policy(
+            &svc,
+            Request::new(proto::TestPolicyRequest {
+                rpol_source: rpol_exists.into(),
+                policy: "p".into(),
+                direction: "export".into(),
+                peer: "198.51.100.1".into(),
+                ..test_policy_request()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(resp.compiled);
+        assert_eq!(resp.accepted, 0);
+        assert_eq!(resp.rejected, 1);
+        assert!(
+            resp.diagnostics.contains("remote AS is not known yet"),
+            "{:?}",
+            resp.diagnostics
+        );
+
+        // Down remote_asn = "internal" without a live negotiated AS: also absent.
+        let mut internal_down = crate::test_support::peer_info(peer_ip);
+        internal_down.remote_asn = 65002;
+        internal_down.remote_asn_mode = crate::peer_types::RemoteAsnMode::Internal;
+        internal_down.negotiated_remote_asn = None;
+        let (svc, _) = policy_dry_run_service_with_peers(
+            vec![test_route("10.10.1.0", 24)],
+            None,
+            None,
+            vec![internal_down],
+        );
+        let resp = PolicyServiceRpc::test_policy(
+            &svc,
+            Request::new(proto::TestPolicyRequest {
+                rpol_source: rpol_exists.into(),
+                policy: "p".into(),
+                direction: "export".into(),
+                peer: "198.51.100.1".into(),
+                ..test_policy_request()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(resp.compiled);
+        assert_eq!(resp.accepted, 0);
+        assert!(
+            resp.diagnostics.contains("remote AS is not known yet"),
+            "{:?}",
+            resp.diagnostics
+        );
+
+        // Established remote_asn = "external": negotiated AS is used, no note.
+        let mut established = crate::test_support::peer_info(peer_ip);
+        established.remote_asn = 65002;
+        established.remote_asn_mode = crate::peer_types::RemoteAsnMode::External;
+        established.negotiated_remote_asn = Some(65002);
+        let (svc, _) = policy_dry_run_service_with_peers(
+            vec![test_route("10.10.1.0", 24)],
+            None,
+            None,
+            vec![established],
+        );
+        let resp = PolicyServiceRpc::test_policy(
+            &svc,
+            Request::new(proto::TestPolicyRequest {
+                rpol_source: rpol_eq.into(),
+                policy: "p".into(),
+                direction: "export".into(),
+                peer: "198.51.100.1".into(),
+                ..test_policy_request()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(resp.compiled);
+        assert_eq!(resp.accepted, 1);
+        assert!(resp.diagnostics.is_empty(), "{:?}", resp.diagnostics);
+    }
+
+    /// `TestPolicy` import without `--peer` also emits one note when any
+    /// evaluated route's source neighbor has no known remote AS yet, and stays
+    /// silent when only unevaluated neighbors lack an AS.
+    #[tokio::test]
+    async fn test_policy_import_without_peer_notes_unknown_source_asn() {
+        let rpol = "policy p { default-action reject; term t { if exists peer.asn { accept } } }";
+        let peer_a: std::net::IpAddr = "198.51.100.1".parse().unwrap();
+        let peer_b: std::net::IpAddr = "198.51.100.2".parse().unwrap();
+        let peer_known: std::net::IpAddr = "198.51.100.3".parse().unwrap();
+        let make_route = |prefix: &str, peer: std::net::IpAddr| {
+            let mut route = test_route(prefix, 24);
+            route.peer = PeerId::from_addr(peer);
+            route
+        };
+        let make_unknown = |peer: std::net::IpAddr| {
+            let mut info = crate::test_support::peer_info(peer);
+            info.remote_asn = 0;
+            info.remote_asn_mode = crate::peer_types::RemoteAsnMode::External;
+            info.negotiated_remote_asn = None;
+            info
+        };
+        let mut known_info = crate::test_support::peer_info(peer_known);
+        known_info.remote_asn = 65003;
+        let run = |routes, peers| async move {
+            let (svc, _) = policy_dry_run_service_with_peers(routes, None, None, peers);
+            PolicyServiceRpc::test_policy(
+                &svc,
+                Request::new(proto::TestPolicyRequest {
+                    rpol_source: rpol.into(),
+                    policy: "p".into(),
+                    direction: "import".into(),
+                    peer: String::new(),
+                    ..test_policy_request()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner()
+        };
+
+        // One unknown-AS source peer evaluated.
+        let resp = run(
+            vec![make_route("10.10.1.0", peer_a)],
+            vec![make_unknown(peer_a)],
+        )
+        .await;
+        assert!(resp.compiled && resp.accepted == 0 && resp.rejected == 1);
+        assert!(
+            resp.diagnostics.contains("198.51.100.1")
+                && resp.diagnostics.contains("remote AS is not known yet"),
+            "{:?}",
+            resp.diagnostics
+        );
+
+        // Two unknown-AS source peers evaluated -> one combined note.
+        let resp = run(
+            vec![
+                make_route("10.10.1.0", peer_a),
+                make_route("10.10.2.0", peer_b),
+            ],
+            vec![make_unknown(peer_a), make_unknown(peer_b)],
+        )
+        .await;
+        assert!(resp.compiled && resp.accepted == 0 && resp.rejected == 2);
+        assert!(
+            resp.diagnostics
+                .contains("2 source neighbors have no known remote AS yet"),
+            "{:?}",
+            resp.diagnostics
+        );
+        assert_eq!(
+            resp.diagnostics.lines().count(),
+            1,
+            "{:?}",
+            resp.diagnostics
+        );
+
+        // Unknown-AS peer in ListPeers whose routes are not evaluated -> no note.
+        let resp = run(
+            vec![make_route("10.10.3.0", peer_known)],
+            vec![make_unknown(peer_a), known_info],
+        )
+        .await;
+        assert!(resp.compiled && resp.accepted == 1);
+        assert!(resp.diagnostics.is_empty(), "{:?}", resp.diagnostics);
     }
 
     /// Peer-manager reads carry the whole key to the actor, which answers

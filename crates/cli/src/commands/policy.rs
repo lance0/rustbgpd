@@ -1416,6 +1416,9 @@ pub async fn test(
         resp.rejected,
         resp.modified
     )?;
+    if !resp.diagnostics.is_empty() {
+        outln!("  note: {}", resp.diagnostics)?;
+    }
     if resp.samples_truncated {
         outln!("  note: {SAMPLES_TRUNCATED_NOTE}")?;
     }
