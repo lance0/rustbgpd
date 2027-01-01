@@ -140,12 +140,14 @@ impl PrimaryTurn {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Exporters {
+pub(super) enum Exporters {
     Private,
     PlainGroups,
     /// All receivers grouped, and this many groups rank per client. Each
     /// ranks every key of a page for itself.
     RankedGroups(usize),
+    /// Only the private members need narrow key slices.
+    MixedPlain,
     Mixed,
 }
 
@@ -364,12 +366,31 @@ impl SourceDeparture {
         };
         for (index, keys) in self.unicast.iter_mut().enumerate() {
             if !keys.is_empty() {
-                let shared = self.exporters[index] == Exporters::PlainGroups;
                 let key_limit = match self.exporters[index] {
                     Exporters::PlainGroups => {
                         page_width(keys.len(), WIDE_KEYS_PER_PAGE, QUIET_GROUP_KEYS_PER_PAGE)
                     }
                     Exporters::Private => page_width(keys.len(), KEYS_PER_PAGE, private_width),
+                    Exporters::MixedPlain => {
+                        // Do not extend the wait of a head already inspected for
+                        // admission. Otherwise charge the whole roster, including
+                        // private receivers, before pinning a shared stage.
+                        let waiting = matches!(
+                            self.primary,
+                            PrimaryTurn::CheckFrom { head: Some(_), .. }
+                                | PrimaryTurn::AfterBatch { head: Some(_), .. }
+                        );
+                        let width = (RECEIVER_ROWS_PER_POLL / self.peers.len())
+                            .clamp(1, WIDE_KEYS_PER_PAGE);
+                        // Refusals are retired for the entire outer page in
+                        // one unit. Keep that scan on its former key bound.
+                        let narrow = width.min(KEYS_PER_PAGE);
+                        if self.refusals.looked_up.is_empty() {
+                            page_width(keys.len(), if waiting { narrow } else { width }, width)
+                        } else {
+                            page_width(keys.len(), narrow, narrow)
+                        }
+                    }
                     Exporters::RankedGroups(groups) => {
                         let width = (QUIET_UNIT_RECEIVER_KEYS / self.peers.len())
                             .min(WIDE_KEYS_PER_PAGE / groups)
@@ -387,10 +408,12 @@ impl SourceDeparture {
                     .collect();
                 let best = page.intersection(&self.best).copied().collect();
                 let afi = [Afi::Ipv4, Afi::Ipv6][index];
-                // Wider ranked key pages still deliver in narrow member batches.
-                let wide = shared || self.exporters[index] == Exporters::Private;
                 return Some(Page::Unicast(Box::new(ReleaseDistribution::for_departure(
-                    afi, page, best, held, shared, wide,
+                    afi,
+                    page,
+                    best,
+                    held,
+                    self.exporters[index],
                 ))));
             }
         }
@@ -548,8 +571,10 @@ impl RibManager {
     // ranking has its own candidate budget. Private candidate walks do not.
     fn departure_exporters(&self, peers: &[PeerId], afi: Afi) -> Exporters {
         let family = (afi, Safi::Unicast);
-        let mut kind = None;
-        // A group that cannot send this family ranks none of its keys.
+        let mut grouped = false;
+        let mut private = false;
+        let mut add_path = false;
+        // Memberless groups also stage the page.
         let ranked = (self.group_ribs.values())
             .filter(|group| group.per_client_best && group.sendable.contains(&family))
             .count();
@@ -562,31 +587,28 @@ impl RibManager {
                 continue;
             }
             if let Some(gid) = self.grouped_member_of(peer) {
-                let Some(group) = self.group_ribs.get(&gid) else {
-                    return Exporters::Mixed;
-                };
-                if kind == Some(Exporters::Private) {
+                if !self.group_ribs.contains_key(&gid) {
                     return Exporters::Mixed;
                 }
-                if group.per_client_best {
-                    kind = Some(Exporters::RankedGroups(ranked));
-                } else {
-                    kind.get_or_insert(Exporters::PlainGroups);
+                grouped = true;
+            } else {
+                if self.private_per_client_best(peer) || self.orr_vantage_resolved(peer) {
+                    return Exporters::Mixed;
                 }
-            } else if kind.is_none_or(|prior| prior == Exporters::Private)
-                && !self
+                private = true;
+                add_path |= self
                     .peer_add_path_send_families
                     .get(&peer)
-                    .is_some_and(|families| families.contains(&family))
-                && !self.private_per_client_best(peer)
-                && !self.orr_vantage_resolved(peer)
-            {
-                kind = Some(Exporters::Private);
-            } else {
-                return Exporters::Mixed;
+                    .is_some_and(|families| families.contains(&family));
             }
         }
-        kind.unwrap_or(Exporters::Mixed)
+        match (grouped, private, ranked) {
+            (true, true, 0) => Exporters::MixedPlain,
+            (true, false, 0) => Exporters::PlainGroups,
+            (true, false, _) => Exporters::RankedGroups(ranked),
+            (false, true, _) if !add_path => Exporters::Private,
+            _ => Exporters::Mixed,
+        }
     }
 
     pub(super) fn start_source_departure(
@@ -1239,19 +1261,7 @@ impl RibManager {
             return;
         };
         let done = match &mut page {
-            Page::Unicast(pass) => {
-                // Corrections, restoration and delivery can each spend the
-                // entire pressured receiver budget. Do not stack two walks.
-                let stop = !quiet && pass.walks_members();
-                let done = self.poll_unicast_release_distribution(pass, quiet);
-                if stop {
-                    self.source_departure
-                        .as_mut()
-                        .expect("active departure")
-                        .quiet_run_limit = Some(std::time::Duration::ZERO);
-                }
-                done
-            }
+            Page::Unicast(pass) => self.advance_departure_unicast(pass, quiet),
             Page::FlowSpec { keys, next } => {
                 let members = if quiet {
                     quiet_delivery_members(keys.len()).max(MEMBERS_PER_PAGE)
@@ -1279,6 +1289,20 @@ impl RibManager {
             work.primary = PrimaryTurn::CheckFrom { head, offset };
         }
         self.forget_page_refusals(&page);
+    }
+
+    fn advance_departure_unicast(&mut self, pass: &mut ReleaseDistribution, quiet: bool) -> bool {
+        // Corrections, restoration and delivery can each spend the entire
+        // pressured receiver budget. Do not stack two walks.
+        let stop = !quiet && pass.walks_members();
+        let done = self.poll_unicast_release_distribution(pass, quiet);
+        if stop {
+            self.source_departure
+                .as_mut()
+                .expect("active departure")
+                .quiet_run_limit = Some(std::time::Duration::ZERO);
+        }
+        done
     }
 
     fn end_source_departure(&mut self, source: PeerId, after: Option<AfterDeparture>) {

@@ -3,7 +3,9 @@
 
 use super::super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::super::outbound_owing::CursorFloors;
-use super::super::source_departure::{DEPARTURE_MEMBERS_PER_POLL, RECEIVER_ROWS_PER_POLL};
+use super::super::source_departure::{
+    DEPARTURE_MEMBERS_PER_POLL, Exporters, KEYS_PER_PAGE, RECEIVER_ROWS_PER_POLL,
+};
 use super::super::update_groups::admitted_recovery::SnapshotHandle;
 use super::super::update_groups::{GroupRibOut, GroupStageOutput, ReleaseFallback};
 use super::release_denials::{DENIALS_PER_POLL, MemberVerdicts, ReleaseDenials};
@@ -112,10 +114,7 @@ enum Phase {
 struct DepartureKeys {
     // Per-ASN verdicts for the current immutable group stage, across member pages.
     rs_verdicts: HashMap<(usize, u32), bool>,
-    shared: bool,
-    // Neither per-client-best nor multipath exporters: a quiet delivery unit
-    // can visit more members of this page.
-    wide: bool,
+    exporters: Exporters,
     best: HashSet<Prefix>,
     held: HashSet<Prefix>,
 }
@@ -150,6 +149,17 @@ pub(in crate::manager) struct ReleaseDistribution {
 }
 
 impl ReleaseDistribution {
+    // The private bucket runs separately from every staged group. Reuse the
+    // ranking cursor and its intersection with best; keep the outer page
+    // pinned until every scope has reached every member.
+    fn next_private_scope(&mut self, manager: &mut RibManager) {
+        self.next_member = 0;
+        self.pcb_scope.clear();
+        let start = self.pcb_keys.len().saturating_sub(KEYS_PER_PAGE);
+        self.pcb_scope.extend(self.pcb_keys.drain(start..));
+        manager.log_release_owed_rows(&self.pcb_scope, self.floors);
+    }
+
     /// The paced job whose fallbacks this pass counts.
     fn paced_job(&self) -> PacedJob {
         if self.departure.is_some() {
@@ -164,16 +174,14 @@ impl ReleaseDistribution {
         affected: HashSet<Prefix>,
         best: HashSet<Prefix>,
         held: HashSet<Prefix>,
-        shared: bool,
-        wide: bool,
+        exporters: Exporters,
     ) -> Self {
         Self {
             departure: Some(Box::new(DepartureKeys {
                 rs_verdicts: HashMap::new(),
                 best,
                 held,
-                shared,
-                wide,
+                exporters,
             })),
             ..Self::new(afi, affected)
         }
@@ -202,7 +210,7 @@ impl ReleaseDistribution {
         let members = (RECEIVER_ROWS_PER_POLL / key_count).clamp(1, DEPARTURE_MEMBERS_PER_POLL);
         // Group members walk only their per-member corrections. Private
         // receivers keep the narrower per-walk cap.
-        if keys.shared {
+        if keys.exporters == Exporters::PlainGroups {
             members
         } else {
             maximum.min(members)
@@ -347,7 +355,20 @@ impl RibManager {
                 } else if pass.prefixes.is_empty() {
                     Phase::Finish
                 } else {
-                    self.log_release_owed_rows(&pass.prefixes, pass.floors);
+                    // The private bucket sorts first. Publish its changes one
+                    // slice at a time: credit can run out between slices.
+                    if pass.prefixes.len() > KEYS_PER_PAGE
+                        && pass.groups.contains_key(&None)
+                        && pass
+                            .departure
+                            .as_ref()
+                            .is_some_and(|keys| keys.exporters == Exporters::MixedPlain)
+                    {
+                        pass.pcb_keys.extend(pass.prefixes.iter().copied());
+                        pass.next_private_scope(self);
+                    } else {
+                        self.log_release_owed_rows(&pass.prefixes, pass.floors);
+                    }
                     if pass.groups.len() - usize::from(pass.groups.contains_key(&None))
                         == self.group_ribs.len()
                     {
@@ -635,7 +656,11 @@ impl RibManager {
                     _ => None,
                 };
                 let restored = pinned.is_some();
-                let maximum = if pass.departure.as_ref().is_some_and(|keys| !keys.shared) {
+                let maximum = if pass
+                    .departure
+                    .as_ref()
+                    .is_some_and(|keys| keys.exporters != Exporters::PlainGroups)
+                {
                     super::super::source_departure::MEMBERS_PER_PAGE
                 } else {
                     RELEASE_MEMBERS_PER_POLL
@@ -653,7 +678,9 @@ impl RibManager {
                 } else if rs_group {
                     pass.member_limit(maximum)
                 } else if quiet_departure
-                    && let Some(keys) = pass.departure.as_ref().filter(|keys| keys.wide)
+                    && let Some(keys) = pass.departure.as_ref().filter(|keys| {
+                        matches!(keys.exporters, Exporters::PlainGroups | Exporters::Private)
+                    })
                 {
                     super::super::source_departure::quiet_delivery_members(
                         pass.prefixes.len() + keys.held.len(),
@@ -732,6 +759,14 @@ impl RibManager {
                     }
                     self.settle_eor_after_pass();
                     let target = peers[0];
+                    if group.is_none() && !pass.pcb_keys.is_empty() && !self.owing_peers.is_empty()
+                    {
+                        // A keyed set can become a whole-family cursor here.
+                        // Cover later slices without rewalking the roster.
+                        for &peer in &peers[..served] {
+                            self.collect_owed_floors(peer, &mut pass.floors);
+                        }
+                    }
                     end = pass.next_member + served;
                     pass.next_member = end;
                     pass.phase = Phase::Deliver;
@@ -742,6 +777,10 @@ impl RibManager {
                 }
                 if end == pass.current.len() {
                     let staged_gid = pass.staged.keys().next().copied();
+                    if staged_gid.is_none() && !pass.pcb_keys.is_empty() {
+                        pass.next_private_scope(self);
+                        return false;
+                    }
                     pass.staged.clear();
                     pass.proof = None;
                     if let Some(keys) = &mut pass.departure {
@@ -1009,8 +1048,7 @@ mod tests {
             changed.clone(),
             changed,
             HashSet::new(),
-            true,
-            true,
+            Exporters::PlainGroups,
         );
         let visit = |manager: &mut RibManager, pass: &mut ReleaseDistribution| {
             let before = manager.adj_rib_out_commit_stats.owed_peer_scans;

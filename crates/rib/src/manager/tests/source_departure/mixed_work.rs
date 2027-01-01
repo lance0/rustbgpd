@@ -103,3 +103,19 @@ async fn mixed_departure_does_not_yield_between_every_pinned_step() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn mixed_departure_stages_plain_groups_once_per_wide_page() {
+    let small = Box::pin(mixed_work(8)).await;
+    let large = Box::pin(mixed_work(32)).await;
+    for (members, [_, stages, deliveries]) in [(8_usize, small), (32_usize, large)] {
+        let pages = 1000_usize.div_ceil(WIDE_KEYS_PER_PAGE);
+        assert!(stages <= 2 * (pages + 1), "{stages} stages");
+        assert!(
+            deliveries
+                <= 1000_usize.div_ceil(KEYS_PER_PAGE)
+                    + (pages + 1) * (1 + (members - 1).div_ceil(MEMBERS_PER_PAGE)),
+            "{deliveries} deliveries"
+        );
+    }
+}
