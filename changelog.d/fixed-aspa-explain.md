@@ -1,6 +1,11 @@
 ### Fixed
 
-- `rbgp rib --explain` and `rbgp rib lookup` now show `valid` and `unknown`
-  as well as `invalid` for the winner and each candidate. An absent verdict
-  stays absent. The [route-server recipe](../docs/cookbook/route-server.md#mark-then-reject-aspa-invalid-paths)
-  shows how to observe ASPA before enabling rejection.
+- `rbgp rib --explain` and `rib lookup` show ASPA `valid`, `unknown` and
+  `invalid` when present for winners and candidates. See the [route-server
+  recipe](../docs/cookbook/route-server.md#mark-then-reject-aspa-invalid-paths).
+  When eBGP wins a tie, injected routes show as local, not iBGP; reason code
+  unchanged.
+- Import explain reports `withdrawn`, not `permit`, for plain or Add-Path
+  unicast omitted at enhanced refresh end or timeout. `CACHE_DISABLED` and
+  nonzero CLI exit apply even with a path ID. Canceling an RT or RO in another
+  encoding no longer duplicates statement changes.

@@ -1,6 +1,4 @@
 ### Added
 
-- `rbgp doctor` now emits an advisory `mrt.retention` warning (exit status 0)
-  when `[mrt]` is configured without `max_files`, reminding operators that
-  every periodic and on-demand MRT dump is otherwise retained indefinitely on
-  disk.
+- `rbgp doctor` warns (`mrt.retention`, exit 0) when `[mrt]` lacks
+  `max_files`. This keeps all periodic and on-demand dumps.

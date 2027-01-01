@@ -1,6 +1,9 @@
 ### Fixed
 
-- For global and VPN FlowSpec, rustbgpd ignores a nonempty next-hop field
-  in `MP_REACH_NLRI` instead of resetting the session (RFC 8955 §4,
-  erratum 7654). The field must fit inside the attribute. Export still
-  writes length 0.
+- RFC 9117 rechecks replacement FlowSpec rules on cover changes and no longer
+  advertises a backup on a lost cover. Global and VPN FlowSpec ignore a
+  nonempty hop that fits inside MP_REACH and `set next-hop` in import, explain
+  and `.rpol` tests. Export sends an empty hop (RFC 8955 erratum 7654).
+- FlowSpec errors name the operator term's position. Masks and
+  `ListLeasedKeys` rule or RD tokens reject `+` in hex. `rbgp` reports bad
+  snapshot hex by byte count, not value.

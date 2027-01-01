@@ -1,40 +1,28 @@
 ### Fixed
 
-- `next_hop_ownership = "strict_peer"` accepts a member's own global IPv6
-  next hop paired with a link-local address. It drops the link-local part.
-- A new inbound connection can replace one that died during OPEN, including
-  a second reconnect during Graceful Restart. This could take four minutes.
-  After an outbound attempt, the wait is usually five seconds. The unknown
-  peer warning suggests checking the source address.
-- In a range that accepts any AS, another AS at the same address no longer
-  inherits routes or counters. Disabling a member holds.
-- `rbgp neighbor ADDRESS refresh-out` sends Enhanced Route Refresh markers
-  after initial End-of-RIB to peers that advertised capability 70. It skips
-  families waiting for the peer's first ORF or plain ROUTE-REFRESH.
-  Even tables of 10,000 or more routes go out in one step for those peers.
-- A resend requested during unicast selection release no longer misses
-  that release. Selection holds and initial End-of-RIB can still delay
-  `refresh-out` until the [restart window](../docs/reference/configuration.md#planned-restart-window) ends.
-- `rbgp prepare-restart` uses the shortest negotiated stale time. Allow
-  dynamic peers time to dial back. Kernel routes can disappear during
-  restart. JSON and gRPC add `is_dynamic` and `kernel_routes`. Older daemons
-  omit both (JSON `null`, not false) and skip the disk check.
-- The new daemon refuses restart preparation if the state directory is full
-  or unwritable, the marker is a directory or the disk takes over 5 seconds.
-  With `rbgp prepare-restart && systemctl restart rustbgpd` the daemon keeps
-  running. Fix the [disk](../docs/how-to/deployment.md#full-or-read-only-disk)
-  first. Startup can fail with `the directory of the socket … is not writable`.
-- When a large client disconnects, other clients' EVPN and VPN updates no
-  longer wait for all its withdrawals.
-- For iBGP and eBGP with `accept_origin_validation_state = true`, only
-  the highest RFC 8097 state survives. Values above 2 cause a warning and
-  are discarded. Route-server clients keep all states.
-- A BGP-LS attribute with only a bad Partial bit is dropped, not its route.
-  Other families lose the attribute. Local EVPN `sticky_macs` always use
-  MAC Mobility sequence zero. An empty IPv4 UPDATE with an ignored attribute
-  no longer counts as End-of-RIB.
-- After an L2VNI edit, `rbgp evpn instances` drops old status and errors.
-  Late reports no longer announce or withdraw the new SVI MAC route.
-- BFD times shorter intervals from the last successful send, can report
-  state changes between sends and polls before slowing down. A delayed
-  Final cannot acknowledge an unsent Poll.
+- `next_hop_ownership = "strict_peer"` accepts a member's global IPv6 hop and
+  strips its link-local companion. IPv4 MP_REACH export keeps an IPv4 hop when
+  iBGP or route-server clients cannot use an IPv6 rewrite.
+- An inbound reconnect can replace a connection lost during OPEN, even twice
+  during GR. Negotiating zero hold at initial timeout no longer causes a 4/0
+  reset 240 s later.
+- In any-AS ranges, a different AS at the same address inherits neither routes
+  nor counters. Disabling a member holds.
+- `rbgp neighbor ADDRESS refresh-out` brackets resends for capability-70 peers
+  after initial End-of-RIB, even for 10,000+ routes in one step. It skips
+  families awaiting ORF or plain ROUTE-REFRESH. Resends no longer miss
+  selection release but can wait for the [restart
+  window](../docs/reference/configuration.md#planned-restart-window).
+- `rbgp prepare-restart` uses the shortest negotiated stale time and refuses a
+  full or unwritable state directory, directory in place of a marker or
+  [disk](../docs/how-to/deployment.md#full-or-read-only-disk) writes over 5 s.
+  Startup can report `the directory of the socket … is not writable`.
+- BFD times shorter intervals from the last successful send. A delayed Final
+  cannot acknowledge an unsent Poll. Removal stops `AdminDown` retries before
+  five minutes (covers `DetectMult = 255` at 1 s; formerly up to 12.67 days
+  with maximum `RequiredMinRx`). Failure clears stale routes even during a
+  strict-BFD rebuild.
+- RTC ignores trailing prefix padding. RFC 8097 states above 2 trigger a
+  warning. Non-BGP-LS routes lose the BGP-LS attribute. Notification,
+  malformed UPDATE and EVPN discard metrics group unknown codes under `other`;
+  session events retain the original codes.

@@ -1,8 +1,5 @@
 ### Fixed
 
-- `[policy.explain]` now bounds each session's remembered evicted-key set to
-  `min(4 * cache_size, 2,097,152)` entries instead of always permitting up to
-  2,097,152 entries regardless of `cache_size`, cutting per-session eviction
-  tracking at the default `cache_size = 4096` from up to 38–72 MB down to
-  about 310–550 KB while preserving conservative `EVICTED` answers after
-  overflow.
+- `[policy.explain]` tracks at most four times `cache_size` evictions per
+  session (ceiling 2,097,152). At 4,096 entries, memory falls from up to 38–72
+  MB to about 310–550 KB. Unknown keys still give `EVICTED` after overflow.

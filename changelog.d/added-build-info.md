@@ -1,5 +1,4 @@
 ### Added
 
-- The `bgp_build_info{version}` gauge reports the running daemon version
-  shown by `rbgp health`. The Grafana overview dashboard now lists versions
-  by instance so operators can track upgrades.
+- `bgp_build_info{version}` and the Grafana overview show the `rbgp health`
+  version per instance.
