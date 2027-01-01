@@ -7062,6 +7062,15 @@ an `RTM_NEWROUTE` (`fe80::/64`) or `RTNLGRP_LINK` link-up event matching a
 held scoped link-local next hop's output interface, and the periodic reconcile
 all wake retries. These holds are derived runtime state and are not persisted.
 
+Linux removes every IPv4 route of an interface that goes down without a route
+notification, so status shows such a route as installed until the next pass.
+When a route without a gateway appears whose prefix contains the next hop of an
+installed route, normally the interface's own subnet as the interface returns,
+a pass runs about 200 ms later and installs the missing routes. This also
+covers VLANs, a deleted and recreated interface and a static route to the
+interface. Other interfaces start no pass. If the notification is lost, the
+periodic reconcile repairs the routes within about 30 seconds.
+
 ### FIB route limits
 
 If either `allowed_peer_groups` or `allowed_neighbors` is nonempty, the

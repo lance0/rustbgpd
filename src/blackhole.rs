@@ -4269,6 +4269,7 @@ pub(super) mod tests {
             metric: 0,
             prefix,
             oif: None,
+            on_link: false,
             protocol: if protocol_is_bgp { 186 } else { 4 },
             route_type,
         }
