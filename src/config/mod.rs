@@ -73,6 +73,20 @@ pub(crate) use validation::{
     effective_prefix, effective_prefix_str, format_local_asn_self_prepend_error,
 };
 
+/// Validate before narrowing the API field. Use the same rule when reading
+/// a table or accepting a persisted route as evidence of ownership.
+pub(crate) fn fib_protocol(value: u32, name: &str) -> Result<u8, String> {
+    match u8::try_from(value) {
+        Ok(197) => Err(format!(
+            "name {name:?}: protocol 197 is reserved for SRv6 edge; choose another protocol in 5..=255"
+        )),
+        Ok(number @ 5..=255) => Ok(number),
+        _ => Err(format!(
+            "name {name:?}: protocol {value} must be in 5..=255; Linux reserves 0 to 4"
+        )),
+    }
+}
+
 /// Map entries in sorted name order so validation diagnostics and
 /// persistence-side checks do not depend on `HashMap` seed order.
 fn sorted_by_name<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {

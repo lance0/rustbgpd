@@ -22,6 +22,7 @@ fn table(name: &str, table_id: u32, metric: u32, allowed_neighbors: &[PeerId]) -
         name: name.to_string(),
         table_id,
         metric,
+        protocol: 186,
         families: vec!["ipv4_unicast".to_string()],
         allowed_peer_groups: Vec::new(),
         allowed_neighbors: allowed_neighbors

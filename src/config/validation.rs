@@ -3754,7 +3754,7 @@ fn validate_managed_ip_vrf_bindings(config: &Config) -> Result<(), ConfigError> 
         .map(|l3vxlan| (l3vxlan.name.as_str(), l3vxlan))
         .collect();
     // Keep Type-5 and general unicast writers in separate tables.
-    // Both use RTPROT_BGP and can share the same kernel metric
+    // Protocol does not isolate writers that share a kernel metric
     // (e.g. Linux assigns 1024 to IPv6 Type-5 routes). A row bound to
     // a managed VRF shares that VRF's table_id and is rejected by the
     // managed-VRF collision check in `validate_managed_netdevs` first.
@@ -4338,6 +4338,8 @@ fn validate_fib_tables(config: &Config) -> Result<(), ConfigError> {
                 ),
             });
         }
+        super::fib_protocol(u32::from(table.protocol), &table.name)
+            .map_err(|reason| ConfigError::InvalidFibTable { reason })?;
         if table.families.is_empty() {
             return Err(ConfigError::InvalidFibTable {
                 reason: format!("name {:?}: families must not be empty", table.name),

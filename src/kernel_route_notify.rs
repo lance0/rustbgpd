@@ -113,9 +113,8 @@ pub(crate) struct KernelRouteEvent {
     /// Output interface index (`RTA_OIF` on route notifications, or
     /// `ifi_index` on `LinkUp` notifications).
     pub oif: Option<u32>,
-    /// `RTPROT_BGP` — our install protocol, half of each actor's
-    /// ownership signature.
-    pub protocol_is_bgp: bool,
+    /// Linux route protocol byte; zero for link notifications.
+    pub protocol: u8,
     /// Reduced route type.
     pub route_type: KernelRouteType,
 }
@@ -324,7 +323,7 @@ pub(crate) fn parse_kernel_route_event(
     msg: &netlink_packet_route::route::RouteMessage,
 ) -> KernelRouteEvent {
     use netlink_packet_route::AddressFamily;
-    use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteProtocol, RouteType};
+    use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteType};
     use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix};
 
     let mut table_id = u32::from(msg.header.table);
@@ -367,7 +366,7 @@ pub(crate) fn parse_kernel_route_event(
         metric,
         prefix,
         oif,
-        protocol_is_bgp: msg.header.protocol == RouteProtocol::Bgp,
+        protocol: u8::from(msg.header.protocol),
         route_type: match msg.header.kind {
             RouteType::Unicast => KernelRouteType::Unicast,
             RouteType::BlackHole => KernelRouteType::BlackHole,
@@ -388,7 +387,7 @@ pub(crate) fn parse_kernel_link_up_event(
         metric: 0,
         prefix: None,
         oif: Some(msg.header.index),
-        protocol_is_bgp: false,
+        protocol: 0,
         route_type: KernelRouteType::Other,
     }
 }
@@ -520,7 +519,7 @@ mod tests {
             );
             let event = parse_kernel_route_event(KernelRouteEventKind::Del, &msg);
             assert_eq!(event.table_id, 1000);
-            assert!(event.protocol_is_bgp);
+            assert_eq!(event.protocol, u8::from(RouteProtocol::Bgp));
             assert_eq!(event.route_type, KernelRouteType::Unicast);
         }
 

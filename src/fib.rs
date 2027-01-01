@@ -356,6 +356,8 @@ impl FibRouteKey {
 /// peer and path metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FibRouteValue {
+    /// Linux protocol used for this installation, even after a table edit.
+    pub protocol: u8,
     /// Operator-facing table name from `[[fib_tables]]`.
     pub table_name: String,
     /// Kernel forwarding value.
@@ -382,14 +384,15 @@ impl FibRouteValue {
     /// Match a projected row's value fields without allocating its table name.
     fn matches_projection(
         &self,
-        table_name: &str,
+        table: &FibTableConfig,
         target: &FibRouteTarget,
         peer: IpAddr,
         peer_scope: AspaContextId,
         origin_type: RouteOrigin,
         path_id: u32,
     ) -> bool {
-        self.table_name == table_name
+        self.table_name == table.name
+            && self.protocol == table.protocol
             && self.target == *target
             && self.target.primary_next_hop() == target.primary_next_hop()
             && self.peer == peer
@@ -499,6 +502,7 @@ impl std::ops::DerefMut for FibRoute {
 }
 
 impl FibRoute {
+    #[cfg(test)]
     pub(crate) fn new(
         key: FibRouteKey,
         table_name: String,
@@ -508,9 +512,10 @@ impl FibRoute {
         origin_type: RouteOrigin,
         path_id: u32,
     ) -> Self {
-        Self {
+        Self::with_value(
             key,
-            value: Arc::new(FibRouteValue {
+            Arc::new(FibRouteValue {
+                protocol: crate::config::DEFAULT_FIB_PROTOCOL,
                 table_name,
                 target,
                 peer,
@@ -518,9 +523,7 @@ impl FibRoute {
                 origin_type,
                 path_id,
             }),
-            pass: AtomicU8::default(),
-            recovered: false,
-        }
+        )
     }
 
     pub(crate) fn with_value(key: FibRouteKey, value: Arc<FibRouteValue>) -> Self {
@@ -537,13 +540,13 @@ impl FibRoute {
     /// so the source allocation alone does not identify its new label.
     pub(crate) fn rename_tables<'a>(
         routes: impl Iterator<Item = &'a mut Self>,
-        names: &BTreeMap<FibTableKey, &str>,
+        tables: &BTreeMap<FibTableKey, &FibTableConfig>,
     ) -> bool {
         let mut renamed = BTreeMap::new();
         let mut changed = false;
         for route in routes {
             let table = route.key.table_key();
-            let Some(&name) = names.get(&table) else {
+            let Some(name) = tables.get(&table).map(|t| t.name.as_str()) else {
                 continue;
             };
             if route.table_name == name {
@@ -568,6 +571,10 @@ impl FibRoute {
         Arc::make_mut(&mut self.value).peer_scope = scope;
     }
 
+    pub(crate) fn same_installation(&self, other: &Self) -> bool {
+        self.protocol == other.protocol && self.target == other.target
+    }
+
     fn same_owned_row(&self, other: &Self) -> bool {
         self.key == other.key && self.value.same_value(&other.value)
     }
@@ -585,7 +592,7 @@ impl FibRouteValueSharer {
     fn project(
         &mut self,
         key: FibRouteKey,
-        table: &str,
+        table: &FibTableConfig,
         route: &Route,
         target: FibRouteTarget,
     ) -> FibRoute {
@@ -603,14 +610,17 @@ impl FibRouteValueSharer {
         {
             return FibRoute::with_value(key, Arc::clone(value));
         }
-        let projected = FibRoute::new(
+        let projected = FibRoute::with_value(
             key,
-            table.to_owned(),
-            target,
-            peer,
-            scope,
-            route.origin_type,
-            route.path_id,
+            Arc::new(FibRouteValue {
+                table_name: table.name.clone(),
+                protocol: table.protocol,
+                target,
+                peer,
+                peer_scope: scope,
+                origin_type: route.origin_type,
+                path_id: route.path_id,
+            }),
         );
         self.previous = Some(Arc::clone(&projected.value));
         projected
@@ -926,7 +936,7 @@ pub(crate) struct FibKernelSnapshot {
 
 impl FibKernelRoute {
     fn matches(&self, route: &FibRoute) -> bool {
-        self.protocol == FibKernelProtocol::Bgp && self.target == route.target
+        self.protocol == route.protocol && self.target == route.target
     }
 }
 
@@ -949,7 +959,7 @@ impl FibKernelSnapshot {
                     key,
                     FibKernelRoute {
                         target: route.target.clone(),
-                        protocol: FibKernelProtocol::Bgp,
+                        protocol: route.protocol,
                     },
                 );
             } else if !reordered
@@ -1040,14 +1050,14 @@ impl FibKernelSnapshot {
 
     /// Unlike ownership, selector conflicts include nexthop objects:
     /// Linux `ip6_route_del` can select one before checking the gateway.
-    /// A delete can select an earlier overlapping BGP group. Also check
+    /// A delete can select an earlier overlapping group with the same protocol. Also check
     /// later aliases: the dump projection omits details such as preferred
     /// source, so two exact matches cannot identify which one we installed.
     pub(crate) fn delete_conflict(&self, first: &FibKernelRoute, route: &FibRoute) -> bool {
         let aliases = self.aliases.get(&route.key).into_iter().flatten();
         let mut rows = std::iter::once(first).chain(aliases).enumerate();
         for (row_index, row) in rows.by_ref() {
-            if row.protocol == FibKernelProtocol::Bgp
+            if row.protocol == route.protocol
                 && matches!(route.key.prefix, Prefix::V6(_))
                 && self.nexthop_object_rows.contains(&(route.key, row_index))
             {
@@ -1059,7 +1069,7 @@ impl FibKernelSnapshot {
                 }
                 break;
             }
-            if row.protocol == FibKernelProtocol::Bgp
+            if row.protocol == route.protocol
                 && row.target.next_hops.iter().any(|hop| {
                     let route_hop = route.target.next_hops[0];
                     hop.addr.is_unspecified()
@@ -1083,16 +1093,7 @@ pub(crate) struct FibKernelRoute {
     /// Kernel forwarding value.
     pub target: FibRouteTarget,
     /// Kernel route protocol marker.
-    pub protocol: FibKernelProtocol,
-}
-
-/// Route protocol marker needed for foreign-route preservation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FibKernelProtocol {
-    /// `RTPROT_BGP`.
-    Bgp,
-    /// Any non-BGP protocol.
-    Other,
+    pub protocol: u8,
 }
 
 /// Suppression or conflict reason produced by projection / diff.
@@ -1323,7 +1324,7 @@ pub(crate) enum FibOp {
     /// Add a missing daemon-owned route.
     Add(FibRoute),
     /// Refresh owned metadata for an already-owned route whose kernel value is
-    /// still correct. `RTPROT_BGP` alone is not ownership proof, so this is
+    /// still correct. The protocol number alone is not ownership proof, so this is
     /// deliberately not used to adopt pre-existing kernel rows after restart.
     Adopt(FibRoute),
     /// Replace an owned route when the kernel still matches the previously
@@ -1707,7 +1708,7 @@ impl FibIntentBuilder {
                 // present by the check above) so the scalar surface stays
                 // consistent with the row's best-route metadata.
                 let target = FibRouteTarget::from_set_with_best_hop(best_next_hop, eligible);
-                let projected = state.values.project(key, table.name, route, target);
+                let projected = state.values.project(key, table.table, route, target);
                 state.intent.insert_projected(
                     projected,
                     prior,
@@ -2189,7 +2190,7 @@ pub(crate) fn compute_fib_diff(
             (Some(previous), Some(first)) if !kernel.contains_owned(first, previous) => {
                 push_owned_route_drifted(&mut plan, previous);
             }
-            (Some(previous), Some(first)) if previous.target != desired.target => {
+            (Some(previous), Some(first)) if !previous.same_installation(desired) => {
                 // REPLACE targets the first alias. It must be our only
                 // match, and the new target must not already belong to
                 // another writer when we stage the write-ahead record.
@@ -2427,7 +2428,7 @@ mod tests {
         )
     }
 
-    fn kernel(next_hop: &str, protocol: FibKernelProtocol) -> FibKernelRoute {
+    fn kernel(next_hop: &str, protocol: u8) -> FibKernelRoute {
         FibKernelRoute {
             target: FibRouteTarget::single(ip(next_hop)),
             protocol,
@@ -2941,7 +2942,10 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(existing.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                existing.key,
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
 
@@ -2973,7 +2977,7 @@ mod tests {
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(
                 withdrawn.key,
-                kernel("203.0.113.1", FibKernelProtocol::Bgp),
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
             )]),
             ..Default::default()
         };
@@ -3007,7 +3011,10 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(existing.key, kernel("203.0.113.8", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                existing.key,
+                kernel("203.0.113.8", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
 
@@ -3185,7 +3192,10 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(route.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                route.key,
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
         let intent = FibIntent {
@@ -3213,7 +3223,10 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                key,
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
         let intent = FibIntent {
@@ -3237,7 +3250,10 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(previous.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                previous.key,
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
         let intent = FibIntent {
@@ -3261,14 +3277,17 @@ mod tests {
             routes: BTreeMap::from([(ours.key, ours.clone())]),
             ..Default::default()
         };
-        let other = kernel("203.0.113.2", FibKernelProtocol::Other);
+        let other = kernel("203.0.113.2", 4);
         let mut read = FibKernelSnapshot {
             routes: BTreeMap::from([(ours.key, other.clone())]),
             nexthop_object_rows: BTreeSet::from([(ours.key, 0)]),
             ..Default::default()
         };
         let later = FibKernelSnapshot {
-            routes: BTreeMap::from([(ours.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                ours.key,
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             aliases: BTreeMap::from([(ours.key, vec![other])]),
             nexthop_object_rows: BTreeSet::from([(ours.key, 1)]),
             ..Default::default()
@@ -3295,7 +3314,10 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(previous.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                previous.key,
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
         let intent = FibIntent {
@@ -3841,7 +3863,10 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(key, kernel("203.0.113.9", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                key,
+                kernel("203.0.113.9", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
         let intent = FibIntent {
@@ -3873,7 +3898,10 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(key, kernel("203.0.113.2", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                key,
+                kernel("203.0.113.2", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
         let intent = FibIntent {
@@ -3904,14 +3932,14 @@ mod tests {
             owned.routes.insert(r.key, r);
         }
         for n in [2, 3, 5, 6] {
-            snapshot
-                .routes
-                .insert(route(n).key, kernel("203.0.113.1", FibKernelProtocol::Bgp));
+            snapshot.routes.insert(
+                route(n).key,
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
+            );
         }
-        snapshot.routes.insert(
-            route(1).key,
-            kernel("203.0.113.2", FibKernelProtocol::Other),
-        );
+        snapshot
+            .routes
+            .insert(route(1).key, kernel("203.0.113.2", 4));
 
         let plan = compute_fib_diff(&intent, &owned, &snapshot);
         assert_eq!(
@@ -3936,7 +3964,10 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(route.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                route.key,
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
 
@@ -3954,7 +3985,10 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(route.key, kernel("203.0.113.9", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                route.key,
+                kernel("203.0.113.9", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
 
@@ -3972,7 +4006,7 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(route.key, kernel("203.0.113.1", FibKernelProtocol::Other))]),
+            routes: BTreeMap::from([(route.key, kernel("203.0.113.1", 4))]),
             ..Default::default()
         };
         let intent = FibIntent {
@@ -3991,7 +4025,7 @@ mod tests {
     fn foreign_kernel_route_at_desired_key_blocks_add() {
         let route = one_route(key(v4_prefix(2, 24)), "203.0.113.1");
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(route.key, kernel("203.0.113.9", FibKernelProtocol::Other))]),
+            routes: BTreeMap::from([(route.key, kernel("203.0.113.9", 4))]),
             ..Default::default()
         };
         let intent = FibIntent {
@@ -4013,7 +4047,10 @@ mod tests {
     fn preexisting_bgp_kernel_route_with_same_value_is_foreign_without_owned_state() {
         let route = one_route(key(v4_prefix(2, 24)), "203.0.113.1");
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(route.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                route.key,
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
         let intent = FibIntent {
@@ -4035,7 +4072,10 @@ mod tests {
     fn preexisting_bgp_kernel_route_with_wrong_value_is_foreign_without_owned_state() {
         let desired = one_route(key(v4_prefix(2, 24)), "203.0.113.1");
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(desired.key, kernel("203.0.113.9", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                desired.key,
+                kernel("203.0.113.9", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
         let intent = FibIntent {
@@ -4056,10 +4096,7 @@ mod tests {
     #[test]
     fn foreign_kernel_route_not_owned_and_not_desired_is_ignored() {
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(
-                key(v4_prefix(2, 24)),
-                kernel("203.0.113.9", FibKernelProtocol::Other),
-            )]),
+            routes: BTreeMap::from([(key(v4_prefix(2, 24)), kernel("203.0.113.9", 4))]),
             ..Default::default()
         };
 
@@ -4374,7 +4411,7 @@ mod tests {
             key,
             FibKernelRoute {
                 target: projected.target.clone(),
-                protocol: FibKernelProtocol::Bgp,
+                protocol: crate::config::DEFAULT_FIB_PROTOCOL,
             },
         );
         let mut owned = FibOwnedState {
@@ -4603,7 +4640,7 @@ mod tests {
                 key,
                 FibKernelRoute {
                     target: target_from_addrs(["203.0.113.2", "203.0.113.1"]),
-                    protocol: FibKernelProtocol::Bgp,
+                    protocol: crate::config::DEFAULT_FIB_PROTOCOL,
                 },
             )]),
             ..Default::default()
@@ -4635,7 +4672,10 @@ mod tests {
             ..Default::default()
         };
         let kernel = FibKernelSnapshot {
-            routes: BTreeMap::from([(key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            routes: BTreeMap::from([(
+                key,
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
             ..Default::default()
         };
         let intent = FibIntent {
@@ -4699,15 +4739,15 @@ mod tests {
             routes: BTreeMap::from([
                 (
                     owned_keep.key,
-                    kernel("203.0.113.1", FibKernelProtocol::Bgp),
+                    kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
                 ),
                 (
                     owned_reject.key,
-                    kernel("203.0.113.2", FibKernelProtocol::Bgp),
+                    kernel("203.0.113.2", crate::config::DEFAULT_FIB_PROTOCOL),
                 ),
                 (
                     owned_replace.key,
-                    kernel("203.0.113.3", FibKernelProtocol::Bgp),
+                    kernel("203.0.113.3", crate::config::DEFAULT_FIB_PROTOCOL),
                 ),
             ]),
             ..Default::default()
@@ -4750,15 +4790,15 @@ mod tests {
             routes: BTreeMap::from([
                 (
                     owned_keep.key,
-                    kernel("203.0.113.1", FibKernelProtocol::Bgp),
+                    kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
                 ),
                 (
                     owned_reject.key,
-                    kernel("203.0.113.2", FibKernelProtocol::Bgp),
+                    kernel("203.0.113.2", crate::config::DEFAULT_FIB_PROTOCOL),
                 ),
                 (
                     owned_replace.key,
-                    kernel("203.0.113.3", FibKernelProtocol::Bgp),
+                    kernel("203.0.113.3", crate::config::DEFAULT_FIB_PROTOCOL),
                 ),
             ]),
             ..Default::default()

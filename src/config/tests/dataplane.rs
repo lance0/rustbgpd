@@ -164,6 +164,79 @@ families = ["ipv4_flowspec"]
 }
 
 #[test]
+fn fib_tables_protocol_defaults_and_validates_range() {
+    let table_toml = |protocol: Option<i64>| {
+        let protocol = protocol.map_or_else(String::new, |value| format!("protocol = {value}\n"));
+        format!(
+            "{}\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n{protocol}",
+            valid_toml()
+        )
+    };
+    assert_eq!(DEFAULT_FIB_PROTOCOL, 186);
+    assert_eq!(
+        parse(&table_toml(None)).unwrap().fib_tables[0].protocol,
+        DEFAULT_FIB_PROTOCOL
+    );
+    for value in [5, 186, 201, 255] {
+        assert_eq!(
+            parse(&table_toml(Some(value))).unwrap().fib_tables[0].protocol,
+            u8::try_from(value).unwrap(),
+            "protocol {value}"
+        );
+    }
+    for value in [0, 1, 2, 3, 4, 197] {
+        let error = parse(&table_toml(Some(value))).unwrap_err();
+        let ConfigError::InvalidFibTable { reason } = error else {
+            panic!("expected InvalidFibTable for protocol {value}, got {error}");
+        };
+        assert!(
+            reason.contains("protocol") && reason.contains("5..=255"),
+            "{reason}"
+        );
+        if value == 197 {
+            assert!(reason.contains("reserved for SRv6 edge"), "{reason}");
+        }
+    }
+    for value in [-1, 256, 1000] {
+        assert!(
+            matches!(
+                parse(&table_toml(Some(value))).unwrap_err(),
+                ConfigError::Parse(_)
+            ),
+            "a value above 255 must fail deserialization without truncation"
+        );
+    }
+}
+
+#[test]
+fn fib_tables_protocol_change_is_hot_applied_and_transactional() {
+    let with_protocol = |protocol: Option<u8>| {
+        let protocol = protocol.map_or_else(String::new, |value| format!("protocol = {value}\n"));
+        parse(&format!(
+            "{}\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\nfamilies = [\"ipv4_unicast\"]\n{protocol}",
+            valid_toml()
+        ))
+        .unwrap()
+    };
+    let default = with_protocol(None);
+    let explicit_default = with_protocol(Some(DEFAULT_FIB_PROTOCOL));
+    assert!(!diff_config(&default, &explicit_default).has_any_changes());
+
+    let custom = with_protocol(Some(201));
+    assert_eq!(custom.fib_tables[0].protocol, 201);
+    for (old, new) in [(&default, &custom), (&custom, &default)] {
+        let diff = diff_config(old, new);
+        assert!(diff.fib_tables_changed);
+        assert!(!diff.fib_tables_requires_restart);
+        assert!(diff.has_reload_applied_changes());
+        assert!(!diff.has_restart_required_changes());
+        let class = classify_config_transaction_v1(&diff);
+        assert_eq!(class.supported_sections, vec!["[[fib_tables]]"]);
+        assert!(class.is_committable());
+    }
+}
+
+#[test]
 fn fib_tables_parse_guardrails() {
     let toml = format!(
         r#"

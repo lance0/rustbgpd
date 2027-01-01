@@ -3,6 +3,11 @@
 **Status:** Accepted
 **Date:** 2026-06-10
 
+> **Implementation note:** The general unicast FIB now records the installed
+> route protocol (default 186) with the next hops. Protocol alone does not
+> prove ownership. See [running beside zebra](../how-to/deployment.md#running-unicast-bgp-beside-frr-zebra).
+> The marker-based sweeps below have not changed.
+
 ## Context
 
 rustbgpd programs four kinds of Linux kernel state: unicast FIB routes

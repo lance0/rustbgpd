@@ -1220,6 +1220,19 @@
           "description": "Operator-facing handle for status output and CLI/API filters.\nUnique across `[[fib_tables]]`.",
           "type": "string"
         },
+        "protocol": {
+          "description": "Kernel route protocol number written on daemon-owned rows and used to\nrecognize drift. Default 186 (`RTPROT_BGP`, or `proto bgp`).\n0 to 4 are kernel, boot, or static protocols; 197 is reserved for `SRv6`\nedge. Both are rejected; 5 to 255 otherwise are accepted.",
+          "type": "integer",
+          "format": "uint8",
+          "default": 186,
+          "maximum": 255,
+          "minimum": 5,
+          "not": {
+            "enum": [
+              197
+            ]
+          }
+        },
         "table_id": {
           "description": "Linux route table id. Reserved tables are rejected at config\nvalidation time; use an explicit non-reserved table for the\nfirst general-FIB tranche.",
           "type": "integer",

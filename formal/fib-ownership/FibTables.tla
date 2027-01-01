@@ -26,6 +26,9 @@ RestartOn == "restart" \in Events
 \* The released-receipt coverage exists only in runs that include the
 \* "receipt" marker. Other configurations keep the earlier restart model.
 ReceiptOn == "receipt" \in Events
+\* Per-route protocol numbers exist only in runs that include the "protocol"
+\* marker. Other configurations keep the earlier model with one fixed protocol.
+ProtocolOn == "protocol" \in Events
 HoldWindow == 1
 
 Tables == {1, 2}
@@ -38,12 +41,25 @@ HoldsUnprojected == ~Rule("hold-projection-as-missing")
 Absent(want) == want = 0 \/ want = Unprojected
 Holdable(want) == want = 0 \/ (want = Unprojected /\ HoldsUnprojected)
 ReplaySeen(want) == want \in Hops \/ (want = Unprojected /\ Rule("hold-projection-as-missing"))
+\* The default route protocol 186 and one custom value 201. A foreign row may
+\* carry either number; a route with our number that is not in the receipt is
+\* still foreign.
+Protos == IF ProtocolOn THEN {186, 201} ELSE {186}
 \* A table's entry in a configuration: absent, one of two signatures that
-\* cover the prefix, or an entry without the prefix's address family.
-Entries == {"none", "one", "two", "other-family"}
-Covers(entry) == entry \in {"one", "two"}
-NoTables == [t \in Tables |-> "none"]
-Nothing == [t \in Tables |-> 0]
+\* cover the prefix, or an entry without the prefix's address family. The
+\* configured protocol is not part of the signature equality: an offline or
+\* online protocol edit keeps the receipt and replaces the old rows.
+Entries ==
+    {[sig |-> "none", proto |-> 186], [sig |-> "other-family", proto |-> 186]}
+    \cup {[sig |-> sig, proto |-> proto] : sig \in {"one", "two"}, proto \in Protos}
+Covers(entry) == entry.sig \in {"one", "two"}
+EntryProto(entry) == entry.proto
+DefaultEntry == [sig |-> "one", proto |-> 186]
+NoTables == [t \in Tables |-> [sig |-> "none", proto |-> 186]]
+NoRoute == [hop |-> 0, proto |-> 0]
+RVal(hop, proto) == [hop |-> hop, proto |-> proto]
+Nothing == [t \in Tables |-> NoRoute]
+NoDeadline == [t \in Tables |-> 0]
 Idle == [t \in Tables |-> <<>>]
 
 VARIABLES
@@ -57,23 +73,27 @@ Held(x, t) == RestartOn /\ x.hold[t] /\ ~x.replay[t]
 ---------------------------------------------------------------------------
 \* The kernel. A key (table, metric, prefix) holds a sequence of rows, as Linux
 \* keeps IPv4 routes with equal keys. "ours" is only for the properties: the
-\* daemon cannot see it. "object" is a BGP row through a nexthop object.
+\* daemon cannot see it. "object" is a BGP row through a nexthop object. A
+\* route value is the next hop and the protocol number the row carries.
 
-Row(ours, kind, hop) == [ours |-> ours, kind |-> kind, hop |-> hop]
-Mine(hop) == Row(TRUE, "bgp", hop)
-Foreign == {Row(FALSE, "static", 0)}
-    \cup {Row(FALSE, kind, hop) : kind \in {"bgp", "object"}, hop \in Hops}
+Row(ours, kind, hop, proto) == [ours |-> ours, kind |-> kind, hop |-> hop, proto |-> proto]
+Mine(route) == Row(TRUE, "bgp", route.hop, route.proto)
+Foreign == {Row(FALSE, "static", 0, 0)}
+    \cup {Row(FALSE, kind, hop, proto) : kind \in {"bgp", "object"}, hop \in Hops, proto \in Protos}
 
 Without(rows, i) == SubSeq(rows, 1, i - 1) \o SubSeq(rows, i + 1, Len(rows))
 \* After a reboot the old rows stay in the kernel but no longer prove ownership.
 Foreignize(rows) == [i \in 1..Len(rows) |-> [rows[i] EXCEPT !.ours = FALSE]]
 Least(set) == CHOOSE i \in set : \A j \in set : i <= j
 
-\* RTM_DELROUTE takes the first BGP row with the next hop. Linux matches the
-\* gateway of a nexthop object too.
-Hit(rows, hop) ==
+\* RTM_DELROUTE takes the first BGP row with the next hop and protocol.
+\* Linux rejects a delete whose protocol does not match the row, and matches
+\* the gateway of a nexthop object too. Replace changes the protocol of the
+\* first row atomically.
+Hit(rows, route) ==
     {i \in DOMAIN rows : rows[i].kind # "static"
-        /\ (rows[i].hop = hop \/ ~Rule("delete-names-next-hop"))}
+        /\ (rows[i].hop = route.hop \/ ~Rule("delete-names-next-hop"))
+        /\ (rows[i].proto = route.proto \/ ~Rule("delete-names-protocol"))}
 \* What the kernel does with a request: its rows afterward and the answer.
 Kernel(rows, op) ==
     CASE op[1] = "add" ->       \* NLM_F_EXCL
@@ -81,7 +101,8 @@ Kernel(rows, op) ==
         ELSE [rows |-> rows, ok |-> FALSE]
       [] op[1] = "replace" ->   \* the first row with this key
         IF rows = <<>> THEN [rows |-> <<Mine(op[2])>>, ok |-> TRUE]
-        ELSE IF \E i \in 2..Len(rows) : rows[i].kind = "bgp" /\ rows[i].hop = op[2]
+        ELSE IF \E i \in 2..Len(rows) :
+                rows[i].kind = "bgp" /\ rows[i].hop = op[2].hop /\ rows[i].proto = op[2].proto
         THEN [rows |-> rows, ok |-> FALSE]
         ELSE [rows |-> [rows EXCEPT ![1] = Mine(op[2])], ok |-> TRUE]
       [] op[1] = "remove" ->    \* a missing row is a success
@@ -96,48 +117,65 @@ Taken(rows, op) ==
 ---------------------------------------------------------------------------
 \* The receipt and the transition record.
 
-Outstanding(x, t) == x.own[t] # 0 \/ x.fly[t] # 0
+Outstanding(x, t) == x.own[t].hop # 0 \/ x.fly[t].hop # 0
+\* A non-default owner record carries the installed protocol for both prior and
+\* attempted values.
+Recorded(route) ==
+    IF Rule("receipt-records-protocol") \/ route.hop = 0 THEN route
+    ELSE RVal(route.hop, 186)
 \* write_owned_state_at
-Save(x) == [x EXCEPT !.disk = [own |-> x.own, fly |-> x.fly, tables |-> x.run,
-                               trans |-> x.trans, empty |-> x.empty, boot |-> x.boot,
-                               bootDeadline |-> x.disk.bootDeadline,
-                               waiting |-> IF ReceiptOn THEN x.hold ELSE x.disk.waiting]]
-\* record_write_ahead for one key
-Ahead(x, t, hop) ==
-    IF x.own[t] = 0 THEN [x EXCEPT !.own[t] = hop]
-    ELSE IF x.own[t] = hop THEN x ELSE [x EXCEPT !.fly[t] = hop]
+Save(x) == [x EXCEPT !.disk = [
+    own |-> [t \in Tables |-> Recorded(x.own[t])],
+    fly |-> [t \in Tables |-> Recorded(x.fly[t])],
+    tables |-> x.run, trans |-> x.trans, empty |-> x.empty, boot |-> x.boot,
+    bootDeadline |-> x.disk.bootDeadline, waiting |-> IF ReceiptOn THEN x.hold ELSE x.disk.waiting]]
+\* record_write_ahead for one key: the previous value stays in own and the
+\* attempted value goes to fly with its own protocol.
+Attempt(own, route) ==
+    IF Rule("ahead-records-attempted-protocol") \/ own.hop = 0 THEN route
+    ELSE RVal(route.hop, own.proto)
+Ahead(x, t, route) ==
+    IF x.own[t] = NoRoute THEN [x EXCEPT !.own[t] = route]
+    ELSE IF x.own[t] = route THEN x
+    ELSE [x EXCEPT !.fly[t] = Attempt(x.own[t], route)]
 \* merge_pending_transition_tables
 Merge(x, trans, prior) ==
     [t \in Tables |->
-        IF trans[t] = "none" /\ x.run[t] = "none" /\ Outstanding(x, t) THEN prior[t] ELSE trans[t]]
+        IF trans[t].sig = "none" /\ x.run[t].sig = "none" /\ Outstanding(x, t)
+        THEN prior[t] ELSE trans[t]]
 
 \* load_owned_state: which tables keep their records, by signature.
-Written(x) == {t \in Tables : x.disk.tables[t] # "none"}
-Previous(x) == {t \in Tables : x.disk.trans[t] # "none"}
+Written(x) == {t \in Tables : x.disk.tables[t].sig # "none"}
+Previous(x) == {t \in Tables : x.disk.trans[t].sig # "none"}
 Changing(x) ==
     x.disk.empty \/ (Previous(x) # {} /\ (x.file # NoTables \/ Written(x) = {}))
 Valid(x) ==
-    {t \in Tables : x.file[t] # "none" /\ x.file[t] \in {x.disk.tables[t], x.disk.trans[t]}}
+    {t \in Tables : x.file[t].sig # "none"
+        /\ x.file[t].sig \in {x.disk.tables[t].sig, x.disk.trans[t].sig}}
 Withdrawn(x) ==
     IF ~Rule("finish-table-change") THEN {}
-    ELSE {t \in Tables : x.file[t] = "none" /\ Changing(x) /\ (t \in Written(x)) # (t \in Previous(x))}
+    ELSE {t \in Tables : x.file[t].sig = "none" /\ Changing(x)
+        /\ (t \in Written(x)) # (t \in Previous(x))}
 Kept(x) ==
     IF Rule("compare-each-table") \/ Valid(x) = Written(x) THEN Valid(x) \cup Withdrawn(x) ELSE {}
 OtherEntry(x, t) ==
-    IF x.disk.tables[t] # x.file[t] THEN x.disk.tables[t] ELSE x.disk.trans[t]
+    IF x.disk.tables[t].sig # x.file[t].sig THEN x.disk.tables[t] ELSE x.disk.trans[t]
 
 ---------------------------------------------------------------------------
 \* What the worker makes of a dump.
 
-\* Whether a row shows the recorded value.
-Match(row, hop) ==
+\* Whether a row shows the recorded value, with or without its protocol.
+RowMatches(row, route, exact) ==
     /\ row.kind = "bgp" \/ (row.kind = "object" /\ ~Rule("skip-nexthop-objects"))
-    /\ row.hop = hop
-Shows(rows, hop) == hop # 0 /\ \E i \in DOMAIN rows : Match(rows[i], hop)
+    /\ row.hop = route.hop
+    /\ (row.proto = route.proto \/ ~exact)
+Match(row, route) == RowMatches(row, route, TRUE)
+Shows(rows, route) == route.hop # 0 /\ \E i \in DOMAIN rows : Match(rows[i], route)
+ShowsHop(rows, route) == route.hop # 0 /\ \E i \in DOMAIN rows : RowMatches(rows[i], route, FALSE)
 \* delete_conflict: an earlier row could match the same delete.
-Conflict(rows, hop) ==
+Conflict(rows, route) ==
     /\ Rule("skip-nexthop-objects")
-    /\ \E i \in DOMAIN rows : rows[i].kind = "object" /\ \A j \in 1..i : ~Match(rows[j], hop)
+    /\ \E i \in DOMAIN rows : rows[i].kind = "object" /\ \A j \in 1..i : ~Match(rows[j], route)
 
 \* tables_to_dump and ingest_route_message: the rows of one key in the dump.
 Listed(x, t) ==
@@ -155,8 +193,8 @@ Whole(x) == [t \in Tables |-> Listed(x, t)]
 \* value. The worker then reads the key again. A missing row without a request
 \* in flight normally leads to a request. A hold or a stop must recheck it.
 Unsettled(x, t, rows, stop) ==
-    /\ x.own[t] # 0 /\ ~Shows(rows, x.own[t]) /\ ~Shows(rows, x.fly[t])
-    /\ rows # <<>> \/ x.fly[t] # 0 \/ stop \/ Held(x, t)
+    /\ x.own[t].hop # 0 /\ ~Shows(rows, x.own[t]) /\ ~Shows(rows, x.fly[t])
+    /\ rows # <<>> \/ x.fly[t].hop # 0 \/ stop \/ Held(x, t)
 Read(x, dump, stop) ==
     [t \in Tables |-> IF Rule("read-again") /\ Unsettled(x, t, dump[t], stop) THEN Listed(x, t) ELSE dump[t]]
 \* The dump left out another program's row and showed ours. For the properties
@@ -166,35 +204,50 @@ Hidden(x, dump) ==
         /\ \A j \in DOMAIN dump[t] : dump[t][j] # x.kern[t][i]}
 
 Want(x, t) == IF Covers(x.run[t]) THEN x.want ELSE 0
+WantV(x, t) == IF Want(x, t) \in Hops THEN RVal(Want(x, t), EntryProto(x.run[t])) ELSE NoRoute
+\* A delete must name the protocol recorded for the row, not the protocol the
+\* table is configured with now.
+DeleteV(x, t, route) ==
+    IF Rule("delete-uses-recorded-protocol") \/ ~ProtocolOn \/ ~Covers(x.run[t])
+    THEN route ELSE RVal(route.hop, EntryProto(x.run[t]))
 \* resolve_in_flight for one key.
 Resolved(x, t, rows) ==
-    IF Rule("settle-lost-reply") /\ Shows(rows, x.fly[t]) /\ ~Shows(rows, x.own[t])
-    THEN x.fly[t] ELSE x.own[t]
+    LET exact == Rule("resolve-matches-protocol")
+        seen(route) == IF exact THEN Shows(rows, route) ELSE ShowsHop(rows, route)
+    IN IF Rule("settle-lost-reply") /\ seen(x.fly[t]) /\ ~seen(x.own[t])
+       THEN x.fly[t] ELSE x.own[t]
 \* compute_fib_diff for one key: the operation, "forget", or "blocked" when
 \* another program's row is in the way.
-Diff(want, own, rows, held) ==
-    IF held /\ want = Unprojected /\ HoldsUnprojected
+Set(route) == route.hop # 0
+SameRoute(a, b) == a = b \/ (~Rule("diff-compares-protocol") /\ a.hop = b.hop)
+Diff(x, t, want, own, rows, held) ==
+    IF held /\ Set(want) /\ ~Rule("hold-writes-demand")
     THEN <<>>
-    ELSE IF held /\ want \in Hops /\ ~Rule("hold-writes-demand")
-    THEN <<>>
-    ELSE IF held /\ want = 0
+    ELSE IF held /\ Holdable(Want(x, t))
     THEN IF Rule("hold-withdrawals")
-         THEN IF ~Rule("hold-keeps-missing") /\ own # 0 /\ rows = <<>>
+         THEN IF ~Rule("hold-keeps-missing") /\ Set(own) /\ rows = <<>>
               THEN <<"add", own>>
-              ELSE IF own # 0 /\ ~Shows(rows, own) THEN <<"forget", 0>> ELSE <<>>
-         ELSE IF own # 0 /\ rows # <<>> /\ ~Shows(rows, own) /\ Rule("release-changed-row")
+              ELSE IF Set(own) /\ ~Shows(rows, own) THEN <<"forget", 0>> ELSE <<>>
+         ELSE IF Set(own) /\ rows # <<>> /\ ~Shows(rows, own) /\ Rule("release-changed-row")
               THEN <<"forget", 0>>
-              ELSE IF own = 0 THEN <<>>
-              ELSE IF Conflict(rows, own) THEN <<"blocked", 0>> ELSE <<"remove", own>>
-    ELSE IF own # 0 /\ rows # <<>> /\ ~Shows(rows, own) /\ Rule("release-changed-row")
+              ELSE IF ~Set(own) THEN <<>>
+              ELSE IF Conflict(rows, own) THEN <<"blocked", 0>>
+              ELSE <<"remove", DeleteV(x, t, own)>>
+    ELSE IF Set(own) /\ rows # <<>> /\ ~Shows(rows, own) /\ Rule("release-changed-row")
     THEN <<"forget", 0>>
-    ELSE IF Absent(want)
-    THEN IF own = 0 THEN <<>>
-         ELSE IF Conflict(rows, own) THEN <<"blocked", 0>> ELSE <<"remove", own>>
+    ELSE IF ~Set(want)
+    THEN IF ~Set(own) THEN <<>>
+         ELSE IF Conflict(rows, own) THEN <<"blocked", 0>>
+         ELSE <<"remove", DeleteV(x, t, own)>>
     ELSE IF rows = <<>> THEN <<"add", want>>
-    ELSE IF own = 0
-    THEN IF Rule("keep-foreign-rows") THEN <<"blocked", 0>> ELSE <<"replace", want>>
-    ELSE IF own = want THEN <<>>
+    ELSE IF ~Set(own)
+    THEN IF ~Rule("keep-foreign-rows") THEN <<"replace", want>>
+         ELSE IF Rule("record-decides-ownership") THEN <<"blocked", 0>>
+         ELSE IF \E i \in DOMAIN rows :
+                rows[i].kind = "bgp" /\ rows[i].hop = want.hop /\ rows[i].proto = want.proto
+              THEN <<"remove", want>>
+              ELSE <<"replace", want>>
+    ELSE IF SameRoute(own, want) THEN <<>>
     ELSE IF ~Match(rows[1], own)
             \/ \E i \in 2..Len(rows) : Match(rows[i], own) \/ Match(rows[i], want)
     THEN <<"blocked", 0>> ELSE <<"replace", want>>
@@ -208,7 +261,7 @@ Installs(op) == op # <<>> /\ op[1] \in {"add", "replace"}
 Fresh ==
     [kern |-> [t \in Tables |-> <<>>],
      want |-> 0,                    \* next hop of the best route, 0 for none
-     file |-> [NoTables EXCEPT ![1] = "one"],
+     file |-> [NoTables EXCEPT ![1] = DefaultEntry],
      base |-> FALSE,                \* a complete ownership dump is the baseline
      cont |-> "ok",                 \* kernel notification continuity proof
      dirty |-> {},                  \* keys changed since the complete dump
@@ -216,7 +269,7 @@ Fresh ==
      delta |-> 0,                   \* table of the current delta pass, 0 for full
      disk |-> [own |-> Nothing, fly |-> Nothing, tables |-> NoTables,
                trans |-> NoTables, empty |-> FALSE, boot |-> 1,
-               bootDeadline |-> Nothing, waiting |-> [t \in Tables |-> FALSE]],
+               bootDeadline |-> NoDeadline, waiting |-> [t \in Tables |-> FALSE]],
      run |-> NoTables, trans |-> NoTables, empty |-> FALSE,
      own |-> Nothing, fly |-> Nothing,
      phase |-> "down",              \* down, gone, idle, dump, apply, drain
@@ -229,8 +282,8 @@ Fresh ==
      hide |-> {},                   \* tables this pass reports otherwise
      off |-> {},                    \* tables edited without a receipt
      moved |-> {},                  \* changed by others since the last dump
-     sent |-> [t \in Tables |-> {}],    \* next hops ever requested
-     guess |-> [t \in Tables |-> {}],   \* recorded, stopped before the request
+     sent |-> [t \in Tables |-> {}],    \* route values ever requested
+     guess |-> [t \in Tables |-> {}],   \* recorded values, stopped before the request
      gap |-> {},                    \* missing in the last dump, not installed since
      lost |-> {},                   \* rows given up on purpose
      harm |-> FALSE,                \* touched another program's row
@@ -241,7 +294,7 @@ Fresh ==
      replay |-> [t \in Tables |-> FALSE],  \* a current best path was seen
      seenBest |-> [t \in Tables |-> FALSE],  \* ghost: any best path was returned
      releaseDeadline |-> [t \in Tables |-> 0],  \* ghost: original released deadline
-     deadline |-> Nothing,          \* current absolute hold deadline
+     deadline |-> NoDeadline,          \* current absolute hold deadline
      prepared |-> FALSE,            \* a prepared stop latched keep
      preparedOwn |-> Nothing]       \* receipt at that prepared stop
 
@@ -260,10 +313,10 @@ Fault(kind, happens) == IF happens THEN Event(kind) ELSE left' = left
 Loaded(x) ==
     LET keep == IF x.boot = x.disk.boot \/ ~Rule("reboot-keeps-receipt")
                 THEN Kept(x) ELSE {}
-        own == [t \in Tables |-> IF t \in keep THEN x.disk.own[t] ELSE 0]
-        fly == [t \in Tables |-> IF t \in keep THEN x.disk.fly[t] ELSE 0]
+        own == [t \in Tables |-> IF t \in keep THEN x.disk.own[t] ELSE NoRoute]
+        fly == [t \in Tables |-> IF t \in keep THEN x.disk.fly[t] ELSE NoRoute]
         held0 == IF RestartOn
-                 THEN {t \in keep : Covers(x.file[t]) /\ (own[t] # 0 \/ fly[t] # 0)}
+                 THEN {t \in keep : Covers(x.file[t]) /\ (own[t].hop # 0 \/ fly[t].hop # 0)}
                  ELSE {}
         prior(t) == x.disk.boot = x.boot /\ x.disk.bootDeadline[t] # 0
         origin(t) == IF x.disk.boot = x.boot /\ x.disk.bootDeadline[t] # 0
@@ -276,13 +329,14 @@ Loaded(x) ==
                           THEN Now + HoldWindow ELSE origin(t)
         bootDeadlineFor(t) == IF t \in held0 THEN origin(t) ELSE 0
         waitingFor(t) == IF ReceiptOn THEN armed(t) ELSE FALSE
-        due == {t \in Withdrawn(x) : own[t] # 0 \/ fly[t] # 0}
+        due == {t \in Withdrawn(x) : own[t].hop # 0 \/ fly[t].hop # 0}
+        none == [sig |-> "none", proto |-> 186]
         trans == [t \in Tables |->
-            IF due = {} THEN "none"
+            IF due = {} THEN none
             ELSE IF t \in due THEN
-                IF x.disk.tables[t] # "none" THEN x.disk.tables[t] ELSE x.disk.trans[t]
+                IF x.disk.tables[t].sig # "none" THEN x.disk.tables[t] ELSE x.disk.trans[t]
             ELSE IF t \in Valid(x) /\ t \in Written(x) /\ t \in Previous(x)
-            THEN OtherEntry(x, t) ELSE "none"]
+            THEN OtherEntry(x, t) ELSE none]
         recover == x.file = NoTables
     IN [x EXCEPT !.own = own, !.fly = fly, !.trans = trans, !.empty = FALSE, !.run = x.file,
                  !.recover = recover,
@@ -304,7 +358,7 @@ Start ==
     /\ s.phase = "down" /\ s' = Loaded(s) /\ left' = left
     /\ Seen(IF s'.recover /\ s'.phase = "idle" THEN "Recover" ELSE "Start")
     /\ IF ReceiptOn /\ \E t \in Tables :
-            s'.releaseDeadline[t] # 0 /\ s'.own[t] # 0 /\ ~s'.seenBest[t]
+            s'.releaseDeadline[t] # 0 /\ s'.own[t].hop # 0 /\ ~s'.seenBest[t]
             /\ ~s'.hold[t] /\ s'.disk.bootDeadline[t] # 0
             /\ s'.disk.bootDeadline[t] <= s'.releaseDeadline[t]
             /\ Conflict(s'.kern[t], s'.own[t])
@@ -319,12 +373,24 @@ Ended(x) ==
               !.empty = FALSE, !.gap = {},
               !.base = FALSE, !.cont = "ok", !.dirty = {}, !.needFull = FALSE, !.delta = 0,
               !.deferred = {},
-              !.hold = [t \in Tables |-> FALSE], !.deadline = Nothing,
+              !.hold = [t \in Tables |-> FALSE], !.deadline = NoDeadline,
               !.replay = [t \in Tables |-> FALSE],
               !.seenBest = [t \in Tables |-> FALSE],
               !.guess = [t \in Tables |-> IF x.phase \in {"apply", "drain"}
-                    THEN @[t] \cup ({x.disk.own[t], x.disk.fly[t]} \ ({0} \cup x.sent[t])) ELSE @[t]]]
-Crash == Up(s) /\ Event("crash") /\ s' = Ended(s) /\ Seen("Crash")
+                    THEN @[t] \cup ({x.disk.own[t], x.disk.fly[t]} \ ({NoRoute} \cup x.sent[t])) ELSE @[t]]]
+\* A crash with the previous and attempted protocols both on disk, and one
+\* after the kernel took the attempted protocol.
+ProtocolAhead(x) ==
+    \E t \in Tables : x.disk.fly[t].hop # 0 /\ x.disk.fly[t].proto # x.disk.own[t].proto
+ProtocolApplied(x) ==
+    \E t \in Tables :
+        x.disk.fly[t].hop # 0 /\ x.disk.fly[t].proto # x.disk.own[t].proto
+        /\ \E i \in DOMAIN x.kern[t] :
+            x.kern[t][i].ours /\ RVal(x.kern[t][i].hop, x.kern[t][i].proto) = x.disk.fly[t]
+Crash == Up(s) /\ Event("crash") /\ s' = Ended(s)
+    /\ Seen("Crash")
+    /\ (IF ProtocolAhead(s) THEN Seen("CrashProtocol") ELSE TRUE)
+    /\ (IF ProtocolApplied(s) THEN Seen("CrashProtocolApplied") ELSE TRUE)
 
 ---------------------------------------------------------------------------
 \* One reconcile pass: plan and dump, one request at a time, save.
@@ -356,7 +422,7 @@ NoDump ==
 Planned(x, first, defer, saved) ==
     LET dump == Read(x, first, FALSE)
         own == [t \in Tables |-> Resolved(x, t, dump[t])]
-        plan == [t \in Tables |-> Diff(Want(x, t), own[t], dump[t], Held(x, t))]
+        plan == [t \in Tables |-> Diff(x, t, WantV(x, t), own[t], dump[t], Held(x, t))]
         held == {t \in Tables : Installs(plan[t]) /\ (defer \/ ~saved)}
         ops == [t \in Tables |-> IF Sends(plan[t]) /\ t \notin held THEN plan[t] ELSE <<>>]
         gone == {t \in Tables : plan[t] # <<>> /\ plan[t][1] = "forget"}
@@ -378,7 +444,7 @@ Planned(x, first, defer, saved) ==
                                 /\ ReplaySeen(Want(x, t)))],
             !.seenBest = [t \in Tables |->
                 x.seenBest[t] \/ (RestartOn /\ Want(x, t) # 0)],
-            !.own = [t \in Tables |-> IF t \in gone THEN 0 ELSE own[t]],
+            !.own = [t \in Tables |-> IF t \in gone THEN NoRoute ELSE own[t]],
             !.disk = written, !.ops = ops, !.phase = "apply", !.moved = Hidden(x, dump),
             !.stale = held # {} \/ first # Whole(x),
             !.gap = {t \in Tables : ~Shows(dump[t], own[t])},
@@ -400,8 +466,19 @@ Plan ==
            THEN Seen(IF s.want = Unprojected THEN "RemoveRejected" ELSE "RemoveReplayed")
            ELSE TRUE
         /\ IF ReceiptOn /\ \E t \in Tables :
-                t \in s'.hide /\ s'.own[t] # 0 /\ ~s.hold[t] /\ ~s.seenBest[t]
+                t \in s'.hide /\ s'.own[t].hop # 0 /\ ~s.hold[t] /\ ~s.seenBest[t]
            THEN Seen("BlockedWithdraw") ELSE TRUE
+        /\ (IF \E t \in Tables : Sends(s'.ops[t]) /\ s'.own[t].hop # 0
+                /\ s'.own[t].proto # s'.ops[t][2].proto
+            THEN Seen("ProtocolOp") ELSE TRUE)
+        /\ (IF \E t \in Tables : Sends(s'.ops[t]) /\ s'.own[t].hop # 0
+                /\ s'.own[t].proto # s'.ops[t][2].proto
+                /\ s.disk.tables[t].proto # EntryProto(s.run[t])
+            THEN Seen("OfflineProtocolOp") ELSE TRUE)
+        /\ (IF \E t \in Tables : Sends(s'.ops[t]) /\ s'.own[t].hop # 0
+                /\ s'.own[t].proto # s'.ops[t][2].proto
+                /\ s.disk.tables[t].proto = EntryProto(s.run[t])
+            THEN Seen("OnlineProtocolOp") ELSE TRUE)
 
 \* The guarded per-key delta path. Before an add, replace or remove, the
 \* complete baseline plus notification history for the touched key must equal its receipt or prove it absent;
@@ -409,26 +486,24 @@ Plan ==
 \* receipt ahead keeps both the previous value and the attempted target, and
 \* is saved before the install. Only the touched key leaves dirty.
 DeltaSafe(x, t) ==
-    LET expected == IF x.own[t] = 0 THEN <<>> ELSE <<Mine(x.own[t])>>
+    LET expected == IF x.own[t].hop = 0 THEN <<>> ELSE <<Mine(x.own[t])>>
     IN x.kern[t] = expected
 AllSafe(x) == \A t \in x.dirty : DeltaSafe(x, t)
 DeltaOp(x, t) ==
-    LET own == x.own[t]  want == Want(x, t)
-    IN IF Held(x, t) /\ want = Unprojected /\ HoldsUnprojected THEN <<>>
-       ELSE IF Held(x, t) /\ want \in Hops /\ ~Rule("hold-writes-demand") THEN <<>>
-       ELSE IF Held(x, t) /\ want = 0 /\ Rule("hold-withdrawals") THEN <<>>
-       ELSE IF Held(x, t) /\ want = 0 /\ own = 0 THEN <<>>
-       ELSE IF own = want THEN <<>>
-       ELSE IF own = 0 THEN IF want \in Hops THEN <<"add", want>> ELSE <<>>
-       ELSE IF want \in Hops THEN <<"replace", want>>
-       ELSE <<"remove", own>>
+    LET own == x.own[t]  want == WantV(x, t)
+    IN IF Held(x, t) /\ Holdable(Want(x, t)) /\ Rule("hold-withdrawals") THEN <<>>
+       ELSE IF Held(x, t) /\ Holdable(Want(x, t)) /\ ~Set(own) THEN <<>>
+       ELSE IF SameRoute(own, want) THEN <<>>
+       ELSE IF ~Set(own) THEN <<"add", want>>
+       ELSE IF ~Set(want) THEN <<"remove", DeleteV(x, t, own)>>
+       ELSE <<"replace", want>>
 DeltaPlan ==
     /\ UNCHANGED left
     /\ s.phase = "idle" /\ ~s.stop /\ s.cmd = <<>> /\ ~s.recover /\ s.ops = Idle
     /\ DeltaEligible(s) /\ AllSafe(s)
     /\ \E t \in s.dirty :
         LET op == DeltaOp(s, t)
-            cleared == [s EXCEPT !.fly[t] = 0]
+            cleared == [s EXCEPT !.fly[t] = NoRoute]
             ahead == IF Installs(op) THEN Ahead(cleared, t, op[2]) ELSE cleared
         IN s' = [cleared EXCEPT
                     !.deferred = IF Held(s, t) /\ Holdable(Want(s, t)) THEN {t} ELSE {},
@@ -453,7 +528,7 @@ DeltaInvalidate ==
 \* if it changed since the dump, or if it equals a row the daemon asked for.
 Reached(x, t, op) ==
     LET taken == {row \in Taken(x.kern[t], op) : ~row.ours}
-        twin(row) == row.kind = "bgp" /\ row.hop \in x.sent[t] \cup x.guess[t]
+        twin(row) == row.kind = "bgp" /\ RVal(row.hop, row.proto) \in x.sent[t] \cup x.guess[t]
     IN [x EXCEPT !.kern[t] = Kernel(@, op).rows,
                  !.sent[t] = IF Installs(op) THEN @ \cup {op[2]} ELSE @,
                  \* A row put before ours in that window can take our delete.
@@ -462,7 +537,7 @@ Reached(x, t, op) ==
 \* record_fib_success
 Acknowledged(x, t, op) ==
     IF Installs(op) THEN [x EXCEPT !.own[t] = op[2], !.gap = @ \ {t}]
-    ELSE [x EXCEPT !.own[t] = 0]
+    ELSE [x EXCEPT !.own[t] = NoRoute]
 Request(t, answer) ==
     LET op == s.ops[t]
         there == Reached([s EXCEPT !.ops[t] = <<>>], t, op)
@@ -470,7 +545,8 @@ Request(t, answer) ==
         \* The daemon cannot know that a request without an answer never left.
         unsent == [not EXCEPT !.sent[t] = IF Installs(op) THEN @ \cup {op[2]} ELSE @]
         \* Nothing more is sent after a request without an answer.
-        unknown(x) == Stale([Ahead(x, t, op[2]) EXCEPT !.ops = Idle, !.busy = FALSE,
+        unknown(x) == Stale([(IF Installs(op) THEN Ahead(x, t, op[2]) ELSE x) EXCEPT
+                                !.ops = Idle, !.busy = FALSE,
                                 !.hide = @ \cup {t} \cup {u \in Tables : s.ops[u] # <<>>}])
         believed(x) == Acknowledged(x, t, op)
     IN CASE answer = "ok" ->
@@ -503,16 +579,17 @@ Apply ==
 
 \* The pass is over: save what is really owned, publish the status, and settle
 \* a table change.
-Shown(x) == {t \in Tables : x.own[t] # 0 /\ (Want(x, t) \in Hops \/ t \in x.deferred)} \ x.hide
+Shown(x) == {t \in Tables : x.own[t].hop # 0 /\ (Want(x, t) \in Hops \/ t \in x.deferred)} \ x.hide
 Settled(x, saved) ==
     LET kept == IF saved THEN Save(x)
                 ELSE [x EXCEPT !.guess = [t \in Tables |->
-                        @[t] \cup ({x.disk.own[t], x.disk.fly[t]} \ ({0, x.own[t], x.fly[t]} \cup x.sent[t]))]]
+                        @[t] \cup ({x.disk.own[t], x.disk.fly[t]}
+                            \ ({NoRoute, x.own[t], x.fly[t]} \cup x.sent[t]))]]
     IN [kept EXCEPT !.show = Shown(x), !.hide = {}, !.phase = "idle"]
 Orphan(x) == \E t \in Tables : Outstanding(x, t) /\ ~Covers(x.run[t])
 \* A released family keeps its receipt until every recovered owned row has
 \* seen a best path or left the ownership map. Only a clean full pass clears it.
-Unresolved(x, t) == (x.own[t] # 0 \/ x.fly[t] # 0) /\ ~x.seenBest[t]
+Unresolved(x, t) == (x.own[t].hop # 0 \/ x.fly[t].hop # 0) /\ ~x.seenBest[t]
 ClearReceipt(x, t) ==
     ReceiptOn /\ x.disk.bootDeadline[t] # 0
     /\ ~x.hold[t]
@@ -541,7 +618,7 @@ EndPass ==
     /\ Seen("EndPass")
     /\ IF ReceiptOn /\ \E t \in Tables : t \in Clears(s) /\ s.seenBest[t]
        THEN Seen("ReceiptClearedOnBest") ELSE TRUE
-    /\ IF ReceiptOn /\ \E t \in Tables : t \in Clears(s) /\ s.own[t] = 0 /\ s.fly[t] = 0
+    /\ IF ReceiptOn /\ \E t \in Tables : t \in Clears(s) /\ s.own[t].hop = 0 /\ s.fly[t].hop = 0
        THEN Seen("ReceiptClearedOnGone") ELSE TRUE
 
 \* Finish one delta key. A clean outcome advances only that key's cursor in
@@ -554,7 +631,7 @@ DeltaEnd ==
             x == Settled(s, saved)
             done == ~s.needFull
             nextDirty == s.dirty
-            nextShow == IF done /\ ~(t \in s.hide) /\ x.own[t] # 0 /\ Want(s, t) \in Hops
+            nextShow == IF done /\ ~(t \in s.hide) /\ x.own[t].hop # 0 /\ Want(s, t) \in Hops
                         THEN s.show \cup {t} ELSE s.show \ {t}
             nextStale == IF done THEN (nextDirty # {} \/ ~ContinuityOK(x)) ELSE TRUE
         IN /\ Fault("no-save", ~saved)
@@ -576,7 +653,7 @@ Swap(x, kind, next) ==
 \* nothing changes.
 Take(kind, next, saved) ==
     LET y == Save(Swap(s, kind, next))
-    IN IF saved THEN [y EXCEPT !.off = {t \in @ : s.file[t] # next[t]}]
+    IN IF saved THEN [y EXCEPT !.off = {t \in @ : s.file[t].sig # next[t].sig}]
        ELSE IF Rule("change-needs-receipt") THEN s
        ELSE [y EXCEPT !.disk = s.disk]
 
@@ -588,12 +665,20 @@ Change ==
         /\ saved \/ "no-save" \in Events
         /\ left >= (IF saved THEN 1 ELSE 2) /\ left' = left - (IF saved THEN 1 ELSE 2)
         /\ s' = Take("change", [s.run EXCEPT ![t] = entry], saved)
+        /\ (IF ProtocolOn /\ Covers(s.run[t]) /\ Covers(s'.run[t])
+                /\ EntryProto(s'.run[t]) # EntryProto(s.run[t])
+            THEN Seen(IF EntryProto(s'.run[t]) = 201 THEN "ChangeCustom" ELSE "ChangeDefault")
+            ELSE TRUE)
     /\ Seen("Change")
 Reload ==
     /\ Commanded /\ s.file # s.run
-    /\ \E saved \in BOOLEAN :
+    /\ \E t \in Tables, saved \in BOOLEAN :
         /\ Fault("no-save", ~saved)
         /\ s' = Take("reload", s.file, saved)
+        /\ (IF ProtocolOn /\ Covers(s.run[t]) /\ Covers(s'.run[t])
+                /\ EntryProto(s'.run[t]) # EntryProto(s.run[t])
+            THEN Seen(IF EntryProto(s'.run[t]) = 201 THEN "ReloadCustom" ELSE "ReloadDefault")
+            ELSE TRUE)
     /\ Seen("Reload")
 
 \* The operator edits the file: before a reload, or while the daemon is down.
@@ -659,13 +744,13 @@ Stop ==
 Draining(x, first, never) ==
     LET dump == IF never THEN first ELSE Read(x, first, TRUE)
         own == [t \in Tables |-> Resolved(x, t, dump[t])]
-        missing(t) == own[t] # 0 /\ ~Shows(dump[t], own[t])
+        missing(t) == own[t].hop # 0 /\ ~Shows(dump[t], own[t])
         kept(t) == missing(t) /\ Rule("keep-missed")
-        op(t) == IF own[t] = 0 \/ missing(t) \/ Conflict(dump[t], own[t]) THEN <<>>
+        op(t) == IF own[t].hop = 0 \/ missing(t) \/ Conflict(dump[t], own[t]) THEN <<>>
                  ELSE IF Held(x, t) /\ ~Rule("drain-ignores-hold") THEN <<>>
-                 ELSE <<"remove", own[t]>>
-    IN [x EXCEPT !.own = [t \in Tables |-> IF missing(t) /\ ~kept(t) THEN 0 ELSE own[t]],
-                 !.fly = [t \in Tables |-> IF kept(t) THEN @[t] ELSE 0],
+                 ELSE <<"remove", DeleteV(x, t, own[t])>>
+    IN [x EXCEPT !.own = [t \in Tables |-> IF missing(t) /\ ~kept(t) THEN NoRoute ELSE own[t]],
+                 !.fly = [t \in Tables |-> IF kept(t) THEN @[t] ELSE NoRoute],
                  !.clean = @ /\ ~(never /\ \E t \in Tables : missing(t)),
                  !.ops = [t \in Tables |-> op(t)], !.phase = "drain", !.moved = Hidden(x, dump),
                  !.delta = 0]
@@ -711,11 +796,12 @@ Other ==
                                            !.dirty = IF DeltaOn THEN s.dirty \cup {t} ELSE s.dirty])
             \* While a reply is missing, a row equal to either value is
             \* taken for ours.
-            guess(row) == s.disk.fly[t] # 0 /\ row.kind = "bgp" /\ row.hop \in {s.disk.own[t], s.disk.fly[t]}
+            guess(row) == s.disk.fly[t].hop # 0 /\ row.kind = "bgp"
+                /\ RVal(row.hop, row.proto) \in {s.disk.own[t], s.disk.fly[t]}
             put(row, rows) == IF guess(row) THEN [write(rows) EXCEPT !.lost = @ \cup {t}] ELSE write(rows)
             old == s.kern[t]
             twice(row, rest) == \E i \in DOMAIN rest :
-                rest[i].kind = row.kind /\ rest[i].hop = row.hop
+                rest[i].kind = row.kind /\ rest[i].hop = row.hop /\ rest[i].proto = row.proto
         IN \/ \E row \in Foreign :
                 /\ Len(old) < 2 /\ ~twice(row, old)
                 /\ s' = put(row, <<row>> \o old) \/ s' = put(row, old \o <<row>>)
@@ -725,7 +811,7 @@ Other ==
     \* The receipt runs isolate a conflict before planning, not a race with
     \* a kernel request. Only the already-held prefix can acquire an alias.
     /\ ReceiptOn => /\ s.phase = "idle" /\ s.want = 0
-                    /\ \E t \in Tables : Held(s, t) /\ s.own[t] # 0
+                    /\ \E t \in Tables : Held(s, t) /\ s.own[t].hop # 0
                           /\ Shows(s'.kern[t], s.own[t])
                           /\ Conflict(s'.kern[t], s.own[t])
     /\ Seen("Other")
@@ -784,8 +870,8 @@ Reboot ==
     /\ Event("reboot")
     /\ s' = [s EXCEPT !.boot = 2,
                        !.kern = [t \in Tables |-> Foreignize(s.kern[t])],
-                       !.hold = [t \in Tables |-> FALSE], !.deadline = Nothing,
                        !.releaseDeadline = [t \in Tables |-> 0],
+                       !.hold = [t \in Tables |-> FALSE], !.deadline = NoDeadline,
                        !.prepared = FALSE, !.preparedOwn = Nothing,
                        !.stale = FALSE, !.show = {}, !.hide = {}]
     /\ Seen("Reboot")
@@ -799,22 +885,24 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Work)
 \* Properties. "lost" are rows given up on purpose: their table was edited
 \* without a receipt of the change.
 
-OurHops(rows) == {rows[i].hop : i \in {j \in DOMAIN rows : rows[j].ours}}
+OurRoutes(rows) ==
+    {RVal(rows[i].hop, rows[i].proto) : i \in {j \in DOMAIN rows : rows[j].ours}}
 
 \* Nothing of another program is replaced or deleted.
 KeepsForeign == ~s.harm
 
-\* Every row of ours is in the receipt, and in memory between passes.
+\* Every row of ours, including its installed protocol, is in the receipt,
+\* and in memory between passes.
 RowsRecorded ==
     \A t \in Tables \ s.lost :
-        /\ OurHops(s.kern[t]) \subseteq {s.disk.own[t], s.disk.fly[t]}
-        /\ s.phase \in {"idle", "dump"} => OurHops(s.kern[t]) \subseteq {s.own[t], s.fly[t]}
+        /\ OurRoutes(s.kern[t]) \subseteq {s.disk.own[t], s.disk.fly[t]}
+        /\ s.phase \in {"idle", "dump"} => OurRoutes(s.kern[t]) \subseteq {s.own[t], s.fly[t]}
 
 \* After a clean stop with a readable kernel, no row of ours is left, except
 \* where a delete could hit another program's row.
 CleanStop ==
     (s.phase = "down" /\ s.clean) =>
-        \A t \in Tables \ s.lost : \A hop \in OurHops(s.kern[t]) : Conflict(s.kern[t], hop)
+        \A t \in Tables \ s.lost : \A route \in OurRoutes(s.kern[t]) : Conflict(s.kern[t], route)
 
 \* When nothing is left to do, the kernel has the wanted rows and no others of
 \* ours. Another program's row at the key can keep ours out or in place.
@@ -826,9 +914,11 @@ Converged ==
             alone == \A i \in DOMAIN rows : rows[i].ours
         IN IF s.hold[t] /\ Want(s, t) = 0 /\ ~s.seenBest[t]
            THEN \A i \in DOMAIN rows :
-                ~rows[i].ours \/ rows[i].hop = s.own[t] \/ rows[i].hop = s.fly[t]
-           ELSE /\ alone => rows = (IF Absent(Want(s, t)) THEN <<>> ELSE <<Mine(Want(s, t))>>)
-                /\ Absent(Want(s, t)) => \A hop \in OurHops(rows) : Conflict(rows, hop)
+                ~rows[i].ours \/ RVal(rows[i].hop, rows[i].proto) = s.own[t]
+                    \/ RVal(rows[i].hop, rows[i].proto) = s.fly[t]
+           ELSE /\ alone => rows = (IF Absent(Want(s, t)) THEN <<>>
+                                   ELSE <<Mine(WantV(s, t))>>)
+                /\ Absent(Want(s, t)) => \A route \in OurRoutes(rows) : Conflict(rows, route)
 
 \* After a pass, a row the dump did not show and no confirmed install since is
 \* not reported installed.

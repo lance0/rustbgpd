@@ -79,6 +79,21 @@ start accept discards Discards '' \
     Start Crash NoDump Dump Skip NoSave EndPass Reap Stop Drain Stopped Route Other install remove refused lost unsent
 start accept discards-settle Discards "$settles"
 
+# Per-route protocol: live and offline edits keep the previous rows and replace
+# their protocol, crashes keep prior and attempted values, and foreign rows with
+# our protocol number stay foreign.
+protocol_cfg() { echo "s/Budget = 3/Budget = $2/;s/Events = .*/Events = {$1}/"; }
+start accept tables-protocol-switch FibTables \
+    "$(protocol_cfg '"protocol", "route", "change", "crash"' 4)" \
+    Start Change ChangeCustom ChangeDefault Crash CrashProtocol CrashProtocolApplied Plan ProtocolOp OnlineProtocolOp \
+    add replace remove
+start accept tables-protocol-edit FibTables \
+    "$(protocol_cfg '"protocol", "route", "crash", "edit"' 3)" \
+    Start Crash Edit Reload ReloadCustom Plan OfflineProtocolOp OnlineProtocolOp ProtocolOp replace
+start accept tables-protocol-other FibTables \
+    "$(protocol_cfg '"protocol", "route", "other", "stop"' 3)" \
+    Start Other Route Plan add replace remove Stop Drain Stopped
+
 # Restart hold: matching rows survive a crash, withdrawals wait for EOR or
 # the absolute limit, demand writes at once, a missing row is not repaired
 # without demand, a prepared stop keeps routes, a reboot voids the receipt,
@@ -130,6 +145,22 @@ start reject discard-released-beside-a-foreign-row Discards RowsRecorded foreign
 start reject discard-deleted-unseen Discards KeepsForeign delete-only-shown
 start reject discard-adopted-by-marker-alone Discards KeepsForeign adopt-by-receipt
 start reject discard-installed-before-recorded Discards RowsRecorded save-before-install
+
+# Per-route protocol faults.
+start reject protocol-diff-ignores-protocol FibTables Converged diff-compares-protocol \
+    "$(protocol_cfg '"protocol", "route", "change"' 2)"
+start reject protocol-delete-ignores-protocol FibTables KeepsForeign delete-names-protocol \
+    "$(protocol_cfg '"protocol", "route", "other"' 3)"
+start reject protocol-record-drops-protocol FibTables RowsRecorded receipt-records-protocol \
+    "$(protocol_cfg '"protocol", "route", "change"' 2)"
+start reject protocol-ahead-drops-attempted FibTables RowsRecorded ahead-records-attempted-protocol \
+    "$(protocol_cfg '"protocol", "route", "change"' 2)"
+start reject protocol-resolve-wrong FibTables RowsRecorded resolve-matches-protocol \
+    "$(protocol_cfg '"protocol", "route", "change", "crash"' 3)"
+start reject protocol-stale-delete FibTables RowsRecorded delete-uses-recorded-protocol \
+    "$(protocol_cfg '"protocol", "route", "change"' 3)"
+start reject protocol-number-claims-row FibTables KeepsForeign record-decides-ownership \
+    "$(protocol_cfg '"protocol", "route", "other"' 2)"
 
 # Made-up faults for the other rules.
 start reject any-next-hop-deleted FibTables KeepsForeign delete-names-next-hop "$all"

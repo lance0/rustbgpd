@@ -3727,6 +3727,10 @@ message FibRouteStatus {
   // peer. Recorded by the session that received the best route, like
   // Route.peer_interface.
   string peer_interface = 17;
+  // Effective Linux route protocol number (rt_protos) stamped on this table's
+  // kernel rows (never 197, reserved for SRv6). Absent from an older daemon
+  // means the default 186 (bgp).
+  uint32 protocol = 18;
 }
 
 message ListFibRoutesResponse {
@@ -3760,12 +3764,18 @@ message FibTableConfig {
   optional uint32 maximum_paths = 8;
   optional uint32 maximum_paths_ebgp = 9;
   optional uint32 maximum_paths_ibgp = 10;
+  // Linux route protocol number (rt_protos) stamped on daemon-owned kernel
+  // rows and used with the ownership record. Absent means the default 186
+  // (bgp); values outside 5..=255 are rejected, and 197 is reserved for SRv6.
+  // Responses carry the effective value.
+  optional uint32 protocol = 11;
 }
 
 message SetFibTableRequest {
   // Full table definition, upserted by name (create-or-replace). A change to
-  // table_id/metric for an existing name is a real table-key move: old kernel
-  // rows withdraw and the new table back-fills through the reconciler.
+  // table_id or metric for an existing name moves the key:
+  // old kernel rows withdraw and the new table back-fills through the
+  // reconciler. A protocol-only edit replaces owned rows at the same key.
   FibTableConfig table = 1;
 }
 

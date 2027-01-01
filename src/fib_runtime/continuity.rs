@@ -7,7 +7,7 @@
 //! it discards messages on overflow and does not carry forwarding values.
 
 use netlink_packet_route::RouteNetlinkMessage;
-use netlink_packet_route::route::{RouteAttribute, RouteProtocol};
+use netlink_packet_route::route::RouteAttribute;
 use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
 use rtnetlink::sys::{Socket, protocols::NETLINK_ROUTE};
 
@@ -78,7 +78,7 @@ fn matches_echo(bytes: &[u8], op: &FibOp) -> bool {
         return false;
     };
     let route = op_route(op);
-    row.header.protocol == RouteProtocol::Bgp
+    u8::from(row.header.protocol) == route.protocol
         && row.header.tos == 0
         && row.header.source_prefix_length == 0
         && extract_table_id(&row) == route.key.table_id

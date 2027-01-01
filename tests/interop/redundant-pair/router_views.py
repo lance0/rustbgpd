@@ -56,7 +56,7 @@ def doctor(n, sessions, down, flaps):
 def operator(n, tables, expected, sessions):
     config = json.loads(n.cli('fib-table list'))
     assert config['runtime_available'] and len(config['tables']) == len(tables), config
-    defaults = dict(allowed_neighbors=[], max_routes=None, maximum_paths_ebgp=None, maximum_paths_ibgp=None)
+    defaults = dict(protocol=186, allowed_neighbors=[], max_routes=None, maximum_paths_ebgp=None, maximum_paths_ibgp=None)
     actual = {t['name']: t for t in config['tables']}
     assert actual == {name: defaults | spec | {'name': name} for name, spec in tables.items()}, actual
     neighbors = json.loads(n.cli('neighbor'))

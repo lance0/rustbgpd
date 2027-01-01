@@ -1667,19 +1667,17 @@ resolved.
   M41 covers install/remove; M62 covers crash recovery and the unreceipted
   proto-bgp negative. See ADR-0060/0079.
 
-- **ADR-0061 general FIB crash recovery is exact-match only.**
-  `[[fib_tables]]` route installs use `RTPROT_BGP`, but that marker is not
-  rustbgpd-specific; FRR and BIRD can install indistinguishable rows in the
-  same table and metric. On the same boot the daemon keeps matching rows
-  during replay, but the old next hop may no longer work. A missing route
+- **ADR-0061 general FIB crash recovery is exact-match only.** Matching
+  routes stay during replay, but the old next hop may no longer work. A missing route
   needs a current best path to be reinstalled. See
   [Start after a crash](configuration.md#fib_tables) for the release deadline
   and the limits of Graceful Restart. rustbgpd persists daemon-owned rows to
   `<runtime_state_dir>/fib-owned.json` and reloads that file after crash,
   `SIGKILL`, or OOM. Recovery is deliberately conservative: the row's
   `[[fib_tables]]` entry must have an unchanged signature and the live kernel
-  row must still be `RTPROT_BGP` with the exact next-hop rustbgpd recorded. Rows absent
-  from the file and rows with changed config are preserved and reported as
+  row must match both the recorded protocol and next hops. A protocol-only
+  edit preserves the signature. Rows absent
+  from the file and rows with changed signatures are preserved and reported as
   `foreign_route_exists` rather than adopted by protocol alone. Rows with
   persisted owned-state that drifted are reported once as `owned_route_drifted`.
   If the route remains desired on a later pass, the same live row is then
@@ -1703,11 +1701,11 @@ resolved.
   and be treated as owned. The daemon may then delete it, but only while it
   still matches.
   - General FIB (`fib-owned.json`): the route must match the table ID,
-    metric, prefix, next hop and `proto bgp`.
+    metric, prefix, next hops and recorded protocol.
   - Blackhole (`blackhole-owned.json`): the route must match the prefix,
     table 254 (main), `proto bgp`, the blackhole type and the daemon's metric
     (0 for IPv4, 1024 for IPv6).
-  - If another program on the same host writes `proto bgp` routes, give its
+  - If another program on the same host writes routes, give its
     routes a different table or metric from the general FIB entry. The
     blackhole worker always uses the main table and one metric for each
     address family, so change the other program's protocol or metric.

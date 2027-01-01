@@ -177,7 +177,7 @@ async fn handle(
             })
         }
         FibTableControlRequest::Set { table, principal } => {
-            let mutation = Mutation::Upsert(proto_to_config(table));
+            let mutation = Mutation::Upsert(proto_to_config(table)?);
             mutate(deps, settlement, mutation, principal).await
         }
         FibTableControlRequest::Delete { name, principal } => {
@@ -850,7 +850,7 @@ pub(crate) fn runtime_unavailable_error(startup_had_tables: bool) -> FibTableCon
     }
 }
 
-fn proto_to_config(table: proto::FibTableConfig) -> FibTableConfig {
+fn proto_to_config(table: proto::FibTableConfig) -> Result<FibTableConfig, FibTableControlError> {
     // An empty `families` repeated field is indistinguishable from "omitted"
     // (proto3 has no presence on repeated), so mirror the TOML default of both
     // unicast families rather than letting validation reject an empty set.
@@ -859,18 +859,25 @@ fn proto_to_config(table: proto::FibTableConfig) -> FibTableConfig {
     } else {
         table.families
     };
-    FibTableConfig {
+    let protocol = table
+        .protocol
+        .map(|value| crate::config::fib_protocol(value, &table.name))
+        .transpose()
+        .map_err(FibTableControlError::InvalidArgument)?
+        .unwrap_or(crate::config::DEFAULT_FIB_PROTOCOL);
+    Ok(FibTableConfig {
         name: table.name,
         table_id: table.table_id,
         metric: table.metric,
         families,
+        protocol,
         allowed_peer_groups: table.allowed_peer_groups,
         allowed_neighbors: table.allowed_neighbors,
         max_routes: table.max_routes,
         maximum_paths: table.maximum_paths,
         maximum_paths_ebgp: table.maximum_paths_ebgp,
         maximum_paths_ibgp: table.maximum_paths_ibgp,
-    }
+    })
 }
 
 fn config_to_proto(table: &FibTableConfig) -> proto::FibTableConfig {
@@ -878,6 +885,7 @@ fn config_to_proto(table: &FibTableConfig) -> proto::FibTableConfig {
         name: table.name.clone(),
         table_id: table.table_id,
         metric: table.metric,
+        protocol: Some(u32::from(table.protocol)),
         families: table.families.clone(),
         allowed_peer_groups: table.allowed_peer_groups.clone(),
         allowed_neighbors: table.allowed_neighbors.clone(),
@@ -893,6 +901,7 @@ fn config_to_snapshot(table: &FibTableConfig) -> FibTableSnapshot {
         name: table.name.clone(),
         table_id: table.table_id,
         metric: table.metric,
+        protocol: table.protocol,
         families: table.families.clone(),
         allowed_peer_groups: table.allowed_peer_groups.clone(),
         allowed_neighbors: table.allowed_neighbors.clone(),
@@ -2393,7 +2402,8 @@ metric = 200
             metric: 200,
             families: vec![],
             ..Default::default()
-        });
+        })
+        .unwrap();
         assert_eq!(cfg.families, vec!["ipv4_unicast", "ipv6_unicast"]);
     }
 
@@ -2405,8 +2415,55 @@ metric = 200
             metric: 200,
             families: vec!["ipv6_unicast".to_string()],
             ..Default::default()
-        });
+        })
+        .unwrap();
         assert_eq!(cfg.families, vec!["ipv6_unicast"]);
+    }
+
+    #[test]
+    fn proto_protocol_defaults_round_trips_and_rejects_out_of_range() {
+        let default = proto_to_config(proto::FibTableConfig {
+            name: "edge".to_string(),
+            table_id: 1000,
+            metric: 200,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(default.protocol, crate::config::DEFAULT_FIB_PROTOCOL);
+        assert_eq!(
+            config_to_proto(&default).protocol,
+            Some(u32::from(crate::config::DEFAULT_FIB_PROTOCOL))
+        );
+        let explicit = proto_to_config(proto::FibTableConfig {
+            name: "edge".to_string(),
+            table_id: 1000,
+            metric: 200,
+            protocol: Some(201),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(explicit.protocol, 201);
+        assert_eq!(config_to_proto(&explicit).protocol, Some(201));
+        assert_eq!(config_to_snapshot(&explicit).protocol, 201);
+        for value in [0, 1, 4, 197, 256, 300, u32::MAX] {
+            let error = proto_to_config(proto::FibTableConfig {
+                name: "edge".to_string(),
+                table_id: 1000,
+                metric: 200,
+                protocol: Some(value),
+                ..Default::default()
+            })
+            .expect_err("invalid protocol must not truncate");
+            let message = error.to_string();
+            assert!(
+                matches!(error, FibTableControlError::InvalidArgument(_))
+                    && message.contains("5..=255"),
+                "{value}: {error}"
+            );
+            if value == 197 {
+                assert!(message.contains("SRv6 edge"), "{message}");
+            }
+        }
     }
 
     #[expect(

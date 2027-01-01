@@ -362,7 +362,8 @@ fn config_for(definition: &str, field: &str, value: i64) -> Option<String> {
         ),
         (
             "FibTableConfig",
-            "max_routes" | "maximum_paths" | "maximum_paths_ebgp" | "maximum_paths_ibgp",
+            "protocol" | "max_routes" | "maximum_paths" | "maximum_paths_ebgp"
+            | "maximum_paths_ibgp",
         ) => format!(
             "{}\n[[fib_tables]]\nname = \"main\"\ntable_id = 100\n\
              metric = 100\nfamilies = [\"ipv4_unicast\"]\n{line}\n",

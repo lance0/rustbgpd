@@ -6909,7 +6909,7 @@ max_routes = 1000
 When at least one table is configured on Linux, rustbgpd starts a
 level-triggered reconciler that projects Loc-RIB best routes into the
 declared tables only. The actor preserves foreign kernel rows, writes
-routes as `RTPROT_BGP` with the configured table and metric, attempts to
+routes with the configured table, metric and protocol (default 186, `bgp`), attempts to
 drain daemon-owned rows on coordinated shutdown, and publishes per-route
 status through `RibService.ListFibRoutes` and
 `rbgp rib fib`. The actor also writes a crash-recovery owned-state
@@ -6930,6 +6930,25 @@ that it names. If the changes are unreadable, the daemon cannot trust the
 older receipt alone. A full receipt supersedes both. Before downgrading to a
 version that reads only `fib-owned.json`, stop the daemon normally and check
 that the managed routes have drained.
+
+**Changing the protocol.** Choose a [locally unused number](../how-to/deployment.md#running-unicast-bgp-beside-frr-zebra).
+A protocol-only change keeps the table signature. For each matching owned
+route with a current best path, rustbgpd requests a replacement at the same
+key, without deleting the route first. This also applies after an offline
+protocol edit or a return to 186. During a replacement the receipt records
+both the old and attempted values. On restart rustbgpd checks which value
+matches the live route. A withdrawal names the recorded protocol, even
+while a different one is configured.
+
+**Downgrade to 0.90.4.** A default-only receipt uses v5 (implicit 186).
+A table or an outstanding route with another protocol requires v6, with
+an explicit protocol on each route. Version 0.90.4 rejects the `protocol`
+option and quarantines a v6 receipt as a whole, losing ownership even
+of default routes in it. The kernel can keep forwarding those routes.
+Stop the current daemon normally and check both families for leftover
+rows under **all** numbers used, including 186. If any remain, recover
+with the current binary, config and receipts and finish the drain before
+removing the option and starting the old version.
 
 Unscoped, same-family, non-link-local next hops whose complete Add/Replace
 target Linux rejects with the family-specific unreachable errno, and targets
@@ -6958,9 +6977,9 @@ this keeps the knob usable for dynamic-neighbor ranges and staged peers.
 a link-local address shared across multiple interfaces admits neighbors on
 every interface; use `allowed_peer_groups` when you need a per-neighbor limit.
 
-`RTPROT_BGP` is not treated as ownership proof by itself. A route that
-already exists in a configured table before this daemon instance owns it
-is reported as `foreign_route_exists`, even if its protocol is BGP. Crash
+A protocol number alone cannot prove ownership. A route that already
+exists in a configured table before this daemon instance owns it is
+reported as `foreign_route_exists`, even if its protocol matches. Crash
 recovery uses the persisted owned-state file, an unchanged signature for the
 row's `[[fib_tables]]` entry, and an exact live-kernel value match; if any of
 those checks fail, the row stays foreign. A state file with an unsupported
@@ -6982,7 +7001,8 @@ the config file is saved only after the change is applied: a restart under
 either set keeps that set's rows, and rows in a table unique to one recorded
 generation that the restarted config no longer declares are withdrawn when
 their recorded value still matches the kernel (whereas an offline edit without
-a runtime transition receipt drops ownership). That guarantee starts once the
+a runtime transition receipt drops ownership for a changed signature).
+That guarantee starts once the
 daemon has written the transition receipt: if the daemon stops after the
 configuration file was edited but before the reload reached that write, the
 next start treats the edit as an offline change and leaves the removed table's
@@ -7001,12 +7021,12 @@ route that uses a nexthop object (`nhid`), even when Linux also lists the
 gateway rustbgpd recorded.
 
 Linux can keep multiple IPv4 routes with the same table, metric and prefix.
-The daemon checks every such route against its recorded BGP next hops. When
-the best path changes, rustbgpd reports `foreign_route_exists` instead of
-replacing a foreign first route or taking over another BGP route that already
-has the desired next hops. If multiple BGP routes match the recorded next
-hops, rustbgpd keeps the receipt and defers replacement, withdrawal and
-shutdown cleanup. It also defers a delete if an earlier BGP route could match
+The daemon checks each route against its recorded protocol and next hops.
+When the best path changes, rustbgpd reports `foreign_route_exists` instead
+of replacing a foreign first route or taking over another route that has
+the desired protocol and next hops. If multiple routes match the recorded
+value, rustbgpd keeps the receipt and defers replacement, withdrawal and
+shutdown cleanup. It also defers a delete if an earlier route could match
 the same request. These checks use the last kernel dump and do not serialize
 changes another writer makes to the same prefix between the dump and the write.
 
@@ -7087,10 +7107,10 @@ has not entered the drain, the count is unavailable. With a readable
 `fib-owned.json` and the same table signature, the next start checks the
 kernel and removes matching rows that are no longer wanted.
 
-Before removing or changing a table offline, let the running daemon
-withdraw its routes and verify the table is clear. For example, remove
-the table by live reload and check `ip -4 route show table 1000 proto bgp`
-and `ip -6 route show table 1000 proto bgp`. If shutdown was incomplete,
+Before removing a table or changing its signature offline, let the running
+daemon withdraw its routes and verify the table is clear. For example,
+remove the table by live reload and check `ip -N -4 route show table 1000`
+and `ip -N -6 route show table 1000`. If shutdown was incomplete,
 restart with the original configuration and receipt first. Editing the
 file while stopped does not create a two-generation transition receipt.
 If you remove all tables offline, rustbgpd leaves the routes alone unless
@@ -7100,12 +7120,9 @@ matching routes. The saved record cannot distinguish removing B offline
 from a crash before the configuration containing B was saved.
 
 If restart is not possible, stop rustbgpd and inspect both address
-families. **Only if rustbgpd was the sole BGP writer in table 1000**, run
-`ip -4 route flush table 1000 proto bgp` and
-`ip -6 route flush table 1000 proto bgp` (substitute your table ID).
-These commands delete **all** BGP routes in that table, including other
-writers' routes at any metric. In a shared table, remove only individually
-verified entries.
+families. Remove only entries you can verify against the receipt, including
+the table, metric, prefix, protocol and next hops. A flush by protocol can
+delete other writers' routes at any metric.
 
 ### Fields
 
@@ -7114,6 +7131,7 @@ verified entries.
 | `name` | string | yes | -- | Operator-facing table name used in status output. Must be unique and match rustbgpd's identifier rules |
 | `table_id` | u32 | yes | -- | Linux route table id. Must be unique and cannot be `0`, `252`, `253`, `254`, or `255` |
 | `metric` | u32 | yes | -- | Kernel route metric, `1` through `4294967295`. Part of the daemon-owned route identity. Linux treats `0` as unset: IPv6 uses `1024`, and an IPv4 delete can match any metric |
+| `protocol` | u8 | no | `186` | Linux route protocol (`bgp` by default). Use `5` through `255` except `197`, reserved for SRv6. Check for conflicts on the host |
 | `families` | string[] | no | `["ipv4_unicast", "ipv6_unicast"]` | Address families eligible for install. Only IPv4 and IPv6 unicast are accepted |
 | `allowed_peer_groups` | string[] | no | `[]` | Optional source peer-group allow-list. Entries must reference existing `[peer_groups.NAME]` blocks |
 | `allowed_neighbors` | string[] | no | `[]` | Optional source neighbor-address allow-list. Entries must parse as bare IPv4 or IPv6 addresses (a shared link-local address matches on every interface; use `allowed_peer_groups` for a per-neighbor limit) |
@@ -7124,7 +7142,7 @@ verified entries.
 
 **SIGHUP hot-reload** (when the FIB runtime is running): edits to
 `[[fib_tables]]` — adding or removing a table, or changing a table's
-`allowed_neighbors`, `allowed_peer_groups`, `max_routes`, ECMP caps, or
+`protocol`, `allowed_neighbors`, `allowed_peer_groups`, `max_routes`, ECMP caps, or
 `families` — are applied to the running reconciler on SIGHUP **without a
 restart**, provided at least one table was present at startup (so the
 reconciler actor is alive). The reconciler swaps to the new desired set and
@@ -7159,7 +7177,9 @@ again.
 **gRPC / CLI runtime CRUD** (same lifecycle rules as SIGHUP): `RibService`
 exposes `SetFibTable` (create-or-replace by name — the request carries the full
 table definition, not a patch), `DeleteFibTable`, and `ListFibTables`, surfaced
-as `rbgp fib-table {list,set,delete}`. A `set` that changes `table_id` or
+as `rbgp fib-table {list,set,delete}`. Include `--protocol` on every `set`
+of a custom table: omission resets it to 186. Upgrade the daemon first;
+an older server ignores the new field. A `set` that changes `table_id` or
 `metric` for an existing name is a table-key move: the old kernel rows withdraw
 and the new table back-fills. The candidate is validated against the live config
 (reserved/duplicate ids, families, ECMP caps, peer-group references) before it
@@ -7321,7 +7341,7 @@ See `docs/reference/operations.md` (config transactions) for the boot-revert and
 semantics.
 
 ```console
-$ rbgp fib-table set edge --table-id 1000 --metric 200 \
+$ rbgp fib-table set edge --table-id 1000 --metric 200 --protocol 201 \
     --families ipv4_unicast,ipv6_unicast --max-routes 50000
 $ rbgp fib-table list
 $ rbgp fib-table delete edge
@@ -8787,6 +8807,7 @@ quoting it:
 | `[[fib_tables]].name` must be unique and match the identifier rule | `invalid FIB table config: duplicate name` / `invalid FIB table config: name ...: must match` |
 | `[[fib_tables]].table_id` must be unique and must not be `0`, `252`, `253`, `254`, or `255` | `invalid FIB table config: duplicate table_id` / `table_id ... is reserved` |
 | `[[fib_tables]].metric` must be 1 through 4294967295 | `Linux treats metric 0 as unset` |
+| `[[fib_tables]].protocol` must be 5 through 255 except 197 | `Linux reserves 0 to 4` / `protocol 197 is reserved for SRv6 edge` |
 | `[[fib_tables]].families` must be non-empty, contain no duplicates, and contain only `ipv4_unicast` / `ipv6_unicast` | `families must not be empty` / `duplicate family` / `unsupported family` |
 | `[[fib_tables]].allowed_peer_groups` entries must reference existing peer groups and contain no duplicates | `allowed_peer_groups references undefined peer_group` / `duplicate allowed_peer_groups entry` |
 | `[[fib_tables]].allowed_neighbors` entries must parse as IP addresses and contain no duplicates | `invalid allowed_neighbors entry` / `duplicate allowed_neighbors entry` |

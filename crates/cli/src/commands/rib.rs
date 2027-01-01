@@ -1,3 +1,4 @@
+use crate::commands::effective_fib_route_protocol;
 use crate::commands::neighbor::{bare_ip_rpc_address, scope_address, scope_row_source};
 use crate::connection::{Connection, MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc};
 use crate::error::CliError;
@@ -1447,6 +1448,7 @@ struct JsonFibRouteStatus {
     table_name: String,
     table_id: u32,
     metric: u32,
+    protocol: u32,
     prefix: String,
     next_hop: String,
     /// All equal-cost next-hops (unicast multipath / ECMP), canonical. One
@@ -1540,19 +1542,21 @@ fn print_fib_routes(
         outln!("{}", empty_fib_routes_message(resp, include_page_meta))?;
     } else {
         outln!(
-            "{:<16} {:<10} {:<43} {:<39} {:<10} Reason",
+            "{:<16} {:<10} {:<8} {:<43} {:<39} {:<10} Reason",
             "Table",
             "Metric",
+            "Protocol",
             "Prefix",
             "Next hop",
             "State"
         )?;
-        outln!("{}", "-".repeat(132))?;
+        outln!("{}", "-".repeat(138))?;
         for r in &resp.routes {
             outln!(
-                "{:<16} {:<10} {:<43} {:<39} {:<10} {}",
+                "{:<16} {:<10} {:<8} {:<43} {:<39} {:<10} {}",
                 r.table_name,
                 r.metric,
+                effective_fib_route_protocol(r.protocol),
                 format!("{}/{}", r.prefix, r.prefix_length),
                 fib_next_hop_display(r),
                 fib_state_label(r.state),
@@ -1596,6 +1600,7 @@ fn fib_route_status_to_json(r: &crate::proto::FibRouteStatus) -> JsonFibRouteSta
         table_name: r.table_name.clone(),
         table_id: r.table_id,
         metric: r.metric,
+        protocol: effective_fib_route_protocol(r.protocol),
         prefix: format!("{}/{}", r.prefix, r.prefix_length),
         next_hop: r.next_hop.clone(),
         next_hops: r.next_hops.clone(),
@@ -5797,6 +5802,7 @@ mod tests {
         assert_eq!(value["peer_address"], "198.51.100.1");
         assert_eq!(value["state"], "failed");
         assert_eq!(value["reason"], "install_failed:EPERM");
+        assert_eq!(value["protocol"], 186);
         assert!(value.get("sampling").is_none());
     }
 
@@ -5845,6 +5851,7 @@ mod tests {
             next_hop: "192.0.2.1".to_string(),
             next_hops: vec!["192.0.2.1".to_string()],
             peer_address: "198.51.100.1".to_string(),
+            protocol: 201,
             peer_interface: String::new(),
             state: crate::proto::FibRouteState::Rejected as i32,
             reason: "route_limit_exceeded".to_string(),
@@ -5864,6 +5871,7 @@ mod tests {
         });
         let expected = serde_json::json!({
             "table_name": "edge", "table_id": 1000, "metric": 200,
+            "protocol": 201,
             "prefix": "203.0.113.0/24", "next_hop": "192.0.2.1", "next_hops": ["192.0.2.1"],
             "peer_address": "198.51.100.1", "state": "rejected", "reason": "route_limit_exceeded",
             "sampling": sampling

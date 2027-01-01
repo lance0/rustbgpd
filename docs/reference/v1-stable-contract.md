@@ -798,7 +798,7 @@ confirm or abort a pending transaction first. The promise does not cover:
 Going back to an older release is not promised. What the readers do today:
 
 - **Upgrade:** a reader accepts the older versions that page lists, such as
-  GR marker v1–v3. FIB owned state requires v5. A format that has had one version
+  GR marker v1–v3. FIB owned state accepts v5 and v6. A format that has had one version
   has nothing older to read. Retired commit-confirm journals refuse boot by
   design; the persistent-state table gives their recovery path.
 - **Newer state under an older binary:** a reader that meets a version it does

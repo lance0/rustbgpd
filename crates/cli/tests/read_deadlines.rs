@@ -605,6 +605,7 @@ async fn versioned_json_wraps_existing_documents() {
         &["neighbor-set", "get", "customers"],
         &["dynamic-neighbor", "list"],
         &["fib-table", "list"],
+        &["rib", "fib", "--neighbor", "192.0.2.1"],
         &["topology", "nodes"],
         &["topology", "links"],
         &["orr"],
@@ -653,6 +654,11 @@ async fn versioned_json_wraps_existing_documents() {
             }),
             "{args:?}"
         );
+        match command {
+            ["fib-table", "list"] => assert_eq!(document["data"]["tables"][0]["protocol"], 186),
+            ["rib", "fib", ..] => assert_eq!(document["data"][0]["protocol"], 186),
+            _ => {}
+        }
     }
 }
 

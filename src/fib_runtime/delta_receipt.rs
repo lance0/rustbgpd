@@ -396,10 +396,11 @@ fn read_base_generation(config: &FibRuntimeConfig) -> Result<String, String> {
         .expect("persisted journal");
     let directory = config.owned_state_directory.as_ref().map(|dir| &dir.file);
     let mut file = open_owned_state_file(path, directory).map_err(|error| error.to_string())?;
-    let start = format!(
-        "{{\"version\":{},\"base_generation\":\"",
-        super::OWNED_STATE_VERSION
-    );
+    // A table may already be back on BGP while a previous custom route
+    // still requires v6. The reverse is not safe: a v5 reader would assume
+    // BGP for a custom installation recorded only in the sidecar.
+    let header = |version| format!("{{\"version\":{version},\"base_generation\":\"");
+    let start = header(super::PROTOCOL_STATE_VERSION);
     let tables = serde_json::to_string(&super::table_signatures(&config.tables))
         .map_err(|error| error.to_string())?;
     let end = format!("\",\"tables\":{tables},\"routes\":[");
@@ -408,6 +409,16 @@ fn read_base_generation(config: &FibRuntimeConfig) -> Result<String, String> {
         .map_err(|error| error.to_string())?;
     buffer
         .strip_prefix(start.as_bytes())
+        .or_else(|| {
+            if config
+                .tables
+                .iter()
+                .any(|table| table.protocol != super::DEFAULT_FIB_PROTOCOL)
+            {
+                return None;
+            }
+            buffer.strip_prefix(header(super::OWNED_STATE_VERSION).as_bytes())
+        })
         .and_then(|tail| tail.strip_suffix(end.as_bytes()))
         .and_then(|token| std::str::from_utf8(token).ok())
         .filter(|token| token.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -743,6 +754,23 @@ mod tests {
         let loaded = super::super::load_owned_state(&config);
         assert!(!loaded.routes.contains_key(&removed.key));
         assert!(!loaded.in_flight.contains_key(&removed.key));
+    }
+
+    #[test]
+    fn custom_delta_needs_a_protocol_aware_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, mut journal) = base_and_journal(dir.path());
+        let base = FibOwnedState::default();
+        super::super::persist_owned_state(&config, &base, &BgpMetrics::new()).unwrap();
+        config.tables[0].protocol = 201;
+        let mut added = route(1, "192.0.2.1");
+        added.protocol = 201;
+        let ops = [FibOp::Add(added.clone())];
+        assert!(journal.stage(&config, &base, &ops).is_err());
+        super::super::persist_owned_state(&config, &base, &BgpMetrics::new()).unwrap();
+        journal.stage(&config, &base, &ops).unwrap();
+        let loaded = super::super::load_owned_state(&config);
+        assert_eq!(loaded.routes[&added.key], added);
     }
 
     #[test]
