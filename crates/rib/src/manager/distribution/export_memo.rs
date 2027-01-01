@@ -381,11 +381,9 @@ impl ExportMemo {
         entry.aspath.clone().expect("aspath populated just above")
     }
 
-    /// Clone `route` with `mods` applied to its attributes, sharing one
-    /// post-modification attribute `Arc` across every (route, peer) in
-    /// this pass with the same source attribute set and equal
-    /// modifications. Empty modifications keep sharing the source `Arc`
-    /// exactly as before.
+    /// Clone `route` with the memoized attribute changes. Restore a missing
+    /// IPv4 fallback per route after lookup. Empty modifications keep sharing
+    /// the original attribute `Arc`.
     pub(in crate::manager) fn apply(
         &mut self,
         route: &Route,
@@ -407,6 +405,24 @@ impl ExportMemo {
         if let Some(NextHopAction::Specific(addr)) = &nh
             && modified.next_hop != *addr
         {
+            // A classic route already carries its IPv4 fallback in NEXT_HOP.
+            // MP_REACH can carry a four-byte hop without that attribute. Keep
+            // it for members without Extended Next Hop, *after* the memo:
+            // routes sharing the same source attributes can have different hops.
+            if let (Prefix::V4(_), std::net::IpAddr::V4(hop), std::net::IpAddr::V6(_)) =
+                (route.prefix, route.next_hop, addr)
+                && !modified
+                    .attributes
+                    .iter()
+                    .any(|attr| matches!(attr, rustbgpd_wire::PathAttribute::NextHop(_)))
+            {
+                AttrSet::edit(&mut modified.attributes, |attrs| {
+                    attrs.push(rustbgpd_wire::PathAttribute::NextHop(hop));
+                });
+                if let Some(partition) = &mut self.partition {
+                    partition.intern(&mut modified.attributes);
+                }
+            }
             modified.next_hop = *addr;
             modified.link_local_next_hop = None;
             modified.next_hop_scope = None;
@@ -694,6 +710,30 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn ipv4_mp_fallback_is_not_shared_by_attribute_identity() {
+        let mut input = route(AttrSet::new(vec![PathAttribute::Origin(Origin::Igp)]));
+        let mut memo = ExportMemo::default();
+        let hop = "2001:db8::1".parse().unwrap();
+        let mods = RouteModifications {
+            set_next_hop: Some(NextHopAction::Specific(hop)),
+            ..Default::default()
+        };
+        for last in [1, 2, 1] {
+            let original = Ipv4Addr::new(192, 0, 2, last);
+            input.next_hop = IpAddr::V4(original);
+            let (out, _) = memo.apply(&input, &mods);
+            assert_eq!(out.next_hop, hop);
+            assert_eq!(
+                out.attributes.as_slice(),
+                &[
+                    PathAttribute::Origin(Origin::Igp),
+                    PathAttribute::NextHop(original)
+                ]
+            );
+        }
     }
 
     /// Every (source attrs, modifications) cell must be byte-identical
