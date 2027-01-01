@@ -289,27 +289,17 @@ fn load_recovery(
     forwarding_state: Option<&crate::forwarding_state::ForwardingState>,
 ) -> FibOwnedState {
     let owned = load_owned_state(config);
-    if !owned.transition_tables.is_empty()
-        && let Some(state) = forwarding_state
-    {
-        // The reader admits only matching tables and transition withdrawals.
-        // Shared signatures can appear in both generations, so test the key.
-        let current: BTreeSet<_> = config
-            .tables
-            .iter()
-            .map(|table| FibTableKey {
-                table_id: table.table_id,
-                metric: table.metric,
-            })
-            .collect();
+    if let Some(state) = forwarding_state {
+        // The first pass withdraws a loaded row that no current table and
+        // family covers. A kept table can have lost the family offline.
         let mut withdrawing = [false; 2];
         for key in owned.routes.keys().chain(owned.in_flight.keys()) {
-            if !current.contains(&key.table_key()) {
-                withdrawing[usize::from(matches!(key.prefix, Prefix::V6(_)))] = true;
-                if withdrawing == [true; 2] {
-                    break;
-                }
-            }
+            withdrawing[usize::from(matches!(key.prefix, Prefix::V6(_)))] |=
+                !config.tables.iter().any(|table| {
+                    table.table_id == key.table_id
+                        && table.metric == key.metric
+                        && table_allows_prefix(table, key.prefix)
+                });
         }
         state.record_fib_recovery(withdrawing);
     }
@@ -9713,6 +9703,79 @@ metric = 200
     #[tokio::test]
     async fn recovery_flag_in_flight() {
         check_recovery_flag(v6(64), Afi::Ipv6, true);
+    }
+    /// Runtime edit adds a family to a kept table, crash, offline undo.
+    #[tokio::test]
+    async fn recovery_flag_family_removed_from_a_kept_table() {
+        use rustbgpd_transport::LocalForwardingState;
+        for in_flight in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fib-owned.json");
+            let narrow = table("a", 1000, 200, &["ipv4_unicast"]);
+            let wide = table("a", 1000, 200, &["ipv4_unicast", "ipv6_unicast"]);
+            let row = fib_route_in("a", 1000, 200, v6(64), ip("2001:db8::2"));
+            let mut owned = FibOwnedState {
+                transition_tables: vec![narrow.clone()],
+                ..Default::default()
+            };
+            if in_flight {
+                owned.in_flight.insert(row.key, row.clone());
+            } else {
+                owned.routes.insert(row.key, row.clone());
+            }
+            write_owned_state(&path, &[wide], &owned).unwrap();
+            let mut config: crate::config::Config = toml::from_str("[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n[global.telemetry]\nlog_format = \"json\"").unwrap();
+            config.fib_tables = vec![narrow];
+            let state = Arc::new(crate::forwarding_state::ForwardingState::new(&config));
+            let mut cfg = config_with(config.fib_tables);
+            cfg.owned_state_path = Some(path);
+            let startup = prepare(cfg, Some(state.clone()));
+            let removed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = removed.clone();
+            let mut fib = FakeFib {
+                on_apply: Some(Box::new(move |op: &FibOp| {
+                    if let FibOp::Remove(route) = op {
+                        sink.lock().unwrap().push(route.key);
+                    }
+                })),
+                ..FakeFib::default()
+            };
+            fib.kernel.routes.insert(
+                row.key,
+                FibKernelRoute {
+                    target: row.target.clone(),
+                    protocol: FibKernelProtocol::Bgp,
+                },
+            );
+            let (tx, _count, _events, _candidates) = rib_with_events(Vec::new());
+            let (status_tx, _status_rx) = watch::channel(Arc::default());
+            let handle = spawn_with_connector(
+                startup,
+                tx.clone(),
+                tx,
+                metrics(),
+                status_tx,
+                broadcast::channel(16).0,
+                CancellationToken::new(),
+                |_| Ok::<_, std::io::Error>(fib),
+            )
+            .unwrap();
+            // Startup pass, not the shutdown drain, must do the delete.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while removed.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("startup removes the IPv6 row");
+            assert_eq!(removed.lock().unwrap().as_slice(), &[row.key]);
+            let families = state.kernel_families();
+            handle.shutdown().await;
+            assert!(
+                families.contains(&(Afi::Ipv6, Safi::Unicast)),
+                "in_flight={in_flight}: IPv6 row removed, OPEN still says F=1: {families:?}"
+            );
+        }
     }
     #[tokio::test]
     async fn recovery_flag_excludes_offline_edits_and_unreadable_receipts() {
