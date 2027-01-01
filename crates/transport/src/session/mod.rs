@@ -48,7 +48,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use rustbgpd_bmp::{BmpEvent, BmpPeerInfo, BmpPeerType, PeerDownReason};
-use rustbgpd_fsm::{Action, Event, NegotiatedSession, Session, SessionState};
+use rustbgpd_fsm::{Action, Event, LocalAsnMode, NegotiatedSession, Session, SessionState};
 use rustbgpd_policy::PolicyChain;
 use rustbgpd_rib::{
     BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, EvpnRibRoute, FlowSpecKey, FlowSpecRoute,

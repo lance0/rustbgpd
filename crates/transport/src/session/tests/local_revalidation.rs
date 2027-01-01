@@ -1415,3 +1415,187 @@ async fn wire_update_updates_received_at() {
         "a real peer UPDATE must stamp the new receive time"
     );
 }
+
+/// Rules 2 & 3 for `local_asn_mode = "prepend-both"`:
+/// - `ValidationRetention` keeps wire attributes (without `local_asn`), so an
+///   ASPA delta on `local_asn` queues nothing and `ListPrePolicyRoutes` shows
+///   the wire path as received.
+/// - `ListRejectedRoutes` shows the path evaluated by import policy (`[local_asn, ...]`).
+/// - BMP `rib_in_pre` carries the raw wire UPDATE without `local_asn`.
+/// - `local_asn` is added exactly once across ASPA local revalidation, policy
+///   reload over kept routes, and soft reset in (re-received wire UPDATE).
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end prepend-both exact-once verification across BMP, pre-policy, rejected, ASPA replay, policy reload, and soft reset"
+)]
+async fn prepend_both_added_once_across_revalidation_reload_soft_reset_and_views() {
+    let mut f = fixture_with(
+        aspa(vec![(65004, 65099), (65003, 65002)]),
+        deny_invalid(false),
+        |config| {
+            config.peer = config
+                .peer
+                .clone()
+                .with_local_asn(65100)
+                .with_local_asn_mode(rustbgpd_fsm::LocalAsnMode::PrependBoth);
+            config.retain_pre_policy = true;
+            config.reject_retention_enabled = true;
+        },
+    )
+    .await;
+    let (bmp_tx, mut bmp_rx) = mpsc::channel(16);
+    f.session.bmp_tx = Some(bmp_tx);
+
+    let drain_routes = |rib_rx: &mut mpsc::Receiver<RibUpdate>| -> (Vec<Route>, Vec<Prefix>) {
+        let mut announced = Vec::new();
+        let mut withdrawn = Vec::new();
+        while let Ok(update) = rib_rx.try_recv() {
+            if let RibUpdate::RoutesReceived {
+                announced: routes,
+                withdrawn: gone,
+                ..
+            } = update
+            {
+                announced.extend(routes);
+                withdrawn.extend(gone.into_iter().map(|(p, _)| p));
+            }
+        }
+        (announced, withdrawn)
+    };
+
+    // Feed real wire frames through `process_read_buffer` so BMP `rib_in_pre`
+    // and `process_update` run in production order.
+    let invalid_upd = announce_from(INVALID, vec![65002, 65004]);
+    let valid_upd = announce_from(VALID, vec![65002, 65003]);
+    let encoded_valid =
+        rustbgpd_wire::encode_message(&rustbgpd_wire::Message::Update(valid_upd)).unwrap();
+    f.session.read_buf.buf.extend_from_slice(&encoded_valid);
+    f.session.process_read_buffer().await;
+    f.session.process_update(invalid_upd).await;
+
+    let (announced, _) = drain_routes(&mut f.rib_rx);
+    assert_eq!(announced.len(), 1);
+    assert_eq!(announced[0].prefix, Prefix::V4(prefix(VALID)));
+    assert_eq!(
+        announced[0].as_path().unwrap().asns().collect::<Vec<_>>(),
+        vec![65100, 65002, 65003],
+        "stored post-policy route must prepend local_asn once"
+    );
+
+    // BMP rib_in_pre carries raw wire path without local_asn.
+    let bmp_event = bmp_rx.try_recv().expect("BMP rib_in_pre event");
+    let rustbgpd_bmp::BmpEvent::RouteMonitoring { update_pdu, .. } = bmp_event else {
+        panic!("expected RouteMonitoring");
+    };
+    let mut bmp_body = update_pdu.slice(rustbgpd_wire::constants::HEADER_LEN..);
+    let bmp_len = bmp_body.len();
+    let bmp_parsed = UpdateMessage::decode(&mut bmp_body, bmp_len)
+        .unwrap()
+        .parse(true, false, &[])
+        .unwrap();
+    let bmp_path = bmp_parsed
+        .attributes
+        .iter()
+        .find_map(|a| match a {
+            PathAttribute::AsPath(p) => Some(p.asns().collect::<Vec<_>>()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        bmp_path,
+        vec![65002, 65003],
+        "BMP rib_in_pre must carry wire path as received without local_asn"
+    );
+
+    // API pre-policy view shows wire path without local_asn.
+    let (pre_tx, mut pre_rx) = oneshot::channel();
+    f.session.answer_pre_policy_routes(None, None, 10, pre_tx);
+    let pre_page = pre_rx.try_recv().unwrap();
+    assert_eq!(pre_page.routes.len(), 2);
+    for entry in &pre_page.routes {
+        let asns = entry.route.as_path().unwrap().asns().collect::<Vec<_>>();
+        assert!(
+            !asns.contains(&65100),
+            "ListPrePolicyRoutes must show wire path without added local_asn, got {asns:?}"
+        );
+    }
+
+    // API rejected-routes view shows the path import policy evaluated ([local_asn, ...]).
+    let (rej_tx, mut rej_rx) = oneshot::channel();
+    f.session
+        .answer_list_rejected_routes(None, Some(10), rej_tx);
+    let rej_reply = rej_rx.try_recv().unwrap();
+    assert_eq!(rej_reply.entries.len(), 1);
+    assert_eq!(rej_reply.entries[0].1.as_path, "65100 65002 65004");
+
+    // Rule 2 (`validation_retention.rs:1162`): ASPA delta for local_asn (65100)
+    // must NOT queue any retained route because kept attrs do not contain 65100.
+    f.validation
+        .send_replace(aspa(vec![(65004, 65099), (65003, 65002), (65100, 65099)]));
+    assert!(matches!(
+        f.session.revalidate_import(&changed_asns(&[65100])),
+        ImportRevalidation::Local { .. }
+    ));
+    assert!(
+        !f.session.revalidation_pending(),
+        "ValidationRetention ASPA delta on local_asn must not match wire-kept routes"
+    );
+
+    // Flip ASPA: 65004 becomes Valid, 65003 becomes Invalid. Replayed kept route
+    // must add local_asn exactly ONCE.
+    f.revalidate(
+        aspa(vec![(65004, 65002), (65003, 65099)]),
+        changed_asns(&[65003, 65004]),
+    )
+    .await;
+    let (announced, withdrawn) = drain_routes(&mut f.rib_rx);
+    assert_eq!(withdrawn, vec![Prefix::V4(prefix(VALID))]);
+    assert_eq!(announced.len(), 1);
+    assert_eq!(announced[0].prefix, Prefix::V4(prefix(INVALID)));
+    assert_eq!(
+        announced[0].as_path().unwrap().asns().collect::<Vec<_>>(),
+        vec![65100, 65002, 65004],
+        "ASPA replay over kept routes must add local_asn exactly once"
+    );
+
+    // Policy reload over kept routes (permit all) + replay: local_asn added ONCE.
+    f.session.install_import_policy(Some(import_chain(vec![])));
+    let (rr_tx, rr_rx) = oneshot::channel();
+    let _ = f
+        .session
+        .handle_command(PeerCommand::SendRouteRefresh {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            replay_retained: true,
+            ticket: crate::CommandTicket::default(),
+            reply: rr_tx,
+        })
+        .await;
+    rr_rx.await.unwrap().unwrap();
+    while f.session.revalidation_pending() {
+        f.session.advance_revalidation().await;
+    }
+    let (reloaded, _) = drain_routes(&mut f.rib_rx);
+    assert_eq!(reloaded.len(), 2);
+    for route in &reloaded {
+        let asns = route.as_path().unwrap().asns().collect::<Vec<_>>();
+        assert_eq!(
+            asns.iter().filter(|&&asn| asn == 65100).count(),
+            1,
+            "policy reload over kept routes must prepend local_asn exactly once, got {asns:?}"
+        );
+    }
+
+    // Soft reset in (peer resends wire UPDATE): local_asn added ONCE.
+    f.session
+        .process_update(announce_from(INVALID, vec![65002, 65004]))
+        .await;
+    let (refreshed, _) = drain_routes(&mut f.rib_rx);
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(
+        refreshed[0].as_path().unwrap().asns().collect::<Vec<_>>(),
+        vec![65100, 65002, 65004],
+        "soft reset in must prepend local_asn exactly once"
+    );
+}

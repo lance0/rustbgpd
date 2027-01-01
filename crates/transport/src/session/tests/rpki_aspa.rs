@@ -2032,3 +2032,269 @@ async fn two_octet_peer_cannot_hide_its_asn_in_as4_path() {
         );
     }
 }
+
+/// Rules 1 & 2 for `local_asn_mode = "prepend-both"`:
+/// - First-AS check, loop check, RPKI origin, and ASPA initial check all see
+///   the wire path sent by the neighbor (without added `local_asn`).
+/// - Import policy and stored RIB `Route.attributes` see `[local_asn, ...]`.
+/// - `Route.received_as_path` preserves the wire path (shared `Arc` per UPDATE)
+///   with no new field on `Route`, so RIB ASPA revalidation on ASPA table
+///   changes ignores `local_asn` and tracks the neighbor's real path.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end prepend-both verification covering wire checks, import policy, and live RIB ASPA revalidation"
+)]
+async fn prepend_both_checks_use_wire_path_and_rib_aspa_revalidates_wire_path() {
+    use rustbgpd_rpki::{AspaRecord, AspaTable, ValidationSnapshot, VrpEntry, VrpTable};
+    use rustbgpd_wire::{AspaValidation, RpkiValidation};
+
+    let v4_prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+    let v6_prefix = Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32);
+    let vrp_table = Arc::new(VrpTable::new(vec![
+        VrpEntry {
+            prefix: IpAddr::V4(v4_prefix.addr),
+            prefix_len: 24,
+            max_len: 24,
+            origin_asn: 65003,
+        },
+        VrpEntry {
+            prefix: IpAddr::V6(v6_prefix.addr),
+            prefix_len: 32,
+            max_len: 32,
+            origin_asn: 65003,
+        },
+    ]));
+    let valid_table = Arc::new(AspaTable::new(vec![AspaRecord {
+        customer_asn: 65003,
+        provider_asns: vec![65002],
+    }]));
+
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    session.config.peer = session
+        .config
+        .peer
+        .clone()
+        .with_local_asn(65100)
+        .with_local_asn_mode(rustbgpd_fsm::LocalAsnMode::PrependBoth);
+    session.config.peer.local_role = Some(rustbgpd_wire::BgpRole::Provider);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated
+        .negotiated_families
+        .push((Afi::Ipv6, Safi::Unicast));
+    install_test_negotiated_session(&mut session, negotiated);
+    let (_snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot::new(
+        Some(vrp_table),
+        Some(Arc::clone(&valid_table)),
+    ));
+    session.validation_rx = Some(snapshot_rx);
+
+    // Import policy checks that it sees the prepended local_asn (`^65100_`)
+    // AND that RPKI + ASPA validation saw the wire path (`[65002, 65003]`).
+    let file = rustbgpd_policy::rpol::RpolFile::parse(
+        r#"as-path-set has_local { "^65100_" } policy ingress { term ok { if route.as-path in has_local && route.rpki == valid && route.aspa == valid { accept } else { reject } } }"#,
+    )
+    .unwrap();
+    let compiled = file
+        .compile_policy("ingress", &[], &mut rustbgpd_policy::sets::SetStore::new())
+        .unwrap();
+    session.install_import_policy(Some(PolicyChain::from_named(vec![
+        rustbgpd_policy::NamedPolicy::from_rpol("ingress".into(), Arc::new(compiled)),
+    ])));
+
+    let build_v4_v6 = |asns: Vec<u32>| {
+        UpdateMessage::build(
+            &[Ipv4NlriEntry {
+                path_id: 0,
+                prefix: v4_prefix,
+            }],
+            &[],
+            &[
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(asns)],
+                }),
+                PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+                PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri::unicast(
+                    Afi::Ipv6,
+                    "2001:db8::1".parse().unwrap(),
+                    vec![rustbgpd_wire::NlriEntry {
+                        path_id: 0,
+                        prefix: Prefix::V6(v6_prefix),
+                    }],
+                ))),
+            ],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        )
+    };
+
+    // First-AS mismatch (65009 != 65002) is rejected before prepend.
+    session
+        .process_update(build_v4_v6(vec![65009, 65003]))
+        .await;
+    assert!(
+        rib_rx.try_recv().is_err(),
+        "wrong first-AS must be rejected"
+    );
+
+    // Loop containing local_asn (65100) or global_asn (65001) is rejected.
+    session
+        .process_update(build_v4_v6(vec![65002, 65100]))
+        .await;
+    assert!(
+        rib_rx.try_recv().is_err(),
+        "local_asn loop must be rejected"
+    );
+    session
+        .process_update(build_v4_v6(vec![65002, 65001]))
+        .await;
+    assert!(
+        rib_rx.try_recv().is_err(),
+        "global_asn loop must be rejected"
+    );
+
+    // Valid wire path [65002, 65003]: passes first-AS, loop, RPKI, ASPA, and
+    // import policy `^65100_`.
+    session
+        .process_update(build_v4_v6(vec![65002, 65003]))
+        .await;
+    let update = rib_rx
+        .try_recv()
+        .expect("valid prepend-both UPDATE must reach RIB");
+    let RibUpdate::RoutesReceived { announced, .. } = &update else {
+        panic!("expected RoutesReceived");
+    };
+    assert_eq!(announced.len(), 2);
+    assert!(
+        announced
+            .iter()
+            .all(|r| r.validation_state == RpkiValidation::Valid
+                && r.aspa_state == AspaValidation::Valid)
+    );
+    for route in announced {
+        assert_eq!(
+            route.as_path().unwrap().asns().collect::<Vec<_>>(),
+            vec![65100, 65002, 65003],
+            "stored route must prepend local_asn"
+        );
+    }
+    let received = announced[0]
+        .received_as_path
+        .as_ref()
+        .expect("prepend-both must populate received_as_path");
+    assert!(
+        Arc::ptr_eq(received, announced[1].received_as_path.as_ref().unwrap()),
+        "IPv4 and IPv6 routes from the same UPDATE must share one received_as_path Arc"
+    );
+    assert_eq!(
+        received
+            .as_ref()
+            .as_ref()
+            .unwrap()
+            .asns()
+            .collect::<Vec<_>>(),
+        vec![65002, 65003]
+    );
+
+    // Rule 2: RIB ASPA table changes revalidate against the wire path (without 65100).
+    let (tx, rx) = mpsc::channel(16);
+    let (_, query_rx) = mpsc::channel(1);
+    let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
+        .with_local_as(65001);
+    let actor = tokio::spawn(manager.run());
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate::new(Arc::clone(&valid_table), None).into(),
+        admission: None,
+    })
+    .await
+    .unwrap();
+    register_test_source(&tx, session.rib_peer(), session.session_identity.id).await;
+    tx.send(update).await.unwrap();
+    assert_eq!(
+        received_validation_routes(&tx, session.peer_ip)
+            .await
+            .iter()
+            .map(|r| r.aspa_state)
+            .collect::<Vec<_>>(),
+        vec![AspaValidation::Valid; 2]
+    );
+
+    // Changing ASPA for local_asn (65100) must NOT flip the routes.
+    let with_local_asn_record = Arc::new(AspaTable::new(vec![
+        AspaRecord {
+            customer_asn: 65003,
+            provider_asns: vec![65002],
+        },
+        AspaRecord {
+            customer_asn: 65100,
+            provider_asns: vec![65099],
+        },
+    ]));
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate::new(
+            with_local_asn_record,
+            Some([65100].into_iter().collect()),
+        )
+        .into(),
+        admission: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        received_validation_routes(&tx, session.peer_ip)
+            .await
+            .iter()
+            .map(|r| r.aspa_state)
+            .collect::<Vec<_>>(),
+        vec![AspaValidation::Valid; 2],
+        "ASPA record for added local_asn must not affect route verdict"
+    );
+
+    // Changing ASPA for customer 65003 flips both IPv4 and IPv6 routes to Invalid.
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate::new(
+            Arc::new(AspaTable::new(vec![AspaRecord {
+                customer_asn: 65003,
+                provider_asns: vec![65099],
+            }])),
+            Some([65003].into_iter().collect()),
+        )
+        .into(),
+        admission: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        received_validation_routes(&tx, session.peer_ip)
+            .await
+            .iter()
+            .map(|r| r.aspa_state)
+            .collect::<Vec<_>>(),
+        vec![AspaValidation::Invalid; 2]
+    );
+
+    // Restoring 65003 -> 65002 flips both routes back to Valid.
+    tx.send(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::AspaTableUpdate::new(
+            valid_table,
+            Some([65003].into_iter().collect()),
+        )
+        .into(),
+        admission: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        received_validation_routes(&tx, session.peer_ip)
+            .await
+            .iter()
+            .map(|r| r.aspa_state)
+            .collect::<Vec<_>>(),
+        vec![AspaValidation::Valid; 2]
+    );
+
+    drop(tx);
+    actor.await.unwrap();
+}

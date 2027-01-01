@@ -1095,6 +1095,7 @@ impl PeerManager {
                         peer_group: Some(peer_group_name),
                         configured_local_address: cfg.local_address,
                         configured_local_asn: cfg.local_asn,
+                        configured_local_asn_mode: cfg.local_asn_mode,
                         enabled: true,
                         operator_disabled: false,
                         hold_time: cfg.hold_time,

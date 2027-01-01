@@ -185,6 +185,10 @@ fn json_neighbor(n: &crate::proto::NeighborState) -> JsonNeighbor {
             .filter(|addr| !addr.is_empty())
             .map(ToOwned::to_owned),
         local_asn: cfg.and_then(|c| c.local_asn),
+        local_asn_mode: cfg
+            .and_then(|c| c.local_asn_mode.as_deref())
+            .filter(|m| !m.is_empty())
+            .map(ToOwned::to_owned),
         remote_asn: cfg.map(|c| c.remote_asn).unwrap_or(0),
         remote_asn_mode: output::remote_asn_mode_label(cfg),
         learned_peer_address: n.learned_peer_address.clone(),
@@ -591,6 +595,10 @@ fn json_neighbor_detail(n: &crate::proto::NeighborState) -> JsonNeighborDetail {
             .filter(|addr| !addr.is_empty())
             .map(ToOwned::to_owned),
         local_asn: cfg.and_then(|c| c.local_asn),
+        local_asn_mode: cfg
+            .and_then(|c| c.local_asn_mode.as_deref())
+            .filter(|m| !m.is_empty())
+            .map(ToOwned::to_owned),
         remote_asn: cfg.map(|c| c.remote_asn).unwrap_or(0),
         remote_asn_mode: output::remote_asn_mode_label(cfg),
         learned_peer_address: n.learned_peer_address.clone(),
@@ -845,6 +853,12 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     }
     if !retained && let Some(local_asn) = cfg.and_then(|c| c.local_asn) {
         rows.field(0, "Local ASN", local_asn);
+        if let Some(mode) = cfg
+            .and_then(|c| c.local_asn_mode.as_deref())
+            .filter(|m| !m.is_empty())
+        {
+            rows.field(0, "Local ASN Mode", mode);
+        }
     }
     if let Some(discovery) = output::discovery_state_label(n) {
         let learned = if n.learned_peer_address.is_empty() {
@@ -1714,6 +1728,7 @@ pub struct AddNeighborOpts {
     pub peer_group: Option<String>,
     pub local_address: Option<String>,
     pub local_asn: Option<u32>,
+    pub local_asn_mode: Option<String>,
     pub max_prefix_restart_seconds: Option<u32>,
     pub families: Vec<String>,
     pub required_families: Vec<String>,
@@ -1776,6 +1791,7 @@ fn add_neighbor_request(address: &str, opts: AddNeighborOpts) -> AddNeighborRequ
                 remote_asn_mode: remote_asn_mode.into(),
                 local_address: opts.local_address,
                 local_asn: opts.local_asn,
+                local_asn_mode: opts.local_asn_mode,
                 description: opts.description.unwrap_or_default(),
                 hold_time: opts.hold_time.unwrap_or(0),
                 min_hold_time: opts.min_hold_time,
@@ -2504,6 +2520,7 @@ mod tests {
                 discard_path_attributes: vec![122],
                 local_address: None,
                 local_asn: None,
+                local_asn_mode: None,
             }),
             state: 6,
             uptime_seconds: u64::MAX,
@@ -3853,6 +3870,7 @@ Last Error:                  last_error-value
             peer_group: None,
             local_address: None,
             local_asn: None,
+            local_asn_mode: None,
             max_prefix_restart_seconds: None,
             families: Vec::new(),
             required_families: Vec::new(),

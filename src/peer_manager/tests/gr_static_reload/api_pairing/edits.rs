@@ -436,6 +436,7 @@ fn create(address: IpAddr) -> PresenceAwareNeighborCreate {
         peer_group: Some("edge".into()),
         local_address: None,
         local_asn: None,
+        local_asn_mode: None,
         hold_time: None,
         min_hold_time: None,
         send_hold_time: None,

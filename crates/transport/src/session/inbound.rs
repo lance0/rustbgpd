@@ -128,6 +128,36 @@ fn raw_path_attribute(mut attrs: &[u8], type_code: u8) -> Option<&[u8]> {
 /// First ASN of the two-octet `AS_PATH` as received, before `AS4_PATH` is
 /// merged in. `None` if it is empty or does not start with an `AS_SEQUENCE`
 /// that has members.
+/// Prepend `local_asn` to `AS_PATH` inside `route_attrs` for
+/// `local_asn_mode = "prepend-both"`, returning the original wire `AS_PATH`
+/// (if present) so RPKI/ASPA validation and `Route.received_as_path` retain
+/// the un-prepended neighbor path.
+fn prepend_local_asn_to_route_attrs(
+    route_attrs: &mut Vec<PathAttribute>,
+    local_asn: u32,
+) -> Option<AsPath> {
+    for attr in route_attrs.iter_mut() {
+        if let PathAttribute::AsPath(as_path) = attr {
+            let wire_path = as_path.clone();
+            match as_path.segments.first_mut() {
+                Some(rustbgpd_wire::AsPathSegment::AsSequence(asns)) if asns.len() < 255 => {
+                    asns.insert(0, local_asn);
+                }
+                _ => {
+                    as_path
+                        .segments
+                        .insert(0, rustbgpd_wire::AsPathSegment::AsSequence(vec![local_asn]));
+                }
+            }
+            return Some(wire_path);
+        }
+    }
+    route_attrs.push(PathAttribute::AsPath(AsPath {
+        segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![local_asn])],
+    }));
+    None
+}
+
 fn raw_as_path_first_as_2byte(raw_attrs: &[u8]) -> Option<u32> {
     use rustbgpd_wire::constants::{as_path_segment, attr_flags, attr_type};
     let attr = raw_path_attribute(raw_attrs, attr_type::AS_PATH)?;
@@ -999,9 +1029,11 @@ impl ImportAttrMemo {
         received: Option<&rustbgpd_wire::AsPath>,
         modified: &AttrSet,
         mods: &RouteModifications,
+        inbound_local_asn_prepended: bool,
     ) -> Option<Arc<Option<rustbgpd_wire::AsPath>>> {
-        // Prepend is the only import action that can change AS_PATH.
-        if mods.as_path_prepend.is_empty() {
+        // Policy prepend and `local_asn_mode = "prepend-both"` are the only
+        // inbound transforms that can change `AS_PATH` before RIB storage.
+        if mods.as_path_prepend.is_empty() && !inbound_local_asn_prepended {
             return None;
         }
         let stored = modified.iter().find_map(|attr| match attr {
@@ -3903,6 +3935,19 @@ impl PeerSession {
         // accepted-route loops below can share them (one `Arc` bump per
         // NLRI) instead of deep-cloning per route when policy makes no
         // modifications. See `RouteAttrBundle` / `materialize_attrs`.
+        // `local_asn_mode = "prepend-both"` prepends the session's `local_asn`
+        // after wire checks (first-AS, loop, OTC, max-length) and after
+        // `retained_source` captures the raw wire attributes for pre-policy
+        // inspection and replay, so import policy and RIB storage see
+        // `[local_asn, ...]` while RPKI/ASPA validation and
+        // `Route.received_as_path` keep the original wire path.
+        let inbound_local_asn_prepended = is_ebgp
+            && !self.config.route_server_client
+            && self.config.peer.local_asn != self.config.peer.global_asn
+            && self.config.peer.local_asn_mode == rustbgpd_fsm::LocalAsnMode::PrependBoth;
+        let wire_as_path_owned = inbound_local_asn_prepended.then(|| {
+            prepend_local_asn_to_route_attrs(&mut route_attrs, self.config.peer.local_asn)
+        });
         let otc_add = match otc_action {
             OtcIngressAction::Add(asn) => Some(asn),
             _ => None,
@@ -3957,8 +4002,12 @@ impl PeerSession {
         // ASN; an empty eBGP path or an AS_SET-final path has origin NONE.
         // `RouteContext.origin_asn` keeps the wire-derived `origin_asn`
         // unchanged.
+        let validation_as_path = match wire_as_path_owned.as_ref() {
+            Some(wire) => wire.as_ref(),
+            None => parsed_as_path,
+        };
         let rpki_origin_asn = rustbgpd_rpki::rpki_origin(
-            parsed_as_path,
+            validation_as_path,
             (!is_ebgp).then_some(self.config.peer.local_asn),
         );
         // Borrow the current RPKI/ASPA validation snapshot for import policy.
@@ -4004,7 +4053,7 @@ impl PeerSession {
                     state: rustbgpd_wire::AspaValidation::Unknown,
                     invalid_hop: None,
                 },
-                |v| v.validate_aspa_detailed(parsed_as_path, family, aspa_context),
+                |v| v.validate_aspa_detailed(validation_as_path, family, aspa_context),
             )
         };
         let body_aspa = validate_aspa((Afi::Ipv4, Safi::Unicast));
@@ -4208,9 +4257,10 @@ impl PeerSession {
                         next_hop_scope: self.link_local_next_hop_scope(next_hop, None),
                         peer: self.rib_peer(),
                         received_as_path: import_attr_memo.received_path_override(
-                            parsed_as_path,
+                            validation_as_path,
                             &attrs,
                             &result.modifications,
+                            inbound_local_asn_prepended,
                         ),
                         attributes: attrs,
                         received_at: receive_stamp(prefix, entry.path_id),
@@ -4366,9 +4416,10 @@ impl PeerSession {
                                     rd: None,
                                     peer: self.rib_peer(),
                                     received_as_path: import_attr_memo.received_path_override(
-                                        parsed_as_path,
+                                        validation_as_path,
                                         &attrs,
                                         &result.modifications,
+                                        inbound_local_asn_prepended,
                                     ),
                                     attributes: attrs,
                                     received_at: now,
@@ -4865,9 +4916,10 @@ impl PeerSession {
                                     .link_local_next_hop_scope(next_hop, link_local_next_hop),
                                 peer: self.rib_peer(),
                                 received_as_path: import_attr_memo.received_path_override(
-                                    parsed_as_path,
+                                    validation_as_path,
                                     &attrs,
                                     &result.modifications,
+                                    inbound_local_asn_prepended,
                                 ),
                                 attributes: attrs,
                                 received_at: receive_stamp(entry.prefix, entry.path_id),
@@ -5816,7 +5868,7 @@ mod route_attr_bundle_tests {
         ] {
             let (attrs, _) = memo.materialize(&canonical, &mods);
             assert!(
-                memo.received_path_override(Some(&original), &attrs, &mods)
+                memo.received_path_override(Some(&original), &attrs, &mods, false)
                     .is_none()
             );
             assert!(memo.received_as_path.is_none());
@@ -5827,10 +5879,10 @@ mod route_attr_bundle_tests {
         };
         let (attrs, _) = memo.materialize(&canonical, &mods);
         let first = memo
-            .received_path_override(Some(&original), &attrs, &mods)
+            .received_path_override(Some(&original), &attrs, &mods, false)
             .unwrap();
         let second = memo
-            .received_path_override(Some(&original), &attrs, &mods)
+            .received_path_override(Some(&original), &attrs, &mods, false)
             .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.as_ref(), &Some(original));
@@ -5838,7 +5890,7 @@ mod route_attr_bundle_tests {
         let mut absent_memo = ImportAttrMemo::default();
         let (attrs, _) = absent_memo.materialize(&AttrSet::new(vec![]), &mods);
         let absent = absent_memo
-            .received_path_override(None, &attrs, &mods)
+            .received_path_override(None, &attrs, &mods, false)
             .unwrap();
         assert!(
             absent.is_none(),

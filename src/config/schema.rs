@@ -1921,17 +1921,34 @@ define_neighbor_and_peer_group_configs! {
         }
         local_asn: Option<u32> {
             neighbor {
-                /// Optional per-neighbor local ASN override (eBGP-only; replace
-                /// behavior: OPEN and outbound `AS_PATH` use `local_asn`, inbound
-                /// `AS_PATH` is unchanged). Overrides any `local_asn` inherited
-                /// from `peer_group`. Must be non-zero and differ from
-                /// `[global].asn` and `remote_asn`.
+                /// Optional per-neighbor local ASN override (eBGP-only).
+                /// Overrides any `local_asn` inherited from `peer_group`. Must
+                /// be non-zero and differ from `[global].asn` and `remote_asn`.
+                /// See `local_asn_mode` for `AS_PATH` handling.
                 #[schemars(range(min = 1))]
             }
             peer_group {
                 /// Optional local ASN override inherited by eBGP neighbors (and
                 /// dynamic neighbors) in this group. See neighbor `local_asn`.
                 #[schemars(range(min = 1))]
+            }
+        }
+        local_asn_mode: Option<String> {
+            neighbor {
+                /// How `local_asn` modifies `AS_PATH` on send and receive:
+                /// `"replace"` (default: send `[local_asn]`, store as received),
+                /// `"keep-global"` (send `[local_asn, global_asn]`, store as
+                /// received), or `"prepend-both"` (send `[local_asn, global_asn]`,
+                /// prepend `local_asn` to stored/policy `AS_PATH` while keeping
+                /// the wire path for first-AS, loop, RPKI, and ASPA checks).
+                /// Only valid together with `local_asn`; route-server clients
+                /// allow only `"replace"`.
+            }
+            peer_group {
+                /// Optional `local_asn_mode` (`"replace"`, `"keep-global"`, or
+                /// `"prepend-both"`) inherited by neighbors (and dynamic
+                /// neighbors) in this group. Only valid together with
+                /// `local_asn`; route-server clients allow only `"replace"`.
             }
         }
         local_ipv6_nexthop: Option<String> {
@@ -2371,6 +2388,7 @@ impl fmt::Debug for Neighbor {
             .field("llgr_stale_time", &self.llgr_stale_time)
             .field("local_address", &self.local_address)
             .field("local_asn", &self.local_asn)
+            .field("local_asn_mode", &self.local_asn_mode)
             .field("local_ipv6_nexthop", &self.local_ipv6_nexthop)
             .field("route_reflector_client", &self.route_reflector_client)
             .field("orr_vantage", &self.orr_vantage)
@@ -2661,6 +2679,7 @@ impl fmt::Debug for PeerGroupConfig {
             .field("llgr_stale_time", &self.llgr_stale_time)
             .field("local_address", &self.local_address)
             .field("local_asn", &self.local_asn)
+            .field("local_asn_mode", &self.local_asn_mode)
             .field("local_ipv6_nexthop", &self.local_ipv6_nexthop)
             .field("route_reflector_client", &self.route_reflector_client)
             .field("orr_vantage", &self.orr_vantage)

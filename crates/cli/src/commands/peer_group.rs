@@ -63,6 +63,8 @@ struct JsonPeerGroupDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     local_asn: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    local_asn_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     local_ipv6_nexthop: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     route_reflector_client: Option<bool>,
@@ -111,6 +113,7 @@ fn json_peer_group_detail(
         llgr_stale_time: def.llgr_stale_time,
         local_address: def.local_address.clone(),
         local_asn: def.local_asn,
+        local_asn_mode: def.local_asn_mode.clone(),
         local_ipv6_nexthop: def.local_ipv6_nexthop.clone(),
         route_reflector_client: def.route_reflector_client,
         orr_vantage: def.orr_vantage.clone(),
@@ -259,6 +262,9 @@ pub async fn get(connection: Connection, name: &str, json: bool) -> Result<(), C
         }
         if let Some(asn) = def.local_asn {
             outln!("Local ASN:             {asn}")?;
+        }
+        if let Some(mode) = &def.local_asn_mode {
+            outln!("Local ASN Mode:        {mode}")?;
         }
         if let Some(n) = &def.local_ipv6_nexthop {
             outln!("Local IPv6 Nexthop:    {n}")?;
@@ -447,6 +453,7 @@ mod tests {
             llgr_stale_time: Some(109),
             local_address: Some("local_address-value".to_string()),
             local_asn: Some(65100),
+            local_asn_mode: Some("keep-global".to_string()),
             local_ipv6_nexthop: Some("local_ipv6_nexthop-value".to_string()),
             route_reflector_client: Some(false),
             route_server_client: Some(true),

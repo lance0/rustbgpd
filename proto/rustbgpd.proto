@@ -691,12 +691,16 @@ message NeighborConfig {
   // reports the effective configured or peer-group-inherited local_address
   // (absent when neither sets one).
   optional string local_address = 24;
-  // Optional per-neighbor local ASN override (eBGP-only; replace behavior:
-  // OPEN and outbound AS_PATH use local_asn, inbound AS_PATH is unchanged).
-  // On AddNeighbor, omit to inherit any peer_group local_asn. On reads,
-  // reports the effective configured or peer-group-inherited local_asn
-  // (absent when neither sets one).
+  // Optional per-neighbor local ASN override (eBGP-only). On AddNeighbor,
+  // omit to inherit any peer_group local_asn. On reads, reports the effective
+  // configured or peer-group-inherited local_asn (absent when neither sets one).
   optional uint32 local_asn = 25;
+  // How local_asn modifies AS_PATH on send and receive: "replace" (default),
+  // "keep-global", or "prepend-both". Only valid together with local_asn.
+  // On AddNeighbor, omit to inherit any peer_group local_asn_mode (or default
+  // to "replace"). On reads, reports the effective mode when local_asn is set
+  // (absent when local_asn is not set).
+  optional string local_asn_mode = 26;
 }
 
 // A neighbor's remote ASN matching mode (TOML remote_asn = a number,
@@ -1740,6 +1744,9 @@ message PeerGroupDefinition {
   // Optional local ASN override inherited by eBGP neighbors (including dynamic
   // neighbors) in this group. Must be non-zero and differ from global.asn.
   optional uint32 local_asn = 33;
+  // Optional AS_PATH mode for local_asn ("replace", "keep-global", or
+  // "prepend-both"). Only valid together with local_asn.
+  optional string local_asn_mode = 34;
 }
 
 message NamedPeerGroup {

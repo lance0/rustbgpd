@@ -6483,11 +6483,12 @@ fn default_summaries_follow_the_role_and_stay_short() {
 }
 
 #[test]
-fn import_frr_local_as_replace_and_unsupported_forms() {
+fn import_frr_local_as_modes_and_dual_as_skip() {
     let source = "router bgp 65001
  bgp router-id 192.0.2.1
  neighbor IXP peer-group
- neighbor IXP local-as 65100 no-prepend replace-as
+ neighbor IXP local-as 65100
+ neighbor 192.0.2.2 peer-group IXP
  neighbor 192.0.2.2 remote-as 65002
  neighbor 192.0.2.2 local-as 65101 no-prepend replace-as
  neighbor 192.0.2.3 remote-as 65003
@@ -6496,42 +6497,74 @@ fn import_frr_local_as_replace_and_unsupported_forms() {
  neighbor 192.0.2.4 local-as 65103 no-prepend
  neighbor 192.0.2.5 remote-as 65005
  neighbor 192.0.2.5 local-as 65104 no-prepend replace-as dual-as
+ neighbor 192.0.2.6 remote-as 65006
+ neighbor 192.0.2.6 local-as 65105 no-prepend replace-as
 !
 ";
     let imported = import_source(SourceFormat::Frr, "frr.conf", source).expect("translates");
-    assert!(
-        imported.config_toml.contains("local_asn = 65100"),
-        "peer-group no-prepend replace-as must map to local_asn:
-{}",
-        imported.config_toml
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid TOML");
+    assert_eq!(
+        doc["peer_groups"]["IXP"]["local_asn"].as_integer(),
+        Some(65100)
     );
-    assert!(
-        imported.config_toml.contains("local_asn = 65101"),
-        "neighbor no-prepend replace-as must map to local_asn:
-{}",
-        imported.config_toml
+    assert_eq!(
+        doc["peer_groups"]["IXP"]["local_asn_mode"].as_str(),
+        Some("prepend-both")
     );
-    assert!(
-        !imported.config_toml.contains("local_asn = 65102")
-            && !imported.config_toml.contains("local_asn = 65103")
-            && !imported.config_toml.contains("local_asn = 65104"),
-        "other FRR local-as modes must not emit local_asn:
-{}",
-        imported.config_toml
+    let neighbors = doc["neighbors"].as_array().unwrap();
+    fn find<'a>(arr: &'a [toml::Value], addr: &str) -> &'a toml::Value {
+        arr.iter()
+            .find(|n| n["address"].as_str() == Some(addr))
+            .unwrap()
+    }
+    // Overriding group's prepend-both with no-prepend replace-as emits explicit "replace".
+    assert_eq!(
+        find(neighbors, "192.0.2.2")["local_asn"].as_integer(),
+        Some(65101)
     );
-    let unsupported: Vec<&str> = imported
+    assert_eq!(
+        find(neighbors, "192.0.2.2")["local_asn_mode"].as_str(),
+        Some("replace")
+    );
+    // Bare local-as -> prepend-both.
+    assert_eq!(
+        find(neighbors, "192.0.2.3")["local_asn"].as_integer(),
+        Some(65102)
+    );
+    assert_eq!(
+        find(neighbors, "192.0.2.3")["local_asn_mode"].as_str(),
+        Some("prepend-both")
+    );
+    // no-prepend -> keep-global.
+    assert_eq!(
+        find(neighbors, "192.0.2.4")["local_asn"].as_integer(),
+        Some(65103)
+    );
+    assert_eq!(
+        find(neighbors, "192.0.2.4")["local_asn_mode"].as_str(),
+        Some("keep-global")
+    );
+    // dual-as stays skipped.
+    assert!(find(neighbors, "192.0.2.5").get("local_asn").is_none());
+    // Standalone no-prepend replace-as omits default local_asn_mode.
+    assert_eq!(
+        find(neighbors, "192.0.2.6")["local_asn"].as_integer(),
+        Some(65105)
+    );
+    assert!(find(neighbors, "192.0.2.6").get("local_asn_mode").is_none());
+
+    let skipped: Vec<&str> = imported
         .report
         .skipped
         .iter()
         .map(|u| u.guidance.as_str())
         .collect();
-    assert!(
-        unsupported.len() >= 3
-            && unsupported
-                .iter()
-                .all(|r| r.contains("no-prepend replace-as")),
-        "expected unsupported reports explaining no-prepend replace-as requirement, got: {unsupported:?}"
+    assert_eq!(
+        skipped.len(),
+        1,
+        "only dual-as should be skipped: {skipped:?}"
     );
+    assert!(skipped[0].contains("dual-as"));
 }
 
 #[test]

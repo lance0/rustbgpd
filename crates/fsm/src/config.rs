@@ -57,6 +57,44 @@ pub fn default_send_hold_time(hold_time: u16) -> u32 {
     MIN_DEFAULT_SEND_HOLD_TIME.max(2 * u32::from(hold_time))
 }
 
+/// How a per-neighbor `local_asn` modifies `AS_PATH` on send and receive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LocalAsnMode {
+    /// Send `[local_asn]`; store received `AS_PATH` unchanged
+    /// (BIRD `local ... as X`, FRR `local-as X no-prepend replace-as`).
+    #[default]
+    Replace,
+    /// Send `[local_asn, global_asn]`; store received `AS_PATH` unchanged
+    /// (FRR `local-as X no-prepend`).
+    KeepGlobal,
+    /// Send `[local_asn, global_asn]`; prepend `local_asn` to received `AS_PATH`
+    /// when storing and running import policy (FRR plain `local-as X`).
+    PrependBoth,
+}
+
+impl LocalAsnMode {
+    /// Canonical lowercase configuration/API spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::KeepGlobal => "keep-global",
+            Self::PrependBoth => "prepend-both",
+        }
+    }
+
+    /// Parse the canonical configuration/API spelling.
+    #[must_use]
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value {
+            "replace" => Some(Self::Replace),
+            "keep-global" => Some(Self::KeepGlobal),
+            "prepend-both" => Some(Self::PrependBoth),
+            _ => None,
+        }
+    }
+}
+
 /// Configuration for a single BGP peer session.
 ///
 /// `#[non_exhaustive]`: future BGP features add fields here, so external
@@ -74,9 +112,12 @@ pub struct PeerConfig {
     /// per-neighbor/peer-group `local_asn`).
     pub local_asn: u32,
     /// Daemon-wide global ASN (4-byte). Equals `local_asn` unless this session
-    /// overrides its local AS; used for external OPEN admission and dual-AS
-    /// inbound loop detection.
+    /// overrides its local AS; used for external OPEN admission, dual-AS
+    /// inbound loop detection, and `keep-global`/`prepend-both` `AS_PATH`
+    /// prepending.
     pub global_asn: u32,
+    /// How `local_asn` modifies `AS_PATH` on send and receive.
+    pub local_asn_mode: LocalAsnMode,
     /// Expected remote ASN (4-byte). `0` accepts any ASN (dynamic
     /// neighbors) unless [`Self::remote_asn_external`] is set.
     pub remote_asn: u32,
@@ -167,6 +208,7 @@ impl Default for PeerConfig {
         Self {
             local_asn: 0,
             global_asn: 0,
+            local_asn_mode: LocalAsnMode::Replace,
             remote_asn: 0,
             remote_asn_external: false,
             local_router_id: Ipv4Addr::UNSPECIFIED,
@@ -218,6 +260,13 @@ impl PeerConfig {
     #[must_use]
     pub fn with_local_asn(mut self, local_asn: u32) -> Self {
         self.local_asn = local_asn;
+        self
+    }
+
+    /// Configure how `local_asn` modifies `AS_PATH` on send and receive.
+    #[must_use]
+    pub const fn with_local_asn_mode(mut self, mode: LocalAsnMode) -> Self {
+        self.local_asn_mode = mode;
         self
     }
 
@@ -450,6 +499,7 @@ pub(crate) mod test_support {
         PeerConfig {
             local_asn: 65001,
             global_asn: 65001,
+            local_asn_mode: LocalAsnMode::Replace,
             remote_asn: 65002,
             remote_asn_external: false,
             local_router_id: Ipv4Addr::new(10, 0, 0, 1),

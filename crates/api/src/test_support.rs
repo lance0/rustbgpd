@@ -80,6 +80,7 @@ pub(crate) fn peer_info(address: IpAddr) -> PeerInfo {
         peer_group: None,
         local_address: None,
         local_asn: None,
+        local_asn_mode: None,
         state: SessionState::Established,
         enabled: true,
         admin_down_reason: None,

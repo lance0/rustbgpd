@@ -1081,23 +1081,29 @@ fn neighbor_line(
             ),
         },
         ["local-as", value, rest @ ..] => {
-            if rest == ["no-prepend", "replace-as"]
+            let mode = match rest {
+                [] => Some("prepend-both"),
+                ["no-prepend"] => Some("keep-global"),
+                ["no-prepend", "replace-as"] => Some("replace"),
+                _ => None,
+            };
+            if let Some(mode) = mode
                 && let Ok(asn) = value.parse::<u32>()
                 && asn > 0
             {
                 if model.local_asn == Some(asn) {
                     model.warnings.push(format!(
-                        "neighbor {peer}: line {line}: local-as {asn} matches router bgp {asn};                          omitting redundant local_asn"
+                        "neighbor {peer}: line {line}: local-as {asn} matches router bgp {asn}; omitting redundant local_asn"
                     ));
                 } else {
-                    entry(model, state, &peer, line).local_asn(asn);
+                    entry(model, state, &peer, line).local_asn(asn, mode);
                 }
             } else {
                 skip(
                     model,
                     line,
                     text.to_owned(),
-                    "only `local-as <asn> no-prepend replace-as` translates to rustbgpd                      `local_asn`; bare `local-as`, `no-prepend` without `replace-as`, and                      `dual-as` have different AS_PATH or OPEN semantics and are not translated",
+                    "only `local-as <asn>`, `local-as <asn> no-prepend`, and `local-as <asn> no-prepend replace-as` translate to rustbgpd `local_asn` / `local_asn_mode`; `dual-as` is not supported",
                 );
             }
         }
@@ -1433,10 +1439,16 @@ impl Entry<'_> {
         }
         // Group descriptions have no rustbgpd equivalent; harmless.
     }
-    fn local_asn(self, asn: u32) {
+    fn local_asn(self, asn: u32, mode: &str) {
         match self {
-            Entry::Group(g) => g.local_asn = Some(asn),
-            Entry::Neighbor(n) => n.local_asn = Some(asn),
+            Entry::Group(g) => {
+                g.local_asn = Some(asn);
+                g.local_asn_mode = Some(mode.to_owned());
+            }
+            Entry::Neighbor(n) => {
+                n.local_asn = Some(asn);
+                n.local_asn_mode = Some(mode.to_owned());
+            }
         }
     }
     fn hold_time(self, hold: u16) {

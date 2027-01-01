@@ -257,6 +257,7 @@ fn build_transport_config_reflects_every_transport_field() {
         peer_group: Some("rr-clients".to_string()),
         local_address: Some("10.255.0.1".parse().unwrap()),
         local_asn: Some(65100),
+        local_asn_mode: None,
         hold_time: Some(240),
         send_hold_time: Some(600),
         slow_peer_threshold_pct: 77,
@@ -399,6 +400,7 @@ fn build_transport_config_reflects_every_transport_field() {
         export_policy: _export_policy, // NON-TRANSPORT: RIB-side policy chain.
         min_hold_time,
         discard_path_attributes: _,
+        local_asn_mode: _,
     } = &config;
 
     let t = mgr.build_transport_config(&config);

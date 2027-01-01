@@ -2191,3 +2191,136 @@ fn local_asn_remove_private_replace_and_two_byte_peer() {
         vec![AsPathSegment::AsSequence(vec![65100, 65003])]
     );
 }
+
+/// `keep-global` and `prepend-both` prepend `[local_asn, global_asn]` on
+/// outbound eBGP advertisements (unicast IPv4 and MP IPv6).
+#[test]
+fn local_asn_mode_keep_global_and_prepend_both_outbound_as_path() {
+    for mode in [
+        rustbgpd_fsm::LocalAsnMode::KeepGlobal,
+        rustbgpd_fsm::LocalAsnMode::PrependBoth,
+    ] {
+        let mut session = make_test_session(65001, 65002);
+        session.config.peer = session
+            .config
+            .peer
+            .clone()
+            .with_local_asn(65100)
+            .with_local_asn_mode(mode);
+
+        for (label, origin_type, input_path, expected_path) in [
+            (
+                "local",
+                rustbgpd_rib::RouteOrigin::Local,
+                vec![],
+                vec![65100, 65001],
+            ),
+            (
+                "ibgp",
+                rustbgpd_rib::RouteOrigin::Ibgp,
+                vec![65050],
+                vec![65100, 65001, 65050],
+            ),
+            (
+                "ebgp",
+                rustbgpd_rib::RouteOrigin::Ebgp,
+                vec![65003, 65004],
+                vec![65100, 65001, 65003, 65004],
+            ),
+        ] {
+            let mut route = make_route(65003);
+            route.origin_type = origin_type;
+            route.attributes = AttrSet::new(vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: if input_path.is_empty() {
+                        vec![]
+                    } else {
+                        vec![AsPathSegment::AsSequence(input_path)]
+                    },
+                }),
+                PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+            ]);
+            let attrs =
+                session.prepare_outbound_attributes(&route, true, Ipv4Addr::new(10, 0, 0, 1), None);
+            let as_path = attrs
+                .iter()
+                .find_map(|a| match a {
+                    PathAttribute::AsPath(p) => Some(p),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                as_path.segments,
+                vec![AsPathSegment::AsSequence(expected_path)],
+                "{mode:?} {label} route must prepend [local_asn, global_asn]"
+            );
+        }
+    }
+}
+
+/// Rule 5: when `global.asn` is 4-byte and `local_asn` is 2-byte, sending to a
+/// 2-byte neighbor under `keep-global` or `prepend-both` must emit `AS_TRANS`
+/// in 2-byte `AS_PATH` and carry the 4-byte `global_asn` in `AS4_PATH`.
+#[test]
+fn local_asn_mode_two_byte_peer_emits_as4_path_for_four_byte_global() {
+    for mode in [
+        rustbgpd_fsm::LocalAsnMode::KeepGlobal,
+        rustbgpd_fsm::LocalAsnMode::PrependBoth,
+    ] {
+        let mut session = make_test_session(4_200_000_001, 65002);
+        session.config.peer = session
+            .config
+            .peer
+            .clone()
+            .with_local_asn(65100)
+            .with_local_asn_mode(mode);
+        let mut neg = negotiated_session(65002, false);
+        neg.four_octet_as = false;
+        session.negotiated = Some(Arc::new(neg));
+
+        let mut route = make_route(65003);
+        route.origin_type = rustbgpd_rib::RouteOrigin::Ebgp;
+        route.attributes = AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65003])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 3)),
+        ]);
+        let attrs =
+            session.prepare_outbound_attributes(&route, true, Ipv4Addr::new(10, 0, 0, 1), None);
+        let update = UpdateMessage::build(
+            &[rustbgpd_wire::Ipv4NlriEntry {
+                path_id: 0,
+                prefix: Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24),
+            }],
+            &[],
+            &attrs,
+            false,
+            false,
+            Ipv4UnicastMode::Body,
+        );
+        let parsed = update.parse(false, false, &[]).unwrap();
+        // Raw 2-byte wire attributes contain AS_TRANS (23456 = 0x5ba0) and AS4_PATH (type 17).
+        assert!(
+            update.path_attributes.windows(2).any(|w| w == [0x5b, 0xa0]),
+            "{mode:?}: 2-byte peer wire attributes must encode 4-byte global_asn as AS_TRANS"
+        );
+        // `UpdateMessage::parse(false, ...)` merges AS4_PATH back into the parsed AS_PATH
+        // (RFC 6793 §4.2.3), confirming both AS_PATH and AS4_PATH are well-formed.
+        let reconstructed = parsed
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                PathAttribute::AsPath(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            reconstructed.segments,
+            vec![AsPathSegment::AsSequence(vec![65100, 4_200_000_001, 65003])],
+            "{mode:?}: AS_PATH + AS4_PATH must reconstruct [local_asn, global_asn, 65003]"
+        );
+    }
+}

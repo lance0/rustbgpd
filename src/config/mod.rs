@@ -69,7 +69,9 @@ pub(crate) use restart_fields::{
     bmp_restart_required_changes, mrt_restart_required_changes, rpki_restart_required_changes,
 };
 pub use schema::*;
-pub(crate) use validation::{effective_prefix, effective_prefix_str};
+pub(crate) use validation::{
+    effective_prefix, effective_prefix_str, format_local_asn_self_prepend_error,
+};
 
 /// Map entries in sorted name order so validation diagnostics and
 /// persistence-side checks do not depend on `HashMap` seed order.
@@ -3081,6 +3083,7 @@ fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)>
         | "disable_ipv4_unicast"
         | "link_local_next_hop"
         | "local_asn"
+        | "local_asn_mode"
         | "add_path" => (
             ConfigFieldImpact::SessionReset,
             "session reset: OPEN renegotiation",
@@ -3292,6 +3295,7 @@ pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldCha
     cmp_field!(llgr_stale_time);
     cmp_field!(local_address);
     cmp_field!(local_asn);
+    cmp_field!(local_asn_mode);
     cmp_field!(local_ipv6_nexthop);
     cmp_field!(route_reflector_client);
     cmp_field!(orr_vantage);
@@ -3508,6 +3512,8 @@ fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
         && old.llgr_stale_time == new.llgr_stale_time
         && old.local_address == new.local_address
         && old.local_asn == new.local_asn
+        && old.local_asn_mode.as_deref().unwrap_or("replace")
+            == new.local_asn_mode.as_deref().unwrap_or("replace")
         && old.local_ipv6_nexthop == new.local_ipv6_nexthop
         && old.route_reflector_client == new.route_reflector_client
         && old.orr_vantage == new.orr_vantage
@@ -4872,6 +4878,17 @@ impl Config {
             neighbor.local_asn = neighbor
                 .local_asn
                 .or_else(|| group.and_then(|group| group.local_asn));
+            neighbor.local_asn_mode = if neighbor.local_asn.is_some() {
+                Some(
+                    neighbor
+                        .local_asn_mode
+                        .clone()
+                        .or_else(|| group.and_then(|group| group.local_asn_mode.clone()))
+                        .unwrap_or_else(|| "replace".to_string()),
+                )
+            } else {
+                None
+            };
             neighbor.route_reflector_client = Some(
                 neighbor
                     .route_reflector_client
@@ -8654,6 +8671,7 @@ fn effective_impact_kind(
         && old.admin_down == new.admin_down
         && old.local_address == new.local_address
         && old.local_asn == new.local_asn
+        && old.local_asn_mode == new.local_asn_mode
         && old.max_prefix_restart_seconds == new.max_prefix_restart_seconds
     {
         EffectiveNeighborImpactKind::PolicyChain
@@ -9021,6 +9039,7 @@ pub fn describe_peer_group_changes(
     cmp_field!(llgr_stale_time);
     cmp_field!(local_address);
     cmp_field!(local_asn);
+    cmp_field!(local_asn_mode);
     cmp_field!(local_ipv6_nexthop);
     cmp_field!(route_reflector_client);
     cmp_field!(orr_vantage);
@@ -9132,6 +9151,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
         llgr_stale_time: _,
         local_address: _,
         local_asn: _,
+        local_asn_mode: _,
         local_ipv6_nexthop: _,
         route_reflector_client: _,
         orr_vantage: _,
@@ -9382,6 +9402,10 @@ fn inbound_checks_follow_policy(
 /// steps. Equal final settings can hide an intermediate change (e.g. moving
 /// AS stripping from a group to a member). Compare raw edits across the
 /// entire candidate, without trying to prove two edits affect disjoint peers.
+#[expect(
+    clippy::too_many_lines,
+    reason = "export-settings conflict check enumerates each Neighbor/PeerGroupConfig field"
+)]
 fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str> {
     let diff = diff_policy(&old.policy, &new.policy);
     let mut policy = diff.has_changes();
@@ -9415,6 +9439,8 @@ fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str
                 || a.route_reflector_client != b.route_reflector_client
                 || a.orr_vantage != b.orr_vantage
                 || a.per_client_best != b.per_client_best
+                || a.local_asn != b.local_asn
+                || a.local_asn_mode != b.local_asn_mode
                 || a.local_ipv6_nexthop != b.local_ipv6_nexthop
                 || a.remove_private_as != b.remove_private_as
                 || a.send_non_transitive_extended_communities

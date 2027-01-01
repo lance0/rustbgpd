@@ -3471,6 +3471,7 @@ fn runtime_neighbor(
         peer_group: peer_group.map(str::to_string),
         local_address: None,
         local_asn: None,
+        local_asn_mode: None,
         hold_time: None,
         min_hold_time: None,
         send_hold_time: None,

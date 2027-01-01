@@ -1968,6 +1968,7 @@ mod tests {
                     peer_group: None,
                     configured_local_address: None,
                     configured_local_asn: None,
+                    configured_local_asn_mode: None,
                     enabled: true,
                     operator_disabled: false,
                     hold_time: Some(90),

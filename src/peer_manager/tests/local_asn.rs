@@ -107,6 +107,7 @@ fn peer_group_def_with_local_asn(local_asn: Option<u32>) -> PeerGroupDefinition 
         llgr_stale_time: None,
         local_address: None,
         local_asn,
+        local_asn_mode: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -404,6 +405,7 @@ async fn local_asn_runtime_api_mutations_refuse_export_prepend_as_self() {
         peer_group: Some("migrated".to_string()),
         local_address: None,
         local_asn: None,
+        local_asn_mode: None,
         hold_time: None,
         min_hold_time: None,
         send_hold_time: None,
@@ -681,5 +683,109 @@ md5_password = "new-secret"
     assert!(
         matches!(pg_outcome, OwnedCatalogMutationOutcome::RejectedNoEffect(_)),
         "SetPeerGroup adding local_asn while global export_chain still has prepend as self must reject: {pg_outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn local_asn_mode_change_resets_only_affected_peer_and_reports_on_peer_info() {
+    let (_dir, base) = load_rpol_local_asn_base_config();
+    let mut mgr = new_test_manager(65001, Ipv4Addr::new(10, 0, 0, 1));
+    mgr.current_config = base;
+
+    let peer_a: IpAddr = "127.0.0.21".parse().unwrap();
+    let peer_b: IpAddr = "127.0.0.22".parse().unwrap();
+    mgr.runtime_create_peer(Box::new(PresenceAwareNeighborCreate {
+        address: Some(peer_a),
+        interface: None,
+        remote_asn: 65009,
+        remote_asn_mode: RemoteAsnMode::Numeric,
+        description: Some("group-peer".to_string()),
+        peer_group: Some("migrated".to_string()),
+        local_address: None,
+        local_asn: None,
+        local_asn_mode: None,
+        hold_time: None,
+        min_hold_time: None,
+        send_hold_time: None,
+        max_prefixes: None,
+        max_prefix_restart_seconds: None,
+        remove_private_as: None,
+        discard_path_attributes: None,
+        local_role: None,
+        families: None,
+        required_families: None,
+        route_server_client: None,
+        per_client_best: None,
+        strict_role: None,
+        add_path: None,
+    }))
+    .await
+    .unwrap();
+    mgr.runtime_create_peer(Box::new(PresenceAwareNeighborCreate {
+        address: Some(peer_b),
+        interface: None,
+        remote_asn: 65010,
+        remote_asn_mode: RemoteAsnMode::Numeric,
+        description: Some("direct-peer".to_string()),
+        peer_group: None,
+        local_address: None,
+        local_asn: Some(65200),
+        local_asn_mode: Some("prepend-both".to_string()),
+        hold_time: None,
+        min_hold_time: None,
+        send_hold_time: None,
+        max_prefixes: None,
+        max_prefix_restart_seconds: None,
+        remove_private_as: None,
+        discard_path_attributes: None,
+        local_role: None,
+        families: None,
+        required_families: None,
+        route_server_client: None,
+        per_client_best: None,
+        strict_role: None,
+        add_path: None,
+    }))
+    .await
+    .unwrap();
+
+    let pk_a = key(peer_a);
+    let pk_b = key(peer_b);
+    assert_eq!(
+        mgr.peers[&pk_a].configured_local_asn_mode,
+        Some(rustbgpd_fsm::LocalAsnMode::Replace)
+    );
+    assert_eq!(
+        mgr.peers[&pk_b].configured_local_asn_mode,
+        Some(rustbgpd_fsm::LocalAsnMode::PrependBoth)
+    );
+    assert_eq!(
+        mgr.peers[&pk_b].transport_config.peer.local_asn_mode,
+        rustbgpd_fsm::LocalAsnMode::PrependBoth
+    );
+
+    let group_sid_before = mgr.peers[&pk_a].session_id();
+    let direct_sid_before = mgr.peers[&pk_b].session_id();
+    let mut def = peer_group_def_with_local_asn(Some(65100));
+    def.local_asn_mode = Some("keep-global".to_string());
+    mgr.apply_peer_group_change(
+        ConfigEvent::SetPeerGroup {
+            name: "migrated".to_string(),
+            definition: def,
+            ack: None,
+        },
+        vec![pk_a.clone()],
+    )
+    .await
+    .unwrap();
+    assert_ne!(mgr.peers[&pk_a].session_id(), group_sid_before);
+    assert_eq!(mgr.peers[&pk_b].session_id(), direct_sid_before);
+    assert_eq!(
+        mgr.peers[&pk_a].configured_local_asn_mode,
+        Some(rustbgpd_fsm::LocalAsnMode::KeepGlobal)
+    );
+    assert_eq!(
+        mgr.peers[&pk_a].transport_config.peer.local_asn_mode,
+        rustbgpd_fsm::LocalAsnMode::KeepGlobal
     );
 }

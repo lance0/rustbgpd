@@ -407,6 +407,37 @@ fn validate_neighbor_local_asn_value(
     Ok(())
 }
 
+pub(crate) fn format_local_asn_self_prepend_error(
+    owner: &str,
+    policy: Option<&str>,
+    term: Option<&str>,
+    local_asn: u32,
+    global_asn: u32,
+    action: &str,
+) -> String {
+    let policy_label = policy.map_or_else(
+        || "export policy".to_string(),
+        |name| format!("export policy {name:?}"),
+    );
+    let term_label = term.map_or_else(String::new, |t| format!(" term {t:?}"));
+    format!(
+        "{owner}: {policy_label}{term_label} uses `prepend as self`, which cannot {action} local_asn {local_asn} (`self` resolves to global asn {global_asn} rather than local_asn {local_asn}); prepend an explicit ASN instead"
+    )
+}
+
+pub(super) fn parse_local_asn_mode(
+    address: &str,
+    raw: &str,
+) -> Result<rustbgpd_fsm::LocalAsnMode, ConfigError> {
+    rustbgpd_fsm::LocalAsnMode::parse_str(raw).ok_or_else(|| ConfigError::InvalidNeighborConfig {
+        address: address.to_string(),
+        field: "local_asn_mode".to_string(),
+        reason: format!(
+            "unknown local_asn_mode {raw:?}; expected \"replace\", \"keep-global\", or \"prepend-both\""
+        ),
+    })
+}
+
 fn parse_usable_unicast_local_address(value: &str) -> Result<IpAddr, String> {
     let addr = value.parse::<IpAddr>().map_err(|error| error.to_string())?;
     let usable = match addr {
@@ -1646,6 +1677,39 @@ impl Config {
                         });
                     }
                 }
+            }
+            if let Some(raw_mode) = neighbor.local_asn_mode.as_deref() {
+                let _ = parse_local_asn_mode(&neighbor.label(), raw_mode)?;
+                if effective_local_asn.is_none() {
+                    return Err(ConfigError::InvalidNeighborConfig {
+                        address: neighbor.label(),
+                        field: "local_asn_mode".to_string(),
+                        reason: "local_asn_mode requires local_asn".to_string(),
+                    });
+                }
+            }
+            let effective_local_asn_mode = neighbor
+                .local_asn_mode
+                .as_deref()
+                .or_else(|| group.and_then(|g| g.local_asn_mode.as_deref()))
+                .map(|raw| parse_local_asn_mode(&neighbor.label(), raw))
+                .transpose()?;
+            let effective_rs_client = neighbor
+                .route_server_client
+                .or_else(|| group.and_then(|g| g.route_server_client))
+                .unwrap_or(false);
+            if effective_rs_client
+                && let Some(mode) = effective_local_asn_mode
+                && mode != rustbgpd_fsm::LocalAsnMode::Replace
+            {
+                return Err(ConfigError::InvalidNeighborConfig {
+                    address: neighbor.label(),
+                    field: "local_asn_mode".to_string(),
+                    reason: format!(
+                        "local_asn_mode {:?} cannot be combined with route_server_client; only \"replace\" is allowed",
+                        mode.as_str()
+                    ),
+                });
             }
             if let Some(mode) = neighbor.remove_private_as.as_deref() {
                 validate_remove_private_as_mode(mode, None)?;
@@ -4818,6 +4882,26 @@ fn validate_peer_group(
             });
         }
     }
+    if let Some(raw_mode) = group.local_asn_mode.as_deref() {
+        let mode = parse_local_asn_mode(&format!("peer_group.{name}"), raw_mode)?;
+        if group.local_asn.is_none() {
+            return Err(ConfigError::InvalidNeighborConfig {
+                address: format!("peer_group.{name}"),
+                field: "local_asn_mode".to_string(),
+                reason: "local_asn_mode requires local_asn".to_string(),
+            });
+        }
+        if group.route_server_client == Some(true) && mode != rustbgpd_fsm::LocalAsnMode::Replace {
+            return Err(ConfigError::InvalidNeighborConfig {
+                address: format!("peer_group.{name}"),
+                field: "local_asn_mode".to_string(),
+                reason: format!(
+                    "local_asn_mode {:?} cannot be combined with route_server_client; only \"replace\" is allowed",
+                    mode.as_str()
+                ),
+            });
+        }
+    }
 
     if let Some(value) = group.local_ipv6_nexthop.as_deref() {
         validate_local_ipv6_nexthop(value)?;
@@ -4872,14 +4956,14 @@ fn validate_peer_group(
             .as_ref()
             .and_then(rustbgpd_policy::PolicyChain::self_prepend_action)
     {
-        let policy_label = policy.map_or_else(
-            || "export policy".to_string(),
-            |p| format!("export policy {p:?}"),
-        );
-        let term_label = term.map_or_else(String::new, |t| format!(" term {t:?}"));
         return Err(ConfigError::InvalidPolicyEntry {
-            reason: format!(
-                "peer_group {name:?}: {policy_label}{term_label} uses `prepend as self`, which cannot be combined with local_asn {las} (`self` resolves to global asn {local_asn} rather than local_asn {las}); prepend an explicit ASN instead"
+            reason: format_local_asn_self_prepend_error(
+                &format!("peer_group {name:?}"),
+                policy,
+                term,
+                las,
+                local_asn,
+                "be combined with",
             ),
         });
     }

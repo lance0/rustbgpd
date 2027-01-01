@@ -455,6 +455,7 @@ impl GenerationHarness {
                     peer_group: resolved.peer_group,
                     configured_local_address: None,
                     configured_local_asn: None,
+                    configured_local_asn_mode: None,
                     enabled: true,
                     operator_disabled: false,
                     hold_time: Some(resolved.transport_config.peer.hold_time),
