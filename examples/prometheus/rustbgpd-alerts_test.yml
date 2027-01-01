@@ -1476,7 +1476,8 @@ tests:
   # ── BgpFibRoutesRejected ──────────────────────────────────────
   # edge1: the drift is counted once, then the same row counts as a foreign
   # route in every pass. An allow-list is not a fault. edge2: the other program
-  # removed its route before the next pass.
+  # removed its route before the next pass. edge3: the next hop stays
+  # unreachable. edge4: it comes back within the hold time.
   - interval: 1m
     input_series:
       - series: 'bgp_fib_routes_rejected_total{reason="owned_route_drifted", instance="edge1:9179", job="rustbgpd"}'
@@ -1487,8 +1488,15 @@ tests:
         values: "0x12 1x20"
       - series: 'bgp_fib_routes_rejected_total{reason="peer_not_allowed", instance="edge1:9179", job="rustbgpd"}'
         values: "2+2x30"
+      - series: 'bgp_fib_routes_unresolved{instance="edge1:9179", job="rustbgpd"}'
+        values: "0x30"
+      - series: 'bgp_fib_routes_unresolved{instance="edge3:9179", job="rustbgpd"}'
+        values: "0x10 3x20"
+      - series: 'bgp_fib_routes_unresolved{instance="edge4:9179", job="rustbgpd"}'
+        values: "0x14 3x4 0x10"
     alert_rule_test:
-      - eval_time: 20m
+      # edge3 is pending: unresolved since 11m, for: 6m.
+      - eval_time: 16m
         alertname: BgpFibRoutesRejected
         exp_alerts:
           - exp_labels:
@@ -1496,12 +1504,34 @@ tests:
               instance: edge1:9179
               job: rustbgpd
               reason: foreign_route_exists
-            exp_annotations:
+            exp_annotations: &foreign_route
               summary: "BGP routes missing from Linux on edge1:9179 (foreign_route_exists)"
               description: >-
                 owned_route_drifted or foreign_route_exists means another program
                 has a route for the same prefix. route_limit_exceeded means the
-                table is at max_routes. Run rbgp rib fib --state rejected.
+                table is at max_routes. next_hop_unresolved means Linux has no
+                route to the next hop. Run rbgp rib fib --reason foreign_route_exists.
+      - eval_time: 20m
+        alertname: BgpFibRoutesRejected
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: edge3:9179
+              job: rustbgpd
+              reason: next_hop_unresolved
+            exp_annotations:
+              summary: "BGP routes missing from Linux on edge3:9179 (next_hop_unresolved)"
+              description: >-
+                owned_route_drifted or foreign_route_exists means another program
+                has a route for the same prefix. route_limit_exceeded means the
+                table is at max_routes. next_hop_unresolved means Linux has no
+                route to the next hop. Run rbgp rib fib --reason next_hop_unresolved.
+          - exp_labels:
+              severity: warning
+              instance: edge1:9179
+              job: rustbgpd
+              reason: foreign_route_exists
+            exp_annotations: *foreign_route
 
   # ── RpkiVrpTableEmpty ─────────────────────────────────────────
   - interval: 1m

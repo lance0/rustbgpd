@@ -336,6 +336,8 @@ pub(crate) struct MockState {
     pub(crate) last_list_fib: Mutex<Option<server_proto::ListFibRoutesRequest>>,
     /// Rows `ListFibRoutes` filters by state and reason, as the daemon does.
     pub(crate) fib_routes: Mutex<Vec<server_proto::FibRouteStatus>>,
+    /// `ListFibRoutes` fails for this reason filter.
+    pub(crate) fib_routes_fail_reason: Mutex<Option<String>>,
     // Every ListBgpLsRibRoutes request, in order; canned pages are served by
     // request index, and an empty list serves one sample row.
     pub(crate) bgpls_page_requests: Mutex<Vec<server_proto::ListBgpLsRibRoutesRequest>>,
@@ -2789,6 +2791,9 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
     ) -> Result<Response<server_proto::ListFibRoutesResponse>, Status> {
         let request = request.into_inner();
         *self.state.last_list_fib.lock().await = Some(request.clone());
+        if self.state.fib_routes_fail_reason.lock().await.as_ref() == Some(&request.reason) {
+            return Err(Status::unavailable("mock ListFibRoutes failure"));
+        }
         let routes = if request.peer_address.is_empty() {
             let mut rows = self.state.fib_routes.lock().await.clone();
             rows.retain(|row| {
