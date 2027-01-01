@@ -1726,7 +1726,7 @@ resolved.
 
 - **SIGHUP rollback covers only the generation route.** A candidate
   whose changes are static or interface-only `[[neighbors]]`,
-  `[peer_groups]`, BFD member attachments, inline policy, conditional
+  `[peer_groups]`, BFD profile definitions or member attachments, inline policy, conditional
   advertisements, `[policy.route_flap_dampening]`, `.rpol` content,
   `[policy.datasets]` contents or
   bindings, or outbound prefix maxima settles as one runtime generation: a later failure restores the prior
@@ -1737,14 +1737,15 @@ resolved.
   `[[fib_tables]]`, or the honor knobs alone), and generation-class
   changes combined with TCP-AO rotation or an MD5/GTSM edit to a neighbor
   that stays configured while dataset contents, dataset bindings, and BFD
-  attachments are unchanged — still halt at the
+  profiles and attachments are unchanged — still halt at the
   first step failure with an authoritative known-partial receipt; the
   operator fixes the TOML and reloads again, and reverse replay of the
   successful steps is not implemented. Generation-class or dataset changes
-  mixed with `[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`,
+  mixed with `[[dynamic_neighbors]]` edits other than a range's `bfd` alone,
+  EVPN runtime tables, `[[fib_tables]]`,
   or `honor_graceful_shutdown` / `honor_blackhole` are rejected before any
   effect. So is a TCP-AO or listener MD5/GTSM candidate that also changes
-  dataset contents or bindings, a BFD attachment, a config-file-only
+  dataset contents or bindings, a BFD profile or attachment, a config-file-only
   peer-group field, a conditional advertisement, an interface-only neighbor or
   `[policy.route_flap_dampening]`, or that changes policy alongside export
   settings (even on different peers), import policy alongside inbound prefix

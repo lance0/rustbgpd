@@ -69,7 +69,7 @@ For a rejected route, the text and `reload_applied` list no applied changes:
 | **rejected** | A sequential reload (TCP-AO rotation or listener MD5/GTSM edit) changes both policy (catalog, datasets, inline rules or chain attachments) and export settings on any group or neighbor. `--diff` and SIGHUP reject even edits on different peers, a dynamic group's chain change with `route_server_client`, or moving `remove_private_as` between group and neighbor without changing its final value. | No effect. Split into two reloads: apply authentication separately, then reload policy and export settings together. |
 | **rejected** | A sequential reload changes inbound prefix limits or their action alongside an import policy change. This check includes group and neighbor edits on different peers, counts a changed named policy of a neighbor that the reload removes, and treats changes to `.rpol`, dataset bindings or a named neighbor set as possible import changes. | No effect. Reload authentication separately, then reload policy and limits together. |
 | **rejected** | A sequential reload changes `discard_path_attributes`, `accept_origin_validation_state` or `next_hop_ownership` for a neighbor whose import policy changes in an earlier step: its peer group's import policy, unless the neighbor sets its own, a named policy it uses, or `.rpol`, a named neighbor set or the global import chain, which count for every neighbor. The same holds for accepted dynamic members, and for a peer group that no static neighbor uses, because a member can outlive its range. The config does not show such a member in a group that also has static neighbors, so that reload is not refused for it: it runs the new policy with its old settings until it reconnects. A neighbor or peer-group record that changes both by itself is one rebuild and is accepted. | No effect. Reload authentication separately, then reload policy and these settings together. |
-| **rejected** | Dataset content/binding or BFD profile or attachment changes combined with TCP-AO rotation or a listener MD5/GTSM edit; a sequential candidate that adds, removes or edits an interface-only neighbor, directly or through its peer group, or that edits `[policy.route_flap_dampening]`; a sequential candidate whose peer-group edit adds or changes a config-file-only group field (below), or that changes a conditional-advertisement definition or neighbor attachment; or a generation-class/dataset change combined with `[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`, or `honor_graceful_shutdown` / `honor_blackhole` | No effect; apply independently reloadable families separately |
+| **rejected** | Dataset content/binding or BFD profile or attachment changes combined with TCP-AO rotation or a listener MD5/GTSM edit; a sequential candidate that adds, removes or edits an interface-only neighbor, directly or through its peer group, or that edits `[policy.route_flap_dampening]`; a sequential candidate whose peer-group edit adds or changes a config-file-only group field (below), or that changes a conditional-advertisement definition or neighbor attachment; or a generation-class/dataset change combined with `[[dynamic_neighbors]]` edits other than a range's `bfd` alone, EVPN runtime tables, `[[fib_tables]]`, or `honor_graceful_shutdown` / `honor_blackhole` | No effect; apply independently reloadable families separately |
 
 The sequential route applies peer-group edits as `SetPeerGroup` definitions,
 which cannot carry the config-file-only group fields: `admin_down`,
@@ -264,44 +264,51 @@ even though SIGHUP can reconcile some of those changes.
 
 ### Adding static neighbors with their group and policy
 
-You can add numbered static neighbors with the new peer groups, named
-policies and neighbor sets they use. Attach the chains to the new neighbors
-or their new groups. A neighbor's own chain or inline policy overrides the
-group's policy in that direction. A policy hidden by every member's override
-counts as unused. Leave existing records and global chains unchanged.
-The plan lists the additions separately. They share one file write, one
-history entry and, if requested, one confirmation deadline.
+One transaction can add numbered static neighbors with the new groups,
+named policies and neighbor sets they use. The plan lists the additions
+separately. They share one file write, one history entry and, if requested,
+one confirmation deadline.
 
-The daemon refuses this combination if an addition is unused, if an existing
-member would be affected, or if a dynamic range covers a new address. A
-dynamic member can still own an address after its range goes away. Each new
-address must be free and unique even across links: you cannot add `fe80::1`
-on two interfaces in this transaction. The usual listener and restart
-restrictions still apply.
+- Use each addition in at least one new neighbor, directly or by inheritance.
+  A member's own chain or inline policy overrides the group's policy in that
+  direction. A policy or set hidden by all the overrides counts as unused.
+- Leave existing members, catalog entries and global chains unchanged.
+  Existing config must not already reference the new names. Keep changes to
+  conditional advertisements and route flap dampening separate. You can
+  include `[policy.explain]` and `[policy.reject_retention]`.
+- Use addresses outside all dynamic ranges and free across all links. For
+  example, you cannot add `fe80::1` on two interfaces in this transaction.
+  Live or retained dynamic members can still hold an address or group name
+  after their range disappears. The daemon checks again before staging. If
+  a group name or address became occupied, replan after `FAILED_PRECONDITION`.
+- The usual listener, BFD and restart restrictions still apply.
 
 New neighbors can establish sessions and exchange routes under their final
-policies before the daemon writes the config file. A read during apply can
-show the new groups and policies before all the neighbors appear. On abort
-or expiry, those names can disappear before the last session closes. Each
-session keeps its compiled policies until it closes. Use the change's reply,
-not a concurrent read, to tell whether the change succeeded.
+policies before the daemon publishes the config file. A concurrent read may
+show the new groups and policies before all neighbors appear. Use the change's
+reply to judge success. Even a successful undo cannot recall routes already
+sent. Check recovery advice if the daemon cannot complete the undo.
 
-Abort or expiry removes all the additions. A history rollback is a new
-request. It can add the neighbors and their catalog again, but it cannot
-delete both together. In that direction `rbgp config diff --history N` and
-`rbgp config rollback N` report `mixed transaction families` without
-changing anything. After confirmation, remove the additions in two steps:
+Abort or expiry removes all additions. Names can disappear before the last
+session closes. Each session keeps its compiled policies until it closes.
+A history rollback is a new request: it can add the neighbors and their
+catalog again, but cannot delete both together. In that direction
+`rbgp config diff --history N` and `rbgp config rollback N` report
+`mixed transaction families` without changing anything.
 
-1. Delete only the neighbors.
-2. Run `rbgp config history` again. Find the same target entry at its new
-   index, preview it, then retry the rollback. If the entry is no longer
-   available, remove the unused groups, policies and neighbor sets together
-   in a second transaction.
+After confirmation, remove the additions in two steps:
+
+1. Delete only the neighbors. That write adds a history row.
+2. Run `rbgp config history` again. Preview and retry the rollback at the
+   target's new index. If the target fell outside the last 20 entries,
+   remove the unused groups, policies and sets in a second transaction.
 
 ### Neighbor fields that keep the session
 
 If the resolved settings of a static neighbor stay the same, a transaction
-or a generation reload keeps its session. Both diff commands show the
+or generation reload keeps its session. An explicit `local_address` and
+an implicit listener source are different settings for a transaction, even
+when they select the same IP. Both diff commands show the
 changed fields as `configuration only` (`config_only` in JSON). For example,
 writing `hold_time = 90` when the neighbor already inherits 90 saves an
 override. Later group edits no longer change that timer. Removing the override
@@ -660,7 +667,7 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
 | `gr_stale_routes_time` | live | Used by the local stale-route reaper for received GR routes. Hot-applied in place; the new value governs the next GR peer-down event. |
 | `gr_eor_grace_time` | live | Planned-restart End-of-RIB grace window. Read only when a marker-backed restart starts, so a reload stores the value for the next planned restart and never changes a window already running. No session reset. |
 | `llgr_stale_time` | live (effective next session) | RFC 9494 LLGR capability stale time. On SIGHUP the reconciler rebuilds the session immediately to advertise the new value. |
-| `local_address` | live (effective next session) | Per-neighbor local source and inbound destination IP address. On SIGHUP or through the API, changing the effective value classifies as a session reset and rebuilds the session on the new local address (a change that keeps the same effective source as `[global].listen_addresses` hot-updates in place). |
+| `local_address` | live (effective next session) | Changing the source resets the static session. SIGHUP can add or remove an explicit address in place when it matches the effective `[global].listen_addresses` source. A [config transaction](#transaction-overlay) still resets the peer for that edit. |
 | `local_asn` | live (effective next session) | Per-neighbor local ASN override (eBGP-only; `AS_PATH` behavior selected by `local_asn_mode`). On SIGHUP or through the API, changing the effective value classifies as a session reset (OPEN renegotiation) and rebuilds only the affected neighbor(s). To replace it with an export policy that uses `prepend as self`, reload twice: first remove `local_asn`, then change the policy. A reload that does both is refused while a session still runs with the old AS. This includes accepted dynamic members until they reconnect. |
 | `local_asn_mode` | live (effective next session) | How `local_asn` modifies `AS_PATH` on send and receive (`"replace"`, `"keep-global"`, or `"prepend-both"`). Changing the effective mode rebuilds only that static session (accepted dynamic members keep their running mode until reconnect). Annotated "session reset: OPEN renegotiation" by `rustbgpd --diff`. |
 | `local_ipv6_nexthop` | live | Used on outbound advertisements; new value applied on next route emission. An eBGP session (not a route-server client) that established with no IPv6 next hop and withheld the IPv6 unicast family exports the family once a reloaded value supplies one: the RIB sends that session its full IPv6 unicast table and an End-of-RIB, without a session reset. Removing the value later keeps the family, and the exact-export preflight refuses each IPv6 route (`missing_ipv6_next_hop`). |
@@ -1343,7 +1350,18 @@ targets without changing the binding does not trigger this restriction.
 
 | Section | Class | Notes |
 |---|---|---|
-| `[[bfd_profiles]]` | reload-applied when unused | Add the first or another profile and optionally attach it to a neighbor in the same reload. Transactions accept profile definitions alone. Order does not matter. SIGHUP keeps the running definition of each changed or removed profile used by a neighbor (including disabled or interface-only), group or range. Those profiles wait for restart; other edits apply if the combined config validates. If the reload takes the last user away, the next reload applies the edit without a restart. Transactions refuse in-use changes. A session left over from a removed range keeps its own timers until it ends and is not a user. |
+| `[[bfd_profiles]]` | reload-applied when unused | Add profiles, including the first, or edit or remove unused ones. Order does not matter. Only SIGHUP can attach a new profile to a neighbor, peer group or existing range in the same change. Transactions accept profile definitions alone and refuse changes to profiles in use. |
+
+A disabled or interface-only neighbor, group or range still counts as a user.
+A session left over from a removed range keeps its timers but no longer
+counts. SIGHUP keeps the running definition of an in-use profile and applies
+other valid edits if the combined config passes validation.
+
+To avoid restarting, move the users to another profile. If that reload also
+edits or removes the old definition, `rbgp config diff` can predict a second
+reload. Look for `[[bfd_profiles]] (reload again, no restart)` in the log or
+`rbgp config last-reload` only after the last user moves. If the daemon refuses or rolls back
+the reload, the old profile stays in use. See [changes to apply separately](configuration.md#bfd-rfc-5880--5881--5882--5883).
 
 ## `[security.grpc.*]`
 

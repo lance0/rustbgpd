@@ -1297,9 +1297,9 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `discard_path_attributes` | [u8] | no | `[]` | Inbound attribute filter for route-server clients; a non-empty list requires `route_server_client = true`. Canonicalized by numeric type code; a neighbor `[]` clears an inherited group list. See [Inbound path-attribute discard](#inbound-path-attribute-discard) |
 | `route_reflector_client` | bool   | no       | false   | Mark this iBGP peer as a route reflector client (RFC 4456) |
 | `orr_vantage`          | string   | no       | --      | RFC 9107 Optimal Route Reflection IGP location: either an IP identifying a node in the BGP-LS-sourced topology, or the literal `"peer_address"` (alias `"peer-address"`) meaning this peer's own peering address — on a `[[dynamic_neighbors]]` peer group that gives every accepted peer its own vantage. This client's best paths use the interior-cost tiebreak from that node's SPF. Requires `route_reflector_client = true` + iBGP; inherits from the peer-group; an unresolved vantage falls back silently to the standard best (see `rbgp orr`). ADR-0095 |
-| `local_address`        | string   | no       | --      | Optional local source IP for active opens and required local destination IP for passive opens (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit it from their peer group). Must be a usable unicast IP matching the neighbor's address family (unspecified, multicast, IPv4 broadcast, IPv4-mapped IPv6, and IPv6 link-local are rejected). Refused for IPv6 link-local and unnumbered (interface-only) neighbors. Active opens bind without `IP_FREEBIND` and retry with a readable error if the address is not assigned yet; inbound connections arriving on any other local address are closed, throttled in logs, and counted under `bgp_inbound_connections_dropped_total{reason="unconfigured"}`. Omit `[global].listen_addresses` (wildcard) or include the address in `listen_addresses` so incoming connections can reach it. This option does not choose the source address of BFD sessions (multihop BFD uses the global per-family source; single-hop BFD uses OS selection). Changing the effective value on reload or via the API resets static sessions immediately; accepted dynamic members keep their running address until they reconnect |
-| `local_asn`            | u32      | no       | --      | Optional per-neighbor local ASN override (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit from their peer group). eBGP-only: must be non-zero and differ from `[global].asn` and `remote_asn`; refused with `remote_asn = "internal"`, `route_reflector_client`, `orr_vantage`, or an export policy using `prepend as self` (in import policy, `self` stays `[global].asn`). OPEN, RFC 9234 OTC, and `remove_private_as = "replace"` use `local_asn`; `AS_PATH` handling on send and receive is selected by `local_asn_mode` (default `"replace"`). Inbound loop detection on this session rejects routes containing either `local_asn` or `[global].asn`; other sessions still check only `[global].asn`, so a route returning via another peer with only `local_asn` in its path is accepted (as in BIRD and FRR). Changing the effective value resets static sessions immediately (only that neighbor); accepted dynamic members keep their running AS until they reconnect |
-| `local_asn_mode`       | string   | no       | `"replace"` | How `local_asn` modifies `AS_PATH` on send and receive (inherits from `peer_group`; only valid together with `local_asn`; `route_server_client = true` allows only `"replace"`). `"replace"` (default; BIRD `local ... as X`, FRR `local-as X no-prepend replace-as`): sends `[local_asn]`, stores received `AS_PATH` unchanged. `"keep-global"` (FRR `local-as X no-prepend`): sends `[local_asn, global.asn]`, stores received `AS_PATH` unchanged. `"prepend-both"` (FRR plain `local-as X`): sends `[local_asn, global.asn]`, prepends `local_asn` to the stored `AS_PATH` and import policy view while first-AS, loop detection, RPKI origin, ASPA (including live ASPA table revalidation), `ListPrePolicyRoutes`, BMP `rib_in_pre`, and MRT `BGP4MP_MESSAGE` still use the un-prepended wire path. When `remove_private_as` is enabled (`"remove"`, `"all"`, or `"replace"`) and `[global].asn` is a private ASN, `"keep-global"` and `"prepend-both"` omit `[global].asn` from the outbound `AS_PATH`. When two neighbors share the same `local_asn` under `"prepend-both"`, a route received from one is stored with `[local_asn, ...]` and advertised to the other as `[local_asn, global.asn, local_asn, ...]`; the second peer and routers behind it accept that path (matching FRR). Changing the effective mode resets only that static neighbor; accepted dynamic members keep their running mode until reconnect |
+| `local_address`        | string   | no       | --      | Optional local source IP for active opens and required local destination IP for passive opens (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit it from their peer group). Must be a usable unicast IP matching the neighbor's address family (unspecified, multicast, IPv4 broadcast, IPv4-mapped IPv6, and IPv6 link-local are rejected). Refused for IPv6 link-local and unnumbered (interface-only) neighbors. Active opens bind without `IP_FREEBIND` and retry with a readable error if the address is not assigned yet; inbound connections arriving on any other local address are closed, throttled in logs, and counted under `bgp_inbound_connections_dropped_total{reason="unconfigured"}`. Omit `[global].listen_addresses` (wildcard) or include the address in `listen_addresses` so incoming connections can reach it. This option does not choose the source address of BFD sessions (multihop BFD uses the global per-family source; single-hop BFD uses OS selection). See [session reset rules](reload-matrix.md#neighbors). |
+| `local_asn`            | u32      | no       | --      | Optional per-neighbor local ASN override (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit from their peer group). eBGP-only: must be non-zero and differ from `[global].asn` and `remote_asn`; refused with `remote_asn = "internal"`, `route_reflector_client`, `orr_vantage`, or an export policy using `prepend as self` (in import policy, `self` stays `[global].asn`). OPEN, RFC 9234 OTC, and `remove_private_as = "replace"` use `local_asn`; `AS_PATH` handling on send and receive is selected by `local_asn_mode` (default `"replace"`). Inbound loop detection on this session rejects routes containing either `local_asn` or `[global].asn`; another session does not check this override unless it uses the same local ASN. Changing the effective value resets static sessions immediately (only that neighbor); accepted dynamic members keep their running AS until they reconnect |
+| `local_asn_mode`       | string   | no       | `"replace"` | Inherits from `peer_group` and requires `local_asn`. See [local ASN modes](#local-asn-override-local_asn-and-local_asn_mode) for path handling. Route-server clients allow only `"replace"`. An effective mode change resets that static session. Dynamic members adopt the mode on reconnect |
 | `local_ipv6_nexthop`   | string   | no       | --      | Override IPv6 next-hop for eBGP and next-hop-self exports (must not be a link-local, loopback, multicast, or unspecified address); also the import `next-hop self` address for IPv6 routes on a session over IPv4 transport |
 | `import_policy_chain`  | [string] | no       | --      | Named policy chain for import (mutually exclusive with inline import_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
 | `export_policy_chain`  | [string] | no       | --      | Named policy chain for export (mutually exclusive with inline export_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
@@ -2433,30 +2433,17 @@ runtime changes because those authentication edits use a separate reload path.
 Adding or removing a static neighbor with its own authentication remains
 supported by the generation executor.
 
-Add a profile, including the first one, or edit or remove an unused profile
-with SIGHUP or a config transaction. In a transaction, change only
-`[[bfd_profiles]]`. With SIGHUP you can attach a new profile to a neighbor
-in the same reload or a later one. Reordering profiles has no effect.
-
-If you change or remove a profile in use, SIGHUP keeps its running definition
-and reports `[[bfd_profiles]]` as pending restart. Other valid edits still
-apply, including new and unused profiles. Transactions refuse the change.
-To avoid a restart, move the users to another profile. If the same reload
-also edits or removes the old profile, `rbgp config diff` can advise a
-second reload. Check that the first reload actually moved the last user:
-the log and `rbgp config last-reload` then report
-`[[bfd_profiles]] (reload again, no restart)`. If the reload was refused
-or rolled back, the old profile is still in use.
-Disabled and interface-only neighbors, peer groups and dynamic ranges count
-as users. A session left over from a removed range does not: it keeps its
-own timers until it ends. `rbgp config diff` names the affected profiles
-and who uses them.
+To add a profile and attach it in one step, use SIGHUP. To change a
+profile in use without a restart, move its users first. `rbgp config diff`
+names the profiles and their users. Check `rbgp config last-reload` before
+reloading again. See [BFD profile reloads](reload-matrix.md#bfd_profiles)
+for the transaction and second-reload rules.
 
 Apply a profile edit on its own, and first, if other edits touch
 `[[dynamic_neighbors]]` (other than `bfd`), `[[fib_tables]]`, EVPN tables,
 `honor_graceful_shutdown`, `honor_blackhole`, a TCP-AO keyring or listener
 MD5/GTSM settings. SIGHUP refuses the combination as a whole and names the
-profile. See the [reload matrix](reload-matrix.md#bfd_profiles).
+profile.
 
 Inspect sessions with
 `rbgp bfd` / `BfdService.GetBfdSessions` (see [API.md](api.md)); an older daemon
@@ -2619,11 +2606,21 @@ VPNv4 capability and unnumbered peering are unaffected.
 | `"keep-global"` | `[local_asn, global.asn, ...]` | received unchanged | FRR `local-as X no-prepend` |
 | `"prepend-both"` | `[local_asn, global.asn, ...]` | `[local_asn, ...]` | FRR plain `local-as X` |
 
-When you come from another router:
+The table shows automatic prepends for ordinary eBGP. A [route-server client](#transparent-route-server-mode)
+allows only `"replace"` and skips the automatic prepend and private-AS removal.
+For other peers, enabling `remove_private_as` omits a private `[global].asn`
+from both two-AS prepends.
 
-- The default mode (`"replace"`) hides `[global].asn` on outbound routes rather than advertising both ASNs.
-- Inbound loop detection checks `local_asn` only on the neighbor that configures it; other sessions still check only `[global].asn`.
+When migrating from another router:
+
+- Each session checks for its own `local_asn` and `[global].asn` on import.
+  A different neighbor's override alone does not cause a loop rejection.
 - `"prepend-both"` makes stored `AS_PATH` values one AS longer and presents `local_asn` first to import policy (for example, regexes anchored at the peer's AS see `local_asn` in front).
+  First-AS, loop, RPKI origin and ASPA checks (including revalidation),
+  `ListPrePolicyRoutes`, BMP `rib_in_pre` and MRT `BGP4MP_MESSAGE` still
+  use the received path. If two ordinary eBGP neighbors share `local_asn`
+  and both use `"prepend-both"`, the second can receive
+  `[local_asn, global.asn, local_asn, ...]`.
 - iBGP over the old AS and `dual-as` are not supported.
 - A member of a peer group that sets `local_asn` cannot override back to `[global].asn`; put that neighbor in a separate peer group.
 
@@ -2667,7 +2664,8 @@ prefix limits (`max_prefixes`, `max_prefixes_ipv4_unicast`, `max_prefixes_ipv6_u
 GR/LLGR, Add-Path, route-server / RR flags, BGP Role / strict-role defaults,
 receive-side Prefix ORF, `disable_ipv4_unicast`, `link_local_next_hop`,
 private-AS handling, MD5/GTSM, BFD, `tcp_mss`, `local_address`,
-`local_ipv6_nexthop`, `log_level`, `route_flap_dampening`, slow-peer
+`local_asn`, `local_asn_mode`, `local_ipv6_nexthop`, `log_level`,
+`route_flap_dampening`, slow-peer
 detection (`slow_peer_threshold_pct`, `slow_peer_duration`, `slow_peer_isolation`),
 `fast_external_failover`, and import/export inline policy or named chains, and
 `conditional_advertisements` (static members only). TCP-AO is intentionally not inherited through peer groups; static
@@ -2872,7 +2870,10 @@ Dynamic peers:
   for graceful restart retention
 - give way to a static neighbor at the same address. When a reload or a config
   transaction adds one, or a rollback puts one back, the dynamic session ends,
-  its routes go, and the static neighbor starts with its own settings. A runtime
+  its routes go, and the static neighbor starts with its own settings.
+  [Adding a static neighbor with a new group, policy or set](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy)
+  in one transaction is an exception: the new address must be free and
+  outside all dynamic ranges. A runtime
   graceful-shutdown drain on the dynamic peer carries over. It belongs to that
   session, so undoing the change does not drain the router's next dynamic peer.
   A prefix-limit or crash latch on the dynamic peer ends, and undoing the change
@@ -8717,7 +8718,8 @@ the reload is `converging` and the oldest pending resync is at least 60
 seconds old. `--json` exposes the same record for automation.
 
 1. **Generation** — changes to static or interface-only `[[neighbors]]`,
-   `[peer_groups]`, BFD member attachments, named policy definitions, neighbor sets, global chains,
+   `[peer_groups]`, BFD profiles or attachments (including an existing
+   range's `bfd`), named policy definitions, neighbor sets, global chains,
    `[policy.conditional_advertisements]` definitions and neighbor or
    peer-group `conditional_advertisements` attachments,
    `[policy.route_flap_dampening]` parameters, `.rpol` load settings or content,
@@ -8733,13 +8735,14 @@ seconds old. `--json` exposes the same record for automation.
    If it fails, the new config stays applied and the reload reports
    `known_partial`.
 2. **Sequential** — a candidate with no generation-class change
-   (`[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`,
-   `honor_graceful_shutdown` / `honor_blackhole`, TCP-AO rotation, listener
+   (`[[dynamic_neighbors]]` apart from an existing range's `bfd`, EVPN
+   runtime tables, `[[fib_tables]]`, `honor_graceful_shutdown` /
+   `honor_blackhole`, TCP-AO rotation, listener
    MD5/GTSM inventory, explain-only, `[gnmi_dialout]`), or a generation-class
    change combined with TCP-AO rotation or a listener MD5/GTSM edit (a
    changed password or GTSM setting on a neighbor that stays configured, or
    on a dynamic range) while dataset contents, dataset bindings, and BFD
-   member attachments are unchanged and none of the changes listed in item 3
+   profiles and attachments are unchanged and no change listed in item 3
    is present, runs
    per-subsystem steps in dependency
    order: listener authentication, EVPN runtime, and outbound prefix maxima;
@@ -8753,10 +8756,10 @@ seconds old. `--json` exposes the same record for automation.
    records the failing bucket, target, and error, and the daemon's in-memory
    config tracks what actually applied. Fix the failing TOML and reload again
    to converge.
-3. **Rejected** — dataset content or binding changes, or BFD member
+3. **Rejected** — dataset content or binding changes, or BFD profile or
    attachment changes, combined with TCP-AO rotation or a listener MD5/GTSM
-   edit, and any generation-class or dataset
-   change combined with `[[dynamic_neighbors]]`, EVPN runtime tables,
+   edit, and any generation-class or dataset change combined with
+   `[[dynamic_neighbors]]` edits beyond an existing range's `bfd`, EVPN runtime tables,
    `[[fib_tables]]`, or `honor_graceful_shutdown` / `honor_blackhole`, are
    rejected before any effect. So is a sequential candidate (TCP-AO rotation
    or a listener MD5/GTSM edit) that also does any of the following:
@@ -8922,7 +8925,7 @@ quoting it:
 | `[[fib_tables]].max_routes` must be omitted or greater than zero | `max_routes must be greater than zero` |
 | `llgr_stale_time` must be <= 16777215 (24-bit) | `llgr_stale_time <value> exceeds 16777215 (24-bit max)` |
 | `route_reflector_client` requires iBGP (local ASN == remote ASN) | `route_reflector_client requires iBGP` |
-| `local_address` must be a usable unicast IP matching the neighbor or dynamic range address family (not unspecified, multicast, IPv4 broadcast, IPv4-mapped IPv6, or IPv6 link-local), is refused on IPv6 link-local and unnumbered (interface-only) neighbors, and on dynamic ranges must be reachable by `[global].listen_addresses` | `invalid local_address` / `invalid neighbor config` / `invalid dynamic neighbor` |
+| `local_address` must be a usable unicast IP matching the neighbor or dynamic range address family (not unspecified, multicast, IPv4 broadcast, IPv4-mapped IPv6, or IPv6 link-local), is refused on IPv6 link-local and unnumbered (interface-only) neighbors, and on dynamic ranges an explicit `[global].listen_addresses` must include it | `invalid local_address` / `invalid neighbor config` / `invalid dynamic neighbor` |
 | `local_ipv6_nexthop` must be a valid IPv6 address, not link-local, loopback, multicast or unspecified | `invalid local_ipv6_nexthop` |
 | `ttl_security_hops` must be 1--255 and requires effective `ttl_security = true`; a peer-group value requires `ttl_security = true` on that same group | TOML parse error (outside 1--255) / `requires ... ttl_security = true` |
 | `ge` must be >= prefix length and <= AFI max (32 for IPv4, 128 for IPv6) | `ge value ... is less than prefix length` / `ge value ... exceeds` |
