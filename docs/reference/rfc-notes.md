@@ -2577,9 +2577,10 @@ or finite.
 - RTR cache sockets use TCP keepalives and take the same transport
   authentication as BGP neighbors:
   TCP MD5 (RFC 2385, `md5_password`) or a TCP-AO keyring (RFC 5925, `tcp_ao`)
-  per `[[rpki.cache_servers]]`, mutually exclusive, installed before connect
-  and preflighted against the kernel at startup so a refused key is a startup
-  error rather than a reconnect loop. RTR over TLS or SSH is not implemented.
+  per `[[rpki.cache_servers]]`, mutually exclusive, requiring a numeric
+  endpoint, installed before connect and preflighted against the kernel at
+  startup so a refused key is a startup error rather than a reconnect loop.
+  RTR over TLS or SSH is not implemented.
   Prefer TCP-AO over TCP MD5 where both ends support it (8210bis-32 §10).
   Use plain TCP only on a trusted network or inside a protected tunnel.
 - All configured caches run concurrently at equal preference. The router

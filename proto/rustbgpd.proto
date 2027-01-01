@@ -2983,11 +2983,18 @@ message AcceptedRpkiCacheState {
 }
 
 message RpkiCacheState {
+  // Configured cache endpoint: a numeric address and port in canonical form,
+  // or a host name and port exactly as configured.
   string address = 1;
   bool connected = 2;
   // Present only after a validated End of Data; an accepted empty table is
   // represented by a present message whose counts are zero.
   optional AcceptedRpkiCacheState accepted = 3;
+  // Last failed connection attempt reason for a host-name cache, with the
+  // lookup or dial reason. Absent for a numeric cache, after a successful
+  // connection, when no attempt has failed, and from a daemon that predates
+  // the field.
+  optional string last_error = 4;
 }
 
 message ListRpkiCachesResponse {

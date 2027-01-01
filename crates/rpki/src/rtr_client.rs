@@ -534,6 +534,9 @@ pub struct RtrClient {
     /// Opens every transport connection to the cache; see
     /// [`Self::with_dialer`]. `None` is a plain `TcpStream::connect`.
     dialer: Option<RtrDialer>,
+    /// Peer of the latest connection. A dialer can reach another cache, whose
+    /// serials do not continue the held ones even if the session IDs match.
+    last_peer: Option<SocketAddr>,
 }
 
 /// Drive `future` to completion, or to `None` if it panics. The panic hook
@@ -667,6 +670,7 @@ impl RtrClient {
             record_limit_observer: None,
             resync_seen: 0,
             dialer: None,
+            last_peer: None,
         }
     }
 
@@ -815,7 +819,7 @@ impl RtrClient {
         self
     }
 
-    async fn dial(&self) -> std::io::Result<TcpStream> {
+    async fn dial(&mut self) -> std::io::Result<TcpStream> {
         let connect = async {
             let stream = match &self.dialer {
                 Some(dial) => dial(self.config.server_addr).await,
@@ -827,17 +831,25 @@ impl RtrClient {
         // §6: held data MUST NOT be kept past its expire interval. A
         // connection attempt that hangs past that instant ends there, and
         // the failed-attempt path flushes the expired data.
-        let Some(expires_at) = self.data_expires_at else {
-            return connect.await;
-        };
-        tokio::time::timeout_at(expires_at, connect)
-            .await
-            .unwrap_or_else(|_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "held RTR data expired while connecting",
-                ))
-            })
+        let stream = match self.data_expires_at {
+            None => connect.await,
+            Some(expires_at) => tokio::time::timeout_at(expires_at, connect)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "held RTR data expired while connecting",
+                    ))
+                }),
+        }?;
+        if let Ok(peer) = stream.peer_addr()
+            && self.last_peer.replace(peer).is_some_and(|old| old != peer)
+        {
+            // As after a fallback to v1: the data stays until its expiry, but
+            // the next query is a Reset Query and this cache may refuse v2.
+            self.epoch = None;
+        }
+        Ok(stream)
     }
 
     /// Main event loop — connects, keeps the RTR session open, and reconnects
@@ -2735,6 +2747,55 @@ mod tests {
         assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
         assert_eq!(dials.load(Ordering::SeqCst), 1);
         client_handle.abort();
+    }
+
+    /// Two caches can share a session ID. The serials of one say nothing
+    /// about the other, so another cache behind the dialer gets a Reset Query,
+    /// can refuse v2, and the same cache keeps its Serial Query.
+    #[tokio::test]
+    async fn another_peer_behind_the_dialer_gets_a_reset_query() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peers = [&first, &first, &second, &second].map(|l| l.local_addr().unwrap());
+        let (vrp_tx, mut vrp_rx) = updates(64);
+        let dials = std::sync::atomic::AtomicUsize::new(0);
+        let client = zero_retry_client("[::1]:0".parse().unwrap(), vrp_tx).with_dialer(move |_| {
+            TcpStream::connect(peers[dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst)])
+        });
+        let client = tokio::spawn(client.run());
+        let serial_query = RtrPdu::SerialQuery {
+            session_id: 7,
+            serial: 1,
+        };
+        for (listener, expected, answer) in [
+            (&first, (2, RtrPdu::ResetQuery), true),
+            (&first, (2, serial_query), false),
+            (&second, (2, RtrPdu::ResetQuery), false),
+            (&second, (1, RtrPdu::ResetQuery), true),
+        ] {
+            let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(read_pdu_with_version(&mut stream).await, expected);
+            if answer {
+                let end = RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 1,
+                    refresh: 3600,
+                    retry: 1,
+                    expire: 7200,
+                };
+                let answer = [RtrPdu::CacheResponse { session_id: 7 }, end];
+                write_pdus_version(&mut stream, &answer, expected.0).await;
+                // Close only after the client has applied the End of Data.
+                timeout(Duration::from_secs(5), vrp_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+        client.abort();
     }
 
     #[tokio::test]

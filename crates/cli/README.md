@@ -351,7 +351,14 @@ complete definition file looks like this:
 }
 ```
 
-In `rpki caches`, `Expire(s)` is the lifetime of the retained data, not the
+In `rpki caches`, `Address` is the configured cache address, either a
+numeric `IP:port` in canonical form or a host name and port as written. For a host-name cache
+whose latest connection attempt failed, the human output prints an indented
+`Last error: ...` line under that cache's row. JSON adds `last_error` to each
+cache row (`null` when there is no failure or the daemon predates the field);
+`rpki caches` is unversioned JSON and `--json-version` does not apply.
+
+`Expire(s)` is the lifetime of the retained data, not the
 time left. It starts at the configured interval. A nonzero Expire in End
 of Data replaces it. Both are capped at two days and by `max_expire_interval`
 if set. The data expires when `Age(s)` reaches that

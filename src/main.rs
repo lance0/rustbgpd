@@ -56,6 +56,7 @@ mod policy_admin;
 mod ra_discovery;
 mod reload;
 mod route_event_window;
+mod rpki_dial;
 mod runtime_probe;
 mod runtime_state;
 #[cfg(all(test, target_os = "linux"))]
@@ -139,6 +140,7 @@ use rustbgpd_api::peer_types::{
     PeerManagerNeighborConfig, PeerManagerReadinessQuery, WarmCheckpointCapture,
     WarmCheckpointSession,
 };
+use rustbgpd_api::rpki_service::{CacheEndpoint, CacheQueries};
 use rustbgpd_api::runtime_config_settlement::{
     AMBIGUOUS_CONFIG_EXIT_STATUS, OwnedRuntimeConfigOutcome, OwnedRuntimeConfigRequestContext,
     RuntimeConfigOperationKind, RuntimeConfigSettlementPhase, RuntimeConfigSettlementWatchdog,
@@ -4455,18 +4457,23 @@ fn observe_rpki_task_exit(
 fn observe_rpki_cache_metrics(
     manager: rustbgpd_rpki::VrpManager,
     metrics: &BgpMetrics,
-    caches: &[std::net::SocketAddr],
+    caches: &Arc<BTreeMap<std::net::SocketAddr, CacheEndpoint>>,
     inject_update_panic: bool,
 ) -> rustbgpd_rpki::VrpManager {
-    for cache in caches {
-        let label = cache.to_string();
-        metrics.set_rpki_cache_end_of_data_ready(&label, false);
-        metrics.set_rpki_cache_connected(&label, false);
-        metrics.seed_rpki_rtr_client_restarts(&label);
-        metrics.seed_rpki_rtr_record_limit_refusals(&label);
-        metrics.set_rpki_cache_resync_pending(&label, false);
+    for cache in caches.values() {
+        let label = cache.address.as_str();
+        metrics.set_rpki_cache_end_of_data_ready(label, false);
+        metrics.set_rpki_cache_connected(label, false);
+        metrics.seed_rpki_rtr_client_restarts(label);
+        metrics.seed_rpki_rtr_record_limit_refusals(label);
+        metrics.set_rpki_cache_resync_pending(label, false);
     }
     let readiness = metrics.clone();
+    let resync_labels = Arc::clone(caches);
+    let ready_labels = Arc::clone(caches);
+    let connected_labels = Arc::clone(caches);
+    let record_labels = Arc::clone(caches);
+    let eod_labels = Arc::clone(caches);
     let connectivity = metrics.clone();
     let end_of_data = metrics.clone();
     let records = metrics.clone();
@@ -4478,23 +4485,24 @@ fn observe_rpki_cache_metrics(
             faults.record_rpki_task_restart(rustbgpd_telemetry::metrics::RPKI_TASK_VRP_MANAGER);
         })
         .with_resync_observer(move |server, pending| {
-            resync.set_rpki_cache_resync_pending(&server.to_string(), pending);
+            resync.set_rpki_cache_resync_pending(&resync_labels[&server].address, pending);
         })
         .with_readiness_observer(move |server, ready| {
-            readiness.set_rpki_cache_end_of_data_ready(&server.to_string(), ready);
+            readiness.set_rpki_cache_end_of_data_ready(&ready_labels[&server].address, ready);
         })
         .with_connectivity_observer(move |server, connected| {
-            connectivity.set_rpki_cache_connected(&server.to_string(), connected);
+            connectivity.set_rpki_cache_connected(&connected_labels[&server].address, connected);
         })
         .with_record_observer(move |server, row, low| {
             records.set_rpki_cache_records(
-                &server.to_string(),
+                &record_labels[&server].address,
                 row.map(|r| [r.vrp_v4_count, r.vrp_v6_count, r.aspa_count]),
                 low,
             );
         })
         .with_end_of_data_observer(move |server, accepted_at| {
-            end_of_data.set_rpki_cache_end_of_data_accepted_at(&server.to_string(), accepted_at);
+            end_of_data
+                .set_rpki_cache_end_of_data_accepted_at(&eod_labels[&server].address, accepted_at);
             if inject_update_panic && accepted_at.is_some() {
                 let seen = accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 assert!(seen != 1, "injected VRP manager update panic");
@@ -5528,8 +5536,7 @@ async fn run<T>(
         .flat_map(|rpki| rpki.cache_servers.iter())
         .filter(|server| server.md5_password.is_some() || server.tcp_ao.is_some())
     {
-        // Validation already requires a numeric endpoint; the spawn site
-        // reports anything that still fails to parse.
+        // Validation requires a numeric endpoint for authenticated caches.
         let Ok(addr) = server.address.parse::<std::net::SocketAddr>() else {
             continue;
         };
@@ -5991,20 +5998,26 @@ async fn run<T>(
         // the RTR clients, whose undelivered data stays charged.
         let (validation_table_tx, validation_table_rx) = mpsc::channel(1);
 
-        let configured_cache_addrs: Vec<std::net::SocketAddr> = rpki_config
-            .cache_servers
-            .iter()
-            .filter_map(|server| server.address.parse().ok())
-            .collect();
-        let (cache_inventory, cache_update_handle, cache_query_handle) =
-            rustbgpd_rpki::CacheInventoryAttachment::new(configured_cache_addrs.iter().copied());
-        rpki_cache_queries = Some(cache_query_handle);
+        let endpoints = Arc::new(
+            rpki_config
+                .cache_servers
+                .iter()
+                .enumerate()
+                .map(|(ordinal, server)| rpki_dial::endpoint(&server.address, ordinal))
+                .collect::<BTreeMap<_, _>>(),
+        );
+        let (cache_inventory, cache_update_handle, handle) =
+            rustbgpd_rpki::CacheInventoryAttachment::new(endpoints.keys().copied());
+        rpki_cache_queries = Some(CacheQueries {
+            handle,
+            endpoints: Arc::clone(&endpoints),
+        });
 
         // Spawn VRP + ASPA manager
         let vrp_mgr = observe_rpki_cache_metrics(
             rustbgpd_rpki::VrpManager::new(cache_inventory, validation_table_tx),
             &metrics,
-            &configured_cache_addrs,
+            &endpoints,
             test_rpki_task_exit == Some(TestRpkiTaskExit::VrpManagerUpdate),
         );
         let vrp_mgr = if test_rpki_task_exit == Some(TestRpkiTaskExit::VrpManagerPrecommit) {
@@ -6056,17 +6069,7 @@ async fn run<T>(
 
         // Spawn one RTR client per configured cache server
         for (cache_ordinal, server) in rpki_config.cache_servers.iter().enumerate() {
-            let addr: std::net::SocketAddr = match server.address.parse() {
-                Ok(a) => a,
-                Err(e) => {
-                    error!(
-                        address = %server.address,
-                        error = %e,
-                        "invalid RPKI cache server address — skipping"
-                    );
-                    continue;
-                }
-            };
+            let addr = rpki_dial::key(&server.address, cache_ordinal);
             let mut client_config = rustbgpd_rpki::RtrClientConfig::new(addr);
             client_config.refresh_interval = server.refresh_interval;
             client_config.retry_interval = server.retry_interval;
@@ -6075,7 +6078,7 @@ async fn run<T>(
             let expire_metrics = metrics.clone();
             let restart_metrics = metrics.clone();
             let record_limit_metrics = metrics.clone();
-            let cache_label = addr.to_string();
+            let cache_label = endpoints[&addr].address.clone();
             let restart_label = cache_label.clone();
             let record_limit_label = cache_label.clone();
             let client = rustbgpd_rpki::RtrClient::new(client_config, cache_update_handle.clone())
@@ -6113,7 +6116,15 @@ async fn run<T>(
             let injected_dials = (test_rpki_task_exit == Some(TestRpkiTaskExit::RtrClient)
                 && cache_ordinal == 0)
                 .then(|| std::sync::atomic::AtomicUsize::new(0));
-            let client = if authenticated || injected_dials.is_some() {
+            let client = if addr.port() == 0 {
+                let endpoints = Arc::clone(&endpoints);
+                let slot = Arc::new(tokio::sync::Semaphore::new(1));
+                client.with_dialer(move |key| {
+                    let endpoints = Arc::clone(&endpoints);
+                    let slot = Arc::clone(&slot);
+                    async move { rpki_dial::connect(&endpoints[&key], slot).await }
+                })
+            } else if authenticated || injected_dials.is_some() {
                 let auth_label = addr.to_string();
                 if authenticated {
                     info!(
@@ -6145,8 +6156,18 @@ async fn run<T>(
             } else {
                 client
             };
-            info!(server = %addr, "spawning RTR client for RPKI cache");
-            let handle = rpki_tasks.spawn(client.run());
+            // The RTR client and the VRP manager log `server = <key>`. For a
+            // named cache the span adds the name to the client's lines, at
+            // error level so that no log filter hides it; this line maps
+            // the key for the manager's.
+            let span = if addr.port() == 0 {
+                info!(server = %addr, cache = %server.address, "spawning RTR client for RPKI cache");
+                tracing::error_span!("rtr", cache = %server.address)
+            } else {
+                info!(server = %addr, "spawning RTR client for RPKI cache");
+                tracing::Span::none()
+            };
+            let handle = rpki_tasks.spawn(tracing::Instrument::instrument(client.run(), span));
             register_rpki_task_kind(
                 &mut rpki_task_registry,
                 handle.id(),
@@ -11737,7 +11758,13 @@ mod tests {
         let manager = observe_rpki_cache_metrics(
             rustbgpd_rpki::VrpManager::new(inventory, table_tx),
             &metrics,
-            &[addr],
+            &Arc::new(BTreeMap::from([(
+                addr,
+                CacheEndpoint {
+                    address: cache.clone(),
+                    last_error: std::sync::Mutex::new(None),
+                },
+            )])),
             false,
         );
         assert_eq!(
@@ -11797,6 +11824,105 @@ mod tests {
         wait_for_rpki_cache_gauges(&metrics, &cache, 0.0, 0.0, false).await;
 
         client.abort();
+        manager.abort();
+    }
+
+    #[tokio::test]
+    async fn rpki_lookup_failure_keeps_data_until_expiry_and_stop_cancels_lookup() {
+        use rustbgpd_rpki::rtr_codec::RtrPdu;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let cache = "cache.invalid:3323";
+        let addr = rpki_dial::key(cache, 0);
+        let endpoints = Arc::new(BTreeMap::from([(
+            addr,
+            CacheEndpoint {
+                address: cache.into(),
+                last_error: std::sync::Mutex::new(None),
+            },
+        )]));
+        let metrics = BgpMetrics::new();
+        let (table_tx, _table_rx) = mpsc::channel(16);
+        let (inventory, updates, _queries) = rustbgpd_rpki::CacheInventoryAttachment::new([addr]);
+        let manager = observe_rpki_cache_metrics(
+            rustbgpd_rpki::VrpManager::new(inventory, table_tx),
+            &metrics,
+            &endpoints,
+            false,
+        );
+        let manager = tokio::spawn(manager.run());
+        let (started, mut attempts) = mpsc::unbounded_channel();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let labels = Arc::clone(&endpoints);
+        let client =
+            rustbgpd_rpki::RtrClient::new(rustbgpd_rpki::RtrClientConfig::new(addr), updates)
+                .with_dialer(move |key| {
+                    let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let labels = Arc::clone(&labels);
+                    let started = started.clone();
+                    async move {
+                        rpki_dial::dial(
+                            &labels[&key],
+                            async move {
+                                started.send(n).unwrap();
+                                match n {
+                                    0 => Ok(std::iter::once(target)),
+                                    1 => Err(std::io::Error::other("unknown cache")),
+                                    _ => std::future::pending().await,
+                                }
+                            },
+                            tokio::net::TcpStream::connect,
+                        )
+                        .await
+                    }
+                });
+        let client = tokio::spawn(client.run());
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(attempts.recv().await, Some(0));
+        assert_eq!(read_rtr_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        write_rtr_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 1,
+                    refresh: 2,
+                    retry: 1,
+                    expire: 4,
+                },
+            ],
+        )
+        .await;
+        wait_for_rpki_cache_gauges(&metrics, cache, 1.0, 1.0, true).await;
+        tokio::time::pause();
+        drop(stream);
+        wait_for_rpki_cache_gauges(&metrics, cache, 0.0, 1.0, true).await;
+        assert_eq!(attempts.recv().await, Some(1));
+        assert!(
+            endpoints[&addr]
+                .last_error
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains("unknown cache")
+        );
+        assert_eq!(attempts.recv().await, Some(2));
+        assert_eq!(
+            rpki_cache_gauge(&metrics, "bgp_rpki_cache_end_of_data_ready", cache),
+            Some(1.0)
+        );
+        wait_for_rpki_cache_gauges(&metrics, cache, 0.0, 0.0, false).await;
+        assert_eq!(attempts.recv().await, Some(3));
+        client.abort();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), client)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled()
+        );
         manager.abort();
     }
 

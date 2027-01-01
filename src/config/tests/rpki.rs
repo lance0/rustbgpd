@@ -270,11 +270,161 @@ fn aspa_policy_match_aspa_validation_export_parses() {
 }
 
 #[test]
-fn rpki_cache_address_rejects_hostname_with_index_and_value() {
-    let source = rpki_toml("").replace("127.0.0.1:3323", "rpki.example.com:3323");
+fn rpki_cache_address_accepts_dns_hostname_and_keeps_configured_text() {
+    for address in [
+        "rpki.example.com:3323",
+        "RTR.Example.NET:3323",
+        "localhost:3323",
+        "rtr.example.net.:3323",
+        "a-b.c0.example:65535",
+        "1.example:1",
+        "rtr.example.invalid:3323",
+    ] {
+        let config = parse(&rpki_toml("").replace("127.0.0.1:3323", address))
+            .unwrap_or_else(|e| panic!("expected address {address:?} to be accepted: {e}"));
+        assert_eq!(
+            config.rpki.as_ref().unwrap().cache_servers[0].address,
+            address
+        );
+    }
+    let label63 = "a".repeat(63);
+    // Four labels of 63+63+63+61 bytes plus three dots are the 253-byte maximum.
+    let max_host = format!("{label63}.{label63}.{label63}.{}:3323", "b".repeat(61));
+    let config = parse(&rpki_toml("").replace("127.0.0.1:3323", &max_host)).unwrap();
+    assert_eq!(
+        config.rpki.as_ref().unwrap().cache_servers[0].address,
+        max_host
+    );
+}
+
+#[test]
+fn rpki_cache_address_rejects_malformed_hostnames_and_ports() {
+    let too_long_host = format!(
+        "{}.{}.{}.{}.example",
+        "a".repeat(63),
+        "a".repeat(63),
+        "a".repeat(63),
+        "a".repeat(63)
+    );
+    let label64 = format!("{}.example", "a".repeat(64));
+    let cases: Vec<(String, &str)> = vec![
+        (String::new(), "missing address"),
+        ("rtr.example.net".to_string(), "missing port"),
+        (":3323".to_string(), "missing host"),
+        ("rtr.example.net:0".to_string(), "port must be > 0"),
+        ("rtr.example.net:00000".to_string(), "port must be > 0"),
+        ("127.0.0.1:0".to_string(), "port must be > 0"),
+        ("[2001:db8::1]:0".to_string(), "port must be > 0"),
+        ("rtr.example.net:".to_string(), "invalid port"),
+        ("rtr.example.net:abc".to_string(), "invalid port"),
+        ("rtr.example.net:65536".to_string(), "invalid port"),
+        ("rtr.example.net:+3323".to_string(), "invalid port"),
+        ("rtr.example.net:-1".to_string(), "invalid port"),
+        ("rtr.example.net: 3323".to_string(), "without whitespace"),
+        ("rtr example.net:3323".to_string(), "without whitespace"),
+        (
+            "bad_label.example:3323".to_string(),
+            "invalid character '_'",
+        ),
+        (
+            "-bad.example:3323".to_string(),
+            "must not start or end with '-'",
+        ),
+        (
+            "bad-.example:3323".to_string(),
+            "must not start or end with '-'",
+        ),
+        (".bad.example:3323".to_string(), "empty label"),
+        ("bad..example:3323".to_string(), "empty label"),
+        ("bad.example..:3323".to_string(), "empty label"),
+        ("bad..example.:3323".to_string(), "empty label"),
+        ("rtr.exämple:3323".to_string(), "invalid character"),
+        ("rtr%zone.example:3323".to_string(), "invalid character"),
+        ("127.0.0.1.2:3323".to_string(), "invalid IPv4 address"),
+        ("999.999.999.999:3323".to_string(), "invalid IPv4 address"),
+        ("2001:db8::1:3323".to_string(), "bracket IPv6"),
+        (format!("{label64}.example:3323"), "maximum is 63"),
+        (format!("{too_long_host}:3323"), "maximum is 253"),
+    ];
+    for (address, expected) in cases {
+        let source = rpki_toml("").replace("127.0.0.1:3323", &address);
+        let err = parse(&source).unwrap_err().to_string();
+        assert!(
+            err.contains("invalid RPKI config: cache_servers[0]"),
+            "{address:?}: {err}"
+        );
+        assert!(
+            err.contains(&format!("invalid address {address:?}")),
+            "{address:?}: {err}"
+        );
+        assert!(
+            err.contains(expected),
+            "{address:?}: expected {expected:?} in {err}"
+        );
+    }
+}
+
+#[test]
+fn rpki_cache_address_rejects_auth_on_hostname() {
+    for (fields, field) in [
+        ("md5_password = \"rtr-key\"", "md5_password"),
+        (
+            "tcp_ao = { key = \"rtr-key\", send_id = 1, recv_id = 2, algorithm = \"hmac(sha256)\" }",
+            "tcp_ao",
+        ),
+    ] {
+        let source = rpki_toml(fields).replace("127.0.0.1:3323", "rtr.example.net:3323");
+        let err = parse(&source).unwrap_err().to_string();
+        assert!(err.contains("cache_servers[0]"), "{field}: {err}");
+        assert!(
+            err.contains(&format!(
+                "{field} is not supported for a DNS hostname address"
+            )),
+            "{field}: {err}"
+        );
+    }
+}
+
+#[test]
+fn rpki_cache_address_rejects_duplicate_exact_hostname_text() {
+    let mut source = rpki_toml("").replace("127.0.0.1:3323", "rtr.example.net:3323");
+    source.push_str(
+        r#"
+[[rpki.cache_servers]]
+address = "rtr.example.net:3323"
+"#,
+    );
     let err = parse(&source).unwrap_err().to_string();
-    assert!(err.contains("cache_servers[0]"), "{err}");
-    assert!(err.contains(r#""rpki.example.com:3323""#), "{err}");
+    assert!(
+        err.contains("invalid RPKI config: cache_servers[1]"),
+        "{err}"
+    );
+    assert!(
+        err.contains(r#"duplicate address "rtr.example.net:3323""#),
+        "{err}"
+    );
+    assert!(err.contains("matches cache_servers[0]"), "{err}");
+}
+
+#[test]
+fn rpki_cache_address_allows_distinct_hostname_text_and_mixed_numeric() {
+    let mut source = rpki_toml("").replace("127.0.0.1:3323", "rtr.example.net:3323");
+    source.push_str(
+        r#"
+[[rpki.cache_servers]]
+address = "RTR.example.net:3323"
+
+[[rpki.cache_servers]]
+address = "rtr.example.net.:3323"
+
+[[rpki.cache_servers]]
+address = "rtr.example.net:3324"
+
+[[rpki.cache_servers]]
+address = "192.0.2.1:3323"
+"#,
+    );
+    assert!(parse(&source).is_ok());
 }
 
 #[test]

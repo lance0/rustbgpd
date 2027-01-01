@@ -14,7 +14,7 @@ log_format = "json"
 
 [rpki]
 [[rpki.cache_servers]]
-address = "127.0.0.1:3323"
+address = "127.0.0.1:3323"       # IP:port or host:port
 
 [policy.definitions.reject-rpki-invalid]
 [[policy.definitions.reject-rpki-invalid.statements]]

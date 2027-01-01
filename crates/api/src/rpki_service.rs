@@ -1,7 +1,8 @@
 //! Bounded RPKI origin and ASPA path diagnostics.
 
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 
 use rustbgpd_rpki::{
     CacheQueryHandle, MAX_COVERING_VRPS, ValidationSnapshot, VrpEntry, VrpListMatch,
@@ -27,11 +28,30 @@ use crate::proto::{
 /// borrow of the live snapshot channel.
 pub type ValidationSnapshotFn = Arc<dyn Fn() -> ValidationSnapshot + Send + Sync>;
 
+/// One configured RTR cache endpoint and its last dial failure.
+#[derive(Debug)]
+pub struct CacheEndpoint {
+    /// Host name and port as configured, or the canonical numeric endpoint.
+    pub address: String,
+    /// Last failed connection attempt reason, cleared on a successful connection.
+    pub last_error: Mutex<Option<String>>,
+}
+
+/// RTR cache inventory handle plus endpoint identity and dial failure state.
+#[derive(Clone)]
+pub struct CacheQueries {
+    /// Actor-owned inventory query lane.
+    pub handle: CacheQueryHandle,
+    /// Inventory cache socket-address keys (not resolved dial addresses) to their
+    /// configured endpoint.
+    pub endpoints: Arc<BTreeMap<SocketAddr, CacheEndpoint>>,
+}
+
 /// RPKI diagnostic service backed by the daemon's current validation snapshot.
 #[derive(Clone)]
 pub struct RpkiService {
     snapshot: ValidationSnapshotFn,
-    cache_queries: Option<CacheQueryHandle>,
+    cache_queries: Option<CacheQueries>,
 }
 
 impl From<rustbgpd_rpki::AspaInvalidHop> for AspaInvalidHop {
@@ -54,7 +74,7 @@ impl RpkiService {
     }
 
     #[must_use]
-    pub fn with_cache_queries(mut self, cache_queries: Option<CacheQueryHandle>) -> Self {
+    pub fn with_cache_queries(mut self, cache_queries: Option<CacheQueries>) -> Self {
         self.cache_queries = cache_queries;
         self
     }
@@ -412,33 +432,48 @@ impl RpkiServiceTrait for RpkiService {
         &self,
         _request: Request<ListRpkiCachesRequest>,
     ) -> Result<Response<ListRpkiCachesResponse>, Status> {
-        let Some(queries) = self.cache_queries.clone() else {
+        let Some(queries) = self.cache_queries.as_ref() else {
             return Ok(Response::new(ListRpkiCachesResponse {
                 caches: Vec::new(),
                 complete: true,
                 omitted: 0,
             }));
         };
-        let list = tokio::time::timeout(std::time::Duration::from_secs(2), queries.list())
+        let list = tokio::time::timeout(std::time::Duration::from_secs(2), queries.handle.list())
             .await
             .map_err(|_| Status::deadline_exceeded("RPKI cache inventory query timed out"))?
             .map_err(|_| Status::unavailable("RPKI cache inventory actor is unavailable"))?;
         let caches = list
             .rows
             .into_iter()
-            .map(|row| RpkiCacheState {
-                address: row.server.to_string(),
-                connected: row.connected,
-                accepted: row.accepted.map(|accepted| AcceptedRpkiCacheState {
-                    protocol_version: accepted.protocol_version.map(u32::from),
-                    session_id: accepted.session_id.map(u32::from),
-                    serial: accepted.serial,
-                    vrp_v4_count: u64::try_from(accepted.vrp_v4_count).unwrap_or(u64::MAX),
-                    vrp_v6_count: u64::try_from(accepted.vrp_v6_count).unwrap_or(u64::MAX),
-                    aspa_count: u64::try_from(accepted.aspa_count).unwrap_or(u64::MAX),
-                    age_seconds: accepted.age_seconds,
-                    effective_expire_seconds: accepted.effective_expire_seconds,
-                }),
+            .map(|row| {
+                let endpoint = queries.endpoints.get(&row.server);
+                let address = endpoint.map_or_else(
+                    || row.server.to_string(),
+                    |endpoint| endpoint.address.clone(),
+                );
+                let last_error = endpoint.and_then(|endpoint| {
+                    endpoint
+                        .last_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                });
+                RpkiCacheState {
+                    address,
+                    connected: row.connected,
+                    accepted: row.accepted.map(|accepted| AcceptedRpkiCacheState {
+                        protocol_version: accepted.protocol_version.map(u32::from),
+                        session_id: accepted.session_id.map(u32::from),
+                        serial: accepted.serial,
+                        vrp_v4_count: u64::try_from(accepted.vrp_v4_count).unwrap_or(u64::MAX),
+                        vrp_v6_count: u64::try_from(accepted.vrp_v6_count).unwrap_or(u64::MAX),
+                        aspa_count: u64::try_from(accepted.aspa_count).unwrap_or(u64::MAX),
+                        age_seconds: accepted.age_seconds,
+                        effective_expire_seconds: accepted.effective_expire_seconds,
+                    }),
+                    last_error,
+                }
             })
             .collect();
         Ok(Response::new(ListRpkiCachesResponse {
@@ -500,6 +535,13 @@ mod tests {
     use tonic::Code;
 
     use super::*;
+
+    fn cache_queries(handle: CacheQueryHandle) -> CacheQueries {
+        CacheQueries {
+            handle,
+            endpoints: Arc::new(BTreeMap::new()),
+        }
+    }
 
     fn aspa_service(table: rustbgpd_rpki::AspaTable) -> RpkiService {
         let table = Arc::new(table);
@@ -943,7 +985,7 @@ mod tests {
         drop(attachment);
         drop(updates);
         let service = RpkiService::new(Arc::new(ValidationSnapshot::default))
-            .with_cache_queries(Some(queries));
+            .with_cache_queries(Some(cache_queries(queries)));
         let error = service
             .list_caches(Request::new(ListRpkiCachesRequest {}))
             .await
@@ -956,7 +998,7 @@ mod tests {
         let (_attachment, _updates, queries) =
             rustbgpd_rpki::CacheInventoryAttachment::new(["192.0.2.1:3323".parse().unwrap()]);
         let service = RpkiService::new(Arc::new(ValidationSnapshot::default))
-            .with_cache_queries(Some(queries));
+            .with_cache_queries(Some(cache_queries(queries)));
         let error = service
             .list_caches(Request::new(ListRpkiCachesRequest {}))
             .await
@@ -971,7 +1013,7 @@ mod tests {
             rustbgpd_rpki::CacheInventoryAttachment::new(["192.0.2.1:3323".parse().unwrap()]);
         let manager = tokio::spawn(rustbgpd_rpki::VrpManager::new(attachment, rib_tx).run());
         let service = RpkiService::new(Arc::new(ValidationSnapshot::default))
-            .with_cache_queries(Some(queries));
+            .with_cache_queries(Some(cache_queries(queries)));
         let response = service
             .list_caches(Request::new(ListRpkiCachesRequest {}))
             .await
@@ -1001,6 +1043,59 @@ mod tests {
         ] {
             assert_eq!(error.code(), Code::Unavailable, "{error:?}");
         }
+        drop(updates);
+        manager.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cache_rows_use_configured_text_and_report_last_error() {
+        let addr: SocketAddr = "192.0.2.1:3323".parse().unwrap();
+        let (rib_tx, _rib_rx) = tokio::sync::mpsc::channel(1);
+        let (attachment, updates, handle) = rustbgpd_rpki::CacheInventoryAttachment::new([addr]);
+        let manager = tokio::spawn(rustbgpd_rpki::VrpManager::new(attachment, rib_tx).run());
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert(
+            addr,
+            CacheEndpoint {
+                address: "rtr.example.net:3323".to_string(),
+                last_error: Mutex::new(Some("DNS lookup failed: no such host".to_string())),
+            },
+        );
+        let service = RpkiService::new(Arc::new(ValidationSnapshot::default)).with_cache_queries(
+            Some(CacheQueries {
+                handle,
+                endpoints: Arc::new(endpoints),
+            }),
+        );
+        let response = service
+            .list_caches(Request::new(ListRpkiCachesRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.caches.len(), 1);
+        assert_eq!(response.caches[0].address, "rtr.example.net:3323");
+        assert_eq!(
+            response.caches[0].last_error.as_deref(),
+            Some("DNS lookup failed: no such host")
+        );
+
+        *service
+            .cache_queries
+            .as_ref()
+            .unwrap()
+            .endpoints
+            .get(&addr)
+            .unwrap()
+            .last_error
+            .lock()
+            .unwrap() = None;
+        let response = service
+            .list_caches(Request::new(ListRpkiCachesRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.caches[0].address, "rtr.example.net:3323");
+        assert!(response.caches[0].last_error.is_none());
         drop(updates);
         manager.await.unwrap();
     }
@@ -1304,7 +1399,7 @@ mod tests {
         let (_attachment, _updates, queries) =
             rustbgpd_rpki::CacheInventoryAttachment::new(["192.0.2.1:3323".parse().unwrap()]);
         let waiting = RpkiService::new(Arc::new(ValidationSnapshot::default))
-            .with_cache_queries(Some(queries));
+            .with_cache_queries(Some(cache_queries(queries)));
         let error = waiting
             .list_vrps(Request::new(list_request("", None, false, None, 10, "")))
             .await
