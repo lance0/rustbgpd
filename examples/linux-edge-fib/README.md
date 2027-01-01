@@ -33,6 +33,23 @@ sudo ip rule add priority 1000 lookup 1000
 sudo ip -6 rule add priority 1000 lookup 1000
 ```
 
+These rules are gone after a reboot, and a restart of `systemd-networkd` removes
+them. To keep them, add this to the `.network` file of an interface that is
+always up, and run `sudo networkctl reload`:
+
+```ini
+[RoutingPolicyRule]
+Family=both
+Priority=1000
+Table=1000
+```
+
+Without systemd-networkd, run the two commands at boot with your network
+configuration, for example as `up` lines in `/etc/network/interfaces`. Also see
+[the networkd setting that protects routes](../../docs/reference/configuration.md#forward-traffic-through-a-table).
+Without a rule, `rbgp rib fib` and `rbgp doctor` warn that traffic does not use
+the table.
+
 That rule is intentionally catch-all. For selected traffic, add a selector such
 as `fwmark`, `from`, `to`, or `iif` before `lookup 1000`. If you turn on
 `install_blackhole_discard`, also add the
@@ -44,7 +61,8 @@ prove it owns are preserved and reported as `foreign_route_exists`.
 
 At runtime this example needs enough privilege for the configured surfaces:
 binding TCP/179 requires root or `CAP_NET_BIND_SERVICE`, and programming
-`[[fib_tables]]` routes requires `CAP_NET_ADMIN`. The daemon user must also be
+`[[fib_tables]]` routes requires `CAP_NET_ADMIN` (packaged service:
+[install the drop-in](../../docs/how-to/deployment.md#kernel-dataplane-opt-in-privilege-drop-in)). The daemon user must also be
 able to write `runtime_state_dir` and the UDS parent directory so the socket and
 FIB ownership receipts can be created. `rustbgpd --check --strict` validates the TOML
 shape but does not prove those runtime capabilities or filesystem permissions

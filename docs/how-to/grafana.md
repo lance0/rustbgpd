@@ -180,7 +180,8 @@ The pack ships these alert names:
   `BgpRuntimeConfigSettlementHalfBudget`, `BgpSighupReloadRejected`,
   `BgpSighupReloadKnownPartial`, `BgpSighupReloadTaskFailed`,
   `BgpManagementServerCrashed`, `BgpReadinessRibStalled`,
-  `BgpSystemdWatchdogPingsSkipped`, `BgpFibPlanningStalled`.
+  `BgpSystemdWatchdogPingsSkipped`, `BgpFibPlanningStalled`,
+  `BgpFibKernelFailures`, `BgpFibRoutesRejected`.
 - **Automation:** `BgpLogLinesDropped`, `BgpGrpcServerCertificateExpiring`,
   `BgpGrpcRepeatedFailures`, `BgpConfigRollback` and, with the target labels
   below, `BgpInjectionLeaseExpired` and `BgpFlowSpecExportShortfall`.

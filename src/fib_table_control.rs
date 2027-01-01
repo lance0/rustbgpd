@@ -142,7 +142,7 @@ async fn handle(
     settlement: (RuntimeConfigSettlementWatchdog, DaemonGate),
     request: FibTableControlRequest,
 ) -> Result<proto::ListFibTablesResponse, FibTableControlError> {
-    match request {
+    let mut response = match request {
         FibTableControlRequest::List => {
             if deps.lock.is_closed() {
                 return Err(FibTableControlError::Unavailable(COORDINATOR_CLOSED.into()));
@@ -174,6 +174,7 @@ async fn handle(
             Ok(proto::ListFibTablesResponse {
                 tables: tables.iter().map(config_to_proto).collect(),
                 runtime_available,
+                lookups: Vec::new(),
             })
         }
         FibTableControlRequest::Set { table, principal } => {
@@ -183,7 +184,23 @@ async fn handle(
         FibTableControlRequest::Delete { name, principal } => {
             mutate(deps, settlement, Mutation::Delete(name), principal).await
         }
-    }
+    }?;
+    response.lookups = table_lookups(&response.tables).await;
+    Ok(response)
+}
+
+async fn table_lookups(tables: &[proto::FibTableConfig]) -> Vec<proto::FibTableLookup> {
+    let ids: Vec<u32> = tables.iter().map(|table| table.table_id).collect();
+    crate::fib_lookup_rules::read(&ids)
+        .await
+        .into_iter()
+        .zip(ids)
+        .map(|((ipv4, ipv6), table_id)| proto::FibTableLookup {
+            table_id,
+            ipv4: ipv4.into(),
+            ipv6: ipv6.into(),
+        })
+        .collect()
 }
 
 enum Mutation {
@@ -520,6 +537,7 @@ fn response(candidate: &[FibTableConfig]) -> proto::ListFibTablesResponse {
     proto::ListFibTablesResponse {
         tables: candidate.iter().map(config_to_proto).collect(),
         runtime_available: true,
+        lookups: Vec::new(),
     }
 }
 

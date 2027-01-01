@@ -23,6 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::commands::config::confirmation_status_label;
+use crate::commands::fib_table::lookup_notes;
 use crate::commands::watch::bgp_event_json_value;
 use crate::connection::{
     Connection, EFFECTIVE_CONFIG_RPC_TIMEOUT, LocalProcess, READ_RPC_TIMEOUT, proc_start_ticks,
@@ -43,7 +44,8 @@ use crate::proto::{
     GetEffectiveConfigRequest, GetGlobalRequest, GetLastSighupReloadRequest,
     GetLastSighupReloadResponse, GetValidationPolicyPostureRequest,
     GetValidationPolicyPostureResponse, HealthRequest, ListDynamicNeighborsRequest,
-    ListNeighborsRequest, ListPolicyEventsRequest, ListRpkiCachesRequest, ListRpkiCachesResponse,
+    ListFibRoutesRequest, ListFibRoutesResponse, ListFibTablesRequest, ListNeighborsRequest,
+    ListPolicyEventsRequest, ListRpkiCachesRequest, ListRpkiCachesResponse,
     ListSessionEventsRequest, MetricsRequest, ValidationPolicyDimensionPosture,
     ValidationPolicyDisposition,
 };
@@ -399,6 +401,8 @@ struct HealthSnapshot {
     active_peers: u32,
     total_routes: u32,
     daemon_version: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    fib_tables_error: String,
 }
 
 #[derive(Serialize)]
@@ -1579,6 +1583,96 @@ fn fib_kernel_check(metrics: &str) -> Option<Check> {
                  run `systemctl daemon-reload` and restart the service"
             .into(),
     })
+}
+
+/// Reasons that leave a wanted route out of Linux until somebody acts. Filters
+/// the operator configured, holds that end by themselves, and own routes injected
+/// without a gateway are not listed.
+const FIB_REJECTIONS: [(&str, &str); 6] = [
+    (
+        "route_limit_exceeded",
+        "the table reached max_routes and is frozen: new routes and next-hop changes are not \
+         installed. Raise max_routes or narrow its allow-lists",
+    ),
+    (
+        "foreign_route_exists",
+        "another program has a route for the same prefix. rustbgpd leaves it alone",
+    ),
+    (
+        "owned_route_drifted",
+        "another program changed the route. rustbgpd leaves it alone",
+    ),
+    ("next_hop_unresolved", "Linux has no route to the next hop"),
+    (
+        "next_hop_family_unsupported",
+        "the table does not install this next-hop family",
+    ),
+    (
+        "link_local_next_hop_scope_missing",
+        "the link-local next hop has no interface",
+    ),
+];
+
+fn fib_rejected_check(reason: &str, meaning: &str, rows: &ListFibRoutesResponse) -> Option<Check> {
+    let row = rows.routes.first()?;
+    let more = if row.sampling_suppressed_rows > 0 {
+        "more than "
+    } else {
+        ""
+    };
+    Some(Check {
+        name: format!("fib.{reason}"),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "{more}{} BGP route(s) not in Linux: {meaning}. First: {}/{} in table {} ({}). List: \
+             rbgp rib fib --reason {reason}",
+            rows.total_count, row.prefix, row.prefix_length, row.table_id, row.table_name,
+        ),
+    })
+}
+
+/// Tables that no traffic uses, and wanted routes that are not in Linux now.
+async fn fib_table_checks(
+    connection: &Connection,
+    budget: Duration,
+) -> Result<Vec<Check>, tonic::Status> {
+    let mut client = connection.rib_listing_client();
+    let tables = rpc_with_timeout(
+        "ListFibTables",
+        budget,
+        client.list_fib_tables(ListFibTablesRequest {}),
+    )
+    .await?
+    .into_inner();
+    if tables.tables.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut checks: Vec<Check> = lookup_notes(&tables)
+        .into_iter()
+        .map(|note| Check {
+            name: format!("fib.table.{}.{}.lookup_rule", note.table, note.family),
+            status: if note.unused {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Ok
+            },
+            detail: note.text,
+        })
+        .collect();
+    for (reason, meaning) in FIB_REJECTIONS {
+        let request = ListFibRoutesRequest {
+            // No state: `next_hop_unresolved` is `unresolved`, the others are
+            // `rejected`.
+            reason: reason.into(),
+            page_size: 1,
+            ..Default::default()
+        };
+        let rows = rpc_with_timeout("ListFibRoutes", budget, client.list_fib_routes(request))
+            .await?
+            .into_inner();
+        checks.extend(fib_rejected_check(reason, meaning, &rows));
+    }
+    Ok(checks)
 }
 
 /// Daemon-lifetime fallbacks caused by the fixed recovery caps or allocation
@@ -6511,8 +6605,19 @@ async fn run_with_deadlines(
                             active_peers: health.active_peers,
                             total_routes: health.total_routes,
                             daemon_version: health.daemon_version,
+                            fib_tables_error: health.fib_tables_error.clone(),
                         },
                     )?;
+                    if !health.fib_tables_error.is_empty() {
+                        reporter.record(
+                            "fib.startup",
+                            CheckStatus::Fail,
+                            format!(
+                                "no route in [[fib_tables]] can be installed: {}",
+                                health.fib_tables_error
+                            ),
+                        )?;
+                    }
                 }
                 Err(e) => {
                     let check = daemon_healthy_check(Err(&e), health_first_miss.as_ref());
@@ -6618,6 +6723,24 @@ async fn run_with_deadlines(
                         format!("partial: metrics RPC failed: {}", redact_status(&e)),
                     );
                     metrics_error = Some(format!("metrics RPC failed: {}", redact_status(&e)));
+                }
+            }
+
+            match fib_table_checks(&connection, read_budget).await {
+                Ok(checks) => {
+                    for check in checks {
+                        reporter.record(check.name, check.status, check.detail)?;
+                    }
+                }
+                Err(error) => {
+                    let check = collection_check(
+                        "fib",
+                        "ListFibTables or ListFibRoutes",
+                        false,
+                        "whether traffic uses the FIB tables, and BGP routes missing from Linux",
+                        &error,
+                    );
+                    reporter.record(check.name, check.status, check.detail)?;
                 }
             }
 
@@ -14297,6 +14420,94 @@ paths = ["x"]
         assert!(detail.contains("CAP_NET_ADMIN"));
     }
 
+    #[tokio::test]
+    async fn installed_routes_that_carry_no_traffic_are_a_warning() {
+        use rustbgpd_api::proto as api;
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        *server.state.fib_table_response.lock().await = Some(api::ListFibTablesResponse {
+            tables: vec![api::FibTableConfig {
+                name: "edge".into(),
+                table_id: 1000,
+                families: vec!["ipv4_unicast".into()],
+                ..Default::default()
+            }],
+            runtime_available: true,
+            lookups: vec![api::FibTableLookup {
+                table_id: 1000,
+                ipv4: api::FibLookupRule::None.into(),
+                ipv6: api::FibLookupRule::None.into(),
+            }],
+        });
+        let (code, manifest) =
+            run_doctor(&server.addr, &dir.path().join("bundle.tar.gz"), None).await;
+        assert_eq!(code, 0);
+        let check = manifest_check(&manifest, "fib.table.edge.ipv4.lookup_rule");
+        assert_eq!(check["status"], "warn");
+        assert!(check["detail"].as_str().unwrap().contains("for IPv4"));
+    }
+
+    /// The states are the ones the daemon publishes with these reasons.
+    #[tokio::test]
+    async fn every_listed_reason_is_found_whatever_its_state() {
+        use rustbgpd_api::proto as api;
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        let row = |reason: &str, state: api::FibRouteState| api::FibRouteStatus {
+            reason: reason.into(),
+            state: state.into(),
+            ..Default::default()
+        };
+        *server.state.fib_routes.lock().await = vec![
+            row("foreign_route_exists", api::FibRouteState::Rejected),
+            row("next_hop_unresolved", api::FibRouteState::Unresolved),
+            row("owned", api::FibRouteState::Installed),
+        ];
+        let (_, manifest) = run_doctor(&server.addr, &dir.path().join("bundle.tar.gz"), None).await;
+        for reason in ["foreign_route_exists", "next_hop_unresolved"] {
+            let check = manifest_check(&manifest, &format!("fib.{reason}"));
+            assert_eq!(check["status"], "warn");
+            let detail = check["detail"].as_str().unwrap();
+            assert!(detail.starts_with("1 BGP route(s)"), "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn kernel_tables_that_cannot_work_fail_without_any_route() {
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        *server.state.fib_tables_error.lock().await = "no CAP_NET_ADMIN".into();
+        let (code, manifest) =
+            run_doctor(&server.addr, &dir.path().join("bundle.tar.gz"), None).await;
+        assert_eq!(code, 2);
+        assert_eq!(manifest_check(&manifest, "fib.startup")["status"], "fail");
+        assert_eq!(manifest_check(&manifest, "daemon.healthy")["status"], "ok");
+    }
+
+    #[test]
+    fn a_rejected_fib_route_names_the_way_out() {
+        let (reason, meaning) = FIB_REJECTIONS[0];
+        let mut rows = ListFibRoutesResponse {
+            routes: vec![crate::proto::FibRouteStatus {
+                table_name: "edge".into(),
+                table_id: 1000,
+                prefix: "192.0.2.0".into(),
+                prefix_length: 24,
+                sampling_suppressed_rows: 5,
+                ..Default::default()
+            }],
+            total_count: 128,
+            ..Default::default()
+        };
+        let check = fib_rejected_check(reason, meaning, &rows).unwrap();
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check.detail.starts_with("more than 128"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("Raise max_routes"));
+        rows.routes.clear();
+        assert!(fib_rejected_check(reason, meaning, &rows).is_none());
+    }
+
     /// Extract a produced tar.gz into (root-relative path -> contents).
     fn extract_bundle(path: &Path) -> Vec<(String, String)> {
         let file = fs::File::open(path).unwrap();
@@ -14625,6 +14836,7 @@ paths = ["x"]
             active_peers: 3,
             total_routes: 9,
             daemon_version: String::new(),
+            fib_tables_error: String::new(),
         };
         let miss = tonic::Status::unavailable("RIB manager probe timed out (200ms deadline)");
         let internal = tonic::Status::internal("peer manager unavailable");

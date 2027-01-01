@@ -254,6 +254,11 @@ impl proto::control_service_server::ControlService for ControlService {
             active_peers: u32::try_from(snapshot.active_peers).unwrap_or(u32::MAX),
             total_routes: u32::try_from(snapshot.total_routes).unwrap_or(u32::MAX),
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            fib_tables_error: self
+                .gate
+                .as_ref()
+                .and_then(DaemonGate::fib_tables_error)
+                .unwrap_or_default(),
         }))
     }
 
@@ -931,6 +936,8 @@ mod tests {
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let metrics = BgpMetrics::new();
+        let gate = DaemonGate::new();
+        gate.set_fib_tables_error(Some("no CAP_NET_ADMIN".to_string()));
         let svc = ControlService::new(
             AuthTier::OperatorOnly,
             tokio::time::Instant::now(),
@@ -939,7 +946,8 @@ mod tests {
             rib_tx,
             shutdown_tx,
             None,
-        );
+        )
+        .with_gate(gate);
 
         // The peer manager counts Established sessions itself; GetHealth
         // reports that count and never lists peers.
@@ -965,7 +973,9 @@ mod tests {
             .unwrap()
             .into_inner();
 
+        // A kernel table that cannot work is named and is no BGP fault.
         assert!(resp.healthy);
+        assert_eq!(resp.fib_tables_error, "no CAP_NET_ADMIN");
         assert_eq!(resp.active_peers, 1, "active_peers from the peer manager");
         assert_eq!(resp.total_routes, 42, "total_routes from Loc-RIB");
     }

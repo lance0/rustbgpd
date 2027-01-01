@@ -6,6 +6,8 @@
 //! hot-apply through the FIB reconciler and persist to the TOML config, and
 //! require the reconciler to be running (at least one table present at startup).
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use crate::commands::effective_fib_table_protocol;
@@ -13,8 +15,8 @@ use crate::connection::{Connection, SETTLED_MUTATION_RPC_TIMEOUT, mutation_rpc, 
 use crate::error::CliError;
 use crate::output::{self, outln};
 use crate::proto::{
-    DeleteFibTableRequest, FibTableConfig, ListFibTablesRequest, ListFibTablesResponse,
-    SetFibTableRequest,
+    DeleteFibTableRequest, FibLookupRule, FibTableConfig, ListFibTablesRequest,
+    ListFibTablesResponse, SetFibTableRequest,
 };
 
 /// Route protocol reserved for `SRv6`; a general FIB table may not use it.
@@ -58,6 +60,8 @@ struct JsonFibTable {
     maximum_paths_ebgp: Option<u32>,
     maximum_paths_ibgp: Option<u32>,
     policy: Option<String>,
+    /// Per family of the table: does an `ip rule` look it up?
+    lookup_rule: BTreeMap<&'static str, &'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,8 +70,79 @@ struct JsonFibTableList {
     tables: Vec<JsonFibTable>,
 }
 
-impl From<&FibTableConfig> for JsonFibTable {
-    fn from(t: &FibTableConfig) -> Self {
+const FAMILIES: [(&str, &str, &str); 2] = [
+    ("ipv4_unicast", "IPv4", "-4"),
+    ("ipv6_unicast", "IPv6", "-6"),
+];
+
+/// The lookup-rule answer for each family of `table`.
+fn lookup_rules(
+    resp: &ListFibTablesResponse,
+    table: &FibTableConfig,
+) -> impl Iterator<Item = ((&'static str, &'static str, &'static str), FibLookupRule)> {
+    let lookup = resp
+        .lookups
+        .iter()
+        .find(|lookup| lookup.table_id == table.table_id);
+    let answers = lookup.map_or([FibLookupRule::Unspecified; 2], |lookup| {
+        [lookup.ipv4(), lookup.ipv6()]
+    });
+    FAMILIES.into_iter().zip(answers).filter(|((name, ..), _)| {
+        table.families.is_empty() || table.families.iter().any(|family| family == name)
+    })
+}
+
+/// Tables whose routes carry no traffic, and tables whose rules the daemon
+/// could not read. An older daemon reports neither.
+pub(crate) fn lookup_notes(resp: &ListFibTablesResponse) -> Vec<LookupNote<'_>> {
+    if resp.lookups.is_empty() {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    for table in &resp.tables {
+        for ((_, family, flag), rule) in lookup_rules(resp, table) {
+            let id = table.table_id;
+            let name = &table.name;
+            let text = match rule {
+                FibLookupRule::Present => continue,
+                FibLookupRule::None => format!(
+                    "no ip rule looks up table {id} ({name}) for {family}, so traffic does not \
+                     use its routes. Add one: ip {flag} rule add priority 1000 lookup {id}"
+                ),
+                FibLookupRule::Unspecified => format!(
+                    "unknown whether an ip rule looks up table {id} ({name}) for {family}: the \
+                     daemon could not read the rules. Check: ip {flag} rule show"
+                ),
+            };
+            notes.push(LookupNote {
+                table: name,
+                family: if flag == "-4" { "ipv4" } else { "ipv6" },
+                unused: rule == FibLookupRule::None,
+                text,
+            });
+        }
+    }
+    notes
+}
+
+pub(crate) struct LookupNote<'a> {
+    pub(crate) table: &'a str,
+    /// As in metric labels: `ipv4` or `ipv6`.
+    pub(crate) family: &'static str,
+    /// `false`: not known.
+    pub(crate) unused: bool,
+    pub(crate) text: String,
+}
+
+impl std::fmt::Display for LookupNote<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = if self.unused { "Warning" } else { "Note" };
+        write!(f, "{label}: {}", self.text)
+    }
+}
+
+impl JsonFibTable {
+    fn new(resp: &ListFibTablesResponse, t: &FibTableConfig) -> Self {
         Self {
             name: t.name.clone(),
             table_id: t.table_id,
@@ -81,6 +156,16 @@ impl From<&FibTableConfig> for JsonFibTable {
             maximum_paths_ebgp: t.maximum_paths_ebgp,
             maximum_paths_ibgp: t.maximum_paths_ibgp,
             policy: t.policy.clone(),
+            lookup_rule: lookup_rules(resp, t)
+                .map(|((name, ..), rule)| {
+                    let rule = match rule {
+                        FibLookupRule::Present => "present",
+                        FibLookupRule::None => "none",
+                        FibLookupRule::Unspecified => "unknown",
+                    };
+                    (name, rule)
+                })
+                .collect(),
         }
     }
 }
@@ -131,13 +216,20 @@ fn render(resp: &ListFibTablesResponse, json: bool) -> Result<(), CliError> {
             policy
         )?;
     }
+    for note in lookup_notes(resp) {
+        outln!("{note}")?;
+    }
     Ok(())
 }
 
 fn json_fib_tables(resp: &crate::proto::ListFibTablesResponse) -> JsonFibTableList {
     JsonFibTableList {
         runtime_available: resp.runtime_available,
-        tables: resp.tables.iter().map(JsonFibTable::from).collect(),
+        tables: resp
+            .tables
+            .iter()
+            .map(|table| JsonFibTable::new(resp, table))
+            .collect(),
     }
 }
 
@@ -228,6 +320,11 @@ pub async fn set(
             "FIB table {name} applied ({} table(s) now active)",
             resp.tables.len()
         )?;
+        for note in lookup_notes(&resp) {
+            if note.table == name {
+                outln!("{note}")?;
+            }
+        }
     }
     Ok(())
 }
@@ -259,6 +356,7 @@ pub async fn delete(connection: Connection, name: &str, json: bool) -> Result<()
 mod tests {
     use super::*;
     use crate::connection::connect;
+    use crate::proto::FibTableLookup;
     use crate::test_support::spawn_mock_server;
 
     #[test]
@@ -280,6 +378,7 @@ mod tests {
         let mut response = ListFibTablesResponse {
             runtime_available: false,
             tables: vec![table],
+            lookups: vec![],
         };
         assert_eq!(
             serde_json::to_value(json_fib_tables(&response)).unwrap(),
@@ -287,7 +386,8 @@ mod tests {
                 "runtime_available": false, "tables": [{"name":"edge", "table_id":1000, "metric":200, "protocol":201,
                     "families":["ipv6_unicast","ipv4_unicast"], "allowed_peer_groups":["customers"],
                     "allowed_neighbors":["fe80::1%eth0"], "max_routes":u32::MAX, "maximum_paths":8,
-                    "maximum_paths_ebgp":4, "maximum_paths_ibgp":2, "policy":"kernel-only"}]
+                    "maximum_paths_ebgp":4, "maximum_paths_ibgp":2, "policy":"kernel-only",
+                    "lookup_rule":{"ipv4_unicast":"unknown", "ipv6_unicast":"unknown"}}]
             })
         );
         response.tables[0] = FibTableConfig::default();
@@ -296,13 +396,62 @@ mod tests {
             serde_json::json!({
                 "runtime_available":false, "tables":[{"name":"", "table_id":0, "metric":0, "protocol":186,
                     "families":[], "allowed_peer_groups":[], "allowed_neighbors":[], "max_routes":null,
-                    "maximum_paths":null, "maximum_paths_ebgp":null, "maximum_paths_ibgp":null, "policy":null}]
+                    "maximum_paths":null, "maximum_paths_ebgp":null, "maximum_paths_ibgp":null, "policy":null,
+                    "lookup_rule":{"ipv4_unicast":"unknown", "ipv6_unicast":"unknown"}}]
             })
         );
         response.tables.clear();
         assert_eq!(
             serde_json::to_value(json_fib_tables(&response)).unwrap(),
             serde_json::json!({"runtime_available":false, "tables":[]})
+        );
+    }
+
+    #[test]
+    fn a_table_without_a_rule_is_named_per_family() {
+        let table = |name: &str, table_id, families: &[&str]| FibTableConfig {
+            name: name.into(),
+            table_id,
+            families: families.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        };
+        let lookup = |table_id, ipv4: FibLookupRule, ipv6: FibLookupRule| FibTableLookup {
+            table_id,
+            ipv4: ipv4.into(),
+            ipv6: ipv6.into(),
+        };
+        let mut resp = ListFibTablesResponse {
+            runtime_available: true,
+            tables: vec![
+                table("edge", 1000, &[]),
+                table("four", 1001, &["ipv4_unicast"]),
+            ],
+            lookups: vec![
+                lookup(1000, FibLookupRule::Present, FibLookupRule::None),
+                // IPv6 isn't a family of this table.
+                lookup(1001, FibLookupRule::Unspecified, FibLookupRule::None),
+            ],
+        };
+        let notes: Vec<_> = lookup_notes(&resp)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].starts_with("Warning: no ip rule looks up table 1000 (edge) for IPv6"));
+        assert!(notes[0].ends_with("ip -6 rule add priority 1000 lookup 1000"));
+        assert!(
+            notes[1].starts_with("Note: unknown whether"),
+            "{}",
+            notes[1]
+        );
+        assert_eq!(
+            serde_json::to_value(json_fib_tables(&resp)).unwrap()["tables"][0]["lookup_rule"],
+            serde_json::json!({"ipv4_unicast": "present", "ipv6_unicast": "none"})
+        );
+        resp.lookups.clear();
+        assert!(
+            lookup_notes(&resp).is_empty(),
+            "an older daemon says nothing"
         );
     }
 
@@ -428,6 +577,7 @@ mod tests {
                     ..Default::default()
                 }],
                 runtime_available: true,
+                lookups: vec![],
             });
         let error = set(
             connect(&server.addr, None).await.unwrap(),
@@ -494,6 +644,7 @@ mod tests {
                     ..Default::default()
                 }],
                 runtime_available: true,
+                lookups: vec![],
             });
         let error = set(
             connect(&server.addr, None).await.unwrap(),

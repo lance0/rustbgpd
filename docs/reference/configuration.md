@@ -7484,18 +7484,8 @@ By default, networkd tracks routes it did not configure and can delete
 them on restart, interface reconfiguration or reload of a changed file.
 This includes `install_blackhole_discard` routes. Traffic can be lost
 before rustbgpd reinstalls them. Check whether other services need this
-behavior. To stop networkd managing foreign routes, set:
-
-```ini
-# /etc/systemd/networkd.conf.d/rustbgpd.conf
-[Network]
-ManageForeignRoutes=no
-ManageForeignRoutingPolicyRules=no
-```
-
-Run `systemctl restart systemd-networkd` while rustbgpd has no routes
-installed. The default also applies to routes from
-`install_blackhole_discard`. See
+behavior. To stop it, use the first file in
+[Forward traffic through a table](#forward-traffic-through-a-table). See
 [host sizing with full feeds](../how-to/size-a-host.md#small-routers-with-full-internet-feeds).
 
 `ip link set DEV down` makes Linux remove the routes through that interface,
@@ -7503,6 +7493,11 @@ also with `ManageForeignRoutes=no`. rustbgpd installs them again when the
 interface returns.
 
 ### Forward traffic through a table
+
+Writing routes needs `CAP_NET_ADMIN`, which the packaged service does not have
+by default. [Install its drop-in](../how-to/deployment.md#kernel-dataplane-opt-in-privilege-drop-in)
+first. Without it BGP works and `/readyz` is ready, but no route reaches Linux;
+the daemon logs an error at startup and `rbgp doctor` fails.
 
 `[[fib_tables]]` routes never go to the Linux `main` table (`254`). Linux
 forwards with them only after you add a routing policy rule for each address
@@ -7513,15 +7508,37 @@ sudo ip -4 rule add priority 1000 lookup 1000
 sudo ip -6 rule add priority 1000 lookup 1000
 ```
 
+Until then `rbgp rib fib` shows the routes as `installed`, but no traffic uses
+them. `rbgp rib fib`, `rbgp fib-table list` and `rbgp doctor` warn about a table
+that no rule looks up, for each address family. They don't check which traffic
+a rule selects, or whether an earlier rule takes it. `ip route get ADDRESS`
+shows the route Linux really uses.
+
 These rules are gone after a reboot, and `systemd-networkd` can remove them
-when it restarts. On hosts that run it, put them in a `.network` file instead.
-Without `Family=both` it adds only the IPv4 rule:
+when it restarts. On hosts that run it, use these two files instead. The first
+stops networkd from managing the routes and rules of other programs. The second
+adds the rules; put its section in the `.network` file of an interface that is
+always up. Without `Family=both` networkd adds only the IPv4 rule:
 
 ```ini
+# /etc/systemd/networkd.conf.d/rustbgpd.conf
+[Network]
+ManageForeignRoutes=no
+ManageForeignRoutingPolicyRules=no
+
+# /etc/systemd/network/NAME.network, in addition to what it has
 [RoutingPolicyRule]
 Family=both
 Priority=1000
 Table=1000
+```
+
+The first file needs a restart of networkd, while rustbgpd has no routes
+installed. For a later change to the `.network` file, a reload is enough:
+
+```sh
+sudo systemctl restart systemd-networkd
+sudo networkctl reload
 ```
 
 **With `install_blackhole_discard`, let Linux check `main` first.** The discard
@@ -7890,6 +7907,10 @@ $ rbgp fib-table set edge --table-id 1000 --metric 200 --protocol 201 \
 $ rbgp fib-table list
 $ rbgp fib-table delete edge
 ```
+
+`rbgp fib-table list` and `ListFibTables` also say whether an `ip rule` looks up
+each table, for IPv4 and IPv6 (`lookup_rule` in the JSON output: `present`, `none`
+or `unknown`). A table of a VRF device counts as `present`.
 
 ---
 

@@ -238,6 +238,8 @@ fn json_health(resp: &crate::proto::HealthResponse) -> JsonHealth {
         active_peers: resp.active_peers,
         total_routes: resp.total_routes,
         daemon_version: (!resp.daemon_version.is_empty()).then(|| resp.daemon_version.clone()),
+        fib_tables_error: (!resp.fib_tables_error.is_empty())
+            .then(|| resp.fib_tables_error.clone()),
     }
 }
 
@@ -282,6 +284,9 @@ pub async fn health(connection: Connection, json: bool, liveness: bool) -> Resul
         // after a package upgrade without a restart.
         if !resp.daemon_version.is_empty() {
             outln!("Version:           {}", resp.daemon_version)?;
+        }
+        if !resp.fib_tables_error.is_empty() {
+            outln!("Kernel tables:     not working: {}", resp.fib_tables_error)?;
         }
     }
     Ok(())
@@ -496,12 +501,13 @@ mod tests {
             active_peers: 17,
             total_routes: 19,
             daemon_version: "test-version".into(),
+            fib_tables_error: "no CAP_NET_ADMIN".into(),
         };
         assert_eq!(
             serde_json::to_value(json_health(&state)).unwrap(),
             serde_json::json!({
                 "healthy": false, "uptime_seconds": u64::MAX, "active_peers": 17, "total_routes": 19,
-                "daemon_version": "test-version"
+                "daemon_version": "test-version", "fib_tables_error": "no CAP_NET_ADMIN"
             })
         );
     }

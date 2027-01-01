@@ -4855,7 +4855,7 @@ With none, [recovery](configuration.md#shutdown-and-table-retirement) can still 
 | `bgp_fib_routes_rejected_total{reason="peer_not_allowed"}` | Desired route suppressed by a `[[fib_tables]]` peer / peer-group allow-list |
 | `bgp_fib_routes_rejected_total{reason="policy_denied"}` | Best routes the table policy rejected, including examples omitted from status |
 | `bgp_fib_routes_rejected_total{reason="route_limit_exceeded"}` | The table had no slot for a route. Check the [limit and restart rules](configuration.md#fib-route-limits) and [sampling](#view-general-fib-route-status) |
-| `bgp_fib_kernel_failures_total{action="setup"}` | Runtime could not open the Linux FIB programming surface at startup |
+| `bgp_fib_kernel_failures_total{action="setup"}` | At startup, the runtime could not open the Linux FIB programming surface, or the daemon had no `CAP_NET_ADMIN` |
 | `bgp_fib_kernel_failures_total{action="dump"}` | Runtime could not dump configured route tables during a reconcile pass |
 | `bgp_fib_kernel_failures_total{action="install"}` | An add failed or its outcome is unknown; classified unresolved next hops are counted separately |
 | `bgp_fib_kernel_failures_total{action="replace"}` | A replacement failed or its outcome is unknown; classified unresolved next hops are counted separately |
@@ -4885,6 +4885,20 @@ consecutive planning failures. A prefix withdrawn from the RIB may still be in
 the kernel. Compare `rbgp rib fib --json` with `ip route show table TABLE`;
 clearing the alert does not prove that a particular route was removed.
 `/dp-readyz` can stay ready because the worker is still making attempts.
+
+`BgpFibKernelFailures` fires while Linux refuses route changes, also when the
+daemon has no `CAP_NET_ADMIN` and no route yet. `BgpFibRoutesRejected` fires
+while BGP routes are missing from Linux because another program has the prefix
+or the table is at its limit. Both need 6 minutes, so a failure that the next
+pass repairs does not fire them. `/readyz` and `healthy` in `rbgp health` describe
+BGP only: both stay green in these cases. `rbgp health` adds a `Kernel tables`
+line if the daemon found at startup that no route can be installed. The line
+goes when you remove all `[[fib_tables]]`; the alert for this case stays until
+a restart, because it reads a counter.
+
+When another program changes a row of rustbgpd, the daemon logs one warning,
+`another program changed a BGP route in Linux`, with both next hops, and
+leaves the changed row in place. It notices the change within 30 seconds.
 
 Correlate `actor` and bounded `reason` with the structured warning; its `stage`
 field is diagnostic context, not a metric label. General-FIB shutdown
@@ -5577,6 +5591,20 @@ the daemon started, including failures that have since cleared. Check
 `rbgp rib fib`, the kernel table and the daemon logs. For `EPERM` on a
 systemd host that programs routes, follow the
 [dataplane drop-in instructions](../how-to/deployment.md#kernel-dataplane-opt-in-privilege-drop-in).
+
+`fib.startup` is red if the daemon found at startup that it cannot install any
+route in `[[fib_tables]]`, usually because `CAP_NET_ADMIN` is missing. It does
+not need a route to find this.
+
+`fib.table.<name>.<family>.lookup_rule` is yellow if no `ip rule` looks up a
+table in `[[fib_tables]]`: its routes are installed, but
+[traffic does not use them](configuration.md#forward-traffic-through-a-table).
+If the daemon cannot read the rules, the check says so and stays green.
+
+`fib.<reason>` is yellow while BGP routes are missing from Linux for a reason
+that lasts until you act, for example `fib.route_limit_exceeded` or
+`fib.foreign_route_exists`. It names the first such route. Routes that
+an allow-list leaves out are not reported.
 
 `peer.<addr>.rfc8212_policy` is the ADR-0112 check. It is green for
 `not_required` — the compatibility default, so it never turns an existing

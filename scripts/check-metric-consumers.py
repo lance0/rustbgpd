@@ -120,6 +120,7 @@ SENTINEL_FAMILIES = frozenset(
 )
 REASON_LABELS = "crates/telemetry/src/reason_labels.rs"
 BLACKHOLE = "src/blackhole.rs"
+FIB_RUNTIME = "src/fib_runtime.rs"
 BLACKHOLE_LIMITS = "src/blackhole/limits.rs"
 POLICY_EVAL = "crates/policy/src/eval.rs"
 RIB_DISTRIBUTION = "crates/rib/src/manager/distribution/mod.rs"
@@ -239,6 +240,19 @@ CLOSED_LABEL_SOURCES = (
             ),
             ("fn", BLACKHOLE_LIMITS, None, "admit"),
         ),
+    ),
+    (
+        ("bgp_fib_kernel_failures_total",),
+        "action",
+        (
+            ("call", "record_fib_kernel_failure", 0),
+            ("fn", FIB_RUNTIME, None, "op_action"),
+        ),
+    ),
+    (
+        ("bgp_fib_routes_rejected_total",),
+        "reason",
+        (("fn", FIB_RUNTIME, None, "drop_reason"),),
     ),
     (
         ("bgp_rib_prefixes", "bgp_rib_adj_out_prefixes", "bgp_rib_loc_prefixes"),

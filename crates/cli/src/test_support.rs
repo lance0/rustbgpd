@@ -332,7 +332,10 @@ pub(crate) struct MockState {
     pub(crate) pre_policy_requests: Mutex<Vec<server_proto::ListPrePolicyRoutesRequest>>,
     pub(crate) pre_policy_pages: Mutex<Vec<server_proto::ListPrePolicyRoutesResponse>>,
     pub(crate) list_rejected_routes_evictions: Mutex<std::collections::VecDeque<Option<u64>>>,
+    pub(crate) fib_tables_error: Mutex<String>,
     pub(crate) last_list_fib: Mutex<Option<server_proto::ListFibRoutesRequest>>,
+    /// Rows `ListFibRoutes` filters by state and reason, as the daemon does.
+    pub(crate) fib_routes: Mutex<Vec<server_proto::FibRouteStatus>>,
     // Every ListBgpLsRibRoutes request, in order; canned pages are served by
     // request index, and an empty list serves one sample row.
     pub(crate) bgpls_page_requests: Mutex<Vec<server_proto::ListBgpLsRibRoutesRequest>>,
@@ -1372,6 +1375,7 @@ impl rustbgpd_api::proto::control_service_server::ControlService for MockControl
                 .await
                 .clone()
                 .unwrap_or_else(|| "0.0.0-mock".to_string()),
+            fib_tables_error: self.state.fib_tables_error.lock().await.clone(),
         }))
     }
 
@@ -2786,7 +2790,12 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         let request = request.into_inner();
         *self.state.last_list_fib.lock().await = Some(request.clone());
         let routes = if request.peer_address.is_empty() {
-            Vec::new()
+            let mut rows = self.state.fib_routes.lock().await.clone();
+            rows.retain(|row| {
+                (request.state == 0 || request.state == row.state)
+                    && (request.reason.is_empty() || request.reason == row.reason)
+            });
+            rows
         } else {
             vec![server_proto::FibRouteStatus {
                 peer_address: canonical_ip_or_original(&request.peer_address),
@@ -3155,6 +3164,7 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         Ok(Response::new(server_proto::ListFibTablesResponse {
             tables: vec![table],
             runtime_available: true,
+            lookups: vec![],
         }))
     }
 
@@ -3169,6 +3179,7 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         Ok(Response::new(server_proto::ListFibTablesResponse {
             tables: vec![],
             runtime_available: true,
+            lookups: vec![],
         }))
     }
 
@@ -3182,6 +3193,7 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         Ok(Response::new(server_proto::ListFibTablesResponse {
             tables: vec![mock_fib_table()],
             runtime_available: true,
+            lookups: vec![],
         }))
     }
 }
