@@ -3084,7 +3084,7 @@ message BfdSession {
   // "administratively_down", "reverse_concatenated_path_down", or "reserved"
   // for an unassigned RFC 5880 diagnostic code.
   string diagnostic = 3;
-  // RFC 5882 strict mode: BGP is withheld from Established until BFD is Up.
+  // RFC 5882 strict mode: BGP waits for BFD Up or remote AdminDown.
   bool strict = 4;
   // Whether the peer's most recently received BFD control packet signaled
   // AdminDown. This is distinct from the local `state`, which remains DOWN

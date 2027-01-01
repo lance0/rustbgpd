@@ -475,18 +475,15 @@ impl BfdRuntimeConfig {
             .collect();
         let mut sessions = Vec::new();
         for neighbor in &config.neighbors {
-            let Some(bfd) = resolve_bfd(
-                neighbor.bfd.as_ref(),
-                neighbor.peer_group.as_deref(),
-                config,
-            ) else {
+            let group = neighbor
+                .peer_group
+                .as_ref()
+                .and_then(|name| config.peer_groups.get(name));
+            let Some(bfd) = resolve_bfd(neighbor, group) else {
                 continue;
             };
-            // A `bfd = { enabled = false }` block (often a neighbor overriding
-            // an inherited peer-group block) runs no session.
-            if !bfd.enabled {
-                continue;
-            }
+            // Reload uses the live administrative overlay, not the file default.
+            let admin_down = startup && neighbor.effective_admin_down(group);
             let peer = neighbor.address.parse::<IpAddr>().map_err(|error| {
                 BfdRuntimeConfigError(format!(
                     "neighbor {:?}: failed to derive configured BFD session address: {error}",
@@ -564,7 +561,7 @@ impl BfdRuntimeConfig {
                 strict: bfd.strict,
                 // A placeholder scope waits for the interface without
                 // running a session; the link monitor fills it in.
-                enabled: scope_id != Some(WAITING_INTERFACE_SCOPE),
+                enabled: scope_id != Some(WAITING_INTERFACE_SCOPE) && !admin_down,
                 multihop: bfd.multihop,
                 source,
             });
@@ -584,12 +581,11 @@ pub(crate) fn bound_session_params(
     address: std::net::Ipv6Addr,
     ifindex: u32,
 ) -> Result<Option<BfdSessionParams>, BfdRuntimeConfigError> {
-    let Some(bfd) = resolve_bfd(
-        neighbor.bfd.as_ref(),
-        neighbor.peer_group.as_deref(),
-        config,
-    )
-    .filter(|bfd| bfd.enabled) else {
+    let group = neighbor
+        .peer_group
+        .as_ref()
+        .and_then(|name| config.peer_groups.get(name));
+    let Some(bfd) = resolve_bfd(neighbor, group) else {
         return Ok(None);
     };
     let profile = config
@@ -738,14 +734,14 @@ impl BfdSessionParams {
 
 /// A neighbor's effective BFD config: its own, else its peer-group's.
 fn resolve_bfd<'a>(
-    neighbor_bfd: Option<&'a BfdConfig>,
-    peer_group: Option<&str>,
-    config: &'a Config,
+    neighbor: &'a crate::config::Neighbor,
+    group: Option<&'a crate::config::PeerGroupConfig>,
 ) -> Option<&'a BfdConfig> {
-    if let Some(bfd) = neighbor_bfd {
-        return Some(bfd);
-    }
-    config.peer_groups.get(peer_group?)?.bfd.as_ref()
+    neighbor
+        .bfd
+        .as_ref()
+        .or_else(|| group?.bfd.as_ref())
+        .filter(|bfd| bfd.enabled)
 }
 
 /// Operator-visible state for one BFD session.
@@ -792,6 +788,8 @@ pub struct BfdRuntimeEvent {
 
 #[cfg(all(test, target_os = "linux"))]
 pub use linux::spawn_prepared;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use linux::unit::binding_replies;
 #[cfg(target_os = "linux")]
 // These are crate-internal daemon wiring types; their names are not all
 // referenced directly in this binary crate.
@@ -2541,7 +2539,7 @@ mod linux {
     }
 
     #[cfg(test)]
-    mod unit {
+    pub(super) mod unit {
         use super::{
             BFD_SRC_PORT_MIN, Deadline, DeadlineKind, FamilySockets, enable_recv_ttl, kind_key,
             prepare_runtime_sockets, rx_socket_with, scoped_demux_target, tx_socket,
@@ -2851,6 +2849,39 @@ mod linux {
                 SessionState::Up,
                 "peer packet must bring the session Up"
             );
+        }
+
+        /// Deliver a scoped Down to the actor using exactly the membership
+        /// published by the manager. Redirect only the destination to loopback.
+        pub(crate) async fn binding_replies(
+            mut params: super::BfdSessionParams,
+        ) -> Vec<ControlPacket> {
+            use super::*;
+            let metrics = BgpMetrics::new();
+            let (status, _rx) = watch::channel(Vec::new());
+            let (_links, rx) = watch::channel(scope_snapshot_at(
+                &params.peer_interface,
+                params.scope_id.unwrap(),
+            ));
+            let receiver = std::net::UdpSocket::bind("[::1]:0").unwrap();
+            receiver.set_nonblocking(true).unwrap();
+            params.destination = receiver.local_addr().unwrap();
+            let mut packet = peer_packet(params.peer, 0, SessionState::Down, 300_000, 3);
+            packet.ifindex = params.scope_id;
+            let mut actor = socketless_actor(Vec::new(), &metrics, &status);
+            actor.links = LinkStateFeed::new(rx, true);
+            let sender = loopback_family_sockets(true).unwrap().tx;
+            sender.writable().await.unwrap();
+            actor.tx_v6 = Some(sender);
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![params],
+                },
+                &metrics,
+                &status,
+            );
+            actor.on_packet(packet, &metrics, &status);
+            recv_packets(&receiver)
         }
 
         fn scope_snapshot(name: &str) -> std::sync::Arc<rustbgpd_transport::LinkSnapshot> {
@@ -5508,6 +5539,77 @@ mod linux {
             );
         }
 
+        /// Queue both peers before the first reconcile. Observe all output,
+        /// including packets sent without a learned discriminator.
+        #[tokio::test(start_paused = true)]
+        async fn startup_admin_down_answers_no_queued_packet() {
+            use super::*;
+            let config = super::super::tests::config_with(
+                r#"
+[[bfd_profiles]]
+name = "p"
+[[neighbors]]
+address = "127.0.0.2"
+remote_asn = 65002
+bfd = { profile = "p" }
+[[neighbors]]
+address = "127.0.0.3"
+remote_asn = 65003
+admin_down = true
+bfd = { profile = "p" }
+"#,
+            );
+            let mut startup = BfdRuntimeConfig::from_config(&config).unwrap();
+            let sockets = loopback_family_sockets(false).unwrap();
+            enable_recv_ttl(sockets.rx.as_raw_fd(), false).unwrap();
+            let destination = sockets.rx.local_addr().unwrap();
+            let receiver = || {
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                socket.set_nonblocking(true).unwrap();
+                socket
+            };
+            let enabled = receiver();
+            let disabled = receiver();
+            let on: IpAddr = "127.0.0.2".parse().unwrap();
+            for session in &mut startup.sessions {
+                let (sink, disc) = if session.peer == on {
+                    (&enabled, 101)
+                } else {
+                    (&disabled, 102)
+                };
+                session.destination = sink.local_addr().unwrap();
+                let sender = (BFD_SRC_PORT_MIN..=BFD_SRC_PORT_MAX)
+                    .find_map(|port| std::net::UdpSocket::bind((session.peer, port)).ok())
+                    .expect("loopback source socket");
+                sender.set_ttl(255).unwrap();
+                sender
+                    .send_to(&control_packet(disc).encode(), destination)
+                    .unwrap();
+            }
+            let metrics = BgpMetrics::new();
+            let (status, _rx) = watch::channel(Vec::new());
+            let mut actor = socketless_actor(Vec::new(), &metrics, &status);
+            sockets.tx.writable().await.unwrap();
+            actor.tx_v4 = Some(sockets.tx);
+            actor.reconcile(&startup, &metrics, &status);
+            let (packets, drained) = drain_socket(sockets.rx.as_raw_fd(), 8, false);
+            assert!(drained);
+            assert_eq!(
+                packets.len(),
+                2,
+                "both Down packets passed the receive gates"
+            );
+            for packet in packets {
+                actor.on_packet(packet, &metrics, &status);
+            }
+            assert!(
+                recv_packets(&enabled)
+                    .iter()
+                    .any(|p| p.state == SessionState::Init && p.your_discriminator == 101)
+            );
+            assert_eq!(recv_packets(&disabled), vec![]);
+        }
+
         fn control_packet(my_discriminator: u32) -> ControlPacket {
             ControlPacket {
                 diagnostic: Diagnostic::None,
@@ -5839,7 +5941,7 @@ mod tests {
     use super::BfdRuntimeConfig;
     use crate::config::Config;
 
-    fn config_with(extra: &str) -> Config {
+    pub(super) fn config_with(extra: &str) -> Config {
         let toml = format!(
             r#"
 [global]

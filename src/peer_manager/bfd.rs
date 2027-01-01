@@ -143,7 +143,7 @@ impl PeerManager {
         mut self,
         desired_tx: watch::Sender<BfdRuntimeConfig>,
         state_change_rx: BfdStateChangeReceiver,
-        configured: HashMap<IpAddr, BfdSessionParams>,
+        mut configured: HashMap<IpAddr, BfdSessionParams>,
     ) -> Self {
         // Startup opened the families of the dynamic ranges that run BFD too.
         let probes = crate::bfd_runtime::dynamic_range_socket_probes(&self.current_config)
@@ -162,6 +162,14 @@ impl PeerManager {
             .map(|params| params.revision)
             .max()
             .map_or(1, |rev| rev.saturating_add(1));
+        // Startup params carry the resolved administrative state of each
+        // configured neighbor. Seed the live admin overlay from it so the
+        // manager's first publication does not start an administratively
+        // down neighbor's BFD session before registration.
+        let mut disabled = HashSet::new();
+        for params in configured.values_mut() {
+            seed_bfd_admin_state(params, &mut disabled);
+        }
         self.bfd_coupling = Some(BfdCoupling {
             reload_tx: None,
             opened,
@@ -183,7 +191,7 @@ impl PeerManager {
             desired_tx,
             state_change_rx: Some(state_change_rx),
             configured,
-            disabled: HashSet::new(),
+            disabled,
             held_down: HashMap::new(),
             bound: HashSet::new(),
             pending_bound: None,
@@ -1647,6 +1655,9 @@ impl PeerManager {
             .next_revision
             .checked_add(1)
             .ok_or("BFD session revision exhausted")?;
+        if let Some(binding) = configured.get_mut(&peer) {
+            seed_bfd_admin_state(binding, &mut coupling.disabled);
+        }
         coupling.bound = bound;
         coupling.pending_bound = None;
         coupling.prior_held.clone_from(&coupling.held_down);
@@ -1950,6 +1961,19 @@ impl PeerManager {
         } else {
             info!(%peer, diagnostic = ?change.diagnostic,
                 "BFD down — tearing down BGP session before the hold timer");
+        }
+    }
+}
+
+/// Before a peer exists, move its initial administrative state into the
+/// live overlay. Keep it out of session identity on subsequent reloads.
+fn seed_bfd_admin_state(params: &mut BfdSessionParams, disabled: &mut HashSet<IpAddr>) {
+    if !params.waits_for_interface() {
+        if params.enabled {
+            disabled.remove(&params.peer);
+        } else {
+            disabled.insert(params.peer);
+            params.enabled = true;
         }
     }
 }

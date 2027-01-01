@@ -4222,6 +4222,8 @@ struct DelayedBfdReply {
 /// The BFD runtime side of a [`Harness`]: every acknowledged membership the
 /// manager asks for, and the state the fake actor reports for each session.
 struct BfdSide {
+    #[cfg(target_os = "linux")]
+    desired: watch::Receiver<crate::bfd_runtime::BfdRuntimeConfig>,
     applied: mpsc::UnboundedReceiver<crate::bfd_runtime::BfdRuntimeConfig>,
     state: Arc<std::sync::Mutex<rustbgpd_bfd::SessionState>>,
     /// Apply the next membership change but leave its reply with the test.
@@ -4305,7 +4307,9 @@ fn attach_bfd(h: Harness, statics: &[IpAddr]) -> (Harness, BfdSide) {
     configured
         .entry("192.0.2.255".parse().unwrap())
         .or_insert_with(|| session_params("192.0.2.255".parse().unwrap(), None));
-    let (desired_tx, _desired_rx) = watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
+    let (desired_tx, desired) = watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
+    #[cfg(not(target_os = "linux"))]
+    drop(desired);
     let (_state_tx, state_rx) = crate::bfd_runtime::state_change_channel();
     let (reload_tx, mut reload_rx) = mpsc::channel::<crate::bfd_runtime::BfdReloadCommand>(1);
     let mut mgr = mgr
@@ -4374,12 +4378,78 @@ fn attach_bfd(h: Harness, statics: &[IpAddr]) -> (Harness, BfdSide) {
             retention_queries,
         },
         BfdSide {
+            #[cfg(target_os = "linux")]
+            desired,
             applied,
             state,
             unanswered,
             delayed,
         },
     )
+}
+
+/// The actor reconciles before acknowledging a bind. Checking only the watch
+/// after peer creation would miss a short-lived session at the new address.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn disabled_binding_never_answers_bfd_before_enable() {
+    for inherited in [true, false] {
+        let (mut h, mut bfd) = attach_bfd(
+            harness_with(
+                &["swp1"],
+                &[("swp1", 7, true)],
+                "peer_group = \"edge\"\n",
+                &format!(
+                    "[peer_groups.edge]\nadmin_down = {inherited}\nbfd = {{ profile = \"fast\", strict = true }}\n[[bfd_profiles]]\nname = \"fast\"\nmin_tx_interval = 250\nmin_rx_interval = 350\nmultiplier = 5\n"
+                ),
+                None,
+            ),
+            &[],
+        );
+        let host = if inherited {
+            2
+        } else {
+            h.bind("swp1", Some(endpoint(2, 7))).await;
+            assert!(bfd.next_applied().sessions[0].enabled);
+            h.mgr.disable_peer(swp1_key(2), None).await.unwrap();
+            3
+        };
+        h.bind("swp1", Some(endpoint(host, 7))).await;
+        if !inherited {
+            assert!(
+                bfd.next_applied().sessions.is_empty(),
+                "previous binding retired"
+            );
+        }
+        let first = bfd.next_applied().sessions.pop().unwrap();
+        assert_eq!(first.peer, IpAddr::V6(ll(host)));
+        assert!(
+            crate::bfd_runtime::binding_replies(first.clone())
+                .await
+                .is_empty(),
+            "disabled endpoint answered Down: inherited={inherited}"
+        );
+        assert!(!first.enabled);
+        h.mgr.enable_peer(swp1_key(host)).await.unwrap();
+        let enabled = bfd.desired.borrow().sessions[0].clone();
+        assert!(enabled.enabled && enabled.strict && enabled.revision > first.revision);
+        assert_eq!((enabled.peer, enabled.scope_id), (first.peer, Some(7)));
+        assert_eq!(
+            (
+                enabled.desired_min_tx_us,
+                enabled.required_min_rx_us,
+                enabled.detect_mult
+            ),
+            (250_000, 350_000, 5)
+        );
+        assert!(
+            crate::bfd_runtime::binding_replies(enabled)
+                .await
+                .iter()
+                .any(|p| p.state == rustbgpd_bfd::SessionState::Init
+                    && p.your_discriminator == 0xdead)
+        );
+    }
 }
 
 fn bfd_revision(h: &Harness, peer: Ipv6Addr) -> u64 {

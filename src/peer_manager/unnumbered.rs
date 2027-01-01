@@ -3480,7 +3480,7 @@ impl PeerManager {
         }
         let (neighbor, mut config) = self.bound_peer_config(name, endpoint)?;
         let key = PeerKey::new(IpAddr::V6(endpoint.address), Some(name.to_owned()));
-        let bfd = crate::bfd_runtime::bound_session_params(
+        let mut bfd = crate::bfd_runtime::bound_session_params(
             &self.current_config,
             &neighbor,
             name,
@@ -3530,9 +3530,15 @@ impl PeerManager {
         if !self.set_learned_gtsm(name, selector)? {
             return Ok(BindPortOutcome::GtsmPending);
         }
-        // The binding's BFD session exists before its peer, so a strict peer
-        // is added withheld until BFD is Up on this endpoint (ADR-0142).
         let has_bfd = bfd.is_some();
+        // The actor reconciles before acknowledging, while there is no peer
+        // to supply the live administrative state. Include carried latches.
+        if let Some(params) = &mut bfd {
+            params.enabled = enabled_without_endpoint(
+                self.port_mut(name).held.as_ref(),
+                config.admin_down.is_some(),
+            );
+        }
         let gated = self.install_binding_gate(&neighbor, &key, name).await?;
         if has_bfd && let Err(error) = self.set_bound_bfd_session(key.address, bfd).await {
             // The roster can commit before the actor replies. Keep cleanup

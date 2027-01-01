@@ -85,6 +85,14 @@ pub(super) enum LinkLocalScopeMode {
     Retain(Option<u32>),
 }
 
+impl Neighbor {
+    pub(crate) fn effective_admin_down(&self, group: Option<&PeerGroupConfig>) -> bool {
+        self.admin_down
+            .or_else(|| group.and_then(|group| group.admin_down))
+            .unwrap_or(false)
+    }
+}
+
 impl Config {
     fn interface_index(interface: &str) -> Result<u32, String> {
         nix::net::if_::if_nametoindex(interface)
@@ -1617,17 +1625,13 @@ impl Config {
             },
         };
 
-        let admin_down = neighbor
-            .admin_down
-            .or_else(|| group.and_then(|group| group.admin_down))
-            .unwrap_or(false)
-            .then(|| {
-                neighbor
-                    .admin_down_reason
-                    .clone()
-                    .or_else(|| group.and_then(|group| group.admin_down_reason.clone()))
-                    .unwrap_or_default()
-            });
+        let admin_down = neighbor.effective_admin_down(group).then(|| {
+            neighbor
+                .admin_down_reason
+                .clone()
+                .or_else(|| group.and_then(|group| group.admin_down_reason.clone()))
+                .unwrap_or_default()
+        });
 
         let resolved = ResolvedNeighbor {
             transport_config: transport,
