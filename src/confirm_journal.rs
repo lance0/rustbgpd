@@ -99,8 +99,17 @@ pub fn refuse_retired_journal(path: &Path) -> Result<(), String> {
 /// there is replaced by the new file, and its target is left untouched. The
 /// stage beside it is opened `O_NOFOLLOW`. Config-file writes use
 /// [`stage_atomic`], which deliberately writes through an operator's symlink.
-pub(crate) fn write_state_atomic(path: &Path, bytes: &[u8]) -> Result<(), AtomicPublishError> {
-    stage_target(path.to_path_buf(), bytes)
+///
+/// The payload is produced directly into the locked, identity-checked stage,
+/// so a large state file never needs a matching in-memory buffer. The writer
+/// must flush everything it writes before returning `Ok`. The stage is synced
+/// and published only after `write` returns `Ok`; a writer error drops the
+/// stage and removes the partial temp file.
+pub(crate) fn write_state_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), AtomicPublishError> {
+    stage_target_with(path.to_path_buf(), write)
         .map_err(|error| AtomicPublishError::NotPublished(name_write_failure(path, &error)))?
         .commit()
 }
@@ -112,9 +121,19 @@ pub(crate) fn write_state_at(
     bytes: &[u8],
     durable: bool,
 ) -> Result<(), AtomicPublishError> {
+    write_state_at_with(directory, path, durable, |file| file.write_all(bytes))
+}
+
+/// [`write_state_at`] with a payload writer instead of a byte slice.
+pub(crate) fn write_state_at_with(
+    directory: &File,
+    path: &Path,
+    durable: bool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), AtomicPublishError> {
     let stage = directory
         .try_clone()
-        .and_then(|parent| stage_target_at(parent, path.to_path_buf(), bytes, durable))
+        .and_then(|parent| state_target_with(parent, path.to_path_buf(), durable, write))
         .map_err(AtomicPublishError::NotPublished)?;
     if durable {
         stage.commit()
@@ -124,7 +143,7 @@ pub(crate) fn write_state_at(
     }
 }
 
-/// [`write_state_atomic`] without durability, for a hint whose loss after a
+/// [`write_state_atomic_with`] without durability, for a hint whose loss after a
 /// crash is harmless. It is just as symlink-safe: the stage is opened
 /// `O_NOFOLLOW` and identity-checked, and the rename replaces a symlink at
 /// `path` rather than writing through it. It never fsyncs the file or the
@@ -456,15 +475,32 @@ fn refuse_mount_point(target: &Path) -> io::Result<()> {
 
 /// Write `bytes` to a locked, identity-checked, fsynced stage beside `target`.
 fn stage_target(target: PathBuf, bytes: &[u8]) -> io::Result<StagedWrite> {
-    let parent = File::open(parent_dir(&target)?)?;
-    stage_target_at(parent, target, bytes, true)
+    stage_target_with(target, |file| file.write_all(bytes))
 }
 
+fn stage_target_with(
+    target: PathBuf,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<StagedWrite> {
+    let parent = File::open(parent_dir(&target)?)?;
+    state_target_with(parent, target, true, write)
+}
+
+#[cfg(test)]
 fn stage_target_at(
     parent: File,
     target: PathBuf,
     bytes: &[u8],
     durable: bool,
+) -> io::Result<StagedWrite> {
+    state_target_with(parent, target, durable, |file| file.write_all(bytes))
+}
+
+fn state_target_with(
+    parent: File,
+    target: PathBuf,
+    durable: bool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<StagedWrite> {
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
@@ -537,7 +573,7 @@ fn stage_target_at(
         .file
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     stage.file.set_len(0)?;
-    stage.file.write_all(bytes)?;
+    write(&mut stage.file)?;
     if durable {
         #[cfg(test)]
         if FAIL_STAGE_PAYLOAD_SYNC.with(std::cell::Cell::get) {
@@ -745,6 +781,29 @@ mod tests {
     }
 
     #[test]
+    fn streaming_state_write_commits_or_removes_a_partial_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("state.json");
+        fs::write(&target, b"accepted").unwrap();
+
+        let failed = write_state_atomic_with(&target, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected streaming write failure"))
+        });
+        assert!(matches!(failed, Err(AtomicPublishError::NotPublished(_))));
+        assert_eq!(fs::read(&target).unwrap(), b"accepted");
+        assert!(!target.with_extension("json.tmp").exists());
+
+        write_state_atomic_with(&target, |file| file.write_all(b"streamed")).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"streamed");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!target.with_extension("json.tmp").exists());
+    }
+
+    #[test]
     fn staged_state_commit_and_cleanup_keep_the_original_parent() {
         for commit in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -785,7 +844,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("marker");
         FAIL_STAGE_PAYLOAD_SYNC.with(|fail| fail.set(true));
-        let durable = write_state_atomic(&target, b"durable\n");
+        let durable = write_state_atomic_with(&target, |file| file.write_all(b"durable\n"));
         let hint = write_state_hint(&target, b"hint\n");
         FAIL_STAGE_PAYLOAD_SYNC.with(|fail| fail.set(false));
         assert!(matches!(durable, Err(AtomicPublishError::NotPublished(_))));

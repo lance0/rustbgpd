@@ -23,7 +23,8 @@ use rustbgpd_rib::route::AspaContextId;
 use rustbgpd_rib::{RibUpdate, RouteOrigin};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, Prefix};
-use serde::{Deserialize, Serialize};
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -33,7 +34,7 @@ use crate::confirm_journal::AtomicPublishError;
 use crate::fib::{
     FibDrop, FibDropSampling, FibIntent, FibIntentBuilder, FibKernelProtocol, FibKernelRoute,
     FibKernelSnapshot, FibNextHop, FibNextHopScope, FibOp, FibOwnedState, FibPlan, FibRoute,
-    FibRouteKey, FibRouteTarget, FibTableKey, MAX_MISSED_READS, MISSED_READ_PAUSE,
+    FibRouteKey, FibRouteTarget, FibTableKey, MAX_MISSED_READS, MISSED_READ_PAUSE, PendingOp,
     compute_fib_diff, fib_next_hop_installable, is_ipv6_link_local, ordered_lookup,
     record_fib_success, resolve_in_flight,
 };
@@ -140,49 +141,10 @@ pub enum OwnedFibReplaceOutcome {
     CompensationAmbiguous(String),
 }
 
-/// Operator-visible state for one projected FIB row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FibRuntimeStatus {
-    pub table_name: String,
-    pub table_id: u32,
-    pub metric: u32,
-    pub prefix: Prefix,
-    /// Single representative next-hop, kept for back-compat — the selected best
-    /// route's next-hop, a member of `next_hops` for installed rows (not
-    /// necessarily `next_hops[0]`, which is canonically sorted). `None` for
-    /// drops with no next-hop.
-    pub next_hop: Option<IpAddr>,
-    /// All equal-cost next-hops for this row (unicast multipath / ECMP),
-    /// canonically sorted. One entry == single-path; empty for drops with no
-    /// next-hop.
-    pub next_hops: Vec<IpAddr>,
-    pub peer: Option<IpAddr>,
-    /// Interned interface of a scoped (IPv6 link-local) `peer`, recorded with
-    /// its route (see [`crate::fib::source_scope`]).
-    pub peer_scope: AspaContextId,
-    pub state: FibRuntimeState,
-    pub reason: String,
-    pub sampling: Option<FibRuntimeSampling>,
-}
-
-/// Sampling metadata for high-cardinality FIB status reasons.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FibRuntimeSampling {
-    pub sampled_rows: u64,
-    pub suppressed_rows: u64,
-    pub total_rows: u64,
-    pub max_routes: u32,
-    pub sample_limit: u32,
-}
-
-/// High-level install state surfaced through gRPC/CLI and metrics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FibRuntimeState {
-    Installed,
-    Rejected,
-    Failed,
-    Unresolved,
-}
+pub use rustbgpd_api::fib_status::{
+    FibNextHops, FibRuntimeSampling, FibRuntimeState, FibRuntimeStatus, FibStatusText,
+    FibStatusValue,
+};
 
 /// Per-route FIB dataplane outcome emitted by the reconciler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1379,9 +1341,7 @@ where
         let absent_prefixes: Vec<Prefix> = owned
             .routes
             .keys()
-            .filter(|key| {
-                !intent.routes.contains_key(key) && !intent.frozen_eligible_keys.contains(key)
-            })
+            .filter(|key| !intent.routes.contains_key(key) && !intent.retained_keys.contains(key))
             .map(|key| key.prefix)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -1467,9 +1427,10 @@ where
                     && table_allows_prefix(table, key.prefix)
                     && exact_present.contains(&key.prefix)
                     && !intent.routes.contains_key(key)
+                    && !intent.retained_keys.contains(key)
                 {
                     if intent.frozen_tables.contains_key(&key.table_key()) {
-                        intent.frozen_eligible_keys.insert(*key);
+                        intent.retained_keys.insert(*key);
                     } else {
                         intent.routes.insert(*key, route.clone());
                     }
@@ -1513,20 +1474,16 @@ where
     fib.worker_progress().checkpoint();
     let tables_by_key = table_names(config);
     // Frozen routes retain their forwarding and provenance, not the old configuration label.
-    let mut renamed = false;
-    if !intent.frozen_tables.is_empty() {
-        for (key, route) in &mut owned.routes {
-            let table = key.table_key();
-            if intent.frozen_tables.contains_key(&table)
-                && let Some(&name) = tables_by_key.get(&table)
-                && route.table_name != name
-            {
-                name.clone_into(&mut route.table_name);
-                renamed = true;
-            }
-        }
-    }
+    let renamed = !intent.frozen_tables.is_empty()
+        && FibRoute::rename_tables(
+            owned
+                .routes
+                .values_mut()
+                .filter(|route| intent.frozen_tables.contains_key(&route.key.table_key())),
+            &tables_by_key,
+        );
     let mut plan = compute_fib_diff(&intent, owned, &kernel);
+    drop(kernel);
     let capped_tables: BTreeSet<FibTableKey> = config
         .tables
         .iter()
@@ -1547,25 +1504,28 @@ where
         .collect();
     let mut deferred_holds = BTreeMap::new();
     let mut deferred_repairs = Vec::new();
-    plan.ops.retain(|op| {
-        let keep = keep_churn_op(
-            op,
-            route_churn,
-            peer_group_churn,
-            &capped_tables,
-            &group_tables,
-            &owned.routes,
-            &exact_restored_keys,
-        );
-        if !keep && let Some(kind) = unresolved_op_kind(op) {
-            let route = op_route(op);
-            deferred_holds.insert(route.key, (route.clone(), kind));
-            if kind == UnresolvedOpKind::Add && owned.routes.contains_key(&route.key) {
-                deferred_repairs.push(route.clone());
+    if route_churn || peer_group_churn {
+        plan.ops.retain(|pending| {
+            let op = &pending.expand(&intent, owned);
+            let keep = keep_churn_op(
+                op,
+                route_churn,
+                peer_group_churn,
+                &capped_tables,
+                &group_tables,
+                &owned.routes,
+                &exact_restored_keys,
+            );
+            if !keep && let Some(kind) = unresolved_op_kind(op) {
+                let route = op_route(op);
+                deferred_holds.insert(route.key, (route.clone(), kind));
+                if kind == UnresolvedOpKind::Add && owned.routes.contains_key(&route.key) {
+                    deferred_repairs.push(route.clone());
+                }
             }
-        }
-        keep
-    });
+            keep
+        });
+    }
     for drop in &plan.drops {
         if drop.filter_kind().is_none() {
             metrics.record_fib_route_rejected(drop_reason(drop));
@@ -1582,6 +1542,7 @@ where
         owned,
         unresolved,
         &plan,
+        &intent,
         &deferred_holds,
         &retry_held,
         event_tx,
@@ -1615,6 +1576,27 @@ where
                 FibRuntimeState::Rejected,
                 "route_churn_deferred".to_string(),
             ));
+        }
+    }
+    // A successful dump is still mandatory. Reuse only an exact installed
+    // publication: the previous pass may have reported failures or drift.
+    if plan.ops.is_empty()
+        && plan.drops.is_empty()
+        && outcome.failures.is_empty()
+        && unresolved.routes.is_empty()
+        && intent.retained_keys.len() == owned.routes.len()
+        && intent.routes.is_empty()
+    {
+        let previous = status_tx.borrow().clone();
+        if previous.len() == owned.routes.len()
+            && previous
+                .iter()
+                .zip(owned.routes.values())
+                .all(|(status, route)| {
+                    status.prefix == route.key.prefix && matches_installed(status, route)
+                })
+        {
+            return ReconcilePassOutcome::ReachedApply;
         }
     }
     let mut statuses = build_statuses(
@@ -1655,33 +1637,42 @@ fn restore_rolled_back_table_names(
     status_tx: &watch::Sender<Arc<Vec<FibRuntimeStatus>>>,
 ) {
     let names = table_names(config);
-    for route in owned
-        .routes
-        .values_mut()
-        .chain(owned.in_flight.values_mut())
-        .chain(unresolved.routes.values_mut().map(|held| &mut held.route))
-    {
-        if let Some(&name) = names.get(&route.key.table_key())
-            && route.table_name != name
-        {
-            name.clone_into(&mut route.table_name);
-        }
-    }
+    FibRoute::rename_tables(
+        owned
+            .routes
+            .values_mut()
+            .chain(owned.in_flight.values_mut())
+            .chain(unresolved.routes.values_mut().map(|held| &mut held.route)),
+        &names,
+    );
+    let shared_names: BTreeMap<FibTableKey, FibStatusText> = names
+        .iter()
+        .map(|(key, name)| (*key, FibStatusText::new(name)))
+        .collect();
     let restored_name = |status: &FibRuntimeStatus| {
         let table = FibTableKey {
             table_id: status.table_id,
             metric: status.metric,
         };
-        names
+        shared_names
             .get(&table)
-            .copied()
-            .filter(|name| *name != status.table_name)
+            .filter(|name| name.as_str() != status.table_name.as_str())
     };
     let mut statuses = status_tx.borrow().clone();
     if statuses.iter().any(|row| restored_name(row).is_some()) {
+        // The watch still pins every old value. Build one replacement per
+        // allocation and keep the pinned publication unchanged.
+        let mut renamed = BTreeMap::new();
         for row in Arc::make_mut(&mut statuses) {
             if let Some(name) = restored_name(row) {
-                name.clone_into(&mut row.table_name);
+                let replacement = renamed
+                    .entry(Arc::as_ptr(row.shared_value()))
+                    .or_insert_with(|| {
+                        let mut value = row.shared_value().as_ref().clone();
+                        value.table_name = name.clone();
+                        Arc::new(value)
+                    });
+                *row = FibRuntimeStatus::with_shared_value(row.prefix, Arc::clone(replacement));
             }
         }
         status_tx.send_replace(statuses);
@@ -1858,6 +1849,7 @@ async fn apply_plan<F>(
     owned: &mut FibOwnedState,
     unresolved: &mut UnresolvedHolds,
     plan: &FibPlan,
+    intent: &FibIntent,
     deferred_holds: &BTreeMap<FibRouteKey, (FibRoute, UnresolvedOpKind)>,
     retry_held: &HeldRetry,
     event_tx: &broadcast::Sender<FibRuntimeEvent>,
@@ -1867,14 +1859,16 @@ where
     F: UnicastFib,
 {
     let mut outcome = ApplyPlanOutcome::default();
-    refresh_unresolved_holds(unresolved, plan, deferred_holds);
+    refresh_unresolved_holds(unresolved, plan, intent, owned, deferred_holds);
     // Write-ahead: durably record every Add/Replace target this pass will
     // send to the kernel before sending any, so a crash between a kernel
     // apply and the post-apply persist leaves the row adoptable on restart.
     // If the record cannot be written, hold those installs for this pass
     // (the next pass retries); removals and metadata-only ops still run.
-    let attempted = plan.ops.iter().filter(|op| {
-        unresolved_op_kind(op).is_some() && !skips_unchanged_hold(op, unresolved, retry_held)
+    let attempted = plan.ops.iter().filter_map(|pending| {
+        let (key, kind) = pending_install(*pending)?;
+        let route = &intent.routes[&key];
+        (!skips_unchanged_hold(route, Some(kind), unresolved, retry_held)).then_some(route)
     });
     let write_ahead = persist_write_ahead(config, owned, attempted, metrics);
     outcome.write_ahead_persisted = matches!(write_ahead, Some(Ok(())));
@@ -1885,11 +1879,12 @@ where
     // One cause, such as a lost permission, fails the whole plan: one line for
     // each action has the first error; the route states have the others.
     let mut failed_actions = Vec::<(&str, String, u64)>::new();
-    for op in &plan.ops {
+    for pending in plan.ops.iter() {
         fib.worker_progress().checkpoint();
         if shutdown.is_cancelled() {
             break;
         }
+        let op = &pending.expand(intent, owned);
         if let FibOp::Adopt(route) = op {
             outcome.owned_changed |= record_fib_success(owned, op);
             info!(
@@ -1914,7 +1909,7 @@ where
         }
         let route = op_route(op);
         let op_kind = unresolved_op_kind(op);
-        if skips_unchanged_hold(op, unresolved, retry_held) {
+        if skips_unchanged_hold(route, op_kind, unresolved, retry_held) {
             continue;
         }
         if let Some(error) = &write_ahead_error
@@ -2114,9 +2109,12 @@ where
 
 /// Whether `apply_plan` leaves this op alone because it re-targets an
 /// unchanged unresolved hold that this pass does not retry.
-fn skips_unchanged_hold(op: &FibOp, unresolved: &UnresolvedHolds, retry_held: &HeldRetry) -> bool {
-    let route = op_route(op);
-    let op_kind = unresolved_op_kind(op);
+fn skips_unchanged_hold(
+    route: &FibRoute,
+    op_kind: Option<UnresolvedOpKind>,
+    unresolved: &UnresolvedHolds,
+    retry_held: &HeldRetry,
+) -> bool {
     unresolved
         .routes
         .get(&route.key)
@@ -2131,14 +2129,13 @@ fn skips_unchanged_hold(op: &FibOp, unresolved: &UnresolvedHolds, retry_held: &H
 fn persist_write_ahead<'a>(
     config: &FibRuntimeConfig,
     owned: &mut FibOwnedState,
-    attempted: impl Iterator<Item = &'a FibOp>,
+    attempted: impl Iterator<Item = &'a FibRoute>,
     metrics: &BgpMetrics,
 ) -> Option<Result<(), AtomicPublishError>> {
     debug_assert!(owned.in_flight.is_empty());
     let prior = owned.routes.len();
     let mut added = Vec::new();
-    for op in attempted {
-        let desired = op_route(op);
+    for desired in attempted {
         let before = owned.routes.len();
         record_write_ahead(owned, desired);
         if prior != 0 && owned.routes.len() != before {
@@ -2287,9 +2284,23 @@ fn tables_to_dump(config: &FibRuntimeConfig, owned: &FibOwnedState) -> Vec<FibTa
     tables
 }
 
+fn pending_install(op: PendingOp) -> Option<(FibRouteKey, UnresolvedOpKind)> {
+    match op {
+        PendingOp::Add(key) => Some((key, UnresolvedOpKind::Add)),
+        PendingOp::Replace(key) => Some((key, UnresolvedOpKind::Replace)),
+        // A repair reinstalls the recorded value, not an alternate.
+        PendingOp::Repair(_)
+        | PendingOp::Adopt(_)
+        | PendingOp::Remove(_)
+        | PendingOp::Forget(_) => None,
+    }
+}
+
 fn refresh_unresolved_holds(
     unresolved: &mut UnresolvedHolds,
     plan: &FibPlan,
+    intent: &FibIntent,
+    owned: &FibOwnedState,
     deferred_holds: &BTreeMap<FibRouteKey, (FibRoute, UnresolvedOpKind)>,
 ) {
     if unresolved.routes.is_empty() {
@@ -2299,17 +2310,13 @@ fn refresh_unresolved_holds(
         .ops
         .iter()
         .filter_map(|op| {
-            let (key, planned) = match op {
-                FibOp::Add(route) => Some((route.key, (route, UnresolvedOpKind::Add))),
-                FibOp::Replace { desired, .. } => {
-                    Some((desired.key, (desired, UnresolvedOpKind::Replace)))
-                }
-                FibOp::Adopt(_) | FibOp::Remove(_) | FibOp::Forget(_) => None,
-            }?;
-            unresolved
-                .routes
-                .contains_key(&key)
-                .then_some((key, planned))
+            if let PendingOp::Repair(key) = *op {
+                unresolved.routes.get(&key)?;
+                return Some((key, (&owned.routes[&key], UnresolvedOpKind::Add)));
+            }
+            let (key, kind) = pending_install(*op)?;
+            unresolved.routes.get(&key)?;
+            Some((key, (&intent.routes[&key], kind)))
         })
         .collect();
     unresolved.routes.retain(|key, held| {
@@ -2401,19 +2408,18 @@ where
     let mut owned_changed = resolve_in_flight(owned, &snapshot);
     owned.in_flight.append(&mut undecided);
     remaining.store(owned.routes.len(), Ordering::Relaxed);
-    let mut routes = owned.routes.values().cloned().collect::<Vec<_>>();
-    routes.retain(|route| !missing.contains(&route.key));
-    // One missed deadline ends the drain's kernel work; still-owned rows stay
-    // in the persisted state for the first dump after restart.
+    // Only shown rows may be drained. Walk the immutable dump in key order;
+    // carry one owned value across the await, not another table of clones.
     let mut dependency_unresponsive = false;
-    for route in routes {
-        if let Some(first) = snapshot.routes.get(&route.key)
-            && snapshot.delete_conflict(first, &route)
-        {
-            warn!(table_id = route.key.table_id, metric = route.key.metric, prefix = %route.key.prefix, "preserving ambiguous general FIB aliases during shutdown drain");
+    for (key, first) in &snapshot.routes {
+        let Some(route) = owned.routes.get(key) else {
+            continue;
+        };
+        if missing.contains(key) {
             continue;
         }
-        if dependency_unresponsive {
+        if snapshot.delete_conflict(first, route) {
+            warn!(table_id = route.key.table_id, metric = route.key.metric, prefix = %route.key.prefix, "preserving ambiguous general FIB aliases during shutdown drain");
             continue;
         }
         let op = FibOp::Remove(route.clone());
@@ -2424,7 +2430,7 @@ where
                 emit_fib_event(
                     event_tx,
                     FibRuntimeEventKind::Withdrawn,
-                    &route,
+                    route,
                     "shutdown_drain",
                 );
                 owned_changed |= record_fib_success(owned, &op);
@@ -2446,6 +2452,9 @@ where
                     error = %e,
                     "failed to drain general FIB route"
                 );
+                if dependency_unresponsive {
+                    break;
+                }
             }
         }
     }
@@ -2497,6 +2506,8 @@ fn emit_fib_event(
 /// v5 records the chosen next hop and its link-local scope as well as the
 /// full weighted set. v0.87.0 was the last reader that upgraded older files.
 const OWNED_STATE_VERSION: u32 = 5;
+/// Bounded read buffer for the streaming owned-state receipt parser.
+const OWNED_STATE_READ_BUFFER_BYTES: usize = 64 * 1024;
 
 // On read we need the decoded rows for validation and recovery. On write,
 // serialize one row at a time into the same v5 envelope, in map order.
@@ -2629,8 +2640,13 @@ impl From<PersistedRouteOrigin> for RouteOrigin {
     }
 }
 
+#[cfg(test)]
+thread_local! { static ENCODED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl From<&FibRoute> for PersistedFibRoute {
     fn from(route: &FibRoute) -> Self {
+        #[cfg(test)]
+        ENCODED_ROWS.set(ENCODED_ROWS.get() + 1);
         Self {
             table_name: route.table_name.clone(),
             table_id: route.key.table_id,
@@ -2763,18 +2779,15 @@ impl PersistedFibRoute {
             metric: self.metric,
             prefix,
         };
-        Some(FibRoute {
-            table_name: self.table_name,
+        Some(FibRoute::new(
             key,
+            self.table_name,
             target,
-            peer: self.peer,
-            peer_scope: self
-                .peer_interface
-                .as_deref()
-                .map_or(AspaContextId::DEFAULT, crate::fib::interface_scope),
-            origin_type: self.origin_type.into(),
-            path_id: self.path_id,
-        })
+            self.peer,
+            AspaContextId::DEFAULT,
+            self.origin_type.into(),
+            self.path_id,
+        ))
     }
 }
 
@@ -2808,26 +2821,67 @@ fn owned_state_shape_mismatch(route: &PersistedFibRoute) -> Option<&'static str>
     None
 }
 
-/// Quarantine the whole receipt on any malformed row, including in-flight rows.
-fn quarantine_on_shape_mismatch(
-    config: &FibRuntimeConfig,
-    path: &Path,
-    persisted: &PersistedFibOwnedState,
-) -> bool {
-    for route in persisted.routes.iter().chain(&persisted.in_flight) {
-        if let Some(detail) = owned_state_shape_mismatch(route) {
-            warn!(
-                path = %path.display(),
-                version = persisted.version,
-                detail,
-                "ignoring general FIB owned-state whose payload shape \
-                 contradicts its declared version"
-            );
-            quarantine_owned_state_file(config, "generation_shape_mismatch");
-            return true;
-        }
+/// Decode one row at a time. The envelope can put signatures after rows:
+/// defer their check until parsing and both shape checks have succeeded.
+#[derive(Default)]
+struct RowSink {
+    // Interning a peer interface is permanent. Keep scoped names local until
+    // the whole receipt passes version and shape validation.
+    interfaces: BTreeMap<FibRouteKey, String>,
+    rows: BTreeMap<FibRouteKey, FibRoute>,
+    shape_mismatch: Option<&'static str>,
+    invalid_rows: usize,
+}
+
+impl ReceiptRows for RowSink {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
     }
-    false
+}
+
+impl<'de> Deserialize<'de> for RowSink {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(RouteList)
+    }
+}
+
+struct RouteList;
+
+impl<'de> Visitor<'de> for RouteList {
+    type Value = RowSink;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a sequence of persisted FIB routes")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<RowSink, A::Error> {
+        let mut sink = RowSink::default();
+        let mut values = crate::fib::FibRouteValueSharer::default();
+        while let Some(mut row) = sequence.next_element::<PersistedFibRoute>()? {
+            if sink.shape_mismatch.is_some() {
+                continue;
+            }
+            if let Some(detail) = owned_state_shape_mismatch(&row) {
+                sink.shape_mismatch = Some(detail);
+                sink.rows.clear();
+                sink.interfaces.clear();
+                continue;
+            }
+            let interface = row.peer_interface.take();
+            if let Some(route) = row.into_route() {
+                let key = route.key;
+                let replaced = sink.rows.insert(key, values.reuse(route));
+                if let Some(interface) = interface {
+                    sink.interfaces.insert(key, interface);
+                } else if replaced.is_some() {
+                    sink.interfaces.remove(&key);
+                }
+            } else {
+                sink.invalid_rows += 1;
+            }
+        }
+        Ok(sink)
+    }
 }
 
 #[expect(
@@ -2839,8 +2893,8 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
         return FibOwnedState::default();
     };
     let directory = config.owned_state_directory.as_ref().map(|dir| &dir.file);
-    let bytes = match read_owned_state_file(path, directory) {
-        Ok(bytes) => bytes,
+    let mut file = match open_owned_state_file(path, directory) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FibOwnedState::default(),
         Err(e) => {
             warn!(path = %path.display(), error = %e, "failed to read general FIB owned-state file");
@@ -2865,26 +2919,55 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
             return FibOwnedState::default();
         }
     };
-    let persisted = match serde_json::from_slice::<PersistedFibOwnedState>(&bytes) {
-        Ok(persisted) => persisted,
+    let mut reader = std::io::BufReader::with_capacity(OWNED_STATE_READ_BUFFER_BYTES, &mut file);
+    let decoded = match serde_json::from_reader::<_, PersistedFibOwnedState<RowSink>>(&mut reader) {
+        Ok(decoded) => decoded,
+        Err(e) if e.is_io() => {
+            warn!(path = %path.display(), error = %e, "failed to read general FIB owned-state file");
+            quarantine_owned_state_file(config, "read_error");
+            return FibOwnedState::default();
+        }
         Err(e) => {
             warn!(path = %path.display(), error = %e, "failed to parse general FIB owned-state file");
             quarantine_owned_state_file(config, "parse_error");
             return FibOwnedState::default();
         }
     };
-    if persisted.version != OWNED_STATE_VERSION {
+    drop(reader);
+    let PersistedFibOwnedState {
+        version,
+        tables,
+        routes: mut route_sink,
+        in_flight: mut in_flight_sink,
+        transition_tables,
+        transition_empty,
+    } = decoded;
+    if version != OWNED_STATE_VERSION {
         warn!(
             path = %path.display(),
-            version = persisted.version,
+            version,
             supported_version = OWNED_STATE_VERSION,
             "ignoring unsupported general FIB owned-state version"
         );
         quarantine_owned_state_file(config, "unsupported_version");
         return FibOwnedState::default();
     }
-    if quarantine_on_shape_mismatch(config, path, &persisted) {
+    if let Some(detail) = route_sink.shape_mismatch.or(in_flight_sink.shape_mismatch) {
+        warn!(
+            path = %path.display(),
+            version,
+            detail,
+            "ignoring general FIB owned-state whose payload shape \
+             contradicts its declared version"
+        );
+        quarantine_owned_state_file(config, "generation_shape_mismatch");
         return FibOwnedState::default();
+    }
+    for _ in 0..route_sink.invalid_rows + in_flight_sink.invalid_rows {
+        warn!(
+            path = %path.display(),
+            "skipping invalid general FIB owned-state route"
+        );
     }
     // ADR-0079: per-table, set-wise signature comparison. A persisted
     // table's routes survive iff an IDENTICAL signature still exists in
@@ -2913,22 +2996,17 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
     // matching either generation keeps its rows. Only a table unique to
     // one generation can need withdrawal. Exclude metric zero: Linux IPv4
     // RTM_DELROUTE treats it as a wildcard matching any priority.
-    let persisted_keys: BTreeSet<FibTableKey> = persisted
-        .tables
+    let persisted_keys: BTreeSet<FibTableKey> =
+        tables.iter().map(PersistedFibTableSignature::key).collect();
+    let transition_keys: BTreeSet<FibTableKey> = transition_tables
         .iter()
         .map(PersistedFibTableSignature::key)
         .collect();
-    let transition_keys: BTreeSet<FibTableKey> = persisted
-        .transition_tables
-        .iter()
-        .map(PersistedFibTableSignature::key)
-        .collect();
-    let generations = || persisted.tables.iter().chain(&persisted.transition_tables);
+    let generations = || tables.iter().chain(&transition_tables);
     // If neither generation was empty, booting with no tables is an
     // offline edit, not an interrupted transition to or from zero tables.
-    let changing = persisted.transition_empty
-        || (!persisted.transition_tables.is_empty()
-            && (config.enabled() || persisted.tables.is_empty()));
+    let changing = transition_empty
+        || (!transition_tables.is_empty() && (config.enabled() || tables.is_empty()));
     let mut valid_tables: BTreeSet<FibTableKey> = BTreeSet::new();
     let mut withdraw_tables: BTreeMap<FibTableKey, &PersistedFibTableSignature> = BTreeMap::new();
     for signature in generations() {
@@ -2966,23 +3044,26 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
         // is still live state, and the original must stay loadable in
         // case the daemon crashes again before the next persist
         // overwrites it (a rename would strand the unchanged tables'
-        // rows as foreign on that second restart).
-        preserve_stale_owned_state_copy(config, &bytes, "config_mismatch");
+        // rows as foreign on that second restart). Stream the copy from
+        // the already validated descriptor instead of a second read.
+        preserve_stale_owned_state_copy(config, &mut file, "config_mismatch");
     }
 
-    let mut owned = FibOwnedState::default();
-    let routes = persisted.routes.into_iter().map(|route| (route, false));
-    let in_flight = persisted.in_flight.into_iter().map(|route| (route, true));
-    for (route, is_in_flight) in routes.chain(in_flight) {
-        let Some(route) = route.into_route() else {
-            warn!(
-                path = %path.display(),
-                "skipping invalid general FIB owned-state route"
-            );
-            continue;
-        };
-        let table = route.key.table_key();
-        if !valid_tables.contains(&table) && !withdraw_tables.contains_key(&table) {
+    for sink in [&mut route_sink, &mut in_flight_sink] {
+        let mut values = crate::fib::FibRouteValueSharer::default();
+        for (key, name) in std::mem::take(&mut sink.interfaces) {
+            let route = sink
+                .rows
+                .get_mut(&key)
+                .expect("interface belongs to a decoded row");
+            route.restore_peer_scope(crate::fib::interface_scope(&name));
+            *route = values.reuse(route.clone());
+        }
+        sink.rows.retain(|_, route| {
+            let table = route.key.table_key();
+            if valid_tables.contains(&table) || withdraw_tables.contains_key(&table) {
+                return true;
+            }
             warn!(
                 path = %path.display(),
                 table_id = route.key.table_id,
@@ -2990,14 +3071,15 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
                 "skipping general FIB owned-state route outside the \
                  signature-matched table set"
             );
-            continue;
-        }
-        if is_in_flight {
-            owned.in_flight.insert(route.key, route);
-        } else {
-            owned.routes.insert(route.key, route);
-        }
+            false
+        });
     }
+    let mut owned = FibOwnedState {
+        routes: route_sink.rows,
+        in_flight: in_flight_sink.rows,
+        transition_tables: Vec::new(),
+        transition_empty: false,
+    };
     let pending_withdraw_tables: Vec<FibTableConfig> = withdraw_tables
         .into_iter()
         .filter(|(table_key, _)| {
@@ -3118,15 +3200,23 @@ fn quarantine_owned_state_file(config: &FibRuntimeConfig, reason: &'static str) 
 /// per-table signature mismatch, where part of the file is still live
 /// state — contrast [`quarantine_owned_state_file`], which renames a
 /// file this build cannot use at all (unsupported version).
-fn preserve_stale_owned_state_copy(config: &FibRuntimeConfig, bytes: &[u8], reason: &'static str) {
+fn preserve_stale_owned_state_copy(
+    config: &FibRuntimeConfig,
+    source: &mut (impl std::io::Read + std::io::Seek),
+    reason: &'static str,
+) {
     let Some(path) = &config.owned_state_path else {
         return;
     };
     let stale_path = stale_owned_state_path(path);
+    let copy = |file: &mut std::fs::File| {
+        source.rewind()?;
+        std::io::copy(source, file).map(|_| ())
+    };
     let result = if let Some(directory) = &config.owned_state_directory {
-        crate::confirm_journal::write_state_at(&directory.file, &stale_path, bytes, true)
+        crate::confirm_journal::write_state_at_with(&directory.file, &stale_path, true, copy)
     } else {
-        crate::confirm_journal::write_state_atomic(&stale_path, bytes)
+        crate::confirm_journal::write_state_atomic_with(&stale_path, copy)
     };
     if let Err(e) = result {
         warn!(
@@ -3149,17 +3239,19 @@ fn preserve_stale_owned_state_copy(config: &FibRuntimeConfig, bytes: &[u8], reas
 #[cfg(test)]
 thread_local! { static OWNED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// Read the owned-state receipt only if it is a regular file owned by this
+/// Open the owned-state receipt only if it is a regular file owned by this
 /// user and not group- or world-writable. It decides which kernel routes the
 /// daemon may replace or delete, so a symlink, a FIFO, or a file another user
 /// could have written is refused rather than trusted.
-fn read_owned_state_file(path: &Path, directory: Option<&std::fs::File>) -> io::Result<Vec<u8>> {
-    use std::io::Read as _;
+fn open_owned_state_file(
+    path: &Path,
+    directory: Option<&std::fs::File>,
+) -> io::Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     #[cfg(test)]
     OWNED_READS.set(OWNED_READS.get() + 1);
 
-    let mut file = if let Some(directory) = directory {
+    let file = if let Some(directory) = directory {
         std::fs::File::from(
             nix::fcntl::openat(
                 directory,
@@ -3189,9 +3281,7 @@ fn read_owned_state_file(path: &Path, directory: Option<&std::fs::File>) -> io::
             "owned-state file is not a regular file owned by the daemon user and private to it",
         ));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    Ok(file)
 }
 
 fn stale_owned_state_path(path: &Path) -> PathBuf {
@@ -3207,10 +3297,16 @@ fn write_owned_state(
     write_owned_state_at(path, None, tables, owned)
 }
 
-pub(crate) fn encode_owned_state(
+/// Bound on the buffer between the JSON serializer and the staged state file.
+/// Rows are serialized one at a time and flushed in this size, so a full
+/// table's owned-state file never gets a second, file-sized in-memory copy.
+const OWNED_STATE_WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
+fn write_owned_state_json(
     tables: &[FibTableConfig],
     owned: &FibOwnedState,
-) -> Result<Vec<u8>, String> {
+    writer: &mut impl io::Write,
+) -> Result<(), serde_json::Error> {
     let persisted = PersistedFibOwnedState {
         version: OWNED_STATE_VERSION,
         tables: table_signatures(tables),
@@ -3219,36 +3315,60 @@ pub(crate) fn encode_owned_state(
         transition_tables: table_signatures(&owned.transition_tables),
         transition_empty: owned.transition_empty,
     };
-    serde_json::to_vec(&persisted).map_err(|e| format!("serialize owned-state: {e}"))
+    serde_json::to_writer(writer, &persisted)
 }
 
+/// In-memory encoding for the state-file fuzz target's round-trip fixture.
+/// Production persistence streams directly into the staged file instead.
+#[cfg(any(test, feature = "bench-internals"))]
+#[allow(
+    dead_code,
+    reason = "called from the fuzz harness built from the library target"
+)]
+pub(crate) fn encode_owned_state(
+    tables: &[FibTableConfig],
+    owned: &FibOwnedState,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    write_owned_state_json(tables, owned, &mut bytes)
+        .map_err(|e| format!("serialize owned-state: {e}"))?;
+    Ok(bytes)
+}
+
+fn write_buffered_receipt(
+    tables: &[FibTableConfig],
+    owned: &FibOwnedState,
+    file: impl io::Write,
+) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut writer = io::BufWriter::with_capacity(OWNED_STATE_WRITE_BUFFER_BYTES, file);
+    write_owned_state_json(tables, owned, &mut writer).map_err(|error| {
+        let message = format!("serialize owned-state: {error}");
+        match error.io_error_kind() {
+            Some(kind) => io::Error::new(kind, message),
+            None => io::Error::other(message),
+        }
+    })?;
+    writer.flush()
+}
 fn write_owned_state_at(
     path: &Path,
     directory: Option<&std::fs::File>,
     tables: &[FibTableConfig],
     owned: &FibOwnedState,
 ) -> Result<(), AtomicPublishError> {
-    let not_published =
-        |message: String| AtomicPublishError::NotPublished(io::Error::other(message));
-    let bytes = encode_owned_state(tables, owned).map_err(not_published)?;
     if directory.is_none()
         && let Some(parent) = path.parent()
     {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| not_published(format!("create state dir: {e}")))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            AtomicPublishError::NotPublished(io::Error::other(format!("create state dir: {e}")))
+        })?;
     }
-    publish_owned_state_bytes(path, directory, &bytes)
-}
-
-fn publish_owned_state_bytes(
-    path: &Path,
-    directory: Option<&std::fs::File>,
-    bytes: &[u8],
-) -> Result<(), AtomicPublishError> {
+    let write = |file: &mut std::fs::File| write_buffered_receipt(tables, owned, file);
     if let Some(directory) = directory {
-        crate::confirm_journal::write_state_at(directory, path, bytes, true)
+        crate::confirm_journal::write_state_at_with(directory, path, true, write)
     } else {
-        crate::confirm_journal::write_state_atomic(path, bytes)
+        crate::confirm_journal::write_state_atomic_with(path, write)
     }
 }
 
@@ -3297,7 +3417,17 @@ fn build_statuses(
     plan: &FibPlan,
     failed_keys: &BTreeSet<FibRouteKey>,
 ) -> Vec<FibRuntimeStatus> {
-    let mut out = Vec::new();
+    let table_labels: BTreeMap<FibTableKey, FibStatusText> = tables_by_key
+        .iter()
+        .map(|(key, name)| (*key, FibStatusText::new(name)))
+        .collect();
+    let mut drop_reasons = BTreeMap::new();
+    let mut out = Vec::with_capacity(
+        plan.drops
+            .len()
+            .saturating_add(owned.routes.len())
+            .saturating_add(unresolved.routes.len()),
+    );
     let dropped_keys = plan
         .drops
         .iter()
@@ -3312,30 +3442,98 @@ fn build_statuses(
         })
         .collect::<BTreeSet<_>>();
     for drop in &plan.drops {
-        out.push(status_for_drop(tables_by_key, intent, owned, drop));
+        out.push(status_for_drop(
+            tables_by_key,
+            &table_labels,
+            &mut drop_reasons,
+            intent,
+            owned,
+            drop,
+        ));
     }
+    let owned_reason = FibStatusText::new("owned");
+    let unresolved_reason = FibStatusText::new("next_hop_unresolved");
     let mut desired = ordered_lookup(&intent.routes);
     for (key, route) in &owned.routes {
-        if (desired(key).is_some() || intent.frozen_tables.contains_key(&key.table_key()))
+        if (desired(key).is_some()
+            || intent.retained_keys.contains(key)
+            || intent.frozen_tables.contains_key(&key.table_key()))
             && !failed_keys.contains(&route.key)
             && !unresolved.routes.contains_key(&route.key)
             && !dropped_keys.contains(&route.key)
         {
-            out.push(status_for_route(
-                route,
-                FibRuntimeState::Installed,
-                "owned".to_string(),
-            ));
+            if let Some(previous) = out.last().filter(|row| matches_installed(row, route)) {
+                out.push(FibRuntimeStatus::with_shared_value(
+                    route.key.prefix,
+                    Arc::clone(previous.shared_value()),
+                ));
+            } else {
+                out.push(status_for_route_in(
+                    route,
+                    shared_table_name(&route.table_name, key.table_key(), &table_labels),
+                    FibRuntimeState::Installed,
+                    owned_reason.clone(),
+                ));
+            }
         }
     }
     out.extend(unresolved.routes.values().map(|held| {
-        status_for_route(
+        let table_name = shared_table_name(
+            &held.route.table_name,
+            held.route.key.table_key(),
+            &table_labels,
+        );
+        status_for_route_in(
             &held.route,
+            table_name,
             FibRuntimeState::Unresolved,
-            "next_hop_unresolved".to_string(),
+            unresolved_reason.clone(),
         )
     }));
     out
+}
+
+fn matches_installed(status: &FibRuntimeStatus, route: &FibRoute) -> bool {
+    if status.state != FibRuntimeState::Installed
+        || status.reason.as_str() != "owned"
+        || status.sampling.is_some()
+        || status.table_name.as_str() != route.table_name
+        || status.table_id != route.key.table_id
+        || status.metric != route.key.metric
+        || status.next_hop != Some(route.target.primary())
+        || status.peer != Some(route.peer)
+        || status.peer_scope != route.peer_scope
+    {
+        return false;
+    }
+    let rendered = status.next_hops.as_slice();
+    let desired = &route.target.next_hops;
+    rendered.len() == desired.len()
+        && rendered
+            .iter()
+            .zip(desired)
+            .all(|(next_hop, route_hop)| *next_hop == route_hop.addr)
+}
+
+fn shared_table_name(
+    table_name: &str,
+    table_key: FibTableKey,
+    table_labels: &BTreeMap<FibTableKey, FibStatusText>,
+) -> FibStatusText {
+    match table_labels.get(&table_key) {
+        Some(label) if label.as_str() == table_name => label.clone(),
+        _ => FibStatusText::new(table_name),
+    }
+}
+
+fn shared_reason(
+    reasons: &mut BTreeMap<&'static str, FibStatusText>,
+    reason: &'static str,
+) -> FibStatusText {
+    reasons
+        .entry(reason)
+        .or_insert_with(|| FibStatusText::new(reason))
+        .clone()
 }
 
 #[expect(
@@ -3344,6 +3542,8 @@ fn build_statuses(
 )]
 fn status_for_drop(
     tables_by_key: &BTreeMap<FibTableKey, &str>,
+    table_labels: &BTreeMap<FibTableKey, FibStatusText>,
+    drop_reasons: &mut BTreeMap<&'static str, FibStatusText>,
     intent: &FibIntent,
     owned: &FibOwnedState,
     drop: &FibDrop,
@@ -3356,11 +3556,11 @@ fn status_for_drop(
             next_hop,
             sampling,
         } => status_for_next_hop_drop(
-            table_name,
+            shared_table_name(table_name, *table_key, table_labels),
             *table_key,
             *prefix,
             *next_hop,
-            "next_hop_family_unsupported",
+            shared_reason(drop_reasons, "next_hop_family_unsupported"),
             sampling,
         ),
         FibDrop::LinkLocalNextHopScopeMissing {
@@ -3370,11 +3570,11 @@ fn status_for_drop(
             next_hop,
             sampling,
         } => status_for_next_hop_drop(
-            table_name,
+            shared_table_name(table_name, *table_key, table_labels),
             *table_key,
             *prefix,
             *next_hop,
-            "link_local_next_hop_scope_missing",
+            shared_reason(drop_reasons, "link_local_next_hop_scope_missing"),
             sampling,
         ),
         FibDrop::NextHopUnspecified {
@@ -3384,40 +3584,48 @@ fn status_for_drop(
             next_hop,
             sampling,
         } => status_for_next_hop_drop(
-            table_name,
+            shared_table_name(table_name, *table_key, table_labels),
             *table_key,
             *prefix,
             *next_hop,
-            "next_hop_unspecified",
+            shared_reason(drop_reasons, "next_hop_unspecified"),
             sampling,
         ),
         FibDrop::ForeignRouteExists { key } => {
+            let reason = shared_reason(drop_reasons, "foreign_route_exists");
             let route = intent.routes.get(key).or_else(|| owned.routes.get(key));
             if let Some(route) = route {
-                FibRuntimeStatus {
-                    reason: "foreign_route_exists".to_string(),
-                    ..status_for_route(route, FibRuntimeState::Rejected, String::new())
-                }
+                let table_name =
+                    shared_table_name(&route.table_name, route.key.table_key(), table_labels);
+                status_for_route_in(route, table_name, FibRuntimeState::Rejected, reason)
             } else {
-                FibRuntimeStatus {
-                    table_name: table_name_for_key(tables_by_key, *key),
-                    table_id: key.table_id,
-                    metric: key.metric,
-                    prefix: key.prefix,
-                    next_hop: None,
-                    next_hops: Vec::new(),
-                    peer: None,
-                    peer_scope: AspaContextId::DEFAULT,
-                    state: FibRuntimeState::Rejected,
-                    reason: "foreign_route_exists".to_string(),
-                    sampling: None,
-                }
+                FibRuntimeStatus::new(
+                    key.prefix,
+                    FibStatusValue {
+                        table_name: table_name_for_key(tables_by_key, table_labels, *key),
+                        table_id: key.table_id,
+                        metric: key.metric,
+                        next_hop: None,
+                        next_hops: FibNextHops::None,
+                        peer: None,
+                        peer_scope: AspaContextId::DEFAULT,
+                        state: FibRuntimeState::Rejected,
+                        reason,
+                        sampling: None,
+                    },
+                )
             }
         }
-        FibDrop::OwnedRouteDrifted { route } => FibRuntimeStatus {
-            reason: "owned_route_drifted".to_string(),
-            ..status_for_route(route, FibRuntimeState::Rejected, String::new())
-        },
+        FibDrop::OwnedRouteDrifted { route } => {
+            let table_name =
+                shared_table_name(&route.table_name, route.key.table_key(), table_labels);
+            status_for_route_in(
+                route,
+                table_name,
+                FibRuntimeState::Rejected,
+                shared_reason(drop_reasons, "owned_route_drifted"),
+            )
+        }
         FibDrop::PeerNotAllowed {
             table_name,
             table_key,
@@ -3425,19 +3633,21 @@ fn status_for_drop(
             peer,
             peer_scope,
             sampling,
-        } => FibRuntimeStatus {
-            table_name: table_name.clone(),
-            table_id: table_key.table_id,
-            metric: table_key.metric,
-            prefix: *prefix,
-            next_hop: None,
-            next_hops: Vec::new(),
-            peer: Some(*peer),
-            peer_scope: *peer_scope,
-            state: FibRuntimeState::Rejected,
-            reason: "peer_not_allowed".to_string(),
-            sampling: filter_drop_sampling(sampling),
-        },
+        } => FibRuntimeStatus::new(
+            *prefix,
+            FibStatusValue {
+                table_name: shared_table_name(table_name, *table_key, table_labels),
+                table_id: table_key.table_id,
+                metric: table_key.metric,
+                next_hop: None,
+                next_hops: FibNextHops::None,
+                peer: Some(*peer),
+                peer_scope: *peer_scope,
+                state: FibRuntimeState::Rejected,
+                reason: shared_reason(drop_reasons, "peer_not_allowed"),
+                sampling: filter_drop_sampling(sampling),
+            },
+        ),
         FibDrop::RouteLimitExceeded {
             table_name,
             key,
@@ -3445,59 +3655,63 @@ fn status_for_drop(
             peer,
             peer_scope,
             ..
-        } => FibRuntimeStatus {
-            table_name: table_name.clone(),
-            table_id: key.table_id,
-            metric: key.metric,
-            prefix: key.prefix,
-            next_hop: Some(*next_hop),
-            next_hops: vec![*next_hop],
-            peer: Some(*peer),
-            peer_scope: *peer_scope,
-            state: FibRuntimeState::Rejected,
-            reason: "route_limit_exceeded".to_string(),
-            sampling: route_limit_sampling(drop),
-        },
+        } => FibRuntimeStatus::new(
+            key.prefix,
+            FibStatusValue {
+                table_name: shared_table_name(table_name, key.table_key(), table_labels),
+                table_id: key.table_id,
+                metric: key.metric,
+                next_hop: Some(*next_hop),
+                next_hops: FibNextHops::Single(*next_hop),
+                peer: Some(*peer),
+                peer_scope: *peer_scope,
+                state: FibRuntimeState::Rejected,
+                reason: shared_reason(drop_reasons, "route_limit_exceeded"),
+                sampling: route_limit_sampling(drop),
+            },
+        ),
     }
 }
 
 fn status_for_next_hop_drop(
-    table_name: &str,
+    table_name: FibStatusText,
     table_key: FibTableKey,
     prefix: Prefix,
     next_hop: IpAddr,
-    reason: &str,
+    reason: FibStatusText,
     sampling: &FibDropSampling,
 ) -> FibRuntimeStatus {
-    FibRuntimeStatus {
-        table_name: table_name.to_string(),
-        table_id: table_key.table_id,
-        metric: table_key.metric,
+    FibRuntimeStatus::new(
         prefix,
-        next_hop: Some(next_hop),
-        next_hops: vec![next_hop],
-        peer: None,
-        peer_scope: AspaContextId::DEFAULT,
-        state: FibRuntimeState::Rejected,
-        reason: reason.to_string(),
-        sampling: filter_drop_sampling(sampling),
-    }
+        FibStatusValue {
+            table_name,
+            table_id: table_key.table_id,
+            metric: table_key.metric,
+            next_hop: Some(next_hop),
+            next_hops: FibNextHops::Single(next_hop),
+            peer: None,
+            peer_scope: AspaContextId::DEFAULT,
+            state: FibRuntimeState::Rejected,
+            reason,
+            sampling: filter_drop_sampling(sampling),
+        },
+    )
 }
 
-fn filter_drop_sampling(sampling: &FibDropSampling) -> Option<FibRuntimeSampling> {
+fn filter_drop_sampling(sampling: &FibDropSampling) -> Option<Box<FibRuntimeSampling>> {
     if sampling.suppressed_rows == 0 {
         return None;
     }
-    Some(FibRuntimeSampling {
+    Some(Box::new(FibRuntimeSampling {
         sampled_rows: sampling.sampled_rows,
         suppressed_rows: sampling.suppressed_rows,
         total_rows: sampling.total_rows,
         max_routes: 0,
         sample_limit: sampling.sample_limit,
-    })
+    }))
 }
 
-fn route_limit_sampling(drop: &FibDrop) -> Option<FibRuntimeSampling> {
+fn route_limit_sampling(drop: &FibDrop) -> Option<Box<FibRuntimeSampling>> {
     let FibDrop::RouteLimitExceeded {
         limit,
         sampled_rows,
@@ -3509,19 +3723,23 @@ fn route_limit_sampling(drop: &FibDrop) -> Option<FibRuntimeSampling> {
     else {
         return None;
     };
-    Some(FibRuntimeSampling {
+    Some(Box::new(FibRuntimeSampling {
         sampled_rows: *sampled_rows,
         suppressed_rows: *suppressed_rows,
         total_rows: *total_rows,
         max_routes: *limit,
         sample_limit: *sample_limit,
-    })
+    }))
 }
 
-fn table_name_for_key(tables_by_key: &BTreeMap<FibTableKey, &str>, key: FibRouteKey) -> String {
+fn table_name_for_key(
+    tables_by_key: &BTreeMap<FibTableKey, &str>,
+    table_labels: &BTreeMap<FibTableKey, FibStatusText>,
+    key: FibRouteKey,
+) -> FibStatusText {
     tables_by_key.get(&key.table_key()).map_or_else(
-        || format!("table-{}", key.table_id),
-        |name| (*name).to_string(),
+        || FibStatusText::from(format!("table-{}", key.table_id)),
+        |name| shared_table_name(name, key.table_key(), table_labels),
     )
 }
 
@@ -3530,14 +3748,16 @@ fn failed_dump_statuses(
     owned: &FibOwnedState,
     error: &str,
 ) -> Vec<FibRuntimeStatus> {
-    let reason = format!("dump_failed:{error}");
-    let mut out = Vec::new();
+    let reason = FibStatusText::from(format!("dump_failed:{error}"));
+    let mut labels = BTreeMap::<String, FibStatusText>::new();
+    let mut out = Vec::with_capacity(owned.routes.len().saturating_add(intent.routes.len()));
     // Owned rows the current intent no longer covers — and, during a
     // shutdown drain, every owned row, since `intent` is empty there.
     for (key, route) in &owned.routes {
         if !intent.routes.contains_key(key) {
-            out.push(status_for_route(
+            out.push(status_for_route_in(
                 route,
+                cached_table_name(&mut labels, &route.table_name),
                 FibRuntimeState::Failed,
                 reason.clone(),
             ));
@@ -3548,8 +3768,9 @@ fn failed_dump_statuses(
     // `ListFibRoutes` empty instead of surfacing the promised
     // `dump_failed:*` per-route status.
     for route in intent.routes.values() {
-        out.push(status_for_route(
+        out.push(status_for_route_in(
             route,
+            cached_table_name(&mut labels, &route.table_name),
             FibRuntimeState::Failed,
             reason.clone(),
         ));
@@ -3557,20 +3778,69 @@ fn failed_dump_statuses(
     out
 }
 
-fn status_for_route(route: &FibRoute, state: FibRuntimeState, reason: String) -> FibRuntimeStatus {
-    FibRuntimeStatus {
-        table_name: route.table_name.clone(),
+fn cached_table_name(
+    labels: &mut BTreeMap<String, FibStatusText>,
+    table_name: &str,
+) -> FibStatusText {
+    if let Some(label) = labels.get(table_name) {
+        return label.clone();
+    }
+    let label = FibStatusText::new(table_name);
+    labels.insert(table_name.to_owned(), label.clone());
+    label
+}
+
+fn route_value(
+    route: &FibRoute,
+    table_name: FibStatusText,
+    state: FibRuntimeState,
+    reason: impl Into<FibStatusText>,
+) -> FibStatusValue {
+    FibStatusValue {
+        table_name,
         table_id: route.key.table_id,
         metric: route.key.metric,
-        prefix: route.key.prefix,
         next_hop: Some(route.target.primary()),
-        next_hops: route.target.next_hops.iter().map(|nh| nh.addr).collect(),
+        next_hops: next_hops_for_route(route),
         peer: Some(route.peer),
         peer_scope: route.peer_scope,
         state,
-        reason,
+        reason: reason.into(),
         sampling: None,
     }
+}
+
+fn status_for_route_in(
+    route: &FibRoute,
+    table_name: FibStatusText,
+    state: FibRuntimeState,
+    reason: impl Into<FibStatusText>,
+) -> FibRuntimeStatus {
+    FibRuntimeStatus::new(
+        route.key.prefix,
+        route_value(route, table_name, state, reason),
+    )
+}
+
+fn next_hops_for_route(route: &FibRoute) -> FibNextHops {
+    match route.target.next_hops.as_slice() {
+        [] => FibNextHops::None,
+        [only] => FibNextHops::Single(only.addr),
+        next_hops => FibNextHops::Multi(Arc::from(
+            next_hops
+                .iter()
+                .map(|next_hop| next_hop.addr)
+                .collect::<Vec<_>>(),
+        )),
+    }
+}
+
+fn status_for_route(
+    route: &FibRoute,
+    state: FibRuntimeState,
+    reason: impl Into<FibStatusText>,
+) -> FibRuntimeStatus {
+    status_for_route_in(route, FibStatusText::new(&route.table_name), state, reason)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3926,6 +4196,7 @@ async fn dump_route_query(
     let responses = crate::netlink_request::request_dump(handle, label, query)?;
     let mut responses = std::pin::pin!(responses);
     let dump = async {
+        let mut previous = None;
         while let Some(response) = responses.next().await {
             if let Some(terminal) = crate::netlink_request::dump_terminal(&response, label) {
                 return terminal;
@@ -3933,7 +4204,7 @@ async fn dump_route_query(
             if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(message)) =
                 response.payload
             {
-                ingest_route_message(&message, tables, snapshot);
+                ingest_route_with_previous(&message, tables, snapshot, &mut previous);
             }
         }
         Err(crate::netlink_request::dump_ended(label))
@@ -4095,11 +4366,21 @@ fn route_next_hop_attribute(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn ingest_route_message(
     msg: &netlink_packet_route::route::RouteMessage,
     tables: &[FibTableConfig],
     snapshot: &mut FibKernelSnapshot,
+) {
+    ingest_route_with_previous(msg, tables, snapshot, &mut None);
+}
+
+#[cfg(target_os = "linux")]
+fn ingest_route_with_previous(
+    msg: &netlink_packet_route::route::RouteMessage,
+    tables: &[FibTableConfig],
+    snapshot: &mut FibKernelSnapshot,
+    previous: &mut Option<FibRouteTarget>,
 ) {
     // A TOS-specific IPv4 entry belongs to a different Linux alias chain.
     if msg.header.tos != 0 {
@@ -4142,6 +4423,15 @@ fn ingest_route_message(
             false,
         )
     });
+    // Dump targets always use their first canonical hop as representative.
+    // Order and nexthop-object flags remain properties of each alias below.
+    let target = match previous {
+        Some(prior) if *prior == target => prior.clone(),
+        _ => {
+            *previous = Some(target.clone());
+            target
+        }
+    };
     let row = FibKernelRoute { target, protocol };
     let row_index = match snapshot.routes.entry(key) {
         std::collections::btree_map::Entry::Vacant(slot) => {
@@ -4374,6 +4664,7 @@ fn unspecified_for_prefix(prefix: Prefix) -> IpAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fib::expanded_diff as compute_fib_diff;
     use prometheus::Registry;
     use rustbgpd_rib::PeerId;
     use rustbgpd_rib::{FibInstallNextHop, Route, RouteEvent, RouteOrigin};
@@ -4584,7 +4875,11 @@ mod tests {
 
         assert_eq!(load_owned_state(&config), owned);
         persist_owned_state(&config, &owned, &BgpMetrics::new()).unwrap();
-        preserve_stale_owned_state_copy(&config, b"retained evidence", "test");
+        preserve_stale_owned_state_copy(
+            &config,
+            &mut std::io::Cursor::new(&b"retained evidence"[..]),
+            "test",
+        );
         assert_eq!(
             std::fs::read(state.original.join("fib-owned.json.stale")).unwrap(),
             b"retained evidence"
@@ -4715,15 +5010,15 @@ mod tests {
     }
 
     fn fib_route(prefix: Prefix, next_hop: IpAddr) -> FibRoute {
-        FibRoute {
-            table_name: "edge".to_string(),
-            key: key(prefix),
-            target: FibRouteTarget::single(next_hop),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        }
+        FibRoute::new(
+            key(prefix),
+            "edge".to_string(),
+            FibRouteTarget::single(next_hop),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        )
     }
 
     /// `fib_route` with an explicit table identity, for the per-table
@@ -4735,19 +5030,19 @@ mod tests {
         prefix: Prefix,
         next_hop: IpAddr,
     ) -> FibRoute {
-        FibRoute {
-            table_name: table_name.to_string(),
-            key: FibRouteKey {
+        FibRoute::new(
+            FibRouteKey {
                 table_id,
                 metric,
                 prefix,
             },
-            target: FibRouteTarget::single(next_hop),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        }
+            table_name.to_string(),
+            FibRouteTarget::single(next_hop),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        )
     }
 
     /// Stand-in for the RIB's install-candidate handler: group best routes by
@@ -6225,6 +6520,119 @@ mod tests {
         assert_eq!(statuses[0].reason, "owned");
     }
 
+    /// The compact row budget is a byte-level regression: the pre-fix row
+    /// kept two strings and a next-hop vector per installed route, and the
+    /// compact row kept every non-prefix field inline.
+    #[tokio::test]
+    async fn installed_status_rows_fit_the_compact_row_budget() {
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        let statuses =
+            reconcile_for_test(vec![route(v4(24), ip("192.0.2.1"))], &mut fib, &mut owned).await;
+
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, FibRuntimeState::Installed);
+        assert_eq!(statuses[0].reason, "owned");
+        assert_eq!(statuses[0].table_name, "edge");
+        let row_bytes = std::mem::size_of::<FibRuntimeStatus>();
+        assert!(
+            row_bytes <= 40,
+            "FIB status row grew to {row_bytes} bytes; expected at most 40"
+        );
+    }
+
+    #[tokio::test]
+    async fn installed_status_rows_share_labels_without_per_row_heap() {
+        let routes: Vec<_> = (0..64u8)
+            .map(|octet| {
+                route(
+                    Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, octet, 0), 24)),
+                    ip("192.0.2.1"),
+                )
+            })
+            .collect();
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        let statuses = reconcile_for_test(routes, &mut fib, &mut owned).await;
+
+        assert_eq!(statuses.len(), 64);
+        let first = &statuses[0];
+        assert!(
+            statuses
+                .iter()
+                .all(|row| row.table_name.same_allocation(&first.table_name)),
+            "installed rows allocated a table name each"
+        );
+        assert!(
+            statuses
+                .iter()
+                .all(|row| row.reason.same_allocation(&first.reason)),
+            "installed rows allocated a reason each"
+        );
+        assert!(
+            statuses
+                .iter()
+                .all(|row| matches!(&row.next_hops, FibNextHops::Single(_))),
+            "single-path rows allocated a next-hop vector"
+        );
+        assert!(
+            statuses.iter().all(|row| first.shares_value(row)),
+            "adjacent equal installed rows allocated separate values"
+        );
+        assert!(statuses.iter().all(|row| row.sampling.is_none()));
+    }
+
+    #[tokio::test]
+    async fn adjacent_distinct_installed_values_do_not_share() {
+        let routes = vec![
+            route(
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24)),
+                ip("192.0.2.1"),
+            ),
+            route(
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24)),
+                ip("192.0.2.2"),
+            ),
+        ];
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        let statuses = reconcile_for_test(routes, &mut fib, &mut owned).await;
+
+        assert_eq!(statuses.len(), 2);
+        assert!(!statuses[0].shares_value(&statuses[1]));
+        assert_eq!(statuses[0].next_hop, Some(ip("192.0.2.1")));
+        assert_eq!(statuses[1].next_hop, Some(ip("192.0.2.2")));
+    }
+
+    #[tokio::test]
+    async fn steady_pass_checks_kernel_without_republishing_status() {
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        let rib = rib_with_routes(vec![route(v4(24), ip("192.0.2.1"))]);
+        let (tx, mut rx) = watch::channel(Arc::default());
+        for pass in 0..3 {
+            if pass == 2 {
+                fib.kernel.routes.clear();
+            }
+            reconcile_once(
+                &config(),
+                &rib,
+                &mut fib,
+                &metrics(),
+                &tx,
+                &mut owned,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(fib.dump_calls, pass + 1);
+            if pass == 1 {
+                assert!(!rx.has_changed().unwrap(), "republished unchanged status");
+            }
+            assert_eq!(rx.borrow_and_update()[0].state, FibRuntimeState::Installed);
+        }
+        assert_eq!(fib.applied.len(), 2, "missing row was not repaired");
+    }
+
     #[tokio::test]
     async fn successful_install_publishes_dataplane_route_event() {
         let mut fib = FakeFib::default();
@@ -6267,6 +6675,32 @@ mod tests {
         let mut owned = FibOwnedState::default();
         owned.routes.insert(route.key, route);
         owned
+    }
+
+    #[test]
+    fn owned_state_persistence_streams_json_without_a_full_memory_copy() {
+        // A full-buffer encoder would visit all rows before discovering a
+        // failed stage. A streaming encoder stops after the first buffer.
+        struct FullDisk;
+        impl io::Write for FullDisk {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(bytes.len() <= 64 * 1024);
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut owned = FibOwnedState::default();
+        for index in 0..2048 {
+            let addr = Ipv4Addr::from(0x0a00_0000u32 | (index << 8));
+            let route = fib_route(Prefix::V4(Ipv4Prefix::new(addr, 24)), ip("192.0.2.1"));
+            owned.routes.insert(route.key, route);
+        }
+        super::ENCODED_ROWS.set(0);
+        let error = super::write_buffered_receipt(&config().tables, &owned, FullDisk).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!((1..owned.routes.len()).contains(&super::ENCODED_ROWS.get()));
     }
 
     /// Load-bearing: following a planted `fib-owned.json` symlink adopts the
@@ -6808,18 +7242,20 @@ metric = 200
             (Ipv4Addr::new(203, 0, 113, 1), 32),
         ]
         .into_iter()
-        .map(|(address, len)| FibRoute {
-            table_name: "fixture".to_string(),
-            key: FibRouteKey {
-                table_id: 1000,
-                metric: 200,
-                prefix: Prefix::V4(Ipv4Prefix::new(address, len)),
-            },
-            target: FibRouteTarget::single(ip("192.0.2.3")),
-            peer: ip("192.0.2.3"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
+        .map(|(address, len)| {
+            FibRoute::new(
+                FibRouteKey {
+                    table_id: 1000,
+                    metric: 200,
+                    prefix: Prefix::V4(Ipv4Prefix::new(address, len)),
+                },
+                "fixture".to_string(),
+                FibRouteTarget::single(ip("192.0.2.3")),
+                ip("192.0.2.3"),
+                AspaContextId::DEFAULT,
+                RouteOrigin::Ebgp,
+                0,
+            )
         })
         .collect();
         assert_eq!(owned.routes.values().cloned().collect::<Vec<_>>(), expected);
@@ -6869,18 +7305,20 @@ metric = 200
             let owned = load_owned_state(&config);
             let expected: Vec<FibRoute> = [(198, 51, 100, 0, 24), (203, 0, 113, 66, 32)]
                 .into_iter()
-                .map(|(a, b, c, d, len)| FibRoute {
-                    table_name: "edge".to_string(),
-                    key: FibRouteKey {
-                        table_id: 1000,
-                        metric: 200,
-                        prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len)),
-                    },
-                    target: FibRouteTarget::single(ip(peer)),
-                    peer: ip(peer),
-                    peer_scope: AspaContextId::DEFAULT,
-                    origin_type: RouteOrigin::Ebgp,
-                    path_id: 0,
+                .map(|(a, b, c, d, len)| {
+                    FibRoute::new(
+                        FibRouteKey {
+                            table_id: 1000,
+                            metric: 200,
+                            prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len)),
+                        },
+                        "edge".to_string(),
+                        FibRouteTarget::single(ip(peer)),
+                        ip(peer),
+                        AspaContextId::DEFAULT,
+                        RouteOrigin::Ebgp,
+                        0,
+                    )
                 })
                 .collect();
             assert_eq!(
@@ -7733,18 +8171,18 @@ metric = 200
     {
         use netlink_packet_route::route::RouteAttribute;
 
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::from_next_hops([
+        let route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops([
                 FibNextHop::equal(ip("192.0.2.1")),
                 FibNextHop::equal(ip("192.0.2.2")),
             ]),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut msg = build_route_message(&route).unwrap();
         for attr in &mut msg.attributes {
             if let RouteAttribute::MultiPath(hops) = attr {
@@ -7828,19 +8266,24 @@ metric = 200
         use netlink_packet_route::route::RouteAttribute;
 
         let key = key(v6(64));
-        let earlier = FibRoute {
-            table_name: "edge".to_string(),
+        let earlier = FibRoute::new(
             key,
-            target: FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::1"), 2)]),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
-        let route = FibRoute {
-            target: FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::1"), 3)]),
-            ..earlier.clone()
-        };
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::1"), 2)]),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
+        let route = FibRoute::new(
+            key,
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::1"), 3)]),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut nexthop_object = build_route_message(&earlier).unwrap();
         nexthop_object.attributes.push(RouteAttribute::NhId(7));
         let mut fib = FakeFib::default();
@@ -7898,15 +8341,15 @@ metric = 200
             scope: scope.map(|ifindex| FibNextHopScope { ifindex }),
             weight: 1,
         };
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::from_next_hops([hop(route_scope)]),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops([hop(route_scope)]),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let earlier_target = FibRouteTarget::from_next_hops([hop(earlier_scope)]);
         let snapshot = FibKernelSnapshot {
             routes: BTreeMap::from([(
@@ -8101,7 +8544,7 @@ metric = 200
         ];
 
         let mut owned = FibOwnedState::default();
-        persist_write_ahead(&config, &mut owned, ops[..1].iter(), &metrics)
+        persist_write_ahead(&config, &mut owned, ops[..1].iter().map(op_route), &metrics)
             .unwrap()
             .unwrap();
         assert_eq!(load_owned_state(&config).routes[&new.key], new);
@@ -8110,8 +8553,16 @@ metric = 200
         owned.routes.insert(old.key, old);
         owned.routes.insert(repair.key, repair);
         let prior = owned.clone();
-        assert!(persist_write_ahead(&config, &mut owned, ops[1..2].iter(), &metrics).is_none());
-        persist_write_ahead(&config, &mut owned, ops.iter(), &metrics)
+        assert!(
+            persist_write_ahead(
+                &config,
+                &mut owned,
+                ops[1..2].iter().map(op_route),
+                &metrics
+            )
+            .is_none()
+        );
+        persist_write_ahead(&config, &mut owned, ops.iter().map(op_route), &metrics)
             .unwrap()
             .unwrap();
         let mut expected = prior.clone();
@@ -8122,7 +8573,7 @@ metric = 200
 
         config.owned_state_path = Some(dir.path().to_path_buf());
         assert!(
-            persist_write_ahead(&config, &mut owned, ops.iter(), &metrics)
+            persist_write_ahead(&config, &mut owned, ops.iter().map(op_route), &metrics)
                 .unwrap()
                 .is_err()
         );
@@ -11432,7 +11883,7 @@ metric = 200
                         .borrow_and_update()
                         .iter()
                         .find(|status| status.prefix == v4(32))
-                        .map(|status| status.next_hops.clone());
+                        .map(|status| status.next_hops.as_slice().to_vec());
                     if current.as_deref() == Some(expected.as_slice()) {
                         return;
                     }
@@ -11683,7 +12134,7 @@ metric = 200
         fib.kernel.routes.insert(
             group_old.key,
             FibKernelRoute {
-                target: group_old.target,
+                target: group_old.target.clone(),
                 protocol: FibKernelProtocol::Bgp,
             },
         );
@@ -11866,7 +12317,7 @@ metric = 200
             fib.kernel.routes.insert(
                 owned_route.key,
                 FibKernelRoute {
-                    target: owned_route.target,
+                    target: owned_route.target.clone(),
                     protocol: FibKernelProtocol::Bgp,
                 },
             );
@@ -12396,17 +12847,35 @@ metric = 200
                 },
             );
             let deferred = BTreeMap::from([(desired.key, (desired.clone(), kind))]);
-            refresh_unresolved_holds(&mut unresolved, &FibPlan::default(), &deferred);
+            refresh_unresolved_holds(
+                &mut unresolved,
+                &FibPlan::default(),
+                &FibIntent::default(),
+                &FibOwnedState::default(),
+                &deferred,
+            );
             assert!(unresolved.routes.contains_key(&desired.key));
 
             let changed = fib_route(v4(24), ip("192.0.2.3"));
             let deferred = BTreeMap::from([(changed.key, (changed, kind))]);
-            refresh_unresolved_holds(&mut unresolved, &FibPlan::default(), &deferred);
+            refresh_unresolved_holds(
+                &mut unresolved,
+                &FibPlan::default(),
+                &FibIntent::default(),
+                &FibOwnedState::default(),
+                &deferred,
+            );
             assert!(unresolved.routes.is_empty());
         }
 
         let mut unresolved = unresolved_with(old);
-        refresh_unresolved_holds(&mut unresolved, &FibPlan::default(), &BTreeMap::new());
+        refresh_unresolved_holds(
+            &mut unresolved,
+            &FibPlan::default(),
+            &FibIntent::default(),
+            &FibOwnedState::default(),
+            &BTreeMap::new(),
+        );
         assert!(unresolved.routes.is_empty(), "withdrawal clears the hold");
     }
 
@@ -13349,15 +13818,15 @@ metric = 200
         let (rib_tx, rib_rx) = mpsc::channel(1);
         drop(rib_rx);
         let mut fib = FakeFib::default();
-        let existing = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let existing = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let existing_key = existing.key;
         let mut owned = FibOwnedState {
             routes: BTreeMap::from([(existing_key, existing)]),
@@ -13385,15 +13854,15 @@ metric = 200
     #[tokio::test]
     async fn failed_replace_does_not_emit_duplicate_installed_status() {
         let prefix = v4(24);
-        let previous = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(prefix),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let previous = FibRoute::new(
+            key(prefix),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut fib = FakeFib {
             fail_apply: vec![FibApplyError::Other("replace rejected".to_string())],
             ..FakeFib::default()
@@ -13421,15 +13890,15 @@ metric = 200
     #[tokio::test]
     async fn drifted_owned_route_does_not_emit_duplicate_installed_status() {
         let prefix = v4(24);
-        let owned_route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(prefix),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let owned_route = FibRoute::new(
+            key(prefix),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut fib = FakeFib::default();
         fib.kernel.routes.insert(
             owned_route.key,
@@ -13455,15 +13924,15 @@ metric = 200
     #[tokio::test]
     async fn owned_route_missing_from_desired_is_removed() {
         let prefix = v4(24);
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(prefix),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(prefix),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut fib = FakeFib::default();
         fib.kernel.routes.insert(
             route.key,
@@ -13487,15 +13956,15 @@ metric = 200
     #[tokio::test]
     async fn successful_withdraw_publishes_dataplane_route_event() {
         let prefix = v4(24);
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(prefix),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(prefix),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut fib = FakeFib::default();
         fib.kernel.routes.insert(
             route.key,
@@ -13521,15 +13990,15 @@ metric = 200
     #[tokio::test]
     async fn drifted_owned_route_missing_from_desired_is_preserved_and_forgotten() {
         let prefix = v4(24);
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(prefix),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(prefix),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut fib = FakeFib::default();
         fib.kernel.routes.insert(
             route.key,
@@ -13555,15 +14024,15 @@ metric = 200
     #[tokio::test]
     async fn missing_kernel_route_on_remove_still_advances_owned_state() {
         let prefix = v4(24);
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(prefix),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(prefix),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut fib = FakeFib::default();
         let mut owned = FibOwnedState {
             routes: BTreeMap::from([(route.key, route)]),
@@ -13580,15 +14049,15 @@ metric = 200
     #[tokio::test]
     async fn shutdown_drain_removes_owned_rows_and_clears_status() {
         let prefix = v4(24);
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(prefix),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(prefix),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut fib = FakeFib::default();
         fib.kernel.routes.insert(
             route.key,
@@ -13601,19 +14070,21 @@ metric = 200
             routes: BTreeMap::from([(route.key, route)]),
             ..Default::default()
         };
-        let (status_tx, status_rx) = watch::channel(Arc::new(vec![FibRuntimeStatus {
-            table_name: "edge".to_string(),
-            table_id: 1000,
-            metric: 200,
+        let (status_tx, status_rx) = watch::channel(Arc::new(vec![FibRuntimeStatus::new(
             prefix,
-            next_hop: Some(ip("192.0.2.1")),
-            next_hops: vec![ip("192.0.2.1")],
-            peer: Some(ip("198.51.100.1")),
-            peer_scope: AspaContextId::DEFAULT,
-            state: FibRuntimeState::Installed,
-            reason: "owned".to_string(),
-            sampling: None,
-        }]));
+            FibStatusValue {
+                table_name: "edge".into(),
+                table_id: 1000,
+                metric: 200,
+                next_hop: Some(ip("192.0.2.1")),
+                next_hops: FibNextHops::Single(ip("192.0.2.1")),
+                peer: Some(ip("198.51.100.1")),
+                peer_scope: AspaContextId::DEFAULT,
+                state: FibRuntimeState::Installed,
+                reason: "owned".into(),
+                sampling: None,
+            },
+        )]));
 
         drain_owned(&config(), &mut fib, &metrics(), &status_tx, &mut owned).await;
 
@@ -13757,15 +14228,15 @@ metric = 200
         let mut config = config();
         config.owned_state_path = Some(dir.path().join("fib-owned.json"));
         let prefix = v4(24);
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(prefix),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(prefix),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut fib = FakeFib::default();
         let mut owned = FibOwnedState {
             routes: BTreeMap::from([(route.key, route)]),
@@ -13801,15 +14272,15 @@ metric = 200
     #[tokio::test]
     async fn shutdown_drain_preserves_drifted_bgp_route() {
         let prefix = v4(24);
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(prefix),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(prefix),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut fib = FakeFib::default();
         fib.kernel.routes.insert(
             route.key,
@@ -13822,19 +14293,21 @@ metric = 200
             routes: BTreeMap::from([(route.key, route.clone())]),
             ..Default::default()
         };
-        let (status_tx, status_rx) = watch::channel(Arc::new(vec![FibRuntimeStatus {
-            table_name: "edge".to_string(),
-            table_id: 1000,
-            metric: 200,
+        let (status_tx, status_rx) = watch::channel(Arc::new(vec![FibRuntimeStatus::new(
             prefix,
-            next_hop: Some(ip("192.0.2.1")),
-            next_hops: vec![ip("192.0.2.1")],
-            peer: Some(ip("198.51.100.1")),
-            peer_scope: AspaContextId::DEFAULT,
-            state: FibRuntimeState::Installed,
-            reason: "owned".to_string(),
-            sampling: None,
-        }]));
+            FibStatusValue {
+                table_name: "edge".into(),
+                table_id: 1000,
+                metric: 200,
+                next_hop: Some(ip("192.0.2.1")),
+                next_hops: FibNextHops::Single(ip("192.0.2.1")),
+                peer: Some(ip("198.51.100.1")),
+                peer_scope: AspaContextId::DEFAULT,
+                state: FibRuntimeState::Installed,
+                reason: "owned".into(),
+                sampling: None,
+            },
+        )]));
 
         drain_owned(&config(), &mut fib, &metrics(), &status_tx, &mut owned).await;
 
@@ -13928,6 +14401,104 @@ metric = 200
         assert_eq!(sampling.suppressed_rows, 0);
         assert_eq!(sampling.total_rows, 2);
         assert_eq!(sampling.max_routes, 1);
+    }
+
+    fn shared_table_routes() -> Vec<Route> {
+        (0..32)
+            .map(|index| {
+                let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, index, 0), 24));
+                let gateway = if index < 16 {
+                    ip("192.0.2.1")
+                } else {
+                    ip("192.0.2.2")
+                };
+                route(prefix, gateway)
+            })
+            .collect()
+    }
+
+    fn distinct_table_values(owned: &FibOwnedState, rows: &[FibRuntimeStatus]) -> (usize, usize) {
+        let receipts = owned
+            .routes
+            .values()
+            .chain(owned.in_flight.values())
+            .map(|route| std::ptr::from_ref(&**route))
+            .collect::<BTreeSet<_>>();
+        let installed = rows
+            .iter()
+            .filter(|row| row.state == FibRuntimeState::Installed)
+            .map(|row| Arc::as_ptr(row.shared_value()))
+            .collect::<BTreeSet<_>>();
+        (receipts.len(), installed.len())
+    }
+
+    #[tokio::test]
+    async fn frozen_table_rename_preserves_shared_values() {
+        let mut cfg = config();
+        cfg.tables[0].max_routes = Some(32);
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        let mut routes = shared_table_routes();
+        let first = reconcile_config_for_test(
+            cfg.clone(),
+            rib_with_routes(routes.clone()),
+            &mut fib,
+            &mut owned,
+        )
+        .await;
+        let before = distinct_table_values(&owned, &first);
+        assert_eq!(before, (2, 2));
+        cfg.tables[0].name = "renamed".into();
+        routes.push(route(v4(24), ip("192.0.2.9")));
+        let renamed =
+            reconcile_config_for_test(cfg, rib_with_routes(routes), &mut fib, &mut owned).await;
+        assert_eq!(owned.routes.len(), 32);
+        assert!(
+            owned
+                .routes
+                .values()
+                .all(|route| route.table_name == "renamed")
+        );
+        assert!(renamed.iter().all(|row| row.table_name == "renamed"));
+        assert_eq!(fib.applied.len(), 32);
+        assert_eq!(distinct_table_values(&owned, &renamed), before);
+    }
+
+    #[tokio::test]
+    async fn frozen_table_rename_rollback_preserves_shared_values() {
+        let mut candidate = config();
+        candidate.tables[0].name = "renamed".into();
+        let mut owned = FibOwnedState::default();
+        let rows = reconcile_config_for_test(
+            candidate,
+            rib_with_routes(shared_table_routes()),
+            &mut FakeFib::default(),
+            &mut owned,
+        )
+        .await;
+        let first = owned.routes.values().next().unwrap().clone();
+        owned.in_flight.insert(first.key, first.clone());
+        let mut unresolved = UnresolvedHolds::default();
+        unresolved.routes.insert(
+            first.key,
+            UnresolvedHold {
+                route: first.clone(),
+                op_kind: UnresolvedOpKind::Add,
+            },
+        );
+        let before = distinct_table_values(&owned, &rows);
+        assert_eq!(before, (2, 2));
+        let pinned = Arc::new(rows);
+        let (tx, rx) = watch::channel(Arc::clone(&pinned));
+        restore_rolled_back_table_names(&config(), &mut owned, &mut unresolved, &tx);
+        let restored = rx.borrow();
+        assert!(pinned.iter().all(|row| row.table_name == "renamed"));
+        assert!(restored.iter().all(|row| row.table_name == "edge"));
+        assert_eq!(distinct_table_values(&owned, &restored), before);
+        assert!(std::ptr::eq(
+            std::ptr::from_ref(&*unresolved.routes[&first.key].route),
+            std::ptr::from_ref(&*owned.routes[&first.key])
+        ));
     }
 
     #[tokio::test]
@@ -14077,15 +14648,15 @@ metric = 200
             multipath_relax: false,
             link_bandwidth_weighted: false,
         };
-        let existing = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let existing = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut fib = FakeFib::default();
         fib.kernel.routes.insert(
             existing.key,
@@ -14502,15 +15073,15 @@ metric = 200
             metric: 200,
             prefix: target_prefix,
         };
-        let existing = FibRoute {
-            table_name: "edge".to_string(),
-            key: target_key,
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: allowed,
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let existing = FibRoute::new(
+            target_key,
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            allowed,
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut fib = FakeFib::default();
         fib.kernel.routes.insert(
             target_key,
@@ -14761,15 +15332,15 @@ metric = 200
         use netlink_packet_route::route::{
             RouteAddress, RouteAttribute, RouteFlags, RouteProtocol,
         };
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v6(64)),
-            target: FibRouteTarget::single(ip("2001:db8:ffff::1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(v6(64)),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("2001:db8:ffff::1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
 
         let msg = build_route_message(&route).unwrap();
 
@@ -14795,15 +15366,15 @@ metric = 200
     #[test]
     fn build_route_message_single_next_hop_uses_gateway_not_multipath() {
         use netlink_packet_route::route::{RouteAddress, RouteAttribute};
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
 
         let msg = build_route_message(&route).unwrap();
 
@@ -14824,15 +15395,15 @@ metric = 200
     #[test]
     fn build_route_message_scoped_link_local_uses_via_and_oif() {
         use netlink_packet_route::route::{RouteAttribute, RouteVia};
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::2"), 7)]),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::2"), 7)]),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
 
         let msg = build_route_message(&route).unwrap();
 
@@ -14858,19 +15429,19 @@ metric = 200
     #[test]
     fn build_route_message_ignores_non_link_local_scope() {
         use netlink_packet_route::route::RouteAttribute;
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::from_next_hops([FibNextHop {
+        let route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops([FibNextHop {
                 addr: ip("192.0.2.1"),
                 scope: Some(FibNextHopScope { ifindex: 7 }),
                 weight: 1,
             }]),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
 
         let msg = build_route_message(&route).unwrap();
 
@@ -14886,17 +15457,17 @@ metric = 200
     #[test]
     fn build_route_message_multi_next_hop_emits_equal_weight_multipath() {
         use netlink_packet_route::route::RouteAttribute;
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::from_next_hops(
+        let route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops(
                 [ip("192.0.2.1"), ip("192.0.2.2")].map(FibNextHop::equal),
             ),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
 
         let msg = build_route_message(&route).unwrap();
 
@@ -14931,10 +15502,10 @@ metric = 200
     #[test]
     fn build_route_message_scoped_multipath_sets_per_hop_ifindex_and_weights() {
         use netlink_packet_route::route::{RouteAttribute, RouteVia};
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::from_next_hops([
+        let route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops([
                 FibNextHop {
                     addr: ip("fe80::2"),
                     scope: Some(FibNextHopScope { ifindex: 7 }),
@@ -14946,11 +15517,11 @@ metric = 200
                     weight: 64,
                 },
             ]),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
 
         let msg = build_route_message(&route).unwrap();
 
@@ -14981,10 +15552,10 @@ metric = 200
         // unnumbered link (IPv4-via-IPv6-link-local, RFC 8950) lands as one
         // equal-cost set. The multipath mixes RTA_GATEWAY (same-family) with
         // RTA_VIA + per-hop ifindex (cross-family); the kernel accepts this.
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::from_next_hops([
+        let route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops([
                 FibNextHop::equal(ip("192.0.2.1")),
                 FibNextHop {
                     addr: ip("fe80::2"),
@@ -14992,11 +15563,11 @@ metric = 200
                     weight: 1,
                 },
             ]),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
 
         let msg = build_route_message(&route).unwrap();
 
@@ -15032,39 +15603,39 @@ metric = 200
     #[cfg(target_os = "linux")]
     #[test]
     fn build_then_extract_round_trips_multipath_set() {
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::from_next_hops(
+        let route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops(
                 [ip("192.0.2.2"), ip("192.0.2.1")].map(FibNextHop::equal),
             ),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
 
         let msg = build_route_message(&route).unwrap();
 
-        assert_eq!(extract_gateway(&msg), Some(route.target));
+        assert_eq!(extract_gateway(&msg).as_ref(), Some(&route.target));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn build_then_extract_round_trips_scoped_link_local() {
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::2"), 7)]),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::2"), 7)]),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
 
         let msg = build_route_message(&route).unwrap();
 
-        assert_eq!(extract_gateway(&msg), Some(route.target));
+        assert_eq!(extract_gateway(&msg).as_ref(), Some(&route.target));
     }
 
     #[cfg(target_os = "linux")]
@@ -15074,10 +15645,10 @@ metric = 200
         // ADR-0068: a weight encodes as rtnh_hops = weight - 1 and decodes back as
         // hops + 1, so a dumped route reconstructs the exact weighted target and
         // the reconcile diff is weight-stable.
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::from_next_hops([
+        let route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::from_next_hops([
                 FibNextHop {
                     addr: ip("192.0.2.1"),
                     scope: None,
@@ -15089,11 +15660,11 @@ metric = 200
                     weight: 64,
                 },
             ]),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
 
         let msg = build_route_message(&route).unwrap();
 
@@ -15112,7 +15683,7 @@ metric = 200
         assert_eq!(hops, vec![255, 63]);
 
         // Decode reconstructs the exact weighted target.
-        assert_eq!(extract_gateway(&msg), Some(route.target));
+        assert_eq!(extract_gateway(&msg).as_ref(), Some(&route.target));
     }
 
     #[cfg(target_os = "linux")]
@@ -15122,15 +15693,15 @@ metric = 200
         // A one-hop RTA_MULTIPATH and a plain RTA_GATEWAY for the same address
         // must extract to the same canonical target, so the kernel echoing one
         // form when we emitted the other never flaps the diff.
-        let gateway_route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(24)),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+        let gateway_route = FibRoute::new(
+            key(v4(24)),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("192.0.2.1")),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let gateway_msg = build_route_message(&gateway_route).unwrap();
 
         let mut multipath_msg = gateway_msg.clone();

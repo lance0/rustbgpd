@@ -2953,19 +2953,10 @@ async fn fib_route_snapshots(
     Ok(rx)
 }
 
-#[cfg(test)]
-thread_local! {
-    static FIB_SNAPSHOT_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 fn project_fib_route_snapshot(
     rows: Arc<Vec<fib_runtime::FibRuntimeStatus>>,
 ) -> rustbgpd_api::rib_service::FibRouteSnapshot {
-    #[cfg(test)]
-    FIB_SNAPSHOT_PROJECTIONS.with(|count| count.set(count.get() + 1));
-    let projected = rows.iter().map(fib_status_to_proto).collect();
-    drop(rows);
-    rustbgpd_api::rib_service::FibRouteSnapshot::new(projected)
+    rustbgpd_api::rib_service::FibRouteSnapshot::new(rows)
 }
 
 async fn refresh_fib_route_snapshots(
@@ -3006,52 +2997,6 @@ async fn make_fib_route_snapshot(
     fib_route_snapshots(source)
         .await
         .map(rustbgpd_api::rib_service::FibRouteSnapshotReader::new)
-}
-
-/// Project one FIB status row into the public API.
-fn fib_status_to_proto(
-    status: &fib_runtime::FibRuntimeStatus,
-) -> rustbgpd_api::proto::FibRouteStatus {
-    let sampling = status.sampling.as_ref();
-    rustbgpd_api::proto::FibRouteStatus {
-        table_name: status.table_name.clone(),
-        table_id: status.table_id,
-        metric: status.metric,
-        prefix: status.prefix.addr_string(),
-        prefix_length: u32::from(status.prefix.prefix_len()),
-        next_hop: status
-            .next_hop
-            .map_or_else(String::new, |ip| ip.to_string()),
-        next_hops: status.next_hops.iter().map(ToString::to_string).collect(),
-        peer_address: status.peer.map_or_else(String::new, |ip| ip.to_string()),
-        peer_interface: status
-            .peer_scope
-            .peer_interface()
-            .as_deref()
-            .unwrap_or_default()
-            .to_string(),
-        state: match status.state {
-            fib_runtime::FibRuntimeState::Installed => {
-                rustbgpd_api::proto::FibRouteState::Installed as i32
-            }
-            fib_runtime::FibRuntimeState::Rejected => {
-                rustbgpd_api::proto::FibRouteState::Rejected as i32
-            }
-            fib_runtime::FibRuntimeState::Failed => {
-                rustbgpd_api::proto::FibRouteState::Failed as i32
-            }
-            fib_runtime::FibRuntimeState::Unresolved => {
-                rustbgpd_api::proto::FibRouteState::Unresolved as i32
-            }
-        },
-        reason: status.reason.clone(),
-        sampling_sampled_rows: sampling.map_or(0, |s| s.sampled_rows),
-        sampling_suppressed_rows: sampling.map_or(0, |s| s.suppressed_rows),
-        sampling_total_rows: sampling.map_or(0, |s| s.total_rows),
-        sampling_max_routes: sampling.map_or(0, |s| s.max_routes),
-        sampling_sample_limit: sampling.map_or(0, |s| s.sample_limit),
-        sampling_complete: sampling.is_some_and(|s| s.suppressed_rows == 0),
-    }
 }
 
 /// Project the actor-owned BFD snapshot into the presence-aware public API.
@@ -9003,37 +8948,40 @@ mod tests {
     }
 
     fn fib_read_status(table_id: u32) -> fib_runtime::FibRuntimeStatus {
-        fib_runtime::FibRuntimeStatus {
-            table_name: "edge".to_string(),
-            table_id,
-            metric: 200,
-            prefix: rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
-                "192.0.2.0".parse().unwrap(),
-                24,
-            )),
-            next_hop: None,
-            next_hops: Vec::new(),
-            peer: None,
-            peer_scope: rustbgpd_rib::route::AspaContextId::DEFAULT,
-            state: fib_runtime::FibRuntimeState::Installed,
-            reason: "owned".to_string(),
-            sampling: None,
-        }
+        let prefix = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            "192.0.2.0".parse().unwrap(),
+            24,
+        ));
+        fib_runtime::FibRuntimeStatus::new(
+            prefix,
+            fib_runtime::FibStatusValue {
+                table_name: "edge".into(),
+                table_id,
+                metric: 200,
+                next_hop: None,
+                next_hops: fib_runtime::FibNextHops::None,
+                peer: None,
+                peer_scope: rustbgpd_rib::route::AspaContextId::DEFAULT,
+                state: fib_runtime::FibRuntimeState::Installed,
+                reason: "owned".into(),
+                sampling: None,
+            },
+        )
     }
 
     #[tokio::test]
     async fn fib_snapshot_reuses_projection_between_publications() {
-        let status = fib_read_status(1000);
-        let (_tx, rx) = tokio::sync::watch::channel(Arc::new(vec![status]));
-        FIB_SNAPSHOT_PROJECTIONS.with(|count| count.set(0));
+        let source = Arc::new(vec![fib_read_status(1000)]);
+        let source_ptr = source.as_ptr();
+        let (_tx, rx) = tokio::sync::watch::channel(source);
         let provider = make_fib_route_snapshot(rx).await.unwrap();
-        assert_eq!(
-            FIB_SNAPSHOT_PROJECTIONS.with(std::cell::Cell::get),
-            0,
-            "initial projection ran on the executor"
-        );
         provider.with_snapshot(|first| {
             assert_eq!(first.len(), 1);
+            assert_eq!(
+                first.as_ptr(),
+                source_ptr,
+                "API snapshot copied the runtime rows"
+            );
             provider.with_snapshot(|second| {
                 assert_eq!(
                     first.as_ptr(),
@@ -9110,14 +9058,14 @@ mod tests {
                             .into(),
                     );
                     if shape == "all" {
-                        row.table_name = format!("table{}", i % 4);
+                        row.table_name = format!("table{}", i % 4).into();
                         row.table_id += i % 4;
                         row.state = [
                             fib_runtime::FibRuntimeState::Installed,
                             fib_runtime::FibRuntimeState::Rejected,
                             fib_runtime::FibRuntimeState::Failed,
                         ][i as usize % 3];
-                        row.reason = format!("reason{}", i % 2);
+                        row.reason = format!("reason{}", i % 2).into();
                     }
                     row
                 })
@@ -13228,27 +13176,32 @@ mod tests {
         let scoped = Some(Arc::<str>::from("eth0"));
         let scope = fib::interface_scope("eth0");
         let link_local: std::net::IpAddr = "fe80::1".parse().unwrap();
-        let mut fib = fib_runtime::FibRuntimeStatus {
-            table_name: "edge".to_string(),
-            table_id: 1000,
-            metric: 200,
+        let mut fib = fib_runtime::FibRuntimeStatus::new(
             prefix,
-            next_hop: None,
-            next_hops: Vec::new(),
-            peer: Some(link_local),
-            peer_scope: scope,
-            state: fib_runtime::FibRuntimeState::Installed,
-            reason: "owned".to_string(),
-            sampling: None,
-        };
-        let row = fib_status_to_proto(&fib);
+            fib_runtime::FibStatusValue {
+                table_name: "edge".into(),
+                table_id: 1000,
+                metric: 200,
+                next_hop: None,
+                next_hops: fib_runtime::FibNextHops::None,
+                peer: Some(link_local),
+                peer_scope: scope,
+                state: fib_runtime::FibRuntimeState::Installed,
+                reason: "owned".into(),
+                sampling: None,
+            },
+        );
+        let row = rustbgpd_api::fib_status::fib_status_to_proto(&fib);
         assert_eq!(
             (row.peer_address.as_str(), row.peer_interface.as_str()),
             ("fe80::1", "eth0")
         );
         fib.peer = Some("192.0.2.9".parse().unwrap());
         fib.peer_scope = rustbgpd_rib::route::AspaContextId::DEFAULT;
-        assert_eq!(fib_status_to_proto(&fib).peer_interface, "");
+        assert_eq!(
+            rustbgpd_api::fib_status::fib_status_to_proto(&fib).peer_interface,
+            ""
+        );
 
         let row = blackhole_status_to_proto(&blackhole::BlackholeStatus {
             prefix,

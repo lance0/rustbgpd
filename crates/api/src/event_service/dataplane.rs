@@ -1,5 +1,6 @@
 use tokio::sync::broadcast;
 
+use crate::fib_status::{FibRuntimeState, FibRuntimeStatus};
 use crate::proto;
 use crate::rib_service::{BlackholeDiscardSnapshotFn, FibRouteSnapshotReader};
 
@@ -39,7 +40,7 @@ fn count_blackhole_statuses(rows: &[proto::BlackholeDiscard]) -> DataplaneSummar
     summary
 }
 
-pub(crate) fn count_fib_statuses(rows: &[proto::FibRouteStatus]) -> DataplaneSummary {
+pub(crate) fn count_fib_statuses(rows: &[FibRuntimeStatus]) -> DataplaneSummary {
     let mut summary = DataplaneSummary {
         source: "fib",
         installed: 0,
@@ -47,14 +48,14 @@ pub(crate) fn count_fib_statuses(rows: &[proto::FibRouteStatus]) -> DataplaneSum
         failed: 0,
     };
     for row in rows {
-        match proto::FibRouteState::try_from(row.state) {
-            Ok(proto::FibRouteState::Installed) => summary.installed += 1,
-            Ok(proto::FibRouteState::Rejected) => summary.rejected += 1,
-            Ok(proto::FibRouteState::Failed) => summary.failed += 1,
+        match row.state {
+            FibRuntimeState::Installed => summary.installed += 1,
+            FibRuntimeState::Rejected => summary.rejected += 1,
+            FibRuntimeState::Failed => summary.failed += 1,
             // The legacy dataplane summary intentionally remains a stable
             // three-bucket installed/rejected/failed surface. Operators use
             // ListFibRoutes and bgp_fib_routes_unresolved for held rows.
-            Ok(proto::FibRouteState::Unresolved | proto::FibRouteState::Unspecified) | Err(_) => {}
+            FibRuntimeState::Unresolved => {}
         }
     }
     summary
@@ -63,7 +64,7 @@ pub(crate) fn count_fib_statuses(rows: &[proto::FibRouteStatus]) -> DataplaneSum
 #[cfg(test)]
 pub(super) fn dataplane_summaries(
     blackholes: &[proto::BlackholeDiscard],
-    fib_routes: &[proto::FibRouteStatus],
+    fib_routes: &[FibRuntimeStatus],
 ) -> Vec<DataplaneSummary> {
     vec![
         count_blackhole_statuses(blackholes),
@@ -179,15 +180,8 @@ mod tests {
     #[test]
     fn legacy_three_bucket_summary_ignores_unresolved_rows() {
         let summary = count_fib_statuses(&[
-            proto::FibRouteStatus {
-                state: proto::FibRouteState::Installed as i32,
-                ..Default::default()
-            },
-            proto::FibRouteStatus {
-                state: proto::FibRouteState::Unresolved as i32,
-                reason: "next_hop_unresolved".to_string(),
-                ..Default::default()
-            },
+            crate::test_support::fib_status(proto::FibRouteState::Installed),
+            crate::test_support::fib_status(proto::FibRouteState::Unresolved),
         ]);
 
         assert_eq!(summary.installed, 1);

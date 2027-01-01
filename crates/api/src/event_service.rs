@@ -1634,10 +1634,10 @@ mod tests {
 
         // No yield between watch admission and a lasting change. A spawned
         // poller that has not taken its baseline yet would swallow this update.
-        fib_routes.send_replace(crate::rib_service::FibRouteSnapshot::new(vec![
+        fib_routes.send_replace(crate::rib_service::FibRouteSnapshot::new(Arc::new(vec![
             fib_status(proto::FibRouteState::Installed),
             fib_status(proto::FibRouteState::Failed),
-        ]));
+        ])));
 
         let event = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
             .await

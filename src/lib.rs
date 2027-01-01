@@ -103,7 +103,7 @@ pub mod bench_internals {
             routes: intent.routes.len(),
             drops: intent.drops.len(),
             frozen_tables: intent.frozen_tables.len(),
-            frozen_eligible_keys: intent.frozen_eligible_keys.len(),
+            frozen_eligible_keys: intent.retained_keys.len(),
         }
     }
 }

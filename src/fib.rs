@@ -18,6 +18,8 @@ use rustbgpd_wire::Prefix;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
+use std::ops::Deref;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::FibTableConfig;
@@ -127,9 +129,10 @@ pub(crate) struct FibIntent {
     /// Tables frozen at their `max_routes` limit. Keep the limit even when
     /// every eligible row is owned and there are no rejection examples.
     pub frozen_tables: BTreeMap<FibTableKey, u32>,
-    /// Route keys still eligible while their table is frozen. Kept separate
-    /// from `drops` so operator status payloads can stay bounded.
-    pub frozen_eligible_keys: BTreeSet<FibRouteKey>,
+    /// Eligible keys whose owned value is the desired value, either by
+    /// exact comparison or because a frozen table forbids replacements.
+    /// A frozen table also records unowned keys for rejection sampling.
+    pub retained_keys: BTreeSet<FibRouteKey>,
 }
 
 impl FibIntent {
@@ -147,7 +150,7 @@ impl FibIntent {
     /// reconcile pass).
     ///
     /// Returns every key confirmed by the exact lookup (including keys that
-    /// were already present in `routes` or `frozen_eligible_keys`).
+    /// were already present in `routes` or `retained_keys`).
     pub(crate) fn merge_exact(
         &mut self,
         exact: Self,
@@ -162,18 +165,18 @@ impl FibIntent {
         if !exact_present.is_empty() {
             self.routes
                 .retain(|key, _| !exact_present.contains(&key.prefix));
-            self.frozen_eligible_keys
+            self.retained_keys
                 .retain(|key| !exact_present.contains(&key.prefix));
         }
         let mut exact_confirmed = BTreeSet::new();
-        for key in exact.frozen_eligible_keys {
+        for key in exact.retained_keys {
             exact_confirmed.insert(key);
-            self.frozen_eligible_keys.insert(key);
+            self.retained_keys.insert(key);
         }
         for (key, route) in exact.routes {
             exact_confirmed.insert(key);
             if self.frozen_tables.contains_key(&key.table_key()) {
-                self.frozen_eligible_keys.insert(key);
+                self.retained_keys.insert(key);
             } else {
                 self.routes.insert(key, route);
             }
@@ -246,7 +249,7 @@ impl FibIntent {
                 })
                 .count(),
             total: self
-                .frozen_eligible_keys
+                .retained_keys
                 .iter()
                 .filter(|key| key.table_key() == table_key && !owned.routes.contains_key(key))
                 .count(),
@@ -255,7 +258,7 @@ impl FibIntent {
             if key.table_key() != table_key {
                 return true;
             }
-            self.frozen_eligible_keys.insert(*key);
+            self.retained_keys.insert(*key);
             if !owned.routes.contains_key(key) {
                 push_route_limit_drop(
                     &mut self.drops,
@@ -320,13 +323,12 @@ impl FibRouteKey {
     }
 }
 
-/// One desired daemon-owned kernel route plus status metadata.
+/// Value half of a [`FibRoute`] shared by routes with the same table, target,
+/// peer and path metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FibRoute {
+pub(crate) struct FibRouteValue {
     /// Operator-facing table name from `[[fib_tables]]`.
     pub table_name: String,
-    /// Linux route identity.
-    pub key: FibRouteKey,
     /// Kernel forwarding value.
     pub target: FibRouteTarget,
     /// Peer that supplied the Loc-RIB best route.
@@ -341,9 +343,179 @@ pub(crate) struct FibRoute {
     pub path_id: u32,
 }
 
-impl FibRoute {
-    fn same_owned_row(&self, other: &Self) -> bool {
+impl FibRouteValue {
+    /// Value equality that also compares the selected best next-hop, which
+    /// [`FibRouteTarget`] equality deliberately omits.
+    fn same_value(&self, other: &Self) -> bool {
         self == other && self.target.primary_next_hop() == other.target.primary_next_hop()
+    }
+
+    /// Match a projected row's value fields without allocating its table name.
+    fn matches_projection(
+        &self,
+        table_name: &str,
+        target: &FibRouteTarget,
+        peer: IpAddr,
+        peer_scope: AspaContextId,
+        origin_type: RouteOrigin,
+        path_id: u32,
+    ) -> bool {
+        self.table_name == table_name
+            && self.target == *target
+            && self.target.primary_next_hop() == target.primary_next_hop()
+            && self.peer == peer
+            && self.peer_scope == peer_scope
+            && self.origin_type == origin_type
+            && self.path_id == path_id
+    }
+}
+
+/// One desired daemon-owned kernel route plus status metadata.
+///
+/// The route identity stays inline; the remaining fields live behind one
+/// `Arc` because routes in a full table mostly share table, next-hop, peer
+/// and path metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FibRoute {
+    /// Linux route identity.
+    pub key: FibRouteKey,
+    value: Arc<FibRouteValue>,
+}
+
+impl Deref for FibRoute {
+    type Target = FibRouteValue;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for FibRoute {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.value)
+    }
+}
+
+impl FibRoute {
+    pub(crate) fn new(
+        key: FibRouteKey,
+        table_name: String,
+        target: FibRouteTarget,
+        peer: IpAddr,
+        peer_scope: AspaContextId,
+        origin_type: RouteOrigin,
+        path_id: u32,
+    ) -> Self {
+        Self {
+            key,
+            value: Arc::new(FibRouteValue {
+                table_name,
+                target,
+                peer,
+                peer_scope,
+                origin_type,
+                path_id,
+            }),
+        }
+    }
+
+    pub(crate) fn with_value(key: FibRouteKey, value: Arc<FibRouteValue>) -> Self {
+        Self { key, value }
+    }
+
+    /// Rename a set of receipts without splitting a shared value into one
+    /// allocation per prefix. A value can span tables when loaded from disk,
+    /// so the source allocation alone does not identify its new label.
+    pub(crate) fn rename_tables<'a>(
+        routes: impl Iterator<Item = &'a mut Self>,
+        names: &BTreeMap<FibTableKey, &str>,
+    ) -> bool {
+        let mut renamed = BTreeMap::new();
+        let mut changed = false;
+        for route in routes {
+            let table = route.key.table_key();
+            let Some(&name) = names.get(&table) else {
+                continue;
+            };
+            if route.table_name == name {
+                continue;
+            }
+            changed = true;
+            let source = (table, Arc::as_ptr(&route.value));
+            // Look up even the last reference to a previously shared value.
+            if let Some(value) = renamed.get(&source) {
+                route.value = Arc::clone(value);
+            } else if let Some(unique) = Arc::get_mut(&mut route.value) {
+                name.clone_into(&mut unique.table_name);
+            } else {
+                name.clone_into(&mut Arc::make_mut(&mut route.value).table_name);
+                renamed.insert(source, Arc::clone(&route.value));
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn restore_peer_scope(&mut self, scope: AspaContextId) {
+        Arc::make_mut(&mut self.value).peer_scope = scope;
+    }
+
+    fn same_owned_row(&self, other: &Self) -> bool {
+        self.key == other.key && self.value.same_value(&other.value)
+    }
+}
+
+/// Reuse the previous route's shared value when consecutive owned rows carry
+/// the same value fields. Use while loading the persisted owned-state file,
+/// whose rows are written in route-key order.
+#[derive(Default)]
+pub(crate) struct FibRouteValueSharer {
+    previous: Option<Arc<FibRouteValue>>,
+}
+
+impl FibRouteValueSharer {
+    fn project(
+        &mut self,
+        key: FibRouteKey,
+        table: &str,
+        route: &Route,
+        target: FibRouteTarget,
+    ) -> FibRoute {
+        let peer = route.peer.addr();
+        let scope = source_scope(route);
+        if let Some(value) = &self.previous
+            && value.matches_projection(
+                table,
+                &target,
+                peer,
+                scope,
+                route.origin_type,
+                route.path_id,
+            )
+        {
+            return FibRoute::with_value(key, Arc::clone(value));
+        }
+        let projected = FibRoute::new(
+            key,
+            table.to_owned(),
+            target,
+            peer,
+            scope,
+            route.origin_type,
+            route.path_id,
+        );
+        self.previous = Some(Arc::clone(&projected.value));
+        projected
+    }
+
+    pub(crate) fn reuse(&mut self, mut route: FibRoute) -> FibRoute {
+        match &self.previous {
+            Some(previous) if previous.same_value(&route.value) => {
+                route.value = Arc::clone(previous);
+            }
+            _ => self.previous = Some(Arc::clone(&route.value)),
+        }
+        route
     }
 }
 
@@ -365,7 +537,10 @@ impl FibRoute {
 /// next-hop *set* are the same kernel route regardless of which member was best,
 /// so the reconcile diff must not flap when only best-path provenance moves.
 #[derive(Debug, Clone)]
-pub(crate) struct FibRouteTarget {
+pub(crate) struct FibRouteTarget(std::sync::Arc<FibRouteHops>);
+
+#[derive(Debug, Clone)]
+pub(crate) struct FibRouteHops {
     /// Gateway / next-hop entries, sorted ascending by address and deduplicated.
     pub next_hops: Vec<FibNextHop>,
     /// The selected best route's scoped next-hop.
@@ -446,6 +621,14 @@ fn canonicalize_next_hops(next_hops: &mut Vec<FibNextHop>) {
     }
 }
 
+impl std::ops::Deref for FibRouteTarget {
+    type Target = FibRouteHops;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl PartialEq for FibRouteTarget {
     fn eq(&self, other: &Self) -> bool {
         self.next_hops == other.next_hops
@@ -459,10 +642,10 @@ impl FibRouteTarget {
     /// multipath, so the weight is never emitted to the kernel).
     pub(crate) fn single(next_hop: IpAddr) -> Self {
         let best = FibNextHop::equal(next_hop);
-        Self {
+        Self(std::sync::Arc::new(FibRouteHops {
             next_hops: vec![best],
             best,
-        }
+        }))
     }
 
     /// Build from a known best plus an arbitrary weighted set (e.g. projection or
@@ -496,7 +679,7 @@ impl FibRouteTarget {
             .copied()
             .find(|nh| nh.addr == best.addr && nh.scope == best.scope)
             .expect("best next-hop is inserted before canonicalization");
-        Self { next_hops, best }
+        Self(std::sync::Arc::new(FibRouteHops { next_hops, best }))
     }
 
     /// Kernel-observed path: a dumped route carries no BGP best-path metadata,
@@ -507,7 +690,7 @@ impl FibRouteTarget {
         let mut next_hops: Vec<FibNextHop> = next_hops.into_iter().collect();
         canonicalize_next_hops(&mut next_hops);
         let best = next_hops[0];
-        Self { next_hops, best }
+        Self(std::sync::Arc::new(FibRouteHops { next_hops, best }))
     }
 
     /// The single representative next-hop for surface paths (per-route status,
@@ -874,11 +1057,73 @@ impl FibDrop {
 
 /// Pure route operation plan for the Linux apply actor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct FibPlan {
+pub(crate) struct FibPlan<Ops = PendingOps> {
     /// Ordered route operations.
-    pub ops: Vec<FibOp>,
+    pub ops: Ops,
     /// Conflicts or projection drops that suppressed an operation.
     pub drops: Vec<FibDrop>,
+}
+
+/// A key occurs at most once in a diff. Its inputs therefore remain valid
+/// until that operation runs, even as earlier keys commit to `owned`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingOp {
+    Add(FibRouteKey),
+    Repair(FibRouteKey),
+    Replace(FibRouteKey),
+    Adopt(FibRouteKey),
+    Remove(FibRouteKey),
+    Forget(FibRouteKey),
+}
+
+impl PendingOp {
+    pub(crate) fn expand(self, intent: &FibIntent, owned: &FibOwnedState) -> FibOp {
+        match self {
+            Self::Add(key) => FibOp::Add(intent.routes[&key].clone()),
+            Self::Repair(key) => FibOp::Add(owned.routes[&key].clone()),
+            Self::Replace(key) => FibOp::Replace {
+                previous: owned.routes[&key].clone(),
+                desired: intent.routes[&key].clone(),
+            },
+            Self::Adopt(key) => FibOp::Adopt(intent.routes[&key].clone()),
+            Self::Remove(key) => FibOp::Remove(owned.routes[&key].clone()),
+            Self::Forget(key) => FibOp::Forget(key),
+        }
+    }
+}
+
+/// Bound each allocation instead of doubling one contiguous plan. Only
+/// the current request needs a full route (two for replacement).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PendingOps(Vec<Vec<PendingOp>>);
+
+impl PendingOps {
+    fn push(&mut self, op: PendingOp) {
+        const PAGE: usize = 4096;
+        if self.0.last().is_none_or(|page| page.len() == PAGE) {
+            self.0.push(Vec::new());
+        }
+        self.0.last_mut().expect("page allocated").push(op);
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &PendingOp> {
+        self.0.iter().flatten()
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&PendingOp) -> bool) {
+        for page in &mut self.0 {
+            page.retain(&mut keep);
+        }
+        self.0.retain(|page| !page.is_empty());
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.iter().map(Vec::len).sum()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// One pure FIB operation. No netlink is performed in this slice.
@@ -1098,6 +1343,7 @@ struct FibProjectionState {
     intent: FibIntent,
     route_limit_drops: RouteLimitDropCounters,
     filter_drops: BTreeMap<FibFilterDropKind, RouteLimitDropCounters>,
+    values: FibRouteValueSharer,
 }
 
 /// Streaming projection state used by the runtime's bounded RIB page walk.
@@ -1136,6 +1382,7 @@ impl FibIntentBuilder {
                     intent: FibIntent::default(),
                     route_limit_drops: RouteLimitDropCounters::default(),
                     filter_drops: BTreeMap::new(),
+                    values: FibRouteValueSharer::default(),
                 })
                 .collect(),
             peer_groups: peer_groups.clone(),
@@ -1254,19 +1501,24 @@ impl FibIntentBuilder {
                 {
                     continue;
                 }
-                let projected = FibRoute {
-                    table_name: table.name.to_string(),
-                    key,
-                    // Pin `best` to the selected best route's next-hop (guaranteed
-                    // present by the check above) so the scalar surface stays
-                    // consistent with the row's best-route metadata.
-                    target: FibRouteTarget::from_set_with_best_hop(best_next_hop, eligible),
-                    peer: route.peer.addr(),
-                    peer_scope: source_scope(route),
-                    origin_type: route.origin_type,
-                    path_id: route.path_id,
-                };
-                state.intent.routes.insert(key, projected);
+                // Pin `best` to the selected best route's next-hop (guaranteed
+                // present by the check above) so the scalar surface stays
+                // consistent with the row's best-route metadata.
+                let target = FibRouteTarget::from_set_with_best_hop(best_next_hop, eligible);
+                let projected = state.values.project(key, table.name, route, target);
+                // The dump can still switch an in-flight key to its alternate.
+                // Keep an independent desired value for those keys.
+                if owned.is_some_and(|prior| {
+                    !prior.in_flight.contains_key(&key)
+                        && prior
+                            .routes
+                            .get(&key)
+                            .is_some_and(|row| row.same_owned_row(&projected))
+                }) {
+                    state.intent.retained_keys.insert(key);
+                } else {
+                    state.intent.routes.insert(key, projected);
+                }
             }
         }
         deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
@@ -1306,9 +1558,7 @@ impl FibIntentBuilder {
             test_probes::record_builder_drain(state.intent.drops.len());
             intent.drops.extend(state.intent.drops);
             intent.frozen_tables.extend(state.intent.frozen_tables);
-            intent
-                .frozen_eligible_keys
-                .extend(state.intent.frozen_eligible_keys);
+            intent.retained_keys.append(&mut state.intent.retained_keys);
         }
         if !intent.filter_drop_totals.is_empty() {
             annotate_filter_drops(&mut intent.drops, &intent.filter_drop_totals, None);
@@ -1428,7 +1678,9 @@ fn record_if_over_route_limit(
     route: &Route,
     limit: u32,
 ) -> bool {
-    let projected_len = intent.routes.len() + usize::from(!intent.routes.contains_key(&key));
+    let projected_len = intent.routes.len()
+        + intent.retained_keys.len()
+        + usize::from(!intent.routes.contains_key(&key) && !intent.retained_keys.contains(&key));
     // Each projection state builds one table. Freeze on all eligible keys,
     // but spend the rejection sample only on rows we do not already own.
     let is_owned = |key: &FibRouteKey| owned.is_some_and(|state| state.routes.contains_key(key));
@@ -1438,13 +1690,13 @@ fn record_if_over_route_limit(
         }
         intent.frozen_tables.insert(key.table_key(), limit);
         for projected in std::mem::take(&mut intent.routes).into_values() {
-            intent.frozen_eligible_keys.insert(projected.key);
+            intent.retained_keys.insert(projected.key);
             if !is_owned(&projected.key) {
                 push_route_limit_drop(&mut intent.drops, table_name, &projected, limit, counters);
             }
         }
     }
-    intent.frozen_eligible_keys.insert(key);
+    intent.retained_keys.insert(key);
     if is_owned(&key) {
         return true;
     }
@@ -1599,7 +1851,7 @@ pub(crate) fn compute_fib_diff(
     kernel: &FibKernelSnapshot,
 ) -> FibPlan {
     let mut plan = FibPlan {
-        ops: Vec::new(),
+        ops: PendingOps::default(),
         drops: intent
             .drops
             .iter()
@@ -1615,14 +1867,14 @@ pub(crate) fn compute_fib_diff(
 
     let mut desired = ordered_lookup(&intent.routes);
     for (key, owned_route) in &owned.routes {
-        if intent.frozen_tables.contains_key(&key.table_key())
-            && (intent.frozen_eligible_keys.contains(key) || desired(key).is_some())
+        if intent.retained_keys.contains(key)
+            || (intent.frozen_tables.contains_key(&key.table_key()) && desired(key).is_some())
         {
             match kernel.routes.get(key) {
                 Some(first) if !kernel.contains_owned(first, owned_route) => {
                     push_owned_route_drifted(&mut plan, owned_route);
                 }
-                None => plan.ops.push(FibOp::Add(owned_route.clone())),
+                None => plan.ops.push(PendingOp::Repair(*key)),
                 Some(_) => {}
             }
             continue;
@@ -1637,7 +1889,7 @@ pub(crate) fn compute_fib_diff(
             Some(first) if kernel.delete_conflict(first, owned_route) => {
                 plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
             }
-            _ => plan.ops.push(FibOp::Remove(owned_route.clone())),
+            _ => plan.ops.push(PendingOp::Remove(*key)),
         }
     }
 
@@ -1649,7 +1901,7 @@ pub(crate) fn compute_fib_diff(
         }
         match (prior(key), observed(key)) {
             (None | Some(_), None) => {
-                plan.ops.push(FibOp::Add(desired.clone()));
+                plan.ops.push(PendingOp::Add(*key));
             }
             (None, Some(_)) => {
                 plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
@@ -1670,10 +1922,7 @@ pub(crate) fn compute_fib_diff(
                     plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
                     continue;
                 }
-                plan.ops.push(FibOp::Replace {
-                    previous: previous.clone(),
-                    desired: desired.clone(),
-                });
+                plan.ops.push(PendingOp::Replace(*key));
             }
             (Some(owned_route), Some(_)) => {
                 // Kernel value already matches desired, but the best
@@ -1682,7 +1931,7 @@ pub(crate) fn compute_fib_diff(
                 // metadata refresh so `ListFibRoutes` does not
                 // report stale provenance.
                 if !owned_route.same_owned_row(desired) {
-                    plan.ops.push(FibOp::Adopt(desired.clone()));
+                    plan.ops.push(PendingOp::Adopt(*key));
                 }
             }
         }
@@ -1695,7 +1944,20 @@ fn push_owned_route_drifted(plan: &mut FibPlan, route: &FibRoute) {
     plan.drops.push(FibDrop::OwnedRouteDrifted {
         route: route.clone(),
     });
-    plan.ops.push(FibOp::Forget(route.key));
+    plan.ops.push(PendingOp::Forget(route.key));
+}
+
+#[cfg(test)]
+pub(crate) fn expanded_diff(
+    intent: &FibIntent,
+    owned: &FibOwnedState,
+    kernel: &FibKernelSnapshot,
+) -> FibPlan<Vec<FibOp>> {
+    let plan = compute_fib_diff(intent, owned, kernel);
+    FibPlan {
+        ops: plan.ops.iter().map(|op| op.expand(intent, owned)).collect(),
+        drops: plan.drops,
+    }
 }
 
 /// Update owned state after a successful future apply operation.
@@ -1743,6 +2005,7 @@ mod tests {
     use rustbgpd_rib::{FibInstallNextHop, Route, RouteOrigin};
     use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, Prefix};
 
+    use super::expanded_diff as compute_fib_diff;
     use super::*;
 
     /// Wrap a single best route as a one-next-hop install candidate (the
@@ -1873,15 +2136,15 @@ mod tests {
     }
 
     fn one_route(key: FibRouteKey, next_hop: &str) -> FibRoute {
-        FibRoute {
-            table_name: "edge".to_string(),
+        FibRoute::new(
             key,
-            target: FibRouteTarget::single(ip(next_hop)),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        }
+            "edge".to_string(),
+            FibRouteTarget::single(ip(next_hop)),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        )
     }
 
     fn kernel(next_hop: &str, protocol: FibKernelProtocol) -> FibKernelRoute {
@@ -2078,11 +2341,19 @@ mod tests {
         ));
     }
 
-    /// The source scope rides in padding: one row per installed route, so
-    /// a field that grows this costs memory per route at full table.
     #[test]
-    fn fib_route_layout_is_136_bytes() {
-        assert_eq!(size_of::<FibRoute>(), 136);
+    fn fib_route_layout_is_40_bytes() {
+        assert!(size_of::<FibRoute>() <= 40);
+    }
+    #[test]
+    fn kernel_rows_keep_shared_forwarding_values() {
+        assert!(size_of::<FibKernelRoute>() <= 16);
+        let target = FibRouteTarget::single(ip("192.0.2.1"));
+        let copy = target.clone();
+        assert!(std::ptr::eq(
+            target.next_hops.as_ptr(),
+            copy.next_hops.as_ptr()
+        ));
     }
 
     /// A route learned from a link-local neighbor projects with the
@@ -2299,13 +2570,8 @@ mod tests {
             let intent = builder.finish();
             assert_eq!(intent.routes, expected.routes);
             assert_eq!(intent.drops.len(), 3);
-            assert_eq!(intent.frozen_eligible_keys.len(), 3);
-            assert!(
-                intent
-                    .frozen_eligible_keys
-                    .iter()
-                    .all(|k| k.table_id == 1000)
-            );
+            assert_eq!(intent.retained_keys.len(), 3);
+            assert!(intent.retained_keys.iter().all(|k| k.table_id == 1000));
         }
     }
 
@@ -2347,7 +2613,7 @@ mod tests {
             table_id: 1000,
             metric: 200,
         }));
-        assert_eq!(intent.frozen_eligible_keys.len(), 150);
+        assert_eq!(intent.retained_keys.len(), 150);
         assert_eq!(
             intent
                 .drops
@@ -2517,6 +2783,48 @@ mod tests {
     }
 
     #[test]
+    fn pending_operations_store_only_keys_across_pages() {
+        let mut intent = FibIntent::default();
+        for i in 0..8193 {
+            let route = one_route(key(v6_prefix(i, 48)), "2001:db8::1");
+            intent.routes.insert(route.key, route);
+        }
+        let owned = FibOwnedState::default();
+        let plan = super::compute_fib_diff(&intent, &owned, &FibKernelSnapshot::default());
+        assert_eq!(plan.ops.len(), intent.routes.len());
+        let bytes: usize = plan.ops.iter().map(std::mem::size_of_val).sum();
+        assert!(bytes <= 40 * intent.routes.len(), "{bytes} pending bytes");
+        assert!(plan.ops.0.iter().all(|page| page.capacity() <= 4096));
+        for (op, route) in plan.ops.iter().zip(intent.routes.values()) {
+            assert_eq!(op.expand(&intent, &owned), FibOp::Add(route.clone()));
+        }
+    }
+
+    #[test]
+    fn steady_pages_reuse_owned_values_but_repair_missing_kernel_rows() {
+        let tables = [table("edge", 1000, 200, &["ipv4_unicast"])];
+        let rows = candidates(
+            (1..=32)
+                .map(|i| route(v4_prefix(i, 24), ip("203.0.113.1"), RouteOrigin::Ebgp, 0))
+                .collect(),
+        );
+        let owned = FibOwnedState {
+            routes: project_fib_intent(&tables, &rows).routes,
+            ..Default::default()
+        };
+        let mut builder = FibIntentBuilder::new(&tables, &BTreeMap::new());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        for page in rows.chunks(8) {
+            assert!(builder.push_until(page, deadline, &owned));
+        }
+        let intent = builder.finish();
+        assert_eq!(intent.routes.len(), 0, "duplicate desired route values");
+        let plan = compute_fib_diff(&intent, &owned, &FibKernelSnapshot::default());
+        assert_eq!(plan.ops.len(), 32);
+        assert!(plan.ops.iter().all(|op| matches!(op, FibOp::Add(_))));
+    }
+
+    #[test]
     fn desired_absent_from_owned_and_kernel_emits_add() {
         let route = one_route(key(v4_prefix(2, 24)), "203.0.113.1");
         let intent = FibIntent {
@@ -2660,7 +2968,7 @@ mod tests {
             routes: BTreeMap::from([(desired.key, desired)]),
             drops: vec![],
             frozen_tables: BTreeMap::from([(previous.key.table_key(), 1)]),
-            frozen_eligible_keys: BTreeSet::from([previous.key]),
+            retained_keys: BTreeSet::from([previous.key]),
             ..FibIntent::default()
         };
 
@@ -2718,7 +3026,7 @@ mod tests {
                 1,
             )]),
             frozen_tables: BTreeMap::from([(key_a_p1.table_key(), 1)]),
-            frozen_eligible_keys: BTreeSet::from([key_a_p1]),
+            retained_keys: BTreeSet::from([key_a_p1]),
         };
         let exact_intent = FibIntent {
             routes: BTreeMap::from([
@@ -2738,7 +3046,7 @@ mod tests {
             page_intent.routes
         );
         assert_eq!(
-            page_intent.frozen_eligible_keys,
+            page_intent.retained_keys,
             BTreeSet::from([key_a_p1, key_a_p3]),
             "missed key in frozen table preserves eligibility"
         );
@@ -2786,7 +3094,7 @@ mod tests {
             "newly frozen table must have no routes left in intent.routes"
         );
         assert_eq!(
-            page_intent.frozen_eligible_keys,
+            page_intent.retained_keys,
             BTreeSet::from([key(p), key(q), key(r)]),
             "merged eligible set must include R, P, and Q"
         );
@@ -2863,7 +3171,7 @@ mod tests {
 
         assert_eq!(page_intent.routes.len(), 0);
         assert_eq!(
-            page_intent.frozen_eligible_keys.len(),
+            page_intent.retained_keys.len(),
             160,
             "overlapping octets 50..80 must be counted once"
         );
@@ -2929,7 +3237,7 @@ mod tests {
 
         assert_eq!(page_intent.routes.len(), 0);
         assert_eq!(
-            page_intent.frozen_eligible_keys,
+            page_intent.retained_keys,
             BTreeSet::from([key(p), key(q), key(r)])
         );
         assert!(
@@ -3078,10 +3386,7 @@ mod tests {
             ]),
         );
         let _ = freeze_page.merge_exact(freeze_exact, &freeze_present, &FibOwnedState::default());
-        assert_eq!(
-            freeze_page.frozen_eligible_keys,
-            BTreeSet::from([key(p), key(q)])
-        );
+        assert_eq!(freeze_page.retained_keys, BTreeSet::from([key(p), key(q)]));
         let limit_totals: Vec<_> = freeze_page
             .drops
             .iter()
@@ -3119,10 +3424,7 @@ mod tests {
             &already_frozen_present,
             &FibOwnedState::default(),
         );
-        assert_eq!(
-            already_frozen_page.frozen_eligible_keys,
-            BTreeSet::from([key(q)])
-        );
+        assert_eq!(already_frozen_page.retained_keys, BTreeSet::from([key(q)]));
     }
 
     #[test]
@@ -3947,15 +4249,15 @@ mod tests {
         // pre-canonical orders. Canonicalization must make them compare equal,
         // so the diff is a no-op.
         let key = key(v4_prefix(2, 24));
-        let owned_route = FibRoute {
-            table_name: "edge".to_string(),
+        let owned_route = FibRoute::new(
             key,
-            target: target_from_addrs(["203.0.113.1", "203.0.113.2"]),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
+            "edge".to_string(),
+            target_from_addrs(["203.0.113.1", "203.0.113.2"]),
+            ip("198.51.100.1"),
+            AspaContextId::DEFAULT,
+            RouteOrigin::Ebgp,
+            0,
+        );
         let mut desired = owned_route.clone();
         desired.target = target_from_addrs(["203.0.113.2", "203.0.113.1"]);
         let owned = FibOwnedState {
