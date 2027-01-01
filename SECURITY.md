@@ -64,13 +64,14 @@ Severity follows impact. A feature's alpha status does not lower it.
 
 ### Response Timeline
 
-- **Acknowledgment:** Within 48 hours
-- **Critical vulnerabilities, and these High ones:** a remote crash, hang,
-  or RIB wedge caused by BGP peer, RTR, or BFD input, and session hijacking
-  or authentication bypass. Patched and released within 72 hours of
-  confirmation.
-- **Other High vulnerabilities:** Prioritized for the next patch release
-- **Medium and Low vulnerabilities:** Patched in the next milestone release
+We aim to acknowledge your report within 48 hours. For urgent issues, we
+aim to share a fix, mitigation or progress update within 72 hours of
+confirmation. These are targets, not guaranteed release dates.
+
+Urgent issues include all Critical findings and these High findings:
+a remote crash, hang or RIB wedge caused by BGP peer, RTR or BFD input,
+session hijacking or authentication bypass. We prioritize other reports
+by severity.
 
 ### Compatibility of Security Fixes
 
@@ -214,8 +215,7 @@ or other private data.
 
 Integrators documenting how the rustbgp project handles disclosures can point at:
 
-- This coordinated disclosure policy, including the response timelines
-  above.
+- This coordinated disclosure policy and its response targets.
 - Private vulnerability intake via GitHub private vulnerability
   reporting, enabled on the repository.
 - CVE assignment for qualifying vulnerabilities via the GHSA flow.
