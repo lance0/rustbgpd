@@ -139,8 +139,8 @@ struct ParseState {
     /// member restores the group's setting.
     rr_clients: HashMap<String, HashSet<&'static str>>,
     /// Families that carry a setting which rustbgpd has per neighbor, by
-    /// neighbor or group: the FRR keyword and the family.
-    family_options: HashMap<String, HashSet<(&'static str, &'static str)>>,
+    /// neighbor or group: the FRR keyword, the family and the number given.
+    family_options: HashMap<String, HashMap<(&'static str, &'static str), u8>>,
     /// Neighbor keys whose family state was changed by a member-level command
     /// since the last bind.
     touched: HashSet<String>,
@@ -151,9 +151,9 @@ struct ParseState {
 }
 
 impl ParseState {
-    fn family_option(&mut self, peer: &str, keyword: &'static str, family: &'static str) {
+    fn family_option(&mut self, peer: &str, option: (&'static str, &'static str), value: u8) {
         let set = self.family_options.entry(canonical_peer_key(peer));
-        set.or_default().insert((keyword, family));
+        set.or_default().insert(option, value);
     }
 
     fn is_rr_client(&self, peer: &str, group: Option<&str>, family: &str) -> bool {
@@ -549,9 +549,11 @@ fn finalize_families(model: &mut Model, state: &ParseState) {
             neighbor.graceful_restart = neighbor.graceful_restart.or(model.frr_gr_mode);
         }
         resolve_neighbor_rr(neighbor, &active, state, &mut warnings);
+        let times = (neighbor.options.allow_own_as)
+            .or_else(|| group.and_then(|group| group.options.allow_own_as));
         for option in [
-            ("allowas-in", "allow_own_as"),
-            ("as-override", "as_override"),
+            ("allowas-in", "allow_own_as", times),
+            ("as-override", "as_override", Some(1)),
         ] {
             warn_family_option(option, neighbor, &active, state, &mut warnings);
         }
@@ -622,23 +624,25 @@ fn resolve_neighbor_rr(
     }
 }
 
-/// A setting of some families only applies to all of them in rustbgpd.
+/// A setting of some families, or with another number in each, is one setting
+/// for all of them in rustbgpd: `applied`.
 fn warn_family_option(
-    (keyword, key): (&str, &str),
+    (keyword, key, applied): (&str, &str, Option<u8>),
     neighbor: &Neighbor,
     active: &[String],
     state: &ParseState,
     warnings: &mut Vec<String>,
 ) {
-    let set: HashSet<&str> = [Some(&neighbor.address), neighbor.peer_group.as_ref()]
+    // The neighbor comes last: its own number replaces the group's.
+    let set: HashMap<&str, u8> = [neighbor.peer_group.as_ref(), Some(&neighbor.address)]
         .into_iter()
         .flatten()
         .filter_map(|name| state.family_options.get(name))
         .flatten()
-        .filter_map(|(name, family)| (*name == keyword).then_some(*family))
+        .filter_map(|((name, family), value)| (*name == keyword).then_some((*family, *value)))
         .collect();
     let others: Vec<&str> = (active.iter().map(String::as_str))
-        .filter(|family| !set.contains(family))
+        .filter(|family| !set.contains_key(family))
         .collect();
     if !set.is_empty() && !others.is_empty() {
         warnings.push(format!(
@@ -646,6 +650,23 @@ fn warn_family_option(
              the neighbor",
             neighbor.address,
             others.join(", ")
+        ));
+    }
+    let limits: Vec<(&str, u8)> = (active.iter())
+        .filter_map(|family| set.get_key_value(family.as_str()))
+        .map(|(family, value)| (*family, *value))
+        .collect();
+    if let Some(applied) = applied
+        && limits.iter().any(|(_, value)| *value != applied)
+    {
+        let limits: Vec<String> = (limits.iter())
+            .map(|(family, value)| format!("{value} for {family}"))
+            .collect();
+        warnings.push(format!(
+            "neighbor {}: {keyword} is {}; rustbgpd applies {key} = {applied} to every family of \
+             the neighbor",
+            neighbor.address,
+            limits.join(", ")
         ));
     }
 }
@@ -1161,7 +1182,7 @@ fn neighbor_line(
             if let (Some(times), Some(family)) = (times, family) {
                 let options = entry(model, state, &peer, line).options();
                 options.allow_own_as = options.allow_own_as.max(Some(times));
-                state.family_option(&peer, "allowas-in", family);
+                state.family_option(&peer, ("allowas-in", family), times);
             } else {
                 skip(
                     model,
@@ -1175,7 +1196,7 @@ fn neighbor_line(
         ["as-override"] if af.copied().unwrap_or(Af::V4).family().is_some() => {
             entry(model, state, &peer, line).options().as_override = Some(true);
             let family = af.copied().unwrap_or(Af::V4).family();
-            state.family_option(&peer, "as-override", family.expect("checked"));
+            state.family_option(&peer, ("as-override", family.expect("checked")), 1);
         }
         ["description", ..] => {
             let description = attr[1..].join(" ");
