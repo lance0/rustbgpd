@@ -2462,7 +2462,8 @@ lookup. A failed or empty lookup, or a failed connect to every address, counts
 as a failed connection attempt: it follows the same retry schedule, retained
 data expires as usual, the failure is logged, and the reason appears in
 `rbgp rpki caches` (`Last error: ...`) and `ListCaches` `last_error` until a
-later connection succeeds.
+later connection succeeds. An attempt still in progress when the retained data
+expires ends at that moment and is reported as canceled.
 
 Log lines about a host-name cache have an internal key such as `[::2]:0` in
 their `server` field: the number, in hexadecimal, is the position of the entry

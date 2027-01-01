@@ -962,7 +962,15 @@ impl RtrClient {
     }
 
     async fn connect_and_run(&mut self) -> Result<(), std::io::Error> {
+        let last_peer = self.last_peer;
         let mut stream = self.dial().await?;
+        if last_peer.is_some() && self.last_peer != last_peer {
+            // A refusal of v2 says nothing about another server. Only the first
+            // dial of an attempt starts over: if the fallback dial did too,
+            // v1-only servers that take turns would never send a table.
+            self.negotiated_version = crate::rtr_codec::RTR_VERSION_2;
+            self.v2_reprobe_at = None;
+        }
         let mut disconnect_sent = false;
         self.send_enhanced(EnhancedVrpUpdate::Connected {
             server: self.config.server_addr,
@@ -4773,6 +4781,82 @@ mod tests {
         assert!(updates.try_recv().is_err());
         task.abort();
         let _ = task.await;
+    }
+
+    /// A client whose dials reach `peers` in order, and the last one from then
+    /// on.
+    fn roaming_client(peers: Vec<SocketAddr>, updates: CacheUpdateHandle) -> RtrClient {
+        let dials = AtomicUsize::new(0);
+        zero_retry_client("[::1]:0".parse().unwrap(), updates).with_dialer(move |_| {
+            let dial = dials.fetch_add(1, Ordering::SeqCst);
+            TcpStream::connect(peers[dial.min(peers.len() - 1)])
+        })
+    }
+
+    async fn accept_query(listener: &TcpListener, version: u8, query: RtrPdu) -> TcpStream {
+        let (mut stream, _) = timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("no connection")
+            .unwrap();
+        assert_eq!(read_pdu_with_version(&mut stream).await, (version, query));
+        stream
+    }
+
+    async fn refuse_v2(listener: &TcpListener) {
+        let mut stream = accept_query(listener, 2, RtrPdu::ResetQuery).await;
+        let refusal = RtrPdu::ErrorReport {
+            code: 4,
+            pdu: vec![],
+            text: "Unsupported Protocol Version".into(),
+        };
+        write_pdu_version(&mut stream, refusal, 1).await;
+    }
+
+    /// The v1 fallback is what one server answered. Another server behind the
+    /// same name is asked at v2, with no wait for the re-probe timer, and a
+    /// reconnect to it continues at v2.
+    #[tokio::test]
+    async fn another_server_is_asked_at_v2_after_a_v1_fallback() {
+        let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (a, b) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+        let (tx, mut updates) = updates(16);
+        let task = tokio::spawn(roaming_client(vec![a, a, b], tx).run());
+        refuse_v2(&old).await;
+        let mut v1 = accept_query(&old, 1, RtrPdu::ResetQuery).await;
+        write_pdus_version(&mut v1, &timed_table(100, &[1], 0, 7200), 1).await;
+        updates.recv().await.unwrap();
+        drop(v1);
+
+        let mut v2 = accept_query(&new, 2, RtrPdu::ResetQuery).await;
+        write_pdus(&mut v2, &timed_table(5, &[2], 0, 7200)).await;
+        updates.recv().await.unwrap();
+        drop(v2);
+        let resumed = RtrPdu::SerialQuery {
+            session_id: 7,
+            serial: 5,
+        };
+        accept_query(&new, 2, resumed).await;
+        task.abort();
+    }
+
+    /// Two v1-only servers that take turns: the second connection of an attempt
+    /// stays at v1 though it reaches another server, so each attempt ends with
+    /// a table instead of one more refusal.
+    #[tokio::test]
+    async fn the_fallback_connection_stays_at_v1_on_another_server() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (a, b) = (first.local_addr().unwrap(), second.local_addr().unwrap());
+        let (tx, mut updates) = updates(16);
+        let task = tokio::spawn(roaming_client(vec![a, b, a, b], tx).run());
+        for serial in [100, 200] {
+            refuse_v2(&first).await;
+            let mut v1 = accept_query(&second, 1, RtrPdu::ResetQuery).await;
+            write_pdus_version(&mut v1, &timed_table(serial, &[1], 0, 7200), 1).await;
+            updates.recv().await.unwrap();
+        }
+        task.abort();
     }
 
     /// A v2 re-probe that the cache accepts has completed negotiation, so a

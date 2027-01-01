@@ -14,7 +14,9 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 - **Fixed:** `RtrClient` sends a Reset Query when a dialer from `with_dialer`
   reaches another address than the connection before. It sent the held
-  session ID and serial, which mean nothing to another cache.
+  session ID and serial, which mean nothing to another cache. It also asks the
+  new address at protocol version 2 when the old one had accepted only
+  version 1.
 
 - **Fixed:** `RtrClient` removes expired data before reconnecting without
   delaying the next attempt by another retry interval. A wrong-length IPv4
