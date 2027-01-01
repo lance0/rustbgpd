@@ -7,10 +7,16 @@ CONSTANTS Depth, Omit
 Senders == {"A", "B", "C"}
 Peers == Senders \cup {"R"}
 Keys == {"x", "y"}
-Msg(p, op, k) == [p |-> p, op |-> op, k |-> k]
+\* The scheduling classification at inspection, not a session identity.
+\* A free place can belong to an epoch with more than 16 unfinished rows.
+Msg(p, op, k) == [p |-> p, op |-> op, k |-> k, lane |-> "quiet"]
+PaidMsg(p, op, k) == [Msg(p, op, k) EXCEPT !.lane = "paid"]
+LoadedMsg(p, op, k) == [Msg(p, op, k) EXCEPT !.lane = "loaded"]
 Event(p, op) == Msg(p, op, "-")
 Route(m) == m.op \in {"add", "drop", "bulk"}
 Small(m) == m.op \in {"add", "drop"}
+Held(m) == m.lane = "paid"
+Priority(m) == Small(m) /\ m.lane = "quiet"
 Reset(m) == m.op \in {"down", "up", "eor"}
 Paged(m) == m.op \in {"detach", "restart", "promote"}
 
@@ -76,7 +82,9 @@ Complete(s, m) ==
 \* visible key in a message too large to pass. The rest are outside Keys.
 Inputs(s, used) ==
     {Msg(p, op, k) : p \in s.up \ {"C"}, op \in {"add", "drop"}, k \in Keys}
-    \cup (IF "A" \in s.up THEN {Msg("A", "bulk", "x")} ELSE {})
+    \cup {PaidMsg(p, op, k) : p \in s.up \ {"C"}, op \in {"add", "drop"}, k \in Keys}
+    \cup (IF "A" \in s.up THEN {LoadedMsg("A", "add", "x")} ELSE {})
+    \cup (IF "A" \in s.up THEN {PaidMsg("A", "bulk", "x")} ELSE {})
     \cup {Event(p, op) : p \in s.up \ {"C"}, op \in {"eor", "down"}}
     \cup (IF s.ls THEN {Event("C", "down")} ELSE {})
     \cup {Event(p, "up") : p \in {"A", "B"} \ s.up}
@@ -84,7 +92,7 @@ Inputs(s, used) ==
     \cup (IF ~used /\ "A" \in s.up /\ s.adj["A"] # {} /\ s.gate = "off" /\ ~s.ls
           THEN {Event("A", op) : op \in {"detach", "restart", "promote"}} ELSE {})
 
-\* Longer orders exercise two paid passes of the same head, the next
+\* Longer orders exercise two credited passes of the same head, the next
 \* ordinary turn, and a returning source refreshing only part of its table.
 Burst(op) == <<Event("A", op), Event("A", "up"), Msg("B", "add", "y"),
               Msg("B", "drop", "y"), Msg("B", "add", "y"), Event("A", "eor")>>
@@ -146,14 +154,15 @@ Across(a, m) ==
 Candidate(i) ==
     LET m == queue[i].msg
         ahead == {queue[j].msg : j \in 1..(i-1)}
-    IN /\ Small(m) /\ Independent(m)
+    IN /\ Priority(m) \/ (Omit = m.lane /\ Small(m))
+       /\ Independent(m)
        /\ \A a \in ahead : Across(a, m)
        /\ (\E a \in ahead : a.op = "refresh") =>
             ~Busy /\ (\A a \in ahead : ~Reset(a))
 CanPass ==
     /\ Omit = "hold" \/ actual.gate = "off"
     /\ IF Busy THEN job.credit > 0 \/ Omit = "credit" ELSE ~owed \/ Omit = "head"
-    /\ ~(Small(Front) /\ Independent(Front))
+    /\ Omit = "headpass" \/ ~(Priority(Front) /\ Independent(Front))
     /\ ~(Busy /\ job.check /\ Independent(Front))
 
 \* An admission consumes a whole one-message distribution window. Read-only
@@ -166,6 +175,8 @@ Admit(i) ==
         rest == SubSeq(queue, 1, i-1) \o SubSeq(queue, i+1, Len(queue))
         answer == IF Omit = "answer" THEN [t.wire EXCEPT !["x"] = "-"] ELSE t.wire
         early == m.op = "refresh" /\ answer # Image(actual)
+        held_pass == pass /\ m.lane # "quiet"
+        head_pass == pass /\ Priority(Front) /\ Independent(Front)
     IN /\ actual' = [t EXCEPT !.order[m.p] = Append(@, queue[i].id)]
        /\ queue' = IF pass /\ Omit = "position" THEN Append(Tail(rest), Head(rest)) ELSE rest
        /\ owed' = pass
@@ -175,12 +186,18 @@ Admit(i) ==
                     !.skipped = IF ~pass THEN 0 ELSE @ + 1]
        /\ fault' = fault \cup (IF conflict THEN {"crossed"} ELSE {})
                          \cup (IF early THEN {"early"} ELSE {})
+                         \cup (IF held_pass THEN {"low-priority-pass"} ELSE {})
+                         \cup (IF head_pass THEN {"head-pass"} ELSE {})
                          \cup (IF pass /\ ~Busy /\ budget.skipped > 0 THEN {"starved"} ELSE {})
        /\ UNCHANGED <<fifo, n, used, marker>>
        /\ Reached(m.op)
        /\ IF ~pass THEN TRUE ELSE
            IF Busy THEN Reached(IF budget.skipped > 0 THEN "twice" ELSE job.kind \o "-pass")
            ELSE Reached(Front.op \o "-pass")
+       /\ IF pass /\ Small(Front) /\ Held(Front) /\ Independent(Front)
+          THEN Reached("paid-head") ELSE TRUE
+       /\ IF pass /\ Front.lane = "loaded" /\ Independent(Front)
+          THEN Reached("loaded-head") ELSE TRUE
 
 Dispatch ==
     /\ queue # <<>>
@@ -228,6 +245,8 @@ Inbound == /\ \A p \in Senders : actual.sweeps[p] = SubSeq(fifo.sweeps[p], 1, Le
            /\ Quiet => actual.sweeps = fifo.sweeps
 Outbound == "early" \notin fault
 Fenced == "crossed" \notin fault
+LaneQuiet == "low-priority-pass" \notin fault
+HeadPriority == "head-pass" \notin fault
 HeadService == "starved" \notin fault /\ budget.skipped <= 1 + budget.pages
 Position == \A i \in 2..Len(queue) : queue[i-1].id < queue[i].id
 Paid == budget.passes <= budget.pages

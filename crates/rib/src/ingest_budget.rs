@@ -160,6 +160,11 @@ impl IngestPermit {
         self.routes
     }
 
+    /// Rows still charged to this permit's session epoch, including this message.
+    pub(crate) fn epoch_unfinished(&self) -> usize {
+        self.budget.unfinished()
+    }
+
     /// Whether the message holds fleet rows.
     #[must_use]
     pub fn holds_fleet_rows(&self) -> bool {

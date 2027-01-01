@@ -258,6 +258,12 @@ table, and hands updates to each session over a bounded channel.
     another session may be admitted ahead of them, one at each seam: between
     two queued messages, and between two key pages of a paced departure.
     `bgp_rib_inbound_overtake_total{seam}` counts them.
+    A small UPDATE that uses shared fleet units stays in line. A table
+    refresh can send thousands of these replies. Keeping them together
+    lets the RIB distribute their changes in batches. An independent
+    UPDATE using a free place can pass them if its session has at most
+    16 unfinished rows, including that UPDATE, when the RIB checks it.
+    The two free places can come back while a refresh is still running.
   - **What it may pass:** another session's bring-up, teardown, unicast
     route messages, VPN, EVPN or FlowSpec routes that come without unicast
     routes, IPv4 or IPv6 unicast End-of-RIB, and context staged
