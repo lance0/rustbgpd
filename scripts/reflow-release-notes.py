@@ -22,7 +22,8 @@ preserving everything that carries meaning across line breaks:
     stripped); a blank ``>`` line separates quote paragraphs;
   - joining ONLY continuation lines within the same paragraph / list item.
 
-With --version, extract the same section at preflight and publication. If
+With --version, extract the same section at preflight and publication, and
+point links to a heading of the section at the tagged changelog. If
 needed, link to one complete category in the tagged changelog instead of
 printing it. Never change `CHANGELOG.md`.
 
@@ -119,6 +120,9 @@ def reflow(text: str, *, tag: str | None = None) -> str:
             flush()
             out.append(line)
             continue
+        if tag is not None:
+            # GitHub gives the headings of a release body no anchors.
+            line = line.replace("](#", "](CHANGELOG.md#")
 
         if line.strip() == "":
             flush()
