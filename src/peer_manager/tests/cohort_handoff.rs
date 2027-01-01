@@ -81,6 +81,17 @@ fn import_tolerant_cohort_test_session_with_states(
                     };
                     let _ = reply.send(result);
                 }
+                // That connection started under the first chain: as in a real
+                // session, it owes a replay only after the next install.
+                PeerCommand::SendRouteRefresh {
+                    only_if_owed: true,
+                    reply,
+                    ..
+                } if counters.loses_route_refresh
+                    && counters.import_installs.load(Ordering::SeqCst) == 1 =>
+                {
+                    let _ = reply.send(Ok(()));
+                }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     counters.refreshes.fetch_add(1, Ordering::SeqCst);
                     let _ = reply.send(
@@ -104,7 +115,15 @@ fn import_tolerant_cohort_test_session_with_states(
                     } else {
                         SessionState::Established
                     };
-                    let _ = reply.send(policy_test_peer_state(addr, state));
+                    let mut projection = policy_test_peer_state(addr, state);
+                    projection.negotiated_session =
+                        (state == SessionState::Established).then(|| {
+                            test_negotiated_session(
+                                !counters.loses_route_refresh
+                                    || counters.import_installs.load(Ordering::SeqCst) == 0,
+                            )
+                        });
+                    let _ = reply.send(projection);
                 }
                 PeerCommand::Shutdown => break,
                 _ => {}
@@ -5060,4 +5079,62 @@ async fn authoritative_handoff_with_prepared_batch_settles_after_apply_and_befor
             manager.delete_peer(key(peer), false).await.unwrap();
         }
     }
+}
+
+// Both peers qualify and have a shared export move. The first also changes
+// import, then reconnects without Route Refresh before the deferred request.
+#[tokio::test]
+async fn fresh_cohort_connection_after_install() {
+    use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+    let (rib_tx, rib_rx) = mpsc::channel::<RibUpdate>(16);
+    let rib = spawn_restore_rib_stub(rib_rx, true);
+    let mut mgr = test_peer_manager();
+    mgr.rib_tx = rib_tx;
+    let mut targets = Vec::new();
+    let moving = IpAddr::V4(Ipv4Addr::new(10, 43, 0, 1));
+    let other = IpAddr::V4(Ipv4Addr::new(10, 43, 0, 2));
+    let first = Arc::new(CohortSessionCounters {
+        loses_route_refresh: true,
+        ..Default::default()
+    });
+    for peer in [moving, other] {
+        let counters = if peer == moving {
+            Arc::clone(&first)
+        } else {
+            Arc::default()
+        };
+        insert_test_managed_peer(
+            &mut mgr,
+            peer,
+            import_tolerant_cohort_test_session(peer, counters, None),
+            false,
+        );
+        mgr.peers.get_mut(&key(peer)).unwrap().import_policy = Some(deny_policy_chain());
+        targets.push(ResolvedPeerPolicy {
+            address: peer,
+            interface: None,
+            import_policy: Some(if peer == moving {
+                validation_policy_chain(ImportValidationDependency::Rpki)
+            } else {
+                deny_policy_chain()
+            }),
+            export_policy: Some(deny_policy_chain()),
+        });
+    }
+    let result = mgr
+        .apply_resolved_policy_snapshot_classified(targets, true)
+        .await;
+    session_drained(&mgr, moving).await;
+    assert_eq!(
+        rib.cohort_transitions.load(Ordering::SeqCst),
+        1,
+        "{result:?}"
+    );
+    assert!(
+        result.is_ok(),
+        "{result:?}, resets {:?}",
+        first.resets.lock().unwrap()
+    );
+    assert_eq!(first.refreshes.load(Ordering::SeqCst), 0);
+    assert!(first.resets.lock().unwrap().is_empty());
 }

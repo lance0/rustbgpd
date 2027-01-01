@@ -1,9 +1,9 @@
-reviewed: e6899c5184546369
+reviewed: 963c26d712af2d0c
 crates/transport/src/handle.rs PeerCommand::is_canceled_read 5c6f29867d17098c
 crates/transport/src/handle.rs PeerCommand::closes_session 13689552ddbefd4c
 crates/transport/src/session/shared_group.rs PeerSession::admit_control_command 2db96d86974e5b97
 crates/transport/src/session/shared_group.rs PeerSession::handle_read_during_wait fcbf4c1c20b1c898
-crates/transport/src/session/shared_group.rs PeerSession::serve_control_head ebc2478f19c7271c
+crates/transport/src/session/shared_group.rs PeerSession::serve_control_head 1b0b29dfd7e0389e
 crates/transport/src/session/shared_group.rs PeerSession::try_serve_control_head 763b2648b0712326
 crates/transport/src/session/shared_group.rs PeerSession::serve_deferred_reads 54b0a02021776525
 crates/transport/src/session/shared_group.rs PeerSession::deferred_commands_stop b90f4577f9de6a7b

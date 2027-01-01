@@ -813,6 +813,122 @@ async fn before_end_of_rib_rpki_data_do_not_repeat_the_request_for_a_new_policy(
     f.assert_wire_silent().await;
 }
 
+/// A new policy, then new RPKI data, around the End-of-RIB and the answer of a
+/// restarted peer. The policy decides about one route and the data about the
+/// other, and both end as in a new session. A change that lists its prefixes
+/// leaves the first to the peer's answer.
+#[tokio::test]
+async fn a_policy_then_rpki_data_around_end_of_rib_end_as_in_a_new_session() {
+    let table = |origin| vrps(vec![vrp(VALID, 65004), vrp(OTHER, origin)]);
+    let [valid, other] = [VALID, OTHER].map(|route| Prefix::V4(prefix(route)));
+    let routes = || [VALID, OTHER].map(|route| announce_from(route, vec![65002, 65004]));
+    for bits in 0..32u8 {
+        let [local, deny, allow, listed, answers] = [0, 1, 2, 3, 4].map(|bit| bits >> bit & 1 == 1);
+        // End-of-RIB after the policy, after the data, or after the answer.
+        for eor_after in 0..3 {
+            let case = format!(
+                "local={local} deny={deny} allow={allow} listed={listed} answers={answers} \
+                 end-of-rib after step {eor_after}"
+            );
+            let mut chains = [deny_invalid(true), static_deny(&[valid])];
+            let mut origins = [65004, 65099];
+            if !deny {
+                chains.reverse();
+            }
+            if allow {
+                origins.reverse();
+            }
+            let [old, new] = chains;
+            let mut f = restarting_with(local, table(origins[0]), old).await;
+            let negotiated = Arc::make_mut(f.session.negotiated.as_mut().unwrap());
+            negotiated.peer_route_refresh = true;
+            let mut sent = Delivered::new();
+            for route in routes() {
+                f.session.process_update(route).await;
+            }
+            collect(&mut f, &mut sent);
+            assert_eq!(sent.contains_key(&valid), deny, "{case}");
+            assert_eq!(sent.contains_key(&other), !allow, "{case}");
+
+            f.install(new.clone()).await.unwrap();
+            f.replay(V4).await.unwrap();
+            assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4), "{case}");
+            if eor_after == 0 {
+                eor(&mut f).await;
+            }
+            let change = listed.then(|| {
+                (
+                    origins.map(|origin| vrp(OTHER, origin)).to_vec().into(),
+                    std::sync::Weak::new(),
+                )
+            });
+            let end = table(origins[1]);
+            revalidate_through_command(&mut f, end.clone(), ValidationDelta::Rpki(change)).await;
+            f.drain().await;
+            if eor_after == 1 {
+                eor(&mut f).await;
+            }
+            if answers {
+                for route in routes() {
+                    f.session.process_update(route).await;
+                }
+            }
+            if eor_after == 2 {
+                eor(&mut f).await;
+            }
+            f.drain().await;
+            collect(&mut f, &mut sent);
+            f.assert_wire_silent().await;
+
+            let mut clean = fixture(end, new).await;
+            for route in routes() {
+                clean.session.process_update(route).await;
+            }
+            let mut expected = Delivered::new();
+            collect(&mut clean, &mut expected);
+            assert_eq!(expected.contains_key(&valid), !deny, "{case}");
+            assert_eq!(expected.contains_key(&other), allow, "{case}");
+            if listed && !answers {
+                assert_eq!(
+                    sent.contains_key(&valid),
+                    deny,
+                    "{case}: waits for the peer"
+                );
+                sent.remove(&valid);
+                expected.remove(&valid);
+            }
+            assert_eq!(sent, expected, "{case}");
+        }
+    }
+}
+
+/// Without Route Refresh the same policy is refused until End-of-RIB, so no
+/// route can wait for an answer that never comes.
+#[tokio::test]
+async fn a_policy_before_end_of_rib_is_refused_without_route_refresh() {
+    let valid = Prefix::V4(prefix(VALID));
+    for local in [false, true] {
+        let mut f = restarting_with(local, data(65004, 65002), both()).await;
+        let mut sent = Delivered::new();
+        send(&mut f, 65004).await;
+        let refused = f.install(static_deny(&[valid])).await;
+        assert!(refused.is_err(), "local={local}: {refused:?}");
+        assert!(!owed(&f.session));
+        let end = data(65099, 65002);
+        revalidate_through_command(&mut f, end.clone(), ValidationDelta::Rpki(None)).await;
+        f.drain().await;
+        eor(&mut f).await;
+        collect(&mut f, &mut sent);
+        assert_eq!(sent, fresh(end, both(), 65004).await, "local={local}");
+        f.install(deny_invalid(false)).await.unwrap();
+        f.replay(V4).await.unwrap();
+        f.drain().await;
+        collect(&mut f, &mut sent);
+        assert!(sent.contains_key(&valid), "local={local}");
+        assert!(!owed(&f.session));
+    }
+}
+
 /// A validation change withdraws the accepted route without waiting for
 /// a peer reply. The route withheld at the received limit stays missing.
 #[tokio::test]

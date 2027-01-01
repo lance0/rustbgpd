@@ -431,6 +431,7 @@ async fn refresh(session: &mut PeerSession, safi: Safi) -> Result<(), PeerComman
             afi: Afi::Ipv4,
             safi,
             replay_retained: false,
+            only_if_owed: false,
             ticket: crate::CommandTicket::default(),
             reply,
         })

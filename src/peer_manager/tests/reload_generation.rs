@@ -265,6 +265,14 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     state.negotiated_session = Some(test_negotiated_session(
                         !in_task.no_route_refresh.load(Ordering::SeqCst),
                     ));
+                    if in_task.no_route_refresh.load(Ordering::SeqCst) {
+                        state
+                            .negotiated_session
+                            .as_mut()
+                            .unwrap()
+                            .families
+                            .push((Afi::Ipv6, Safi::Unicast));
+                    }
                     state.four_octet_as = Some(true);
                     if in_task.late_state_queries.lock().unwrap().contains(&query) {
                         tokio::spawn(async move {
@@ -12273,5 +12281,98 @@ async fn deferred_dynamic_member_keeps_local_asn_across_hot_edits() {
             "hot={hot}"
         );
     }
+    h.shutdown().await;
+}
+
+/// A refresh that an unchanged neighbor owes from before belongs to it, not to
+/// the failed generation. Undoing that one must not reset this session.
+#[tokio::test]
+async fn unrelated_dataset_failure_preserves_bystander_owed_refresh() {
+    use rustbgpd_transport::PeerCommandError::{RouteRefreshUnsupported, SendFailed};
+    let fixture = dataset_generation_fixture();
+    std::fs::write(
+        fixture.dir.path().join("members.rpol"),
+        format!("{DATASET_RPOL}\npolicy plain-in {{ term all {{ accept }} }}"),
+    )
+    .unwrap();
+    let toml = std::fs::read_to_string(&fixture.config_path).unwrap().replace(
+        "hold_time = 180\nexport_policy_chain = [\"members-out\"]",
+        "hold_time = 180\nimport_policy_chain = [\"plain-in\"]\nexport_policy_chain = [\"plain-in\"]",
+    );
+    std::fs::write(&fixture.config_path, toml).unwrap();
+    let prior = fixture.load();
+    let mut h = GenerationHarness::new(&prior);
+    let addr: IpAddr = "10.0.0.9".parse().unwrap();
+    let peer = key(addr);
+    h.mgr.peers.get_mut(&peer).unwrap().pending_refresh = true;
+    let bystander = &h.counters[&addr];
+    bystander.no_route_refresh.store(true, Ordering::SeqCst);
+    // Once for the change and once for its undoing.
+    bystander
+        .refresh_failures
+        .lock()
+        .unwrap()
+        .extend([RouteRefreshUnsupported, RouteRefreshUnsupported]);
+    h.counters[&"10.0.0.2".parse::<IpAddr>().unwrap()]
+        .refresh_failures
+        .lock()
+        .unwrap()
+        .push_back(SendFailed("injected writer rejection".to_string()));
+    let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+    let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
+    let outcome = Box::pin(h.mgr.apply_reload_generation(candidate, actions, prepared)).await;
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) = outcome
+    else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(bystander.import_installs.load(Ordering::SeqCst), 0);
+    assert!(bystander.refresh_failures.lock().unwrap().is_empty());
+    assert!(!error.contains("reset"), "{error}");
+    assert!(h.mgr.peers[&peer].pending_refresh);
+    h.shutdown().await;
+}
+
+/// The neighbor can't replay IPv4, but the session can still replay its kept
+/// IPv6 input, and has to even if the refresh stays owed for IPv4.
+#[tokio::test]
+async fn unrelated_reload_still_replays_the_covered_family() {
+    use rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported;
+    let fixture = dataset_generation_fixture();
+    let prior = fixture.load();
+    let mut h = GenerationHarness::new(&prior);
+    let addr: IpAddr = "10.0.0.9".parse().unwrap();
+    let peer = key(addr);
+    let managed = h.mgr.peers.get_mut(&peer).unwrap();
+    managed.pending_refresh = true;
+    managed.transport_config.retain_pre_policy = true;
+    managed.transport_config.peer.families =
+        vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    let target = rustbgpd_api::peer_types::ResolvedPeerPolicy {
+        address: addr,
+        interface: None,
+        import_policy: managed.import_policy.clone(),
+        export_policy: managed.export_policy.clone(),
+    };
+    let bystander = &h.counters[&addr];
+    bystander.no_route_refresh.store(true, Ordering::SeqCst);
+    bystander
+        .refresh_failures
+        .lock()
+        .unwrap()
+        .push_back(RouteRefreshUnsupported);
+    let result = h
+        .mgr
+        .apply_resolved_policy_snapshot_classified(vec![target], true)
+        .await;
+    assert!(h.mgr.peers[&peer].pending_refresh);
+    assert!(
+        bystander
+            .refresh_families
+            .lock()
+            .unwrap()
+            .contains(&(Afi::Ipv6, Safi::Unicast)),
+        "{result:?}"
+    );
+    result.unwrap();
     h.shutdown().await;
 }

@@ -4251,6 +4251,7 @@ async fn shared_group_elected_encoder_answers_route_refresh_before_stream_termin
                     afi: Afi::Ipv4,
                     safi: Safi::Unicast,
                     replay_retained: false,
+                    only_if_owed: false,
                     ticket: crate::CommandTicket::default(),
                     reply,
                 })
@@ -4258,10 +4259,8 @@ async fn shared_group_elected_encoder_answers_route_refresh_before_stream_termin
         }
         assert!(delivery.as_mut().poll(&mut cx).is_pending());
         for mut response in responses {
-            response
-                .try_recv()
-                .expect("refresh answered between slices")
-                .unwrap();
+            let answer = response.try_recv();
+            answer.expect("refresh answered between slices").unwrap();
         }
         assert_eq!(
             stream.test_snapshot().1,
@@ -4361,6 +4360,7 @@ async fn shared_group_elected_encoder_keeps_mutation_before_later_route_refresh(
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
+            only_if_owed: false,
             ticket: crate::CommandTicket::default(),
             reply,
         })

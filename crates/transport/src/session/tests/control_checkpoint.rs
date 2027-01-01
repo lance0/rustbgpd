@@ -339,6 +339,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
+            only_if_owed: false,
             ticket: crate::CommandTicket::default(),
             reply,
         })
@@ -355,6 +356,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
+            only_if_owed: false,
             ticket: crate::CommandTicket::default(),
             reply,
         })
@@ -368,6 +370,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
             afi: Afi::Ipv6,
             safi: Safi::Unicast,
             replay_retained: false,
+            only_if_owed: false,
             ticket: crate::CommandTicket::default(),
             reply,
         })
@@ -391,6 +394,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
         afi: Afi::Ipv4,
         safi: Safi::Unicast,
         replay_retained: false,
+        only_if_owed: false,
         ticket: crate::CommandTicket::default(),
         reply,
     });
@@ -737,6 +741,7 @@ async fn a_close_drain_that_encodes_for_its_group_serves_no_later_command() {
                 afi: Afi::Ipv4,
                 safi: Safi::Unicast,
                 replay_retained: false,
+                only_if_owed: false,
                 ticket: crate::CommandTicket::default(),
                 reply,
             })

@@ -836,11 +836,13 @@ impl PeerSession {
                 afi,
                 safi,
                 replay_retained,
+                only_if_owed,
                 ticket,
                 reply,
             } => {
                 if ticket.claim() {
-                    let answer = self.answer_route_refresh(afi, safi, replay_retained);
+                    let answer =
+                        self.answer_refresh_command(afi, safi, replay_retained, only_if_owed);
                     let _ = reply.send(answer.map(|_| ()));
                 } else {
                     tracing::info!(

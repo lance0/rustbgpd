@@ -5356,6 +5356,7 @@ impl PeerManager {
             commands: managed.handle().commands_sender(),
             configured_families: managed.transport_config.peer.families.clone(),
             replay_retained: true,
+            only_if_owed: false,
             keeps_input: managed.transport_config.retain_pre_policy,
         })
     }
@@ -5368,12 +5369,23 @@ pub(super) struct SoftResetTarget {
     commands: tokio::sync::mpsc::Sender<PeerCommand>,
     configured_families: Vec<(Afi, Safi)>,
     replay_retained: bool,
+    /// For a changed import chain: the session knows which families this
+    /// connection still has to replay under it. A change of the data that a
+    /// chain reads is not recorded there.
+    only_if_owed: bool,
     /// With `retain_pre_policy` each family may be replayed from kept input,
     /// so a peer without Route Refresh can refuse one and accept the next.
     keeps_input: bool,
 }
 
 impl SoftResetTarget {
+    pub(super) fn only_if_owed(self, only_if_owed: bool) -> Self {
+        Self {
+            only_if_owed,
+            ..self
+        }
+    }
+
     /// Ask the peer to resend `families`; empty asks for every family it
     /// can be asked for. After a missed state probe, the caller supplies
     /// one deadline shared by all families instead of a fresh one per family.
@@ -5399,6 +5411,7 @@ impl SoftResetTarget {
                 family.0,
                 family.1,
                 self.replay_retained,
+                self.only_if_owed,
                 deadline.map_or(PEER_LIFECYCLE_COMMAND_TIMEOUT, |end| {
                     end.saturating_duration_since(tokio::time::Instant::now())
                 }),
@@ -5478,7 +5491,11 @@ impl SoftResetTarget {
                 session: SoftResetSession::Unsupported,
             });
         }
-        info!(peer = %address, families = ?refreshed, "soft reset in requested");
+        if self.only_if_owed {
+            info!(peer = %address, families = ?refreshed, "checked for an owed import policy refresh");
+        } else {
+            info!(peer = %address, families = ?refreshed, "soft reset in requested");
+        }
         Ok(())
     }
 }
