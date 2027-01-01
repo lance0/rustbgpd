@@ -501,6 +501,13 @@ impl Model {
         let limits = bounds(&self.f.session.config);
         let usage = self.usage();
         let blocks = self.f.session.config.max_prefix_action == MaxPrefixAction::Block;
+        // `block` also withholds a path its prefix has no room for. If it is not
+        // kept, it waits for the peer, whichever path makes room.
+        let session = &self.f.session;
+        let paths_wait =
+            blocks && self.add_path && session.config.peer.paths_limit_receive_max == 1;
+        let store = session.validation_retention.as_ref();
+        let loses_paths = store.is_none_or(|store| !store.holds_family(Afi::Ipv4));
         let received = [2, 3].map(|at| self.f.session.max_prefix_scope_usage(SCOPES[at].0).0);
         for (key, &(_, tagged)) in &self.peer.standing {
             let permitted = permits(self.policy, key, tagged);
@@ -510,6 +517,9 @@ impl Model {
                 continue;
             }
             let of = family(key);
+            if of == 0 && paths_wait && (loses_paths || self.rib.keys().any(|had| had.0 == key.0)) {
+                continue;
+            }
             assert!(
                 blocks && (full(usage[of], limits[of]) || full(received[of], limits[of + 2])),
                 "{context}: {key:?} is missing, {usage:?} {received:?} {limits:?}"
@@ -527,7 +537,9 @@ impl Model {
                 continue;
             };
             assert!(
-                counted == all || blocks && counted >= limit as usize,
+                counted == all
+                    || blocks && counted >= limit as usize
+                    || of == 0 && paths_wait && loses_paths,
                 "{context}: {counted} of {all} count as received under {limit}"
             );
         }
@@ -546,6 +558,8 @@ async fn history(seed: u64) -> [u32; 3] {
     ][usize::try_from(seed % 4).unwrap()];
     let (enhanced, add_path) = (rng.below(2) == 0, rng.below(3) == 0);
     let (retain, received) = (rng.below(3) == 0, rng.below(2) == 0);
+    // Under `shutdown` the second path of a prefix would end most histories.
+    let one_path = add_path && action != MaxPrefixAction::Shutdown && rng.below(2) == 0;
     let accepted_limit = |rng: &mut Rng| (rng.below(4) != 0).then(|| 2 + rng.below(8));
     let received_limit = |rng: &mut Rng| Some(5 + rng.below(8));
     let (v4, v6) = (accepted_limit(&mut rng), accepted_limit(&mut rng));
@@ -555,6 +569,7 @@ async fn history(seed: u64) -> [u32; 3] {
         config.retain_pre_policy = retain;
         config.peer.families = vec![V4, V6];
         config.max_prefix_action = action;
+        config.peer.paths_limit_receive_max = u16::from(one_path);
         config.max_prefixes_ipv4 = v4;
         config.max_prefixes_ipv6 = v6;
         if received {
@@ -701,6 +716,43 @@ async fn a_kept_route_dropped_before_its_evaluation_is_asked_for() {
         "the route is missing and nobody asks for it: {:?}",
         m.rib
     );
+}
+
+/// `block` withholds a second path of a prefix. `warning` lets it in, so the
+/// peer is asked for it unless it is kept.
+#[tokio::test]
+async fn a_path_withheld_but_not_kept_is_asked_for_when_the_path_limit_rises() {
+    use MaxPrefixAction::{Shutdown, Warning};
+    for retain in [false, true] {
+        for received in [None, Some(5)] {
+            for (paths, action) in [(1, Warning), (2, Warning), (1, Shutdown), (2, Shutdown)] {
+                let context = format!("{retain} {received:?} {paths} {action:?}");
+                let f = fixture_with(vrps(vec![]), chain(0), |config| {
+                    config.local_revalidation = false;
+                    config.retain_pre_policy = retain;
+                    config.peer.families = vec![V4, V6];
+                    config.peer.paths_limit_receive_max = 1;
+                    config.max_prefix_action = MaxPrefixAction::Block;
+                    config.max_prefixes_received_ipv4 = received;
+                })
+                .await;
+                let mut m = Model::new(f, true, true);
+                for path_id in 1..=paths {
+                    m.announce(&[(model_prefix(0, 0), path_id)], false).await;
+                }
+                let kept = retain && received.is_none();
+                set_limits(&mut m.f.session, |config| config.max_prefix_action = action).await;
+                m.write(usize::MAX);
+                m.take();
+                let asks = paths == 2 && action == Warning && !kept;
+                assert_eq!(m.peer.asked, vec![0; usize::from(asks)], "{context}");
+                if action == Warning {
+                    m.finish(&mut Rng(1), &context).await;
+                    assert_eq!(m.rib.len(), m.peer.standing.len(), "{context}");
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]

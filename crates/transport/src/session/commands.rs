@@ -4,9 +4,9 @@ use rustbgpd_wire::Capability;
 use tokio::io::AsyncReadExt;
 
 use super::{
-    Afi, ControlFlow, Event, MaxPrefixScope, Message, NotificationCode, PeerCommand, PeerSession,
-    PeerSessionState, RibUpdate, RouteRefreshMessage, Safi, SessionNotificationDirection,
-    SessionState, cease_subcode, debug, info, warn,
+    Afi, ControlFlow, Event, MaxPrefixScope, Message, NotificationCode, PATH_CAP_FAMILIES,
+    PeerCommand, PeerSession, PeerSessionState, RibUpdate, RouteRefreshMessage, Safi,
+    SessionNotificationDirection, SessionState, cease_subcode, debug, info, warn,
 };
 use crate::config::PrefixLimitFamily;
 use crate::handle::{
@@ -223,10 +223,11 @@ impl PeerSession {
             limits.configured_max_prefix_bounds(),
         );
         limits.apply(&mut self.config);
-        if self.path_cap() > path_cap
-            && let Some(store) = self.validation_retention.as_mut()
-        {
-            store.walk_capped();
+        if self.path_cap() > path_cap {
+            if let Some(store) = self.validation_retention.as_mut() {
+                store.walk_capped();
+            }
+            self.request_withheld_paths();
         }
         if with_policy {
             self.allow_import_replay_excess();
@@ -254,6 +255,25 @@ impl PeerSession {
         }
         counts_more && limits.max_prefix_action == crate::config::MaxPrefixAction::Shutdown
     }
+
+    /// The path limit went up. Ask for each family that was over it, unless its
+    /// withheld paths are kept. Paths `"warning"` let in are not told apart.
+    fn request_withheld_paths(&mut self) {
+        for (family, over) in PATH_CAP_FAMILIES
+            .into_iter()
+            .zip(self.path_receive_limit_logged)
+        {
+            let kept = family.1 == Safi::Unicast
+                && self
+                    .validation_retention
+                    .as_ref()
+                    .is_some_and(|store| store.holds_family(family.0));
+            if over && !kept {
+                self.request_family_reannouncement(family, "Add-Path receive limit raised");
+            }
+        }
+    }
+
     /// The existing reconnect timer owns accepted starts until the previous
     /// epoch's held RIB messages are admitted; a later stop cancels it.
     async fn start_after_rib_admission(&mut self) {
