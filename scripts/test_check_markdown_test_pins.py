@@ -119,6 +119,7 @@ class MarkdownTestPinTests(unittest.TestCase):
             guard.select(self.root, ["docs/guide.md", *other]),
             ["-p demo --test guide --test scanner"],
         )
+        self.assertEqual(guard.select(self.root, ["docs/guide.md", *other, "Cargo.toml"]), [])
 
     def test_main_ci_lane_ignores_only_markdown(self) -> None:
         # `select` relies on this: every change with another file runs that lane.
