@@ -208,7 +208,6 @@ fn assert_same_settings(a: &Config, b: &Config) {
         tcp_mss_changed,
         interface_only_neighbors_changed,
         unnumbered_changed,
-        bfd_changed,
         policy_explain_changed,
         policy_reject_retention_changed,
     );

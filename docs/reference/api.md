@@ -7070,8 +7070,9 @@ Read-only inspection of single-hop and multihop BFD sessions (ADR-0067,
 RFC 5880/5881/5883).
 Sessions themselves are configured via `[[bfd_profiles]]` + `[neighbors.bfd]`
 (see [configuration.md](configuration.md)). Member attachments apply on SIGHUP;
-profile definitions require a restart. There is no mutating BFD RPC, and config
-transactions do not apply BFD attachment changes.
+config transactions can add profiles and edit or remove unused ones, but cannot
+combine profile edits with other changes or change attachments. Changing a
+profile in use requires a restart. There is no mutating BFD RPC.
 
 | RPC | Description |
 |-----|-------------|

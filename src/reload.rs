@@ -2869,13 +2869,18 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         );
     }
 
-    if config::pin_bfd_startup_only_runtime(&mut new_config, current) {
+    let (profiles, held) = config::BfdProfileDiff::project(current, &mut new_config);
+    let (held, reload_again) = config::split_held_bfd_profiles(held, &new_config);
+    if !held.is_empty() {
         progress.pending_restart("[[bfd_profiles]]");
         error!(
-            "[[bfd_profiles]] changed: profile definitions require restart and remain \
-             at their running values for this reload. Member attachments may change \
-             only when their profiles resolve against the running definitions."
+            "{}; keeping their running definitions",
+            config::bfd_profile_message(&held)
         );
+    }
+    if !reload_again.is_empty() {
+        progress.pending_restart(config::BFD_PROFILES_RELOAD_AGAIN);
+        warn!("{}", config::bfd_reload_again_message(&reload_again));
     }
 
     // Validate the *combined* runtime projection. Both a held IP-VRF and a
@@ -3187,7 +3192,8 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             || !peer_groups_unchanged
             || policy_generation_changed
             || config::interface_only_neighbors_changed(current, &new_config),
-        bfd_members: config::bfd_member_attachments_changed(current, &new_config),
+        bfd_members: !profiles.is_empty()
+            || config::bfd_member_attachments_changed(current, &new_config),
         datasets: dataset_commit_pending || dataset_events_pending,
         dataset_bindings: policy_diff.datasets_changed
             || current.policy.dataset_bindings != new_config.policy.dataset_bindings,
@@ -3200,7 +3206,8 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         listener_auth: listener_auth_edited,
         dynamic_range_bfd: config::dynamic_range_bfd_changed(current, &new_config),
     });
-    let route = config::reject_unappliable_sequential_reload(route, current, &new_config);
+    let route = config::reject_unappliable_sequential_reload(route, current, &new_config)
+        .naming_bfd_profiles(&profiles);
     info!(route = %route.describe(), "reload route classified");
     let old_map: std::collections::HashMap<(&str, Option<&str>), &config::Neighbor> = current
         .neighbors
@@ -16560,24 +16567,97 @@ remote_asn = 65002
     }
 
     #[tokio::test]
-    async fn reload_rejects_bfd_reference_to_new_profile_before_runtime_mutation() {
-        let new_toml = format!(
-            "{}\n[[bfd_profiles]]\nname = \"fast\"\n",
-            baseline_toml().replace(
-                "hold_time = 90",
-                "hold_time = 90\nbfd = { profile = \"fast\", strict = true }",
-            )
+    async fn bfd_catalog_pins_only_used_profiles_and_repeats_without_effect() {
+        let initial = format!(
+            "{}\n[[bfd_profiles]]\nname = \"fast\"\n[[bfd_profiles]]\nname = \"idle\"\n[[neighbors]]\naddress = \"10.0.0.3\"\nremote_asn = 65003\nbfd = {{profile = \"fast\"}}\n",
+            baseline_toml()
         );
-        let (returned, tags) = drive_reloads(baseline_toml(), &new_toml, 2).await;
-        assert!(
-            returned
-                .iter()
-                .all(|outcome| matches!(outcome, SighupReloadOutcome::CleanNoEffect(_)))
+        let desired = initial
+            .replace("hold_time = 90", "hold_time = 45")
+            .replace("name = \"fast\"", "name = \"fast\"\nmultiplier = 5")
+            .replace(
+                "name = \"idle\"",
+                "name = \"idle\"\nmultiplier = 6\n[[bfd_profiles]]\nname = \"new\"",
+            );
+        let mut baseline = initial;
+        for first in [true, false] {
+            let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+            let (mut outcomes, tags) =
+                drive_reloads_traced(&baseline, &desired, 1, Some(trace.clone())).await;
+            let receipt = outcomes
+                .pop()
+                .unwrap()
+                .expect("independent edits must apply");
+            assert_eq!(receipt.neighbors[0].hold_time, Some(45));
+            assert_eq!(
+                receipt
+                    .bfd_profiles
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.multiplier))
+                    .collect::<Vec<_>>(),
+                [("fast", 3), ("idle", 6), ("new", 3)]
+            );
+            assert_eq!(receipt.desired.bfd_profiles[0].multiplier, 5);
+            assert_eq!(
+                trace.lock().unwrap().pending_restart_required_fields,
+                BTreeSet::from(["[[bfd_profiles]]".to_string()])
+            );
+            if first {
+                assert_eq!(
+                    tags,
+                    ["ApplyReloadGeneration(hot=0,replace=1,add=0,remove=0)"]
+                );
+            } else {
+                assert_eq!(tags, Vec::<String>::new());
+            }
+            baseline = toml::to_string_pretty(&receipt.runtime).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bfd_catalog_detach_keeps_removed_definition_for_one_reload() {
+        let initial = format!(
+            "{}\n[[bfd_profiles]]\nname = \"fast\"\n[peer_groups.edge]\nbfd = {{ profile = \"fast\" }}\n",
+            baseline_toml()
         );
-        assert!(
-            tags.is_empty(),
-            "invalid post-pin BFD must not mutate actors: {tags:?}"
+        let desired = format!("{}\n[peer_groups.edge]\n", baseline_toml());
+        let mut baseline = initial;
+        for (kept, waiting) in [(1, vec![config::BFD_PROFILES_RELOAD_AGAIN]), (0, vec![])] {
+            let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+            let (mut outcomes, _) =
+                drive_reloads_traced(&baseline, &desired, 1, Some(trace.clone())).await;
+            let receipt = outcomes.pop().unwrap().expect("reload applies");
+            assert!(receipt.peer_groups["edge"].bfd.is_none());
+            assert_eq!(receipt.bfd_profiles.len(), kept);
+            assert_eq!(
+                Vec::from_iter(&trace.lock().unwrap().pending_restart_required_fields),
+                waiting
+            );
+            baseline = toml::to_string_pretty(&receipt.runtime).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bfd_catalog_first_profile_can_attach_now_or_later() {
+        let first = format!("{}\n[[bfd_profiles]]\nname = \"fast\"\n", baseline_toml());
+        let attached = first.replace(
+            "hold_time = 90",
+            "hold_time = 90\nbfd = { profile = \"fast\" }",
         );
+        for (initial, desired) in [
+            (baseline_toml(), &first),
+            (baseline_toml(), &attached),
+            (first.as_str(), &attached),
+        ] {
+            let (returned, tags) = drive_reload(initial, desired).await;
+            let config = returned.expect("BFD catalog reload");
+            assert_eq!(config.bfd_profiles[0].name, "fast");
+            assert_eq!(config.neighbors[0].bfd.is_some(), desired == &attached);
+            assert_eq!(
+                tags,
+                ["ApplyReloadGeneration(hot=0,replace=0,add=0,remove=0)"]
+            );
+        }
     }
 
     #[tokio::test]

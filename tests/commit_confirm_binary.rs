@@ -4457,3 +4457,81 @@ fn a_pending_transaction_is_named_before_rollback_history_errors() {
     lab.assert_no_v3_authority("abort after refused rollback");
     assert_eq!(lab.effective()["fib_tables"][0]["metric"], 200);
 }
+
+/// A pinned definition stays in the accepted file, not in the running
+/// snapshot. Undo restores both sides of this split after a later addition.
+#[test]
+fn bfd_catalog_undo_after_mixed_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    let base = std::fs::read_to_string(&lab.config_path).unwrap();
+    let initial = format!(
+        "{base}\nbfd = {{ profile = \"fast\" }}\n[[bfd_profiles]]\nname = \"fast\"\nmultiplier = 3\n[[neighbors]]\naddress = \"127.0.0.2\"\nremote_asn = 65002\nhold_time = 90\n"
+    );
+    std::fs::write(&lab.config_path, &initial).unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    let running = format!(
+        "{}\n[[bfd_profiles]]\nname = \"new\"\n",
+        initial.replace("hold_time = 90", "hold_time = 45")
+    );
+    let waiting = running.replace("multiplier = 3", "multiplier = 5");
+    std::fs::write(&lab.config_path, &waiting).unwrap();
+    let preview = lab.config_answer("diff");
+    assert_eq!(
+        preview["reload_applied"]["bfd_profiles"]["added"],
+        serde_json::json!(["new"])
+    );
+    assert_eq!(
+        preview["reload_applied"]["bfd_profiles"]["changed"],
+        serde_json::json!([])
+    );
+    assert_eq!(preview["restart_required"]["bfd_changed"], true);
+    assert_eq!(
+        preview["restart_required"]["bfd_profiles"]["fast"],
+        serde_json::json!([r#"peer group "ix-members""#])
+    );
+    for _ in 0..2 {
+        let record = lab.reload(&daemon);
+        assert_eq!(record["outcome"], "complete", "{record}");
+        assert_eq!(lab.waiting_fields(), ["[[bfd_profiles]]"]);
+    }
+    let before = lab.effective();
+    assert_eq!(before["neighbors"][0]["hold_time"], 45);
+    assert_eq!(before["bfd_profiles"][0]["multiplier"], 3);
+    assert_eq!(before["bfd_profiles"][1]["name"], "new");
+    let candidate = format!("{running}\n[[bfd_profiles]]\nname = \"trial\"\n");
+    std::fs::write(&lab.candidate_path, &candidate).unwrap();
+    for expiry in [false, true] {
+        let args = [
+            "--confirm-id",
+            if expiry { "timer" } else { "undo" },
+            "--confirm-timeout",
+            if expiry { "2" } else { "600" },
+        ];
+        let applied = lab.apply_with(lab.candidate_path.to_str().unwrap(), &args);
+        assert!(applied.status.success(), "{applied:?}");
+        assert_eq!(lab.effective()["bfd_profiles"][2]["name"], "trial");
+        if expiry {
+            lab.wait_for_auto_revert();
+        } else {
+            let saved = std::fs::read(&lab.config_path).unwrap();
+            let attach = candidate.replace(
+                "hold_time = 45",
+                "hold_time = 45\nbfd = { profile = \"trial\" }",
+            );
+            std::fs::write(&lab.config_path, attach).unwrap();
+            assert_eq!(lab.reload(&daemon)["reason_code"], "transaction_pending");
+            assert!(lab.effective()["neighbors"][0].get("bfd").is_none());
+            // The unpublished file edit must not be overwritten by abort.
+            std::fs::write(&lab.config_path, saved).unwrap();
+            let aborted = rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "undo"]);
+            assert_eq!(aborted["confirmation"]["status"], "aborted");
+        }
+        assert_eq!(lab.effective(), before);
+        let restored = std::fs::read_to_string(&lab.config_path).unwrap();
+        let file: toml::Value = toml::from_str(&restored).unwrap();
+        assert_eq!(file["bfd_profiles"][0]["multiplier"].as_integer(), Some(5));
+        assert_eq!(file["bfd_profiles"].as_array().unwrap().len(), 2);
+        assert_eq!(lab.waiting_fields(), ["[[bfd_profiles]]"]);
+    }
+}

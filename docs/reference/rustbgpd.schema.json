@@ -9,7 +9,7 @@
       "default": true
     },
     "bfd_profiles": {
-      "description": "Named BFD timing profiles (RFC 5880/5881/5883, ADR-0067) referenced by\n`[neighbors.bfd]` / `[peer_groups.<name>.bfd]`. Profile edits require\na daemon restart; member attachments can change on SIGHUP.",
+      "description": "Named BFD timing profiles (RFC 5880/5881/5883, ADR-0067) referenced by\n`[neighbors.bfd]` / `[peer_groups.<name>.bfd]`. Add profiles and edit or remove\nunused profiles live. Changing a profile in use requires a restart.",
       "type": "array",
       "default": [],
       "items": {
@@ -270,7 +270,7 @@
       ]
     },
     "BfdConfig": {
-      "description": "Per-neighbor / per-peer-group BFD attachment (RFC 5880/5881/5883, ADR-0067).\n\nThe presence of this block enables asynchronous BFD for the neighbor —\nsingle-hop (RFC 5881) by default, multihop (RFC 5883) with `multihop = true`;\nit references a `[[bfd_profiles]]` entry for the timers. A\n`[[dynamic_neighbors]]` range takes the same block, single-hop and\nnon-strict only. Attachments apply on SIGHUP; profile definitions remain\nrestart-required.",
+      "description": "Per-neighbor / per-peer-group BFD attachment (RFC 5880/5881/5883, ADR-0067).\n\nThe presence of this block enables asynchronous BFD for the neighbor —\nsingle-hop (RFC 5881) by default, multihop (RFC 5883) with `multihop = true`;\nit references a `[[bfd_profiles]]` entry for the timers. A\n`[[dynamic_neighbors]]` range takes the same block, single-hop and\nnon-strict only. Attachments apply on SIGHUP. Changing a profile in use requires a restart.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -2149,7 +2149,7 @@
           ]
         },
         "bfd": {
-          "description": "BFD (RFC 5880/5881/5883) attachment, referencing a\n`[[bfd_profiles]]` entry. Presence enables BFD for this neighbor.\nAttachment edits apply on SIGHUP; profile definitions require restart.",
+          "description": "BFD (RFC 5880/5881/5883) attachment, referencing a\n`[[bfd_profiles]]` entry. Presence enables BFD for this neighbor.\nAttachments and unused profile edits apply on SIGHUP.",
           "anyOf": [
             {
               "$ref": "#/$defs/BfdConfig"
@@ -2935,7 +2935,7 @@
           ]
         },
         "bfd": {
-          "description": "BFD attachment inherited by neighbors in this group (unless\nthe neighbor sets its own `bfd`). References a `[[bfd_profiles]]` entry.\nAttachment edits apply on SIGHUP; profile definitions require restart.",
+          "description": "BFD attachment inherited by neighbors in this group (unless\nthe neighbor sets its own `bfd`). References a `[[bfd_profiles]]` entry.\nAttachments and unused profile edits apply on SIGHUP.",
           "anyOf": [
             {
               "$ref": "#/$defs/BfdConfig"

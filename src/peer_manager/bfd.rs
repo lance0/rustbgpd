@@ -200,10 +200,27 @@ impl PeerManager {
         self
     }
 
+    /// Refuse a candidate that changes or removes a profile the running
+    /// config uses. A session left over from a removed range is no user: it
+    /// keeps the timers it registered.
+    pub(super) fn check_bfd_profiles(
+        &self,
+        candidate: &crate::config::Config,
+    ) -> Result<(), String> {
+        let current = &self.current_config;
+        let users = crate::config::BfdProfileDiff::between(current, candidate).users(current);
+        if users.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::config::bfd_profile_message(&users))
+        }
+    }
+
     pub(super) fn prepare_bfd_reload(
         &mut self,
         candidate: &crate::config::Config,
     ) -> Result<Option<PreparedRuntime>, String> {
+        self.check_bfd_profiles(candidate)?;
         let mut bound = self.rebuild_bound_bfd_sessions(candidate)?;
         bound.extend(self.rebuild_dynamic_bfd_sessions(candidate)?);
         let probes = crate::bfd_runtime::dynamic_range_socket_probes(candidate)

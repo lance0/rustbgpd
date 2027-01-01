@@ -180,8 +180,8 @@ pub struct Config {
     #[serde(default)]
     pub managed_netdevs: ManagedNetdevsConfig,
     /// Named BFD timing profiles (RFC 5880/5881/5883, ADR-0067) referenced by
-    /// `[neighbors.bfd]` / `[peer_groups.<name>.bfd]`. Profile edits require
-    /// a daemon restart; member attachments can change on SIGHUP.
+    /// `[neighbors.bfd]` / `[peer_groups.<name>.bfd]`. Add profiles and edit or remove
+    /// unused profiles live. Changing a profile in use requires a restart.
     #[serde(default)]
     pub bfd_profiles: Vec<BfdProfileConfig>,
     /// Apply Gate 8b BUM-suppression filters to the kernel
@@ -1763,12 +1763,12 @@ define_neighbor_and_peer_group_configs! {
         neighbor {
             /// BFD (RFC 5880/5881/5883) attachment, referencing a
             /// `[[bfd_profiles]]` entry. Presence enables BFD for this neighbor.
-            /// Attachment edits apply on SIGHUP; profile definitions require restart.
+            /// Attachments and unused profile edits apply on SIGHUP.
         }
         peer_group {
             /// BFD attachment inherited by neighbors in this group (unless
             /// the neighbor sets its own `bfd`). References a `[[bfd_profiles]]` entry.
-            /// Attachment edits apply on SIGHUP; profile definitions require restart.
+            /// Attachments and unused profile edits apply on SIGHUP.
         }
     }
     ttl_security: Option<bool> {
@@ -2853,8 +2853,7 @@ pub struct AddPathConfig {
 /// single-hop (RFC 5881) by default, multihop (RFC 5883) with `multihop = true`;
 /// it references a `[[bfd_profiles]]` entry for the timers. A
 /// `[[dynamic_neighbors]]` range takes the same block, single-hop and
-/// non-strict only. Attachments apply on SIGHUP; profile definitions remain
-/// restart-required.
+/// non-strict only. Attachments apply on SIGHUP. Changing a profile in use requires a restart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BfdConfig {

@@ -1339,7 +1339,7 @@ async fn peer_group_hot_edit_success_purges_gr_retained_routes() {
 /// generation; a failure after step 1 reports `FullyCompensated`, so the
 /// rows must still be retained and advertised.
 #[tokio::test]
-async fn reload_generation_failing_after_the_policy_step_keeps_gr_retained_routes() {
+async fn bfd_catalog_failed_generation_restores_profiles_and_gr_retained_routes() {
     use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
     use crate::peer_manager::generation::{CompensatedGeneration, ReloadGenerationOutcome};
 
@@ -1350,6 +1350,15 @@ async fn reload_generation_failing_after_the_policy_step_keeps_gr_retained_route
     let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(REFUSING), true, 0, None);
 
     let mut candidate = fixture.mgr.current_config.clone();
+    let prior_profiles = candidate.bfd_profiles.clone();
+    candidate
+        .bfd_profiles
+        .push(crate::config::BfdProfileConfig {
+            name: "unused".into(),
+            min_tx_interval: 300,
+            min_rx_interval: 300,
+            multiplier: 3,
+        });
     candidate
         .peer_groups
         .get_mut("edge")
@@ -1380,6 +1389,7 @@ async fn reload_generation_failing_after_the_policy_step_keeps_gr_retained_route
         panic!("a refused post-policy step must fully compensate: {outcome:?}");
     };
     assert!(message.contains("hot update"), "{message}");
+    assert_eq!(fixture.mgr.current_config.bfd_profiles, prior_profiles);
 
     assert_retention_and_advertisement_unchanged(&mut fixture).await;
     assert_eq!(

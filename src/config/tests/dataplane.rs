@@ -772,10 +772,6 @@ fn bfd_member_edits_are_reload_applied_and_transaction_unsupported() {
                     .iter()
                     .any(|section| section.contains("BFD"))
             );
-            let mut runtime = next.clone();
-            assert!(!super::pin_bfd_startup_only_runtime(&mut runtime, prior));
-            assert_eq!(runtime.neighbors, next.neighbors);
-            assert_eq!(runtime.peer_groups, next.peer_groups);
         }
     }
 }
@@ -890,67 +886,40 @@ fn interface_only_bfd_member_edits_are_reload_applied_and_transaction_unsupporte
 }
 
 #[test]
-fn bfd_profile_reordering_is_not_a_restart_required_change() {
+fn bfd_catalog_reorder_is_noop_and_unused_edits_are_live() {
     let mut live = bfd_reload_config();
-    let mut second = live.bfd_profiles[0].clone();
-    second.name = "slow".into();
-    second.min_tx_interval = 1000;
-    live.bfd_profiles.push(second);
-    let mut candidate = live.clone();
-    candidate.bfd_profiles.reverse();
-    candidate.validate().unwrap();
-    assert!(!diff_config(&live, &candidate).has_any_changes());
-    assert!(!super::pin_bfd_startup_only_runtime(&mut candidate, &live));
-    assert_eq!(candidate.bfd_profiles[0].name, "slow");
-
-    candidate.bfd_profiles[0].multiplier += 1;
-    assert!(diff_config(&live, &candidate).bfd_changed);
-    assert!(super::pin_bfd_startup_only_runtime(&mut candidate, &live));
-    assert_eq!(candidate.bfd_profiles, live.bfd_profiles);
+    let mut spare = live.bfd_profiles[0].clone();
+    spare.name = "spare".into();
+    live.bfd_profiles.push(spare);
+    let mut next = live.clone();
+    next.bfd_profiles.reverse();
+    assert!(!diff_config(&live, &next).has_any_changes());
+    next.bfd_profiles[0].multiplier += 1;
+    for candidate in [next.clone(), {
+        next.bfd_profiles.remove(0);
+        next
+    }] {
+        let diff = diff_config(&live, &candidate);
+        assert!(diff.has_reload_applied_changes());
+        assert!(!diff.has_restart_required_changes());
+        assert!(classify_config_transaction_v1(&diff).is_committable());
+        let text = super::format_config_diff(&diff);
+        assert!(text.contains("spare") && !text.contains("fast"), "{text}");
+    }
 }
 
 #[test]
-fn bfd_profile_edits_are_pinned_even_without_members() {
-    let mut live = bfd_reload_config();
-    live.neighbors.pop();
-    let mut candidate = live.clone();
-    candidate.bfd_profiles[0].min_tx_interval += 100;
-    let diff = diff_config(&live, &candidate);
-    assert!(diff.bfd_changed);
-    assert!(diff.has_restart_required_changes());
-    assert!(!diff.has_reload_applied_changes());
-    let class = classify_config_transaction_v1(&diff);
-    assert!(!class.is_committable());
-    assert_eq!(class.restart_required_sections, vec!["[[bfd_profiles]]"]);
-    assert!(super::pin_bfd_startup_only_runtime(&mut candidate, &live));
-    assert_eq!(candidate.bfd_profiles, live.bfd_profiles);
-    candidate.validate().unwrap();
-}
-
-#[test]
-fn bfd_profile_pin_preserves_member_edits_and_rejects_new_profile_reference() {
+fn bfd_catalog_used_profile_names_group_and_inheriting_neighbor() {
     let live = bfd_reload_config();
     let mut candidate = live.clone();
-    candidate.bfd_profiles[0].name = "new-profile".into();
-    candidate
-        .peer_groups
-        .get_mut("rrc")
-        .unwrap()
-        .bfd
-        .as_mut()
-        .unwrap()
-        .profile = "new-profile".into();
-    candidate.validate().unwrap();
-    assert!(super::pin_bfd_startup_only_runtime(&mut candidate, &live));
-    assert_eq!(candidate.bfd_profiles, live.bfd_profiles);
-    assert_eq!(
-        candidate.peer_groups["rrc"].bfd.as_ref().unwrap().profile,
-        "new-profile"
-    );
-    assert!(matches!(
-        candidate.validate(),
-        Err(ConfigError::InvalidBfd { .. })
-    ));
+    candidate.bfd_profiles[0].multiplier += 1;
+    let diff = diff_config(&live, &candidate);
+    let text = super::format_config_diff(&diff);
+    for user in ["rrc", "10.0.0.3", "fast", "restart"] {
+        assert!(text.contains(user), "{text}");
+    }
+    assert!(!diff.has_reload_applied_changes());
+    assert!(!classify_config_transaction_v1(&diff).is_committable());
 }
 
 #[test]
@@ -1949,5 +1918,78 @@ fn uncovered_config_section_refusals_name_field_and_fix() {
     assert!(
         reason.contains("managed_netdevs.owner_token is 64 bytes; maximum is 63"),
         "{reason}"
+    );
+}
+
+#[test]
+fn bfd_catalog_disabled_and_interface_only_neighbors_are_users() {
+    let live = parse(&format!(
+        r#"{}
+[[bfd_profiles]]
+name = "used"
+[[neighbors]]
+address = "10.0.0.7"
+remote_asn = 65007
+bfd = {{ profile = "used", enabled = false }}
+[[neighbors]]
+interface = "swp7"
+remote_asn = "external"
+bfd = {{ profile = "used" }}
+"#,
+        valid_toml()
+    ))
+    .unwrap();
+    let mut next = live.clone();
+    next.bfd_profiles[0].multiplier += 1;
+    let text = super::format_config_diff(&diff_config(&live, &next));
+    assert!(text.contains("swp7") && text.contains("10.0.0.7"), "{text}");
+}
+
+/// A profile loses its last user in the same reload: the next reload applies
+/// its edit. With a user left, it waits for a restart.
+#[test]
+fn bfd_catalog_last_user_leaving_asks_for_another_reload() {
+    let live = bfd_reload_config();
+    let mut next = live.clone();
+    next.bfd_profiles[0].multiplier += 1;
+    next.peer_groups.get_mut("rrc").unwrap().bfd = None;
+    let diff = diff_config(&live, &next);
+    let text = super::format_config_diff(&diff);
+    assert!(
+        text.contains("Reload again") && text.contains("\"fast\""),
+        "{text}"
+    );
+    assert!(!text.contains("Restart-required"), "{text}");
+    assert!(!text.contains("restart required"), "{text}");
+    assert!(!diff.has_restart_required_changes());
+    let json = super::config_diff_json_value(&diff);
+    assert_eq!(
+        json["reload_again"]["bfd_profiles"]["fast"],
+        serde_json::json!(["neighbor 10.0.0.3", "peer group \"rrc\""])
+    );
+    assert_eq!(json["restart_required"]["bfd_changed"], false);
+    let class = classify_config_transaction_v1(&diff);
+    assert!(!class.is_committable());
+    assert_eq!(class.restart_required_sections, Vec::<String>::new());
+
+    next.neighbors[0].bfd = live.peer_groups["rrc"].bfd.clone();
+    let diff = diff_config(&live, &next);
+    assert!(diff.has_restart_required_changes());
+    assert!(!super::format_config_diff(&diff).contains("Reload again"));
+}
+
+#[test]
+fn bfd_catalog_refused_mixed_reload_names_the_profile() {
+    let live = bfd_reload_config();
+    let mut next = live.clone();
+    next.global.honor_graceful_shutdown = !next.global.honor_graceful_shutdown;
+    let mut new = next.bfd_profiles[0].clone();
+    new.name = "new".into();
+    next.bfd_profiles.push(new);
+    let route = diff_config(&live, &next).sighup_route.describe();
+    assert!(
+        route.contains("rejected")
+            && route.contains("[[bfd_profiles]] \"new\" (reload this edit first)"),
+        "{route}"
     );
 }
