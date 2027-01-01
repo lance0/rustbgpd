@@ -1,12 +1,12 @@
-reviewed: f487124294cf3aeb
+reviewed: 10c032631f411429
 src/main.rs eor_grace_config 287cb5ce02f7f03d
 crates/rib/src/manager/eor_sources.rs RibManager::with_eor_source_wait 08dc877b1257db8b
 crates/rib/src/manager/eor_sources.rs RibManager::change_eor_sources 529c0f1d2c0319c1
 crates/rib/src/manager/eor_sources.rs RibManager::eor_sources_held d74d04c6eabf0320
 crates/rib/src/manager/eor_sources.rs RibManager::eor_source_up 424b2577632856b1
-crates/rib/src/manager/eor_sources.rs RibManager::eor_source_down f10ac38a1c27452e
-crates/rib/src/manager/eor_sources.rs RibManager::eor_source_synced 26d92cc6cd51e423
-crates/rib/src/manager/eor_sources.rs RibManager::eor_source_deleted d7dcea152962e0fe
+crates/rib/src/manager/eor_sources.rs RibManager::eor_source_down 37d8220755eee083
+crates/rib/src/manager/eor_sources.rs RibManager::eor_source_synced 6029bbd32244fe97
+crates/rib/src/manager/eor_sources.rs RibManager::eor_source_deleted 4908e10a4d729963
 crates/rib/src/manager/eor_sources.rs RibManager::expire_eor_sources 47208030c7f6545a
 crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies d4ed087641ab995b
 crates/rib/src/manager/eor_hold.rs RibManager::flowspec_validation_unicast_family 044cdc77f9e721cd
@@ -18,7 +18,7 @@ crates/rib/src/manager/flowspec_validation.rs RibManager::flowspec_validation_wi
 crates/rib/src/manager/flowspec_validation.rs RibManager::flowspec_validation_eor_held 5cd26dda7d807584
 crates/rib/src/manager/flowspec_validation.rs RibManager::release_settled_flowspec_validation_eor cf72f046f43847e3
 crates/rib/src/manager/mod.rs RibManager::expire_eor_holds 92c6b14db7206dfd
-crates/rib/src/manager/selection_deferral/unicast_release.rs RibManager::begin_release_markers cb983d8755e647e2
+crates/rib/src/manager/selection_deferral/unicast_release.rs RibManager::begin_release_markers d23ce405b35e2f54
 crates/rib/src/manager/eor_grace.rs RibManager::eor_grace_covers 01160b49b351ed9a
 crates/rib/src/manager/eor_grace.rs RibManager::eor_grace_held e3c4db02ba313694
 crates/rib/src/manager/selection_deferral.rs SelectionDeferral::evaluate_family 5b5a4f15d03a2911

@@ -2135,6 +2135,7 @@ mod explain_mrt;
 mod export_explain;
 mod exportability;
 mod family_pages;
+mod fib_restart;
 mod first_group_build;
 mod first_group_writers;
 mod flowspec;

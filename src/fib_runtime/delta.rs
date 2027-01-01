@@ -218,7 +218,7 @@ async fn project(
     config: &FibRuntimeConfig,
     rib: &mpsc::Sender<RibUpdate>,
     dirty: &BTreeSet<Prefix>,
-    owned: &FibOwnedState,
+    owned: &mut FibOwnedState,
 ) -> Option<(FibIntent, FibPlan)> {
     let mut builder = FibIntentBuilder::new_exact(&config.tables, &BTreeMap::new());
     let mut present = BTreeSet::new();
@@ -261,6 +261,9 @@ async fn project(
                 return None;
             }
             if let Some(row) = owned.routes.get(&key) {
+                if row.held() || (super::restart::held(row, owned) && !present.contains(&prefix)) {
+                    return None;
+                }
                 prior.routes.insert(key, row.clone());
                 observed.routes.insert(
                     key,

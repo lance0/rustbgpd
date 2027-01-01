@@ -55,6 +55,8 @@ reject() {
 settles='/^INVARIANT/d;s/^CHECK_DEADLOCK/PROPERTY Settles\n&/'
 all='s/"edit"}/"edit", "skip", "defer"}/'
 events() { echo "s/Budget = 3/Budget = 5/;s/Events = .*/Events = {$1}/"; }
+# Restart cases choose their own budget and event kinds.
+hold_cfg() { echo "s/Budget = 3/Budget = $2/;s/Events = .*/Events = {$1}/"; }
 
 start accept tables FibTables 's/Budget = 3/Budget = 4/' \
     Start Recover Crash NoDump Plan NoSave EndPass Change Reload Edit Applied Rejected Ambiguous Publish Undo \
@@ -76,6 +78,41 @@ start accept tables-stream-refusal FibTables \
 start accept discards Discards '' \
     Start Crash NoDump Dump Skip NoSave EndPass Reap Stop Drain Stopped Route Other install remove refused lost unsent
 start accept discards-settle Discards "$settles"
+
+# Restart hold: matching rows survive a crash, withdrawals wait for EOR or
+# the absolute limit, demand writes at once, a missing row is not repaired
+# without demand, a prepared stop keeps routes, a reboot voids the receipt,
+# and an ordinary stop still drains. Focused event sets keep the runs small.
+start accept tables-restart-eor FibTables \
+    "$(hold_cfg '"route", "crash", "eor", "restart"' 4)" \
+    Start Crash Route Plan EndPass Eor add replace remove
+start accept tables-restart-limit FibTables \
+    "$(hold_cfg '"route", "crash", "limit", "restart"' 5)" \
+    Start Crash Route Plan EndPass Expire add replace remove
+start accept tables-restart-missing FibTables \
+    "$(hold_cfg '"route", "other", "crash", "restart"' 4)" \
+    Start Crash Other Route Plan EndPass add remove
+start accept tables-restart-stop FibTables \
+    "$(hold_cfg '"route", "crash", "stop", "prepare", "restart"' 3)" \
+    Start Crash Stop Drain Stopped PreparedStop Plan EndPass
+start accept tables-restart-reboot FibTables \
+    "$(hold_cfg '"route", "crash", "reboot", "restart"' 3)" \
+    Start Crash Reboot Route Plan EndPass
+start accept tables-restart-replay-withdraw FibTables \
+    "$(hold_cfg '"route", "crash", "restart"' 4)" \
+    Start Crash RouteBest Plan EndPass RouteNone RemoveReplayed remove
+start accept tables-restart-unprojected FibTables \
+    "$(hold_cfg '"route", "crash", "restart", "project"' 4)" \
+    Start Crash RouteUnprojected Plan EndPass RemoveRejected remove
+# A released receipt keeps its original deadline and does not hold an
+# unreplayed owned route again after a second crash, even when a conflicting
+# alias blocks the withdrawal. Demand or leaving the map still clears it.
+start accept tables-restart-released-receipt FibTables \
+    "$(hold_cfg '"route", "other", "crash", "eor", "restart", "receipt"' 6)" \
+    Start Crash Route Other Eor Plan EndPass BlockedWithdraw RestartReleasedKept
+start accept tables-restart-receipt-clear FibTables \
+    "$(hold_cfg '"route", "crash", "eor", "restart", "receipt"' 4)" \
+    Start Crash Route Eor Plan EndPass add remove ReceiptClearedOnBest ReceiptClearedOnGone
 
 # Shipped bugs.
 start reject table-route-left-out-of-a-dump FibTables RowsRecorded read-again "$all"
@@ -108,5 +145,27 @@ start reject discard-lost-reply-believed Discards RowsRecorded lost-reply-is-unk
 
 # Made-up fault: delta writes while the kernel notification proof is broken.
 start reject delta-skipped-continuity FibTables Converged skip-continuity "$(events '"route", "stream"')"
+
+# Restart hold faults.
+start reject restart-deletes-held FibTables NoHeldRemoval hold-withdrawals \
+    "$(hold_cfg '"route", "crash", "restart"' 3)"
+start reject restart-repairs-missing FibTables NoHeldRepair hold-keeps-missing \
+    "$(hold_cfg '"route", "other", "crash", "restart"' 4)"
+start reject restart-extends-deadline FibTables HoldBounded restart-extends-deadline \
+    "$(hold_cfg '"route", "crash", "restart"' 4)"
+start reject restart-reboot-keeps-receipt FibTables RebootVoids reboot-keeps-receipt \
+    "$(hold_cfg '"route", "crash", "reboot", "restart"' 3)"
+start reject restart-prepared-stop-drains FibTables PreparedStopKeeps prepared-stop-drains \
+    "$(hold_cfg '"route", "prepare", "restart"' 2)"
+start reject restart-drain-ignores-hold FibTables CleanStop drain-ignores-hold \
+    "$(hold_cfg '"route", "crash", "stop", "restart"' 3)"
+start reject restart-hold-blocks-demand FibTables Converged hold-writes-demand \
+    "$(hold_cfg '"route", "crash", "restart"' 3)"
+start reject restart-replay-withdraw-held FibTables Converged replay-ends-hold \
+    "$(hold_cfg '"route", "crash", "restart"' 4)"
+start reject restart-projection-held FibTables Converged hold-projection-as-missing \
+    "$(hold_cfg '"route", "crash", "restart", "project"' 4)"
+start reject restart-receipt-cleared-early FibTables ReleasedKept keep-released-receipt \
+    "$(hold_cfg '"route", "other", "crash", "eor", "restart", "receipt"' 5)"
 
 for pid in "${pids[@]}"; do wait "$pid"; done

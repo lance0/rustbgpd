@@ -54,6 +54,9 @@ use crate::route_event_window::RouteEventWindow;
 mod continuity;
 mod delta;
 mod delta_receipt;
+mod restart;
+use crate::fib::FibRecovery;
+pub(crate) use restart::RestartWindow;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 // One idle interval plus the bounded planning interval. Kernel waits are
@@ -62,7 +65,7 @@ pub(crate) const READINESS_FRESHNESS: Duration =
     RECONCILE_INTERVAL.saturating_add(PLANNING_TIMEOUT);
 const RIB_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const PLANNING_TIMEOUT: Duration = Duration::from_secs(30);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(90);
 /// Bounds one route write, including writes during shutdown. The drain's
 /// opening kernel dump has a separate deadline; this is not a bound on the
 /// whole drain.
@@ -176,14 +179,48 @@ pub enum FibRuntimeEventKind {
     Failed,
 }
 
+/// Count only acknowledged deletes as complete. The actor may be interrupted
+/// anywhere in the drain, including while the kernel reply is outstanding.
+struct DrainProgress(BTreeMap<FibTableKey, AtomicUsize>);
+
+impl DrainProgress {
+    fn new(owned: &FibOwnedState) -> Self {
+        let mut tables = BTreeMap::new();
+        for key in owned.routes.keys() {
+            let count: &mut AtomicUsize = tables.entry(key.table_key()).or_default();
+            *count.get_mut() += 1;
+        }
+        Self(tables)
+    }
+
+    fn remaining(&self) -> usize {
+        self.0.values().map(|n| n.load(Ordering::Relaxed)).sum()
+    }
+
+    fn report(&self) {
+        for (key, count) in &self.0 {
+            let remaining_owned_rows = count.load(Ordering::Relaxed);
+            if remaining_owned_rows != 0 {
+                warn!(
+                    table_id = key.table_id,
+                    metric = key.metric,
+                    remaining_owned_rows,
+                    "general FIB drain left unconfirmed routes"
+                );
+            }
+        }
+    }
+}
+
 /// Join handle wrapper used by main shutdown.
 pub struct FibRuntimeHandle {
+    keep: CancellationToken,
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
     cmd_tx: mpsc::Sender<FibRuntimeCommand>,
     pub(crate) progress: watch::Receiver<WorkerProgressState>,
     // Set only on entry to the drain. A timeout before that has no count.
-    drain_remaining: Arc<OnceLock<AtomicUsize>>,
+    drain_remaining: Arc<OnceLock<DrainProgress>>,
 }
 
 impl FibRuntimeHandle {
@@ -194,30 +231,59 @@ impl FibRuntimeHandle {
         self.cmd_tx.clone()
     }
 
-    /// Request shutdown and wait for bounded cleanup of owned routes.
-    pub async fn shutdown(self) {
+    /// Fix the mode before peer teardown can withdraw the RIB.
+    pub(crate) fn keep_routes(&self) {
+        self.keep.cancel();
         self.shutdown.cancel();
-        let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.task).await;
+    }
+
+    #[cfg(test)]
+    pub async fn shutdown(self) {
+        self.shutdown_with_budget(tokio::time::Instant::now()).await;
+    }
+
+    /// The service allows 32 minutes from STOPPING; leave the last 30 s
+    /// for the other forwarding owners and the final process teardown.
+    pub(crate) async fn shutdown_with_budget(mut self, stopping: tokio::time::Instant) {
+        let now = tokio::time::Instant::now();
+        let deadline = (now + SHUTDOWN_TIMEOUT).min(stopping + Duration::from_secs(32 * 60 - 30));
+        self.shutdown.cancel();
+        let mut progress =
+            tokio::time::interval_at(now + Duration::from_secs(5), Duration::from_secs(5));
+        progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result = loop {
+            tokio::select! {
+                biased;
+                result=&mut self.task=>break Some(result),
+                ()=tokio::time::sleep_until(deadline)=>{self.task.abort();break None;}
+                _=progress.tick()=>{
+                    let remaining_owned_rows=self.drain_remaining.get().map(DrainProgress::remaining);
+                    info!(remaining_owned_rows, keep=self.keep.is_cancelled(), "general FIB shutdown in progress");
+                }
+            }
+        };
         // Only the count crosses tasks, not the ownership map. An outstanding
         // delete still counts until the kernel confirms it.
-        let remaining_owned_rows = self
-            .drain_remaining
-            .get()
-            .map(|n| n.load(Ordering::Relaxed));
+        let remaining_owned_rows = self.drain_remaining.get().map(DrainProgress::remaining);
+        if let Some(progress) = self.drain_remaining.get() {
+            progress.report();
+        }
         match result {
-            Ok(Ok(())) if remaining_owned_rows.is_some_and(|n| n > 0) => {
+            Some(Ok(())) if remaining_owned_rows.is_some_and(|n| n > 0) => {
                 warn!(
                     remaining_owned_rows,
                     "general FIB drain incomplete; next start reconciles remaining routes if the table configuration still matches"
                 );
             }
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
+            Some(Ok(())) => {
+                info!(remaining_owned_rows, "general FIB shutdown complete");
+            }
+            Some(Err(e)) => {
                 error!(error = %e, remaining_owned_rows, "general FIB task panicked during shutdown");
             }
-            Err(_) => {
+            None => {
                 warn!(
-                    timeout_ms = SHUTDOWN_TIMEOUT.as_millis(),
+                    timeout_ms = deadline.saturating_duration_since(now).as_millis(),
                     remaining_owned_rows,
                     "general FIB shutdown timed out; routes may still forward until the next start removes unneeded rows in unchanged tables"
                 );
@@ -230,6 +296,7 @@ pub(crate) struct Startup {
     config: FibRuntimeConfig,
     owned: Option<FibOwnedState>,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
+    restart_window: Option<RestartWindow>,
 }
 
 /// Publish recovery responsibility before any neighbor can send an OPEN,
@@ -237,6 +304,7 @@ pub(crate) struct Startup {
 pub(crate) fn prepare(
     config: FibRuntimeConfig,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
+    restart_window: Option<RestartWindow>,
 ) -> Startup {
     // Before the first acknowledged mutation both bits are already clear
     // on a dual-family installer. Its worker loads before taking commands.
@@ -248,6 +316,7 @@ pub(crate) fn prepare(
         config,
         owned,
         forwarding_state,
+        restart_window,
     }
 }
 
@@ -264,11 +333,7 @@ fn load_recovery(
         let mut withdrawing = [false; 2];
         for key in owned.routes.keys().chain(owned.in_flight.keys()) {
             withdrawing[usize::from(matches!(key.prefix, Prefix::V6(_)))] |=
-                !config.tables.iter().any(|table| {
-                    table.table_id == key.table_id
-                        && table.metric == key.metric
-                        && table_allows_prefix(table, key.prefix)
-                });
+                !restart::configured(key, config);
         }
         state.record_fib_recovery(withdrawing);
     }
@@ -326,6 +391,7 @@ where
         config,
         mut owned,
         forwarding_state,
+        restart_window,
     } = startup;
     let recovery_only = !config.enabled();
     if recovery_only {
@@ -347,6 +413,7 @@ where
             forwarding_state,
             owned,
             recovery_only,
+            restart_window,
         )),
         Err(e) => {
             if owned.is_none() {
@@ -391,6 +458,7 @@ where
         forwarding_state,
         Some(owned),
         false,
+        None,
     )
 }
 
@@ -410,10 +478,13 @@ fn spawn_with_fib_state<F>(
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
     owned: Option<FibOwnedState>,
     recovery_only: bool,
+    restart_window: Option<RestartWindow>,
 ) -> FibRuntimeHandle
 where
     F: UnicastFib + Send + 'static,
 {
+    let keep = CancellationToken::new();
+    let task_keep = keep.clone();
     let task_shutdown = shutdown.clone();
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
     let progress = fib.worker_progress().subscribe();
@@ -435,10 +506,13 @@ where
             forwarding_state,
             owned,
             recovery_only,
+            restart_window,
+            task_keep,
         )
         .await;
     });
     FibRuntimeHandle {
+        keep,
         shutdown,
         task,
         cmd_tx,
@@ -463,10 +537,12 @@ async fn run_loop<F>(
     event_tx: broadcast::Sender<FibRuntimeEvent>,
     mut cmd_rx: mpsc::Receiver<FibRuntimeCommand>,
     shutdown: CancellationToken,
-    drain_remaining: &OnceLock<AtomicUsize>,
+    drain_remaining: &OnceLock<DrainProgress>,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
     mut owned: FibOwnedState,
     recovery_only: bool,
+    mut restart_window: Option<RestartWindow>,
+    keep: CancellationToken,
 ) where
     F: UnicastFib,
 {
@@ -510,8 +586,9 @@ async fn run_loop<F>(
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => {
+                    if keep.is_cancelled() {return;}
                     let remaining = drain_remaining
-                        .get_or_init(|| AtomicUsize::new(owned.routes.len()));
+                        .get_or_init(|| DrainProgress::new(&owned));
                     drain_owned_with_events(
                         &config,
                         &mut fib,
@@ -529,6 +606,10 @@ async fn run_loop<F>(
         }
     }
 
+    restart::begin(&mut restart_window, &mut owned, &config, &metrics);
+    if owned.recovery.is_none() {
+        restart_window = None;
+    }
     let mut cmd_open = true;
 
     let mut deltas = delta::Queue::default();
@@ -563,7 +644,20 @@ async fn run_loop<F>(
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {
-                let remaining = drain_remaining.get_or_init(|| AtomicUsize::new(owned.routes.len()));
+                if keep.is_cancelled() {
+                    info!(owned_rows=owned.routes.len(),"prepared restart: retaining general FIB routes");
+                    return;
+                }
+                let remaining = drain_remaining.get_or_init(|| DrainProgress::new(&owned));
+                if !owned.routes.is_empty() {
+                    // If the process stops during cleanup, the next owner must
+                    // not grant another replay window to unconfirmed deletes.
+                    owned.recovery=Some(FibRecovery::default());
+                    if persist_owned_state(&config,&owned,&metrics).is_err() {
+                        warn!("general FIB drain not started: failed to save drain intent");
+                        return;
+                    }
+                }
                 drain_owned_with_events(
                     &config,
                     &mut fib,
@@ -576,6 +670,16 @@ async fn run_loop<F>(
                 .await;
                 metrics.set_fib_routes_unresolved(0);
                 return;
+            }
+            released = restart::released(&mut restart_window,owned.recovery) => {
+                owned.recovery=Some(released);
+                // Even a partial release can leave every route unchanged. The
+                // next full pass must save the new mask or retry on failure.
+                owned.receipt_pending = true;
+                if released.waiting == [false;2] {restart_window=None;}
+                info!(ipv4=released.waiting[0],ipv6=released.waiting[1],"updated general FIB restart withdrawal hold");
+                deltas.reset();
+                window.changed();
             }
             // Runtime [[fib_tables]] hot-swap, prioritized right after shutdown
             // (biased) so a SIGHUP / gRPC table change isn't starved behind a
@@ -1047,7 +1151,7 @@ async fn query_fib_install_candidate_pages(
     weighted: bool,
     planning_deadline: tokio::time::Instant,
     builder: &mut FibIntentBuilder,
-    owned: &FibOwnedState,
+    owned: &mut FibOwnedState,
 ) -> Result<(rustbgpd_rib::RoutePageVersion, bool), &'static str> {
     let mut after = None;
     let mut first_version = None;
@@ -1105,7 +1209,7 @@ async fn query_fib_exact(
     planning_deadline: tokio::time::Instant,
     builder: &mut FibIntentBuilder,
     present: &mut BTreeSet<Prefix>,
-    owned: &FibOwnedState,
+    owned: &mut FibOwnedState,
 ) -> Result<(rustbgpd_rib::RoutePageVersion, bool), &'static str> {
     let mut first_version = None;
     let mut churned = false;
@@ -1264,7 +1368,7 @@ where
     fib.worker_progress().checkpoint();
     // Marks are scratch for one pass; clear any left by an earlier completed
     // or failed pass before the table block (or its no-table early return).
-    for route in owned.routes.values() {
+    for route in owned.routes.values().chain(owned.in_flight.values()) {
         route.clear_wanted();
     }
     // Nothing to reconcile: no configured tables and no owned routes — the
@@ -1443,6 +1547,9 @@ where
             return ReconcilePassOutcome::PlanningFailed;
         }
     }
+    // Exact answers can restore best paths missed during the page walk.
+    // Do not turn an omitted page entry into a withdrawal hold.
+    restart::retain_missing(owned, config, &intent);
     let dump_tables = tables_to_dump(config, owned);
     fib.worker_progress().checkpoint();
     let kernel = tokio::select! {
@@ -1548,6 +1655,7 @@ where
         Batch::Full,
     )
     .await;
+    plan.drops.append(&mut outcome.limit_drops);
     // A new key is recorded verbatim before Add. Only if every op was
     // acknowledged AND grew the map is that publication already final.
     // A repair Add can instead carry an alternate, and an unconfirmed
@@ -1555,8 +1663,17 @@ where
     let already_durable = outcome.write_ahead_persisted
         && outcome.confirmed_adds == plan.ops.len()
         && owned.routes.len() == prior_keys + plan.ops.len();
+    let released = owned.recovery.is_some_and(|r| r.waiting == [false; 2])
+        && outcome.failures.is_empty()
+        && !shutdown.is_cancelled()
+        // An ambiguous delete is a plan rejection, not an apply failure.
+        && !owned.routes.values().chain(owned.in_flight.values()).any(|row| row.recovered);
+    if released {
+        owned.recovery = None;
+    }
     if owned.receipt_pending
         || in_flight_resolved
+        || released
         || renamed
         || (!already_durable && (outcome.owned_changed || outcome.write_ahead_persisted))
     {
@@ -1847,6 +1964,7 @@ impl HeldRetry {
 
 #[derive(Default)]
 struct ApplyPlanOutcome {
+    limit_drops: Vec<FibDrop>,
     interrupted: bool,
     failures: Vec<FibRuntimeStatus>,
     failed_keys: BTreeSet<FibRouteKey>,
@@ -1908,6 +2026,7 @@ where
     // One cause, such as a lost permission, fails the whole plan: one line for
     // each action has the first error; the route states have the others.
     let mut failed_actions = Vec::<(&str, String, u64)>::new();
+    let mut growth = None;
     for pending in plan.ops.iter() {
         fib.worker_progress().checkpoint();
         if batch == Batch::Delta
@@ -1972,6 +2091,21 @@ where
                     format!("{}_not_attempted", op_action(op)),
                 ));
             }
+            continue;
+        }
+        // The diff emits all removals and forgets before any new Add. A
+        // conflicting alias or refused delete still occupies its slot. Count
+        // once, after those outcomes, never once per waiting prefix.
+        if matches!(pending, PendingOp::Add(_))
+            && batch == Batch::Full
+            && (!plan.drops.is_empty() || !outcome.failures.is_empty())
+            && !growth
+                .get_or_insert_with(|| {
+                    crate::fib::FibSlots::after(&config.tables, owned.routes.keys())
+                })
+                .admit(route, owned, &mut outcome.limit_drops)
+        {
+            metrics.record_fib_route_rejected("route_limit_exceeded");
             continue;
         }
         let result = tokio::select! {
@@ -2101,6 +2235,9 @@ where
                 ));
             }
         }
+    }
+    if let Some(slots) = growth {
+        slots.annotate(&mut outcome.limit_drops);
     }
     for (action, error, routes) in failed_actions {
         warn!(action, %error, routes, "failed to apply general FIB route op");
@@ -2398,7 +2535,7 @@ async fn drain_owned_with_events<F>(
     status_tx: &watch::Sender<Arc<FibStatusRows>>,
     event_tx: &broadcast::Sender<FibRuntimeEvent>,
     owned: &mut FibOwnedState,
-    remaining: &AtomicUsize,
+    remaining: &DrainProgress,
 ) where
     F: UnicastFib,
 {
@@ -2421,7 +2558,7 @@ async fn drain_shown<F>(
     status_tx: &watch::Sender<Arc<FibStatusRows>>,
     event_tx: &broadcast::Sender<FibRuntimeEvent>,
     owned: &mut FibOwnedState,
-    remaining: &AtomicUsize,
+    remaining: &DrainProgress,
 ) -> bool
 where
     F: UnicastFib,
@@ -2454,7 +2591,6 @@ where
     undecided.retain(|key, _| missing.contains(key));
     let mut owned_changed = resolve_in_flight(owned, &snapshot);
     owned.in_flight.append(&mut undecided);
-    remaining.store(owned.routes.len(), Ordering::Relaxed);
     // Only shown rows may be drained. Walk the immutable dump in key order;
     // carry one owned value across the await, not another table of clones.
     let mut dependency_unresponsive = false;
@@ -2481,7 +2617,7 @@ where
                     "shutdown_drain",
                 );
                 owned_changed |= record_fib_success(owned, &op);
-                remaining.store(owned.routes.len(), Ordering::Relaxed);
+                remaining.0[&key.table_key()].fetch_sub(1, Ordering::Relaxed);
             }
             Err(e) => {
                 if matches!(&e, FibApplyError::Unknown(_)) {
@@ -2523,7 +2659,7 @@ async fn drain_owned<F>(
     F: UnicastFib,
 {
     let (event_tx, _) = broadcast::channel(16);
-    let remaining = AtomicUsize::new(owned.routes.len());
+    let remaining = DrainProgress::new(owned);
     drain_owned_with_events(
         config, fib, metrics, status_tx, &event_tx, owned, &remaining,
     )
@@ -2607,6 +2743,10 @@ struct PersistedFibOwnedState<Rows: ReceiptRows = Vec<PersistedFibRoute>> {
     /// older readers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     transition_empty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<FibRecovery>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2996,7 +3136,19 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
         in_flight: mut in_flight_sink,
         transition_tables,
         transition_empty,
+        boot_id,
+        recovery,
     } = decoded;
+    // Older v5 receipts have no boot identity; keep the existing exact
+    // kernel and table checks for those upgrade receipts.
+    if let Some(boot_id) = boot_id
+        && current_boot_id().as_ref() != Some(&boot_id)
+    {
+        warn!(path=%path.display(), "discarding general FIB receipt from a different or unverifiable boot");
+        quarantine_owned_state_file(config, "boot_mismatch");
+        return FibOwnedState::default();
+    }
+
     if version != OWNED_STATE_VERSION {
         warn!(
             path = %path.display(),
@@ -3135,6 +3287,7 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
         in_flight: in_flight_sink.rows,
         transition_tables: Vec::new(),
         transition_empty: false,
+        recovery,
     };
     let allowed_tables: BTreeSet<FibTableKey> = valid_tables
         .iter()
@@ -3372,6 +3525,11 @@ fn write_owned_state(
 /// table's owned-state file never gets a second, file-sized in-memory copy.
 const OWNED_STATE_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
+fn current_boot_id() -> Option<String> {
+    let value = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    crate::gr_restart_marker::canonical_boot_id(value.trim()).ok()
+}
+
 fn write_owned_state_json(
     tables: &[FibTableConfig],
     owned: &FibOwnedState,
@@ -3386,6 +3544,8 @@ fn write_owned_state_json(
         in_flight: LiveRows(&owned.in_flight),
         transition_tables: table_signatures(&owned.transition_tables),
         transition_empty: owned.transition_empty,
+        boot_id: current_boot_id(),
+        recovery: owned.recovery,
     };
     serde_json::to_writer(writer, &persisted)
 }
@@ -6700,7 +6860,7 @@ mod tests {
         let (status_tx, _status_rx) = watch::channel(Arc::new(FibStatusRows::default()));
         let (event_tx, _) = broadcast::channel(16);
         let handle = spawn(
-            prepare(config_with(Vec::new()), None),
+            prepare(config_with(Vec::new()), None, None),
             rib_tx,
             rib_query_tx,
             metrics(),
@@ -7038,6 +7198,658 @@ mod tests {
             .write_all(bytes.as_ref())
     }
 
+    fn restart_watch(
+        waiting: [bool; 2],
+    ) -> (watch::Sender<rustbgpd_rib::FibRestartStatus>, RestartWindow) {
+        let (tx, rx) = watch::channel(rustbgpd_rib::FibRestartStatus {
+            waiting,
+            selecting: [false; 2],
+        });
+        (
+            tx,
+            RestartWindow::new(rx, tokio::time::Instant::now() + Duration::from_secs(120)),
+        )
+    }
+
+    fn installed_fib(owned: &FibOwnedState) -> FakeFib {
+        let mut fib = FakeFib::default();
+        for row in owned.routes.values() {
+            fib.kernel.routes.insert(
+                row.key,
+                FibKernelRoute {
+                    target: row.target.clone(),
+                    protocol: FibKernelProtocol::Bgp,
+                },
+            );
+        }
+        fib
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_writes_best_immediately_and_never_repairs_a_lost_link_from_disk() {
+        let mut owned = one_owned_route();
+        for len in [25, 26] {
+            let row = fib_route(v4(len), ip("192.0.2.1"));
+            owned.routes.insert(row.key, row);
+        }
+        let mut fib = installed_fib(&owned);
+        fib.kernel.routes.remove(&key(v4(26)));
+        let (_sender, window) = restart_watch([true, false]);
+        let mut window = Some(window);
+        restart::begin(&mut window, &mut owned, &config(), &metrics());
+        let routes = vec![
+            route(v4(25), ip("192.0.2.2")),
+            route(v4(27), ip("192.0.2.3")),
+        ];
+        let status = watch::channel(Arc::default()).0;
+        reconcile_once(
+            &config(),
+            &rib_with_routes(routes),
+            &mut fib,
+            &metrics(),
+            &status,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(fib.kernel.routes.len(), 3);
+        assert!(fib.kernel.routes.contains_key(&key(v4(24))));
+        assert_eq!(
+            fib.kernel.routes[&key(v4(25))].target,
+            FibRouteTarget::single(ip("192.0.2.2"))
+        );
+        assert_eq!(
+            fib.kernel.routes[&key(v4(27))].target,
+            FibRouteTarget::single(ip("192.0.2.3"))
+        );
+        assert!(!owned.routes.contains_key(&key(v4(26))));
+        assert_eq!(fib.dump_calls, MAX_MISSED_READS);
+        assert_eq!(fib.applied.len(), 2);
+        assert!(
+            status
+                .borrow()
+                .iter()
+                .any(|row| row.prefix == v4(24) && row.state == FibRuntimeState::Installed)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_releases_independently_and_waits_for_final_selection_after_timeout() {
+        let mut owned = one_owned_route();
+        let row = fib_route(v6(64), ip("2001:db8::1"));
+        owned.routes.insert(row.key, row);
+        let (sender, window) = restart_watch([true, true]);
+        let mut window = Some(window);
+        restart::begin(&mut window, &mut owned, &config(), &metrics());
+        sender.send_modify(|s| {
+            s.waiting[0] = false;
+            s.selecting[1] = true;
+        });
+        let released = restart::released(&mut window, owned.recovery).await;
+        assert_eq!(released.waiting, [false, true]);
+        owned.recovery = Some(released);
+        let mut fib = installed_fib(&owned);
+        let rib = rib_with_routes(Vec::new());
+        let status = watch::channel(Arc::default()).0;
+        reconcile_once(
+            &config(),
+            &rib,
+            &mut fib,
+            &metrics(),
+            &status,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            fib.kernel.routes.keys().copied().collect::<Vec<_>>(),
+            [key(v6(64))]
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(121),
+                restart::released(&mut window, owned.recovery)
+            )
+            .await
+            .is_err()
+        );
+        sender.send_modify(|s| s.selecting[1] = false);
+        owned.recovery = Some(restart::released(&mut window, owned.recovery).await);
+        reconcile_once(
+            &config(),
+            &rib,
+            &mut fib,
+            &metrics(),
+            &status,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(fib.kernel.routes.is_empty());
+        assert!(owned.recovery.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_preserves_prepared_routes_but_an_ordinary_drain_cannot_start_another_hold() {
+        for prepared in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = config();
+            config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+            let owned = one_owned_route();
+            persist_owned_state(&config, &owned, &metrics()).unwrap();
+            let (_sender, window) = restart_watch([true, false]);
+            let (rib, _, _) = rib_with_events(vec![]);
+            let (events, mut seen) = broadcast::channel(8);
+            let mut fib = installed_fib(&owned);
+            let (hook, copies) = capture_file_at_apply(config.owned_state_path.clone().unwrap());
+            fib.on_apply = Some(hook);
+            let mut handle = spawn_with_fib_state(
+                config.clone(),
+                rib.clone(),
+                rib,
+                fib,
+                metrics(),
+                watch::channel(Arc::default()).0,
+                events,
+                CancellationToken::new(),
+                None,
+                None,
+                false,
+                Some(window),
+            );
+            handle.progress.wait_for(|s| s.initialized).await.unwrap();
+            let pending = load_owned_state(&config).recovery.unwrap();
+            assert_eq!(pending.waiting, [true, false]);
+            if prepared {
+                handle.keep_routes();
+            }
+            handle.shutdown().await;
+            let receipt = load_owned_state(&config);
+            if prepared {
+                assert!(seen.try_recv().is_err());
+                assert_eq!(receipt.routes, owned.routes);
+                assert_eq!(receipt.recovery, Some(pending));
+                assert!(copies.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(
+                    seen.try_recv().unwrap().kind,
+                    FibRuntimeEventKind::Withdrawn
+                );
+                assert!(receipt.routes.is_empty());
+                let bytes = copies.lock().unwrap()[0].clone().unwrap();
+                let before: PersistedFibOwnedState = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(before.recovery, Some(FibRecovery::default()));
+            }
+        }
+    }
+
+    #[test]
+    fn reboot_voids_a_matching_fib_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        let path = dir.path().join("fib-owned.json");
+        config.owned_state_path = Some(path.clone());
+        persist_owned_state(&config, &one_owned_route(), &metrics()).unwrap();
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["boot_id"] = serde_json::json!("00000000-0000-4000-8000-000000000001");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(load_owned_state(&config).routes.is_empty());
+        assert!(stale_owned_state_path(&path).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_general_unicast_fib_replay_never_reinstalls_from_receipt_after_link_loss() {
+        if !netns_gate() {
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("replay");
+            setup_unicast_netns(&ns);
+            run_inner_netns(
+                &ns,
+                "netns_general_unicast_fib_replay_never_reinstalls_from_receipt_after_link_loss",
+            );
+            return;
+        }
+        let mut fib = LinuxUnicastFib::connect(metrics()).unwrap();
+        let mut owned = FibOwnedState::default();
+        let token = CancellationToken::new();
+        let status = watch::channel(Arc::default()).0;
+        let cfg = config();
+        let via = rib_with_routes(vec![route(v4(24), ip("192.0.2.1"))]);
+        reconcile_once(
+            &cfg,
+            &via,
+            &mut fib,
+            &metrics(),
+            &status,
+            &mut owned,
+            &token,
+        )
+        .await;
+        let prefix = "203.0.113.0/24";
+        assert!(route_show(1000, prefix).contains("via 192.0.2.1"));
+        let (_sender, window) = restart_watch([true, false]);
+        let mut window = Some(window);
+        restart::begin(&mut window, &mut owned, &cfg, &metrics());
+        let empty = rib_with_routes(Vec::new());
+        reconcile_once(
+            &cfg,
+            &empty,
+            &mut fib,
+            &metrics(),
+            &status,
+            &mut owned,
+            &token,
+        )
+        .await;
+        assert!(route_show(1000, prefix).contains("via 192.0.2.1"));
+        run("ip", &["link", "set", "fib0", "down"]);
+        run("ip", &["link", "set", "fib0", "up"]);
+        assert_eq!(route_show(1000, prefix).trim(), "");
+        reconcile_once(
+            &cfg,
+            &empty,
+            &mut fib,
+            &metrics(),
+            &status,
+            &mut owned,
+            &token,
+        )
+        .await;
+        assert_eq!(route_show(1000, prefix).trim(), "");
+        assert!(owned.routes.is_empty());
+        reconcile_once(
+            &cfg,
+            &via,
+            &mut fib,
+            &metrics(),
+            &status,
+            &mut owned,
+            &token,
+        )
+        .await;
+        assert!(route_show(1000, prefix).contains("via 192.0.2.1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_rechecks_a_new_best_absent_from_the_page() {
+        let mut owned = one_owned_route();
+        let mut fib = installed_fib(&owned);
+        let (_sender, window) = restart_watch([true, false]);
+        let mut window = Some(window);
+        restart::begin(&mut window, &mut owned, &config(), &metrics());
+        let rib = rib_with_page_and_exact_routes(
+            vec![],
+            vec![route(v4(24), ip("192.0.2.3"))],
+            rustbgpd_rib::RoutePageVersion::default(),
+            rustbgpd_rib::RoutePageVersion::default(),
+        );
+        reconcile_once(
+            &config(),
+            &rib,
+            &mut fib,
+            &metrics(),
+            &watch::channel(Arc::default()).0,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            fib.kernel.routes[&key(v4(24))].target,
+            FibRouteTarget::single(ip("192.0.2.3"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_unchanged_replay_ends_hold_before_withdrawal() {
+        for delta in [false, true] {
+            let config = config();
+            let mut owned = one_owned_route();
+            let mut fib = installed_fib(&owned);
+            let (_sender, window) = restart_watch([true, false]);
+            restart::begin(&mut Some(window), &mut owned, &config, &metrics());
+            let prefix = v4(24);
+            let replay = rib_with_routes(vec![route(prefix, ip("192.0.2.1"))]);
+            let empty = rib_with_routes(vec![]);
+            let (status, reader) = watch::channel(Arc::default());
+            let token = CancellationToken::new();
+            let metrics = metrics();
+            if delta {
+                // First pass saw no answer and left the kernel row in place.
+                reconcile_once(
+                    &config, &empty, &mut fib, &metrics, &status, &mut owned, &token,
+                )
+                .await;
+                fib.delta_current = true;
+                let mut queue = delta::Queue::default();
+                let mut unresolved = UnresolvedHolds::default();
+                queue.after_pass(
+                    true,
+                    &mut fib,
+                    &config,
+                    &owned,
+                    &unresolved,
+                    &reader.borrow(),
+                );
+                for rib in [&replay, &empty] {
+                    queue.enqueue(Some(prefix), &mut RouteEventWindow::new());
+                    assert!(
+                        queue
+                            .apply(
+                                &config,
+                                rib,
+                                &mut fib,
+                                &metrics,
+                                &status,
+                                &broadcast::channel(1).0,
+                                &mut owned,
+                                &mut unresolved,
+                                &token
+                            )
+                            .await
+                    );
+                }
+            } else {
+                for rib in [&replay, &empty] {
+                    reconcile_once(
+                        &config, rib, &mut fib, &metrics, &status, &mut owned, &token,
+                    )
+                    .await;
+                }
+            }
+            assert!(owned.recovery.unwrap().waiting[0]);
+            assert!(
+                matches!(fib.applied.as_slice(), [FibOp::Remove(row)] if row.key == key(prefix)),
+                "delta={delta}: {:?}",
+                fib.applied
+            );
+            assert!(fib.kernel.routes.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_rejected_best_is_not_an_absent_best() {
+        for denied in [false, true] {
+            let mut config = config();
+            let (hop, reason) = if denied {
+                config.tables[0].allowed_neighbors = vec!["198.51.100.2".to_string()];
+                ("192.0.2.1", "peer_not_allowed")
+            } else {
+                ("2001:db8::1", "next_hop_family_unsupported")
+            };
+            let mut owned = one_owned_route();
+            let unanswered = fib_route(v4(25), ip("192.0.2.1"));
+            owned.routes.insert(unanswered.key, unanswered);
+            let mut fib = installed_fib(&owned);
+            let (_sender, window) = restart_watch([true, false]);
+            restart::begin(&mut Some(window), &mut owned, &config, &metrics());
+            let rib = rib_with_routes(vec![route(v4(24), ip(hop))]);
+            let statuses = reconcile_config_for_test(config, rib, &mut fib, &mut owned).await;
+            assert!(statuses.iter().any(|row| row.reason == reason));
+            assert_eq!(
+                fib.kernel.routes.keys().copied().collect::<Vec<_>>(),
+                [key(v4(25))]
+            );
+            assert!(
+                matches!(fib.applied.as_slice(), [FibOp::Remove(row)] if row.key == key(v4(24)))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_partial_release_retries_after_receipt_failure_without_route_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        let path = dir.path().join("fib-owned.json");
+        config.owned_state_path = Some(path.clone());
+        let mut owned = one_owned_route();
+        let row = fib_route(v6(64), ip("2001:db8::1"));
+        owned.routes.insert(row.key, row);
+        let (sender, window) = restart_watch([true, true]);
+        let (rib, queries, _changes) = rib_with_events(vec![route(v4(24), ip("192.0.2.1"))]);
+        let (events, mut seen) = broadcast::channel(8);
+        let mut handle = spawn_with_fib_state(
+            config.clone(),
+            rib.clone(),
+            rib,
+            installed_fib(&owned),
+            metrics(),
+            watch::channel(Arc::default()).0,
+            events,
+            CancellationToken::new(),
+            None,
+            Some(owned),
+            false,
+            Some(window),
+        );
+        handle.progress.wait_for(|s| s.initialized).await.unwrap();
+        let first = load_owned_state(&config).recovery.unwrap();
+        assert_eq!(first.waiting, [true, true]);
+        let saved = dir.path().join("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        sender.send_modify(|s| s.waiting[0] = false);
+        for pass in [2, 3] {
+            // Wait for the page request and then a command serviced only
+            // between passes, not a progress checkpoint inside the pass.
+            handle
+                .progress
+                .wait_for(|_| queries.load(Ordering::SeqCst) >= pass)
+                .await
+                .unwrap();
+            let (reply, rx) = oneshot::channel();
+            handle
+                .command_sender()
+                .send(FibRuntimeCommand::GetTables { reply })
+                .await
+                .unwrap();
+            rx.await.unwrap();
+            if pass == 2 {
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::rename(&saved, &path).unwrap();
+                tokio::time::advance(RECONCILE_INTERVAL).await;
+            }
+        }
+        let saved = load_owned_state(&config).recovery.unwrap();
+        assert_eq!(saved.waiting, [false, true]);
+        assert_eq!(saved.until_boot_ms, first.until_boot_ms);
+        assert!(seen.try_recv().is_err());
+        handle.keep_routes();
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_failed_dump_cannot_carry_a_held_alternate_past_release() {
+        let mut owned = one_owned_route();
+        let alternate = fib_route(v4(24), ip("192.0.2.9"));
+        let mut fib = installed_fib(&owned);
+        fib.kernel.routes.get_mut(&alternate.key).unwrap().target = alternate.target.clone();
+        owned.in_flight.insert(alternate.key, alternate);
+        let (sender, window) = restart_watch([true, false]);
+        let mut window = Some(window);
+        restart::begin(&mut window, &mut owned, &config(), &metrics());
+        let rib = rib_with_routes(Vec::new());
+        fib.fail_dump = Some("lost dump".into());
+        reconcile_config_for_test(config(), rib.clone(), &mut fib, &mut owned).await;
+        assert_eq!(fib.applied, [] as [FibOp; 0]);
+        sender.send_modify(|s| s.waiting[0] = false);
+        owned.recovery = Some(restart::released(&mut window, owned.recovery).await);
+        fib.fail_dump = None;
+        reconcile_config_for_test(config(), rib, &mut fib, &mut owned).await;
+        assert!(
+            matches!(fib.applied.as_slice(), [FibOp::Remove(row)] if row.target.primary() == ip("192.0.2.9"))
+        );
+        assert!(fib.kernel.routes.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_blocked_withdrawal_keeps_the_first_release_after_another_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let mut owned = one_owned_route();
+        let mut fib = installed_fib(&owned);
+        let old = key(v4(24));
+        fib.kernel
+            .aliases
+            .insert(old, vec![fib.kernel.routes[&old].clone()]);
+        let (sender, window) = restart_watch([true, false]);
+        let mut window = Some(window);
+        restart::begin(&mut window, &mut owned, &config, &metrics());
+        let first = owned.recovery.unwrap();
+        sender.send_modify(|status| status.waiting[0] = false);
+        let release = restart::released(&mut window, owned.recovery).await;
+        owned.recovery = Some(release);
+        owned.receipt_pending = true;
+        let empty = rib_with_routes(vec![]);
+        let rows =
+            reconcile_config_for_test(config.clone(), empty.clone(), &mut fib, &mut owned).await;
+        assert_eq!(rows[0].reason.as_str(), "foreign_route_exists");
+        assert_eq!(fib.applied, [] as [FibOp; 0]);
+        assert!(owned.routes.contains_key(&old));
+
+        let mut next = load_owned_state(&config);
+        let (_sender, window) = restart_watch([true, false]);
+        restart::begin(&mut Some(window), &mut next, &config, &metrics());
+        assert_eq!(next.recovery.unwrap().until_boot_ms, first.until_boot_ms);
+        assert_eq!(next.recovery.unwrap().waiting, [false; 2]);
+        fib.kernel.aliases.clear();
+        reconcile_config_for_test(config.clone(), empty, &mut fib, &mut next).await;
+        assert!(matches!(fib.applied.as_slice(), [FibOp::Remove(row)] if row.key == old));
+        assert!(fib.kernel.routes.is_empty());
+        let settled = load_owned_state(&config);
+        assert!(settled.routes.is_empty());
+        assert!(settled.recovery.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_cap_replaces_an_unreplayed_prefix_before_admitting_a_new_best() {
+        let mut config = config();
+        config.tables[0].max_routes = Some(1);
+        let mut owned = one_owned_route();
+        let mut fib = installed_fib(&owned);
+        let (_sender, window) = restart_watch([true, true]);
+        restart::begin(&mut Some(window), &mut owned, &config, &metrics());
+        let new = v6(64);
+        let rib = rib_with_routes(vec![route(new, ip("2001:db8::1"))]);
+        let rows = reconcile_config_for_test(config, rib, &mut fib, &mut owned).await;
+        assert!(
+            matches!(fib.applied.as_slice(), [FibOp::Remove(old), FibOp::Add(best)]
+            if old.key == key(v4(24)) && best.key == key(new))
+        );
+        assert_eq!(
+            fib.kernel.routes.keys().copied().collect::<Vec<_>>(),
+            [key(new)]
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].prefix, new);
+        assert_eq!(rows[0].state, FibRuntimeState::Installed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_cap_reserves_replayed_and_new_routes_then_keeps_lowest_missing_keys() {
+        let mut config = config();
+        config.tables[0].max_routes = Some(3);
+        let mut owned = one_owned_route();
+        for len in [25, 26] {
+            let row = fib_route(v4(len), ip("192.0.2.1"));
+            owned.routes.insert(row.key, row);
+        }
+        let mut fib = installed_fib(&owned);
+        let (_sender, window) = restart_watch([true, false]);
+        restart::begin(&mut Some(window), &mut owned, &config, &metrics());
+        let rib = rib_with_routes(vec![
+            route(v4(26), ip("192.0.2.1")),
+            route(v4(27), ip("192.0.2.2")),
+        ]);
+        reconcile_config_for_test(config, rib, &mut fib, &mut owned).await;
+        assert_eq!(
+            fib.kernel.routes.keys().copied().collect::<Vec<_>>(),
+            [key(v4(24)), key(v4(26)), key(v4(27))]
+        );
+        assert!(owned.routes[&key(v4(24))].held());
+        assert!(!owned.routes[&key(v4(26))].recovered);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_cap_counts_alias_blocked_and_refused_withdrawals_until_retry() {
+        for blocked in [true, false] {
+            let mut config = config();
+            config.tables[0].max_routes = Some(1);
+            let mut owned = one_owned_route();
+            let mut fib = installed_fib(&owned);
+            let old = key(v4(24));
+            if blocked {
+                fib.kernel
+                    .aliases
+                    .insert(old, vec![fib.kernel.routes[&old].clone()]);
+            } else {
+                fib.fail_apply
+                    .push(FibApplyError::Other("remove refused".into()));
+            }
+            let (_sender, window) = restart_watch([true, false]);
+            restart::begin(&mut Some(window), &mut owned, &config, &metrics());
+            let new = v4(25);
+            let rib = rib_with_routes(vec![route(new, ip("192.0.2.2"))]);
+            let rows =
+                reconcile_config_for_test(config.clone(), rib.clone(), &mut fib, &mut owned).await;
+            assert_eq!(fib.kernel.routes.keys().copied().collect::<Vec<_>>(), [old]);
+            let rejected = rows.iter().find(|row| row.prefix == new).unwrap();
+            assert_eq!(rejected.reason.as_str(), "route_limit_exceeded");
+            assert_eq!(rejected.sampling.as_ref().unwrap().total_rows, 1);
+            fib.kernel.aliases.clear();
+            reconcile_config_for_test(config, rib, &mut fib, &mut owned).await;
+            assert_eq!(
+                fib.kernel.routes.keys().copied().collect::<Vec<_>>(),
+                [key(new)]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_dynamic_only_keeps_routes_through_empty_rib_until_deadline_and_selection() {
+        let mut owned = one_owned_route();
+        let mut fib = installed_fib(&owned);
+        let (sender, window) = restart_watch([false; 2]);
+        let mut window = Some(window.with_dynamic([true, false]));
+        restart::begin(&mut window, &mut owned, &config(), &metrics());
+        let empty = rib_with_routes(vec![]);
+        reconcile_config_for_test(config(), empty.clone(), &mut fib, &mut owned).await;
+        assert!(fib.kernel.routes.contains_key(&key(v4(24))));
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(119),
+                restart::released(&mut window, owned.recovery)
+            )
+            .await
+            .is_err()
+        );
+        sender.send_modify(|s| s.selecting[0] = true);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                restart::released(&mut window, owned.recovery)
+            )
+            .await
+            .is_err()
+        );
+        sender.send_modify(|s| s.selecting[0] = false);
+        owned.recovery = Some(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                restart::released(&mut window, owned.recovery),
+            )
+            .await
+            .expect("release after deadline and completed selection"),
+        );
+        reconcile_config_for_test(config(), empty, &mut fib, &mut owned).await;
+        assert!(matches!(fib.applied.as_slice(), [FibOp::Remove(row)] if row.key == key(v4(24))));
+        assert!(fib.kernel.routes.is_empty());
+    }
+
     fn one_owned_route() -> FibOwnedState {
         let route = fib_route(v4(24), ip("192.0.2.1"));
         let mut owned = FibOwnedState::default();
@@ -7175,6 +7987,8 @@ mod tests {
             in_flight: Vec::new(),
             transition_tables: Vec::new(),
             transition_empty: false,
+            boot_id: None,
+            recovery: None,
         })
         .unwrap();
         base.as_object_mut().unwrap().remove("routes");
@@ -7765,6 +8579,8 @@ metric = 200
             in_flight: Vec::new(),
             transition_tables: Vec::new(),
             transition_empty: false,
+            boot_id: None,
+            recovery: None,
         };
         let bytes = serde_json::to_vec_pretty(&persisted).unwrap();
         write_private_fixture(&path, &bytes).unwrap();
@@ -7976,6 +8792,8 @@ metric = 200
                     .collect(),
                 transition_tables: table_signatures(&owned.transition_tables),
                 transition_empty: owned.transition_empty,
+                boot_id: current_boot_id(),
+                recovery: None,
             };
             write_owned_state(&path, &tables, &owned).unwrap();
             assert_eq!(
@@ -8047,6 +8865,8 @@ metric = 200
             in_flight: Vec::new(),
             transition_tables: Vec::new(),
             transition_empty: false,
+            boot_id: None,
+            recovery: None,
         };
         write_private_fixture(&path, serde_json::to_vec_pretty(&persisted).unwrap()).unwrap();
 
@@ -8845,7 +9665,7 @@ metric = 200
                     gateway
                 };
                 let candidates = routes_to_candidates(&[route(prefix, next_hop)], 1);
-                assert!(builder.push_until(&candidates, deadline, &owned));
+                assert!(builder.push_until(&candidates, deadline, &mut owned));
             }
             let intent = builder.finish();
             let mut snapshot = FibKernelSnapshot::default();
@@ -10481,7 +11301,7 @@ metric = 200
         );
         let (status_tx, _) = watch::channel(Arc::new(FibStatusRows::default()));
         let (event_tx, _) = broadcast::channel(16);
-        let remaining = AtomicUsize::new(1);
+        let remaining = DrainProgress::new(&owned);
 
         #[cfg(target_os = "linux")]
         {
@@ -10995,7 +11815,7 @@ metric = 200
             let mut cfg = config_with(config.fib_tables);
             cfg.owned_state_path = Some(path);
             OWNED_READS.set(0);
-            let startup = prepare(cfg, Some(state.clone()));
+            let startup = prepare(cfg, Some(state.clone()), None);
             assert_eq!(state.kernel_families().len(), 2);
             assert_eq!(OWNED_READS.get(), 0, "peers must not wait for receipt IO");
             let (tx, _rx) = mpsc::channel(4);
@@ -11073,7 +11893,7 @@ metric = 200
         let state = Arc::new(crate::forwarding_state::ForwardingState::new(&config));
         let mut cfg = config_with(config.fib_tables);
         cfg.owned_state_path = Some(path);
-        let startup = prepare(cfg, Some(state.clone()));
+        let startup = prepare(cfg, Some(state.clone()), None);
         if transition && !fail_connect {
             assert_eq!(
                 state.kernel_families().len(),
@@ -11182,7 +12002,7 @@ metric = 200
             let state = Arc::new(crate::forwarding_state::ForwardingState::new(&config));
             let mut cfg = config_with(config.fib_tables);
             cfg.owned_state_path = Some(path);
-            let startup = prepare(cfg, Some(state.clone()));
+            let startup = prepare(cfg, Some(state.clone()), None);
             let removed = Arc::new(std::sync::Mutex::new(Vec::new()));
             let sink = removed.clone();
             let mut fib = FakeFib {
@@ -11258,7 +12078,7 @@ metric = 200
         cfg.owned_state_path = Some(path.clone());
         let (tx, _rx) = mpsc::channel(4);
         let handle = spawn_with_connector(
-            prepare(cfg, None),
+            prepare(cfg, None, None),
             tx.clone(),
             tx,
             metrics(),
@@ -11310,7 +12130,7 @@ metric = 200
         let (status_tx, _) = watch::channel(Arc::new(FibStatusRows::default()));
         let (event_tx, _) = broadcast::channel(16);
         let handle = spawn_with_connector(
-            prepare(empty_cfg.clone(), None),
+            prepare(empty_cfg.clone(), None, None),
             rib_tx.clone(),
             rib_tx.clone(),
             metrics(),
@@ -11353,7 +12173,7 @@ metric = 200
         offline_cfg.owned_state_path = Some(offline_path.clone());
         assert!(
             spawn_with_connector(
-                prepare(offline_cfg, None),
+                prepare(offline_cfg, None, None),
                 rib_tx.clone(),
                 rib_tx,
                 metrics(),
@@ -11410,7 +12230,7 @@ metric = 200
         let (event_tx, _) = broadcast::channel(16);
         let metrics = metrics();
         let handle = spawn_with_connector(
-            prepare(empty_cfg, None),
+            prepare(empty_cfg, None, None),
             rib_tx.clone(),
             rib_tx,
             metrics,
@@ -12398,7 +13218,8 @@ metric = 200
 
         // No individual request hits its 2 s deadline. At the 5 s cutoff
         // four deletes have succeeded, one is pending and one hasn't started.
-        let ((), pending) = tokio::join!(handle.shutdown(), async {
+        let budget_start = tokio::time::Instant::now() - Duration::from_secs(32 * 60 - 35);
+        let ((), pending) = tokio::join!(handle.shutdown_with_budget(budget_start), async {
             for _ in 0..4 {
                 let ack = ops.recv().await.unwrap();
                 tokio::time::advance(Duration::from_secs(1)).await;
@@ -12418,10 +13239,9 @@ metric = 200
         assert_eq!(fields["remaining_owned_rows"], 2, "{timeout}");
         assert!(fields["message"].as_str().unwrap().contains("next start"));
 
-        // Timing out the join did not abort the worker.
-        pending.send(()).unwrap();
-        ops.recv().await.unwrap().send(()).unwrap();
+        // No detached worker can issue more deletes past the budget.
         assert!(ops.recv().await.is_none());
+        assert!(pending.send(()).is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -12454,6 +13274,7 @@ metric = 200
             None,
             Some(owned),
             false,
+            None,
         );
         pending.await.unwrap();
         handle.shutdown().await;
@@ -16952,7 +17773,9 @@ metric = 200
         }
         let prefix = "203.0.113.0/24";
         let mut fib = LinuxUnicastFib::connect(BgpMetrics::new()).unwrap();
-        let config = config();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
         let (status, rx) = watch::channel(Arc::default());
         let mut owned = one_owned_route();
         let installed = owned.routes[&key(v4(24))].clone();
@@ -16981,6 +17804,14 @@ metric = 200
             before.lines().next().unwrap().contains("src 192.0.2.2"),
             "{before}"
         );
+        // End replay with two indistinguishable kernel rows. Neither a
+        // completed pass nor a same-boot restart should grant a new hold.
+        let (sender, window) = restart_watch([true, false]);
+        let mut window = Some(window);
+        restart::begin(&mut window, &mut owned, &config, &metrics());
+        sender.send_modify(|state| state.waiting[0] = false);
+        owned.recovery = Some(restart::released(&mut window, owned.recovery).await);
+        owned.receipt_pending = true;
         reconcile_once(
             &config,
             &rib_with_routes(Vec::new()),
@@ -16998,6 +17829,10 @@ metric = 200
         );
         assert_eq!(owned.routes[&installed.key], installed);
         assert_eq!(rx.borrow()[0].reason, "foreign_route_exists");
+        owned = load_owned_state(&config);
+        let (_sender, window) = restart_watch([true, false]);
+        restart::begin(&mut Some(window), &mut owned, &config, &metrics());
+        assert_eq!(owned.recovery.unwrap().waiting, [false; 2]);
         drain_owned(&config, &mut fib, &metrics(), &status, &mut owned).await;
         assert_eq!(route_show(1000, prefix), before, "drain changed a route");
         assert_eq!(owned.routes[&installed.key], installed);

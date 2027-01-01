@@ -1670,7 +1670,11 @@ resolved.
 - **ADR-0061 general FIB crash recovery is exact-match only.**
   `[[fib_tables]]` route installs use `RTPROT_BGP`, but that marker is not
   rustbgpd-specific; FRR and BIRD can install indistinguishable rows in the
-  same table and metric. rustbgpd now persists daemon-owned rows to
+  same table and metric. On the same boot the daemon keeps matching rows
+  during replay, but the old next hop may no longer work. A missing route
+  needs a current best path to be reinstalled. See
+  [Start after a crash](configuration.md#fib_tables) for the release deadline
+  and the limits of Graceful Restart. rustbgpd persists daemon-owned rows to
   `<runtime_state_dir>/fib-owned.json` and reloads that file after crash,
   `SIGKILL`, or OOM. Recovery is deliberately conservative: the row's
   `[[fib_tables]]` entry must have an unchanged signature and the live kernel
@@ -1686,16 +1690,6 @@ resolved.
   has. If neither set was empty and the config has no tables at all, it leaves
   the routes in the kernel. See
   [table retirement](configuration.md#fib_tables).
-
-- **After a crash, the next start removes the installed FIB routes before
-  the neighbors have sent theirs.** The routes in `[[fib_tables]]` stay in the
-  kernel while the daemon is down. The first pass after the start compares
-  them with a route table that is still empty and removes the recorded ones.
-  They return as the neighbors send their tables again. In a test with 350
-  routes and a neighbor that was ready at once, they were missing for about
-  0.2 seconds. With a full table, the gap includes loading and installing it.
-  - A default route or a less specific route from another source can carry
-    the traffic in between.
 
 - **`systemd-networkd` can delete the installed FIB routes.** Set
   `ManageForeignRoutes=no` on hosts that run it. See

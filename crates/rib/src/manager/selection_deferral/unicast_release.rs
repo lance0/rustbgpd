@@ -746,6 +746,7 @@ impl RibManager {
         if let Some(selection) = self.selection_deferral.as_mut() {
             selection.release((afi, Safi::Unicast), release_reason, &self.metrics);
         }
+        self.publish_fib_restart();
         self.update_selection_inventory_index();
         self.unicast_release
             .rejections

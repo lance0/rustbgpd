@@ -139,15 +139,11 @@ impl FibIntent {
     fn insert_projected(
         &mut self,
         projected: FibRoute,
-        owned: Option<&FibOwnedState>,
+        prior: Option<&FibRoute>,
         page_marks: Option<&mut usize>,
     ) {
         let key = projected.key;
-        // A complete dump can switch an in-flight key to its alternate.
-        // Keep the desired value independently until that decision.
-        if let Some(prior) = owned
-            && !prior.in_flight.contains_key(&key)
-            && let Some(row) = prior.routes.get(&key)
+        if let Some(row) = prior
             && row.same_owned_row(&projected)
         {
             if let Some(marked) = page_marks {
@@ -417,11 +413,14 @@ pub(crate) struct FibRoute {
     // receipt nor a cloned route. Relaxed loads/stores suffice: only the FIB
     // actor accesses these marks, including across its async page requests.
     pass: AtomicU8,
+    pub recovered: bool,
 }
 
 impl Clone for FibRoute {
     fn clone(&self) -> Self {
-        Self::with_value(self.key, Arc::clone(&self.value))
+        let mut row = Self::with_value(self.key, Arc::clone(&self.value));
+        row.recovered = self.recovered;
+        row
     }
 }
 
@@ -437,6 +436,33 @@ impl FibRoute {
     const UNMARKED: u8 = 0;
     const WANTED: u8 = 1;
     const CONFIRMED: u8 = 2;
+    // The full pass may omit an exact kernel match for a held route just
+    // like a wanted route. Unlike a wanted row, never repair it from disk.
+    const HELD: u8 = 4;
+
+    pub(crate) fn mark_held(&self) {
+        self.pass.store(Self::HELD, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.pass.load(AtomicOrdering::Relaxed) & Self::HELD != 0
+    }
+
+    fn mark_confirmed(&self) {
+        let prior = self.pass.load(AtomicOrdering::Relaxed);
+        self.pass.store(
+            Self::CONFIRMED | (prior & Self::HELD),
+            AtomicOrdering::Relaxed,
+        );
+    }
+
+    fn undo_confirmation(&self) {
+        if self.held() {
+            self.mark_held();
+        } else {
+            self.mark_wanted();
+        }
+    }
 
     pub(crate) fn clear_wanted(&self) {
         self.pass.store(Self::UNMARKED, AtomicOrdering::Relaxed);
@@ -453,7 +479,7 @@ impl FibRoute {
     }
 
     fn confirmed(&self) -> bool {
-        self.pass.load(AtomicOrdering::Relaxed) == Self::CONFIRMED
+        self.pass.load(AtomicOrdering::Relaxed) & Self::CONFIRMED != 0
     }
 }
 
@@ -493,6 +519,7 @@ impl FibRoute {
                 path_id,
             }),
             pass: AtomicU8::default(),
+            recovered: false,
         }
     }
 
@@ -501,6 +528,7 @@ impl FibRoute {
             key,
             value,
             pass: AtomicU8::default(),
+            recovered: false,
         }
     }
 
@@ -786,6 +814,14 @@ impl FibRouteTarget {
     }
 }
 
+/// An unfinished restart or ordinary drain. An empty mask means that no
+/// family may wait again until all recovered rows have replayed or left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FibRecovery {
+    pub until_boot_ms: u64,
+    pub waiting: [bool; 2],
+}
+
 /// Daemon-owned route state. Updated only after successful apply ops.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct FibOwnedState {
@@ -809,6 +845,27 @@ pub(crate) struct FibOwnedState {
     /// restart recovery knows a transition occurred even though
     /// `transition_tables` is empty.
     pub transition_empty: bool,
+    pub recovery: Option<FibRecovery>,
+}
+
+impl FibOwnedState {
+    /// Any current best ends the restart hold, before filters or next-hop
+    /// checks. Even a no-op or rejected projection answers this prefix.
+    fn observe_best(&mut self, key: &FibRouteKey) -> Option<&FibRoute> {
+        let row = self.routes.get_mut(key)?;
+        if row.recovered {
+            row.recovered = false;
+            if row.held() {
+                row.clear_wanted();
+            }
+        }
+        if let Some(alternate) = self.in_flight.get_mut(key) {
+            alternate.recovered = false;
+            // A dump can choose either value. Project independently until then.
+            return None;
+        }
+        Some(row)
+    }
 }
 
 /// Settle write-ahead alternates against the live kernel: adopt the
@@ -887,7 +944,7 @@ impl FibKernelSnapshot {
     ) {
         if let Some(route) = expected {
             if route.confirmed() {
-                route.mark_wanted();
+                route.undo_confirmation();
                 self.routes.insert(
                     key,
                     FibKernelRoute {
@@ -900,9 +957,7 @@ impl FibKernelSnapshot {
                 && row.matches(route)
                 && !self.routes.contains_key(&key)
             {
-                route
-                    .pass
-                    .store(FibRoute::CONFIRMED, AtomicOrdering::Relaxed);
+                route.mark_confirmed();
                 return;
             }
         }
@@ -936,7 +991,7 @@ impl FibKernelSnapshot {
         let unsettled = |route: &FibRoute| {
             let alternate = owned.in_flight.get(&route.key);
             match self.routes.get(&route.key) {
-                None => at_shutdown || alternate.is_some(),
+                None => at_shutdown || alternate.is_some() || (route.held() && !route.confirmed()),
                 Some(first) => !std::iter::once(route)
                     .chain(alternate)
                     .any(|value| self.contains_owned(first, value)),
@@ -1537,7 +1592,7 @@ impl FibIntentBuilder {
         &mut self,
         candidates: &[FibInstallCandidate],
         deadline: tokio::time::Instant,
-        owned: &FibOwnedState,
+        owned: &mut FibOwnedState,
     ) -> bool {
         self.push_inner(candidates, Some(deadline), Some(owned))
     }
@@ -1546,7 +1601,7 @@ impl FibIntentBuilder {
         &mut self,
         candidates: &[FibInstallCandidate],
         deadline: Option<tokio::time::Instant>,
-        owned: Option<&FibOwnedState>,
+        mut owned: Option<&mut FibOwnedState>,
     ) -> bool {
         let record_filter_drops = self.record_filter_drops;
         for state in &mut self.tables {
@@ -1561,6 +1616,14 @@ impl FibIntentBuilder {
                 if !table.allows_prefix(route.prefix) {
                     continue;
                 }
+                let key = FibRouteKey {
+                    table_id: table.key.table_id,
+                    metric: table.key.metric,
+                    prefix: route.prefix,
+                };
+                let prior = owned
+                    .as_deref_mut()
+                    .and_then(|state| state.observe_best(&key));
                 if !table.allows_peer(route.peer, &self.peer_groups) {
                     push_filter_drop(
                         record_filter_drops,
@@ -1622,24 +1685,16 @@ impl FibIntentBuilder {
                     continue;
                 }
 
-                let key = FibRouteKey {
-                    table_id: table.key.table_id,
-                    metric: table.key.metric,
-                    prefix: route.prefix,
-                };
                 if let Some(limit) = table.table.max_routes
                     && (state.intent.routes.len() + state.intent.retained_keys.len() + state.marked
                         >= limit as usize)
                     && !state.intent.routes.contains_key(&key)
                     && !state.intent.retained_keys.contains(&key)
-                    && !(record_filter_drops
-                        && owned
-                            .and_then(|prior| prior.routes.get(&key))
-                            .is_some_and(FibRoute::wanted))
+                    && !(record_filter_drops && prior.is_some_and(FibRoute::wanted))
                 {
                     record_over_route_limit(
                         &mut state.intent,
-                        owned,
+                        owned.as_deref(),
                         &mut state.route_limit_drops,
                         table.name,
                         key,
@@ -1655,7 +1710,7 @@ impl FibIntentBuilder {
                 let projected = state.values.project(key, table.name, route, target);
                 state.intent.insert_projected(
                     projected,
-                    owned,
+                    prior,
                     record_filter_drops.then_some(&mut state.marked),
                 );
             }
@@ -1803,6 +1858,94 @@ fn annotate_filter_drops(
                     .copied()
                     .unwrap_or(u64::try_from(sampled_count).unwrap_or(u64::MAX));
                 drop.set_filter_sampling(FibDropSampling::new(sampled_count, total));
+            }
+        }
+    }
+}
+
+/// A cap applies across both families. Reserve current demand before restart
+/// holds, and check real occupancy again if a withdrawal could not proceed.
+struct TableSlots {
+    limit: u32,
+    left: u32,
+    rejected: RouteLimitDropCounters,
+}
+
+pub(crate) struct FibSlots(BTreeMap<FibTableKey, TableSlots>);
+
+impl FibSlots {
+    pub(crate) fn after<'a>(
+        tables: &[FibTableConfig],
+        occupied: impl Iterator<Item = &'a FibRouteKey>,
+    ) -> Self {
+        let mut slots = Self(BTreeMap::new());
+        for table in tables {
+            if let Some(limit) = table.max_routes {
+                let key = FibTableKey {
+                    table_id: table.table_id,
+                    metric: table.metric,
+                };
+                slots.0.insert(
+                    key,
+                    TableSlots {
+                        limit,
+                        left: limit,
+                        rejected: RouteLimitDropCounters::default(),
+                    },
+                );
+            }
+        }
+        if !slots.0.is_empty() {
+            for key in occupied {
+                slots.reserve(*key);
+            }
+        }
+        slots
+    }
+
+    pub(crate) fn reserve(&mut self, key: FibRouteKey) -> bool {
+        let Some(table) = self.0.get_mut(&key.table_key()) else {
+            return true;
+        };
+        let Some(left) = table.left.checked_sub(1) else {
+            return false;
+        };
+        table.left = left;
+        true
+    }
+
+    pub(crate) fn admit(
+        &mut self,
+        route: &FibRoute,
+        owned: &FibOwnedState,
+        drops: &mut Vec<FibDrop>,
+    ) -> bool {
+        if self.0.is_empty() || owned.routes.contains_key(&route.key) || self.reserve(route.key) {
+            return true;
+        }
+        let table = self
+            .0
+            .get_mut(&route.key.table_key())
+            .expect("only capped tables reject growth");
+        push_route_limit_drop(
+            drops,
+            &route.table_name,
+            route,
+            table.limit,
+            &mut table.rejected,
+        );
+        false
+    }
+
+    pub(crate) fn annotate(self, drops: &mut [FibDrop]) {
+        for (key, table) in self.0 {
+            if table.rejected.total != 0 {
+                annotate_route_limit_drops(
+                    drops,
+                    Some(key),
+                    table.rejected.sampled,
+                    table.rejected.total,
+                );
             }
         }
     }
@@ -2010,6 +2153,7 @@ pub(crate) fn compute_fib_diff(
                 Some(first) if !kernel.contains_owned(first, owned_route) => {
                     push_owned_route_drifted(&mut plan, owned_route);
                 }
+                None if owned_route.held() => plan.ops.push(PendingOp::Forget(*key)),
                 None => plan.ops.push(PendingOp::Repair(*key)),
                 Some(_) => {}
             }
@@ -2944,14 +3088,14 @@ mod tests {
                 .map(|i| route(v4_prefix(i, 24), ip("203.0.113.1"), RouteOrigin::Ebgp, 0))
                 .collect(),
         );
-        let owned = FibOwnedState {
+        let mut owned = FibOwnedState {
             routes: project_fib_intent(&tables, &rows).routes,
             ..Default::default()
         };
         let mut builder = FibIntentBuilder::new(&tables, &BTreeMap::new());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         for page in rows.chunks(8) {
-            assert!(builder.push_until(page, deadline, &owned));
+            assert!(builder.push_until(page, deadline, &mut owned));
         }
         let intent = builder.finish();
         assert_eq!(intent.routes.len(), 0, "duplicate desired route values");
@@ -2985,19 +3129,19 @@ mod tests {
             route(p1, ip("203.0.113.1"), RouteOrigin::Ebgp, 0),
             route(p2, ip("203.0.113.2"), RouteOrigin::Ebgp, 0),
         ]);
-        let owned = FibOwnedState {
+        let mut owned = FibOwnedState {
             routes: project_fib_intent(&tables, &rows).routes,
             ..Default::default()
         };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut page_builder = FibIntentBuilder::new(&tables, &BTreeMap::new());
-        assert!(page_builder.push_until(&rows, deadline, &owned));
+        assert!(page_builder.push_until(&rows, deadline, &mut owned));
         let mut page = page_builder.finish();
         assert!(owned.routes.values().all(FibRoute::wanted));
 
         // A confirmed exact result takes the place of the page mark.
         let mut exact_builder = FibIntentBuilder::new_exact(&tables, &BTreeMap::new());
-        assert!(exact_builder.push_until(&rows[..1], deadline, &owned));
+        assert!(exact_builder.push_until(&rows[..1], deadline, &mut owned));
         let exact = exact_builder.finish();
         let confirmed = page.merge_exact(exact, &BTreeSet::from([p1]), &owned);
         assert_eq!(confirmed, BTreeSet::from([key(p1)]));

@@ -603,6 +603,7 @@ impl RibManager {
         if let Some(selection) = self.selection_deferral.as_mut() {
             selection.session_down(peer, survivor_session_id, &self.metrics);
         }
+        self.fib_restart_session(peer, None);
         // Same reset shape as the replacement-PeerUp: the dead session's
         // received routes go, GR/LLGR-retained routes stay (deadline-
         // bounded, swept on End-of-RIB or expiry).
@@ -763,6 +764,7 @@ impl RibManager {
         self.drop_evpn_feed_receipts(peer, None);
         self.retire_displaced_policy_writer(peer);
         self.live_sessions.remove(&peer);
+        self.fib_restart_session(peer, None);
         let mut private = super::private_departure::PrivateTables::default();
         if pace_departure {
             if let Some(history) = self.policy_filtered_routes.remove(&peer) {
@@ -3150,6 +3152,7 @@ impl RibManager {
             );
         }
 
+        self.fib_restart_session(peer, Some(session_id));
         self.start_registration_wait(peer);
         if !register_after_departure {
             self.register_peer_up(peer);
@@ -3367,6 +3370,7 @@ impl RibManager {
         // results count toward its neighbor's totals.
         self.export_policy_counters
             .insert(peer, record.export_policy_counters.clone());
+        self.fib_restart_session(peer, Some(session_id));
 
         let asn_changed = self.peer_asn.insert(peer, peer_asn) != Some(peer_asn);
         // Install the active session's identity before deferred registration,
@@ -3713,6 +3717,7 @@ impl RibManager {
                 matches!(registration, ActiveSessionRegistration::CollisionFailback),
             );
         }
+        self.publish_fib_restart();
 
         // LAN-475: the initial table dump is a full O(table) staged pass on
         // the single-threaded RIB actor. A mass reconnect (e.g. tens of

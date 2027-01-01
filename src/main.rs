@@ -107,13 +107,14 @@ use crate::config::{
     ttl_security_listener_policy_for_dynamic_range, ttl_security_listener_policy_for_neighbor,
 };
 use crate::config_persister::{ConfigMutation, ConfigPersister};
-#[cfg(test)]
-use crate::gr_restart_marker::validate_gr_restart_marker;
 pub(crate) use crate::gr_restart_marker::{
     GR_RESTART_MARKER_FILE, GR_RESTART_MARKER_V1, GR_RESTART_MARKER_V2, GR_RESTART_MARKER_V3,
     GrRestartClockDomain, GrRestartMarker, ValidGrRestartMarker, canonical_boot_id,
     encode_gr_restart_marker, read_gr_restart_marker_file, valid_checkpoint_generation,
 };
+use crate::gr_restart_marker::{GrRestartClockSample, sample_gr_restart_clock};
+#[cfg(test)]
+use crate::gr_restart_marker::{parse_boottime_offset, validate_gr_restart_marker};
 use crate::peer_manager::PeerManager;
 use crate::reload::{
     ReloadStepError, SighupAuthority, SighupEffect, SighupReloadError, SighupReloadOutcome,
@@ -314,16 +315,6 @@ fn update_evpn_ip_vrf_route_metrics(
             false
         }
     });
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct GrRestartClockSample {
-    boot_id: String,
-    time_namespace_dev: u64,
-    time_namespace_ino: u64,
-    boottime_offset_secs: i64,
-    boottime_offset_nanos: u32,
-    boottime_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1181,6 +1172,64 @@ fn planned_restart(
     }
 }
 
+/// A dynamic range has no finite roster at startup. Wait for the absolute
+/// deadline only in families that could feed a configured FIB table.
+fn dynamic_fib_restart(config: &Config) -> ([bool; 2], u16) {
+    let mut dynamic = [false; 2];
+    let mut seconds = 0;
+    for range in &config.dynamic_neighbors {
+        let prefix = config::effective_prefix_str(&range.prefix).expect("validated dynamic prefix");
+        let group = &config.peer_groups[&range.peer_group];
+        let families =
+            Config::dynamic_range_families(prefix.0, group).expect("validated dynamic families");
+        for table in &config.fib_tables {
+            if !fib_table_allows_dynamic_range(table, range, prefix) {
+                continue;
+            }
+            for (index, (afi, name)) in [(Afi::Ipv4, "ipv4_unicast"), (Afi::Ipv6, "ipv6_unicast")]
+                .into_iter()
+                .enumerate()
+            {
+                if families.contains(&(afi, Safi::Unicast))
+                    && table.families.iter().any(|f| f == name)
+                {
+                    dynamic[index] = true;
+                    if group.graceful_restart.unwrap_or(true) {
+                        seconds = seconds.max(group.gr_restart_time.unwrap_or(120));
+                    }
+                }
+            }
+        }
+    }
+    (dynamic, seconds)
+}
+
+/// Match a table allow-list as the FIB projection does: an empty pair of
+/// lists admits every source, a listed peer group admits its dynamic ranges,
+/// and a listed neighbor address admits any range that can accept it.
+fn fib_table_allows_dynamic_range(
+    table: &config::FibTableConfig,
+    range: &config::DynamicNeighborConfig,
+    range_prefix: (std::net::IpAddr, u8),
+) -> bool {
+    if table.allowed_peer_groups.is_empty() && table.allowed_neighbors.is_empty() {
+        return true;
+    }
+    if table
+        .allowed_peer_groups
+        .iter()
+        .any(|peer_group| peer_group == &range.peer_group)
+    {
+        return true;
+    }
+    table.allowed_neighbors.iter().any(|neighbor| {
+        neighbor.parse::<std::net::IpAddr>().is_ok_and(|addr| {
+            let host_len = if addr.is_ipv4() { 32 } else { 128 };
+            config::dynamic_prefixes_intersect(range_prefix, (addr, host_len))
+        })
+    })
+}
+
 /// Planned-restart End-of-RIB grace windows for the planned-restart
 /// neighbors that set `gr_eor_grace_time`. One absolute deadline per peer,
 /// counted from daemon start (so startup work cannot stretch it) and never
@@ -1416,78 +1465,6 @@ fn build_gr_restart_marker(
             },
         ),
     }
-}
-
-fn parse_boottime_offset(content: &str) -> Result<(i64, u32), String> {
-    let mut boottime = None;
-    for line in content.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(clock) = fields.next() else {
-            continue;
-        };
-        if clock != "boottime" {
-            continue;
-        }
-        if boottime.is_some() {
-            return Err("time namespace offsets contain duplicate boottime lines".to_string());
-        }
-        let seconds = fields
-            .next()
-            .ok_or_else(|| "time namespace boottime offset is missing seconds".to_string())?
-            .parse::<i64>()
-            .map_err(|error| format!("invalid boottime offset seconds: {error}"))?;
-        let nanoseconds = fields
-            .next()
-            .ok_or_else(|| "time namespace boottime offset is missing nanoseconds".to_string())?
-            .parse::<u32>()
-            .map_err(|error| format!("invalid boottime offset nanoseconds: {error}"))?;
-        if fields.next().is_some() {
-            return Err("time namespace boottime offset has extra fields".to_string());
-        }
-        if nanoseconds >= 1_000_000_000 {
-            return Err(
-                "time namespace boottime nanoseconds are outside 0..1,000,000,000".to_string(),
-            );
-        }
-        boottime = Some((seconds, nanoseconds));
-    }
-    boottime.ok_or_else(|| "time namespace offsets do not contain boottime".to_string())
-}
-
-#[cfg(target_os = "linux")]
-fn sample_gr_restart_clock() -> Result<GrRestartClockSample, String> {
-    use nix::time::{ClockId, clock_gettime};
-
-    let raw_boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map_err(|error| format!("failed to read boot ID: {error}"))?;
-    let boot_id = canonical_boot_id(raw_boot_id.trim())?;
-    let metadata = std::fs::metadata("/proc/self/ns/time")
-        .map_err(|error| format!("failed to inspect time namespace: {error}"))?;
-    let offsets = std::fs::read_to_string("/proc/self/timens_offsets")
-        .map_err(|error| format!("failed to read time namespace offsets: {error}"))?;
-    let (boottime_offset_secs, boottime_offset_nanos) = parse_boottime_offset(&offsets)?;
-    let boottime = clock_gettime(ClockId::CLOCK_BOOTTIME)
-        .map_err(|error| format!("failed to sample CLOCK_BOOTTIME: {error}"))?;
-    let seconds = u64::try_from(boottime.tv_sec())
-        .map_err(|_| "CLOCK_BOOTTIME returned negative seconds".to_string())?;
-    let nanoseconds = u32::try_from(boottime.tv_nsec())
-        .map_err(|_| "CLOCK_BOOTTIME returned invalid nanoseconds".to_string())?;
-    if nanoseconds >= 1_000_000_000 {
-        return Err("CLOCK_BOOTTIME nanoseconds are outside 0..1,000,000,000".to_string());
-    }
-    let boottime_ms = seconds
-        .checked_mul(1_000)
-        .and_then(|milliseconds| milliseconds.checked_add(u64::from(nanoseconds / 1_000_000)))
-        .ok_or_else(|| "CLOCK_BOOTTIME overflows milliseconds".to_string())?;
-
-    Ok(GrRestartClockSample {
-        boot_id,
-        time_namespace_dev: metadata.dev(),
-        time_namespace_ino: metadata.ino(),
-        boottime_offset_secs,
-        boottime_offset_nanos,
-        boottime_ms,
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5872,6 +5849,54 @@ async fn run<T>(
             replay_owners: config.global.gr_eor_replay_owners.clone(),
         });
     }
+    // Unlike the planned-restart roster, a crash can leave routes from
+    // neighbors without GR. OPEN alone does not finish their replay.
+    let fib_restart = (!config.fib_tables.is_empty()).then(|| {
+        let interfaces = config
+            .interface_only_resolved_for_comparison()
+            .unwrap_or_else(|e| {
+                error!(error = %e, "invalid interface-only FIB restart configuration");
+                exit_after_logs(1);
+            });
+        let (dynamic, mut seconds) = dynamic_fib_restart(&config);
+        let sources = peer_configs
+            .iter()
+            .chain(&interfaces)
+            .filter(|neighbor| neighbor.admin_down.is_none())
+            .filter_map(|neighbor| {
+                let transport = &neighbor.transport_config;
+                let families: Vec<_> = transport
+                    .peer
+                    .effective_families()
+                    .into_iter()
+                    .filter(|family| matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast)))
+                    .collect();
+                if families.is_empty() {
+                    return None;
+                }
+                if transport.peer.graceful_restart {
+                    seconds = seconds.max(transport.peer.gr_restart_time);
+                }
+                Some(rustbgpd_rib::SelectionDeferralWaiterConfig {
+                    peer: planned_restart_target(transport),
+                    families,
+                })
+            })
+            .collect();
+        let deadline = local_gr_restart_until.map_or_else(
+            || {
+                start_time
+                    + Duration::from_secs(if seconds == 0 {
+                        120
+                    } else {
+                        u64::from(seconds)
+                    })
+            },
+            tokio::time::Instant::from_std,
+        );
+        fib_runtime::RestartWindow::new(rib_manager.observe_fib_restart(sources), deadline)
+            .with_dynamic(dynamic)
+    });
     // ADR-0137: seed before sessions register; an established restart waiter
     // can then hold selection without making a never-up neighbor a blocker.
     match config.conditional_advertisement_set() {
@@ -6147,6 +6172,7 @@ async fn run<T>(
             link_bandwidth_weighted: config.global.link_bandwidth_weighted,
         },
         Some(local_forwarding_state.clone()),
+        fib_restart,
     );
 
     // Spawn PeerManager (keep JoinHandle for coordinated shutdown)
@@ -8208,6 +8234,7 @@ async fn run<T>(
     // watchdog registrations and the acquire-to-registration physical gap.
     daemon_gate.begin_shutdown();
     sd_notify.stopping();
+    let service_stop = tokio::time::Instant::now();
     // Read once, now. The Shutdown RPC stops the daemon for good and a failed
     // component stops it without a plan, so neither uses a preparation.
     let mut restart_prepared = take_shutdown_preparation(&daemon_gate, stopped_by_signal);
@@ -8628,6 +8655,9 @@ async fn run<T>(
         );
         restart_prepared = false;
     }
+    if restart_prepared && let Some(handle) = &fib_runtime_handle {
+        handle.keep_routes();
+    }
     if restart_prepared {
         info!(
             "prepared restart: neighbors with plain graceful restart are closed without a NOTIFICATION and keep the routes"
@@ -8687,8 +8717,7 @@ async fn run<T>(
     // 2.45 Drain daemon-owned ADR-0061 general FIB routes. This is
     // local kernel state only, so it does not need live BGP sessions.
     if let Some(handle) = fib_runtime_handle {
-        info!("draining general FIB routes");
-        handle.shutdown().await;
+        handle.shutdown_with_budget(service_stop).await;
     }
 
     // Drain BFD sessions (emits AdminDown so peers go Down promptly).
@@ -16910,6 +16939,74 @@ sys_descr = ""
                 (1, format!("rustbgpd {}", env!("CARGO_PKG_VERSION"))),
                 (2, config::DEFAULT_BMP_SYS_NAME.to_string()),
             ]
+        );
+    }
+
+    fn fib_restart_test_config(peer_group: &str, prefix: &str, table: &str) -> Config {
+        toml::from_str(&format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n\
+             [peer_groups.edge]\n{peer_group}\n\
+             [peer_groups.other]\n\
+             [[dynamic_neighbors]]\nprefix = \"{prefix}\"\npeer_group = \"edge\"\n\
+             [[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n{table}\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn fib_restart_matches_dynamic_sources_and_effective_families() {
+        let eligible = |group: &str, prefix: &str, table: &str| {
+            dynamic_fib_restart(&fib_restart_test_config(group, prefix, table))
+        };
+        let v4 = "192.0.2.0/24";
+        let v6 = "2001:db8::/48";
+        let other = "allowed_peer_groups = [\"other\"]";
+        assert_eq!(eligible("", v4, ""), ([true, false], 120));
+        assert_eq!(
+            eligible("gr_restart_time = 300", v4, other),
+            ([false; 2], 0)
+        );
+        assert_eq!(
+            eligible(
+                "gr_restart_time = 300",
+                v4,
+                "allowed_peer_groups = [\"edge\"]"
+            ),
+            ([true, false], 300)
+        );
+        assert_eq!(
+            eligible(
+                "",
+                v4,
+                &format!("{other}\nallowed_neighbors = [\"192.0.2.7\"]")
+            ),
+            ([true, false], 120)
+        );
+        assert_eq!(
+            eligible(
+                "",
+                v4,
+                "allowed_neighbors = [\"198.51.100.7\",\"2001:db8::7\"]"
+            ),
+            ([false; 2], 0)
+        );
+        assert_eq!(
+            eligible("", v4, "families = [\"ipv6_unicast\"]"),
+            ([false; 2], 0)
+        );
+        assert_eq!(eligible("", v6, ""), ([true; 2], 120));
+        assert_eq!(
+            eligible("disable_ipv4_unicast = true", v6, ""),
+            ([false, true], 120)
+        );
+        assert_eq!(
+            eligible("families = [\"ipv6_unicast\"]", v4, ""),
+            ([false, true], 120)
+        );
+        assert_eq!(
+            eligible("graceful_restart = false", v4, ""),
+            ([true, false], 0)
         );
     }
 }

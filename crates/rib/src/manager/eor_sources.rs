@@ -61,7 +61,10 @@ pub(super) struct EorSources {
 }
 
 /// The name `peer` is waited for under, if it is.
-fn target_of(sources: &Sources, peer: PeerId) -> Option<EorGraceTarget> {
+pub(super) fn target_of<T>(
+    sources: &HashMap<EorGraceTarget, T>,
+    peer: PeerId,
+) -> Option<EorGraceTarget> {
     let addressed = EorGraceTarget::Peer(peer);
     if sources.contains_key(&addressed) {
         return Some(addressed);
@@ -217,6 +220,7 @@ impl RibManager {
     /// `peer`'s last session ended: it is missing again until the return
     /// limit, or no longer waited for once that has passed.
     pub(super) fn eor_source_down(&mut self, peer: PeerId) {
+        self.fib_restart_session(peer, None);
         let Some(wait) = &self.eor_sources else {
             return;
         };
@@ -231,6 +235,9 @@ impl RibManager {
     /// `peer`'s current session has sent its whole `synced` table: its
     /// End-of-RIB, or the end of an enhanced `refresh`.
     pub(super) fn eor_source_synced(&mut self, peer: PeerId, synced: (Afi, Safi), refresh: bool) {
+        if !refresh {
+            self.fib_restart_end_of_rib(peer, synced);
+        }
         self.change_eor_source(peer, |family, _, awaited| {
             (family != synced || (awaited == Awaited::Refresh && !refresh)).then_some(awaited)
         });
@@ -239,6 +246,7 @@ impl RibManager {
     /// Configuration removed `peer`. An interface-only neighbor that only
     /// lost its endpoint (`keep_series`) stays awaited.
     pub(super) fn eor_source_deleted(&mut self, peer: PeerId, keep_series: bool) {
+        self.fib_restart_source_deleted(peer, keep_series);
         self.change_eor_source(peer, |_, target, awaited| {
             (keep_series && matches!(target, EorGraceTarget::Interface(_))).then_some(awaited)
         });
@@ -247,6 +255,7 @@ impl RibManager {
     /// Configuration removed the interface-only neighbor on `interface`.
     pub(super) fn retire_eor_source_interface(&mut self, interface: &Arc<str>) {
         let target = EorGraceTarget::Interface(Arc::clone(interface));
+        self.fib_restart_interface_deleted(&target);
         self.change_eor_sources(|_, sources| {
             sources.remove(&target);
         });
