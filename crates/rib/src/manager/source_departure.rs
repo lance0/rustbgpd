@@ -146,8 +146,9 @@ pub(super) enum Exporters {
     /// All receivers grouped, and this many groups rank per client. Each
     /// ranks every key of a page for itself.
     RankedGroups(usize),
-    /// Only the private members need narrow key slices.
-    MixedPlain,
+    /// Plain groups plus this family's private receivers. Only the latter
+    /// need narrow key slices.
+    MixedPlain(usize),
     Mixed,
 }
 
@@ -371,7 +372,7 @@ impl SourceDeparture {
                         page_width(keys.len(), WIDE_KEYS_PER_PAGE, QUIET_GROUP_KEYS_PER_PAGE)
                     }
                     Exporters::Private => page_width(keys.len(), KEYS_PER_PAGE, private_width),
-                    Exporters::MixedPlain => {
+                    Exporters::MixedPlain(private) => {
                         // Do not extend the wait of a head already inspected for
                         // admission. Otherwise charge the whole roster, including
                         // private receivers, before pinning a shared stage.
@@ -380,8 +381,12 @@ impl SourceDeparture {
                             PrimaryTurn::CheckFrom { head: Some(_), .. }
                                 | PrimaryTurn::AfterBatch { head: Some(_), .. }
                         );
+                        // Only groups amortize staging. Limit the private walk
+                        // between admissions to one ordinary route chunk, but
+                        // never shrink it below one private slice.
                         let width = (RECEIVER_ROWS_PER_POLL / self.peers.len())
-                            .clamp(1, WIDE_KEYS_PER_PAGE);
+                            .min(super::ROUTES_RECEIVED_CHUNK_SIZE / private)
+                            .clamp(KEYS_PER_PAGE, WIDE_KEYS_PER_PAGE);
                         // Refusals are retired for the entire outer page in
                         // one unit. Keep that scan on its former key bound.
                         let narrow = width.min(KEYS_PER_PAGE);
@@ -572,7 +577,7 @@ impl RibManager {
     fn departure_exporters(&self, peers: &[PeerId], afi: Afi) -> Exporters {
         let family = (afi, Safi::Unicast);
         let mut grouped = false;
-        let mut private = false;
+        let mut private = 0;
         let mut add_path = false;
         // Memberless groups also stage the page.
         let ranked = (self.group_ribs.values())
@@ -595,7 +600,7 @@ impl RibManager {
                 if self.private_per_client_best(peer) || self.orr_vantage_resolved(peer) {
                     return Exporters::Mixed;
                 }
-                private = true;
+                private += 1;
                 add_path |= self
                     .peer_add_path_send_families
                     .get(&peer)
@@ -603,10 +608,10 @@ impl RibManager {
             }
         }
         match (grouped, private, ranked) {
-            (true, true, 0) => Exporters::MixedPlain,
-            (true, false, 0) => Exporters::PlainGroups,
-            (true, false, _) => Exporters::RankedGroups(ranked),
-            (false, true, _) if !add_path => Exporters::Private,
+            (true, 0, 0) => Exporters::PlainGroups,
+            (true, 0, _) => Exporters::RankedGroups(ranked),
+            (true, _, 0) => Exporters::MixedPlain(private),
+            (false, 1.., _) if !add_path => Exporters::Private,
             _ => Exporters::Mixed,
         }
     }
@@ -857,7 +862,9 @@ impl RibManager {
                 }
             };
         } else if work.unicast.iter().zip(work.exporters).any(|(keys, kind)| {
-            kind == Exporters::MixedPlain && !keys.is_empty() && keys.len() <= WIDE_KEYS_PER_PAGE
+            matches!(kind, Exporters::MixedPlain(_))
+                && !keys.is_empty()
+                && keys.len() <= WIDE_KEYS_PER_PAGE
         }) {
             // With no inspected head, one mixed page can consume several
             // estimated batches. Check for an arrival across the setup yield.
@@ -1726,6 +1733,26 @@ mod turn_tests {
             manager.advance_source_departure();
         }
         (tx, manager)
+    }
+
+    #[test]
+    fn mixed_page_count_preserves_the_soak_width_and_the_large_roster_floor() {
+        for (roster, private, expected) in [(26_u32, 4, 4), (1_600, 1, 64), (1_600, 1_599, 64)] {
+            let (_tx, mut manager) = departing();
+            let work = manager.source_departure.as_mut().unwrap();
+            work.peers = (0..roster)
+                .map(|n| PeerId::from_addr(Ipv4Addr::from(0x0a00_0000 + n).into()))
+                .collect();
+            work.exporters[0] = Exporters::MixedPlain(private);
+            work.unicast[0] = (0..1_024_u32)
+                .map(|n| Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(Ipv4Addr::from(n), 32)))
+                .collect();
+            let mut pages = 0;
+            while let Some(Page::Unicast(_)) = work.next_page(false, 0) {
+                pages += 1;
+            }
+            assert_eq!(pages, expected, "{roster} receivers, {private} private");
+        }
     }
 
     #[test]

@@ -1288,7 +1288,12 @@ async fn mixed_arrival_after_install_before_first_poll_has_a_seam() {
 // sharing the current-thread executor also needs a yield before it can enqueue.
 #[tokio::test(start_paused = true)]
 async fn a_late_update_reaches_the_loc_rib_before_the_last_withdrawal() {
-    for shape in [Shape::Private, Shape::FlowSpec, Shape::Grouped] {
+    for shape in [
+        Shape::Private,
+        Shape::FlowSpec,
+        Shape::Grouped,
+        Shape::Mixed,
+    ] {
         for (members, arrival) in [
             (8, ProbeArrival::AfterEmpty),
             (32, ProbeArrival::AfterYield),

@@ -362,7 +362,7 @@ impl RibManager {
                         && pass
                             .departure
                             .as_ref()
-                            .is_some_and(|keys| keys.exporters == Exporters::MixedPlain)
+                            .is_some_and(|keys| matches!(keys.exporters, Exporters::MixedPlain(_)))
                     {
                         pass.pcb_keys.extend(pass.prefixes.iter().copied());
                         pass.next_private_scope(self);

@@ -119,3 +119,81 @@ async fn mixed_departure_stages_plain_groups_once_per_wide_page() {
         );
     }
 }
+
+/// Count independent UPDATEs admitted by the last withdrawal and the widest
+/// group delivery. Use the first receiver as sender to keep the roster at 64.
+async fn mixed_admissions(private: u16) -> (usize, usize) {
+    const KEYS: u32 = 4096;
+    const QUEUED: usize = 200;
+    let (tx, rx) = mpsc::channel(QUEUED);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.outbound_row_credit_override = None;
+    super::super::distribution_window::untimed_window(&mut manager);
+    register_test_peer(&mut manager, peer_v4(SOURCE), 0);
+    let mut receivers: Vec<_> = (0..64)
+        .map(|i| {
+            let shape = if i < private {
+                Shape::Private
+            } else {
+                Shape::Grouped
+            };
+            join(&mut manager, i, shape)
+        })
+        .collect();
+    seed(&mut manager, Shape::Mixed, KEYS);
+    for rx in &mut receivers {
+        assert_initial(rx, Shape::Mixed, KEYS);
+    }
+    manager.handle_update(down(SOURCE));
+    let sender = Ipv4Addr::new(192, 0, 2, 1);
+    for i in 0..u32::try_from(QUEUED).unwrap() {
+        tx.try_send(test_session_routes_received(
+            peer_v4(sender),
+            1,
+            vec![make_route(prefix(50_000 + i), sender)],
+        ))
+        .unwrap();
+    }
+    drop(tx);
+    thread_local! {static ADMITTED: Cell<usize> = const { Cell::new(0) };}
+    ADMITTED.set(0);
+    manager.test_primary_update_hook = Some(Arc::new(|update| {
+        if let RibUpdate::RoutesReceived { .. } = update {
+            assert!(!crate::manager::source_departure::departure_page_in_progress());
+            ADMITTED.set(ADMITTED.get() + 1);
+        }
+    }));
+    let mut left = KEYS as usize * receivers.len();
+    let mut during = None;
+    let mut widest = 0;
+    let mut actor = Box::pin(manager.run_actor());
+    set_quiet_unit_costs(Some([Duration::from_micros(100); 2]));
+    let end = poll_fn(|cx| {
+        let result = actor.as_mut().poll(cx);
+        for rx in &mut receivers {
+            while let Ok(update) = rx.try_recv().map(delivered) {
+                let rows = update.unicast_withdrawals().count();
+                left -= rows;
+                widest = widest.max(rows);
+            }
+        }
+        if left == 0 && during.is_none() {
+            during = Some(ADMITTED.get());
+        }
+        result
+    })
+    .await;
+    set_quiet_unit_costs(None);
+    assert!(end.dirty_peers.is_empty());
+    assert_eq!(ADMITTED.get(), QUEUED);
+    (during.expect("all withdrawals delivered"), widest)
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_departure_limits_private_work_between_admissions() {
+    let heavy = Box::pin(mixed_admissions(63)).await;
+    let light = Box::pin(mixed_admissions(1)).await;
+    eprintln!("admitted and widest delivery: 63 private {heavy:?}, 1 private {light:?}");
+    assert!(heavy.0 >= 180, "only {} of 200 UPDATEs admitted", heavy.0);
+    assert_eq!(light.1, WIDE_KEYS_PER_PAGE);
+}

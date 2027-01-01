@@ -2544,9 +2544,10 @@ threshold applies to ordinary loss outside graceful restart.
   groups without private receivers can stage up to 256 keys. An independent
   UPDATE can run between pages under the rules above, never partway through
   delivery of a page.
-- With both plain groups and private receivers, divide 16,384 by the
-  receiver count and round down, with a minimum of one and a maximum of
-  256 keys per page. An already inspected, unfenced head or a refusal
+- With both plain groups and private receivers, take the smaller of 16,384
+  divided by the whole roster and 1,024 divided by the family's private
+  receiver count. Round down and keep the result between 16 and 256 keys
+  per page. An already inspected, unfenced head or a refusal
   lookup caps that width at 16. If the queue was empty at setup and the
   mixed keys could fit in one page, the actor checks the queue again
   before opening that page.
@@ -2557,8 +2558,8 @@ threshold applies to ordinary loss outside graceful restart.
   the 16-key page limit.
 - With an empty queue or a head known to conflict, the actor can run
   consecutive delivery units for a nominal 10 ms. Once a unicast page is
-  open, a waiting UPDATE does not interrupt this loop. The page keeps its
-  width and receivers until delivery finishes. Dirty, forced, owing or
+  open, a waiting, unfenced UPDATE ends the loop after each step that walks
+  receivers. It cannot run until the page closes. Dirty, forced, owing or
   helper-stale receivers stop the loop but do not by themselves narrow a
   mixed page. The actor yields when the page closes. The budget drops to
   2.5 ms once a unit delivers FlowSpec rules, or unicast prefixes to a
