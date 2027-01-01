@@ -52,6 +52,7 @@ enum Client {
     RankedIpv6,
     Controlled,
     Plain,
+    Private,
     PrivateRanked,
     AddPath,
 }
@@ -95,8 +96,8 @@ fn receiver(
     };
     match client {
         Client::AddPath => *add_path_send_families = add_path_limits(ipv4_sendable(), 2),
-        Client::PrivateRanked => {
-            *per_client_best = true;
+        Client::Private | Client::PrivateRanked => {
+            *per_client_best = client == Client::PrivateRanked;
             *export_policy = Some(super::update_groups::peer_context_chain());
         }
         Client::RankedIpv6 => {
@@ -882,4 +883,82 @@ async fn mixed_page_fences_reconnect_reload_and_lookup_but_answers_readiness() {
     read(&mut rejoined, &mut table);
     assert_eq!(table.len(), ROWS as usize);
     assert!(table.values().all(|value| value.0 == peer_v4(LEAVING)));
+}
+
+// A stalled private writer switches from individual keys to the shared
+// change log after the first slice. Later slices of this same page must
+// reach that cursor even though it did not exist at classification.
+fn credit_runs_out_inside_mixed_page(client: Client) {
+    use crate::manager::outbound_owing::OwedFamily;
+    use crate::manager::source_departure::KEYS_PER_PAGE;
+
+    let mut m = manager();
+    let _grouped = receiver(&mut m, OBSERVER, Client::Plain);
+    let address = Ipv4Addr::new(192, 0, 2, 20);
+    let peer = peer_v4(address);
+    let mut rx = receiver(&mut m, address, client);
+    let source = peer_v4(LEAVING);
+    register_test_peer(&mut m, source, 0);
+    let routes = (0..ROWS).map(|row| input(row, LEAVING)).collect();
+    m.handle_update(test_routes_received(source, routes));
+    drain_route_chunks(&mut m);
+    let mut held = Inventory::new();
+    read(&mut rx, &mut held);
+    assert_eq!(held.len(), ROWS as usize);
+
+    m.outbound_row_credit_override = Some(KEYS_PER_PAGE);
+    m.handle_update(RibUpdate::PeerDown {
+        peer: source,
+        session_id: 0,
+    });
+    while m.source_departure.is_some() && rx.is_empty() {
+        m.advance_source_departure();
+    }
+    let first = rx.try_recv().expect("first private slice");
+    assert_eq!(first.unicast_withdrawals().count(), KEYS_PER_PAGE);
+    while m.departure_page_open() && !m.owes_whole(peer, OwedFamily::IPV4_UNICAST) {
+        m.advance_source_departure();
+    }
+    assert!(m.departure_page_open());
+    assert!(m.owes_whole(peer, OwedFamily::IPV4_UNICAST));
+    drain_source_departure(&mut m);
+    let family = (Afi::Ipv4, Safi::Unicast);
+    m.owe_eor(peer, family);
+    assert!(rx.is_empty());
+
+    let mut sent = vec![delivered(first)];
+    for _ in 0..64 {
+        m.resync_dirty_peers_bounded();
+        sent.extend(std::iter::from_fn(|| rx.try_recv().ok().map(delivered)));
+        if !m.resync_tick_pending() {
+            break;
+        }
+    }
+    let mut ended = false;
+    for update in sent {
+        assert!(!ended, "data or duplicate marker after End-of-RIB");
+        assert!(update.announce.is_empty());
+        for key in update.unicast_withdrawals() {
+            assert!(held.remove(key).is_some(), "unexpected withdrawal {key:?}");
+        }
+        if update.end_of_rib.contains(&family) {
+            assert!(
+                held.is_empty(),
+                "{} withdrawals missing at End-of-RIB",
+                held.len()
+            );
+            ended = true;
+        }
+    }
+    assert!(ended, "missing End-of-RIB");
+}
+
+#[test]
+fn mixed_page_private_cursor_withdraws_before_eor() {
+    credit_runs_out_inside_mixed_page(Client::Private);
+}
+
+#[test]
+fn mixed_page_add_path_cursor_withdraws_before_eor() {
+    credit_runs_out_inside_mixed_page(Client::AddPath);
 }
