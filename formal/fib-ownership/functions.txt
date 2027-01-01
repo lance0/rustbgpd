@@ -1,22 +1,24 @@
-reviewed: d0a9e360d605b06d
+reviewed: 2fad4284fb38ad57
 src/fib.rs resolve_in_flight cccd8b68a2a04932
-src/fib.rs FibKernelSnapshot::unsettled_keys 87cfb3207a7f8df4
+src/fib.rs FibKernelSnapshot::unsettled_keys 469d2bc96f7e6299
 src/fib.rs FibKernelSnapshot::update_key c6752e45a1d96170
-src/fib.rs FibKernelSnapshot::contains_owned 6ac9c2c35ba64dfd
+src/fib.rs FibKernelSnapshot::contains_owned ec1acaf23c8f8894
 src/fib.rs FibKernelSnapshot::delete_conflict 5ad8519972725c2a
-src/fib.rs compute_fib_diff b33b6ea98a8db992
+src/fib.rs compute_fib_diff ba07110625f9db02
+src/fib.rs plan_withdrawal e90b924076f58e7e
 src/fib.rs record_fib_success cefb704e240e3c05
 src/fib_runtime.rs load_owned_state fdfe0643ce2a1ca6
 src/fib_runtime.rs keep_churn_op f8b3d5545e428e69
 src/fib_runtime.rs record_unconfirmed_apply 7273a6970b6a956f
 src/fib_runtime.rs apply_with_deadline ef5227bc0e1db1ae
 src/fib_runtime.rs persist_write_ahead 527d0d424d6cfd73
-src/fib_runtime.rs record_write_ahead 50b9b8cd61815d8f
+src/fib_runtime.rs record_write_ahead b50fd2e768b6ada8
 src/fib_runtime.rs merge_pending_transition_tables 321e99e6207c9369
-src/fib_runtime.rs dump_until_settled 4c61baac8b29e46a
+src/fib_runtime.rs dump_until_settled c2a5270b5a88af7f
+src/fib_runtime.rs retry_missing 5f34b9cac39e93f1
 src/fib_runtime.rs tables_to_dump 21e3779190165a16
 src/fib_runtime.rs drain_owned_with_events 2ec925d4dbadaf88
-src/fib_runtime.rs drain_shown 0d7733b63481b953
+src/fib_runtime.rs drain_shown ec895e8ae9f13a6a
 src/blackhole.rs presence_by_prefix 7b762aa895f7919f
 src/blackhole.rs settle_unconfirmed 45c2f35afc0edeba
 src/blackhole.rs count_missed_rows 56743730c8c21345
@@ -29,7 +31,7 @@ src/blackhole.rs drain_shown c5044941a70c6e62
 src/blackhole/owned_state.rs OwnershipState::load c304061daacde3d7
 src/blackhole/owned_state.rs OwnershipState::flush a908303b910a2b5d
 src/fib_runtime/delta.rs Queue::after_pass df6d6c0550bd50d6
-src/fib_runtime/delta.rs Queue::apply 299f888280866da9
+src/fib_runtime/delta.rs Queue::apply 38619b543a9710dd
 src/fib_runtime/delta.rs project 87ac221bd3906134
 src/fib_runtime/continuity.rs Continuity::current d0530fd483c0f096
 src/fib_runtime/continuity.rs matches_echo c85e7b01514bbc67

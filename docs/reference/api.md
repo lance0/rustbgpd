@@ -4430,9 +4430,10 @@ is being prepared, reads can lag reconciliation. Page tokens bind the filters
 and offset, not the publication. A change between pages can cause rows to
 repeat or be skipped.
 
-The first request for a publication, even without filters, can sort the full
-publication on a blocking worker. The first request for a new combination
-of filters can also sort it. Later requests reuse the index for exact counts
+The first paged or filtered request for a publication can sort the full
+publication on a blocking worker, and so can the first request for a new
+combination of filters. An unpaged request without filters returns the
+publication as it is. Later requests reuse the index for exact counts
 and convert only the returned rows.
 Index preparations are serialized across listeners. Canceling a request leaves
 its started preparation running to completion without holding the publication

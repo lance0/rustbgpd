@@ -34,6 +34,7 @@ The daemon marks its routes with `proto bgp`, but FRR and BIRD do the same, so t
 | `CleanStop` | Cleanup is best effort. With a complete read, successful deletes and no competing writes, only conflicting table rows may remain. `Discards` checks confirmed ownership with no unanswered request, not pending adoption. |
 | `Converged` | At rest, `FibTables` requires the exact target and protocol only without foreign rows. With no demand, only conflicting rows of ours may remain. `Discards` requires a nonempty key on demand and no discard of ours otherwise. |
 | `HonestStatus` | A row that the last read did not show, and that was not installed since, is not reported as installed. |
+| `WithdrawShown` | A full pass cannot send a delete for a row the kernel did not show. A gateway selector alone does not protect an IPv6 nexthop object. |
 | `NoHeldRemoval` | While a table is held and the prefix has no current best path seen, no remove is sent for a key without demand; an ordinary stop is exempt. |
 | `NoHeldRepair` | While a table is held and the prefix has no current best path seen, no add or replace is sent for a key without demand. |
 | `HoldBounded` | A hold deadline never moves past the deadline recorded for the current boot, so a repeated crash cannot extend it. |
@@ -86,11 +87,12 @@ An event is something the daemon does not decide. The work that follows is not b
 
 ## Seeded defects
 
-Each run removes one rule through `Dropped` and must fail with the named property alone. The first fifteen were shipped bugs, or are the code before a fix:
+Each run removes one rule through `Dropped` and must fail with the named property alone. The first sixteen were shipped bugs, or are the code before a fix:
 
 | Rule removed | Violates |
 |---|---|
 | The table worker reads again before it gives up a row that a read did not show | `RowsRecorded` |
+| The table worker deletes only a row that a read showed | `WithdrawShown` |
 | A stop keeps the record of a row that no read showed | `RowsRecorded` |
 | A missing row whose repair waits is not reported as installed | `HonestStatus` |
 | A row that uses a nexthop object is never the daemon's | `KeepsForeign` |
@@ -209,7 +211,18 @@ The models also leave out:
 - Neighbor failure during the hold: the model does not send link or next-hop loss events; the kernel's own removal of a link-down route appears as a missing row that the hold must not repair without demand.
 - Which next hops can be reached, weights, multipath sets and interface scopes. A next hop is one of two values.
 - How the kernel orders IPv6 rows and merges them into multipath routes. The rows are kept in the way of IPv4.
-- Real time: the five seconds of a stop, the pauses between reads and the 500 seconds before unclaimed discards are removed.
+- Real time: the 90 seconds of a stop, the pauses between reads and the 500 seconds before unclaimed discards are removed.
 - EVPN routes, neighbors and nexthop objects, which have their own workers.
 - The delta path has two keys, one per table, a batch of one key, and a notification stream that drops one pending key on a fault. It models the complete dump and uninterrupted notifications as an atomic observation of the touched key; the read-to-write window above remains, and a foreign row, alias, drift or missing owned row seen before a send invalidates delta instead of writing. Unknown or refused replies stop delta and force a full pass.
 - Protocol numbers: only the default 186 and one custom value 201 are modeled. The allowed range 5..255, configuration and protobuf schema output, status and metric fields, and the real kernel's mixed IPv4/IPv6 row ordering beyond the observed atomic replace and mismatched-delete rejection are outside the model.
+
+`Capacity` uses the two keys as prefixes in one table with `max_routes = 1`.
+It stages a new prefix before withdrawing the old one, crashes, and retries
+with both receipts. Linux can remove a row, a read can leave out a live one,
+and both prefixes can be wanted at once, so that the table is full.
+`WithinLimit` checks that the kernel never has two rows. `NoOldRecord` checks
+that a full table puts back only a row that this process installed or saw.
+Five seeds: an unattempted Add counts as installed; a full table repairs
+without a check; two missing rows share one slot; a live row that a read left
+out lends its slot; and a record of the process before is put back. The model
+does not lower the limit and does not change the next hop of a row.

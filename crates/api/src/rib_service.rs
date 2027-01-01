@@ -15,7 +15,8 @@ use crate::authz::ResolvedPrincipal;
 use crate::fib_status::{
     FibRuntimeStatus, FibStatusRows, cmp_next_hop_display, cmp_peer_display,
     cmp_peer_display_to_str, cmp_peer_interface_display, cmp_peer_interface_display_to_str,
-    cmp_prefix_display, cmp_prefix_display_to_str, fib_status_to_proto,
+    cmp_prefix_display, cmp_prefix_display_to_str, fib_status_to_proto, ip_display_key,
+    prefix_addr,
 };
 use crate::import_roster::ImportRosterReader;
 use crate::peer_types::PeerKey;
@@ -211,8 +212,36 @@ impl FibRouteSnapshot {
 
     fn build_canonical(&self) -> Vec<usize> {
         let mut canonical: Vec<_> = (0..self.rows.len()).collect();
-        canonical.sort_by(|&a, &b| compare_fib_routes(&self.rows[a], &self.rows[b]));
+        self.sort_by_address(
+            &mut canonical,
+            |row| Some(prefix_addr(row.prefix)),
+            compare_fib_tables,
+            compare_fib_routes,
+        );
         canonical
+    }
+
+    /// Stable sort by `complete`, which compares the columns of `leading` and
+    /// then `address` first. Each address is rendered once into a 16-byte key
+    /// instead of at every comparison; `complete` runs only for equal keys.
+    fn sort_by_address(
+        &self,
+        order: &mut [usize],
+        address: impl Fn(&FibRuntimeStatus) -> Option<IpAddr>,
+        leading: impl Fn(&FibRuntimeStatus, &FibRuntimeStatus) -> std::cmp::Ordering,
+        complete: impl Fn(&FibRuntimeStatus, &FibRuntimeStatus) -> std::cmp::Ordering,
+    ) {
+        let keys: Vec<_> = self
+            .rows
+            .iter()
+            .map(|row| ip_display_key(address(row)))
+            .collect();
+        order.sort_by(|&a, &b| {
+            let (row_a, row_b) = (&self.rows[a], &self.rows[b]);
+            leading(row_a, row_b)
+                .then_with(|| keys[a].cmp(&keys[b]))
+                .then_with(|| complete(row_a, row_b))
+        });
     }
 
     fn canonical(&self) -> &[usize] {
@@ -235,7 +264,24 @@ impl FibRouteSnapshot {
                 self.pause_for_build_gate();
                 let mut index = self.canonical().to_vec();
                 // Stable sorting preserves canonical order inside every match.
-                index.sort_by(|&a, &b| compare_fib_filters(&self.rows[a], &self.rows[b], mask));
+                let complete =
+                    |a: &FibRuntimeStatus, b: &FibRuntimeStatus| compare_fib_filters(a, b, mask);
+                if mask & (8 | 16) == 0 {
+                    index.sort_by(|&a, &b| complete(&self.rows[a], &self.rows[b]));
+                } else {
+                    self.sort_by_address(
+                        &mut index,
+                        |row| {
+                            if mask & 8 == 0 {
+                                row.peer
+                            } else {
+                                Some(prefix_addr(row.prefix))
+                            }
+                        },
+                        |a, b| compare_fib_filters(a, b, mask & 7),
+                        complete,
+                    );
+                }
                 index
             })
         };
@@ -254,23 +300,26 @@ impl FibRouteSnapshot {
         filters: &FibRouteFilters,
         page: Option<FibRoutePageParams>,
     ) -> Result<proto::ListFibRoutesResponse, Status> {
+        if page.is_none() && self.matching_mask(filters) == Some(0) {
+            // Every row in publication order needs no index.
+            return Ok(proto::ListFibRoutesResponse {
+                routes: self.rows.iter().map(fib_status_to_proto).collect(),
+                next_page_token: String::new(),
+                total_count: u64::try_from(self.rows.len()).unwrap_or(u64::MAX),
+            });
+        }
         let matching = self.matching(filters);
         let total_count = u64::try_from(matching.len()).unwrap_or(u64::MAX);
         let Some(page) = page else {
-            let routes = if matching.len() == self.rows.len() {
-                self.rows.iter().map(fib_status_to_proto).collect()
-            } else {
-                let mut original_order = matching.to_vec();
-                #[cfg(test)]
-                FIB_UNPAGED_REORDER_ROWS.with(|rows| rows.set(rows.get() + original_order.len()));
-                original_order.sort_unstable();
-                original_order
+            let mut original_order = matching.to_vec();
+            #[cfg(test)]
+            FIB_UNPAGED_REORDER_ROWS.with(|rows| rows.set(rows.get() + original_order.len()));
+            original_order.sort_unstable();
+            return Ok(proto::ListFibRoutesResponse {
+                routes: original_order
                     .into_iter()
                     .map(|i| fib_status_to_proto(&self.rows[i]))
-                    .collect()
-            };
-            return Ok(proto::ListFibRoutesResponse {
-                routes,
+                    .collect(),
                 next_page_token: String::new(),
                 total_count,
             });
@@ -1579,12 +1628,16 @@ fn parse_fib_page_params(
     }))
 }
 
-fn compare_fib_routes(a: &FibRuntimeStatus, b: &FibRuntimeStatus) -> std::cmp::Ordering {
+fn compare_fib_tables(a: &FibRuntimeStatus, b: &FibRuntimeStatus) -> std::cmp::Ordering {
     a.table_name
         .as_str()
         .cmp(b.table_name.as_str())
         .then_with(|| a.table_id.cmp(&b.table_id))
         .then_with(|| a.metric.cmp(&b.metric))
+}
+
+fn compare_fib_routes(a: &FibRuntimeStatus, b: &FibRuntimeStatus) -> std::cmp::Ordering {
+    compare_fib_tables(a, b)
         .then_with(|| cmp_prefix_display(a.prefix, b.prefix))
         .then_with(|| u32::from(a.prefix.prefix_len()).cmp(&u32::from(b.prefix.prefix_len())))
         .then_with(|| cmp_next_hop_display(a, b))
@@ -9366,6 +9419,8 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         let service = RibService::with_status_snapshots(tx, Arc::new(Vec::new), reader.clone());
         for (request, expected_indexes) in [
+            // Publication order, so a complete unpaged read sorts nothing.
+            (proto::ListFibRoutesRequest::default(), 0),
             (
                 proto::ListFibRoutesRequest {
                     page_size: 1,
@@ -9404,6 +9459,77 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(prepared(), expected_indexes);
+        }
+    }
+
+    #[test]
+    fn fib_indexes_sort_random_addresses_as_the_complete_comparison() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let rows: Vec<_> = (0..3000)
+            .map(|_| {
+                let (bits, choice) = (next(), next());
+                // Few enough values for equal prefixes, and IPv6 texts that
+                // differ only after their first 16 bytes.
+                let (prefix, length) = if choice & 1 == 0 {
+                    let address = Ipv4Addr::from_bits(u32::try_from(bits >> 32).unwrap());
+                    (
+                        Ipv4Addr::from_bits(address.to_bits() & 0x0303_ff00).to_string(),
+                        24,
+                    )
+                } else {
+                    (format!("2001:db8:1234:{:x}::", bits & 0x1ff), 64)
+                };
+                let mut row = fib_status(
+                    &format!("table{}", choice >> 1 & 1),
+                    &prefix,
+                    length,
+                    &format!("2001:db8:aaaa:bbbb::{:x}", choice >> 8 & 0x1f),
+                    proto::FibRouteState::Installed,
+                    "owned",
+                );
+                row.next_hop = Some(
+                    format!("198.51.100.{}", choice >> 16 & 0xf)
+                        .parse()
+                        .unwrap(),
+                );
+                if (choice >> 24).is_multiple_of(8) {
+                    row.peer = None;
+                }
+                row
+            })
+            .collect();
+        let snapshot = FibRouteSnapshot::new(Arc::new(FibStatusRows::from(rows.clone())));
+        let mut expected: Vec<_> = (0..rows.len()).collect();
+        expected.sort_by(|&a, &b| compare_fib_routes(&rows[a], &rows[b]));
+        assert_eq!(snapshot.canonical(), expected);
+        for mask in [8, 16, 1 | 8, 8 | 16] {
+            let request = proto::ListFibRoutesRequest {
+                table_name: if mask & 1 == 0 { "" } else { "table1" }.into(),
+                prefix: if mask & 8 == 0 {
+                    ""
+                } else {
+                    "2001:db8:1234:1f::"
+                }
+                .into(),
+                prefix_length: if mask & 8 == 0 { 0 } else { 64 },
+                peer_address: if mask & 16 == 0 {
+                    ""
+                } else {
+                    "2001:db8:aaaa:bbbb::1f"
+                }
+                .into(),
+                ..Default::default()
+            };
+            snapshot.matching(&FibRouteFilters::from_request(&request, None).unwrap());
+            let mut expected = expected.clone();
+            expected.sort_by(|&a, &b| compare_fib_filters(&rows[a], &rows[b], mask));
+            assert_eq!(snapshot.indexes[mask].get(), Some(&expected), "mask={mask}");
         }
     }
 

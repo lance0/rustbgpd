@@ -151,7 +151,7 @@ impl Queue {
         {
             return false;
         }
-        let Some((intent, plan)) = (tokio::select! {
+        let Some((intent, mut plan)) = (tokio::select! {
             biased;
             () = shutdown.cancelled() => return false,
             result = project(config, rib, &dirty, owned) => result,
@@ -182,7 +182,7 @@ impl Queue {
             metrics,
             owned,
             unresolved,
-            &plan,
+            &mut plan,
             &intent,
             &BTreeMap::new(),
             &HeldRetry::None,
@@ -279,6 +279,28 @@ async fn project(
     plan.drops.is_empty().then_some((intent, plan))
 }
 
+// An armed queue has a rejected prefix followed by sorted installed rows.
+// Borrow the published labels even for a one-key change on a large table.
+fn installed_in(
+    current: &FibStatusRows,
+    table: crate::fib::FibTableKey,
+) -> Option<&FibRuntimeStatus> {
+    let mut lo = 0;
+    let mut hi = current.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let row = &current[mid];
+        if row.state == FibRuntimeState::Rejected || status_route_key(row).table_key() < table {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    current
+        .get(lo)
+        .filter(|row| status_route_key(row).table_key() == table)
+}
+
 fn patch_status(
     current: &FibStatusRows,
     ops: &[FibOp],
@@ -293,7 +315,22 @@ fn patch_status(
                 Some(prev) if matches_installed(prev, row) => {
                     FibRuntimeStatus::with_shared_value(key.prefix, Arc::clone(prev.shared_value()))
                 }
-                _ => status_for_route(row, FibRuntimeState::Installed, "owned"),
+                _ => {
+                    let table = key.table_key();
+                    let labels = last
+                        .as_ref()
+                        .filter(|prev| status_route_key(prev).table_key() == table)
+                        .or_else(|| installed_in(current, table));
+                    match labels {
+                        Some(shared) => super::status_for_route_in(
+                            row,
+                            shared.table_name.clone(),
+                            FibRuntimeState::Installed,
+                            shared.reason.clone(),
+                        ),
+                        None => status_for_route(row, FibRuntimeState::Installed, "owned"),
+                    }
+                }
             };
             last = Some(status.clone());
             status
