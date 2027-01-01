@@ -46,6 +46,7 @@ const NOT_MIRRORED: &[&str] = &[
     "policy_admin",
     "ra_discovery",
     "reload",
+    "rpki_dial",
     "runtime_probe",
     // Test-only; its users, the link monitors, are not mirrored either.
     "scripted_socket",

@@ -725,7 +725,11 @@ impl Link {
     fn plant(&mut self, families: Vec<Fam>) {
         if self.enhanced {
             // A family whose filter has not come yet is left out of the answer.
-            let families = families.into_iter().filter(|&fam| !self.watch.waits(fam));
+            // So is one whose first request the RIB holds back in a restart
+            // hold, which the client cannot tell before End-of-RIB.
+            let waits =
+                |fam| self.watch.waits(fam) || (self.watch.on() && self.joining.contains(&fam));
+            let families = families.into_iter().filter(|&fam| !waits(fam));
             let rows = families.map(|fam| (fam, UNSENT.into(), 0));
             self.held.extend(rows.map(|key| (key, String::new())));
         }
@@ -886,6 +890,8 @@ struct Harness {
     txn: u64,
     /// Sources whose session ended with their routes retained.
     restarted: BTreeSet<usize>,
+    /// Until then the routes of a source that is away count as fresh ones.
+    fresh_until: Option<tokio::time::Instant>,
     reload: Option<Reload>,
     /// The final sessions have room for everything.
     unbounded: bool,
@@ -957,6 +963,7 @@ impl Harness {
             condition: false,
             txn: 0,
             restarted: BTreeSet::new(),
+            fresh_until: None,
             reload: None,
             unbounded: false,
             behind: 0,
