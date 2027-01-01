@@ -385,17 +385,9 @@ jobs:
           else
             version="${GITHUB_REF_NAME#v}"
           fi
-          awk -v v="$version" '
-            $0 ~ "^## \\[" v "\\]" { in_section=1; print; next }
-            in_section && /^## \[/ { exit }
-            in_section { print }
-          ' CHANGELOG.md | tail -n +2 > release-notes.raw.md
-          if [ ! -s release-notes.raw.md ]; then
-            echo "::error file=CHANGELOG.md::no \`## [$version]\` section found in CHANGELOG.md"
-            exit 1
-          fi
-          python3 scripts/reflow-release-notes.py \
-            < release-notes.raw.md > release-notes.md
+          # Use the same extraction and size guard as pre-tag release preflight.
+          python3 scripts/reflow-release-notes.py --version "$version" \
+            < CHANGELOG.md > release-notes.md
           echo "--- release-notes.md ---"
           cat release-notes.md
 

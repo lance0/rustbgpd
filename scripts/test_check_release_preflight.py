@@ -2,6 +2,8 @@
 """Mutation proofs for the local release preflight."""
 
 import importlib.util
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -259,6 +261,58 @@ class ReleasePreflightTests(unittest.TestCase):
             with self.subTest(changelog=changelog):
                 root = self.tree(**{"CHANGELOG.md": changelog})
                 self.assertTrue(check.root_changelog_errors(root))
+
+    def render(self, changelog: str, version: str = "1.2.3") -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(PATH.with_name("reflow-release-notes.py")), "--version", version],
+            input=changelog, capture_output=True, encoding="utf-8", check=False,
+        )
+
+    def test_release_counts_reflowed_characters_not_bytes_or_wrapped_lines(self):
+        for size in (119_999, 120_000):
+            prefix = "### Fixed\n\n- First line "
+            body = prefix + "é" * (size - len(prefix) - 1) + "\n"
+            wrapped = body.replace("First line ", "First line\n    ")
+            changelog = f"## [1.2.3]\n{wrapped}## [1.2.2]\n- Earlier.\n"
+            result = self.render(changelog)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(result.stdout), size)
+            self.assertEqual(result.stdout, body)
+
+    def test_release_links_only_the_longer_category_at_the_candidate_tag(self):
+        protected = "".join(
+            f"### {name}\n\n- Keep {name}.\n\n"
+            for name in ("Upgrade notes", "Security", "Added", "Changed", "Removed")
+        )
+        protected += "````md\n```\n## [1.0.0]\n### Fixed\n- Not a category.\n````\n\n"
+        for longest, other in (("Fixed", "Documentation"), ("Documentation", "Fixed")):
+            kept = f"### {other}\n\n- Keep this too.\n"
+            prefix = f"{protected}### {longest}\n\n- First.\n- Second "
+            body = prefix + "x" * (120_001 - len(prefix + "\n\n" + kept)) + "\n\n" + kept
+            result = self.render(f"## [1.2.3-rc.1]\n{body}", "1.2.3-rc.1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(longest, result.stderr)
+            self.assertTrue(result.stdout.startswith(protected))
+            self.assertTrue(result.stdout.endswith(kept))
+            self.assertIn(f"/blob/v1.2.3-rc.1/CHANGELOG.md#{longest.lower()}", result.stdout)
+            self.assertNotIn("- First.", result.stdout)
+            self.assertNotIn("- Second", result.stdout)
+            self.assertLessEqual(len(result.stdout), 120_000)
+            root = self.tree(**{"CHANGELOG.md": f"## [1.2.3]\n{body}"})
+            self.assertEqual(check.root_changelog_errors(root), [])
+
+    def test_preflight_refuses_oversize_even_after_one_replacement(self):
+        # Removing both would fit, but a second omission is not permitted.
+        for rest in ("", "### Fixed\n- " + "f" * 8000 + "\n### Documentation\n- " + "d" * 7000):
+            protected = "p" * (115_000 if rest else 125_001)
+            changelog = f"## [Unreleased]\n\n## [1.2.3]\n### Added\n- {protected}\n{rest}\n"
+            root = self.tree(**{"CHANGELOG.md": changelog})
+            self.assertIn("shorten the notes before tagging", check.root_changelog_errors(root)[0])
+            self.assertIn("FAIL", self.statuses(root, "release")[1])
+            result = self.render(changelog)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("120,000", result.stderr)
 
     def test_publish_dry_run_names_every_publishable_package(self):
         commands = check.heavy_commands(check.publishable_crates(self.tree()))
