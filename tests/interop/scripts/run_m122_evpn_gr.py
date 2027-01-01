@@ -212,10 +212,10 @@ def live_admission(lines):
 
 def provenance():
     peers = []
-    source_commit = "e78a9d035be175006bd7da28a1af13464f8ee3a1"
+    source_commit = "86f814a3108f38fbc351116c9b1c3a6c04d25813"
     patch_path = "tests/interop/patches/m122-gobgp-fsm-trace.patch"
     patch_sha256 = hashlib.sha256(Path(patch_path).read_bytes()).hexdigest()
-    version = "4.12.0-m122-fsm-trace"
+    version = "4.13.0-m122-fsm-trace"
     for container in PEER_LOGS:
         need(gobgp(container, "--version").strip() == f"gobgp version {version}", "GoBGP CLI version differs")
         need(docker(container, "gobgpd", "--version").strip() == f"gobgpd version {version}", "GoBGP daemon version differs")

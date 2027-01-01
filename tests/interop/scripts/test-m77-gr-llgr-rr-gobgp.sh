@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M77 interop test — GR/LLGR stale preservation for the RR families
-# (RFC 4724 / RFC 9494) against checksum-built GoBGP v4.12.0.
+# (RFC 4724 / RFC 9494) against checksum-built GoBGP v4.13.0.
 #
 # rustbgpd is the RECEIVING speaker: a GoBGP PE (VPNv4 + VPNv6 + RTC, GR
 # restart-time 60 + LLGR 30 per family) is killed and relaunched with
@@ -51,9 +51,9 @@
 #
 # Prerequisites:
 #   - docker build --target dev -t rustbgpd:dev .
-#   - docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.12.0 \
-#       --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c \
-#       -t gobgp:v4.12.0-m77 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+#   - docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.13.0 \
+#       --build-arg GOBGP_SHA256=9d5e9c41c5d16e283b23399de2cc9199e41f6486c6f048a60eeefb54f948ac2c \
+#       -t gobgp:v4.13.0-m77 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 #   - containerlab deployed:
 #       containerlab deploy -t tests/interop/m77-gr-llgr-rr-gobgp.clab.yml
 
@@ -67,11 +67,11 @@ GOBGP_CLIENT="clab-${TOPO}-gobgp-client"
 GOBGP_LS="clab-${TOPO}-gobgp-ls"
 GOBGP_IBGP="clab-${TOPO}-gobgp-ibgp"
 GOBGP_EBGP="clab-${TOPO}-gobgp-ebgp"
-readonly GOBGP_IMAGE="gobgp:v4.12.0-m77"
-readonly GOBGP_VERSION="gobgp version 4.12.0"
-readonly GOBGPD_VERSION="gobgpd version 4.12.0"
-readonly GOBGP_BINARY_SHA256="5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c"
-readonly GOBGPD_BINARY_SHA256="cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898"
+readonly GOBGP_IMAGE="gobgp:v4.13.0-m77"
+readonly GOBGP_VERSION="gobgp version 4.13.0"
+readonly GOBGPD_VERSION="gobgpd version 4.13.0"
+readonly GOBGP_BINARY_SHA256="637df98f6cfb10cc9f9a36cf031b22e706ba9ba2def0aee1808fc469fd51e30a"
+readonly GOBGPD_BINARY_SHA256="201c6ab1fabc94a2d4fa9851b1fc5f6d8b9040e597658d6ca62530bc43601765"
 
 PE_ADDR="10.0.1.2"
 CLIENT_ADDR="10.0.0.2"
@@ -191,7 +191,7 @@ preflight_gobgp_identity() {
         require_exact "$(docker exec "$container" sha256sum /usr/local/bin/gobgpd | cut -d' ' -f1)" \
             "$GOBGPD_BINARY_SHA256" "$container gobgpd binary SHA-256"
     done
-    log "Verified exact GoBGP 4.12.0 image, amd64 runtime, and binary identities"
+    log "Verified exact GoBGP 4.13.0 image, amd64 runtime, and binary identities"
 }
 
 # The M76 square: vantage A (10.0.8.1) is a node with cost-1 and cost-10

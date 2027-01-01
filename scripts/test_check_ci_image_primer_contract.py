@@ -209,9 +209,9 @@ class PrimerContractTests(unittest.TestCase):
             (
                 "GoBGP per-architecture default digest is the other architecture's pin",
                 "tests/interop/Dockerfile.gobgp",
-                f"ARG GOBGP_ARM64_SHA256={ARCHIVE_PINS['gobgp_4.12.0_linux_arm64.tar.gz']}",
-                f"ARG GOBGP_ARM64_SHA256={ARCHIVE_PINS['gobgp_4.12.0_linux_amd64.tar.gz']}",
-                "gobgp_4.12.0_linux_arm64.tar.gz",
+                f"ARG GOBGP_ARM64_SHA256={ARCHIVE_PINS['gobgp_4.13.0_linux_arm64.tar.gz']}",
+                f"ARG GOBGP_ARM64_SHA256={ARCHIVE_PINS['gobgp_4.13.0_linux_amd64.tar.gz']}",
+                "gobgp_4.13.0_linux_arm64.tar.gz",
             ),
             # Malformed defaults must fail closed rather than skip the pairing.
             (
@@ -373,7 +373,7 @@ class PrimerContractTests(unittest.TestCase):
             (".github/actions/stage-bird3-artifact/action.yml", BIRD3_VERSION, BIRD3_ARCHIVE),
             (".github/actions/stage-bird3-artifact/action.yml", "", BIRD3_ARCHIVE),
             (".github/actions/stage-bird3-artifact/action.yml", "2.19.2", "bird-2.19.2.tar.gz"),
-            (".github/actions/stage-gobgp-artifact/action.yml", "4.12.0", "gobgp_4.12.0_linux_amd64.tar.gz"),
+            (".github/actions/stage-gobgp-artifact/action.yml", "4.13.0", "gobgp_4.13.0_linux_amd64.tar.gz"),
             (".github/workflows/kernel-dataplane.yml", None, BIRD3_ARCHIVE),
         )
         pins = dict(line.split() for line in (ROOT / MANIFEST).read_text().splitlines() if line and not line.startswith("#"))
@@ -589,7 +589,7 @@ class PrimerContractTests(unittest.TestCase):
             )
         with self.subTest("stage runs after the build"):
             self.assert_red(
-                "interop.yml:m74: builds tests/interop/Dockerfile.gobgp without first staging gobgp 4.12.0",
+                "interop.yml:m74: builds tests/interop/Dockerfile.gobgp without first staging gobgp 4.13.0",
                 (INTEROP, M74_STAGE + M74_BUILD, M74_BUILD + M74_STAGE),
             )
         with self.subTest("local Docker version default drifts from the manifest"):
@@ -631,14 +631,14 @@ class PrimerContractTests(unittest.TestCase):
             )
 
     def test_gobgp_source_pin_and_staging_are_checked(self):
-        revision = "e78a9d035be175006bd7da28a1af13464f8ee3a1"
+        revision = "86f814a3108f38fbc351116c9b1c3a6c04d25813"
         archive = f"gobgp-source-{revision}.tar.gz"
         dockerfile = "tests/interop/Dockerfile.gobgp-m122-trace"
         with self.subTest("release checksum cannot replace source checksum"):
             self.assert_red(
                 f"{dockerfile}: default digest is not the {MANIFEST} pin for {archive}",
                 (dockerfile, f"GOBGP_SOURCE_SHA256={ARCHIVE_PINS[archive]}",
-                 f"GOBGP_SOURCE_SHA256={ARCHIVE_PINS['gobgp_4.12.0_linux_amd64.tar.gz']}"),
+                 f"GOBGP_SOURCE_SHA256={ARCHIVE_PINS['gobgp_4.13.0_linux_amd64.tar.gz']}"),
             )
         with self.subTest("source revision cannot be shortened"):
             self.assert_red(

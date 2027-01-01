@@ -11,7 +11,7 @@
 # COMPETITOR_GENERATION selects one fail-closed set of image references:
 #   historical (default): BIRD 3.3.1 / OpenBGPD 9.1, the frozen receipt recipe
 #   current: BIRD 3.3.3 / OpenBGPD 9.3, the explicit refresh generation
-#   rerun: BIRD 3.4.1 / OpenBGPD 9.3 / GoBGP 4.12.0, the images rerun.sh builds
+#   rerun: BIRD 3.4.1 / OpenBGPD 9.3 / GoBGP 4.13.0, the images rerun.sh builds
 #
 # The native rustbgpd daemon runs in its own systemd user scope with
 # MemorySwapMax=0: cgroup-memory records the scope's memory.peak (cg_peak) and
@@ -157,7 +157,7 @@ competitor_image_ref() {
         # from a public registry under the same name.
         rerun:bird) printf '%s\n' localhost/rustbgpd-rerun/bird:3.4.1 ;;
         rerun:openbgpd) COMPETITOR_GENERATION=current competitor_image_ref openbgpd ;;
-        rerun:gobgp) printf '%s\n' localhost/rustbgpd-rerun/gobgp:4.12.0 ;;
+        rerun:gobgp) printf '%s\n' localhost/rustbgpd-rerun/gobgp:4.13.0 ;;
         historical:rustbgpd | current:rustbgpd | rerun:rustbgpd) ;;
         *) return 1 ;;
     esac

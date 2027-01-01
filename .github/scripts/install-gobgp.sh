@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-GOBGP_VERSION="4.12.0"
+GOBGP_VERSION="4.13.0"
 unset GOBGP_SHA256
 # The defaults are the gobgp:interop (Dockerfile.gobgp) pin. The 4.x lab images
 # (Dockerfile.gobgp-v47) pass their own exact version and release checksum.
@@ -148,12 +148,12 @@ self_test() (
 
     fixture_dir=$(mktemp -d)
     trap 'rm -rf -- "$fixture_dir"' EXIT
-    [[ "$GOBGP_VERSION" == "4.12.0" ]] || fail_self_test "version pin drifted"
-    [[ "$GOBGP_ASSET" == "gobgp_4.12.0_linux_amd64.tar.gz" ]] \
+    [[ "$GOBGP_VERSION" == "4.13.0" ]] || fail_self_test "version pin drifted"
+    [[ "$GOBGP_ASSET" == "gobgp_4.13.0_linux_amd64.tar.gz" ]] \
         || fail_self_test "archive name drifted"
     printf -v expected_url '%s%s' \
         'https://github.com/osrg/gobgp/releases' \
-        '/download/v4.12.0/gobgp_4.12.0_linux_amd64.tar.gz'
+        '/download/v4.13.0/gobgp_4.13.0_linux_amd64.tar.gz'
     [[ "$GOBGP_URL" == "$expected_url" ]] \
         || fail_self_test "release URL drifted"
     [[ "$GOBGP_ATTEMPTS" -eq 3 ]] || fail_self_test "retry bound drifted"
@@ -162,11 +162,11 @@ self_test() (
     mkdir -p "$source_dir"
     cat >"$source_dir/gobgp" <<'EOF'
 #!/usr/bin/env sh
-printf '%s\n' 'gobgp version 4.12.0'
+printf '%s\n' 'gobgp version 4.13.0'
 EOF
     cat >"$source_dir/gobgpd" <<'EOF'
 #!/usr/bin/env sh
-printf '%s\n' 'gobgpd version 4.12.0'
+printf '%s\n' 'gobgpd version 4.13.0'
 EOF
     chmod +x "$source_dir/gobgp" "$source_dir/gobgpd"
     valid_archive="$fixture_dir/valid.tar.gz"

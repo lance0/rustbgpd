@@ -702,7 +702,7 @@ fn m76_pins_gobgp410_identity_before_preserving_the_orr_contract() {
         "gobgp-c2",
     ] {
         assert_eq!(
-            nodes[peer]["image"], "gobgp:v4.12.0-m76",
+            nodes[peer]["image"], "gobgp:v4.13.0-m76",
             "M76 {peer} image drifted"
         );
     }
@@ -710,11 +710,11 @@ fn m76_pins_gobgp410_identity_before_preserving_the_orr_contract() {
     let script = fs::read_to_string(interop_path("scripts/test-m76-orr-divergent-best-gobgp.sh"))
         .expect("read M76 driver");
     for required in [
-        "GOBGP_IMAGE=\"gobgp:v4.12.0-m76\"",
-        "GOBGP_VERSION=\"gobgp version 4.12.0\"",
-        "GOBGPD_VERSION=\"gobgpd version 4.12.0\"",
-        "5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c",
-        "cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898",
+        "GOBGP_IMAGE=\"gobgp:v4.13.0-m76\"",
+        "GOBGP_VERSION=\"gobgp version 4.13.0\"",
+        "GOBGPD_VERSION=\"gobgpd version 4.13.0\"",
+        "637df98f6cfb10cc9f9a36cf031b22e706ba9ba2def0aee1808fc469fd51e30a",
+        "201c6ab1fabc94a2d4fa9851b1fc5f6d8b9040e597658d6ca62530bc43601765",
         "docker image inspect -f '{{.Architecture}}' \"$GOBGP_IMAGE\"",
         "docker inspect -f '{{.Config.Image}}' \"$container\"",
         "docker inspect -f '{{.Image}}' \"$container\"",
@@ -777,7 +777,7 @@ fn m77_pins_gobgp_identity_before_preserving_the_gr_llgr_contract() {
         "gobgp-ebgp",
     ] {
         assert_eq!(
-            nodes[peer]["image"], "gobgp:v4.12.0-m77",
+            nodes[peer]["image"], "gobgp:v4.13.0-m77",
             "M77 {peer} image drifted"
         );
     }
@@ -785,11 +785,11 @@ fn m77_pins_gobgp_identity_before_preserving_the_gr_llgr_contract() {
     let script_path = interop_path("scripts/test-m77-gr-llgr-rr-gobgp.sh");
     let script = fs::read_to_string(&script_path).expect("read M77 driver");
     for required in [
-        "GOBGP_IMAGE=\"gobgp:v4.12.0-m77\"",
-        "GOBGP_VERSION=\"gobgp version 4.12.0\"",
-        "GOBGPD_VERSION=\"gobgpd version 4.12.0\"",
-        "5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c",
-        "cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898",
+        "GOBGP_IMAGE=\"gobgp:v4.13.0-m77\"",
+        "GOBGP_VERSION=\"gobgp version 4.13.0\"",
+        "GOBGPD_VERSION=\"gobgpd version 4.13.0\"",
+        "637df98f6cfb10cc9f9a36cf031b22e706ba9ba2def0aee1808fc469fd51e30a",
+        "201c6ab1fabc94a2d4fa9851b1fc5f6d8b9040e597658d6ca62530bc43601765",
         "docker image inspect -f '{{.Architecture}}' \"$GOBGP_IMAGE\"",
         "docker inspect -f '{{.Config.Image}}' \"$container\"",
         "docker inspect -f '{{.Image}}' \"$container\"",
@@ -872,7 +872,7 @@ fn m83_pins_refreshed_incumbent_images_and_preflights_before_capture() {
     );
     assert_eq!(
         topology["topology"]["nodes"]["gobgp"]["image"],
-        "gobgp:v4.12.0-m83"
+        "gobgp:v4.13.0-m83"
     );
     assert_eq!(topology["topology"]["nodes"]["frr"]["image"], FRR_IMAGE);
 
@@ -914,8 +914,8 @@ fn m83_pins_refreshed_incumbent_images_and_preflights_before_capture() {
         .expect("read M83 script");
     for exact_version in [
         "BIRD version 2.20.1",
-        "gobgp version 4.12.0",
-        "gobgpd version 4.12.0",
+        "gobgp version 4.13.0",
+        "gobgpd version 4.13.0",
         "bgpd version 10.7.1_git",
     ] {
         assert!(
@@ -2884,7 +2884,7 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
     );
     for member in ["member1", "member2", "member3"] {
         assert_eq!(
-            nodes[member]["image"], "gobgp:v4.12.0-m104",
+            nodes[member]["image"], "gobgp:v4.13.0-m104",
             "M104 {member} image drifted"
         );
         let binds: Vec<_> = nodes[member]["binds"]
@@ -2910,9 +2910,9 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
         "BIRD_IMAGE=\"bird:v2.20.1-m104\"",
         "BIRD_VERSION=\"BIRD version 2.20.1\"",
         "BIRD_TARGET_VERSION=\"2.16\"",
-        "GOBGP_IMAGE=\"gobgp:v4.12.0-m104\"",
-        "5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c",
-        "cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898",
+        "GOBGP_IMAGE=\"gobgp:v4.13.0-m104\"",
+        "637df98f6cfb10cc9f9a36cf031b22e706ba9ba2def0aee1808fc469fd51e30a",
+        "201c6ab1fabc94a2d4fa9851b1fc5f6d8b9040e597658d6ca62530bc43601765",
         "--target-version \"$BIRD_TARGET_VERSION\"",
         "bird -p -c /etc/bird/bird.conf",
         "reject-irrdb-prefix-filtered",

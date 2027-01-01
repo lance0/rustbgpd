@@ -10,9 +10,9 @@
 #
 # Usage:
 #   docker build --target dev -t rustbgpd:dev .
-#   docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.12.0 \
-#     --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c \
-#     -t gobgp:v4.12.0-m76 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+#   docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.13.0 \
+#     --build-arg GOBGP_SHA256=9d5e9c41c5d16e283b23399de2cc9199e41f6486c6f048a60eeefb54f948ac2c \
+#     -t gobgp:v4.13.0-m76 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 #   containerlab deploy -t tests/interop/m76-orr-divergent-best-gobgp.clab.yml
 #   bash tests/interop/scripts/test-m76-orr-divergent-best-gobgp.sh
 #   containerlab destroy -t tests/interop/m76-orr-divergent-best-gobgp.clab.yml
@@ -46,7 +46,7 @@ topology:
 
     gobgp-src:
       kind: linux
-      image: gobgp:v4.12.0-m76
+      image: gobgp:v4.13.0-m76
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m76-src.toml:/config/gobgp.toml:ro
@@ -56,7 +56,7 @@ topology:
 
     gobgp-pe1:
       kind: linux
-      image: gobgp:v4.12.0-m76
+      image: gobgp:v4.13.0-m76
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m76-pe1.toml:/config/gobgp.toml:ro
@@ -66,7 +66,7 @@ topology:
 
     gobgp-pe2:
       kind: linux
-      image: gobgp:v4.12.0-m76
+      image: gobgp:v4.13.0-m76
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m76-pe2.toml:/config/gobgp.toml:ro
@@ -76,7 +76,7 @@ topology:
 
     gobgp-c1:
       kind: linux
-      image: gobgp:v4.12.0-m76
+      image: gobgp:v4.13.0-m76
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m76-c1.toml:/config/gobgp.toml:ro
@@ -86,7 +86,7 @@ topology:
 
     gobgp-c2:
       kind: linux
-      image: gobgp:v4.12.0-m76
+      image: gobgp:v4.13.0-m76
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m76-c2.toml:/config/gobgp.toml:ro

@@ -28,9 +28,9 @@
 #
 # Usage:
 #   docker build --target dev -t rustbgpd:dev .
-#   docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.12.0 \
-#     --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c \
-#     -t gobgp:v4.12.0-m77 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+#   docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.13.0 \
+#     --build-arg GOBGP_SHA256=9d5e9c41c5d16e283b23399de2cc9199e41f6486c6f048a60eeefb54f948ac2c \
+#     -t gobgp:v4.13.0-m77 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 #   containerlab deploy -t tests/interop/m77-gr-llgr-rr-gobgp.clab.yml
 #   bash tests/interop/scripts/test-m77-gr-llgr-rr-gobgp.sh
 #   containerlab destroy -t tests/interop/m77-gr-llgr-rr-gobgp.clab.yml
@@ -64,7 +64,7 @@ topology:
 
     gobgp-pe:
       kind: linux
-      image: gobgp:v4.12.0-m77
+      image: gobgp:v4.13.0-m77
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m77-pe.toml:/config/gobgp.toml:ro
@@ -74,7 +74,7 @@ topology:
 
     gobgp-client:
       kind: linux
-      image: gobgp:v4.12.0-m77
+      image: gobgp:v4.13.0-m77
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m77-client.toml:/config/gobgp.toml:ro
@@ -84,7 +84,7 @@ topology:
 
     gobgp-ls:
       kind: linux
-      image: gobgp:v4.12.0-m77
+      image: gobgp:v4.13.0-m77
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m77-ls.toml:/config/gobgp.toml:ro
@@ -94,7 +94,7 @@ topology:
 
     gobgp-ibgp:
       kind: linux
-      image: gobgp:v4.12.0-m77
+      image: gobgp:v4.13.0-m77
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m77-ibgp.toml:/config/gobgp.toml:ro
@@ -104,7 +104,7 @@ topology:
 
     gobgp-ebgp:
       kind: linux
-      image: gobgp:v4.12.0-m77
+      image: gobgp:v4.13.0-m77
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m77-ebgp.toml:/config/gobgp.toml:ro

@@ -74,8 +74,8 @@ openbgpd_identity() {
 }
 
 gobgp_identity() {
-    configured_image_is_local "$GOBGP" gobgp:v4.12.0-m104 \
-        && [ "$(docker exec "$GOBGP" gobgpd --version 2>&1)" = "gobgpd version 4.12.0" ]
+    configured_image_is_local "$GOBGP" gobgp:v4.13.0-m104 \
+        && [ "$(docker exec "$GOBGP" gobgpd --version 2>&1)" = "gobgpd version 4.13.0" ]
 }
 
 frr_identity() {

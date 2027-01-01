@@ -245,7 +245,7 @@ for mode in STUB_ARCHIVE_PIN_FAIL STUB_ARCHIVE_PIN_EMPTY; do
     env PATH="$tmp/stubs:$PATH" "$mode=1" RUNS=2 DAEMONS='bird gobgp' \
         "$fake/bench/scale/matrix/rerun.sh" --smoke "$tmp/nopin" >"$tmp/log" 2>&1 || rc=$?
     [ "$rc" = 1 ]
-    grep -Fq 'archive pin missing or invalid: gobgp_4.12.0_linux_amd64.tar.gz' "$tmp/log"
+    grep -Fq 'archive pin missing or invalid: gobgp_4.13.0_linux_amd64.tar.gz' "$tmp/log"
     [ ! -s "$STUB_LOG" ]
 done
 # An exclusive holder (a full run or soak) refuses smoke before anything is

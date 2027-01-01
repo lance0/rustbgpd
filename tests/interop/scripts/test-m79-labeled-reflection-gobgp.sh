@@ -43,7 +43,7 @@
 #   7. Nothing is installed into any dataplane: no MPLS routes and no
 #      kernel routes derived from the labeled family on the RR.
 #
-# GoBGP CLI syntax note (v4.12.0): the labeled family takes the label
+# GoBGP CLI syntax note (v4.13.0): the labeled family takes the label
 # POSITIONALLY — `gobgp global rib add -a ipv4-labeled <prefix> <label>
 # nexthop <ip>` (no `label` keyword, unlike vpnv4); multi-label stacks are
 # slash-separated (`801/802`); the config-file family name is the
@@ -54,7 +54,7 @@
 #
 # Prerequisites:
 #   - docker build --target dev -t rustbgpd:dev .
-#   - docker build --build-arg GOBGP_VERSION=4.12.0 --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c -t gobgp:bgpls -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+#   - docker build --build-arg GOBGP_VERSION=4.13.0 --build-arg GOBGP_SHA256=9d5e9c41c5d16e283b23399de2cc9199e41f6486c6f048a60eeefb54f948ac2c -t gobgp:bgpls -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 #   - containerlab deployed:
 #       containerlab deploy -t tests/interop/m79-labeled-reflection-gobgp.clab.yml
 

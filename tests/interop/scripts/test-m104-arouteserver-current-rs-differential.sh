@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # M104 — current-daemon sibling of the immutable M90 ARouteServer filtering
 # differential. The exact M90 site/config fixtures remain read-only; only the
-# daemon boundary moves to BIRD 2.20.1, GoBGP 4.12.0, and the checked-out
+# daemon boundary moves to BIRD 2.20.1, GoBGP 4.13.0, and the checked-out
 # rustbgpd SHA. The unchanged 11-row corpus must finish at 74 passed / 0 failed.
 
 set -euo pipefail
@@ -42,11 +42,11 @@ readonly ARS_127_VERSION="1.27.0"
 readonly BIRD_IMAGE="bird:v2.20.1-m104"
 readonly BIRD_VERSION="BIRD version 2.20.1"
 readonly BIRD_TARGET_VERSION="2.16"
-readonly GOBGP_IMAGE="gobgp:v4.12.0-m104"
-readonly GOBGP_VERSION="gobgp version 4.12.0"
-readonly GOBGPD_VERSION="gobgpd version 4.12.0"
-readonly GOBGP_BINARY_SHA256="5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c"
-readonly GOBGPD_BINARY_SHA256="cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898"
+readonly GOBGP_IMAGE="gobgp:v4.13.0-m104"
+readonly GOBGP_VERSION="gobgp version 4.13.0"
+readonly GOBGPD_VERSION="gobgpd version 4.13.0"
+readonly GOBGP_BINARY_SHA256="637df98f6cfb10cc9f9a36cf031b22e706ba9ba2def0aee1808fc469fd51e30a"
+readonly GOBGPD_BINARY_SHA256="201c6ab1fabc94a2d4fa9851b1fc5f6d8b9040e597658d6ca62530bc43601765"
 
 ARS_WORK=""
 RENDER_DIR=""
@@ -470,7 +470,7 @@ start_daemons() {
         return 1
     fi
 
-    log "Starting exact GoBGP 4.12.0 members..."
+    log "Starting exact GoBGP 4.13.0 members..."
     local member
     for member in member1 member2 member3; do
         docker exec -d "$(member_container "$member")" sh -c \
