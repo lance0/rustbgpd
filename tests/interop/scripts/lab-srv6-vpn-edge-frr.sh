@@ -41,6 +41,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=tests/interop/scripts/srv6-probes.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/srv6-probes.sh"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 BIN_DIR="${BIN_DIR:-$REPO_ROOT/target/debug}"
 RUSTBGPD_BIN="${RUSTBGPD_BIN:-$BIN_DIR/rustbgpd}"
@@ -476,10 +479,7 @@ rb_route_lines() { # family table
 }
 
 rb_route_absent() { # family table dest
-  local out line
-  out=$(rb_route_lines "$1" "$2") || return 1
-  line=$(printf '%s\n' "$out" | awk -v d="$3" '$1 == d')
-  [ -z "$(printf '%s\n' "$line" | tr -d '[:space:]')" ]
+  route_listing_absent "$3" rb_route_lines "$1" "$2"
 }
 
 rb_route_present() { # family table dest
@@ -538,11 +538,11 @@ assert_rb_imported_routes_absent() { # tag
   rb_imported_routes_absent || fail "$tag: imported VRF encap routes remain"
 }
 
-rb_sid_route() { timeout 10 docker exec "$RB" ip -6 route show "$1/128" 2>/dev/null || true; }
+rb_sid_route() { timeout 10 docker exec "$RB" ip -6 route show "$1/128" 2>/dev/null; }
 
 rb_sid_route_ok() {
   local sid=$1 action=$2 table=$3 out normalized line
-  out=$(rb_sid_route "$sid")
+  out=$(rb_sid_route "$sid") || return 1
   [ "$(printf '%s\n' "$out" | grep -c '[^[:space:]]')" -eq 1 ] || return 1
   normalized=$(printf '%s\n' "$out" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
   printf '%s\n' "$normalized" | grep -qxE \
@@ -551,8 +551,8 @@ rb_sid_route_ok() {
 
 rb_sid_route_absent() {
   local out
-  out=$(rb_sid_route "$1")
-  [ -z "$(printf '%s\n' "$out" | tr -d '[:space:]')" ]
+  out=$(rb_sid_route "$1") || return 1
+  [[ -z $out ]]
 }
 
 assert_rb_sid_routes() {
@@ -701,10 +701,7 @@ frr_route_ok() { # family table dest sid
 }
 
 frr_route_absent() { # family table dest
-  local out line
-  out=$(frr_route_lines "$1" "$2") || return 0
-  line=$(printf '%s\n' "$out" | awk -v d="$3" '$1 == d')
-  [ -z "$(printf '%s\n' "$line" | tr -d '[:space:]')" ]
+  route_listing_absent "$3" frr_route_lines "$1" "$2"
 }
 
 baseline_frr_routes_present() {
@@ -828,19 +825,19 @@ ping_added() {
 }
 
 ping_added_fails() {
-  ! ping_ok red v4 10.20.20.1 10.10.30.1 &&
-  ! ping_ok red v6 fd10:20::1 fd10:30::1 &&
-  ! ping_ok blue v4 10.20.20.2 10.10.31.1 &&
-  ! ping_ok blue v6 fd10:20::2 fd10:31::1 &&
-  ! ping_rb_ok red v4 10.10.30.1 10.20.20.1 &&
-  ! ping_rb_ok red v6 fd10:30::1 fd10:20::1 &&
-  ! ping_rb_ok blue v4 10.10.31.1 10.20.20.2 &&
-  ! ping_rb_ok blue v6 fd10:31::1 fd10:20::2
+  ping_unanswered "$FRR" red-host v4 10.20.20.1 10.10.30.1 &&
+  ping_unanswered "$FRR" red-host v6 fd10:20::1 fd10:30::1 &&
+  ping_unanswered "$FRR" blue-host v4 10.20.20.2 10.10.31.1 &&
+  ping_unanswered "$FRR" blue-host v6 fd10:20::2 fd10:31::1 &&
+  ping_unanswered "$RB" red-host v4 10.10.30.1 10.20.20.1 &&
+  ping_unanswered "$RB" red-host v6 fd10:30::1 fd10:20::1 &&
+  ping_unanswered "$RB" blue-host v4 10.10.31.1 10.20.20.2 &&
+  ping_unanswered "$RB" blue-host v6 fd10:31::1 fd10:20::2
 }
 
 ping_baseline_fails() {
-  ! ping_ok red v4 10.20.20.1 10.10.10.1 &&
-  ! ping_ok blue v6 fd10:20::2 fd10:10::2
+  ping_unanswered "$FRR" red-host v4 10.20.20.1 10.10.10.1 &&
+  ping_unanswered "$FRR" blue-host v6 fd10:20::2 fd10:10::2
 }
 
 start_loss_ping() { # name family namespace src dst
@@ -1069,12 +1066,12 @@ daemon_pid() { cat "$ARTIFACT_DIR/rustbgpd.pid" 2>/dev/null || true; }
 
 signal_daemon() { # SIGNAL
   local sig=$1 pid
-  pid=$(rb cat /artifacts/rustbgpd.pid 2>/dev/null || true)
+  pid=$(rb cat /artifacts/rustbgpd.pid) || fail "cannot read rustbgpd pid"
   [ -n "$pid" ] || fail "no rustbgpd pid file"
-  rb sh -ec "kill -$sig $pid 2>/dev/null || true"
+  rb sh -ec "kill -$sig $pid" || fail "cannot signal rustbgpd pid $pid"
   local i=0
   while [ "$i" -lt 300 ]; do
-    if ! rb sh -ec "kill -0 $pid 2>/dev/null"; then
+    if process_gone "$RB" "$pid"; then
       return 0
     fi
     sleep 0.1
@@ -2442,8 +2439,8 @@ main() {
   assert_local_absent withdraw "$RD_RED" "$EXTRA_RED_V6"
   assert_local_absent withdraw "$RD_BLUE" "$EXTRA_BLUE_V4"
   assert_local_absent withdraw "$RD_BLUE" "$EXTRA_BLUE_V6"
-  ! ping_ok red v4 10.20.20.1 10.10.30.1 || fail "withdrawn red IPv4 prefix still pings"
-  ! ping_ok blue v6 fd10:20::2 fd10:31::1 || fail "withdrawn blue IPv6 prefix still pings"
+  ping_unanswered "$FRR" red-host v4 10.20.20.1 10.10.30.1 || fail "expected an unanswered red IPv4 prefix ping"
+  ping_unanswered "$FRR" blue-host v6 fd10:20::2 fd10:31::1 || fail "expected an unanswered blue IPv6 prefix ping"
   restore_start=$(now_ms)
   rb sh -ec '
     ip addr add 10.10.30.254/24 dev pe-r
@@ -2699,9 +2696,6 @@ main() {
   assert_status full 2 2 2 0 0
   assert_rb_sid_routes full
   assert_rb_imported_routes full encap
-  if rb_imported_routes_present encap.red; then
-    fail "full encapsulation still has encap.red imported routes"
-  fi
   wait_for 15 "pings both ways with full encapsulation" ping_baseline
   start_capture full-baseline
   wait_for 15 "pings both ways during full encapsulation capture" ping_baseline
@@ -2712,4 +2706,6 @@ main() {
   print_summary
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

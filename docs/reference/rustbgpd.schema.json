@@ -4141,7 +4141,7 @@
       "type": "object",
       "properties": {
         "block_len": {
-          "description": "Locator block length in bits; defaults to the 32-bit layout.",
+          "description": "Block length in bits. Defaults to 32, or prefix length minus 16 for `usid`.",
           "type": [
             "integer",
             "null"
@@ -4160,7 +4160,7 @@
           "type": "string"
         },
         "usid": {
-          "description": "Reserved for compressed SIDs. Must be false.",
+          "description": "Use a 16-bit node after a 32- or 48-bit block. The terminal SID is a plain DT endpoint.",
           "type": "boolean",
           "default": false
         }

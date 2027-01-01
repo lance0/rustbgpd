@@ -218,7 +218,7 @@ fn bare_and_incomplete_vrfs_are_refused() {
 }
 
 #[test]
-fn import_and_full_encapsulation_are_supported_but_usid_is_refused() {
+fn import_and_full_encapsulation_are_supported() {
     let vrf = supported_vrf_toml(
         "red",
         "vrf-red",
@@ -231,11 +231,78 @@ fn import_and_full_encapsulation_are_supported_but_usid_is_refused() {
 
     parse(&full).expect("full encapsulation with RT import");
     let usid = supported_srv6_config(&vrf).replace("usid = false", "usid = true");
-    let error = parse(&usid).unwrap_err().to_string();
-    assert!(error.contains("srv6_locators[loc1].usid"), "{error}");
-    assert!(error.contains("uSID"), "{error}");
+    parse(&usid).expect("uSID locator with RT import");
 }
 
+#[test]
+fn usid_profiles_keep_a_nonzero_node_and_pin_active_bindings() {
+    let vrf = vrf_row("red", "vrf-red", 10, "65001:10", "65001:10", "loc1", "dt46");
+    let base = supported_srv6_config(&vrf).replace("block_len = 32\nusid = false", "usid = true");
+    for (prefix, block, sid) in [
+        ("fd00:1:2::/48", 32, "fd00:1:2:a::"),
+        ("fd00:1:2:3::/64", 48, "fd00:1:2:3:a::"),
+    ] {
+        let implicit = base.replace("fd00:1:1::/48", prefix);
+        let explicit =
+            implicit.replace("usid = true", &format!("usid = true\nblock_len = {block}"));
+        let config = parse(&implicit).unwrap();
+        let plan = config.resolve_srv6().unwrap();
+        assert_eq!(plan, parse(&explicit).unwrap().resolve_srv6().unwrap());
+        assert_eq!(
+            (plan.locators[0].block_len, plan.locators[0].node_len),
+            (block, 16)
+        );
+        assert_eq!(plan.vrfs[0].sids.dt46, Some(sid.parse().unwrap()));
+        let wrong = implicit.replace(
+            "usid = true",
+            &format!("usid = true\nblock_len = {}", 80 - block),
+        );
+        assert!(
+            parse(&wrong)
+                .unwrap_err()
+                .to_string()
+                .contains(".block_len")
+        );
+        let classic = parse(&implicit.replace("usid = true", "usid = false")).unwrap();
+        assert_eq!(classic.resolve_srv6().unwrap().locators[0].block_len, 32);
+        let mut next = config;
+        assert!(
+            pin_srv6_runtime_fields(&mut next, &classic)
+                .srv6_locators
+                .is_restart_required()
+        );
+        assert_eq!(next.srv6_locators, classic.srv6_locators);
+    }
+    for prefix in [
+        "fd00:1::/48",
+        "fd00:1:2::/64",
+        "fd00:1:2::/47",
+        "fd00:1:2::/49",
+        "fd00:1:2:3::/63",
+        "fd00:1:2:3::/65",
+    ] {
+        let error = parse(&base.replace("fd00:1:1::/48", prefix))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("srv6_locators[loc1].prefix"), "{error}");
+    }
+    let per_family = base.replace("dt46", "per_family");
+    let blue = vrf_row(
+        "blue", "vrf-blue", 11, "65001:11", "65001:11", "loc1", "dt46",
+    );
+    assert!(
+        parse(&format!("{per_family}\n{blue}"))
+            .unwrap_err()
+            .to_string()
+            .contains("function 11")
+    );
+    assert!(
+        parse(&per_family.replace("table_id = 10", "table_id = 65535"))
+            .unwrap_err()
+            .to_string()
+            .contains("65536")
+    );
+}
 #[test]
 fn duplicate_rd_locator_prefix_and_sids_are_refused() {
     let red = supported_vrf_toml("red", "vrf-red", 4200, "");
@@ -1373,7 +1440,7 @@ fn srv6_global_and_locator_refusals_name_the_field() {
         (
             "[[srv6_locators]]\nname = \"loc1\"\nprefix = \"fd00:1:1::/48\"\nblock_len = 16\nusid = true\n",
             "srv6_locators[loc1].block_len",
-            "NEXT-CSID requires block_len 32 or 48",
+            "requires block_len 32 for /48",
         ),
     ] {
         assert_resolve_error(

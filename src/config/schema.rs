@@ -4190,11 +4190,11 @@ pub struct Srv6LocatorConfig {
     pub name: String,
     /// IPv6 locator prefix (`address/len`).
     pub prefix: String,
-    /// Locator block length in bits; defaults to the 32-bit layout.
+    /// Block length in bits. Defaults to 32, or prefix length minus 16 for `usid`.
     #[serde(default)]
     #[schemars(range(min = 1, max = 112))]
     pub block_len: Option<u8>,
-    /// Reserved for compressed SIDs. Must be false.
+    /// Use a 16-bit node after a 32- or 48-bit block. The terminal SID is a plain DT endpoint.
     #[serde(default)]
     pub usid: bool,
 }

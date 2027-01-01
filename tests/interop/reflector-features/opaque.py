@@ -86,6 +86,15 @@ def run(rng):
                   unknown=[[rng.choice([0xC0, 0xE0]), 40, _srv6_attribute(rng, tag).hex()]])
         marks[family] = len(routes)
         routes.append((family, key, a))
+    # FRR uSID DT6, DT4 and DT46. Check the exact value bytes and label,
+    # not the local endpoint behavior used by a receiving PE.
+    for code in (62, 63, 64):
+        family = "vpn6" if code == 62 else "vpn"
+        prefix = "2001:db8:62::/64" if code == 62 else f"192.0.{code}.0/24"
+        key = f"65000:{200 + code}|16|{prefix}"
+        sid = bytes.fromhex(f"0500220001001e00fd0000020002000000000000000000000000{code:02x}00010006201010001030")
+        nh = "2001:db8:66::1" if code == 62 else ip(21)
+        routes.append((family, key, attrs(nh=nh, ext=[RT], unknown=[[0xC0, 40, sid.hex()]])))
     v4_attrs = attrs(origin=rng.randrange(3), nh=ip(rng.randrange(20, 40)),
                      unknown=[[0x80, 29, _ls_attribute(rng, tag).hex()]])
     marks['v4'] = len(routes)

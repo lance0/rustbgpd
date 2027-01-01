@@ -108,6 +108,44 @@ sid_behavior = "per_family"
 immediately after the locator. Its value is the table ID for DT46 or
 DT4 and the table ID plus one for DT6. Leave room for both when planning
 tables. Reordering VRFs does not change their SIDs.
+## Use a uSID domain
+
+The last SID is a plain End.DT4, End.DT6 or End.DT46 endpoint. A tunnel
+with one service SID gets no shorter. For a packed path, configure the
+transit router yourself with `End flavors next-csid`, the domain block
+length and a 16-bit node. rustbgpd neither installs that action nor packs
+paths. An ordinary ingress still sends one service SID.
+
+Set `usid = true` on the locator. Use a `/48` for a 32-bit block or a
+`/64` for a 48-bit block. The last 16 bits of the prefix identify the node
+and must not be zero. Omit `block_len` to infer it. For example:
+
+```toml
+[[srv6_locators]]
+name = "loc1"
+prefix = "fd00:1:2:3::/64"
+usid = true
+```
+
+Table 10 uses `fd00:1:2:3:a::/128` for DT46. Route the node prefix to the
+PE. A transit router at node 9 in this block can shift the destination
+`fd00:1:2:9:3:a::` to that service address. The PE must receive the exact
+address, including the function and trailing zeros. Changing an active
+locator requires a restart.
+
+The SIDs are announced with endpoint behaviors 18 (End.DT6), 19 (End.DT4)
+and 20 (End.DT46), not with the NEXT-CSID values 62 to 64. Imported routes
+can use either set.
+
+The [peer lab](../../tests/interop/scripts/lab-srv6-usid-frr.sh) tested a
+32-bit block against FRR 10.7.1 with classic and `behavior usid` locators,
+and a 48-bit block between two rustbgpd PEs. Both layouts passed IPv4 and
+IPv6 traffic in reduced and full modes. FRR used one SID per VRF for the
+traffic tests. Its per-family SIDs were checked for advertisement and
+import only. The [packed-path lab](../../tests/interop/scripts/lab-srv6-packed.sh)
+tested both block sizes with a Linux transit router.
+
+
 ## Check readiness and recovery
 
 ```sh
@@ -197,7 +235,6 @@ The daemon does not move BGP sessions into the VRF.
   SID can lose packets until it processes the withdrawal.
 
 For settings that wait for a restart, see the [reload matrix](../reference/reload-matrix.md#srv6-vpn-edge).
-Compressed locators and BGP sessions inside a VRF are not supported.
 
 ## Send traffic to the remote PE
 
