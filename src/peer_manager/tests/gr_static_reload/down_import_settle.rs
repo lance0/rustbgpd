@@ -2,7 +2,10 @@ use super::*;
 use crate::config::plan_reload_peer_actions;
 use crate::peer_manager::generation::ReloadGenerationOutcome;
 
-async fn reload(mgr: &mut PeerManager, path: &std::path::Path) -> ReloadGenerationOutcome {
+pub(super) async fn reload(
+    mgr: &mut PeerManager,
+    path: &std::path::Path,
+) -> ReloadGenerationOutcome {
     let prior = &mgr.current_config;
     let mut candidate = Config::load_with_diagnostics_and_staged_datasets(
         path.to_str().unwrap(),

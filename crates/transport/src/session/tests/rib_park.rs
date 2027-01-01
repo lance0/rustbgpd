@@ -1931,6 +1931,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
+            only_if_owed: false,
             ticket: crate::CommandTicket::default(),
             reply,
         })
@@ -1952,6 +1953,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
+            only_if_owed: false,
             ticket: crate::CommandTicket::default(),
             reply,
         })

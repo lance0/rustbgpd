@@ -3447,7 +3447,11 @@ impl PeerManager {
                 // pending flags are that carried intent, not convergence debt.
                 !captured.known_down
                     && self.peers.get(&peer_key).is_some_and(|managed| {
-                        managed.pending_refresh || managed.pending_export_apply
+                        // Nor is an earlier refresh this peer can't be asked
+                        // for: it is not this walk's work.
+                        let inherited =
+                            captured.work.import.unchanged && captured.work.import.pending;
+                        managed.pending_refresh && !inherited || managed.pending_export_apply
                     })
             });
         if convergence_debt {
@@ -4690,10 +4694,13 @@ impl PeerManager {
                             let refreshed = established
                                 && {
                                     let refreshed = self
-                                        .soft_reset_in_reporting_delivery(
-                                            peer_key.clone(),
-                                            Vec::new(),
+                                        .send_policy_refresh(
+                                            peer_key,
                                             true,
+                                            None,
+                                            OperatorReadAdmission::Fenced {
+                                                reason: "the failed member's chains and bookkeeping can disagree until its restore settles",
+                                            },
                                         )
                                         .await;
                                     match self
@@ -5129,7 +5136,9 @@ impl PeerManager {
             .request_policy_refresh(
                 peer_key,
                 missed,
-                context.install,
+                // A peer that already owes a refresh never has it deferred
+                // (`local_export_only_policy_pair`).
+                Some(context.install),
                 &mut context.clean_state_window,
                 context.operator_reads,
                 &mut context.reset_sessions,
@@ -5155,23 +5164,45 @@ impl PeerManager {
     /// A missed state read is not evidence that its accepted routes are gone.
     /// It does show a slow session, so that request gets the retry from the
     /// operation's shared allowance that a missed strict state check gets.
+    ///
+    /// `changed` is the install of a changed import chain that the refresh is
+    /// for. None: an earlier change left it owed. If the peer can't be asked for
+    /// it, it then stays owed and is only reported: a failure would refuse or
+    /// undo every later change, also to other neighbors, and a restore would
+    /// reset a session it didn't touch.
     async fn request_policy_refresh(
         &mut self,
         peer: &PeerKey,
         missed: bool,
-        install: rustbgpd_transport::ImportPolicyInstall,
+        changed: Option<rustbgpd_transport::ImportPolicyInstall>,
         window: &mut CleanStateQueryWindow,
         operator_reads: OperatorReadAdmission,
         reset_sessions: &mut Vec<PeerKey>,
     ) -> Result<(), super::lifecycle::SoftResetFailure> {
         let refreshed = if missed {
             let deadline = tokio::time::Instant::now() + super::PEER_LIFECYCLE_COMMAND_TIMEOUT;
-            self.send_policy_refresh_with_retry(peer, Some(deadline), window, operator_reads)
+            self.send_policy_refresh_with_retry(peer, true, Some(deadline), window, operator_reads)
                 .await
         } else {
-            self.send_policy_refresh(peer, None, operator_reads).await
+            self.send_policy_refresh(peer, true, None, operator_reads)
+                .await
         };
-        if install == rustbgpd_transport::ImportPolicyInstall::Restore {
+        if changed.is_none()
+            && let Err(failure) = &refreshed
+            && failure.session == super::lifecycle::SoftResetSession::Unsupported
+        {
+            warn!(
+                %peer,
+                error = %failure.error,
+                "routes from before an earlier import policy change may still be accepted under \
+                 the old policy; reset the session to apply the installed policy to them"
+            );
+            if let Some(managed) = self.peers.get_mut(peer) {
+                managed.pending_refresh = true;
+            }
+            return Ok(());
+        }
+        if changed == Some(rustbgpd_transport::ImportPolicyInstall::Restore) {
             self.reset_unrefreshable_restore(peer, refreshed, reset_sessions)
                 .await
         } else {
@@ -6105,6 +6136,7 @@ impl PeerManager {
             let mut refreshed = self
                 .send_policy_refresh_with_retry(
                     &plan.peer_key,
+                    true,
                     None,
                     &mut context.clean_state_window,
                     context.operator_reads,
@@ -6147,13 +6179,16 @@ impl PeerManager {
     /// One whole-peer Route Refresh. Readiness, and the reads the owner
     /// admits, are served while the session is awaited. `deadline` is shared
     /// by every family; without it each family has its own command allowance.
+    /// `only_if_owed` is for a changed chain, whose replay the session keeps
+    /// track of for its connection ([`rustbgpd_transport::PeerCommand::SendRouteRefresh`]).
     async fn send_policy_refresh(
         &mut self,
         peer_key: &PeerKey,
+        only_if_owed: bool,
         deadline: Option<tokio::time::Instant>,
         operator_reads: OperatorReadAdmission,
     ) -> Result<(), super::lifecycle::SoftResetFailure> {
-        let target = self.soft_reset_target(peer_key)?;
+        let target = self.soft_reset_target(peer_key)?.only_if_owed(only_if_owed);
         self.await_with_readiness(target.send(Vec::new(), deadline), operator_reads)
             .await
     }
@@ -6165,12 +6200,13 @@ impl PeerManager {
     async fn send_policy_refresh_with_retry(
         &mut self,
         peer_key: &PeerKey,
+        only_if_owed: bool,
         deadline: Option<tokio::time::Instant>,
         window: &mut CleanStateQueryWindow,
         operator_reads: OperatorReadAdmission,
     ) -> Result<(), super::lifecycle::SoftResetFailure> {
         let failure = match self
-            .send_policy_refresh(peer_key, deadline, operator_reads)
+            .send_policy_refresh(peer_key, only_if_owed, deadline, operator_reads)
             .await
         {
             Ok(()) => return Ok(()),
@@ -6186,7 +6222,12 @@ impl PeerManager {
         };
         let retry_started = tokio::time::Instant::now();
         let retried = self
-            .send_policy_refresh(peer_key, Some(retry_started + remaining), operator_reads)
+            .send_policy_refresh(
+                peer_key,
+                only_if_owed,
+                Some(retry_started + remaining),
+                operator_reads,
+            )
             .await;
         window.charge_retry_since(retry_started);
         // The first round may have asked for some families before the one that
@@ -7311,7 +7352,7 @@ impl PeerManager {
         let accepted = if established {
             // This is already the retry. Never start another allowance
             // after a lost acknowledgement, even for an ending session.
-            self.send_policy_refresh(key, Some(deadline), served)
+            self.send_policy_refresh(key, true, Some(deadline), served)
                 .await
                 .is_ok()
         } else {
@@ -7595,6 +7636,7 @@ impl PeerManager {
                 && let Err(failure) = self
                     .send_policy_refresh_with_retry(
                         &dependent.peer,
+                        false,
                         None,
                         &mut refresh_window,
                         operator_reads,
@@ -8422,7 +8464,7 @@ impl PeerManager {
                 .request_policy_refresh(
                     &peer_key,
                     !is_established,
-                    install,
+                    import_changed.then_some(install),
                     window,
                     operator_reads,
                     reset_sessions.unwrap_or(&mut unreported),
@@ -8482,7 +8524,10 @@ impl PeerManager {
             } else if let Some(w) = work
                 && w.import.unchanged
             {
-                w.import.pending = false;
+                w.import.pending = self
+                    .peers
+                    .get(&peer_key)
+                    .is_some_and(|managed| managed.pending_refresh);
             }
         } else if needs_refresh {
             // The session answered down. Preserve the existing retry intent

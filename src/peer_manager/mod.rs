@@ -770,6 +770,9 @@ struct ManagedPeerState {
     /// applied to *future* UPDATEs while routes already in
     /// `AdjRibIn` — accepted under the prior policy — keep flowing
     /// until the operator reissues a `SetPolicy`.
+    ///
+    /// It does not say which connection owes the refresh. The session decides
+    /// that when it gets the request (`only_if_owed`).
     pending_refresh: bool,
     /// An export policy command this peer still owes: its session or the RIB
     /// did not confirm the peer's export policy, so the peer may still

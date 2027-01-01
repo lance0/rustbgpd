@@ -81,7 +81,7 @@ Eligible reads may run between outbound slices and inside owned work, once they 
 | Barrier, mutation | `change` | `Start`, `StartInbound`, `RevalidateImport`, `UpdateImportPolicy`, `PurgeImportRetention`, `EndRetainedThrough`, `UpdateExportPolicy`, `UpdateRuntimeConfig`, `UpdateGracefulShutdown`, `ActivateMaxPrefixMetrics`, `ClaimCollisionPromotion`, `ApplyTcpAoAddOnly`, `ApplyTcpAoSelection`, `CommitTcpAoSelection`, `ApplyTcpAoDelete` |
 | Barrier, TCP-AO check | `change` | `PreflightTcpAoAddOnly`, `PreflightTcpAoSelection`, `ObserveTcpAoSelection`, `PreflightTcpAoDelete` |
 
-`refresh` models the frame that `SendRouteRefresh` can send. When `answer_route_refresh` can replay retained input instead, it queues that work without sending the frame. The command still has the same place in the queue.
+`refresh` models the frame that `SendRouteRefresh` can send. When `answer_route_refresh` can replay retained input instead, it queues that work without sending the frame. With `only_if_owed`, `answer_refresh_command` also sends none for a family that this connection does not owe a replay. The command still has the same place in the queue.
 
 The callers of `UpdateImportPolicy`, `UpdateExportPolicy`, `UpdateRuntimeConfig` and `UpdateGracefulShutdown` also withdraw the command when their deadline passes first. It then changes no policy or setting, but keeps its place in the queue, which is all the model tracks for these mutations.
 

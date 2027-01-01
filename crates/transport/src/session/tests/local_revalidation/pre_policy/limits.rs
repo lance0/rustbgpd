@@ -5794,6 +5794,7 @@ impl Fixture {
             afi: V4.0,
             safi: V4.1,
             replay_retained: false,
+            only_if_owed: false,
             ticket: crate::CommandTicket::default(),
             reply,
         };

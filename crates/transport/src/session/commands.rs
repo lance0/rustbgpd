@@ -553,7 +553,29 @@ impl PeerSession {
         self.hard_reset_teardown = false;
     }
 
-    /// Run a `SendRouteRefresh` command. Synchronous and independent of
+    /// Run a `SendRouteRefresh` command, see
+    /// [`Self::answer_route_refresh`]. `only_if_owed` comes first: a connection
+    /// that started under the installed import chain owes nothing, also if it
+    /// could not be asked.
+    pub(super) fn answer_refresh_command(
+        &mut self,
+        afi: Afi,
+        safi: Safi,
+        replay_retained: bool,
+        only_if_owed: bool,
+    ) -> Result<RefreshAnswer, PeerCommandError> {
+        if only_if_owed
+            && self.fsm.state() == SessionState::Established
+            && !self
+                .gr_retained_connection
+                .import_replay_owed(|family| family == (afi, safi))
+        {
+            return Ok(RefreshAnswer::NothingToSend);
+        }
+        self.answer_route_refresh(afi, safi, replay_retained)
+    }
+
+    /// Ask for one family again. Synchronous and independent of
     /// outbound state: the request goes on the writer's priority channel and
     /// changes nothing an outbound encode or replay reads, so owned work
     /// answers it inline when it reaches the head of the held commands.
@@ -2463,10 +2485,11 @@ impl PeerSession {
                 afi,
                 safi,
                 replay_retained,
+                only_if_owed,
                 reply,
                 ..
             } => {
-                let answer = self.answer_route_refresh(afi, safi, replay_retained);
+                let answer = self.answer_refresh_command(afi, safi, replay_retained, only_if_owed);
                 let _ = reply.send(answer.map(|_| ()));
                 ControlFlow::Continue(())
             }

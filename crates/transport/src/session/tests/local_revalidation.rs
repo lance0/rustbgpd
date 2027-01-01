@@ -780,6 +780,7 @@ async fn parked_validation_keeps_refresh_delivery(complete: bool) {
                     afi: family.0,
                     safi: family.1,
                     replay_retained: false,
+                    only_if_owed: false,
                     ticket: crate::CommandTicket::default(),
                     reply,
                 })
@@ -1568,6 +1569,7 @@ async fn prepend_both_added_once_across_revalidation_reload_soft_reset_and_views
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: true,
+            only_if_owed: false,
             ticket: crate::CommandTicket::default(),
             reply: rr_tx,
         })

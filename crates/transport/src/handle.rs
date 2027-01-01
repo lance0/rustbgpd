@@ -956,6 +956,10 @@ pub enum PeerCommand {
         /// `retain_pre_policy` keeps through it again instead, if that covers
         /// the family. False asks the peer in any case.
         replay_retained: bool,
+        /// The import policy changed: do nothing for a family that this
+        /// connection doesn't owe a replay. It started under the installed
+        /// chain, or has replayed the family since.
+        only_if_owed: bool,
         /// Withdrawn by a caller whose wait ended: the command is then a
         /// no-op.
         ticket: CommandTicket,
@@ -4187,6 +4191,7 @@ impl PeerHandle {
                 afi,
                 safi,
                 replay_retained: false,
+                only_if_owed: false,
                 ticket: CommandTicket::default(),
                 reply: reply_tx,
             })
@@ -4253,12 +4258,14 @@ impl PeerHandle {
         safi: Safi,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        Self::send_route_refresh_with(self.commands.clone(), afi, safi, false, deadline).await
+        Self::send_route_refresh_with(self.commands.clone(), afi, safi, false, false, deadline)
+            .await
     }
 
     /// Driver-side variant of [`Self::send_route_refresh_timeout`] that takes
     /// an owned command sender, so several sessions' requests can run at once.
-    /// `replay_retained` is that field of [`PeerCommand::SendRouteRefresh`].
+    /// `replay_retained` and `only_if_owed` are those fields of
+    /// [`PeerCommand::SendRouteRefresh`].
     ///
     /// # Errors
     ///
@@ -4268,6 +4275,7 @@ impl PeerHandle {
         afi: Afi,
         safi: Safi,
         replay_retained: bool,
+        only_if_owed: bool,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
         Self::send_ticketed_command_until(
@@ -4276,6 +4284,7 @@ impl PeerHandle {
                 afi,
                 safi,
                 replay_retained,
+                only_if_owed,
                 ticket,
                 reply,
             },
@@ -6422,12 +6431,14 @@ mod tests {
                     Afi::Ipv4,
                     Safi::Unicast,
                     false,
+                    false,
                     deadline,
                 ),
                 PeerHandle::send_route_refresh_with(
                     wedged_tx,
                     Afi::Ipv4,
                     Safi::Unicast,
+                    false,
                     false,
                     deadline,
                 ),

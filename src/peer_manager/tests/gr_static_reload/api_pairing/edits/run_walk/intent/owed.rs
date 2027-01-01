@@ -120,8 +120,9 @@ async fn a_reconnect_during_an_undone_static_delete_leaves_saved_work_alone() {
     }
 }
 
-/// The restored refresh and export work is delivered by the next generation
-/// reload, and an all-peers drain change leaves it alone.
+/// The restored refresh and export work is settled by the next generation
+/// reload, and an all-peers drain change leaves it alone. The new session
+/// started under the installed policy, so the client is asked for nothing.
 #[tokio::test(start_paused = true)]
 async fn clearing_a_drain_keeps_the_members_policy_retries() {
     for (refresh, export) in [(true, false), (false, true), (true, true)] {
@@ -151,11 +152,8 @@ async fn clearing_a_drain_keeps_the_members_policy_retries() {
         );
         walk.settle().await.unwrap();
         assert_eq!(live(&walk).await, Some((false, false, false)));
-        // The client answers a refresh with BoRR, its UPDATE and EoRR.
-        assert_eq!(
-            traffic.sent.load(Ordering::SeqCst) - before,
-            if refresh { 3 } else { 0 }
-        );
+        // It would answer a refresh with BoRR, its UPDATE and EoRR.
+        assert_eq!(traffic.sent.load(Ordering::SeqCst), before);
         walk.daemon.rib_task.abort();
     }
 }

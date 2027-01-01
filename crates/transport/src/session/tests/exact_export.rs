@@ -948,6 +948,7 @@ async fn timed_out_send_route_refresh_does_not_apply_later() {
         Afi::Ipv4,
         Safi::Unicast,
         false,
+        false,
         deadline,
     ));
     tokio::time::advance(deadline + Duration::from_millis(1)).await;

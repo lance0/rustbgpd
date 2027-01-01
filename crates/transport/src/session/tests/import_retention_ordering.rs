@@ -735,6 +735,38 @@ async fn a_new_established_epoch_clears_an_unbound_claim() {
         !session.gr_retained_connection.import_retention_claim(),
         "a new Established epoch clears the claim of the connection it replaced"
     );
+
+    // It owes no replay under its own chain, so nobody has to ask for one.
+    Arc::make_mut(session.negotiated.as_mut().unwrap()).peer_route_refresh = false;
+    for (armed, only_if_owed, settled) in [
+        (false, true, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        if armed {
+            session
+                .gr_retained_connection
+                .arm_import_replay_debt(vec![(Afi::Ipv4, Safi::Unicast)]);
+        }
+        let (reply, answer) = oneshot::channel();
+        let _ = session
+            .handle_command(PeerCommand::SendRouteRefresh {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                replay_retained: true,
+                only_if_owed,
+                ticket: crate::CommandTicket::default(),
+                reply,
+            })
+            .await;
+        match answer.await.unwrap() {
+            Ok(()) => assert!(settled, "{armed} {only_if_owed}"),
+            Err(error) => assert!(
+                !settled && matches!(error, crate::PeerCommandError::RouteRefreshUnsupported),
+                "{armed} {only_if_owed}: {error}"
+            ),
+        }
+    }
 }
 
 /// The RIB manager's outbound-registration failback asks the session to

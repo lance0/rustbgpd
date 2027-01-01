@@ -54,6 +54,7 @@ impl Fixture {
                 afi,
                 safi,
                 replay_retained: true,
+                only_if_owed: false,
                 ticket: crate::CommandTicket::default(),
                 reply,
             })
@@ -722,4 +723,41 @@ async fn the_gauge_follows_the_setting() {
     f.session.begin_retention_turn();
     assert_eq!(store(&f).held(V4.0), 2 * REPLAY_CHUNK);
     is(&mut f.session, None);
+}
+
+/// Losing the first family's coverage before the refresh command arrives
+/// leaves the other family fully replayable and the connection established.
+#[tokio::test]
+async fn unasked_family_overflow_does_not_discard_the_other_family() {
+    let mut f = table(2, |config| {
+        config.max_prefix_action = MaxPrefixAction::Warning;
+        config.max_prefixes_received_ipv4 = Some(u32::try_from(2 * REPLAY_CHUNK).unwrap());
+    })
+    .await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![V4, V6];
+    negotiated.peer_route_refresh = false;
+    install_test_negotiated_session(&mut f.session, negotiated);
+    assert!(f.session.import_replay_available());
+    let v6 = Prefix::V6(v6_prefix(1));
+    f.session
+        .process_update(ipv6_announce(v6_prefix(1), 0))
+        .await;
+    assert_eq!(f.rib_routes().0, vec![v6]);
+    f.install(deny(&[v6])).await.unwrap();
+    let _ = f.session.gr_retained_connection.commit_import_claim();
+    f.announce(VALID).await;
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Overflowed);
+    assert!(!f.session.import_data_replay_available());
+    assert!(!f.session.import_replay_awaits_end_of_rib());
+    assert!(!f.rib_routes().1.contains(&v6));
+    assert!(matches!(
+        f.replay(V4).await,
+        Err(PeerCommandError::RouteRefreshUnsupported)
+    ));
+    f.replay(V6).await.unwrap();
+    f.drain().await;
+    assert!(f.rib_routes().1.contains(&v6));
 }

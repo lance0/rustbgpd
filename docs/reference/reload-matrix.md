@@ -153,9 +153,11 @@ A changed import chain withdraws those routes only when the enclosing operation
 commits: after the whole reload or peer-group edit succeeds, or after a config
 transaction persists the candidate. Installing the chain on one member does
 not withdraw its routes. A disconnected neighbor cannot answer Route Refresh;
-it can advertise the routes again after reconnecting. An unchanged chain
-leaves the routes in place. Rollback preserves routes that predate the
-change if the peer stayed down throughout the edit.
+it can advertise the routes again after reconnecting. All of these go through
+the new chain. A later reload that changes neither this chain nor its data
+therefore asks for none of them, and a neighbor without Route Refresh does not
+hold it up. An unchanged chain leaves the routes in place. Rollback preserves
+routes that predate the change if the peer stayed down throughout the edit.
 
 Static-neighbor edits whose **every** changed field is hot-applied
 (`description`, `admin_down`, `admin_down_reason`, `max_prefixes`, `max_prefixes_ipv4_unicast`,
@@ -1130,14 +1132,19 @@ These also retarget a left-behind peer:
   sequential route ([SIGHUP reload routes](#sighup-reload-routes)). The
   generation resolves each live peer against the candidate and reapplies
   each one whose installed chains differ or are unknown, or that still owes
-  a refresh. A
-  dynamic peer whose chains still cannot be resolved keeps its prior chains.
-  The generation requires every reapplied peer to converge cleanly, so while
-  a left-behind peer still does not answer, it rejects the operator's
-  unrelated edit and restores the prior generation.
-  For a dataset change that goes [in place](#policy), the daemon first retries an owed import refresh
-  under the installed policy on each affected peer. An Established peer
-  must support Route Refresh. For a down peer, the daemon must confirm
+  a refresh. A dynamic peer whose chains still cannot be resolved keeps
+  its prior chains. If the session does not answer the daemon's request,
+  the daemon rejects the edit and restores the prior generation. If the
+  peer lacks Route Refresh and rustbgpd cannot replay the routes locally,
+  a refresh owed by this connection stays pending. Reloads that change
+  neither its import policy nor the data it uses log a warning naming the
+  peer and continue. Reset its session to apply the installed policy to
+  all its routes.
+  For a dataset change that goes [in place](#policy), the daemon first
+  retries an owed import refresh under the installed policy on each affected
+  peer. An Established peer whose import policy uses the dataset must
+  support Route Refresh unless `retain_pre_policy` has kept enough input
+  to replay every affected family. For a down peer, the daemon must confirm
   that the session has ended and the RIB holds no routes for it. Retry
   after any GR or LLGR retention expires. If the daemon cannot confirm
   either outcome, or an affected export policy is still pending, it rejects

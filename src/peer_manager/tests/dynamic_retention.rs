@@ -3716,3 +3716,40 @@ async fn range_edit_with_absent_installed_and_next_import_keeps_supplier() {
 }
 
 mod established_takeover;
+
+/// A member that returns gets a new session, which starts under the installed
+/// policy. A refresh its last session still owed is not owed by this one, so
+/// a member without Route Refresh does not block a change to another neighbor.
+#[tokio::test]
+async fn a_refresh_owed_by_a_members_last_session_does_not_block_others() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let other = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77));
+    let (installed, _) = install_import_recording_peer(&mut mgr, other, true, None);
+    let mut client = accept(&mut mgr).await;
+    establish_from(&mut mgr, &mut client, 65002).await;
+    let member = mgr.peers.get_mut(&key(MEMBER)).unwrap();
+    member.pending_refresh = true;
+    drop_until_idle(&mut mgr, client).await;
+
+    let mut client = accept(&mut mgr).await;
+    establish_from(&mut mgr, &mut client, 65002).await;
+    let member = &mgr.peers[&key(MEMBER)];
+    assert!(member.pending_refresh);
+    let targets = [(MEMBER, None), (other, Some(deny_policy_chain()))]
+        .map(|(address, import)| {
+            let peer = &mgr.peers[&key(address)];
+            rustbgpd_api::peer_types::ResolvedPeerPolicy {
+                address,
+                interface: None,
+                import_policy: import.or_else(|| peer.import_policy.clone()),
+                export_policy: peer.export_policy.clone(),
+            }
+        })
+        .to_vec();
+    mgr.apply_resolved_policy_snapshot_classified(targets, true)
+        .await
+        .unwrap();
+    assert!(!mgr.peers[&key(MEMBER)].pending_refresh);
+    assert_eq!(installed.lock().unwrap().len(), 1);
+    rib_task.abort();
+}
