@@ -1,10 +1,10 @@
-reviewed: dd09c30a17b85c06
+reviewed: 423c70057952a970
 src/fib.rs resolve_in_flight cccd8b68a2a04932
 src/fib.rs FibKernelSnapshot::unsettled_keys 469d2bc96f7e6299
 src/fib.rs FibKernelSnapshot::update_key c6752e45a1d96170
 src/fib.rs FibKernelSnapshot::contains_owned ec1acaf23c8f8894
 src/fib.rs FibKernelSnapshot::delete_conflict 5ad8519972725c2a
-src/fib.rs compute_fib_diff ba07110625f9db02
+src/fib.rs compute_fib_diff 2cd5a94222ad13b7
 src/fib.rs plan_withdrawal e90b924076f58e7e
 src/fib.rs record_fib_success cefb704e240e3c05
 src/fib_runtime.rs load_owned_state 088916d37b832d85

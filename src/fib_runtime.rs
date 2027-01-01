@@ -1515,11 +1515,6 @@ where
             .iter()
             .any(|table| !table.allowed_peer_groups.is_empty())
             && seal.peer_groups != first_peer_group_version;
-        // Changes during the pass can put a replacement off to a later pass,
-        // where the limit can still suppress it.
-        if !route_churn && !peer_group_churn {
-            owned.accept_planned(&intent);
-        }
         if peer_group_churn {
             let group_tables: BTreeMap<FibTableKey, &FibTableConfig> = config
                 .tables
@@ -8647,6 +8642,73 @@ mod tests {
             assert_eq!(fib.applied, [] as [FibOp; 0]);
         }
         assert!(owned.awaits_best(&owned.routes[&key(v4(24))]));
+    }
+
+    /// There are more recovered routes than slots. The withdrawal of one
+    /// fails, so the new target of the other, which the read left out, is
+    /// refused when it is applied.
+    #[tokio::test(start_paused = true)]
+    async fn restart_best_refused_when_applied_is_no_answer() {
+        let mut config = config();
+        config.tables[0].max_routes = Some(1);
+        let mut owned = one_owned_route();
+        let other = fib_route(v4(25), ip("192.0.2.1"));
+        owned.routes.insert(other.key, other);
+        let mut fib = installed_fib(&owned);
+        fib.omit_once.insert(key(v4(24)));
+        fib.fail_apply
+            .push(FibApplyError::Other("remove refused".into()));
+        let (_sender, window) = restart_watch([true, false]);
+        restart::begin(&mut Some(window), &mut owned, &config, &metrics());
+        let changed = vec![route(v4(24), ip("192.0.2.2"))];
+        for routes in [changed, Vec::new()] {
+            let rib = rib_with_routes(routes);
+            reconcile_config_for_test(config.clone(), rib, &mut fib, &mut owned).await;
+            assert!(
+                matches!(fib.applied.last(), Some(FibOp::Remove(row)) if row.key == key(v4(25))),
+                "{:?}",
+                fib.applied
+            );
+        }
+        assert_eq!(
+            fib.kernel.routes.keys().copied().collect::<Vec<_>>(),
+            [key(v4(24))]
+        );
+    }
+
+    /// After a crash during a replacement, Linux has the old or the new row.
+    /// The same best path needs no write then, and still answers the hold.
+    #[tokio::test(start_paused = true)]
+    async fn restart_best_that_linux_already_has_is_an_answer() {
+        for (max_routes, hop) in [
+            (None, "192.0.2.1"),
+            (None, "192.0.2.2"),
+            (Some(1), "192.0.2.1"),
+            (Some(1), "192.0.2.2"),
+        ] {
+            let mut config = config();
+            config.tables[0].max_routes = max_routes;
+            let mut owned = one_owned_route();
+            let new = fib_route(v4(24), ip("192.0.2.2"));
+            owned.in_flight.insert(new.key, new);
+            let mut live = one_owned_route();
+            let row = fib_route(v4(24), ip(hop));
+            live.routes.insert(row.key, row);
+            let mut fib = installed_fib(&live);
+            let (_sender, window) = restart_watch([true, false]);
+            restart::begin(&mut Some(window), &mut owned, &config, &metrics());
+            assert!(owned.awaits_best(&owned.routes[&key(v4(24))]));
+            let rib = rib_with_routes(vec![route(v4(24), ip(hop))]);
+            reconcile_config_for_test(config.clone(), rib, &mut fib, &mut owned).await;
+            assert_eq!(fib.applied, [] as [FibOp; 0]);
+            assert!(
+                !owned.awaits_best(&owned.routes[&key(v4(24))]),
+                "{max_routes:?} {hop}"
+            );
+            let rib = rib_with_routes(Vec::new());
+            reconcile_config_for_test(config, rib, &mut fib, &mut owned).await;
+            assert!(fib.kernel.routes.is_empty(), "{max_routes:?} {hop}");
+        }
     }
 
     // One route that Linux always refuses must not take the hold away from

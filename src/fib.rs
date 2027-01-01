@@ -938,9 +938,10 @@ impl FibOwnedState {
         Some(row)
     }
 
-    /// Whether a later prefix can still fill the limited table, so that this
-    /// changed best path never reaches the kernel. Until
-    /// [`Self::accept_planned`] it is no answer to a restart hold.
+    /// Whether the route limit can still keep this changed best path out of
+    /// the kernel: another prefix fills the table, now or in a later pass, or
+    /// a failed withdrawal keeps its slot. Until the changed row is recorded
+    /// as installed, it is no answer to a restart hold.
     fn limit_undecided(&self, table: &FibTableConfig, projected: &FibRoute) -> bool {
         let key = &projected.key;
         table.max_routes.is_some()
@@ -950,15 +951,6 @@ impl FibOwnedState {
                     .routes
                     .get(key)
                     .is_some_and(|row| row.same_owned_row(projected)))
-    }
-
-    /// The limit decisions are final: what is still planned was accepted.
-    pub(crate) fn accept_planned(&mut self, intent: &FibIntent) {
-        if self.recovery.is_some() {
-            for key in intent.routes.keys() {
-                let _ = self.accept_best(key);
-            }
-        }
     }
 
     /// Whether the restart still waits for a best path for this row.
@@ -2386,8 +2378,9 @@ pub(crate) fn compute_fib_diff(
                 // route's metadata (peer / origin / path id) may have
                 // changed. Refresh owned state with a no-kernel-op
                 // metadata refresh so `ListFibRoutes` does not
-                // report stale provenance.
-                if !owned_route.same_owned_row(desired) {
+                // report stale provenance. It also answers a restart hold
+                // that stayed open while this row had two possible values.
+                if !owned_route.same_owned_row(desired) || owned_route.replay != desired.replay {
                     plan.ops.push(PendingOp::Adopt(*key));
                 }
             }

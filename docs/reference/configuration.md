@@ -7175,6 +7175,8 @@ and changed next hops immediately. Until the table first accepts a best path
 for a prefix, it waits to withdraw the old route, which `rbgp rib fib` shows
 as `installed/restart_hold`. An unchanged best path ends this wait:
 a later withdrawal takes effect even if other neighbors are still replaying.
+In a table with `max_routes`, a changed best path ends it only once the route
+is in the kernel.
 A best path that the table does not accept is no answer yet. This covers the
 allow-lists, a next hop that the table cannot use, and the route limit.
 Another neighbor may still send a route that the table accepts. After the
