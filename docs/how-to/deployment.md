@@ -404,7 +404,8 @@ and they appear where that exclusion is not configured.
 other write) because the commit-confirmed v3 journal requires a private
 daemon-owned parent directory (`uid == euid`, `mode & 0o022 == 0`), and
 it also lets config-mutating RPCs (`rbgp neighbor add`, `rbgp config
-apply --confirm-id <ID>`, gNMI `Set`) stage and atomically rename `config.toml`
+apply <FILE> --expected-runtime-snapshot-token <TOKEN> --confirm-id <ID>`,
+gNMI `Set`) stage and atomically rename `config.toml`
 out of the box without manual `chown`. The packaged skeleton
 `/etc/rustbgpd/config.toml` starts as `0640 root:rustbgpd`
 (`config|noreplace`); once the daemon persists a mutation, the atomic
@@ -422,6 +423,32 @@ links. The stop is graceful and withdraws the daemon's routes from its peers.
 Debian and Ubuntu. On RPM systems, removal
 renames an edited config to `/etc/rustbgpd/config.toml.rpmsave`; rename it back
 if you install the package again and want to keep it.
+
+#### SELinux and `firewalld` on RHEL / Rocky / Alma
+
+The `.rpm` does not ship a custom SELinux policy module. `/usr/bin/rustbgpd`
+keeps the default `bin_t` label, so systemd runs the daemon in
+`unconfined_service_t`. With SELinux enforcing under the targeted policy,
+binding TCP/179, TCP MD5, reloads, `rbgp config apply` with history, running
+`rbgp` as `rustbgpd`, and TLS files under `/etc/rustbgpd` work without AVCs.
+If you add a custom confined policy, the targeted policy already defines
+`bgp_port_t` for `tcp/179` (and `tcp/2605`), `/etc/rustbgpd` uses `etc_t`,
+and `/var/lib/rustbgpd` uses `var_lib_t`. After moving TLS or config files
+into `/etc/rustbgpd` from `/root` or a home directory (which preserves
+`admin_home_t`), relabel them:
+
+```sh
+sudo restorecon -Rv /etc/rustbgpd
+```
+
+Cloud base images may omit `firewalld`; on hosts running `firewalld`, allow
+inbound TCP/179 only from configured peer addresses (or IPv6 with
+`family="ipv6"`):
+
+```sh
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="198.51.100.2/32" port port="179" protocol="tcp" accept'
+sudo firewall-cmd --reload
+```
 
 ### Switching from a tarball install to the package
 
@@ -498,7 +525,8 @@ Native packages put the same files under
 `rustbgpd-alerts_test.yml`: the suite deliberately uses the relative
 `rule_files` entry `rustbgpd-alerts.yml`.
 
-Validate the shipped rules before loading them:
+Install `promtool` from a matching Prometheus release, then validate the
+shipped rules before loading them:
 
 ```sh
 # From an extracted release tarball:
@@ -855,6 +883,8 @@ sudo install -m 0644 examples/systemd/rustbgpd.service \
 sudo install -d -o rustbgpd -g rustbgpd -m 0755 /etc/rustbgpd
 sudo install -m 0640 examples/minimal/config.toml /etc/rustbgpd/config.toml
 sudo chgrp rustbgpd /etc/rustbgpd/config.toml   # readable by the service user
+sudo sed -i 's#^runtime_state_dir = "/tmp/rustbgpd"#runtime_state_dir = "/var/lib/rustbgpd"#' \
+  /etc/rustbgpd/config.toml
 $EDITOR /etc/rustbgpd/config.toml    # set ASN, router_id, neighbors
 sudo systemctl daemon-reload
 sudo systemctl enable --now rustbgpd
@@ -2490,8 +2520,7 @@ once on VPN, labeled and BGP-LS route listings.
 
    case "$candidate_pkg" in
      *.deb) dpkg-deb --extract "$candidate_pkg" "$candidate_root" ;;
-     *.rpm) rpm2cpio "$candidate_pkg" |
-              (cd "$candidate_root" && cpio --quiet -id --no-absolute-filenames) ;;
+     *.rpm) rpm2archive - < "$candidate_pkg" | tar -xzf - -C "$candidate_root" ;;
      *) echo "expected a .deb or .rpm" >&2; exit 2 ;;
    esac
 
@@ -2710,16 +2739,6 @@ once on VPN, labeled and BGP-LS route listings.
    Wait for every expected session to return to `Established`; `systemd`
    active alone does not prove routing convergence.
 
-   If the general FIB installer has a v1–v4 `fib-owned.json`, first start
-   v0.87.0, the last release that reads those versions, with the existing FIB
-   configuration and runtime state directory. Otherwise the new daemon
-   quarantines the receipt and treats the installed routes as foreign.
-   The v5 writer shipped in v0.29.0, but later releases could leave older
-   receipts untouched when routes stayed the same. After startup, check the
-   version in the configured `runtime_state_dir` with `jq -e '.version == 5' fib-owned.json`.
-   This works with both indented and compact JSON.
-   Resolve any write or verification error in the daemon log before continuing.
-
 ### Rollback
 
 A rollback is another compatibility migration, not merely a package command.
@@ -2816,7 +2835,7 @@ package with the command for your distribution:
 ```sh
 previous_pkg=/path/to/rustbgpd_W.X.Y_amd64.deb # or the .rpm
 sudo apt-get install -y --allow-downgrades -o Dpkg::Options::=--force-confold "$previous_pkg" # Debian / Ubuntu
-sudo dnf install -y "$previous_pkg"                       # RHEL / Rocky / Alma
+sudo dnf downgrade -y "$previous_pkg"                     # RHEL / Rocky / Alma
 ```
 
 On Debian and Ubuntu, `--force-confold` keeps a locally modified
