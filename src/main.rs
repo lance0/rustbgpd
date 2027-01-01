@@ -6192,6 +6192,18 @@ async fn run<T>(
             .with_settlement(runtime_config_settlement.clone()),
     );
 
+    // Router Advertisement discovery can start a session as soon as the peer manager runs.
+    let fib_startup = fib_runtime::prepare(
+        fib_runtime::FibRuntimeConfig {
+            tables: config.fib_tables.clone(),
+            owned_state_path: Some(config.runtime_state_dir().join("fib-owned.json")),
+            owned_state_directory: runtime_state_directory.clone(),
+            multipath_relax: config.global.multipath_relax,
+            link_bandwidth_weighted: config.global.link_bandwidth_weighted,
+        },
+        Some(local_forwarding_state.clone()),
+    );
+
     // Spawn PeerManager (keep JoinHandle for coordinated shutdown)
     // ADR-0067 step 4 — BFD/BGP coupling channels. Created here so PeerManager
     // (the desired-set owner) can take the sender + state-change receiver; the
@@ -6856,20 +6868,13 @@ async fn run<T>(
         spawn_fib_dataplane_event_bridge(fib_event_rx, fib_bgp_event_tx.clone(), metrics.clone());
     let fib_runtime_shutdown = tokio_util::sync::CancellationToken::new();
     let fib_runtime_handle = fib_runtime::spawn(
-        fib_runtime::FibRuntimeConfig {
-            tables: config.fib_tables.clone(),
-            owned_state_path: Some(config.runtime_state_dir().join("fib-owned.json")),
-            owned_state_directory: runtime_state_directory.clone(),
-            multipath_relax: config.global.multipath_relax,
-            link_bandwidth_weighted: config.global.link_bandwidth_weighted,
-        },
+        fib_startup,
         rib_tx.clone(),
         rib_query_tx.clone(),
         metrics.clone(),
         fib_status_tx,
         fib_event_tx,
         fib_runtime_shutdown.clone(),
-        Some(local_forwarding_state.clone()),
     );
     // Command sender for runtime `[[fib_tables]]` hot-swap (SIGHUP reload now;
     // gRPC CRUD later). `Some` iff the FIB reconciler actually spawned for a

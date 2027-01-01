@@ -982,7 +982,7 @@ and rolls back if apply or publication fails.
 
 The live API returns redacted text / JSON diff buckets and never exports the
 daemon's full config snapshot. Transaction apply is intentionally narrower than
-SIGHUP: v1 commits one pure runtime family at a time (`[[fib_tables]]`,
+SIGHUP. You can commit one runtime family at a time (`[[fib_tables]]`,
 `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify, or
 catalog-only policy/neighbor-set/peer-group/global-chain edits). It can also
 commit policy/neighbor-set/peer-group/global-chain edits that only move existing
@@ -992,6 +992,13 @@ back if apply or persistence fails. `[policy.explain]` and
 `[policy.reject_retention]` can go with any family except `[[fib_tables]]`, or
 alone; each neighbor uses them from its next session, so reset a neighbor to use
 them now.
+
+You can also [add static neighbors with their new group and policy](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
+Check the plan for the whole change. One confirmation covers all the
+additions. A new peer can establish and exchange routes before you confirm.
+An abort or timeout closes the session but cannot silently take back routes
+already sent. Other routers may have selected or advertised them.
+
 Because import-chain changes are re-evaluated with Route Refresh, every impacted
 Established peer must have negotiated Route Refresh, or keep all its routes
 under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), or

@@ -4,6 +4,7 @@
 
 pub(super) mod deletion;
 mod end_of_rib;
+mod priority;
 mod refresh;
 
 use std::sync::Mutex;
@@ -11,6 +12,7 @@ use std::sync::Mutex;
 use super::exportability::ReusableExactExportEncoder;
 use super::lifecycle::{test_peer_up, test_routes_received};
 use super::*;
+use crate::ingest_budget::{FleetIngest, IngestBudget};
 use crate::manager::Overtake;
 use crate::manager::parked_primaries::OVERTAKE_ROWS;
 use crate::manager::source_departure::take_departure_pages;
@@ -21,6 +23,19 @@ const OTHER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 200);
 const MEMBER_ROWS: u32 = 572;
 /// A session no source has registered: context that names it is staging.
 const STAGED: u64 = 9;
+
+pub(super) fn meter(
+    fleet: &FleetIngest,
+    epoch: &Arc<IngestBudget>,
+    update: RibUpdate,
+) -> RibUpdate {
+    let mut update = update.metered(epoch);
+    let rows = fleet.rows_needed(&update);
+    if rows != 0 {
+        assert!(fleet.admit_or_queue(&mut update, rows).is_none());
+    }
+    update
+}
 
 pub(super) fn source(index: u8) -> Ipv4Addr {
     Ipv4Addr::new(198, 51, 100, 10 + index)
@@ -137,6 +152,8 @@ fn build_fleet(
     let seen = Arc::clone(&log);
     manager.test_primary_update_hook = Some(Arc::new(move |update: &RibUpdate| {
         let label = match update {
+            // The recursive dispatch below the permit records the message.
+            RibUpdate::SessionRoutes { .. } => return,
             RibUpdate::RoutesReceived {
                 peer,
                 announced,

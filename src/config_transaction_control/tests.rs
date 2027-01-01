@@ -2067,9 +2067,9 @@ async fn fake_typed_transaction_manager_actor(
                 }
                 let mut current = current.lock().await;
                 let staged = match scope {
-                    TransactionConfigScope::Full | TransactionConfigScope::FullRestore => {
-                        *candidate
-                    }
+                    TransactionConfigScope::Full
+                    | TransactionConfigScope::NewNeighborCatalog
+                    | TransactionConfigScope::FullRestore => *candidate,
                     TransactionConfigScope::FibTablesOnly => {
                         let mut staged = current.clone();
                         staged.fib_tables.clone_from(&candidate.fib_tables);
@@ -4759,9 +4759,9 @@ families = ["ipv4_unicast"]
                 } => {
                     let mut current = current.lock().await;
                     let staged = match scope {
-                        TransactionConfigScope::Full | TransactionConfigScope::FullRestore => {
-                            *candidate
-                        }
+                        TransactionConfigScope::Full
+                        | TransactionConfigScope::NewNeighborCatalog
+                        | TransactionConfigScope::FullRestore => *candidate,
                         TransactionConfigScope::FibTablesOnly => {
                             let mut staged = current.clone();
                             staged.fib_tables.clone_from(&candidate.fib_tables);
@@ -9971,6 +9971,115 @@ remote_asn = 65003
     let peers = peers.lock().await;
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].address.to_string(), "10.0.0.3");
+}
+
+const TWO_NEW_CUSTOMERS: &str = r#"
+[peer_groups.customers]
+import_policy_chain = ["customers-in"]
+[policy.definitions.customers-in]
+default_action = "permit"
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+peer_group = "customers"
+[[neighbors]]
+address = "10.0.0.4"
+remote_asn = 65004
+peer_group = "customers"
+"#;
+
+/// The second address can already have a runtime owner when `AddPeer` runs.
+/// It must survive compensation, while the first add and its catalog go away.
+#[tokio::test]
+async fn new_neighbor_catalog_failure_restores_the_prior_snapshot_and_peers() {
+    let previous = base_toml("");
+    let candidate = base_toml(TWO_NEW_CUSTOMERS);
+    let sections = vec![
+        TRANSACTION_NEIGHBOR_ADD_SECTION.to_owned(),
+        TRANSACTION_POLICY_DEFINITIONS_SECTION.to_owned(),
+        TRANSACTION_PEER_GROUP_CATALOG_SECTION.to_owned(),
+    ];
+    for (stage, commit, expected, observation) in [
+        (
+            Ok(()),
+            None,
+            "already exists",
+            StagedBridgeObservation::Discarded,
+        ),
+        (
+            Err(ConfigPersistError::Write("write refused".into())),
+            None,
+            "write refused",
+            StagedBridgeObservation::Discarded,
+        ),
+        (
+            Ok(()),
+            Some(ConfigPersistCommitOutcome::NotPublished(
+                "rename refused".into(),
+            )),
+            "rename refused",
+            StagedBridgeObservation::Committed,
+        ),
+    ] {
+        let staged = stage.is_ok();
+        let occupied = staged && commit.is_none();
+        let snapshot = Arc::new(Mutex::new(previous.clone()));
+        let control = TypedTransactionFakeControl::default();
+        let plan = plan(
+            RuntimeConfigTransactionStatus::Committable,
+            sections.clone(),
+        );
+        let internal = spawn_typed_transaction_manager_controlled(
+            snapshot.clone(),
+            plan.clone(),
+            control.clone(),
+        );
+        let mut initial = vec![peer_config_from_toml(&previous, "10.0.0.2")];
+        if occupied {
+            initial.push(peer_config_from_toml(&candidate, "10.0.0.4"));
+        }
+        let peers = Arc::new(Mutex::new(initial));
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(fake_snapshot_peer_manager(
+            rx,
+            plan,
+            snapshot.clone(),
+            peers.clone(),
+        ));
+        let (config_tx, config_rx) = mpsc::channel(1);
+        let observed = Arc::new(Mutex::new(None));
+        let bridge = tokio::spawn(staged_transaction_bridge(
+            config_rx,
+            stage,
+            commit,
+            observed.clone(),
+        ));
+        let error = apply_config_transaction_with_internal(
+            deps(None, tx, Some(config_tx), Vec::new()),
+            plain_transaction_request(candidate.clone()),
+            internal,
+        )
+        .await
+        .unwrap_err();
+        let cause = if staged { compensated(&error) } else { &error };
+        assert!(
+            matches!(cause, ConfigTransactionApplyError::FailedPrecondition(message) if message.contains(expected)),
+            "{error:?}"
+        );
+        bridge.await.unwrap();
+        assert_eq!(*observed.lock().await, Some(observation));
+        assert_eq!(
+            control.stage_calls.load(Ordering::Relaxed),
+            usize::from(staged)
+        );
+        assert_snapshot_matches_config(&snapshot.lock().await, &previous);
+        let peers = peers.lock().await;
+        assert_eq!(peers.len(), 1 + usize::from(occupied));
+        assert_eq!(peers[0].address.to_string(), "10.0.0.2");
+        if occupied {
+            assert_eq!(peers[1].address.to_string(), "10.0.0.4");
+        }
+    }
 }
 
 #[tokio::test]

@@ -11,7 +11,8 @@
 //! when it is parked, and only if all of these hold for what is parked ahead
 //! of it at that moment:
 //!
-//! - it is unicast-only route input of at most [`OVERTAKE_ROWS`] rows;
+//! - it is unicast-only route input of at most [`OVERTAKE_ROWS`] rows
+//!   without a fleet charge or more than that many unfinished rows in its epoch;
 //! - nothing from its own session is ahead, so per-session order holds;
 //! - everything ahead is on the passable allowlist ([`classify`]): another
 //!   session's `PeerUp`, `PeerDown`, unicast End-of-RIB, a deleted neighbor's
@@ -46,9 +47,8 @@
 //! [`INSPECT_WORK_PER_SEAM`] row hashes and table lookups; a message whose
 //! rows do not fit what is left waits for the next seam. Admission is one
 //! binary search and one removal from a deque of at most [`PARK_LIMIT`]
-//! entries. Nothing is read past an admissible small unicast head, so a
-//! stream of small unicast UPDATEs pays no hashing cost. A stream of other
-//! families alone has no unicast prefixes to hash.
+//! entries. Nothing is read past an admissible priority head, and a
+//! stream of other families alone has no unicast prefixes to hash.
 
 use super::intake::{RouteInput, operation};
 use std::collections::{HashMap, VecDeque};
@@ -85,11 +85,8 @@ pub(super) const PARK_LIMIT: usize = 1024;
 /// subset of the parked rows.
 pub(super) const PARK_ROW_LIMIT: usize = 65_536;
 
-// Sessions bypass the fleet bound with exactly the messages this lane
-// passes, and the bound keeps bulk input within one seam's reach. Bypassing
-// messages add at most FLEET_BYPASS_ROWS per session outside the bound
-// (about 11,200 rows at 700 sessions), which the lane's 65,536-row reach
-// still covers together with the bound.
+// Both free places together add at most 32 rows per session outside the
+// fleet bound. The lane covers both at 700 sessions within its row limit.
 const _: () = assert!(
     OVERTAKE_ROWS == crate::ingest_budget::FLEET_BYPASS_ROWS
         && crate::ingest_budget::FLEET_INGEST_ROUTES <= INSPECT_WORK_PER_SEAM
@@ -208,6 +205,25 @@ fn classify(update: &RibUpdate, shape: RouteInput) -> Parked<'_> {
         } => Parked::Context(*peer, *session_id),
         _ => Parked::Barrier,
     }
+}
+
+/// Refresh can split a table into thousands of tiny UPDATEs. Let the ones
+/// charged to the fleet keep their FIFO position and share a distribution
+/// window instead of each opening its own pass ahead of a VPN reply.
+fn priority_peer(update: &RibUpdate, shape: RouteInput) -> Option<PeerId> {
+    let (peer, announced, withdrawn) = shape.unicast_rows(update.unmetered())?;
+    if !(1..=OVERTAKE_ROWS).contains(&(announced.len() + withdrawn.len())) {
+        return None;
+    }
+    // The two free places recycle even during a long replay. Sample the
+    // epoch when considering a candidate or checking the head. Later input
+    // does not revoke a parked candidate or change the independence proof.
+    if let RibUpdate::SessionRoutes { permit, .. } = update
+        && (permit.holds_fleet_rows() || permit.epoch_unfinished() > OVERTAKE_ROWS)
+    {
+        return None;
+    }
+    Some(peer)
 }
 
 fn prefixes<'a>(
@@ -407,17 +423,8 @@ impl Ahead {
     /// Whether `update` could pass by what is counted alone: its shape, its
     /// session and the kinds ahead. Decides whether hashing is worth it.
     fn could_pass(&self, update: &RibUpdate, shape: RouteInput) -> bool {
-        let Parked::Routes {
-            peer,
-            announced,
-            withdrawn,
-        } = classify(update, shape)
-        else {
-            return false;
-        };
         self.barriers == 0
-            && (1..=OVERTAKE_ROWS).contains(&(announced.len() + withdrawn.len()))
-            && !self.sessions.contains_key(&peer)
+            && priority_peer(update, shape).is_some_and(|peer| !self.sessions.contains_key(&peer))
     }
 
     /// Whether `update`, which [`Self::could_pass`], shares no prefix with a
@@ -727,7 +734,7 @@ impl ParkedPrimaries {
     /// That is zero unless a message that could pass arrived: a parked
     /// message is only counted, and its rows are hashed when a small UPDATE
     /// from a session with nothing parked arrives behind it. Nothing is read
-    /// while the head is itself a small UPDATE, which is not worth passing.
+    /// while the head itself qualifies for priority.
     /// `live` says whether a session is registered now; `departure` is the
     /// running one, whose table leaves `ribs` unless a restart keeps it. On
     /// small tables a refresh stops the search before we hash any routes on
@@ -802,20 +809,13 @@ impl ParkedPrimaries {
         self.ahead.parked_rows
     }
 
-    /// Give a small unicast head the same priority as the candidate, unless
-    /// it must wait for the departure. A refresh can put hundreds of small
-    /// VPN or EVPN messages ahead of it, each taking a FIFO turn of its own.
     fn small_head(
         &self,
         ribs: &HashMap<PeerId, AdjRibIn>,
         departure: Option<&SourceDeparture>,
     ) -> bool {
         self.entries.front().is_some_and(|head| {
-            head.shape
-                .unicast_rows(head.update.unmetered())
-                .is_some_and(|(_, announced, withdrawn)| {
-                    announced.len() + withdrawn.len() <= OVERTAKE_ROWS
-                })
+            priority_peer(&head.update, head.shape).is_some()
                 && departure.is_none_or(|work| work.independent(ribs, &head.update, head.shape))
         })
     }

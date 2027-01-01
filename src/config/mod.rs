@@ -4198,6 +4198,86 @@ impl NeighborChangeSummary {
 }
 
 impl ConfigDiff {
+    /// A sequential reload can replace the .rpol registry, then stop before
+    /// installing the TOML definition an existing chain still names. Check
+    /// raw references, not just changes to chains that resolved both ways.
+    pub(crate) fn existing_catalog_reference(&self, running: &Config) -> Option<String> {
+        // Diff names are sorted. Walk owners once per kind, not once per
+        // addition. Pick a stable name even when owners come from a map.
+        fn conflict<'a>(
+            kind: &str,
+            added: &[String],
+            references: impl Iterator<Item = &'a String>,
+        ) -> Option<String> {
+            if added.is_empty() {
+                return None;
+            }
+            let name = references
+                .filter(|name| added.binary_search(name).is_ok())
+                .min()?;
+            Some(format!(
+                "New {kind} {name:?} is already referenced by the running configuration. \
+                 Resolve the existing reference before adding neighbors."
+            ))
+        }
+
+        let policy = &running.policy;
+        let groups = running
+            .neighbors
+            .all()
+            .filter_map(|n| n.peer_group.as_ref())
+            .chain(
+                running
+                    .dynamic_neighbors
+                    .iter()
+                    .map(|range| &range.peer_group),
+            )
+            .chain(
+                policy
+                    .neighbor_sets
+                    .values()
+                    .flat_map(|set| &set.peer_groups),
+            )
+            .chain(
+                running
+                    .fib_tables
+                    .iter()
+                    .flat_map(|table| &table.allowed_peer_groups),
+            );
+        let definitions = policy
+            .import_chain
+            .iter()
+            .chain(&policy.export_chain)
+            .chain(running.neighbors.all().flat_map(direct_policy_names))
+            .chain(running.peer_groups.values().flat_map(|group| {
+                group
+                    .import_policy_chain
+                    .iter()
+                    .chain(&group.export_policy_chain)
+            }))
+            .chain(policy.conditional_advertisements.values().flat_map(|gate| {
+                std::iter::once(&gate.advertise_policy).chain(&gate.condition_policy)
+            }));
+        let statements = policy
+            .definitions
+            .values()
+            .flat_map(|definition| &definition.statements)
+            .chain(
+                running
+                    .peer_groups
+                    .values()
+                    .flat_map(|group| group.import_policy.iter().chain(&group.export_policy)),
+            );
+        let sets = running
+            .neighbors
+            .all()
+            .flat_map(inline_neighbor_sets)
+            .chain(statements.filter_map(|statement| statement.match_neighbor_set.as_ref()));
+        conflict("peer group", &self.peer_groups.added, groups)
+            .or_else(|| conflict("policy", &self.policy.definitions_added, definitions))
+            .or_else(|| conflict("neighbor set", &self.policy.neighbor_sets_added, sets))
+    }
+
     /// The planner accepts one ordered generation across all owners or pins
     /// the changed keyrings. Only SIGHUP can execute a live generation.
     fn live_tcp_ao_rotation(&self) -> bool {
@@ -6003,9 +6083,20 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
         .chain(added)
         .chain(removed)
         .collect();
-    let mut note = "One transaction can change only one of these: [[neighbors]], \
-                    [[dynamic_neighbors]], [[fib_tables]], or policy and peer groups.\n"
-        .to_string();
+    let mut note = String::new();
+    if !diff.neighbors.added.is_empty()
+        && (!diff.peer_groups.added.is_empty()
+            || !diff.policy.definitions_added.is_empty()
+            || !diff.policy.neighbor_sets_added.is_empty())
+    {
+        note.push_str(
+            "Add only numbered static neighbors. Use distinct, unoccupied addresses outside dynamic \
+             ranges. Check all links and retained dynamic members. Each new group, policy and \
+             neighbor set must be used by a new neighbor, directly or by inheritance. \
+             Remove unused groups and policies hidden by overrides. Leave existing records \
+             and global chains unchanged.\n",
+        );
+    }
     if !neighbors.is_empty() {
         note.push_str("Neighbors in this change: ");
         note.push_str(&neighbors[..neighbors.len().min(SHOWN)].join("; "));
@@ -6018,6 +6109,14 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
         "A transaction cannot change a neighbor's own policy or chain alone. To change the \
          assignment, edit the daemon's config file and run `rbgp reload`. See \
          docs/reference/operations.md, \"The transactional quartet\".\n"
+    } else if !diff.neighbors.removed.is_empty()
+        && (!diff.peer_groups.removed.is_empty()
+            || !diff.policy.definitions_removed.is_empty()
+            || !diff.policy.neighbor_sets_removed.is_empty())
+    {
+        "Delete only the neighbors first. Then remove the unused groups, policies and neighbor \
+         sets together, or run `rbgp config history`, find the same entry and retry the \
+         rollback at its new index.\n"
     } else {
         "Apply them one after the other, or edit the daemon's config file and run `rbgp reload`.\n"
     });
@@ -6088,7 +6187,7 @@ pub(crate) fn materialize_rfc8212_transaction_candidate(
     let mutation = classify_config_transaction_v1(&operational_diff);
     candidate.config_epoch = candidate_raw.0;
     candidate.global.ebgp_requires_policy = candidate_raw.1;
-    if !mutation.is_committable() {
+    if !mutation.is_committable() && !mutation.new_neighbor_catalog(&operational_diff, candidate) {
         return None;
     }
 
@@ -6130,6 +6229,117 @@ fn session_reshape_transaction(diff: &ConfigDiff) -> bool {
                     && impact.interface == neighbor.interface
             })
     })
+}
+
+/// A static add and its private catalog, or the inverse during a confirmed
+/// undo. The section names alone do not prove ownership; the planner checks
+/// the documents and the peer manager's membership before admitting the add.
+pub(crate) fn neighbor_catalog_sections(sections: &[String], operation: &str) -> bool {
+    let mut has_operation = false;
+    let mut has_catalog = false;
+    for section in sections.iter().map(String::as_str) {
+        match section {
+            TRANSACTION_PEER_GROUP_CATALOG_SECTION
+            | TRANSACTION_POLICY_DEFINITIONS_SECTION
+            | TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION => has_catalog = true,
+            s if s == operation => has_operation = true,
+            s if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s) => {}
+            _ => return false,
+        }
+    }
+    has_operation && has_catalog
+}
+
+impl ConfigTransactionSectionClassification {
+    /// Leave every other refusal intact, including the mixed-family reason
+    /// when a second check also failed.
+    pub(crate) fn only_mixed_families(&self) -> bool {
+        self.unsupported_sections == [TRANSACTION_MIXED_FAMILIES]
+            && self.restart_required_sections.is_empty()
+    }
+
+    /// Check that the new neighbors use every addition, taking account of
+    /// member overrides. The manager checks the running owners separately.
+    pub(crate) fn new_neighbor_catalog(&self, diff: &ConfigDiff, candidate: &Config) -> bool {
+        let policy = &diff.policy;
+        if !self.only_mixed_families()
+            || !neighbor_catalog_sections(
+                &self.supported_sections,
+                TRANSACTION_NEIGHBOR_ADD_SECTION,
+            )
+            || !diff.neighbors.changed.is_empty()
+            || !diff.peer_groups.changed.is_empty()
+            || !diff.peer_groups.removed.is_empty()
+            || !policy.definitions_changed.is_empty()
+            || !policy.definitions_removed.is_empty()
+            || !policy.neighbor_sets_changed.is_empty()
+            || !policy.neighbor_sets_removed.is_empty()
+            || !policy.conditional_advertisements_changed.is_empty()
+            || policy.route_flap_dampening_changed
+        {
+            return false;
+        }
+        let added: HashSet<_> = diff
+            .neighbors
+            .added
+            .iter()
+            .map(|n| (n.address.as_str(), n.interface.as_deref()))
+            .collect();
+        let mut groups = HashSet::new();
+        let mut definitions = HashSet::new();
+        let mut sets = HashSet::new();
+        for peer in candidate
+            .neighbors
+            .iter()
+            .filter(|peer| added.contains(&neighbor_key(peer)))
+        {
+            let group = peer.peer_group.as_ref().and_then(|name| {
+                groups.insert(name);
+                candidate.peer_groups.get(name)
+            });
+            definitions.extend(direct_policy_names(peer));
+            sets.extend(inline_neighbor_sets(peer));
+            if let Some(group) = group {
+                if peer.import_policy_chain.is_empty() && peer.import_policy.is_empty() {
+                    definitions.extend(&group.import_policy_chain);
+                    sets.extend(
+                        group
+                            .import_policy
+                            .iter()
+                            .filter_map(|s| s.match_neighbor_set.as_ref()),
+                    );
+                }
+                if peer.export_policy_chain.is_empty() && peer.export_policy.is_empty() {
+                    definitions.extend(&group.export_policy_chain);
+                    sets.extend(
+                        group
+                            .export_policy
+                            .iter()
+                            .filter_map(|s| s.match_neighbor_set.as_ref()),
+                    );
+                }
+            }
+        }
+        for name in &policy.definitions_added {
+            if !definitions.contains(name) {
+                return false;
+            }
+            sets.extend(
+                candidate.policy.definitions[name]
+                    .statements
+                    .iter()
+                    .filter_map(|s| s.match_neighbor_set.as_ref()),
+            );
+        }
+        diff.peer_groups
+            .added
+            .iter()
+            .all(|name| groups.contains(name))
+            && policy
+                .neighbor_sets_added
+                .iter()
+                .all(|name| sets.contains(name))
+    }
 }
 
 fn transaction_sections_are_one_family(sections: &[String]) -> bool {

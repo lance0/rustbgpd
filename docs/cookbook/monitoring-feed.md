@@ -286,6 +286,12 @@ Check the collector for Peer Up and route messages. Key series:
 
 ## Failure modes
 
+**Route selection waits after a planned restart.** If a collector peers over
+BGP, advertises Graceful Restart, but never sends End-of-RIB, rustbgpd can
+defer route selection until the restart timer expires. Set
+`graceful_restart = false` in that collector's `[[neighbors]]` entry to
+exclude it from the wait.
+
 **The controller missed events during a burst.** Live streams emit
 `stream_lagged` warnings when a subscriber or a shared FIB or BFD bridge
 falls behind. gNMI ON_CHANGE ends with `DATA_LOSS` on lag. Either is the

@@ -175,6 +175,9 @@ def campaign(args, case, name, Lab):
             points = [i for i, (op, path) in enumerate(d.events, 1)
                       if op in ('sync', 'write') and 'stream-plan-v1' in path.parts]
             assert points
+        elif name == 'mixed_new_neighbor':
+            points = [i for i, event in enumerate(d.events, 1) if event == ('rename', Path('config.toml'))]
+            assert len(points) == 1, points
         else:
             # Include a read and a publication edge, not just the first open.
             points = sorted({next((i for i, (op, _) in enumerate(d.events, 1) if op == kind), len(d.events))

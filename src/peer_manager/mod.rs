@@ -484,6 +484,8 @@ impl OperatorReadAdmission {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TransactionConfigScope {
     Full,
+    /// Forward static additions with their private groups or policies.
+    NewNeighborCatalog,
     /// Reinstall the pre-confirm snapshot on abort, cancellation or timeout.
     FullRestore,
     FibTablesOnly,
@@ -3993,6 +3995,13 @@ impl PeerManager {
         scope: TransactionConfigScope,
     ) -> Result<TransactionConfigRollbackToken, ConfigTransactionApplyError> {
         use conditional::{ConditionalReplyWait, ConditionalRequestError};
+        if scope == TransactionConfigScope::NewNeighborCatalog
+            && !self.new_neighbor_addresses_still_free(&staged)
+        {
+            return Err(ConfigTransactionApplyError::FailedPrecondition(
+                "A new neighbor address or peer group is no longer available. Plan again.".into(),
+            ));
+        }
         if scope != TransactionConfigScope::FibTablesOnly {
             // A confirmed revert is already owed. Its one-shot timer won't
             // retry a refused install; the settlement owner bounds this wait.
@@ -4026,7 +4035,9 @@ impl PeerManager {
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
         self.retention.admission_dirty = true;
         match scope {
-            TransactionConfigScope::Full => self.begin_limit_trial(),
+            TransactionConfigScope::Full | TransactionConfigScope::NewNeighborCatalog => {
+                self.begin_limit_trial();
+            }
             TransactionConfigScope::FullRestore => self.begin_trial_undo(&previous),
             TransactionConfigScope::FibTablesOnly => self.configured_owners.keep_holds(),
         }
@@ -4346,7 +4357,9 @@ impl PeerManager {
                                 // the plan. Recheck in this owner turn, before the
                                 // candidate is installed; once it is staged, binding
                                 // waits for the commit or rollback.
-                                TransactionConfigScope::Full | TransactionConfigScope::FullRestore => self
+                                TransactionConfigScope::Full
+                                | TransactionConfigScope::NewNeighborCatalog
+                                | TransactionConfigScope::FullRestore => self
                                     .unnumbered_preflight(&candidate)
                                     .and_then(|()| {
                                         bfd::dynamic_range_bfd_unchanged(&self.current_config, &candidate)
@@ -4378,7 +4391,9 @@ impl PeerManager {
                                     error!(%error, "failed to unwind an abandoned config stage");
                                 }
                                 // Undoing a rollback's stage returns to the trial.
-                                if scope == TransactionConfigScope::Full {
+                                if matches!(scope, TransactionConfigScope::Full |
+                                    TransactionConfigScope::NewNeighborCatalog)
+                                {
                                     self.limit_trial = None;
                                 }
                             }

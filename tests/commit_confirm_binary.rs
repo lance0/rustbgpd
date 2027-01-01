@@ -2193,6 +2193,108 @@ fn gnmi_set_refused_by_the_file_or_the_running_config_changes_nothing() {
     assert_eq!(running["global"]["asn"], 65001);
 }
 
+/// Registry sync removes P before the neighbor-set step can install its
+/// replacement. The running group still names P even with no members.
+#[test]
+fn new_neighbor_catalog_cannot_fill_an_existing_chain_after_partial_reload() {
+    for live in [false, true] {
+        let policy = PolicyLab::new(64);
+        let lab = &policy.lab;
+        let rpol = &policy.rpol;
+        std::fs::write(
+            rpol,
+            "policy P { term all { add community 65000:100; accept } }\n",
+        )
+        .unwrap();
+        let base = base_toml(
+            lab.journal_path.parent().unwrap(),
+            r#"
+import_policy_chain = ["P"]
+[[dynamic_neighbors]]
+prefix = "127.9.4.0/24"
+peer_group = "ix-members"
+remote_asn = 64601
+[[neighbors]]
+address = "192.0.2.99"
+remote_asn = 64999
+"#,
+        )
+        .replace(
+            "listen_port = 0",
+            "listen_port = 0\nlisten_addresses = [\"127.0.0.1\"]\nebgp_requires_policy = false",
+        );
+        let base = format!("config_epoch = 1\n{base}");
+        let old = format!("{base}\n[policy]\nrpol_files = [{rpol:?}]\n");
+        std::fs::write(&lab.config_path, old).unwrap();
+        let daemon = if live {
+            policy.start()
+        } else {
+            lab.spawn("daemon.stderr.log")
+        };
+        let catalog = r#"
+[policy.neighbor_sets.extra]
+remote_asns = [64601]
+[policy.definitions.P]
+default_action = "permit"
+[[policy.definitions.P.statements]]
+action = "permit"
+match_neighbor_set = "extra"
+set_community_add = ["65000:200"]
+"#;
+        // The listener change selects the sequential reload path.
+        let file = format!("{base}ttl_security = true\n{catalog}");
+        std::fs::write(&lab.config_path, &file).unwrap();
+        let reload = lab.reload(&daemon);
+        assert_eq!(reload["outcome"], "known_partial", "{reload}");
+        assert_eq!(reload["failure_bucket"], "neighbor_set.add", "{reload}");
+        let before = lab.effective();
+        assert_eq!(
+            before["peer_groups"]["ix-members"]["import_policy_chain"][0],
+            "P"
+        );
+        assert!(before["policy"]["definitions"]["P"].is_null());
+        assert_eq!(before["policy"]["rpol_files"], serde_json::json!([]));
+
+        let candidate = format!(
+            "{base}{catalog}\n[[neighbors]]\naddress = \"127.9.5.64\"\nremote_asn = 65011\nimport_policy_chain = [\"P\"]\n"
+        );
+        std::fs::write(&lab.candidate_path, candidate).unwrap();
+        let path = lab.candidate_path.to_str().unwrap();
+        let plan = rbgp(&lab.grpc_addr, &["--json", "config", "plan", path]);
+        let reply: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+        let token = reply["runtime_snapshot_token"].as_str().unwrap();
+        let apply = rbgp(
+            &lab.grpc_addr,
+            &[
+                "--json",
+                "config",
+                "apply",
+                path,
+                "--expected-runtime-snapshot-token",
+                token,
+            ],
+        );
+        for output in [plan, apply] {
+            assert_eq!(output.status.code(), Some(3), "live={live}: {output:?}");
+            let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(reply["status"], "rejected");
+            assert!(
+                reply["human_text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("policy \"P\" is already referenced"),
+                "{reply}"
+            );
+        }
+        assert_eq!(lab.effective(), before);
+        assert_eq!(std::fs::read_to_string(&lab.config_path).unwrap(), file);
+        if live {
+            let rib = rbgp_json(&lab.grpc_addr, &["--json", "rib"]);
+            assert!(rib.to_string().contains("65000:100"), "{rib}");
+        }
+    }
+}
+
 /// A reload that applied only in part leaves its other edits in the accepted
 /// file. A Set and a cancel keep them there, and none starts to run.
 #[test]
@@ -4022,4 +4124,239 @@ fn actual_binary_rollback_and_preview_explain_refused_history_entry_without_leak
         "refused rollback must not change the config file"
     );
     daemon.sigterm();
+}
+
+/// Only the peer added by the transaction connects. Its first UPDATE must
+/// already run through the new group's import chain and neighbor set.
+fn new_customer(case: u8) -> PolicyLab {
+    let policy = PolicyLab::new(case);
+    let lab = &policy.lab;
+    let base = std::fs::read_to_string(&lab.config_path).unwrap();
+    std::fs::write(
+        &lab.candidate_path,
+        format!(
+            r#"{base}
+[policy.neighbor_sets.customers]
+remote_asns = [64601]
+[policy.definitions.tag-customer]
+default_action = "deny"
+[[policy.definitions.tag-customer.statements]]
+action = "permit"
+match_neighbor_set = "customers"
+set_community_add = ["65001:77"]
+[peer_groups.customers]
+import_policy_chain = ["tag-customer"]
+[[neighbors]]
+address = "127.9.5.{case}"
+remote_asn = 64601
+peer_group = "customers"
+families = ["ipv4_unicast"]
+"#
+        ),
+    )
+    .unwrap();
+    policy
+}
+
+#[test]
+fn new_neighbor_catalog_history_readds_but_cannot_delete_the_bundle() {
+    let policy = new_customer(61);
+    let lab = &policy.lab;
+    let _daemon = lab.spawn("daemon.stderr.log");
+    let before = lab.effective();
+    let original = lab.history_with(1);
+    let candidate = lab.candidate_path.to_str().unwrap();
+    let plan = rbgp_json(&lab.grpc_addr, &["--json", "config", "plan", candidate]);
+    assert_eq!(
+        plan["supported_sections"],
+        serde_json::json!([
+            "[[neighbors]] add",
+            "[policy] definitions",
+            "[policy] neighbor_sets",
+            "[peer_groups] catalog"
+        ])
+    );
+    let applied = rbgp_json(
+        &lab.grpc_addr,
+        &[
+            "--json",
+            "config",
+            "apply",
+            candidate,
+            "--expected-runtime-snapshot-token",
+            plan["runtime_snapshot_token"].as_str().unwrap(),
+            "--plan-token",
+            plan["plan_token"].as_str().unwrap(),
+            "--confirm-id",
+            "customer",
+            "--confirm-timeout",
+            "60",
+        ],
+    );
+    assert_eq!(applied["committed_sections"], plan["supported_sections"]);
+    assert_eq!(applied["confirmation"]["status"], "pending");
+    let added = lab.effective();
+    assert_eq!(added["neighbors"].as_array().unwrap().len(), 2);
+    let history = lab.history_with(2);
+    assert_eq!(
+        history["entries"][1]["sha256"],
+        original["entries"][0]["sha256"]
+    );
+    rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "customer"]);
+    assert_eq!(lab.effective(), before);
+    lab.assert_no_v3_authority("abort");
+    let undone = lab.history_with(3);
+    assert_eq!(
+        undone["entries"][1]["sha256"],
+        history["entries"][0]["sha256"]
+    );
+    let stale = rbgp(
+        &lab.grpc_addr,
+        &[
+            "config",
+            "apply",
+            candidate,
+            "--expected-runtime-snapshot-token",
+            applied["runtime_snapshot_token"].as_str().unwrap(),
+        ],
+    );
+    assert!(!stale.status.success());
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("runtime config snapshot changed"),
+        "{stale:?}"
+    );
+    assert_eq!(lab.effective(), before);
+    assert_eq!(
+        rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]),
+        undone
+    );
+
+    let rollback = rbgp_json(&lab.grpc_addr, &["--json", "config", "rollback", "1"]);
+    assert_eq!(rollback["status"], "committable");
+    assert_eq!(lab.effective(), added);
+    let restored = lab.history_with(4);
+    assert_eq!(
+        restored["entries"][3]["sha256"],
+        original["entries"][0]["sha256"]
+    );
+    let file = std::fs::read(&lab.config_path).unwrap();
+    check_new_neighbor_rollback_refusal(lab);
+    assert_eq!(std::fs::read(&lab.config_path).unwrap(), file);
+    assert_eq!(lab.effective(), added);
+    assert_eq!(
+        rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]),
+        restored
+    );
+    lab.assert_no_v3_authority("refused rollback");
+
+    // Deleting the neighbor moves the target entry down by one.
+    let delete = rbgp(&lab.grpc_addr, &["neighbor", "127.9.5.61", "delete"]);
+    assert!(delete.status.success(), "{delete:?}");
+    let history = lab.history_with(5);
+    assert_eq!(
+        history["entries"][4]["sha256"],
+        original["entries"][0]["sha256"]
+    );
+    let retry = rbgp_json(&lab.grpc_addr, &["--json", "config", "rollback", "4"]);
+    assert_eq!(retry["status"], "committable");
+    assert_eq!(lab.effective(), before);
+}
+
+#[test]
+fn new_neighbor_catalog_first_route_expiry_and_confirm() {
+    let policy = new_customer(63);
+    let lab = &policy.lab;
+    let daemon = lab.spawn("daemon.stderr.log");
+    let before = lab.effective();
+    let trial = policy.apply("6");
+    assert!(trial.status.success(), "{trial:?}");
+    let address = support::bound_bgp_addr(&daemon.stderr()).expect("bound BGP address");
+    let peer = std::net::Ipv4Addr::new(127, 9, 5, 63);
+    let session = thread::spawn(move || announce_from(peer, address));
+    policy.wait_for_route(true, "first announcement");
+    let rib = rbgp_json(&lab.grpc_addr, &["--json", "rib"]);
+    assert!(rib.to_string().contains("65001:77"), "{rib}");
+    let state = rbgp_json(&lab.grpc_addr, &["--json", "neighbor", &peer.to_string()]);
+    assert_eq!(state["state"], "Established");
+    lab.wait_for_auto_revert();
+    policy.wait_for_route(false, "expired neighbor");
+    assert_eq!(lab.effective(), before);
+    lab.assert_no_v3_authority("expiry");
+    session.join().unwrap();
+
+    let again = policy.apply("60");
+    assert!(again.status.success(), "{again:?}");
+    let confirmed = rbgp_json(&lab.grpc_addr, &["--json", "config", "confirm", "policy"]);
+    assert_eq!(confirmed["confirmation"]["status"], "confirmed");
+    assert_eq!(lab.effective()["neighbors"].as_array().unwrap().len(), 2);
+    lab.assert_no_v3_authority("confirm");
+}
+
+#[test]
+fn new_neighbor_catalog_rejects_unused_groups_and_duplicate_addresses() {
+    let policy = new_customer(62);
+    let lab = &policy.lab;
+    let _daemon = lab.spawn("daemon.stderr.log");
+    let original = std::fs::read(&lab.config_path).unwrap();
+    let before = lab.effective();
+    let candidate = std::fs::read_to_string(&lab.candidate_path).unwrap();
+    std::fs::write(
+        &lab.candidate_path,
+        format!("{candidate}\n[peer_groups.spare]\n"),
+    )
+    .unwrap();
+    let refused = rbgp(
+        &lab.grpc_addr,
+        &[
+            "--json",
+            "config",
+            "plan",
+            lab.candidate_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    let reply: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let text = reply["human_text"].as_str().unwrap();
+    assert!(text.contains("outside dynamic ranges"), "{text}");
+    assert!(text.contains("Remove unused groups"), "{text}");
+    assert!(text.contains("directly or by inheritance"), "{text}");
+
+    std::fs::write(
+        &lab.candidate_path,
+        candidate.replace("127.9.5.62", "127.9.4.62"),
+    )
+    .unwrap();
+    let rejected = rbgp(
+        &lab.grpc_addr,
+        &["config", "plan", lab.candidate_path.to_str().unwrap()],
+    );
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("duplicate neighbor address/interface"),
+        "{rejected:?}"
+    );
+    assert_eq!(lab.effective(), before);
+    assert_eq!(std::fs::read(&lab.config_path).unwrap(), original);
+}
+
+fn check_new_neighbor_rollback_refusal(lab: &Lab) {
+    for args in [&["diff", "--history", "3"][..], &["rollback", "3"]] {
+        let refused = rbgp(&lab.grpc_addr, &[&["--json", "config"][..], args].concat());
+        assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+        let reply: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(reply["status"], "rejected");
+        let text = reply["human_text"].as_str().unwrap();
+        assert!(text.contains("mixed transaction families"), "{text}");
+        assert!(text.contains("Delete only the neighbors first"), "{text}");
+        assert!(
+            text.contains("retry the rollback at its new index"),
+            "{text}"
+        );
+        if args[0] == "diff" {
+            assert_eq!(
+                reply["unsupported_sections"],
+                serde_json::json!(["mixed transaction families"])
+            );
+        }
+    }
 }

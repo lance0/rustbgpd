@@ -52,6 +52,7 @@ enum Client {
     RankedIpv6,
     Controlled,
     Plain,
+    Private,
     PrivateRanked,
     AddPath,
 }
@@ -95,8 +96,8 @@ fn receiver(
     };
     match client {
         Client::AddPath => *add_path_send_families = add_path_limits(ipv4_sendable(), 2),
-        Client::PrivateRanked => {
-            *per_client_best = true;
+        Client::Private | Client::PrivateRanked => {
+            *per_client_best = client == Client::PrivateRanked;
             *export_policy = Some(super::update_groups::peer_context_chain());
         }
         Client::RankedIpv6 => {
@@ -699,4 +700,265 @@ fn a_wide_ranked_page_keeps_narrow_member_batches() {
         most = most.max(sizes.filter(|&rows| rows == 256).count());
     }
     assert_eq!(most, 8);
+}
+
+/// The private delivery scope and the group stage cover the same keys, even if
+/// one writer refuses after accepting the first private slice of the page.
+#[test]
+fn mixed_add_path_departure_recovers_a_refused_member_inside_a_wide_page() {
+    use crate::manager::source_departure::{KEYS_PER_PAGE, MEMBERS_PER_PAGE, take_receiver_rows};
+    for mut state in [73_u32, 101, 1507] {
+        let mut m = manager();
+        let mut plain = receiver(&mut m, OBSERVER, Client::Plain);
+        let address = |i: u8| Ipv4Addr::new(192, 0, 2, 20 + i);
+        let mut private: Vec<_> = (0..12)
+            .map(|i| receiver(&mut m, address(i), Client::AddPath))
+            .collect();
+        let mut expected = Inventory::new();
+        let mut surviving = Inventory::new();
+        let mut lost = BTreeSet::new();
+        for source in [BEST, LEAVING] {
+            register_test_peer(&mut m, peer_v4(source), 0);
+            let mut routes = Vec::new();
+            for row in 0..ROWS {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if source == BEST && state >> 31 == 0 {
+                    continue;
+                }
+                routes.push(input(row, source));
+                let id = if source == BEST {
+                    insert_expected(&mut surviving, row, 1, BEST);
+                    1
+                } else {
+                    let key = Prefix::V4(prefix(row));
+                    let id = 1 + u32::from(surviving.contains_key(&(key, 1)));
+                    lost.insert((key, id));
+                    id
+                };
+                insert_expected(&mut expected, row, id, source);
+            }
+            for chunk in routes.chunks(37) {
+                m.handle_update(test_routes_received(peer_v4(source), chunk.to_vec()));
+                drain_route_chunks(&mut m);
+            }
+        }
+        let mut grouped = Inventory::new();
+        read(&mut plain, &mut grouped);
+        assert_eq!(grouped.len(), ROWS as usize);
+        let mut tables = vec![Inventory::new(); private.len()];
+        for (rx, table) in private.iter_mut().zip(&mut tables) {
+            read(rx, table);
+            assert_eq!(*table, expected);
+        }
+        let refused = peer_v4(address(5));
+        let fill = FillChannelOnSnapshot::install(&mut m, refused);
+        m.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(LEAVING),
+            session_id: 0,
+        });
+        let mut removals = vec![BTreeSet::new(); private.len()];
+        let mut armed = false;
+        let mut largest = 0;
+        while m.source_departure.is_some() {
+            take_receiver_rows();
+            m.advance_source_departure();
+            let rows = take_receiver_rows();
+            let (_, withdrawn) = read(&mut plain, &mut grouped);
+            largest = largest.max(withdrawn.len());
+            let mut reached = 0;
+            for ((rx, table), removed) in private.iter_mut().zip(&mut tables).zip(&mut removals) {
+                let (_, keys) = read(rx, table);
+                assert!(keys.len() <= KEYS_PER_PAGE);
+                reached += usize::from(!keys.is_empty());
+                for key in keys {
+                    assert!(removed.insert(key));
+                }
+            }
+            if reached > 0 {
+                assert!(reached <= MEMBERS_PER_PAGE && rows <= MEMBERS_PER_PAGE * KEYS_PER_PAGE);
+            }
+            if !armed && !removals[5].is_empty() {
+                assert!(m.departure_page_open());
+                fill.arm();
+                armed = true;
+            }
+        }
+        assert!(largest > KEYS_PER_PAGE);
+        assert!(m.dirty_peers.contains(&refused));
+        assert_eq!(grouped.len(), surviving.len());
+        assert!(grouped.values().all(|value| value.0 == peer_v4(BEST)));
+        fill.release();
+        drain_resync_ticks(&mut m);
+        assert!(m.dirty_peers.is_empty());
+        for ((rx, table), mut removed) in private.iter_mut().zip(&mut tables).zip(removals) {
+            for key in read(rx, table).1 {
+                assert!(removed.insert(key));
+            }
+            assert_eq!(removed, lost);
+            assert_eq!(*table, surviving);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_page_fences_reconnect_reload_and_lookup_but_answers_readiness() {
+    let (tx, mut m) = queued_manager();
+    let (general, qr) = mpsc::channel(1);
+    m.query_rx = qr;
+    let (health, hr) = mpsc::channel(1);
+    let mut m = m.with_readiness_queries(hr);
+    let mut group = receiver(&mut m, OBSERVER, Client::Plain);
+    let mut private = receiver(&mut m, Ipv4Addr::new(192, 0, 2, 12), Client::AddPath);
+    seed(&mut m);
+    largest_envelope(&mut private);
+    largest_envelope(&mut group);
+    m.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(BEST),
+        session_id: 0,
+    });
+    while private.is_empty() {
+        assert!(m.source_departure.is_some());
+        m.poll_source_departure_turn();
+    }
+    assert!(m.departure_page_open() && group.is_empty());
+    let (reply, mut lookup) = oneshot::channel();
+    general
+        .try_send(RibUpdate::LookupBestPath {
+            prefix: Prefix::V4(prefix(1)),
+            reply,
+        })
+        .unwrap();
+    let (reply, mut applied) = oneshot::channel();
+    tx.try_send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
+        peer: peer_v4(OBSERVER),
+        export_policy: Some(super::update_groups::peer_context_chain()),
+        reply,
+    })
+    .unwrap();
+    let returning = peer_v4(BEST);
+    tx.try_send(RibUpdate::SetPeerExportEncoder {
+        peer: returning,
+        session_id: 2,
+        encoder: ReusableExactExportEncoder::new(78, 1),
+    })
+    .unwrap();
+    let (out, mut rejoined) = mpsc::channel(32);
+    tx.try_send(test_peer_up(returning, 2, out)).unwrap();
+    let (reply, mut ready) = oneshot::channel();
+    health
+        .try_send(crate::RibReadinessQuery::LocRibCount {
+            reply,
+            enqueued: std::time::Instant::now(),
+        })
+        .unwrap();
+    m.drain_readiness_queries(None);
+    assert_eq!(ready.try_recv().unwrap(), Ok(ROWS as usize));
+    while m.source_departure.is_some() {
+        assert!(!m.offer_paced_service());
+        assert!(matches!(
+            lookup.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            applied.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(rejoined.is_empty());
+        m.poll_source_departure_turn();
+    }
+    assert!(largest_envelope(&mut group) > crate::manager::source_departure::KEYS_PER_PAGE);
+    m.drain_queries(1);
+    assert_eq!(
+        lookup.try_recv().unwrap().unwrap().best.unwrap().peer,
+        peer_v4(LEAVING)
+    );
+    drop(tx);
+    drop(general);
+    drop(health);
+    let end = Box::pin(m.run_actor()).await;
+    assert_eq!(applied.try_recv().unwrap(), Ok(()));
+    assert!(end.grouped_member_of(peer_v4(OBSERVER)).is_none());
+    let mut table = Inventory::new();
+    read(&mut rejoined, &mut table);
+    assert_eq!(table.len(), ROWS as usize);
+    assert!(table.values().all(|value| value.0 == peer_v4(LEAVING)));
+}
+
+// A stalled private writer switches from individual keys to the shared
+// change log after the first slice. Later slices of this same page must
+// reach that cursor even though it did not exist at classification.
+fn credit_runs_out_inside_mixed_page(client: Client) {
+    use crate::manager::outbound_owing::OwedFamily;
+    use crate::manager::source_departure::KEYS_PER_PAGE;
+
+    let mut m = manager();
+    let _grouped = receiver(&mut m, OBSERVER, Client::Plain);
+    let address = Ipv4Addr::new(192, 0, 2, 20);
+    let peer = peer_v4(address);
+    let mut rx = receiver(&mut m, address, client);
+    let source = peer_v4(LEAVING);
+    register_test_peer(&mut m, source, 0);
+    let routes = (0..ROWS).map(|row| input(row, LEAVING)).collect();
+    m.handle_update(test_routes_received(source, routes));
+    drain_route_chunks(&mut m);
+    let mut held = Inventory::new();
+    read(&mut rx, &mut held);
+    assert_eq!(held.len(), ROWS as usize);
+
+    m.outbound_row_credit_override = Some(KEYS_PER_PAGE);
+    m.handle_update(RibUpdate::PeerDown {
+        peer: source,
+        session_id: 0,
+    });
+    while m.source_departure.is_some() && rx.is_empty() {
+        m.advance_source_departure();
+    }
+    let first = rx.try_recv().expect("first private slice");
+    assert_eq!(first.unicast_withdrawals().count(), KEYS_PER_PAGE);
+    while m.departure_page_open() && !m.owes_whole(peer, OwedFamily::IPV4_UNICAST) {
+        m.advance_source_departure();
+    }
+    assert!(m.departure_page_open());
+    assert!(m.owes_whole(peer, OwedFamily::IPV4_UNICAST));
+    drain_source_departure(&mut m);
+    let family = (Afi::Ipv4, Safi::Unicast);
+    m.owe_eor(peer, family);
+    assert!(rx.is_empty());
+
+    let mut sent = vec![delivered(first)];
+    for _ in 0..64 {
+        m.resync_dirty_peers_bounded();
+        sent.extend(std::iter::from_fn(|| rx.try_recv().ok().map(delivered)));
+        if !m.resync_tick_pending() {
+            break;
+        }
+    }
+    let mut ended = false;
+    for update in sent {
+        assert!(!ended, "data or duplicate marker after End-of-RIB");
+        assert!(update.announce.is_empty());
+        for key in update.unicast_withdrawals() {
+            assert!(held.remove(key).is_some(), "unexpected withdrawal {key:?}");
+        }
+        if update.end_of_rib.contains(&family) {
+            assert!(
+                held.is_empty(),
+                "{} withdrawals missing at End-of-RIB",
+                held.len()
+            );
+            ended = true;
+        }
+    }
+    assert!(ended, "missing End-of-RIB");
+}
+
+#[test]
+fn mixed_page_private_cursor_withdraws_before_eor() {
+    credit_runs_out_inside_mixed_page(Client::Private);
+}
+
+#[test]
+fn mixed_page_add_path_cursor_withdraws_before_eor() {
+    credit_runs_out_inside_mixed_page(Client::AddPath);
 }
