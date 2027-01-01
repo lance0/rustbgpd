@@ -57,6 +57,18 @@ For **FlowSpec**, count rules times receivers. In separate 0.90.4 runs, injectin
 
 In the [0.90.4 calibration runs](../perf/artifacts/host-sizing-2026-12/README.md), 50,000 VPNv4 routes to one client peaked about 40 MiB above an empty session pair. Each additional client of 20,000 IPv4 routes held about 0.18 MiB. All routes shared their attributes. These runs did not include export reloads. Do not use that per-client figure for a VPNv4 fleet or a full Internet table. For a full-table reflector, start from the 50-client row and test.
 
+**A large VPN table can delay unrelated unicast routes.** Change one client's export policy at a time during a quiet hour. For very large VPN tables, consider separate reflectors to keep those delays away from other traffic.
+
+The table shows the longest wait for an unrelated IPv4 update, taking the higher of VPNv4 and VPNv6 at each size. These are [observations](../perf/artifacts/vpn-reflector-2027-01/README.md), not limits: one run per family and size on a shared host, eight daemon workers, four clients and one path per route.
+
+| VPN routes | Fourth client joins | Slow client catches up | One client's export policy changes |
+|---|---:|---:|---:|
+| 50,000 | 34 ms | 28 ms | 136 ms |
+| 200,000 | 152 ms | 144 ms | 826 ms |
+| 500,000 | 441 ms | 432 ms | 2,805 ms |
+
+With 200,000 labeled unicast routes, the longest wait when the fourth client joined was 228 ms for IPv4 and 248 ms for IPv6.
+
 Replay your busiest day, including a reload and a large peer reconnect. Check both the service's memory group (cgroup), which includes TCP buffers, and the process's resident memory (RSS), which can include shared pages charged elsewhere. Use this planning rule, not a guarantee:
 
 **Starting limit = 1.5 × the larger of peak cgroup memory and peak RSS.** Round up.
