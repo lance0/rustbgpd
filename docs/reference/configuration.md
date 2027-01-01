@@ -7028,14 +7028,54 @@ Run `systemctl restart systemd-networkd` while rustbgpd has no routes
 installed. The default also applies to routes from
 `install_blackhole_discard`.
 
-**Start after a crash.** Installed routes stay in the kernel while the daemon
-is down. When it starts again, it removes the recorded routes before the
-neighbors have sent theirs, and installs them again as they arrive. Forwarding
-for these routes stops in between. See
-[known issues](known-issues.md).
+**Start after a crash.** On the same boot, rustbgpd keeps matching kernel
+routes while neighbors send their tables again. It applies new best routes
+and changed next hops immediately. Until a prefix first has a best path,
+it waits to withdraw the old route. An unchanged best path ends this wait:
+a later withdrawal takes effect even if other neighbors are still replaying.
+A best path that fails a table filter or has no usable next hop for that
+table also ends the wait. IPv4 and IPv6 finish independently.
+A family finishes when every enabled, configured neighbor for that family
+has sent End-of-RIB, or when the longest applicable `gr_restart_time`
+expires (default 120 seconds). A neighbor without Graceful Restart may send
+no End-of-RIB. Opening its session does not release the old routes.
+If a configured dynamic neighbor range can supply a table, the affected
+families wait until the deadline. The set of clients that will reconnect
+is unknown. An answer for a prefix still ends its wait immediately.
 
-**Shutdown and table retirement.** The daemon waits up to five seconds for
-the general FIB worker. It deletes the recorded rows that a kernel dump shows,
+`max_routes` counts waiting routes across both families. Current eligible
+best paths take priority. If one needs a slot, rustbgpd withdraws a waiting
+route before installing it. Remaining slots go to waiting routes in prefix
+order (IPv4 first, then IPv6, by address and prefix length). If a withdrawal
+fails or an alias makes it unsafe, that route still counts toward the limit.
+The usual freeze rule applies if current best paths alone exceed the cap.
+
+A second crash does not extend the saved deadline or reopen a released
+family while a withdrawal is blocked. A host reboot invalidates
+receipts that record a boot ID. Older receipts lack this check. If Linux
+removes a route when a link goes down, rustbgpd does not reinstall it from
+the receipt alone. Until replay finishes, a retained route can still point
+to an unreachable next hop. Check forwarding independently of BGP session
+state.
+
+**Prepared restart.** After `PrepareRestart`, a signal stop with a renewed
+restart marker leaves the routes in place. The next start uses the remaining
+marker time and waits for any deferred selection to finish. If renewal
+fails, the daemon stops normally. Keeping local routes does not set the
+Graceful Restart or Long-Lived Graceful Restart forwarding bit. A helper
+that kept stale routes during the outage can discard them on seeing the
+clear bit in the new OPEN. Setting it would require proof before OPEN that
+forwarding survived for the entire family, including other forwarding
+owners, the interfaces and next hops, through the outage and until selection
+finishes. The receipt alone cannot establish that.
+
+**Shutdown and table retirement.** An ordinary stop records the drain
+before deleting routes. A restart during cleanup resumes reconciliation
+without another replay delay. The daemon allows up to 90 seconds, leaving
+30 seconds of the supplied service's 32-minute stop limit for teardown.
+It logs progress every five seconds and reports any rows still owned.
+
+It deletes the recorded rows that a kernel dump shows,
 and reads up to two more times if a recorded row is missing. A row that no
 dump shows stays in the owned state for the next start, and the warning below
 counts it. The daemon sends no delete for it, because the same request could

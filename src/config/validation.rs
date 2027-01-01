@@ -834,6 +834,16 @@ impl Config {
         }
     }
 
+    /// Families advertised by a dynamic client after group inheritance.
+    pub(crate) fn dynamic_range_families(
+        addr: IpAddr,
+        group: &PeerGroupConfig,
+    ) -> Result<Vec<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)>, String> {
+        let mut effective = Self::group_families_for_address(Some(group), addr)?;
+        apply_ipv4_unicast_setting(&mut effective, group.disable_ipv4_unicast.unwrap_or(false))?;
+        Ok(effective)
+    }
+
     /// Check a dynamic range's effective families: the group's families (or
     /// the default for the range's address family) after `disable_ipv4_unicast`,
     /// which must stay non-empty and cover the group's `required_families`.
@@ -848,8 +858,7 @@ impl Config {
         }
         let required = parse_families(&group.required_families)
             .map_err(|reason| format!("invalid required_families: {reason}"))?;
-        let mut effective = Self::group_families_for_address(Some(group), addr)?;
-        apply_ipv4_unicast_setting(&mut effective, disable_ipv4_unicast)?;
+        let effective = Self::dynamic_range_families(addr, group)?;
         if let Some(missing) = required.iter().find(|family| !effective.contains(family)) {
             return Err(format!(
                 "required family {:?}/{:?} is not in the effective configured family set",

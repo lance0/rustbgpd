@@ -27,6 +27,7 @@ mod eor_hold;
 mod eor_sources;
 mod evpn_recovery;
 mod export_chains;
+mod fib_restart;
 mod first_group_build;
 #[cfg(feature = "bench-internals")]
 pub use first_group_build::authoritative_reload_build_pages;
@@ -226,6 +227,7 @@ pub use conditional_advertisement::{
 };
 pub use eor_grace::{EorGraceConfig, EorGracePeerConfig, EorGraceTarget, ReplayComplete};
 pub use eor_sources::EOR_SOURCE_RETURN_LIMIT;
+pub use fib_restart::FibRestartStatus;
 use helpers::{DIRTY_RESYNC_INTERVAL, LlgrPeerConfig, gauge_val, prefix_family};
 pub use selection_deferral::{SelectionDeferralConfig, SelectionDeferralWaiterConfig};
 
@@ -1464,6 +1466,8 @@ pub struct RibManager {
     /// Neighbors whose return our End-of-RIB waits for after a planned
     /// restart; `None` once nobody is awaited.
     eor_sources: Option<eor_sources::EorSources>,
+    /// Restart recovery inputs watched by the unicast FIB reconciler.
+    fib_restart: Option<fib_restart::FibObserver>,
     /// Absolute end of the planned-restart window (`None` on cold starts and
     /// once expired). Bounds [`eor_hold::EorHold::RestartInputs`] so that
     /// neither continuous unicast churn nor a long settle time can delay
@@ -4087,6 +4091,7 @@ impl RibManager {
             eor_grace_deadlines: graceful_restart::DeadlineMap::default(),
             eor_replay: eor_grace::ReplayWait::default(),
             eor_sources: None,
+            fib_restart: None,
             planned_restart_deadline: None,
             flowspec_validation_grace: None,
             selection_deferral: None,
@@ -4691,6 +4696,7 @@ impl RibManager {
         self.update_selection_inventory_index();
         self.initialize_release_peers();
         self.initialize_selection_marker_peers();
+        self.publish_fib_restart();
         self
     }
 

@@ -231,3 +231,85 @@ pub(crate) fn read_gr_restart_marker_file(
     }
     parse_gr_restart_marker(&content).map(Some)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GrRestartClockSample {
+    pub(crate) boot_id: String,
+    pub(crate) time_namespace_dev: u64,
+    pub(crate) time_namespace_ino: u64,
+    pub(crate) boottime_offset_secs: i64,
+    pub(crate) boottime_offset_nanos: u32,
+    pub(crate) boottime_ms: u64,
+}
+
+pub(crate) fn parse_boottime_offset(content: &str) -> Result<(i64, u32), String> {
+    let mut boottime = None;
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(clock) = fields.next() else {
+            continue;
+        };
+        if clock != "boottime" {
+            continue;
+        }
+        if boottime.is_some() {
+            return Err("time namespace offsets contain duplicate boottime lines".to_string());
+        }
+        let seconds = fields
+            .next()
+            .ok_or_else(|| "time namespace boottime offset is missing seconds".to_string())?
+            .parse::<i64>()
+            .map_err(|error| format!("invalid boottime offset seconds: {error}"))?;
+        let nanoseconds = fields
+            .next()
+            .ok_or_else(|| "time namespace boottime offset is missing nanoseconds".to_string())?
+            .parse::<u32>()
+            .map_err(|error| format!("invalid boottime offset nanoseconds: {error}"))?;
+        if fields.next().is_some() {
+            return Err("time namespace boottime offset has extra fields".to_string());
+        }
+        if nanoseconds >= 1_000_000_000 {
+            return Err(
+                "time namespace boottime nanoseconds are outside 0..1,000,000,000".to_string(),
+            );
+        }
+        boottime = Some((seconds, nanoseconds));
+    }
+    boottime.ok_or_else(|| "time namespace offsets do not contain boottime".to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sample_gr_restart_clock() -> Result<GrRestartClockSample, String> {
+    use nix::time::{ClockId, clock_gettime};
+
+    let raw_boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(|error| format!("failed to read boot ID: {error}"))?;
+    let boot_id = canonical_boot_id(raw_boot_id.trim())?;
+    let metadata = std::fs::metadata("/proc/self/ns/time")
+        .map_err(|error| format!("failed to inspect time namespace: {error}"))?;
+    let offsets = std::fs::read_to_string("/proc/self/timens_offsets")
+        .map_err(|error| format!("failed to read time namespace offsets: {error}"))?;
+    let (boottime_offset_secs, boottime_offset_nanos) = parse_boottime_offset(&offsets)?;
+    let boottime = clock_gettime(ClockId::CLOCK_BOOTTIME)
+        .map_err(|error| format!("failed to sample CLOCK_BOOTTIME: {error}"))?;
+    let seconds = u64::try_from(boottime.tv_sec())
+        .map_err(|_| "CLOCK_BOOTTIME returned negative seconds".to_string())?;
+    let nanoseconds = u32::try_from(boottime.tv_nsec())
+        .map_err(|_| "CLOCK_BOOTTIME returned invalid nanoseconds".to_string())?;
+    if nanoseconds >= 1_000_000_000 {
+        return Err("CLOCK_BOOTTIME nanoseconds are outside 0..1,000,000,000".to_string());
+    }
+    let boottime_ms = seconds
+        .checked_mul(1_000)
+        .and_then(|milliseconds| milliseconds.checked_add(u64::from(nanoseconds / 1_000_000)))
+        .ok_or_else(|| "CLOCK_BOOTTIME overflows milliseconds".to_string())?;
+
+    Ok(GrRestartClockSample {
+        boot_id,
+        time_namespace_dev: metadata.dev(),
+        time_namespace_ino: metadata.ino(),
+        boottime_offset_secs,
+        boottime_offset_nanos,
+        boottime_ms,
+    })
+}

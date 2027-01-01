@@ -1827,6 +1827,7 @@ impl RibManager {
         // A family released before it ever armed skips the completion, so
         // retire what no held End-of-RIB can still need here too.
         self.request_helper_stale_retire();
+        self.publish_fib_restart();
     }
 
     pub(super) fn selection_peer_convergence_held(
