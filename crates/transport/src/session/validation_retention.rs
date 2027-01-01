@@ -613,6 +613,11 @@ impl ValidationRetention {
         (self.epoch, self.generation)
     }
 
+    /// Whether this store keeps every route given to import policy.
+    pub(super) fn holds_pre_policy(&self) -> bool {
+        self.rule == RetentionRule::All
+    }
+
     /// Why a family does not hold exactly what the peer announces, or `None`
     /// when it does. Replay asks less ([`Self::covers_policy`]): it skips the
     /// routes a refresh has not confirmed, and the peer's own replay
@@ -2344,6 +2349,9 @@ impl PeerSession {
             // The RPKI rule may have kept the store, but readers see the
             // setting start over.
             store.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(epoch) = self.bmp_epoch.as_ref() {
+            self.attach_bmp_pre_source(epoch);
         }
         if !retain || !self.may_have_unicast_input() {
             return;

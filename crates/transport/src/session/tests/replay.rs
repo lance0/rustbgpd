@@ -1039,8 +1039,8 @@ async fn exercise_canceled_replay_admission(wait: ReplayAdmissionWait) {
     assert!(!suppressed);
 }
 
-pub(super) fn pending(session: &PeerSession, token: Arc<BmpReplay>) -> PendingReplay {
-    PendingReplay {
+pub(super) fn pending(session: &PeerSession, token: Arc<BmpReplay>) -> Box<PendingReplay> {
+    Box::new(PendingReplay {
         replay: token,
         target: None,
         deadline: tokio::time::Instant::now() + Duration::from_secs(5),
@@ -1050,7 +1050,7 @@ pub(super) fn pending(session: &PeerSession, token: Arc<BmpReplay>) -> PendingRe
         scheduling: None,
         mirrors: Vec::new(),
         reply: None,
-    }
+    })
 }
 
 #[tokio::test]

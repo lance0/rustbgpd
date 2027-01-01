@@ -122,9 +122,33 @@ pub struct BmpPeerEpoch {
     sent: std::sync::Mutex<bool>,
     abandoned: std::sync::atomic::AtomicBool,
     wake: std::sync::OnceLock<Option<std::sync::Arc<tokio::sync::Notify>>>,
+    /// Set once the session keeps its pre-policy input, and never taken back:
+    /// later changes of this epoch stay in one order with the table rows.
+    pre: std::sync::OnceLock<Box<dyn BmpPreSource>>,
+}
+
+/// A weak route back to the session that sent Peer Up. The request covers
+/// one neighbor and its connection. Admission and reply share a deadline.
+pub trait BmpPreSource: std::fmt::Debug + Send + Sync {
+    /// Return false if the session no longer accepts requests.
+    fn request(
+        &self,
+        request: BmpPostDumpRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>>;
 }
 
 impl BmpPeerEpoch {
+    /// Let collectors read the session's pre-policy table from now on. The
+    /// session calls this when it starts to keep that input, also under a Peer
+    /// Up that it has sent; only the first call counts.
+    pub fn attach_pre(&self, source: impl BmpPreSource + 'static) {
+        self.pre.get_or_init(|| Box::new(source));
+    }
+
+    pub(crate) fn pre(&self) -> Option<&dyn BmpPreSource> {
+        self.pre.get().map(|source| &**source)
+    }
+
     /// Serialize cancellation with the enqueue, not just with reservation:
     /// a permit holds capacity, not a FIFO position. No wait for channel
     /// space or collector progress occurs inside this critical section.

@@ -1568,13 +1568,14 @@ resolved.
   anything after a possibly partial frame, even with `send_hold_time = 0`.
   See [RFC 9687 implementation notes](rfc-notes.md#rfc-9687--send-hold-timer).
 
-- **BMP Adj-RIB-Out and pre-policy Adj-RIB-In streams have no automatic table
-  dump on collector (re)connect.** A collector that connects mid-life receives
-  the cached Peer Up replay but no synthesized Route Monitoring dump of
-  those views: the RFC 8671 post-policy Adj-RIB-Out stream
-  (`monitor = ["rib_out_post"]`) starts at the next outbound UPDATE,
-  exactly as the pre-policy Adj-RIB-In stream has always started at the
-  next inbound UPDATE. The post-policy Adj-RIB-In view
+- **BMP reconnect cannot recover routes the daemon did not retain.**
+  After cached Peer Up, `rib_out_post` starts at the next outbound UPDATE.
+  The default `rib_in_pre` view starts at the next inbound UPDATE unless
+  the neighbor has `retain_pre_policy = true`. With retention, the
+  [pre-policy table](configuration.md#rfc-7854-pre-policy-adj-rib-in-monitoring)
+  includes retained IPv4 and IPv6 unicast routes, even those that import
+  policy denied. Only complete families get a synthesized End-of-RIB.
+  The post-policy Adj-RIB-In view
   (`monitor = ["rib_in_post"]`) performs a per-neighbor dump of accepted
   IPv4/IPv6 unicast and VPNv4/VPNv6 routes on collector connect and Peer Up,
   with End-of-RIB per neighbor and family. The RFC 9069 Loc-RIB view
@@ -1599,9 +1600,7 @@ resolved.
   routes *before* transport stamping, so a synthesized dump would miss
   the session-side attribute rewrites (`ORIGINATOR_ID`/`CLUSTER_LIST`
   on reflection, GShut community, LLGR §4.6 form) and not be
-  byte-faithful to what was advertised; pre-policy Adj-RIB-In is
-  unreconstructable post-import (`retain_pre_policy` keeps IPv4 and IPv6
-  unicast routes, but BMP does not read them). Connect before BGP sessions establish for
+  byte-faithful to what was advertised. Connect before BGP sessions establish for
   automatic complete boundaries. For established IPv4/IPv6 unicast sessions,
   [explicit outbound replay](api.md#replay-one-peers-unicast-routes-with-terminal-eors)
   can create a new outbound boundary for eligible collectors. It reannounces
@@ -1613,6 +1612,8 @@ resolved.
   `bmp_source_drops_total` for losses and `bmp_stream_diverged` for a pending
   Peer Up or reset. A lost route mirror **after** Peer Up triggers a synthetic
   Peer Down/Peer Up reset so collectors discard the incomplete live view.
+  That reset sends no new `rib_in_pre` table: the view continues from the next
+  UPDATE, also with `retain_pre_policy`, until the collector reconnects.
   A reset with reason 2 and FSM code 0 can therefore occur without a BGP
   flap. If a session disappears before it can queue Peer Down, the BMP
   manager sends that same Peer Down itself. Connections stay open.

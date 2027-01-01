@@ -65,8 +65,9 @@ sys_descr = "fabric RR monitoring feed"
 # Production collector: BMP v3 (the default), all RIB views.
 # On (re)connect the collector receives Initiation and the cached Peer Up
 # state; the loc_rib and rib_in_post views also get a chunked table dump
-# closed by End-of-RIB. rib_in_pre and rib_out_post have no reconnect dump
-# and start at the next UPDATE. A configured collector can (re)connect at any time
+# closed by End-of-RIB. rib_in_pre gets one for neighbors with
+# retain_pre_policy; otherwise it starts at the next UPDATE, as rib_out_post
+# always does. A configured collector can (re)connect at any time
 # without a daemon restart; adding or changing a [[bmp.collectors]] entry is
 # restart-required (see the reload matrix). After a SIGHUP,
 # `rbgp config last-reload` lists such an edit as pending a restart.
@@ -162,9 +163,11 @@ At the collector, clear that peer's route state on PeerDown, as specified by
 [RFC 7854 §4.9](https://www.rfc-editor.org/rfc/rfc7854.html#section-4.9).
 Count that state teardown separately from explicit RouteMonitoring withdrawals.
 Connect the collector before feeding routes. After a BMP reconnect, cached
-PeerUp messages do not rebuild the pre-policy received table. The post-policy
-`rib_in_post` view does rebuild accepted routes with a chunked table closed by
-End-of-RIB; the pre-policy `rib_in_pre` view has no automatic reconnect dump.
+PeerUp messages do not rebuild the received table. The post-policy
+`rib_in_post` view rebuilds accepted routes with a chunked table closed by
+End-of-RIB. The pre-policy `rib_in_pre` view does so only for the IPv4 and IPv6
+unicast routes of neighbors with
+[`retain_pre_policy`](../reference/configuration.md#rfc-7854-pre-policy-adj-rib-in-monitoring).
 See the [BMP reconnect caveat](#failure-modes).
 
 The dated [withdrawal parity receipt](../artifacts/interop/bmp-passive-withdraw-parity-20260930T232148Z/README.md)
@@ -325,8 +328,9 @@ waits one second after a failed dial, then doubles the delay up to
 `reconnect_interval`. On connection it replays cached Peer Up
 state. It performs a fresh EoR-closed table dump for `loc_rib` (the
 Loc-RIB instance) and for `rib_in_post` (each live neighbor's accepted
-IPv4/IPv6 unicast and VPNv4/VPNv6 routes). Pre-policy `rib_in_pre` and
-post-policy `rib_out_post` have no automatic reconnect dump. For a late outbound collector, follow the
+IPv4/IPv6 unicast and VPNv4/VPNv6 routes). Pre-policy `rib_in_pre` gets a table
+only for neighbors with `retain_pre_policy`, and post-policy `rib_out_post` never
+does. For a late outbound collector, follow the
 [outbound capture procedure](paired-route-servers.md#inter-rs-consistency-rbgp-diff-advertised).
 Its experimental `replay-out` operation reannounces the selected peer's routes
 on the live BGP session; successful scheduling alone does not prove a complete

@@ -521,3 +521,284 @@ async fn pre_policy_page_exposes_prepend_both_local_asn_without_mutating_listed_
     f.session.negotiated = Some(Arc::new(negotiated));
     assert_eq!(page(&mut f, None, None, 10).import_local_asn_prepend, None);
 }
+
+// --- BMP pre-policy table pages -------------------------------------------
+
+use crate::session::bmp_pre::BMP_PRE_POLICY_PAGE_SIZE;
+use rustbgpd_bmp::{BmpPostDumpChunk, BmpPostDumpCursor, BmpPostDumpMessage, BmpPostDumpRequest};
+
+fn bmp_page(
+    f: &mut Fixture,
+    connection: u64,
+    cursor: Option<BmpPostDumpCursor>,
+) -> BmpPostDumpChunk {
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    f.session.answer_bmp_pre_policy_page(BmpPostDumpRequest {
+        neighbors: Arc::from([17]),
+        connections: Arc::from([connection]),
+        cursor,
+        reply,
+    });
+    answer.try_recv().unwrap()
+}
+
+fn bmp_table(f: &mut Fixture, connection: u64) -> Vec<BmpPostDumpMessage> {
+    let mut cursor = None;
+    let mut messages = Vec::new();
+    for _ in 0..1000 {
+        let chunk = bmp_page(f, connection, cursor);
+        assert!(!chunk.retry);
+        assert!(chunk.messages.len() <= BMP_PRE_POLICY_PAGE_SIZE);
+        messages.extend(chunk.messages);
+        match chunk.next {
+            Some(next) => cursor = Some(next),
+            None => return messages,
+        }
+    }
+    panic!("BMP pre-policy table did not finish");
+}
+
+fn decode_bmp_update(
+    message: &BmpPostDumpMessage,
+    four_octet_as: bool,
+    add_path_ipv4: bool,
+    add_path_families: &[(Afi, Safi)],
+) -> rustbgpd_wire::RevisedParsedUpdate {
+    let message = rustbgpd_wire::decode_message(
+        &mut message.update_pdu.clone(),
+        rustbgpd_wire::MAX_MESSAGE_LEN,
+    )
+    .unwrap();
+    let Message::Update(update) = message else {
+        panic!("BMP table row is not an UPDATE");
+    };
+    update
+        .parse_revised(four_octet_as, false, add_path_ipv4, add_path_families)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn bmp_pre_table_lists_denied_routes_and_ends_complete_families() {
+    let mut f = retaining(|_| {}).await;
+    f.announce(VALID).await;
+    f.announce(INVALID).await;
+    f.session.bmp_connection = 23;
+    let messages = bmp_table(&mut f, 23);
+    assert_eq!(messages.len(), 4, "two routes and one EOR per family");
+    let rows: Vec<_> = messages.iter().filter(|m| !m.end_of_rib).collect();
+    let ends: Vec<_> = messages.iter().filter(|m| m.end_of_rib).collect();
+    assert_eq!(rows.len(), 2, "denied routes stay in the pre-policy table");
+    assert_eq!(ends.len(), 2);
+    let announced: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let parsed = decode_bmp_update(row, true, false, &[]);
+            let prefix = Prefix::V4(parsed.update.announced[0].prefix);
+            (prefix, parsed.malformed.len())
+        })
+        .collect();
+    assert_eq!(announced.len(), 2);
+    assert!(announced.iter().all(|(_, malformed)| *malformed == 0));
+    assert!(
+        announced
+            .iter()
+            .any(|(p, _)| *p == Prefix::V4(prefix(VALID)))
+    );
+    assert!(
+        announced
+            .iter()
+            .any(|(p, _)| *p == Prefix::V4(prefix(INVALID)))
+    );
+    let v4_eor = decode_bmp_update(ends[0], true, false, &[]);
+    assert_eq!(v4_eor.update.end_of_rib_family(), Some(V4));
+    let v6_eor = decode_bmp_update(ends[1], true, false, &[]);
+    assert_eq!(v6_eor.update.end_of_rib_family(), Some(V6));
+}
+
+#[tokio::test]
+async fn bmp_pre_table_uses_the_negotiated_as2_and_add_path_framing() {
+    let mut f = retaining(|_| {}).await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![V4, V6];
+    negotiated.four_octet_as = false;
+    negotiated
+        .add_path_families
+        .insert(V4, AddPathMode::Receive);
+    negotiated
+        .add_path_families
+        .insert(V6, AddPathMode::Receive);
+    install_test_negotiated_session(&mut f.session, negotiated);
+
+    let attrs = || {
+        vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+        ]
+    };
+    let v4 = UpdateMessage::build(
+        &[Ipv4NlriEntry {
+            path_id: 7,
+            prefix: v4_prefix(1),
+        }],
+        &[],
+        &{
+            let mut attrs = attrs();
+            attrs.push(PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)));
+            attrs
+        },
+        false,
+        true,
+        Ipv4UnicastMode::Body,
+    );
+    let v6 = UpdateMessage::build(
+        &[],
+        &[],
+        &{
+            let mut attrs = attrs();
+            attrs.push(v6_reach(vec![NlriEntry {
+                path_id: 9,
+                prefix: model_prefix(1, 1),
+            }]));
+            attrs
+        },
+        false,
+        true,
+        Ipv4UnicastMode::Body,
+    );
+    f.session.process_update(v4).await;
+    f.session.process_update(v6).await;
+    f.session.bmp_connection = 31;
+    let messages = bmp_table(&mut f, 31);
+    let rows: Vec<_> = messages.iter().filter(|m| !m.end_of_rib).collect();
+    assert_eq!(rows.len(), 2);
+    let add_path = [V4, V6];
+    let mut saw_v4 = false;
+    let mut saw_v6 = false;
+    for row in rows {
+        let parsed = decode_bmp_update(row, false, true, &add_path);
+        assert_eq!(parsed.malformed, []);
+        assert!(parsed.update.attributes.iter().any(|attr| matches!(
+            attr, PathAttribute::AsPath(path) if path.segments == [AsPathSegment::AsSequence(vec![65002])]
+        )));
+        if let Some(entry) = parsed.update.announced.first() {
+            assert_eq!((entry.prefix, entry.path_id), (v4_prefix(1), 7));
+            saw_v4 = true;
+        }
+        if let Some(mp) = parsed.update.attributes.iter().find_map(|attr| match attr {
+            PathAttribute::MpReachNlri(mp) => Some(mp),
+            _ => None,
+        }) {
+            assert_eq!(mp.announced.len(), 1);
+            assert_eq!(
+                (mp.announced[0].prefix, mp.announced[0].path_id),
+                (model_prefix(1, 1), 9)
+            );
+            saw_v6 = true;
+        }
+    }
+    assert!(saw_v4 && saw_v6, "both families framed with Add-Path");
+}
+
+#[tokio::test]
+async fn bmp_pre_table_is_paged_bounded_and_does_not_build_policy_routes() {
+    let mut f = retaining(|_| {}).await;
+    super::sweep::fill(&mut f.session, Afi::Ipv4, 0..300);
+    f.session.bmp_connection = 41;
+    crate::session::inbound::reset_route_attr_bundle_constructions();
+    let first = bmp_page(&mut f, 41, None);
+    assert_eq!(first.messages.len(), BMP_PRE_POLICY_PAGE_SIZE);
+    assert!(first.messages.iter().all(|m| !m.end_of_rib));
+    assert!(first.next.is_some());
+    let mut cursor = first.next;
+    let mut messages = first.messages;
+    while let Some(next) = cursor {
+        let page = bmp_page(&mut f, 41, Some(next));
+        messages.extend(page.messages);
+        cursor = page.next;
+    }
+    assert_eq!(
+        crate::session::inbound::route_attr_bundle_constructions(),
+        0,
+        "table rows come from retained input, not the policy route builder"
+    );
+    let rows = messages.iter().filter(|m| !m.end_of_rib).count();
+    assert_eq!(rows, 300);
+    let ends = messages.iter().filter(|m| m.end_of_rib).count();
+    assert_eq!(ends, 2, "one EOR per complete unicast family");
+}
+
+#[tokio::test]
+async fn bmp_pre_table_marks_incomplete_families_without_end_of_rib() {
+    let mut f = retaining(|_| {}).await;
+    f.announce(VALID).await;
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.session.bmp_connection = 43;
+    let messages = bmp_table(&mut f, 43);
+    assert_eq!(messages.len(), 2);
+    let row = decode_bmp_update(&messages[0], true, false, &[]);
+    assert_eq!(row.update.announced[0].prefix, prefix(VALID));
+    let marker = decode_bmp_update(&messages[1], true, false, &[]);
+    assert_eq!(
+        marker.update.end_of_rib_family(),
+        Some(V6),
+        "only the complete family ends"
+    );
+}
+
+#[tokio::test]
+async fn bmp_pre_table_stops_for_another_connection_and_without_retention() {
+    let mut f = retaining(|_| {}).await;
+    super::sweep::fill(&mut f.session, Afi::Ipv4, 0..300);
+    f.session.bmp_connection = 53;
+    let cursor = bmp_page(&mut f, 53, None).next;
+    assert!(cursor.is_some());
+    let other = bmp_page(&mut f, 54, cursor.clone());
+    assert!(other.messages.is_empty() && other.next.is_none());
+    f.session.set_retain_pre_policy(false);
+    let off = bmp_page(&mut f, 53, cursor.clone());
+    assert!(off.messages.is_empty() && off.next.is_none());
+    // Turned on again, the store is empty until the neighbor has sent its
+    // routes again, so IPv4 must not end.
+    f.session.set_retain_pre_policy(true);
+    let on = bmp_page(&mut f, 53, cursor);
+    assert!(on.messages.is_empty() && on.next.is_none());
+}
+
+/// The rows a refresh left behind are not in the table, so the family is
+/// complete before they are removed.
+#[tokio::test]
+async fn bmp_pre_table_ends_a_family_while_a_finished_refresh_is_swept() {
+    let mut f = retaining(|_| {}).await;
+    f.announce(VALID).await;
+    f.announce(INVALID).await;
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.announce(VALID).await;
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    assert!(f.session.retention_sweeping());
+    f.session.bmp_connection = 61;
+    let messages = bmp_table(&mut f, 61);
+    let ends = messages.iter().filter(|m| m.end_of_rib).count();
+    assert_eq!((messages.len(), ends), (3, 2), "one route and both markers");
+    let row = decode_bmp_update(&messages[0], true, false, &[]);
+    assert_eq!(row.update.announced[0].prefix, prefix(VALID));
+}
+
+/// Another Peer Down and Peer Up would empty every view that a connected
+/// collector has of the neighbor.
+#[tokio::test]
+async fn a_retention_change_leaves_connected_collectors_alone() {
+    let mut f = retaining(|_| {}).await;
+    let (events, mut sent) = mpsc::channel(8);
+    f.session.bmp_tx = Some(events);
+    f.session.start_bmp_stream();
+    assert!(matches!(
+        sent.try_recv(),
+        Ok(rustbgpd_bmp::BmpEvent::PeerUp { .. })
+    ));
+    for retain in [false, true] {
+        f.session.set_retain_pre_policy(retain);
+        assert!(sent.try_recv().is_err(), "retention {retain}");
+    }
+}

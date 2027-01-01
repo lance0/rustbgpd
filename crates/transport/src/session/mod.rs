@@ -18,6 +18,7 @@ macro_rules! quiet_log {
 
 #[cfg(feature = "bench-internals")]
 pub(crate) mod bench_outbound;
+mod bmp_pre;
 mod commands;
 pub(crate) mod export;
 mod family_limits;
@@ -388,7 +389,9 @@ pub(crate) struct PeerSession {
     writer_bulk_admitted: u64,
     /// The writer backlog this session publishes as it admits.
     writer_bytes: Option<Arc<writer::WriterBytes>>,
-    pending_replay: Option<replay::PendingReplay>,
+    // Keep the large explicit replay operation off idle sessions. The reader
+    // for retained BMP input and this pointer together fit its old slot.
+    pending_replay: Option<Box<replay::PendingReplay>>,
     pending_outbound: Option<outbound::PendingOutbound>,
     outbound_admission_timer: Option<Pin<Box<Sleep>>>,
     /// The writer's completion watermark while the admission deadline runs;
@@ -681,6 +684,9 @@ pub(crate) struct PeerSession {
     /// The current BGP connection in BMP. A redial keeps the session identity,
     /// and the RIB can still work through the changes of the old connection.
     bmp_connection: u64,
+    /// Weak route back to this session for BMP pre-policy pages. Only set when
+    /// a collector monitors pre-policy input.
+    bmp_pre_commands: Option<mpsc::WeakSender<PeerCommand>>,
     /// RPKI/ASPA validation snapshot for import policy evaluation.
     /// `None` when RPKI not configured or in tests.
     validation_rx: Option<watch::Receiver<rustbgpd_rpki::ValidationSnapshot>>,
@@ -3385,6 +3391,7 @@ impl PeerSession {
             bmp_peer_down_handoff: None,
             bmp_epoch: None,
             bmp_connection: 0,
+            bmp_pre_commands: None,
             validation_rx,
             local_open_pdu: None,
             remote_open_pdu: None,
@@ -3573,8 +3580,10 @@ impl PeerSession {
                         remote.map_or(0, |a| a.port()),
                     )
                 });
+        let epoch = Arc::default();
+        self.attach_bmp_pre_source(&epoch);
         BmpEvent::PeerUp {
-            epoch: Arc::default(),
+            epoch,
             connection_id: self.bmp_connection,
             peer_info: self.build_bmp_peer_info(),
             local_open: self.local_open_pdu.clone().unwrap_or_default(),

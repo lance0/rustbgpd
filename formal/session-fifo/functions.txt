@@ -1,9 +1,9 @@
-reviewed: 50d9da2638fb9984
-crates/transport/src/handle.rs PeerCommand::is_canceled_read 5c6f29867d17098c
+reviewed: 29ed9f8be6c37ab2
+crates/transport/src/handle.rs PeerCommand::is_canceled_read 8cde0e98943a3431
 crates/transport/src/handle.rs PeerCommand::closes_session 13689552ddbefd4c
 crates/transport/src/session/shared_group.rs PeerSession::admit_control_command 2db96d86974e5b97
 crates/transport/src/session/shared_group.rs PeerSession::handle_read_during_wait fcbf4c1c20b1c898
-crates/transport/src/session/shared_group.rs PeerSession::serve_control_head 1b37d059b4378ddf
+crates/transport/src/session/shared_group.rs PeerSession::serve_control_head e7d5641b871829af
 crates/transport/src/session/shared_group.rs PeerSession::try_serve_control_head 763b2648b0712326
 crates/transport/src/session/shared_group.rs PeerSession::serve_deferred_reads 54b0a02021776525
 crates/transport/src/session/shared_group.rs PeerSession::deferred_commands_stop b90f4577f9de6a7b
@@ -19,4 +19,4 @@ crates/transport/src/session/outbound.rs PeerSession::handle_outbound_route_upda
 crates/transport/src/session/outbound.rs PeerSession::drain_outbound_before_close 711d2d585d9493d8
 crates/transport/src/session/outbound.rs PeerSession::expire_outbound_admission 60f4f9bbf2fa4447
 crates/transport/src/session/replay.rs PeerSession::await_replay_admission ec634781a6b7854e
-crates/transport/src/session/replay.rs poll_completion 6391e86ef84120a8
+crates/transport/src/session/replay.rs poll_completion 0c601fdcbaf462ce

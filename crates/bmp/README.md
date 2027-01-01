@@ -13,7 +13,8 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
   scope)
 - Per-collector async TCP client with automatic reconnect and backoff
 - Fan-out manager distributes events to all connected collectors
-- Peer Up replay on collector reconnect
+- Peer Up replay on collector reconnect, followed by the retained pre-policy
+  IPv4 and IPv6 unicast table for neighbors with `retain_pre_policy`
 - Periodic Stats Reports for each peer carry the pre-policy Adj-RIB-In route
   count only when it is exact: RFC 9972 type 19 per negotiated IPv4/IPv6
   unicast family, plus the RFC 7854 total (type 7) and its RFC 9972 twin

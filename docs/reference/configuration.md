@@ -6549,10 +6549,50 @@ queue admission. Pre-policy Adj-RIB-Out (O=1, L=0) is not implemented.
 
 Note: the `rib_out_post` stream is live-only. A collector that connects (or
 reconnects) mid-session receives Peer Up state replay but no synthesized
-table dump of already-advertised routes. The pre-policy `rib_in_pre` stream has
-the same limitation. The `rib_in_post` and `loc_rib` views below do send a
-table. See
-[docs/reference/known-issues.md](known-issues.md).
+table dump of already-advertised routes. See
+[known issues](known-issues.md).
+
+### RFC 7854 pre-policy Adj-RIB-In monitoring
+
+The default `monitor = ["rib_in_pre"]` mirrors incoming UPDATEs before
+import policy. To receive a table on each collector connection, set
+`retain_pre_policy = true` on the neighbor. After Peer Up, the collector
+gets the retained IPv4 and IPv6 unicast routes, including routes that
+import policy rejected. Each complete negotiated unicast family ends with
+End-of-RIB, even if empty. The marker says that the collector has what the
+neighbor has announced so far, not that the neighbor has finished.
+
+While the [kept routes](#keep-pre-policy-routes-retain_pre_policy) of a family
+are not complete, its table has no End-of-RIB: the collector gets the routes that
+are there and cannot assume that they are all. This includes the time of a route
+refresh with an end marker (RFC 7313). The daemon does not send the End-of-RIB
+later on the same connection; reconnect the collector for a complete table. After
+a graceful restart of the neighbor, its own End-of-RIB for the family completes
+the table.
+
+The table has every route given to import policy. Routes that the daemon drops
+before that are missing, even though their live UPDATEs are mirrored: an AS path
+loop, a failed first-AS, next-hop or role (OTC) check, or a malformed UPDATE that
+is treated as a withdrawal. A route that the neighbor leaves out of a refresh
+without a withdrawal leaves the kept routes, but BMP has no message for that, so a
+connected collector keeps it until it reconnects.
+
+Changing `retain_pre_policy` does not disturb connected collectors. A collector
+that connects after the setting is turned on gets the table.
+
+The daemon rebuilds table UPDATEs from decoded attributes with the
+session's AS width and Add-Path receive framing. The L and O flags are
+clear. Live UPDATEs keep their original bytes. A live change that arrives
+while the daemon reads a page follows the rows of that page and precedes
+its synthesized End-of-RIB markers. Changes arriving during that drain
+wait for the next drain. A route can appear twice, and changes behind
+the cursor can arrive after End-of-RIB. Apply messages in stream order.
+
+Without retention, or for other families, a late collector gets Peer Up
+and subsequent live UPDATEs only. There is no synthesized End-of-RIB or
+BMP indication that the table is missing. A live End-of-RIB from the
+neighbor does not fill the gap. Connecting a collector never requests
+a route refresh from the neighbor.
 
 ### RFC 7854 post-policy Adj-RIB-In monitoring
 

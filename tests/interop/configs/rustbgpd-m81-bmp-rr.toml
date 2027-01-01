@@ -74,6 +74,7 @@ description = "gobgp-pe1"
 hold_time = 90
 route_reflector_client = true
 families = ["ipv4_unicast", "ipv6_unicast", "l3vpn_ipv4_unicast"]
+retain_pre_policy = true
 import_policy_chain = ["m81-bmp-policy-rejects"]
 
 [[neighbors]]

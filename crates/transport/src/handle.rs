@@ -1248,6 +1248,12 @@ pub enum PeerCommand {
         /// Reply channel.
         reply: oneshot::Sender<PrePolicyPage>,
     },
+    /// One bounded pre-policy Adj-RIB-In page for BMP.
+    /// Read-only - must not mutate session state or counters.
+    BmpPrePolicyPage {
+        /// One neighbor and its connection; the reply carries the chunk.
+        request: Box<rustbgpd_bmp::BmpPostDumpRequest>,
+    },
     /// Snapshot this session's live import-chain per-term hit counters
     /// (ADR-0096 Decision 3.3, the import-side read surface). Read-only
     /// — must not mutate session state or counters. `None` when no
@@ -1278,6 +1284,7 @@ impl PeerCommand {
             Self::ExplainImportPolicy { reply, .. } => reply.is_closed(),
             Self::ListRejectedRoutes { reply, .. } => reply.is_closed(),
             Self::ListPrePolicyRoutes { reply, .. } => reply.is_closed(),
+            Self::BmpPrePolicyPage { request } => request.reply.is_closed(),
             Self::QueryImportPolicyTermHits { reply } => reply.is_closed(),
             _ => false,
         }
@@ -1293,6 +1300,7 @@ impl PeerCommand {
             Self::ExplainImportPolicy { reply, .. } => reply.poll_closed(cx).is_ready(),
             Self::ListRejectedRoutes { reply, .. } => reply.poll_closed(cx).is_ready(),
             Self::ListPrePolicyRoutes { reply, .. } => reply.poll_closed(cx).is_ready(),
+            Self::BmpPrePolicyPage { request } => request.reply.poll_closed(cx).is_ready(),
             Self::QueryImportPolicyTermHits { reply } => reply.poll_closed(cx).is_ready(),
             _ => false,
         }
@@ -3273,6 +3281,7 @@ impl PeerHandle {
         fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
     ) -> Self {
         let (tx, rx) = mpsc::channel(COMMAND_BUFFER);
+        let bmp_pre_commands = (config.bmp_rib_in_pre && bmp_tx.is_some()).then(|| tx.downgrade());
         let (import_publication, import_policy_counters) = watch::channel(None);
         let gr_retained_connection = RetainedConnectionState::default();
         let retained_connection = gr_retained_connection.clone();
@@ -3309,6 +3318,7 @@ impl PeerHandle {
                     session_identity,
                     tcp_ao_generation,
                 );
+                session.set_bmp_pre_commands(bmp_pre_commands);
                 session.set_import_policy_counters(import_publication);
                 session.set_fleet_ingest(fleet_ingest);
                 session.gr_retained_connection = retained_connection;
@@ -3477,6 +3487,7 @@ impl PeerHandle {
         fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
     ) -> Self {
         let (tx, rx) = mpsc::channel(COMMAND_BUFFER);
+        let bmp_pre_commands = (config.bmp_rib_in_pre && bmp_tx.is_some()).then(|| tx.downgrade());
         let (import_publication, import_policy_counters) = watch::channel(None);
         let gr_retained_connection = RetainedConnectionState::default();
         let retained_connection = gr_retained_connection.clone();
@@ -3516,6 +3527,7 @@ impl PeerHandle {
                     tcp_ao_selected_owner,
                     tcp_ao_generation,
                 );
+                session.set_bmp_pre_commands(bmp_pre_commands);
                 session.set_import_policy_counters(import_publication);
                 session.set_fleet_ingest(fleet_ingest);
                 session.gr_retained_connection = retained_connection;
