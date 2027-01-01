@@ -2417,6 +2417,10 @@ fn inapplicable_next_hop_omitted_for_evpn_rtc_and_bgpls_in_explain() {
 
     for (family, expected) in [
         (RouteFamily::Evpn, None),
+        (RouteFamily::Ipv4Flowspec, None),
+        (RouteFamily::Ipv6Flowspec, None),
+        (RouteFamily::Vpnv4Flowspec, None),
+        (RouteFamily::Vpnv6Flowspec, None),
         (RouteFamily::RtConstrain, Some("192.0.2.9")),
         (RouteFamily::BgpLs, Some("192.0.2.9")),
         (RouteFamily::BgpLsVpn, Some("192.0.2.9")),

@@ -6018,7 +6018,10 @@ warning reports the export pass. An IPv4 address does not apply to an IPv6
 unicast route, whose `MP_REACH_NLRI` next hop must be IPv6 (RFC 2545
 §3). The last applicable next-hop action still wins, even within one
 `.rpol` term: an IPv4 action after an IPv6 rewrite leaves that rewrite
-in effect on IPv6 routes.
+in effect on IPv6 routes. Within a single `.rpol` term on RTC or BGP-LS,
+however, a later `set next-hop self` replaces an earlier explicit address
+(leaving no rewrite, because `self` does not apply to those families);
+put them in separate terms to keep the explicit address.
 rustbgpd does not originate 6PE or 6VPE routes and never converts an IPv4
 `set_next_hop` into an IPv4-mapped IPv6 address. To set one deliberately, give
 the IPv6 form, such as `"::ffff:192.0.2.9"`. A received IPv4-mapped next hop
