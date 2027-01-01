@@ -11,30 +11,30 @@ const GRACEFUL: Settings = (true, false);
 
 #[tokio::test]
 async fn blackhole_reverted_while_live_then_graceful_after_retirement() {
-    exercise(&[BLACKHOLE, BOTH, GRACEFUL], OFF, false).await;
+    Box::pin(exercise(&[BLACKHOLE, BOTH, GRACEFUL], OFF, false)).await;
 }
 
 #[tokio::test]
 async fn graceful_reverted_while_live_then_blackhole_after_retirement() {
-    exercise(&[GRACEFUL, BOTH, BLACKHOLE], OFF, false).await;
+    Box::pin(exercise(&[GRACEFUL, BOTH, BLACKHOLE], OFF, false)).await;
 }
 
 #[tokio::test]
 async fn reverting_both_at_once_keeps_the_original_deadline() {
-    exercise(&[BOTH], OFF, false).await;
+    Box::pin(exercise(&[BOTH], OFF, false)).await;
 }
 
 #[tokio::test]
 async fn reverting_only_one_still_withdraws() {
     for remaining in [GRACEFUL, BLACKHOLE] {
-        exercise(&[BOTH], remaining, false).await;
+        Box::pin(exercise(&[BOTH], remaining, false)).await;
     }
 }
 
 #[tokio::test]
 async fn another_groups_policy_edit_neither_consumes_nor_creates_a_retry() {
-    exercise(&[BLACKHOLE, BOTH, GRACEFUL], OFF, true).await;
-    exercise(&[BOTH], BLACKHOLE, true).await;
+    Box::pin(exercise(&[BLACKHOLE, BOTH, GRACEFUL], OFF, true)).await;
+    Box::pin(exercise(&[BOTH], BLACKHOLE, true)).await;
 }
 
 #[tokio::test]

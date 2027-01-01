@@ -4,6 +4,21 @@ use std::net::Ipv6Addr;
 
 use crate::DecodeError;
 use crate::constants::{attr_flags, attr_type};
+use crate::error::EncodeError;
+use crate::vpn::MplsLabelEntry;
+
+/// `SRv6` L3 Service TLV type (RFC 9252 section 2).
+const SRV6_L3_SERVICE_TLV_TYPE: u8 = 5;
+/// `SRv6` SID Information Sub-TLV type (RFC 9252 section 3.1).
+const SRV6_SID_INFORMATION_SUB_TLV_TYPE: u8 = 1;
+/// `SRv6` SID Structure Sub-Sub-TLV type (RFC 9252 section 3.2.1).
+const SRV6_SID_STRUCTURE_SUB_SUB_TLV_TYPE: u8 = 1;
+/// Width of the RFC 8277 VPN label value in bits.
+const SRV6_VPN_LABEL_BITS: u16 = 20;
+/// Width of the SID Structure Sub-Sub-TLV value in octets.
+const SRV6_SID_STRUCTURE_LEN: u16 = 6;
+/// Implicit NULL VPN label value used without SID transposition.
+const SRV6_VPN_IMPLICIT_NULL: u32 = 3;
 
 /// Decoded first instance of an RFC 9252 L3 or L2 Service TLV.
 ///
@@ -50,6 +65,152 @@ pub struct Srv6SidStructure {
     pub transposition_length: u8,
     /// Offset of those bits in the SID value.
     pub transposition_offset: u8,
+}
+
+impl Srv6SidStructure {
+    /// Build a SID Structure Sub-Sub-TLV without label transposition.
+    #[must_use]
+    pub const fn new(
+        locator_block_length: u8,
+        locator_node_length: u8,
+        function_length: u8,
+        argument_length: u8,
+    ) -> Self {
+        Self {
+            locator_block_length,
+            locator_node_length,
+            function_length,
+            argument_length,
+            transposition_length: 0,
+            transposition_offset: 0,
+        }
+    }
+
+    /// Build a SID Structure Sub-Sub-TLV carrying part of the SID in an
+    /// RFC 8277 VPN label field (RFC 9252 sections 3.2.1, 4, 5.1, 5.2).
+    #[must_use]
+    pub const fn with_transposition(
+        locator_block_length: u8,
+        locator_node_length: u8,
+        function_length: u8,
+        argument_length: u8,
+        transposition_length: u8,
+        transposition_offset: u8,
+    ) -> Self {
+        Self {
+            locator_block_length,
+            locator_node_length,
+            function_length,
+            argument_length,
+            transposition_length,
+            transposition_offset,
+        }
+    }
+}
+
+/// Encode a complete Prefix-SID path attribute carrying one RFC 9252 `SRv6` L3
+/// Service TLV with one SID Information Sub-TLV and one SID Structure
+/// Sub-Sub-TLV.
+///
+/// Returns the 40-byte attribute (flags, type, length, and value) and the
+/// 20-bit RFC 8277 VPN label entry. Without transposition the label is
+/// Implicit NULL (3). With transposition, the transposed SID bits are cleared
+/// in the advertised SID and placed in the high-order label bits; function
+/// bits outside the transposed range remain in the SID. The endpoint behavior
+/// is encoded as given, including unknown codepoints.
+///
+/// # Errors
+///
+/// Returns [`EncodeError::ValueOutOfRange`] when the L3 structure has a
+/// nonzero argument length, exceeds 128 bits, the SID has nonzero padding
+/// bits after the structure, transposes at a nonzero offset with zero length,
+/// transposes more than 20 bits, or transposes outside the SID Function part.
+pub fn encode_prefix_sid_l3_service(
+    full_sid: Ipv6Addr,
+    endpoint_behavior: u16,
+    structure: Srv6SidStructure,
+) -> Result<([u8; 40], MplsLabelEntry), EncodeError> {
+    if structure.argument_length != 0 {
+        return Err(EncodeError::ValueOutOfRange {
+            field: "SRv6 SID Structure argument length",
+            value: structure.argument_length.to_string(),
+        });
+    }
+    let function_start =
+        u16::from(structure.locator_block_length) + u16::from(structure.locator_node_length);
+    let total = function_start + u16::from(structure.function_length);
+    if total > 128 {
+        return Err(EncodeError::ValueOutOfRange {
+            field: "SRv6 SID Structure length",
+            value: total.to_string(),
+        });
+    }
+    let padding_bits = 128 - total;
+    if u128::from(full_sid).trailing_zeros() < u32::from(padding_bits) {
+        return Err(EncodeError::ValueOutOfRange {
+            field: "SRv6 SID padding",
+            value: format!("{padding_bits} low bits must be zero"),
+        });
+    }
+    let offset = u16::from(structure.transposition_offset);
+    let length = u16::from(structure.transposition_length);
+    if length == 0 && offset != 0 {
+        return Err(EncodeError::ValueOutOfRange {
+            field: "SRv6 SID transposition offset",
+            value: offset.to_string(),
+        });
+    }
+    if length > SRV6_VPN_LABEL_BITS {
+        return Err(EncodeError::ValueOutOfRange {
+            field: "SRv6 transposition length",
+            value: length.to_string(),
+        });
+    }
+    if length != 0 && (offset < function_start || offset + length > total) {
+        return Err(EncodeError::ValueOutOfRange {
+            field: "SRv6 SID transposition",
+            value: format!("offset {offset} length {length} outside function"),
+        });
+    }
+    let (advertised_sid, label_value) = if length == 0 {
+        (full_sid, SRV6_VPN_IMPLICIT_NULL)
+    } else {
+        let shift = 128 - offset - length;
+        let mask = ((1_u128 << length) - 1) << shift;
+        let bits = (u128::from(full_sid) & mask) >> shift;
+        let bits = u32::try_from(bits).map_err(|_| EncodeError::ValueOutOfRange {
+            field: "SRv6 transposition length",
+            value: length.to_string(),
+        })?;
+        (
+            Ipv6Addr::from(u128::from(full_sid) & !mask),
+            bits << (SRV6_VPN_LABEL_BITS - length),
+        )
+    };
+    let label = MplsLabelEntry::try_new(label_value, 0, true)?;
+
+    // Flags 0xc0, type 40, length 37, then RFC 9252 TLV/Sub-TLV/Sub-Sub-TLV.
+    let mut bytes = [0_u8; 40];
+    bytes[0] = attr_flags::OPTIONAL | attr_flags::TRANSITIVE;
+    bytes[1] = attr_type::PREFIX_SID;
+    bytes[2] = 37;
+    bytes[3] = SRV6_L3_SERVICE_TLV_TYPE;
+    bytes[4..6].copy_from_slice(&34_u16.to_be_bytes());
+    bytes[7] = SRV6_SID_INFORMATION_SUB_TLV_TYPE;
+    bytes[8..10].copy_from_slice(&30_u16.to_be_bytes());
+    bytes[11..27].copy_from_slice(&advertised_sid.octets());
+    bytes[28..30].copy_from_slice(&endpoint_behavior.to_be_bytes());
+    bytes[31] = SRV6_SID_STRUCTURE_SUB_SUB_TLV_TYPE;
+    bytes[32..34].copy_from_slice(&SRV6_SID_STRUCTURE_LEN.to_be_bytes());
+    bytes[34..40].copy_from_slice(&[
+        structure.locator_block_length,
+        structure.locator_node_length,
+        structure.function_length,
+        structure.argument_length,
+        structure.transposition_length,
+        structure.transposition_offset,
+    ]);
+    Ok((bytes, label))
 }
 
 #[cfg(kani)]
@@ -580,6 +741,7 @@ fn tlv_u16_u16(value: &[u8]) -> Result<(u16, &[u8], &[u8]), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attribute::PathAttribute;
     use crate::constants::attr_type;
 
     fn generic_error(type_code: u8, value: &[u8]) -> &'static str {
@@ -661,5 +823,214 @@ mod tests {
             validate(attr_type::SFP, &[1, 0, 0, 2, 0, 4, 0, 0, 0, 0]),
             Ok(())
         ));
+    }
+
+    fn captured_hex(text: &str) -> [u8; 40] {
+        assert_eq!(text.len(), 80);
+        std::array::from_fn(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    #[test]
+    fn srv6_l3_service_encoder_matches_frr_captures() {
+        // Complete Prefix-SID attributes captured from FRR 10.7.1.
+        // Function 1 for shared DT46 and per-family DT4, 2 for DT6.
+        let structure = Srv6SidStructure::with_transposition(32, 16, 16, 0, 16, 48);
+        let cases = [
+            (
+                "fd00:1:1:1::",
+                20_u16,
+                16_u32,
+                "fd00:1:1::",
+                "c028250500220001001e00fd00000100010000000000000000000000001400010006201010001030",
+            ),
+            (
+                "fd00:2:2:1::",
+                20,
+                16,
+                "fd00:2:2::",
+                "c028250500220001001e00fd00000200020000000000000000000000001400010006201010001030",
+            ),
+            (
+                "fd00:2:2:1::",
+                64,
+                16,
+                "fd00:2:2::",
+                "c028250500220001001e00fd00000200020000000000000000000000004000010006201010001030",
+            ),
+            (
+                "fd00:2:2:2::",
+                62,
+                32,
+                "fd00:2:2::",
+                "c028250500220001001e00fd00000200020000000000000000000000003e00010006201010001030",
+            ),
+            (
+                "fd00:2:2:1::",
+                63,
+                16,
+                "fd00:2:2::",
+                "c028250500220001001e00fd00000200020000000000000000000000003f00010006201010001030",
+            ),
+        ];
+        for (full, behavior, expected_label, advertised, captured) in cases {
+            let (bytes, label) =
+                encode_prefix_sid_l3_service(full.parse().unwrap(), behavior, structure).unwrap();
+            assert_eq!(bytes, captured_hex(captured));
+            assert_eq!(
+                label,
+                MplsLabelEntry::try_new(expected_label, 0, true).unwrap()
+            );
+
+            let parsed = crate::attribute::decode_path_attributes(&bytes, true, &[]).unwrap();
+            let [PathAttribute::Unknown(raw)] = parsed.as_slice() else {
+                panic!("Prefix-SID must remain raw");
+            };
+            assert_eq!(raw.flags, 0xc0);
+            assert_eq!(raw.type_code, attr_type::PREFIX_SID);
+            let decoded = decode_prefix_sid_services(&raw.data).unwrap();
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded[0].tlv_type, 5);
+            let sid = &decoded[0].sids[0];
+            assert_eq!(sid.sid_value, advertised.parse::<Ipv6Addr>().unwrap());
+            assert_eq!(sid.endpoint_behavior, behavior);
+            assert_eq!(sid.flags, 0);
+            assert_eq!(sid.structures, vec![structure]);
+        }
+    }
+
+    #[test]
+    fn srv6_l3_service_without_transposition_is_implicit_null() {
+        let structure = Srv6SidStructure::new(32, 16, 16, 0);
+        let sid: Ipv6Addr = "fd00:1:1:4::".parse().unwrap();
+        let (bytes, label) = encode_prefix_sid_l3_service(sid, 19, structure).unwrap();
+        assert_eq!(label, MplsLabelEntry::try_new(3, 0, true).unwrap());
+        assert_eq!(
+            bytes,
+            captured_hex(
+                "c028250500220001001e00fd00000100010004000000000000000000001300010006201010000000"
+            )
+        );
+        let parsed = crate::attribute::decode_path_attributes(&bytes, true, &[]).unwrap();
+        let [PathAttribute::Unknown(raw)] = parsed.as_slice() else {
+            panic!("Prefix-SID must remain raw");
+        };
+        let decoded = decode_prefix_sid_services(&raw.data).unwrap();
+        assert_eq!(decoded[0].sids[0].sid_value, sid);
+        assert_eq!(decoded[0].sids[0].endpoint_behavior, 19);
+        assert_eq!(decoded[0].sids[0].structures, vec![structure]);
+
+        for behavior in [18_u16, 20, 0xffff] {
+            let (bytes, _) = encode_prefix_sid_l3_service(sid, behavior, structure).unwrap();
+            let parsed = crate::attribute::decode_path_attributes(&bytes, true, &[]).unwrap();
+            let [PathAttribute::Unknown(raw)] = parsed.as_slice() else {
+                panic!("Prefix-SID must remain raw");
+            };
+            let decoded = decode_prefix_sid_services(&raw.data).unwrap();
+            assert_eq!(decoded[0].sids[0].endpoint_behavior, behavior);
+        }
+    }
+
+    #[test]
+    fn srv6_partial_transposition_preserves_unshifted_function_bits() {
+        // A 24-bit function transposing its lower 20 bits keeps the upper 4
+        // bits in the advertised SID (RFC 9252 section 4 example).
+        let structure = Srv6SidStructure::with_transposition(32, 16, 24, 0, 20, 52);
+        let base: u128 = u128::from("fd00:1:1::".parse::<Ipv6Addr>().unwrap());
+        let function = 0x12_3456_u128;
+        let full = Ipv6Addr::from(base | (function << 56));
+        let (bytes, label) = encode_prefix_sid_l3_service(full, 20, structure).unwrap();
+        assert_eq!(label, MplsLabelEntry::try_new(0x2_3456, 0, true).unwrap());
+        let parsed = crate::attribute::decode_path_attributes(&bytes, true, &[]).unwrap();
+        let [PathAttribute::Unknown(raw)] = parsed.as_slice() else {
+            panic!("Prefix-SID must remain raw");
+        };
+        let decoded = decode_prefix_sid_services(&raw.data).unwrap();
+        let advertised = decoded[0].sids[0].sid_value;
+        assert_eq!(advertised, "fd00:1:1:1000::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            u128::from(advertised) | (u128::from(label.label) << 56),
+            u128::from(full)
+        );
+    }
+
+    #[test]
+    fn srv6_l3_structure_rejects_unfit_values() {
+        let sid: Ipv6Addr = "fd00:1:1::".parse().unwrap();
+        let cases = [
+            (
+                Srv6SidStructure::new(64, 32, 33, 0),
+                "SRv6 SID Structure length",
+            ),
+            (
+                Srv6SidStructure::new(32, 16, 16, 16),
+                "SRv6 SID Structure argument length",
+            ),
+            (
+                Srv6SidStructure::with_transposition(32, 16, 24, 0, 21, 48),
+                "SRv6 transposition length",
+            ),
+            (
+                Srv6SidStructure::with_transposition(32, 16, 8, 0, 16, 48),
+                "SRv6 SID transposition",
+            ),
+            (
+                Srv6SidStructure::with_transposition(32, 16, 16, 0, 1, 64),
+                "SRv6 SID transposition",
+            ),
+            (
+                Srv6SidStructure::with_transposition(32, 16, 16, 0, 16, 49),
+                "SRv6 SID transposition",
+            ),
+            (
+                Srv6SidStructure::with_transposition(32, 16, 16, 0, 0, 1),
+                "SRv6 SID transposition offset",
+            ),
+        ];
+        for (structure, expected_field) in cases {
+            match encode_prefix_sid_l3_service(sid, 20, structure) {
+                Err(EncodeError::ValueOutOfRange { field, .. }) => {
+                    assert_eq!(field, expected_field);
+                }
+                other => panic!("unexpected result {other:?}"),
+            }
+        }
+        assert!(
+            encode_prefix_sid_l3_service(sid, 20, Srv6SidStructure::new(64, 32, 32, 0)).is_ok()
+        );
+
+        // RFC 8986 section 3.1: bits after LOC:FUNCT:ARG must be zero, both
+        // with and without transposition, and for the 0/128 boundaries.
+        for structure in [
+            Srv6SidStructure::new(32, 16, 16, 0),
+            Srv6SidStructure::with_transposition(32, 16, 16, 0, 16, 48),
+        ] {
+            let error =
+                encode_prefix_sid_l3_service("fd00:1:1:1::1".parse().unwrap(), 20, structure)
+                    .unwrap_err();
+            assert!(matches!(
+                error,
+                EncodeError::ValueOutOfRange {
+                    field: "SRv6 SID padding",
+                    ..
+                }
+            ));
+        }
+        let zero = Srv6SidStructure::new(0, 0, 0, 0);
+        assert!(encode_prefix_sid_l3_service("::".parse().unwrap(), 20, zero).is_ok());
+        assert!(matches!(
+            encode_prefix_sid_l3_service("::1".parse().unwrap(), 20, zero).unwrap_err(),
+            EncodeError::ValueOutOfRange {
+                field: "SRv6 SID padding",
+                ..
+            }
+        ));
+        assert!(
+            encode_prefix_sid_l3_service(
+                "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
+                20,
+                Srv6SidStructure::new(64, 32, 32, 0),
+            )
+            .is_ok()
+        );
     }
 }

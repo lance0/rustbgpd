@@ -1009,3 +1009,129 @@ async fn vpn_envelope_advances_in_time_budgeted_slices_and_releases_them() {
         "every route released by the final advance"
     );
 }
+
+/// Only our own service leaves without Partial. The same bytes received from
+/// a peer must still pass through the ordinary unknown-transitive encoder.
+#[tokio::test]
+async fn vpn_origin_and_reflection_use_distinct_prefix_sid_flags() {
+    for remote in [65001, 65002] {
+        check_vpn_services(remote, None).await;
+    }
+}
+
+#[tokio::test]
+async fn vpn_export_uses_session_local_asn_and_keeps_srv6_sid_bytes() {
+    use rustbgpd_fsm::LocalAsnMode::{KeepGlobal, PrependBoth, Replace};
+    for mode in [Replace, KeepGlobal, PrependBoth] {
+        check_vpn_services(65003, Some(mode)).await;
+    }
+}
+
+async fn check_vpn_services(remote_asn: u32, mode: Option<rustbgpd_fsm::LocalAsnMode>) {
+    use rustbgpd_rib::{LocalVpnRoute, VpnRibRoute};
+    use rustbgpd_wire::{ExtendedCommunity, Srv6SidStructure, VpnRouteKey};
+    for (afi, prefix, behavior) in [
+        (
+            Afi::Ipv4,
+            VpnPrefix::v4(Ipv4Addr::new(10, 0, 1, 0), 24).unwrap(),
+            19,
+        ),
+        (
+            Afi::Ipv6,
+            VpnPrefix::v6("2001:db8:10::".parse().unwrap(), 64).unwrap(),
+            18,
+        ),
+    ] {
+        let family = (afi, Safi::MplsVpn);
+        let local = LocalVpnRoute {
+            key: VpnRouteKey {
+                prefix,
+                ..make_vpn_rib_route(16).nlri.key()
+            },
+            next_hop: "2001:db8::7".parse().unwrap(),
+            route_targets: vec![ExtendedCommunity::new(0x0002_fde9_0000_0064)],
+            sid: "2001:db8:111:1:1::".parse().unwrap(),
+            behavior,
+            structure: Srv6SidStructure::with_transposition(40, 24, 16, 0, 16, 64),
+        };
+        let (bytes, label) =
+            rustbgpd_wire::encode_prefix_sid_l3_service(local.sid, behavior, local.structure)
+                .unwrap();
+        let own = VpnRibRoute::try_from(local).unwrap();
+        let mut learned = make_vpn_rib_route(16);
+        learned.nlri.prefix = prefix;
+        learned.next_hop = own.next_hop;
+        let mut attrs = learned.attributes.to_vec();
+        attrs.extend(rustbgpd_wire::attribute::decode_path_attributes(&bytes, true, &[]).unwrap());
+        learned.attributes = AttrSet::new(attrs);
+        let (mut session, _rib_rx) = make_test_session_with_rib(65001, remote_asn);
+        if let Some(mode) = mode {
+            session.config.peer = session
+                .config
+                .peer
+                .clone()
+                .with_local_asn(65100)
+                .with_local_asn_mode(mode);
+        }
+        let (client, mut server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        let mut negotiated = negotiated_session(remote_asn, false);
+        negotiated.negotiated_families = vec![family];
+        negotiated
+            .extended_nexthop_families
+            .insert(family, Afi::Ipv6);
+        install_test_negotiated_session(&mut session, negotiated);
+        let profile = session.publish_export_profile();
+        for (route, flags) in [(&own, 0xc0), (&learned, 0xe0)] {
+            let mut update = empty_outbound_update();
+            update.exact_export_snapshot = Some(profile.clone());
+            update.vpn_announce = vec![route.clone()].into();
+            session.send_route_update(update);
+            let actual = read_single_raw_bgp_message(&mut server).await;
+            let mut expected = bytes;
+            expected[0] = flags;
+            assert!(actual.windows(expected.len()).any(|w| w == expected));
+            let Message::Update(message) = rustbgpd_wire::decode_message(
+                &mut bytes::Bytes::from(actual),
+                rustbgpd_wire::MAX_MESSAGE_LEN,
+            )
+            .unwrap() else {
+                panic!("expected VPN UPDATE")
+            };
+            let parsed = message.parse(true, false, &[]).unwrap();
+            if let Some(mode) = mode {
+                let learned = route.origin_type == rustbgpd_rib::RouteOrigin::Ebgp;
+                assert!(
+                    parsed.attributes.contains(&vpn_session_path(mode, learned)),
+                    "{mode:?}: {:?}",
+                    parsed.attributes
+                );
+            }
+            let mp = parsed
+                .attributes
+                .iter()
+                .find_map(|attr| match attr {
+                    PathAttribute::MpReachNlri(mp) => Some(mp),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!((mp.afi, mp.safi), family);
+            assert_eq!(mp.next_hop, own.next_hop);
+            assert_eq!(mp.vpn_announced[0].nlri.key(), own.nlri.key());
+            assert_eq!(mp.vpn_announced[0].nlri.labels, [label]);
+        }
+    }
+}
+
+fn vpn_session_path(mode: rustbgpd_fsm::LocalAsnMode, learned: bool) -> PathAttribute {
+    let mut path = vec![65100];
+    if mode != rustbgpd_fsm::LocalAsnMode::Replace {
+        path.push(65001);
+    }
+    if learned {
+        path.push(65002);
+    }
+    PathAttribute::AsPath(AsPath {
+        segments: vec![AsPathSegment::AsSequence(path)],
+    })
+}

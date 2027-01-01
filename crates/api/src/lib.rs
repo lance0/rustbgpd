@@ -3,8 +3,8 @@
 //! Tonic bindings for the rustbgpd services: `GlobalService`,
 //! `ConfigService`, `NeighborService`, `PolicyService`, `PeerGroupService`,
 //! `RibService`, `BfdService`, `RpkiService`, `EventService`,
-//! `InjectionService`, `ControlService`, `EvpnService`, and the `OpenConfig`
-//! `gnmi.gNMI` service.
+//! `InjectionService`, `ControlService`, `EvpnService`, `VrfService`, and the
+//! `OpenConfig` `gnmi.gNMI` service.
 //! The authoritative roster is the set of `add_service` registrations in
 //! [`server`].
 
@@ -66,6 +66,7 @@ pub mod server;
 mod tcp_keepalive_tests;
 #[cfg(test)]
 mod test_support;
+pub mod vrf_service;
 #[cfg(test)]
 mod watch_handoff_tests;
 
@@ -76,6 +77,7 @@ pub use evpn_service::EvpnService;
 pub use neighbor_service::NeighborService;
 pub use peer_group_service::PeerGroupService;
 pub use policy_service::PolicyService;
+pub use vrf_service::VrfService;
 
 /// The `BgpEvent` conversion `ListSessionEvents` applies to each row.
 pub mod event_converters {

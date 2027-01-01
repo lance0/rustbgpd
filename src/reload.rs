@@ -3002,6 +3002,18 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              keeps its startup configuration until then."
         );
     }
+    let srv6_restart_sections = config::srv6_restart_sections(current, &desired_config);
+    if !srv6_restart_sections.is_empty() {
+        for section in &srv6_restart_sections {
+            progress.pending_restart(section);
+        }
+        error!(
+            sections = %srv6_restart_sections.join(", "),
+            "SRv6 VPN-edge settings changed — [[vrfs]], [srv6] and [[srv6_locators]] \
+             are read once at startup. Restart rustbgpd to apply; the running VRFs \
+             and SIDs stay until then."
+        );
+    }
     // `[[fib_tables]]` is hot-applied to the running FIB reconciler below
     // (after the honor knobs), ack-gated on the actor accepting the new set —
     // see the FIB hot-apply step.
@@ -16883,6 +16895,59 @@ remote_asn = 65002
         assert_eq!(
             returned.desired.inbound_admission.rate_per_minute, 6,
             "desired TOML must carry the edited rate"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn reload_pins_srv6_vrf_edits_to_startup_snapshot() {
+        let initial = baseline_toml();
+        let new_toml = format!(
+            "{}\n[srv6]\nsource_address = \"fd00:111::1\"\nunderlay_device = \"lo\"\n\
+             encapsulation = \"reduced\"\n\n[[srv6_locators]]\nname = \"loc1\"\n\
+             prefix = \"fd00:1:1::/48\"\n\n[[vrfs]]\nname = \"red\"\n\
+             device = \"vrf-red\"\ntable_id = 4200\nrd = \"65001:4200\"\n\
+             export_route_targets = [\"65001:4200\"]\nlocator = \"loc1\"\n",
+            baseline_toml()
+        );
+        let trace: SighupReloadTraceHandle = Arc::default();
+        let (mut outcomes, tags) =
+            drive_reloads_traced(initial, &new_toml, 1, Some(trace.clone())).await;
+        let returned = outcomes
+            .pop()
+            .unwrap()
+            .expect("reload should return pinned runtime config");
+
+        assert!(
+            tags.is_empty(),
+            "SRv6-only edits are restart-required and must not reconcile peers: {tags:?}"
+        );
+        assert!(
+            returned.vrfs.is_empty(),
+            "runtime snapshot must keep the startup (empty) VRF set"
+        );
+        assert!(returned.srv6.is_none());
+        assert_eq!(returned.srv6_locators, []);
+        assert_eq!(returned.desired.vrfs.len(), 1);
+        assert!(returned.desired.srv6.is_some());
+        assert_eq!(returned.desired.srv6_locators.len(), 1);
+        let pending = &trace.lock().unwrap().pending_restart_required_fields;
+        for section in ["[[vrfs]]", "[srv6]", "[[srv6_locators]]"] {
+            assert!(
+                pending.iter().any(|field| field == section),
+                "missing {section} in {pending:?}"
+            );
+        }
+        let remaining = config::diff_config(&returned, &returned.desired);
+        assert!(remaining.vrfs_changed);
+        assert!(remaining.srv6_changed);
+        assert!(remaining.srv6_locators_changed);
+        assert!(remaining.has_restart_required_changes());
+        let class = config::classify_config_transaction_v1(&remaining);
+        assert!(!class.is_committable());
+        assert_eq!(
+            class.restart_required_sections,
+            ["[[vrfs]]", "[srv6]", "[[srv6_locators]]"]
         );
     }
 

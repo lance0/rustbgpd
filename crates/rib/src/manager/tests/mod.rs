@@ -2227,6 +2227,7 @@ mod slice_timing;
 pub(super) mod source_departure;
 mod source_departure_alternates;
 mod source_departure_markers;
+mod srv6_own_vpn;
 mod stalled_receiver_oracle;
 mod stopped_evpn_refusals;
 mod timer_cutoffs;

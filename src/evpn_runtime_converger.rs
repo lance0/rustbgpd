@@ -585,6 +585,9 @@ impl EvpnRuntimeReloadApply {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut next = config.clone();
             std::mem::swap(&mut next.managed_netdevs, &mut committed.managed_netdevs);
+            std::mem::swap(&mut next.vrfs, &mut committed.vrfs);
+            std::mem::swap(&mut next.srv6, &mut committed.srv6);
+            std::mem::swap(&mut next.srv6_locators, &mut committed.srv6_locators);
             *committed = next;
         }
         // A bond the config no longer names leaves the readiness table,
@@ -1049,13 +1052,25 @@ impl EvpnRuntimeReloadApply {
                     .to_string(),
             ));
         }
-        let changes = crate::config::managed_svd_binding_changes(
-            &self
+        let changes = {
+            let committed = self
                 .committed_config
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            config,
-        );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for vrf in &committed.vrfs {
+                if config
+                    .evpn_ip_vrfs
+                    .iter()
+                    .any(|evpn| evpn.table_id == vrf.table_id)
+                {
+                    return Err(GrpcEvpnRuntimeApplyError::FailedPrecondition(format!(
+                        "EVPN IP-VRF table {} is reserved by startup VRF {}",
+                        vrf.table_id, vrf.name
+                    )));
+                }
+            }
+            crate::config::managed_svd_binding_changes(&committed, config)
+        };
         if !changes.is_empty() {
             return Err(GrpcEvpnRuntimeApplyError::FailedPrecondition(format!(
                 "EVPN instance changes require restart: {}",

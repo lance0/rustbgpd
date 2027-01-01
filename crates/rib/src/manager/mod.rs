@@ -8177,6 +8177,12 @@ impl RibManager {
                 let _ = reply.send(());
             }
             RibUpdate::CloseOutbound => self.close_outbound(),
+            RibUpdate::InjectVpn { route, reply } => {
+                let _ = reply.send(self.inject_vpn(*route));
+            }
+            RibUpdate::WithdrawVpn { key, reply } => {
+                let _ = reply.send(self.withdraw_vpn(key));
+            }
             RibUpdate::InjectEvpn {
                 route,
                 origin,

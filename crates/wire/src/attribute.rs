@@ -772,6 +772,11 @@ impl fmt::Display for LargeCommunity {
         )
     }
 }
+/// A locally built Prefix-SID. Only the service encoder can construct one;
+/// received attributes remain opaque and acquire Partial on reflection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OriginatedPrefixSid(RawAttribute);
+
 /// A known path attribute or raw preserved bytes.
 ///
 /// Known attributes are decoded into typed variants. Unrecognized attributes
@@ -845,8 +850,39 @@ pub enum PathAttribute {
     OnlyToCustomerPartial(u32),
     /// Unknown or unrecognized attribute, preserved for re-advertisement.
     Unknown(RawAttribute),
+    /// RFC 9252 attribute originated here, not a received opaque attribute.
+    OriginatedPrefixSid(OriginatedPrefixSid),
 }
 impl PathAttribute {
+    /// Build an originated `SRv6` L3 attribute and its matching VPN label.
+    /// Unlike a decoded attribute this encodes without the Partial bit.
+    ///
+    /// # Errors
+    /// See [`crate::encode_prefix_sid_l3_service`] for structure and SID constraints.
+    pub fn srv6_l3_service(
+        sid: Ipv6Addr,
+        behavior: u16,
+        structure: crate::Srv6SidStructure,
+    ) -> Result<(Self, crate::MplsLabelEntry), EncodeError> {
+        let (bytes, label) = crate::encode_prefix_sid_l3_service(sid, behavior, structure)?;
+        let raw = RawAttribute {
+            flags: bytes[0],
+            type_code: bytes[1],
+            data: Bytes::copy_from_slice(&bytes[3..]),
+        };
+        Ok((Self::OriginatedPrefixSid(OriginatedPrefixSid(raw)), label))
+    }
+
+    /// The advertised Prefix-SID, whether received or locally originated.
+    #[must_use]
+    pub fn prefix_sid(&self) -> Option<&RawAttribute> {
+        match self {
+            Self::Unknown(raw) if raw.type_code == attr_type::PREFIX_SID => Some(raw),
+            Self::OriginatedPrefixSid(sid) => Some(&sid.0),
+            _ => None,
+        }
+    }
+
     /// Return the type code of this attribute.
     #[must_use]
     pub fn type_code(&self) -> u8 {
@@ -874,6 +910,7 @@ impl PathAttribute {
             Self::MpUnreachNlri(_) => attr_type::MP_UNREACH_NLRI,
             Self::PmsiTunnel(_) | Self::PmsiTunnelPartial(_) => attr_type::PMSI_TUNNEL,
             Self::OnlyToCustomer(_) | Self::OnlyToCustomerPartial(_) => attr_type::ONLY_TO_CUSTOMER,
+            Self::OriginatedPrefixSid(sid) => sid.0.type_code,
             Self::Unknown(raw) => raw.type_code,
         }
     }
@@ -918,6 +955,7 @@ impl PathAttribute {
             | Self::OnlyToCustomerPartial(_) => {
                 attr_flags::OPTIONAL | attr_flags::TRANSITIVE | attr_flags::PARTIAL
             }
+            Self::OriginatedPrefixSid(sid) => sid.0.flags,
             Self::Unknown(raw) => raw.flags,
         }
     }
@@ -3786,6 +3824,11 @@ fn encode_path_attributes_with_scratch<'a>(
                 flags = attr_flags::OPTIONAL | attr_flags::TRANSITIVE | attr_flags::PARTIAL;
                 type_code = attr_type::ONLY_TO_CUSTOMER;
                 value_scratch.extend_from_slice(&asn.to_be_bytes());
+            }
+            PathAttribute::OriginatedPrefixSid(sid) => {
+                flags = sid.0.flags;
+                type_code = sid.0.type_code;
+                value_scratch.extend_from_slice(&sid.0.data);
             }
             PathAttribute::Unknown(raw) => {
                 // RFC 4271 §5: unrecognized *optional* transitive attributes

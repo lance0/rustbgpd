@@ -318,6 +318,8 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
         | ConfigError::InvalidEvpnIpVrf { .. }
         | ConfigError::InvalidManagedNetdev { .. }
         | ConfigError::InvalidFibTable { .. }
+        | ConfigError::InvalidVrf { .. }
+        | ConfigError::InvalidSrv6 { .. }
         | ConfigError::InvalidBfd { .. }
         | ConfigError::InvalidRpolFile { .. } => None,
     }

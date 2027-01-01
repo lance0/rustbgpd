@@ -4875,14 +4875,7 @@ fn prefix_sid_to_proto(
     l3_label: Option<(u32, u8)>,
     l2_label: Option<(u32, u8)>,
 ) -> Option<Box<proto::PrefixSidView>> {
-    let raw = attributes.iter().find_map(|attribute| match attribute {
-        PathAttribute::Unknown(raw)
-            if raw.type_code == rustbgpd_wire::constants::attr_type::PREFIX_SID =>
-        {
-            Some(raw)
-        }
-        _ => None,
-    })?;
+    let raw = attributes.iter().find_map(PathAttribute::prefix_sid)?;
     let mut view = proto::PrefixSidView {
         raw_value: raw.data.to_vec(),
         flags: u32::from(raw.flags),
@@ -6415,6 +6408,19 @@ mod tests {
             assert_eq!(sid.endpoint_behavior, behavior);
             assert_eq!(sid.structures[0].transposition_length, 16);
             assert_eq!(sid.structures[0].transposition_offset, 64);
+
+            let (own, entry) = PathAttribute::srv6_l3_service(
+                expected.parse().unwrap(),
+                u16::try_from(behavior).unwrap(),
+                rustbgpd_wire::Srv6SidStructure::with_transposition(40, 24, 16, 0, 16, 64),
+            )
+            .unwrap();
+            vpn.attributes = AttrSet::new(vec![own]);
+            vpn.nlri.labels = vec![entry];
+            assert_eq!(
+                vpn_route_to_proto(&vpn).prefix_sid.as_deref(),
+                Some(view.as_ref())
+            );
         }
     }
 

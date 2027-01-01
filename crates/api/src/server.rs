@@ -64,12 +64,14 @@ use crate::proto::peer_group_service_server::PeerGroupServiceServer;
 use crate::proto::policy_service_server::PolicyServiceServer;
 use crate::proto::rib_service_server::RibServiceServer;
 use crate::proto::rpki_service_server::RpkiServiceServer;
+use crate::proto::vrf_service_server::VrfServiceServer;
 use crate::rib_service::RibService;
 use crate::rpki_service::{RpkiService, ValidationSnapshotFn};
 use crate::runtime_config_settlement::{
     OwnedRuntimeConfigRequestContext, OwnedRuntimeConfigResponseAttachment,
     RuntimeConfigFenceReason, RuntimeConfigSettlementWatchdog,
 };
+use crate::vrf_service::{VrfService, VrfStateProvider};
 use rustbgpd_rib::{RibReadinessQuery, RibSummaryQuery, RibUpdate};
 use rustbgpd_rpki::CacheQueryHandle;
 use rustbgpd_telemetry::reason_labels::GrpcTlsHandshakeFailureReason;
@@ -1418,6 +1420,9 @@ pub struct ServeConfig {
     /// Live ADR-0067 BFD session-event source (state transitions) for the
     /// unified `WatchEvents` stream. `None` disables the BFD event stream.
     pub bfd_events: Option<BridgeEvents>,
+    /// Read-only `VrfService.ListVrfs` status provider for configured
+    /// `[[vrfs]]`. Returns an empty list when no VRFs are configured.
+    pub vrf_status: VrfStateProvider,
 }
 
 /// Resolved gRPC listener configuration.
@@ -1979,6 +1984,7 @@ async fn run_listener(
     let dataplane_route_events = config.dataplane_route_events;
     let bfd_session_snapshot = config.bfd_session_snapshot;
     let bfd_events = config.bfd_events;
+    let vrf_status = config.vrf_status;
     let ListenerConfig {
         endpoint,
         max_tier,
@@ -2055,6 +2061,7 @@ async fn run_listener(
                 dataplane_route_events,
                 bfd_session_snapshot,
                 bfd_events,
+                vrf_status,
                 config.watch_slots,
                 dataplane_events,
                 shutdown_rx,
@@ -2130,6 +2137,7 @@ async fn run_listener(
                 dataplane_route_events,
                 bfd_session_snapshot,
                 bfd_events,
+                vrf_status,
                 config.watch_slots,
                 dataplane_events,
                 shutdown_rx,
@@ -2212,6 +2220,7 @@ async fn run_tcp_listener(
     dataplane_route_events: Option<BridgeEvents>,
     bfd_session_snapshot: crate::bfd_service::BfdSessionSnapshotFn,
     bfd_events: Option<BridgeEvents>,
+    vrf_status: VrfStateProvider,
     watch_slots: WatchEventSlots,
     dataplane_events: DataplaneEventBroadcaster,
     shutdown_rx: watch::Receiver<bool>,
@@ -2448,6 +2457,10 @@ async fn run_tcp_listener(
         .with_ethernet_segment_drain(evpn_es_drain),
         interceptor.clone(),
     ));
+    routes.add_service(VrfServiceServer::with_interceptor(
+        VrfService::new(vrf_status),
+        interceptor.clone(),
+    ));
     routes.add_service(ControlServiceServer::with_interceptor(
         ControlService::new(
             max_tier,
@@ -2561,6 +2574,7 @@ async fn run_uds_listener(
     dataplane_route_events: Option<BridgeEvents>,
     bfd_session_snapshot: crate::bfd_service::BfdSessionSnapshotFn,
     bfd_events: Option<BridgeEvents>,
+    vrf_status: VrfStateProvider,
     watch_slots: WatchEventSlots,
     dataplane_events: DataplaneEventBroadcaster,
     shutdown_rx: watch::Receiver<bool>,
@@ -2742,6 +2756,10 @@ async fn run_uds_listener(
         )
         .with_ethernet_segment_df_status(evpn_es_df_status)
         .with_ethernet_segment_drain(evpn_es_drain),
+        interceptor.clone(),
+    ));
+    routes.add_service(VrfServiceServer::with_interceptor(
+        VrfService::new(vrf_status),
         interceptor.clone(),
     ));
     routes.add_service(ControlServiceServer::with_interceptor(
@@ -5557,6 +5575,13 @@ mod tests {
             "routes.add_service(",
             "RpkiServiceServer::with_interceptor("
         );
+        assert_eq!(source.matches(registration).count(), 2);
+    }
+
+    #[test]
+    fn vrf_service_is_registered_on_tcp_and_uds() {
+        let source = include_str!("server.rs");
+        let registration = concat!("routes.add_service(", "VrfServiceServer::with_interceptor(");
         assert_eq!(source.matches(registration).count(), 2);
     }
 

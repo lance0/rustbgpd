@@ -5,6 +5,15 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## 0.31.0 - Unreleased
 
+- **Additive API:** `encode_prefix_sid_l3_service` returns a complete SRv6
+  Prefix-SID attribute and its VPN label together. Use `Srv6SidStructure::new`
+  for a full SID or `Srv6SidStructure::with_transposition` to carry function
+  bits in the label (RFC 9252).
+- `PathAttribute::srv6_l3_service` builds an `OriginatedPrefixSid` and its
+  label. The attribute encodes without Partial. `PathAttribute::prefix_sid`
+  reads both this variant and received attributes, which still decode as
+  `Unknown` and acquire Partial on reflection.
+
 - **Decode behavior:** `MP_REACH_NLRI` for global and VPN `FlowSpec` ignores
   the next-hop field and accepts any length that fits the attribute
   (RFC 8955 §4, erratum 7654). Before, a nonzero length failed decoding and

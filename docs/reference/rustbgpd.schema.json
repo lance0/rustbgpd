@@ -204,6 +204,34 @@
           "roles": {}
         }
       }
+    },
+    "srv6": {
+      "description": "Alpha global `SRv6` settings. Absent by default. Restart required.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Srv6Config"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "srv6_locators": {
+      "description": "Alpha `SRv6` locators whose prefixes carry per-VRF SIDs. Empty by\ndefault. Restart required.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Srv6LocatorConfig"
+      }
+    },
+    "vrfs": {
+      "description": "Alpha Linux VRFs for `SRv6` VPN export. Restart required.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/VrfConfig"
+      }
     }
   },
   "additionalProperties": false,
@@ -4069,6 +4097,80 @@
       },
       "additionalProperties": false
     },
+    "Srv6Config": {
+      "description": "Alpha global `SRv6` settings.",
+      "type": "object",
+      "properties": {
+        "encapsulation": {
+          "description": "Only the default `reduced` is accepted. No outbound encapsulation yet.",
+          "$ref": "#/$defs/Srv6EncapsulationConfig",
+          "default": "reduced"
+        },
+        "source_address": {
+          "description": "IPv6 next hop advertised for locally originated VPN routes.",
+          "type": "string"
+        },
+        "underlay_device": {
+          "description": "Existing Linux underlay device carrying outer `SRv6` packets.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source_address",
+        "underlay_device"
+      ]
+    },
+    "Srv6EncapsulationConfig": {
+      "description": "Outer `SRv6` encapsulation flavor.",
+      "oneOf": [
+        {
+          "description": "H.Encaps.Red (RFC 8986 section 5.2), no SRH for one segment.",
+          "type": "string",
+          "const": "reduced"
+        },
+        {
+          "description": "H.Encaps (RFC 8986 section 5.1), always carries an SRH.",
+          "type": "string",
+          "const": "full"
+        }
+      ]
+    },
+    "Srv6LocatorConfig": {
+      "description": "One alpha `SRv6` locator prefix.",
+      "type": "object",
+      "properties": {
+        "block_len": {
+          "description": "Locator block length in bits; defaults to the 32-bit layout.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "default": null,
+          "maximum": 112,
+          "minimum": 1
+        },
+        "name": {
+          "description": "Operator-facing locator name, unique across `[[srv6_locators]]`.",
+          "type": "string"
+        },
+        "prefix": {
+          "description": "IPv6 locator prefix (`address/len`).",
+          "type": "string"
+        },
+        "usid": {
+          "description": "Reserved for compressed SIDs. Must be false.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "prefix"
+      ]
+    },
     "TcpAoConfig": {
       "type": "object",
       "properties": {
@@ -4208,6 +4310,93 @@
         }
       },
       "additionalProperties": false
+    },
+    "VrfConfig": {
+      "description": "One alpha `SRv6` VPN-edge VRF binding.\n\nThe configured Linux VRF device must already exist; rustbgpd never\ncreates it. The table id is unique across `[[vrfs]]`, `[[fib_tables]]`\nand `[[evpn_ip_vrfs]]`. A locator assigns this VRF a function number\nderived from `table_id`, so the SID is stable when other VRFs change.",
+      "type": "object",
+      "properties": {
+        "device": {
+          "description": "Existing Linux VRF device name.",
+          "type": "string"
+        },
+        "export_route_targets": {
+          "description": "Route Targets attached to routes exported from this VRF.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "import_route_targets": {
+          "description": "Reserved for import. Must be empty.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "locator": {
+          "description": "Name of a declared `[[srv6_locators]]` entry assigning this VRF a SID.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "name": {
+          "description": "Operator-facing VRF name, unique across `[[vrfs]]`.",
+          "type": "string"
+        },
+        "rd": {
+          "description": "Route Distinguisher (`asn:value` or `ipv4:value`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "sid_behavior": {
+          "description": "SID granularity: `\"dt46\"` (one End.DT46 SID, default) or\n`\"per_family\"` (separate End.DT4 and End.DT6 SIDs).",
+          "$ref": "#/$defs/VrfSidBehaviorConfig",
+          "default": "dt46"
+        },
+        "table_id": {
+          "description": "Linux route table id, unique across VRF, FIB and EVPN IP-VRF rows.",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 65535,
+          "minimum": 1,
+          "not": {
+            "enum": [
+              252,
+              253,
+              254,
+              255
+            ]
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "device",
+        "table_id"
+      ]
+    },
+    "VrfSidBehaviorConfig": {
+      "description": "Per-VRF `SRv6` SID behavior selector.",
+      "oneOf": [
+        {
+          "description": "One End.DT46 SID serves IPv4 and IPv6.",
+          "type": "string",
+          "const": "dt46"
+        },
+        {
+          "description": "Separate End.DT4 and End.DT6 SIDs.",
+          "type": "string",
+          "const": "per_family"
+        }
+      ]
     }
   }
 }

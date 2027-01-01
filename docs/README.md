@@ -53,6 +53,7 @@ Follow a procedure for a specific task.
 | [Compare advertised routes](how-to/ribdiff.md) | Compare route servers or [two reflector captures](how-to/ribdiff.md#compare-two-wire-captures). |
 | [Migrate GoBGP gRPC clients](how-to/migrate-gobgp-grpc-clients.md) | Port route injection, RIB queries, event streams, and FlowSpec rules. |
 | [Settlement watchdog](how-to/settlement-watchdog.md) | Recover when configuration settlement cannot be proved. |
+| [SRv6 VPN edge (alpha)](how-to/srv6-vpn-edge.md) | Export Linux VRF routes and receive traffic on local SIDs. |
 | [EVPN VTEP setup](how-to/evpn-vtep-setup.md) | Prepare bridge, VXLAN, and VRF interfaces. |
 | [EVPN VTEP troubleshooting](how-to/evpn-vtep-troubleshooting.md) | Diagnose the bidirectional VTEP dataplane. |
 | [EVPN alpha-soak checklist](how-to/evpn-alpha-soak.md) | Historical: the VTEP confidence checklist from the gate-landing releases. |

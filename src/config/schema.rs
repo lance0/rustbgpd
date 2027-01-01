@@ -172,6 +172,16 @@ pub struct Config {
     /// empty config requires a restart.
     #[serde(default)]
     pub fib_tables: Vec<FibTableConfig>,
+    /// Alpha Linux VRFs for `SRv6` VPN export. Restart required.
+    #[serde(default)]
+    pub vrfs: Vec<VrfConfig>,
+    /// Alpha global `SRv6` settings. Absent by default. Restart required.
+    #[serde(default)]
+    pub srv6: Option<Srv6Config>,
+    /// Alpha `SRv6` locators whose prefixes carry per-VRF SIDs. Empty by
+    /// default. Restart required.
+    #[serde(default)]
+    pub srv6_locators: Vec<Srv6LocatorConfig>,
     /// Optional rustbgpd-managed EVPN Linux netdev lifecycle
     /// (ADR-0091). Empty by default — existing deployments keep the
     /// operator-provisioned / observe-only contract. Configured rows opt
@@ -4103,6 +4113,92 @@ pub(crate) fn default_fib_families() -> Vec<String> {
     vec!["ipv4_unicast".to_string(), "ipv6_unicast".to_string()]
 }
 
+/// One alpha `SRv6` VPN-edge VRF binding.
+///
+/// The configured Linux VRF device must already exist; rustbgpd never
+/// creates it. The table id is unique across `[[vrfs]]`, `[[fib_tables]]`
+/// and `[[evpn_ip_vrfs]]`. A locator assigns this VRF a function number
+/// derived from `table_id`, so the SID is stable when other VRFs change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VrfConfig {
+    /// Operator-facing VRF name, unique across `[[vrfs]]`.
+    pub name: String,
+    /// Existing Linux VRF device name.
+    pub device: String,
+    /// Linux route table id, unique across VRF, FIB and EVPN IP-VRF rows.
+    #[schemars(range(min = 1, max = 65535), extend("not" = {"enum": [252,253,254,255]}))]
+    pub table_id: u32,
+    /// Route Distinguisher (`asn:value` or `ipv4:value`).
+    #[serde(default)]
+    pub rd: Option<String>,
+    /// Reserved for import. Must be empty.
+    #[serde(default)]
+    pub import_route_targets: Vec<String>,
+    /// Route Targets attached to routes exported from this VRF.
+    #[serde(default)]
+    pub export_route_targets: Vec<String>,
+    /// Name of a declared `[[srv6_locators]]` entry assigning this VRF a SID.
+    #[serde(default)]
+    pub locator: Option<String>,
+    /// SID granularity: `"dt46"` (one End.DT46 SID, default) or
+    /// `"per_family"` (separate End.DT4 and End.DT6 SIDs).
+    #[serde(default)]
+    pub sid_behavior: VrfSidBehaviorConfig,
+}
+
+/// Per-VRF `SRv6` SID behavior selector.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VrfSidBehaviorConfig {
+    /// One End.DT46 SID serves IPv4 and IPv6.
+    #[default]
+    Dt46,
+    /// Separate End.DT4 and End.DT6 SIDs.
+    PerFamily,
+}
+
+/// Alpha global `SRv6` settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Srv6Config {
+    /// IPv6 next hop advertised for locally originated VPN routes.
+    pub source_address: String,
+    /// Existing Linux underlay device carrying outer `SRv6` packets.
+    pub underlay_device: String,
+    /// Only the default `reduced` is accepted. No outbound encapsulation yet.
+    #[serde(default)]
+    pub encapsulation: Srv6EncapsulationConfig,
+}
+
+/// Outer `SRv6` encapsulation flavor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Srv6EncapsulationConfig {
+    /// H.Encaps.Red (RFC 8986 section 5.2), no SRH for one segment.
+    #[default]
+    Reduced,
+    /// H.Encaps (RFC 8986 section 5.1), always carries an SRH.
+    Full,
+}
+
+/// One alpha `SRv6` locator prefix.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Srv6LocatorConfig {
+    /// Operator-facing locator name, unique across `[[srv6_locators]]`.
+    pub name: String,
+    /// IPv6 locator prefix (`address/len`).
+    pub prefix: String,
+    /// Locator block length in bits; defaults to the 32-bit layout.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 112))]
+    pub block_len: Option<u8>,
+    /// Reserved for compressed SIDs. Must be false.
+    #[serde(default)]
+    pub usid: bool,
+}
+
 /// One Ethernet Segment this PE participates in (Gate 8).
 ///
 /// Each entry produces:
@@ -4475,6 +4571,10 @@ pub enum ConfigError {
     InvalidManagedNetdev { reason: String },
     #[error("invalid FIB table config: {reason}")]
     InvalidFibTable { reason: String },
+    #[error("invalid VRF config: {reason}")]
+    InvalidVrf { reason: String },
+    #[error("invalid SRv6 config: {reason}")]
+    InvalidSrv6 { reason: String },
     #[error("invalid BFD config: {reason}")]
     InvalidBfd { reason: String },
     #[error("rpol policy file {path:?}: {reason}")]

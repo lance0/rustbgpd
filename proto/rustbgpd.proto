@@ -7034,3 +7034,39 @@ message EvpnInstanceRemoteRouteDropCount {
   // Current number of remote routes dropped for `reason`.
   uint64 count = 2;
 }
+
+// ---------------------------------------------------------------------------
+// VrfService — Alpha read-only status for configured `[[vrfs]]`.
+//
+// Lists each configured SRv6 VPN-edge VRF with its table id, RD, assigned
+// SIDs, readiness and announced route count. Nothing is returned when no
+// `[[vrfs]]` are configured. Outside the narrow v1 contract.
+// ---------------------------------------------------------------------------
+
+service VrfService {
+  // List every configured VRF and its current readiness. Side-effect free.
+  rpc ListVrfs(ListVrfsRequest) returns (ListVrfsResponse);
+}
+
+message ListVrfsRequest {}
+
+message ListVrfsResponse {
+  repeated VrfState vrfs = 1;
+}
+
+message VrfState {
+  // Configured operator-facing VRF name.
+  string name = 1;
+  // Linux route table id.
+  uint32 table_id = 2;
+  // Route Distinguisher text, or empty when none is configured.
+  string rd = 3;
+  // Full assigned SID addresses: one End.DT46 SID, or End.DT4 then End.DT6.
+  repeated string sids = 4;
+  // True when the VRF is installed and announcing.
+  bool ready = 5;
+  // Human-readable reason when `ready` is false; empty when ready.
+  string reason = 6;
+  // Number of VPN routes currently announced for this VRF.
+  uint64 announced_routes = 7;
+}

@@ -33,6 +33,7 @@ use crate::proto::neighbor_service_client::NeighborServiceClient;
 use crate::proto::peer_group_service_client::PeerGroupServiceClient;
 use crate::proto::policy_service_client::PolicyServiceClient;
 use crate::proto::rib_service_client::RibServiceClient;
+use crate::proto::vrf_service_client::VrfServiceClient;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// HTTP/2 PING cadence on a TCP connection with an RPC open, so a long
@@ -437,6 +438,11 @@ impl Connection {
 
     pub(crate) fn evpn_listing_client(&self) -> EvpnServiceClient<AuthenticatedChannel> {
         EvpnServiceClient::with_interceptor(self.channel(), self.interceptor())
+            .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
+    }
+
+    pub(crate) fn vrf_listing_client(&self) -> VrfServiceClient<AuthenticatedChannel> {
+        VrfServiceClient::with_interceptor(self.channel(), self.interceptor())
             .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
     }
 

@@ -373,7 +373,7 @@ struct Cli {
     /// Wrap supported JSON documents in a versioned envelope (requires --json;
     /// works on global, neighbor/summary, bfd, rpki, rib, topology, orr,
     /// flowspec, evpn, health, reload, shutdown, gshut, neighbor-set,
-    /// peer-group, dynamic-neighbor, fib-table, config (except diff/import),
+    /// peer-group, dynamic-neighbor, fib-table, vrf, config (except diff/import),
     /// and policy (except check/fmt); major 2 for neighbor, summary, and
     /// flowspec; 1 elsewhere)
     #[arg(long, global = true, value_parser = ["1", "2"], value_name = "MAJOR")]
@@ -592,6 +592,9 @@ enum Command {
         #[arg(long)]
         rd: Option<String>,
     },
+
+    /// List configured SRv6 VPN-edge VRFs and their status
+    Vrf,
 
     /// Watch route updates (streaming)
     Watch {
@@ -3753,7 +3756,7 @@ const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
         "Inspect",
         &["global", "neighbor", "bfd", "rpki", "topology", "orr"],
     ),
-    ("Routes", &["rib", "flowspec", "evpn", "diff"]),
+    ("Routes", &["rib", "flowspec", "evpn", "vrf", "diff"]),
     ("Policy", &["policy", "neighbor-set"]),
     (
         "Configuration",
@@ -5012,6 +5015,7 @@ fn validate_json_version(cli: &Cli) -> Result<(), CliError> {
         | Command::Orr
         | Command::Flowspec { .. }
         | Command::Evpn { .. }
+        | Command::Vrf
         | Command::Health { .. }
         | Command::Reload { .. }
         | Command::Shutdown { .. }
@@ -7067,6 +7071,8 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         Command::Events { .. } => Box::pin(run_events(cli, connection)).await,
 
         Command::Evpn { .. } => Box::pin(run_evpn(cli, connection)).await,
+
+        Command::Vrf => commands::vrf::list(connection, json).await,
 
         Command::Flowspec { .. } => Box::pin(run_flowspec(cli, connection, flowspec_v2)).await,
 

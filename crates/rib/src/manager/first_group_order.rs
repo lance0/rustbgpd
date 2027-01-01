@@ -129,6 +129,8 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::InjectLeasedFlowSpec { .. }
         | RibUpdate::InjectGuardedFlowSpec { .. }
         | RibUpdate::WithdrawGuardedFlowSpec { .. }
+        | RibUpdate::InjectVpn { .. }
+        | RibUpdate::WithdrawVpn { .. }
         | RibUpdate::InjectEvpn { .. }
         | RibUpdate::WithdrawEvpn { .. } => true,
         RibUpdate::CaptureRetainedRedial { .. }

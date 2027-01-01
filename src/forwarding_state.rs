@@ -28,8 +28,13 @@ pub(crate) fn configured_kernel_families(config: &Config) -> Vec<(Afi, Safi)> {
     if !config.evpn_instances.is_empty() || !config.evpn_ip_vrfs.is_empty() {
         families.push((Afi::L2Vpn, Safi::Evpn));
     }
+    if !config.vrfs.is_empty() {
+        families.extend(VPN_FAMILIES);
+    }
     families
 }
+
+const VPN_FAMILIES: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv6, Safi::MplsVpn)];
 
 /// One snapshot of committed responsibility and possible unconfirmed effects.
 #[derive(Debug)]
@@ -58,6 +63,7 @@ struct Roles {
 #[derive(Debug)]
 pub(crate) struct ForwardingState {
     blackhole: bool,
+    srv6_edge: bool,
     // IPv4 unicast, IPv6 unicast, EVPN. Both capabilities use one snapshot.
     roles: RwLock<Roles>,
     settlement: Option<rustbgpd_api::runtime_config_settlement::RuntimeConfigSettlementWatchdog>,
@@ -67,6 +73,7 @@ impl ForwardingState {
     pub(crate) fn new(config: &Config) -> Self {
         let kernel = configured_kernel_families(config);
         Self {
+            srv6_edge: !config.vrfs.is_empty(),
             blackhole: config.global.honor_blackhole && config.global.install_blackhole_discard,
             roles: RwLock::new(Roles {
                 fib_recovery: [false; 2],
@@ -256,6 +263,7 @@ impl LocalForwardingState for ForwardingState {
         .into_iter()
         .zip(kernel)
         .filter_map(|(family, installs)| installs.then_some(family))
+        .chain(VPN_FAMILIES.into_iter().filter(|_| self.srv6_edge))
         .collect()
     }
 }
@@ -269,6 +277,16 @@ mod tests {
             "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n{extra}\n[global.telemetry]\nlog_format = \"json\""
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn local_sid_forwarding_is_not_preserved_across_restart() {
+        let config = config("[[vrfs]]\nname=\"red\"\ndevice=\"red\"\ntable_id=10");
+        let state = ForwardingState::new(&config);
+        assert_eq!(configured_kernel_families(&config), VPN_FAMILIES);
+        state.publish_fib(&[]);
+        state.publish_evpn(false);
+        assert_eq!(state.kernel_families(), VPN_FAMILIES);
     }
 
     #[test]

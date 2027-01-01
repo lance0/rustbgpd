@@ -108,6 +108,7 @@ pub(super) enum LinkWrite {
 /// One dedicated `NETLINK_ROUTE` connection for FDB writes and dumps.
 pub(crate) struct FdbRequest {
     socket: Option<RequestSocket>,
+    strict_table: bool,
     #[cfg(test)]
     reconnect_handles: std::collections::VecDeque<Handle>,
     #[cfg(debug_assertions)]
@@ -118,10 +119,46 @@ impl FdbRequest {
     /// # Errors
     /// [`DataplaneError::Io`] if the kernel refuses the socket.
     pub(crate) fn connect() -> Result<Self, DataplaneError> {
-        let (socket, _) = RequestSocket::connect("evpn-fdb", false)
-            .map_err(|detail| DataplaneError::Io(std::io::Error::other(detail)))?;
+        Self::open(false)
+    }
+
+    pub(super) fn for_vrf() -> Result<Self, DataplaneError> {
+        Self::for_strict()
+    }
+
+    /// Open a request socket whose route dumps use
+    /// `NETLINK_GET_STRICT_CHK`, so the kernel enforces table filters.
+    ///
+    /// # Errors
+    /// [`DataplaneError::Io`] if the kernel refuses the socket, or
+    /// [`DataplaneError::Unconfirmed`] when strict dump checking is
+    /// unavailable.
+    pub(super) fn for_strict() -> Result<Self, DataplaneError> {
+        Self::open(true)
+    }
+
+    fn open_socket(strict_table: bool) -> Result<RequestSocket, DataplaneError> {
+        let (socket, capability) = RequestSocket::connect(
+            if strict_table {
+                "vrf-routes"
+            } else {
+                "evpn-fdb"
+            },
+            strict_table,
+        )
+        .map_err(|detail| DataplaneError::Io(std::io::Error::other(detail)))?;
+        if strict_table && capability != netlink_request::RouteDumpCapability::KernelTableFiltered {
+            return Err(DataplaneError::Unconfirmed(
+                "route dumps require strict kernel table filtering".into(),
+            ));
+        }
+        Ok(socket)
+    }
+
+    fn open(strict_table: bool) -> Result<Self, DataplaneError> {
         Ok(Self {
-            socket: Some(socket),
+            socket: Some(Self::open_socket(strict_table)?),
+            strict_table,
             #[cfg(test)]
             reconnect_handles: std::collections::VecDeque::new(),
             #[cfg(debug_assertions)]
@@ -141,8 +178,7 @@ impl FdbRequest {
             self.socket = Some(RequestSocket::from_parts(handle, driver));
             return Ok(cloned);
         }
-        let (socket, _) = RequestSocket::connect("evpn-fdb", false)
-            .map_err(|detail| DataplaneError::Io(std::io::Error::other(detail)))?;
+        let socket = Self::open_socket(self.strict_table)?;
         let handle = socket.handle().clone();
         self.socket = Some(socket);
         Ok(handle)
@@ -178,6 +214,7 @@ impl FdbRequest {
         });
         Self {
             socket,
+            strict_table: false,
             reconnect_handles: queue,
             #[cfg(debug_assertions)]
             counters: RequestCounters::default(),

@@ -86,9 +86,9 @@ Rationale: GoBGP's protos carry Go-specific patterns and years of accumulated fe
 
 ### Service Architecture
 
-Twelve native `rustbgpd.v1` gRPC services (Global, Config, Neighbor, Policy,
-PeerGroup, Rib, Bfd, Rpki, Event, Injection, Control, Evpn), plus the separate
-`gnmi.gNMI` service, not one god service. This forces API boundary clarity,
+Thirteen native `rustbgpd.v1` gRPC services (Global, Config, Neighbor, Policy,
+PeerGroup, Rib, Bfd, Rpki, Event, Injection, Control, Evpn, Vrf), plus the
+separate `gnmi.gNMI` service, not one god service. This forces API boundary clarity,
 enables permission scoping (for example, read-only listeners for monitoring),
 and mirrors internal architecture.
 
@@ -806,7 +806,7 @@ Bounded channels, prefix limits, and backpressure behavior are detailed in [docs
   default since v0.24.0 and is now the only accepted value —
   `GrpcEnforcementConfig` has a single variant, and the `"legacy"` mode and
   its validation branch are gone. `max_tier` is the only listener ceiling
-  across the twelve-service split.
+  across the thirteen-service split.
 
 ---
 

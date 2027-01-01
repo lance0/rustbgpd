@@ -20,6 +20,7 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
 | **InjectionService** | Inject/withdraw unicast, FlowSpec, and EVPN routes; owner-scoped leased injection (`AddLeasedPath` / `AddLeasedFlowSpec` / `RenewLease` / `ListInjectionLeases` / `ListLeasedKeys`); guarded FlowSpec mutations under a mutation window (`IssueMutationWindow` / `AddGuardedFlowSpec` / `DeleteGuardedFlowSpec` / `RenewGuardedLease`); the controller replay-complete signal for the End-of-RIB grace window (`MarkReplayComplete`); and per-peer export-disposition reads |
 | **ControlService** | Health, handler liveness (`CheckLiveness`), metrics, shutdown, planned-restart preparation (`PrepareRestart`), MRT trigger |
 | **EvpnService** | EVPN runtime, instance, next-hop, Ethernet Segment, IP-VRF, and managed-netdev reads; duplicate-MAC quarantine list and clear; Ethernet Segment drain; and the operator-only `ApplyEvpnRuntime` |
+| **VrfService** | Read-only alpha VRF status (`ListVrfs`) |
 | **gnmi.gNMI** | OpenConfig gNMI: read-only telemetry (Capabilities/Get/Subscribe) plus a transaction-backed Set subset |
 
 The crate also provides the device-initiated
@@ -32,7 +33,7 @@ See [docs/reference/api.md](../../docs/reference/api.md) for the full RPC refere
 ## Proto
 
 Protocol buffer definitions live under [proto/](../../proto/):
-`rustbgpd.proto` defines the twelve native services,
+`rustbgpd.proto` defines the thirteen native services,
 `rustbgpd_dialout.proto` defines the gNMI dial-out publish stream, and the
 vendored OpenConfig `gnmi.proto` / `gnmi_ext.proto` define the gNMI service,
 messages, and extensions. Code generation runs from `build.rs`.

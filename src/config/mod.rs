@@ -11,6 +11,7 @@ mod restart_fields;
 pub(crate) use defaults::keep_running_form;
 mod schema;
 pub(crate) mod source_provenance;
+mod srv6;
 pub(crate) use source_provenance::AcceptedConfigSnapshot;
 mod unnumbered;
 use unnumbered::interface_only_counts;
@@ -22,6 +23,15 @@ pub use unnumbered::{
     interface_only_rebinds, unnumbered_settings_changed,
 };
 mod validation;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use srv6::validate_srv6_supported_on;
+#[allow(
+    unused_imports,
+    reason = "public config resolution surface used by tests and the next SRv6 slice"
+)]
+pub use srv6::{
+    ResolvedSrv6, Srv6Encapsulation, VrfSidBehavior, VrfSidRequest, assign_sid_functions,
+};
 #[cfg(test)]
 pub(crate) use validation::credential_read_probe;
 
@@ -3785,6 +3795,13 @@ pub struct ConfigDiff {
     /// startup and reconciles it through the Linux dataplane actor; live
     /// lifecycle changes are restart-required.
     pub managed_netdevs_changed: bool,
+    /// `[[vrfs]]` changed. `SRv6` VPN-edge VRF settings are resolved once at
+    /// startup; SIGHUP keeps the running set and a transaction refuses it.
+    pub vrfs_changed: bool,
+    /// `[srv6]` changed. Startup-owned `SRv6` VPN-edge settings; restart-required.
+    pub srv6_changed: bool,
+    /// `[[srv6_locators]]` changed. Startup-owned locator settings; restart-required.
+    pub srv6_locators_changed: bool,
     /// `[security.grpc]` (enforcement mode / principal roles) changed.
     /// The authorization context is built once per listener at startup,
     /// so edits are restart-required and must remain visible in `--diff`.
@@ -4429,6 +4446,9 @@ impl ConfigDiff {
             || !self.bfd_pending.is_empty()
             || self.fib_tables_requires_restart
             || self.managed_netdevs_changed
+            || self.vrfs_changed
+            || self.srv6_changed
+            || self.srv6_locators_changed
             || self.security_grpc_changed
             || self.inbound_admission_changed
             || self.flowspec_changed
@@ -6050,6 +6070,17 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             .restart_required_sections
             .push("[managed_netdevs]".to_string());
     }
+    if diff.vrfs_changed {
+        class.restart_required_sections.push("[[vrfs]]".to_string());
+    }
+    if diff.srv6_changed {
+        class.restart_required_sections.push("[srv6]".to_string());
+    }
+    if diff.srv6_locators_changed {
+        class
+            .restart_required_sections
+            .push("[[srv6_locators]]".to_string());
+    }
     if diff.security_grpc_changed {
         class
             .restart_required_sections
@@ -6630,6 +6661,9 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "ethernet_segments_changed": diff.evpn_runtime_change_class.is_restart_required() && diff.ethernet_segments_changed,
             "evpn_core_isolation_changed": diff.evpn_runtime_change_class.is_restart_required() && diff.evpn_core_isolation_changed,
             "managed_netdevs_changed": diff.managed_netdevs_changed,
+            "vrfs_changed": diff.vrfs_changed,
+            "srv6_changed": diff.srv6_changed,
+            "srv6_locators_changed": diff.srv6_locators_changed,
             "security_grpc_changed": diff.security_grpc_changed,
             "inbound_admission_changed": diff.inbound_admission_changed,
             "flowspec_changed": diff.flowspec_changed,
@@ -6646,15 +6680,15 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             .unwrap_or(serde_json::Value::Null),
         "informational": serde_json::Value::Object(serde_json::Map::new()),
     });
+    add_diff_details(&mut document, diff);
+    document
+}
+
+fn add_diff_details(document: &mut serde_json::Value, diff: &ConfigDiff) {
     if let Some(files) = &diff.policy.files {
         document["policy_files"] = serde_json::json!(files);
         document["token_certificate_and_key_files"] = serde_json::json!("not compared");
     }
-    add_restart_details(&mut document, diff);
-    document
-}
-
-fn add_restart_details(document: &mut serde_json::Value, diff: &ConfigDiff) {
     if !diff.bfd_pending.is_empty() {
         document["restart_required"]["bfd_profiles"] = serde_json::json!(&diff.bfd_pending);
     }
@@ -7003,6 +7037,15 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
     }
     if diff.managed_netdevs_changed {
         restart_sections.push("[managed_netdevs]");
+    }
+    if diff.vrfs_changed {
+        restart_sections.push("[[vrfs]]");
+    }
+    if diff.srv6_changed {
+        restart_sections.push("[srv6]");
+    }
+    if diff.srv6_locators_changed {
+        restart_sections.push("[[srv6_locators]]");
     }
     if diff.security_grpc_changed {
         restart_sections.push("[security.grpc]");
@@ -7489,6 +7532,9 @@ pub fn diff_config_running(
         evpn_core_isolation_changed: old.evpn_core_isolation != new.evpn_core_isolation,
         evpn_actor_missing,
         managed_netdevs_changed: old.managed_netdevs != new.managed_netdevs,
+        vrfs_changed: old.vrfs != new.vrfs,
+        srv6_changed: old.srv6 != new.srv6,
+        srv6_locators_changed: old.srv6_locators != new.srv6_locators,
         security_grpc_changed: old.security != new.security,
         inbound_admission_changed: old.inbound_admission != new.inbound_admission,
         flowspec_changed: old.flowspec != new.flowspec,
@@ -7617,6 +7663,21 @@ pub(crate) fn copy_evpn_runtime_fields(target: &mut Config, source: &Config) {
     target
         .evpn_core_isolation
         .clone_from(&source.evpn_core_isolation);
+}
+
+/// Changed startup-owned `SRv6` VPN-edge sections, in schema order.
+pub(crate) fn srv6_restart_sections(old: &Config, new: &Config) -> Vec<&'static str> {
+    let mut sections = Vec::new();
+    if old.vrfs != new.vrfs {
+        sections.push("[[vrfs]]");
+    }
+    if old.srv6 != new.srv6 {
+        sections.push("[srv6]");
+    }
+    if old.srv6_locators != new.srv6_locators {
+        sections.push("[[srv6_locators]]");
+    }
+    sections
 }
 
 /// Managed devices remain owned by the startup inventory across reloads.
@@ -8038,6 +8099,9 @@ pub(crate) fn pin_unreconciled_daemon_runtime_fields(new_config: &mut Config, cu
     telemetry.grpc_tcp.clone_from(&live.grpc_tcp);
     telemetry.grpc_uds.clone_from(&live.grpc_uds);
     new_config.security.clone_from(&current.security);
+    new_config.vrfs.clone_from(&current.vrfs);
+    new_config.srv6.clone_from(&current.srv6);
+    new_config.srv6_locators.clone_from(&current.srv6_locators);
     new_config
         .inbound_admission
         .clone_from(&current.inbound_admission);

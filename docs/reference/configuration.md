@@ -2517,8 +2517,7 @@ the peer via MP-BGP capabilities. Supported values:
   Both families originate controller-injected rules with an explicit RD and
   scope RTs for a PE's VRF import policy. They share the
   [ADR-0146 contract](../adr/0146-vpn-flowspec.md); the IPv6 family extends
-  its original IPv4 scope. The daemon has no VRF objects or local VPN
-  dataplane. Received rules are decoded, then discarded and counted in
+  its original IPv4 scope. VPN FlowSpec does not program local VRFs. Received rules are decoded, then discarded and counted in
   `bgp_vpn_flowspec_nlri_discarded_total`; they are never stored, reflected or
   validated. Neither family has a per-family `max_prefixes` key. The daemon
   never requests their routes through route refresh; it does replay its
@@ -2815,8 +2814,8 @@ unicast families and `"l3vpn_ipv6_unicast"`. Reflected VPNv4 routes retain
 their original next hop, including the IPv6 link-local companion when present.
 An IPv6 next-hop VPNv4 announcement is exported only to a peer advertising
 that exact receive capability; IPv4 next-hop VPNv4 routes and VPN withdrawals
-do not require it. This remains route reflection, with no next-hop rewrite,
-VRF import, or forwarding behavior.
+do not require it. For local VPN origination, see the separate
+[SRv6 VPN edge](../how-to/srv6-vpn-edge.md).
 
 `"ipv4_labeled_unicast"` does not advertise IPv6 next-hop support (AFI 1,
 SAFI 4, next-hop AFI 2). Labeled IPv4 routes therefore use IPv4 next hops: one
@@ -7462,6 +7461,27 @@ $ rbgp fib-table delete edge
 ```
 
 ---
+
+## `[srv6]`, `[[srv6_locators]]` and `[[vrfs]]` (Linux, alpha)
+
+These optional sections enable [local SRv6 VPN export](../how-to/srv6-vpn-edge.md).
+All three require a restart to change. With no `[[vrfs]]`, there is no
+SRv6 owner or kernel observation. A configured VRF needs all of the following:
+
+| Section | Key | Meaning |
+|---|---|---|
+| `[srv6]` | `source_address` | Unicast IPv6 next hop for locally originated VPN routes. |
+| | `underlay_device` | Existing Linux interface for the main-table local SIDs. |
+| | `encapsulation` | Only `"reduced"` (default) is accepted. No outbound tunnel programming. |
+| `[[srv6_locators]]` | `name`, `prefix` | Unique name and distinct IPv6 prefix, at most `/112`. |
+| | `block_len` | Block length in bits, from 1 through the prefix length (default 32). Remaining prefix bits form the node. |
+| | `usid` | Must be `false` (default). |
+| `[[vrfs]]` | `name`, `device` | Unique name and unique existing Linux VRF device. The daemon does not create it. |
+| | `table_id` | 1–65535 except 252–255. Unique across VRFs, FIB tables and EVPN IP-VRFs. |
+| | `rd`, `export_route_targets` | Unique Route Distinguisher and nonempty array of export Route Targets. |
+| | `import_route_targets` | Must be empty or omitted. |
+| | `locator` | Name of a configured locator. |
+| | `sid_behavior` | `"dt46"` (default) uses the table ID as the 16-bit function. `"per_family"` uses that ID for DT4 and the next ID for DT6. Overflow or collisions are errors. |
 
 ## `[[evpn_instances]]`
 

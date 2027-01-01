@@ -174,7 +174,14 @@ impl Intent {
         progress: Arc<AtomicUsize>,
         settles: Duration,
     ) -> Self {
-        Self::with_config(config(shape, false), shape, now, progress, settles).await
+        Box::pin(Self::with_config(
+            config(shape, false),
+            shape,
+            now,
+            progress,
+            settles,
+        ))
+        .await
     }
 
     async fn with_config(

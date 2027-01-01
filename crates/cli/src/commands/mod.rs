@@ -19,6 +19,7 @@ pub mod prefix_limits;
 pub mod rib;
 pub mod rpki;
 pub mod topology;
+pub mod vrf;
 pub mod watch;
 
 /// Linux route protocol number used when a table leaves the protocol unset.

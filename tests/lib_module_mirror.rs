@@ -50,6 +50,7 @@ const NOT_MIRRORED: &[&str] = &[
     // Test-only; its users, the link monitors, are not mirrored either.
     "scripted_socket",
     "sd_notify",
+    "srv6_edge",
 ];
 
 /// `lib.rs` modules with no `main.rs` counterpart: the entry points of the

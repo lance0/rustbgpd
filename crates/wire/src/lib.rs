@@ -256,6 +256,7 @@ impl std::str::FromStr for AspaValidation {
 // Re-export attribute types
 pub use assigned_attributes::{
     Srv6Service, Srv6SidInformation, Srv6SidStructure, decode_prefix_sid_services,
+    encode_prefix_sid_l3_service,
 };
 pub use attribute::{
     Aggregator, AsPath, AsPathSegment, ExtendedCommunity, Ipv6ExtendedCommunity, LargeCommunity,

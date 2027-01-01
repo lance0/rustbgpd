@@ -2685,6 +2685,8 @@ impl Config {
         let _ = self.resolve_evpn_ip_vrfs()?;
         validate_managed_netdevs(self)?;
         validate_fib_tables(self)?;
+        let resolved_srv6 = self.resolve_srv6()?;
+        self.validate_srv6_supported(&resolved_srv6)?;
         validate_bfd(self)?;
         // Every named chain (global, group, neighbor) already went through
         // `resolve_chain_with_store` above, which charges the same node budget, so only
