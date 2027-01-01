@@ -15,11 +15,11 @@ pub const SLOW_TX_INTERVAL_US: u32 = 1_000_000;
 /// Ceiling on how far the peer's advertised Desired Min TX can stretch our
 /// detection time (five minutes). RFC 5880 §6.8.4 sets no upper bound, so
 /// without one a single unauthenticated packet could push detection to the
-/// `u32` microsecond limit (about 71.6 minutes). Five minutes still covers the
+/// wire maximum times 255 (over twelve days). Five minutes still covers the
 /// largest multiplier (255) at the §6.8.3 one-second slow rate. A peer that
 /// really transmits more slowly tolerates fewer missed packets, and times out
 /// even without loss once its transmit interval exceeds the window.
-const MAX_REMOTE_DETECT_TIME_US: u32 = 300_000_000;
+const MAX_REMOTE_DETECT_TIME_US: u64 = 300_000_000;
 
 /// Error constructing a [`Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -115,7 +115,7 @@ impl Session {
         };
         let actions = vec![Action::StartTimer {
             kind: TimerKind::Tx,
-            interval_us: tx,
+            interval_us: u64::from(tx),
         }];
         Ok((session, actions))
     }
@@ -319,7 +319,7 @@ impl Session {
             Action::SendPacket(self.build_packet(self.poll != Poll::Idle, false)),
             Action::StartTimer {
                 kind: TimerKind::Tx,
-                interval_us: interval,
+                interval_us: u64::from(interval),
             },
         ]
     }
@@ -408,7 +408,7 @@ impl Session {
             match desired {
                 Some(interval) => actions.push(Action::StartTimer {
                     kind: TimerKind::Tx,
-                    interval_us: interval,
+                    interval_us: u64::from(interval),
                 }),
                 None => actions.push(Action::StopTimer {
                     kind: TimerKind::Tx,
@@ -441,16 +441,15 @@ impl Session {
     /// The peer's Desired Min TX can stretch that window up to
     /// [`MAX_REMOTE_DETECT_TIME_US`], never further. Our own Required Min RX
     /// is not clamped: `remote DetectMult × RequiredMinRx` stays reachable.
-    fn detect_time_us(&self) -> Option<u32> {
+    fn detect_time_us(&self) -> Option<u64> {
         if !self.remote_seen {
             return None;
         }
         let mult = u64::from(self.remote_detect_mult);
         let local_rx = u64::from(self.cfg.required_min_rx_interval_us.max(1));
         let rx = local_rx.max(u64::from(self.remote_desired_min_tx_us));
-        let ceiling = (mult * local_rx).max(u64::from(MAX_REMOTE_DETECT_TIME_US));
-        let detect = (mult * rx).min(ceiling);
-        Some(u32::try_from(detect).unwrap_or(u32::MAX))
+        let ceiling = (mult * local_rx).max(MAX_REMOTE_DETECT_TIME_US);
+        Some((mult * rx).min(ceiling))
     }
 
     fn build_packet(&self, poll: bool, final_bit: bool) -> ControlPacket {
@@ -530,8 +529,8 @@ mod proofs {
                 us == 300_000_000 && local < 300_000_000,
                 "peer reaches the cap"
             );
-            kani::cover!(us == u32::MAX, "local floor saturates");
-            assert!(us != 0 && u64::from(us) <= local.max(300_000_000));
+            kani::cover!(us > u64::from(u32::MAX), "long local window");
+            assert!(us >= local && us <= local.max(300_000_000));
         }
     }
 }
@@ -606,7 +605,7 @@ mod tests {
             actions,
             vec![Action::StartTimer {
                 kind: TimerKind::Tx,
-                interval_us: SLOW_TX_INTERVAL_US
+                interval_us: u64::from(SLOW_TX_INTERVAL_US)
             }]
         );
     }
@@ -664,8 +663,8 @@ mod tests {
             a,
             Action::StartTimer {
                 kind: TimerKind::Tx,
-                interval_us: SLOW_TX_INTERVAL_US
-            }
+                interval_us
+            } if *interval_us == u64::from(SLOW_TX_INTERVAL_US)
         )));
         // Sent packets now carry the control-detection-time-expired diagnostic.
         let next = transmit(&mut s);
@@ -849,7 +848,7 @@ mod tests {
                 assert!(
                     actions.contains(&Action::StartTimer {
                         kind: TimerKind::Tx,
-                        interval_us: SLOW_TX_INTERVAL_US,
+                        interval_us: u64::from(SLOW_TX_INTERVAL_US),
                     }),
                     "{local:?} after RX={required}: {actions:?}"
                 );
@@ -960,7 +959,7 @@ mod tests {
         )));
     }
 
-    fn detect_interval(actions: &[Action]) -> Option<u32> {
+    fn detect_interval(actions: &[Action]) -> Option<u64> {
         actions.iter().find_map(|a| match a {
             Action::StartTimer {
                 kind: TimerKind::Detect,
@@ -1256,5 +1255,21 @@ mod tests {
         packet.required_min_rx_interval = 123_456;
         let _ = s.handle(Event::PacketReceived(packet));
         assert_eq!(s.remote_min_rx_interval_us(), 123_456);
+    }
+
+    #[test]
+    fn profile_transition_preserves_full_local_window_after_multiplier_change() {
+        let mut config = cfg();
+        config.required_min_rx_interval_us = 1_800_000_000;
+        let (mut s, _) = Session::new(config).unwrap();
+        let mut packet = peer(SessionState::Init, config.local_discriminator);
+        packet.desired_min_tx_interval = SLOW_TX_INTERVAL_US;
+        for mult in [2, 3] {
+            packet.detect_mult = mult;
+            let actions = s.handle(Event::PacketReceived(packet.clone()));
+            let detect = detect_interval(&actions);
+            assert_eq!(detect, Some(u64::from(mult) * 1_800_000_000));
+            packet.state = SessionState::Up;
+        }
     }
 }

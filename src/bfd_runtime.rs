@@ -1154,7 +1154,7 @@ mod linux {
         /// FSM stops the Tx timer), retained across `admin_down_and_remove`
         /// to schedule the RFC 5880 §6.8.16 `AdminDown` linger without
         /// exposing session internals.
-        tx_interval_us: Option<u32>,
+        tx_interval_us: Option<u64>,
         /// Local `DetectMult` advertised for this session, used to derive the
         /// remote's detection window for the linger.
         detect_mult: u8,
@@ -1206,7 +1206,7 @@ mod linux {
         peer_interface: String,
         destination: SocketAddr,
         multihop: bool,
-        tx_interval_us: u32,
+        tx_interval_us: u64,
         end_at: Instant,
         generation: u64,
     }
@@ -1706,7 +1706,9 @@ mod linux {
                 entry.tx_interval_us.map(|tx_interval_us| {
                     let detect_mult = u64::from(entry.detect_mult.max(1));
                     let current_remote_min_rx_us = entry.session.remote_min_rx_interval_us();
-                    let retry_interval_us = tx_interval_us.max(current_remote_min_rx_us).max(1);
+                    let retry_us = tx_interval_us
+                        .max(u64::from(current_remote_min_rx_us))
+                        .max(1);
                     let window_us = match (
                         entry.last_tx_desired_min_tx_us,
                         entry.last_tx_remote_min_rx_us,
@@ -1716,15 +1718,14 @@ mod linux {
                                 .max(remote_min_rx_us)
                                 .max(current_remote_min_rx_us),
                         ),
-                        _ => u64::from(retry_interval_us),
+                        _ => retry_us,
                     };
                     let mut linger_us = detect_mult.saturating_mul(window_us);
-                    let retry_us = u64::from(retry_interval_us);
                     if linger_us <= retry_us {
                         linger_us = retry_us.saturating_mul(2);
                     }
                     let linger_us = linger_us.min(Self::MAX_ADMIN_DOWN_LINGER_US);
-                    (Duration::from_micros(linger_us), retry_interval_us)
+                    (Duration::from_micros(linger_us), retry_us)
                 })
             } else {
                 None
@@ -2086,16 +2087,16 @@ mod linux {
             });
         }
 
-        fn timer_interval(&mut self, kind: TimerKind, interval_us: u32) -> Duration {
+        fn timer_interval(&mut self, kind: TimerKind, interval_us: u64) -> Duration {
             let micros = match kind {
-                TimerKind::Detect => u64::from(interval_us),
+                TimerKind::Detect => interval_us,
                 TimerKind::Tx => {
                     // xorshift then reduce by 0..25%.
                     self.jitter_state ^= self.jitter_state << 13;
                     self.jitter_state ^= self.jitter_state >> 7;
                     self.jitter_state ^= self.jitter_state << 17;
                     let reduction = self.jitter_state % 26; // 0..=25
-                    u64::from(interval_us) * (100 - reduction) / 100
+                    interval_us * (100 - reduction) / 100
                 }
             };
             Duration::from_micros(micros.max(1))

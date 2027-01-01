@@ -28,7 +28,7 @@ pub enum Action {
         /// Which timer.
         kind: TimerKind,
         /// Interval in microseconds.
-        interval_us: u32,
+        interval_us: u64,
     },
     /// Cancel a timer (e.g. transmit halted, or detection no longer armed).
     StopTimer {
