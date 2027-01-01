@@ -644,6 +644,63 @@ impl PeerManager {
         (committed, materialization)
     }
 
+    /// An interface neighbor may learn an address between plan and stage.
+    /// Recover just the additions, without diffing or cloning whole records.
+    pub(super) fn new_neighbor_addresses_still_free(&self, candidate: &Config) -> bool {
+        use crate::config::neighbor_key;
+        let current = &self.current_config;
+        let keys: HashSet<_> = current.neighbors.iter().map(neighbor_key).collect();
+        let added = candidate
+            .neighbors
+            .iter()
+            .filter(|peer| !keys.contains(&neighbor_key(peer)))
+            .map(|peer| peer.address.as_str());
+        let groups = candidate
+            .peer_groups
+            .keys()
+            .filter(|name| !current.peer_groups.contains_key(*name));
+        self.new_neighbor_addresses_free(added, groups)
+    }
+
+    /// A member can outlive its accepting range. Conversely an address inside
+    /// a range can gain a member between planning and staging. Exclude both,
+    /// including idle members with retained routes, before taking ownership.
+    fn new_neighbor_addresses_free<'a>(
+        &self,
+        added: impl Iterator<Item = &'a str>,
+        groups: impl Iterator<Item = &'a String>,
+    ) -> bool {
+        let mut addresses = HashSet::with_capacity(added.size_hint().0);
+        for ip in added {
+            let Ok(address) = ip.parse() else {
+                return false;
+            };
+            if !addresses.insert(address) || self.match_dynamic_range(address).is_some() {
+                return false;
+            }
+        }
+        // A configured peer can have no task yet (for example, a missing
+        // interface). Its address is still owned, irrespective of scope.
+        if self.current_config.neighbors.iter().any(|peer| {
+            peer.address
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| addresses.contains(&ip))
+        }) {
+            return false;
+        }
+        let groups: HashSet<_> = groups.collect();
+        !self.peers.iter().any(|(key, peer)| {
+            addresses.contains(&key.address)
+                || (peer.is_dynamic
+                    && peer
+                        .accepted_dynamic_range
+                        .as_ref()
+                        .is_none_or(|range| groups.contains(&range.peer_group)))
+        }) && !self.retained_dynamic.iter().any(|(key, peer)| {
+            addresses.contains(&key.address) || groups.contains(&peer.accepted.peer_group)
+        })
+    }
+
     /// Every guard on a forward edit. The abort of a transaction, whose new
     /// neighbors replace any member and which enables no RR mode, has neither.
     fn classify_forward_transaction(
@@ -765,6 +822,31 @@ impl PeerManager {
         } else {
             self.classify_forward_transaction(operational_diff, candidate)
         };
+        // Only the pending transaction owns the inverse. A history rollback
+        // is a fresh forward request, never permission to delete a catalog.
+        let private_catalog = if restore {
+            classification.only_mixed_families()
+                && crate::config::neighbor_catalog_sections(
+                    &classification.supported_sections,
+                    crate::config::TRANSACTION_NEIGHBOR_DELETE_SECTION,
+                )
+        } else {
+            classification.new_neighbor_catalog(operational_diff, candidate)
+                && self.new_neighbor_addresses_free(
+                    operational_diff
+                        .neighbors
+                        .added
+                        .iter()
+                        .map(|peer| peer.address.as_str()),
+                    operational_diff.peer_groups.added.iter(),
+                )
+        };
+        let conflict = (private_catalog && !restore)
+            .then(|| operational_diff.existing_catalog_reference(&self.current_config))
+            .flatten();
+        if private_catalog && conflict.is_none() {
+            classification.unsupported_sections.clear();
+        }
         if writes_file && classification.is_noop() {
             classification.supported_sections = self.file_only_sections(restore);
             crate::config::fence_external_policy_inputs(
@@ -796,6 +878,10 @@ impl PeerManager {
             &classification.unsupported_sections,
             &classification.restart_required_sections,
         ));
+        if let Some(reason) = conflict {
+            human_text.push_str(&reason);
+            human_text.push('\n');
+        }
         human_text.push_str(&crate::config::mixed_transaction_note(
             operational_diff,
             &classification.unsupported_sections,

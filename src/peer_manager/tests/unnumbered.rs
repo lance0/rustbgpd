@@ -5040,6 +5040,59 @@ async fn a_binding_between_plan_and_stage_refuses_the_static_add() {
     rib.abort();
 }
 
+/// On different links these peers can coexist without BMP. A transaction
+/// adding a private catalog still requires the bare address to be free.
+#[tokio::test]
+async fn a_binding_between_plan_and_stage_refuses_the_mixed_new_neighbor_catalog() {
+    use rustbgpd_api::peer_types::RuntimeConfigTransactionStatus as Status;
+
+    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    let rib = answer_rib(std::mem::replace(&mut h.rib_rx, mpsc::channel(1).1));
+    let mut candidate = h.mgr.current_config.clone();
+    candidate
+        .peer_groups
+        .insert("edge".into(), crate::config::PeerGroupConfig::default());
+    let mut peer = static_on_lo(2);
+    peer.peer_group = Some("edge".into());
+    candidate.neighbors.push(peer);
+    let plan = h
+        .mgr
+        .plan_preloaded_config_transaction(&mut candidate, None, false)
+        .await
+        .unwrap();
+    assert_eq!(plan.status, Status::Committable, "{plan:?}");
+
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert_eq!(h.peers_at(ll(2)), [swp1_key(2)]);
+    h.mgr.unnumbered_preflight(&candidate).unwrap();
+    let fresh = h
+        .mgr
+        .plan_preloaded_config_transaction(&mut candidate, None, false)
+        .await
+        .unwrap();
+    assert_eq!(fresh.status, Status::Rejected, "{fresh:?}");
+    let result = h
+        .mgr
+        .stage_transaction_config(candidate, TransactionConfigScope::NewNeighborCatalog)
+        .await;
+    assert!(
+        matches!(&result, Err(ConfigTransactionApplyError::FailedPrecondition(message))
+            if message.contains("no longer available")),
+        "{result:?}"
+    );
+    assert!(h.mgr.current_config.peer_groups.is_empty());
+    assert!(h.mgr.current_config.neighbors.is_empty());
+    assert!(
+        h.mgr
+            .current_config
+            .neighbors
+            .interface_only_on("swp1")
+            .is_some()
+    );
+    assert_eq!(h.peers_at(ll(2)), [swp1_key(2)]);
+    rib.abort();
+}
+
 // ---------------------------------------------------------------------------
 // The neighbor and peer-group RPCs: an owned mutation of `current_config`,
 // then the same port reconcile as a reload.
