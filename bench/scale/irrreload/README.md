@@ -242,7 +242,7 @@ The sink accepts one TCP generation, caps each RFC 7854 frame at 1 MiB, caps
 the total capture at 1 GiB, and has a 600-second deadline. It verifies the
 exact Loc-RIB peer/table/capability identity, rejects base duplicates and
 withdrawals, limits churn to the harness roster, and checks ordered IPv4/IPv6
-unicast-plus-VPN EoRs. The manifest pins endpoint, version, and `loc_rib` view.
+unicast-plus-VPN EoRs. Churn can come between the rows of the dump. The manifest pins endpoint, version, and `loc_rib` view.
 Complete requires every base prefix once, four EoRs, post-EoR churn, and a
 scrape while the sole socket remains open. Overflow requires earlier EOF,
 high-watermark 8,193, exactly 8,193 `live_buffer_full` drops, depth zero, and no

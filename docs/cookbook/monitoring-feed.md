@@ -188,7 +188,8 @@ $ rbgp neighbor
 **BMP:** on the collector you should see Initiation, the Peer Ups, the
 chunked Loc-RIB dump and its End-of-RIB (`loc_rib` only), the per-neighbor
 post-policy Adj-RIB-In table and its End-of-RIB markers (`rib_in_post` only),
-then live RouteMonitoring deltas for every selected view. From the daemon side the
+then live RouteMonitoring deltas for every selected view. Changes can also
+come between the rows of a table. From the daemon side the
 collector connection state is visible in the logs (`log_format = "json"`) and
 the BMP metrics below. Periodic peer Stats Reports also carry RFC 9972
 post-policy accepted-route gauges, exact type-22 IPv4/IPv6-unicast policy

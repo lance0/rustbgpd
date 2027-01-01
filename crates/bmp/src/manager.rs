@@ -86,7 +86,7 @@ const LOC_RIB_DUMP_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::fro
 const LOC_RIB_DUMP_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const TABLE_ROOM_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// Maximum live Loc-RIB rows held behind bootstrap or an in-flight dump.
+/// Maximum live rows held behind bootstrap or one part of an in-flight dump.
 /// Exceeding the cap fails that collector generation closed rather than
 /// certifying a snapshot that omitted live deltas.
 const LOC_RIB_DUMP_LIVE_BUFFER_CAP: usize = 8192;
@@ -95,17 +95,19 @@ type OutboundReplayEnrollment = (Arc<crate::BmpReplay>, Vec<(usize, u64)>);
 
 /// One in-flight Loc-RIB dump — or a post-dump flush round of its
 /// held-back live messages — for a collector connection generation.
+/// The dump sends the held messages after each chunk, so steady changes
+/// do not fill the buffer while a large table streams. An older dump row
+/// can never follow a newer live withdrawal for a key: a row is the state at
+/// the time of its read, and changes after the read wait for the row. Changes
+/// from before the read can also come after it, when they arrive while held
+/// messages go out. They keep their order and end at the state of the row.
 struct ActiveDump {
     /// Connection generation the dump was started for.
     generation: u64,
     /// The forwarder or flush task, aborted when the connection is
     /// superseded.
     task: tokio::task::JoinHandle<()>,
-    /// Live Loc-RIB messages held back while the dump streams, flushed
-    /// in arrival order after the dump's End-of-RIB so the collector
-    /// sees a strict dump rows → `EoR` → live deltas order — an older
-    /// dump row can never follow a newer live withdrawal for a key.
-    buffered: Vec<Bytes>,
+    rows: SharedPostRows,
 }
 
 /// Sent by a dump forwarder when it finishes (complete or aborted) so
@@ -116,7 +118,8 @@ struct DumpDone {
     outcome: DumpOutcome,
 }
 
-/// Adj-RIB-In messages that wait for table rows, each with its neighbor.
+/// Messages that wait for table rows, each with its neighbor
+/// ([`LOC_RIB_NEIGHBOR`] in a Loc-RIB dump).
 type HeldPost = std::collections::VecDeque<(u64, Bytes)>;
 
 /// What a table or flush task shares with the manager. The task holds the
@@ -129,6 +132,9 @@ struct PostRows {
     /// started. It sends no more table rows of their old sessions.
     ended: std::collections::HashSet<u64>,
 }
+
+/// The Loc-RIB has one emulated peer, which never ends during a dump.
+const LOC_RIB_NEIGHBOR: u64 = 0;
 
 type SharedPostRows = Arc<std::sync::Mutex<PostRows>>;
 
@@ -215,17 +221,16 @@ enum CollectorPhase {
         sender: mpsc::Sender<Bytes>,
         loc_rib_peer_up: bool,
         /// Loc-RIB deltas accepted after the finite bootstrap snapshot but
-        /// before the client confirms it reached TCP. They must follow the
-        /// initial dump's terminal End-of-RIB, never precede it.
-        loc_rib_buffer: Vec<Bytes>,
+        /// before the client confirms it reached TCP. They follow the
+        /// first chunk of the initial dump.
+        loc_rib_buffer: HeldPost,
         /// Adj-RIB-In deltas accepted after the finite bootstrap
         /// snapshot but before bootstrap completion. Flushed after the table.
         rib_in_post_buffer: HeldPost,
         has_pre_table: bool,
         /// When this generation began holding live deltas back. Carried
         /// on every dump chunk request so the RIB walk excludes routes
-        /// installed after it — those must arrive only via the post-EoR
-        /// replay of the buffer (LAN-885).
+        /// installed after it — those arrive as live deltas (LAN-885).
         started_at: std::time::SystemTime,
     },
     Active {
@@ -664,10 +669,10 @@ impl BmpManager {
     /// configured (no collector monitors the view).
     ///
     /// A collector with an in-flight initial dump does not receive the
-    /// message directly: it is held back in the dump's buffer and
-    /// flushed after the dump's End-of-RIB ([`Self::handle_dump_done`]),
-    /// so the collector-facing order is always dump rows (point-in-time
-    /// snapshot) → `EoR` → live deltas from that point.
+    /// message directly: it is held back in the dump's buffer and sent
+    /// after the chunk in work, or after the End-of-RIB for the last chunk
+    /// ([`Self::handle_dump_done`]), so a change always follows the dump
+    /// row that it supersedes.
     #[expect(
         clippy::too_many_lines,
         reason = "encoding, fan-out, and fail-closed fencing form one actor transaction"
@@ -741,7 +746,7 @@ impl BmpManager {
             match &mut collector.phase {
                 CollectorPhase::Disconnected => {}
                 CollectorPhase::BootstrapPending { loc_rib_buffer, .. } => {
-                    let overflow = buffer_loc_rib_message(loc_rib_buffer, msg);
+                    let overflow = buffer_post_message(loc_rib_buffer, LOC_RIB_NEIGHBOR, msg);
                     self.metrics
                         .observe_bmp_loc_rib_dump_live_buffer(addr_label, loc_rib_buffer.len());
                     if overflow {
@@ -756,12 +761,11 @@ impl BmpManager {
                         .get(&idx)
                         .is_some_and(|dump| *generation == dump.generation)
                     {
-                        if let Some(dump) = self.active_dumps.get_mut(&idx) {
-                            let overflow = buffer_loc_rib_message(&mut dump.buffered, msg);
-                            self.metrics.observe_bmp_loc_rib_dump_live_buffer(
-                                addr_label,
-                                dump.buffered.len(),
-                            );
+                        if let Some(dump) = self.active_dumps.get(&idx) {
+                            let live = &mut lock_rows(&dump.rows).live;
+                            let overflow = buffer_post_message(live, LOC_RIB_NEIGHBOR, msg);
+                            self.metrics
+                                .observe_bmp_loc_rib_dump_live_buffer(addr_label, live.len());
                             if overflow {
                                 overflowed.push(idx);
                             }
@@ -792,7 +796,7 @@ impl BmpManager {
                 CollectorPhase::BootstrapPending { loc_rib_buffer, .. } => loc_rib_buffer.len(),
                 CollectorPhase::Active { .. } => {
                     let dump = self.active_dumps.remove(&idx).unwrap();
-                    let len = dump.buffered.len();
+                    let len = lock_rows(&dump.rows).live.len();
                     tasks.push(dump.task);
                     len
                 }
@@ -1410,7 +1414,7 @@ impl BmpManager {
             generation,
             sender,
             loc_rib_peer_up,
-            loc_rib_buffer: Vec::new(),
+            loc_rib_buffer: HeldPost::new(),
             rib_in_post_buffer: HeldPost::new(),
             has_pre_table,
             started_at: std::time::SystemTime::now(),
@@ -1614,7 +1618,6 @@ impl BmpManager {
         };
         let flush = FlushForwarder {
             collector_tx: tx,
-            addr_label: collector.addr_label.clone(),
             generation: Arc::clone(&collector.generation),
             dump_generation: generation,
         };
@@ -1799,7 +1802,7 @@ impl BmpManager {
     /// [`Self::active_dumps`]: the held-back buffer (up to
     /// [`LOC_RIB_DUMP_LIVE_BUFFER_CAP`] messages) can exceed the
     /// collector channel's free capacity, so delivery must await
-    /// capacity at the collector's drain rate ([`flush_held_loc_rib`])
+    /// capacity at the collector's drain rate ([`flush_held_post`])
     /// instead of dropping whatever the burst could not fit. While a
     /// round flushes, live events keep buffering behind it; each round's
     /// completion arrives back here and flushes what accumulated
@@ -1824,11 +1827,12 @@ impl BmpManager {
         };
         let addr_label = collector.addr.to_string();
         self.metrics.clear_bmp_loc_rib_dump_live_buffer(&addr_label);
+        let buffered = std::mem::take(&mut lock_rows(&dump.rows).live);
         if let DumpOutcome::Failed(failure) = done.outcome {
             self.loc_rib_suppressed.insert(done.collector_id);
             // The discarded held-back live messages are real drops too:
             // count them alongside what the failure itself lost.
-            let buffered_dropped = u64::try_from(dump.buffered.len()).unwrap_or(u64::MAX);
+            let buffered_dropped = u64::try_from(buffered.len()).unwrap_or(u64::MAX);
             self.metrics.record_bmp_collector_drop(
                 &addr_label,
                 "loc_rib_dump",
@@ -1839,24 +1843,24 @@ impl BmpManager {
                 collector = %collector.addr,
                 generation = done.generation,
                 reason = failure.reason(),
-                buffered_dropped = dump.buffered.len(),
+                buffered_dropped = buffered.len(),
                 "Loc-RIB dump or post-dump flush failed; suppressing this view until reconnect"
             );
             return;
         }
-        if dump.buffered.is_empty() {
+        if buffered.is_empty() {
             return;
         }
 
         let flush = FlushForwarder {
             collector_tx: tx.clone(),
-            addr_label,
             generation: Arc::clone(&collector.generation),
             dump_generation: done.generation,
         };
-        let task = tokio::spawn(flush_held_loc_rib(
+        let rows = shared_rows(buffered);
+        let task = tokio::spawn(flush_held_post(
             flush,
-            dump.buffered,
+            Arc::clone(&rows),
             self.dump_done_tx.clone(),
             done.collector_id,
         ));
@@ -1865,7 +1869,7 @@ impl BmpManager {
             ActiveDump {
                 generation: done.generation,
                 task,
-                buffered: Vec::new(),
+                rows,
             },
         );
     }
@@ -1878,8 +1882,8 @@ impl BmpManager {
     ///
     /// The forwarder runs as its own task so the manager loop never
     /// blocks on a slow collector. While it runs, live Loc-RIB events
-    /// for this collector are held back and flushed after the dump's
-    /// End-of-RIB ([`Self::handle_loc_rib_event`]), and the task is
+    /// for this collector are held back and sent after each chunk
+    /// ([`Self::handle_loc_rib_event`]), and the task is
     /// fenced by the collector's connection generation so a reconnect
     /// mid-dump can never leak stale dump rows into the new
     /// connection's stream (LAN-289).
@@ -1887,7 +1891,7 @@ impl BmpManager {
         &mut self,
         collector_id: usize,
         generation: u64,
-        buffered: Vec<Bytes>,
+        buffered: HeldPost,
         started_at: std::time::SystemTime,
     ) {
         let Some(ref cfg) = self.loc_rib else {
@@ -1913,8 +1917,10 @@ impl BmpManager {
             return;
         };
         let generation_fence = Arc::clone(&collector.generation);
+        let rows = shared_rows(buffered);
         let task = tokio::spawn(forward_loc_rib_dump(
             DumpForwarder {
+                rows: Arc::clone(&rows),
                 dump_tx: dump_tx.clone(),
                 collector_tx,
                 cfg,
@@ -1932,7 +1938,7 @@ impl BmpManager {
             ActiveDump {
                 generation,
                 task,
-                buffered,
+                rows,
             },
         );
     }
@@ -2045,6 +2051,8 @@ impl Drop for BmpManager {
 /// Everything one Loc-RIB dump forwarder task needs, bundled so the
 /// spawn site stays readable.
 struct DumpForwarder {
+    /// Live messages that wait for the current chunk.
+    rows: SharedPostRows,
     dump_tx: mpsc::Sender<BmpDumpRequest>,
     collector_tx: mpsc::Sender<Bytes>,
     cfg: BmpLocRibConfig,
@@ -2162,6 +2170,11 @@ async fn stream_loc_rib_dump(f: DumpForwarder) -> Option<DumpOutcome> {
             sent += 1;
         }
         if let Some(next) = chunk.next {
+            // The next chunk can only have newer rows than these changes.
+            // Those behind the last chunk go out after its End-of-RIB.
+            if let Err(failure) = send_held_post(&f.collector_tx, &f.rows).await {
+                return (!f.superseded()).then_some(DumpOutcome::Failed(failure));
+            }
             cursor = Some(next);
         } else {
             debug!(collector = %f.addr_label, messages = sent, "Loc-RIB dump forwarded through RIB-owned End-of-RIB closure");
@@ -2461,6 +2474,9 @@ async fn flush_held_post(
     done_tx: mpsc::Sender<DumpDone>,
     collector_id: usize,
 ) {
+    if f.superseded() {
+        return;
+    }
     // The manager counts the messages that stay behind.
     let outcome = match send_held_post(&f.collector_tx, &rows).await {
         Ok(()) => DumpOutcome::Complete,
@@ -2480,10 +2496,11 @@ async fn flush_held_post(
 }
 
 /// Everything one post-dump flush task needs, mirroring
-/// [`DumpForwarder`] for the flush leg.
+/// [`DumpForwarder`] for the flush leg. It runs as the collector's
+/// registered dump task, so one flush never blocks the manager loop or the
+/// other collectors.
 struct FlushForwarder {
     collector_tx: mpsc::Sender<Bytes>,
-    addr_label: String,
     /// Live connection generation shared with the manager; same fencing
     /// contract as [`DumpForwarder::generation`].
     generation: Arc<AtomicU64>,
@@ -2494,66 +2511,6 @@ impl FlushForwarder {
     fn superseded(&self) -> bool {
         self.generation.load(Ordering::SeqCst) != self.dump_generation
     }
-}
-
-/// Deliver one completed dump's held-back live Loc-RIB messages,
-/// awaiting collector-channel capacity instead of dropping: the source
-/// is bounded (at most [`LOC_RIB_DUMP_LIVE_BUFFER_CAP`] messages) and
-/// the writer drains to a TCP socket, so a healthy collector always
-/// absorbs the burst even when it briefly outpaces the writer.
-/// [`LOC_RIB_DUMP_SEND_TIMEOUT`] per message remains the last resort
-/// for a genuinely dead or stalled collector, and the generation fence
-/// stops the task the moment the connection is superseded.
-///
-/// Runs as the collector's registered dump task so one collector's
-/// flush never blocks the manager loop, other collectors, or the churn
-/// fan-out path.
-async fn flush_held_loc_rib(
-    f: FlushForwarder,
-    buffered: Vec<Bytes>,
-    done_tx: mpsc::Sender<DumpDone>,
-    collector_id: usize,
-) {
-    let total = buffered.len();
-    let mut outcome = DumpOutcome::Complete;
-    for (idx, msg) in buffered.into_iter().enumerate() {
-        if f.superseded() {
-            return;
-        }
-        let remaining = u64::try_from(total - idx).unwrap_or(u64::MAX);
-        let failure = match table_permit(&f.collector_tx).await {
-            Ok(permit) => {
-                permit.send(msg);
-                continue;
-            }
-            Err(DumpFailure::ChannelClosed) => DumpFailure::FlushClosed(remaining),
-            Err(_) => DumpFailure::FlushTimeout(remaining),
-        };
-        if f.superseded() {
-            return;
-        }
-        warn!(
-            collector = %f.addr_label,
-            reason = failure.reason(),
-            skipped = remaining,
-            "BMP collector stalled or closed flushing post-dump live Loc-RIB \
-             messages; remaining messages dropped"
-        );
-        outcome = DumpOutcome::Failed(failure);
-        break;
-    }
-    let _ = done_tx
-        .send(DumpDone {
-            collector_id,
-            generation: f.dump_generation,
-            outcome,
-        })
-        .await;
-}
-
-fn buffer_loc_rib_message(buffer: &mut Vec<Bytes>, message: Bytes) -> bool {
-    buffer.push(message);
-    buffer.len() > LOC_RIB_DUMP_LIVE_BUFFER_CAP
 }
 
 /// Classify a `tokio::sync::mpsc::error::TrySendError` into the
@@ -2653,11 +2610,16 @@ mod tests {
         }
     }
 
+    fn held_rows(row: Bytes, count: usize) -> SharedPostRows {
+        shared_rows(vec![(LOC_RIB_NEIGHBOR, row); count].into())
+    }
+
     fn dump_forwarder(
         dump_tx: mpsc::Sender<BmpDumpRequest>,
         collector_tx: mpsc::Sender<Bytes>,
     ) -> DumpForwarder {
         DumpForwarder {
+            rows: SharedPostRows::default(),
             dump_tx,
             collector_tx,
             cfg: loc_rib_config(),
@@ -3790,7 +3752,7 @@ mod tests {
                     let _held_until_cancel = (full_dump_tx, cancel_sentinel_tx, order_probe);
                     std::future::pending::<()>().await;
                 }),
-                buffered: Vec::new(),
+                rows: SharedPostRows::default(),
             },
         );
         manager
@@ -4012,7 +3974,7 @@ mod tests {
             ActiveDump {
                 generation: 0,
                 task: tokio::spawn(std::future::pending()),
-                buffered: Vec::new(),
+                rows: SharedPostRows::default(),
             },
         );
 
@@ -4467,20 +4429,18 @@ mod tests {
 
         let (bootstrap, mut c_rx) = connect_collector(&control_tx, 0, collector_addr(0), 16).await;
 
+        let change = |octet: u8| BmpEvent::LocRibRouteMonitoring {
+            update_pdu: Bytes::from(vec![octet; 23]),
+            timestamp: UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            path_status: None,
+        };
         // 1. Loc-RIB Peer Up replay (peer type 3, fabricated OPEN twice,
         // table-name TLV at the tail).
         let peer_up = &bootstrap.messages[0];
         assert_eq!(peer_up[5], 3, "PeerUp message type");
         assert_eq!(peer_up[6], 3, "peer type 3");
         assert_eq!(&peer_up[peer_up.len() - 6..], b"global");
-        event_tx
-            .send(BmpEvent::LocRibRouteMonitoring {
-                update_pdu: Bytes::from_static(&[0xCC; 23]),
-                timestamp: UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
-                path_status: None,
-            })
-            .await
-            .unwrap();
+        event_tx.send(change(0xCC)).await.unwrap();
         wait_until_received(&event_tx, 16).await;
         assert!(
             dump_rx.try_recv().is_err(),
@@ -4488,7 +4448,7 @@ mod tests {
         );
         assert!(
             c_rx.try_recv().is_err(),
-            "pending Loc-RIB delta must wait behind dump and End-of-RIB"
+            "pending Loc-RIB delta must wait behind the first chunk"
         );
         complete_bootstrap(&control_tx, 0, bootstrap.generation).await;
 
@@ -4514,7 +4474,10 @@ mod tests {
                     (Bytes::from_static(&[0xD1; 23]), install, None),
                     (Bytes::from_static(&[0xD2; 23]), install, None),
                 ],
-                next: Some(crate::types::BmpDumpCursor::Unicast(resume)),
+                next: Some(crate::types::BmpDumpCursor::Unicast {
+                    keys: vec![resume],
+                    part: Some(7),
+                }),
             })
             .unwrap();
         let request = tokio::time::timeout(std::time::Duration::from_secs(2), dump_rx.recv())
@@ -4522,8 +4485,12 @@ mod tests {
             .expect("follow-up chunk requested")
             .expect("dump channel open");
         match request.cursor {
-            Some(crate::types::BmpDumpCursor::Unicast(p)) => {
-                assert_eq!(p, resume, "cursor round-trips verbatim");
+            Some(crate::types::BmpDumpCursor::Unicast { keys, part }) => {
+                assert_eq!(
+                    (keys, part),
+                    (vec![resume], Some(7)),
+                    "cursor round-trips verbatim"
+                );
             }
             other => panic!("expected the returned cursor back, got {other:?}"),
         }
@@ -4535,29 +4502,24 @@ mod tests {
             })
             .unwrap();
 
-        for expected in [0xD1u8, 0xD2, 0xE0] {
+        // The delta accepted before Complete goes out after the first chunk.
+        let (install, live) = (1_600_000_000, 1_700_000_000);
+        for (expected, timestamp) in [
+            (0xD1, install),
+            (0xD2, install),
+            (0xCC, live),
+            (0xE0, install),
+        ] {
             let msg = c_rx.recv().await.unwrap();
             assert_eq!(msg[5], 0, "route monitoring type");
             assert_eq!(msg[6], 3, "peer type 3");
             let ts = u32::from_be_bytes(msg[40..44].try_into().unwrap());
-            assert_eq!(ts, 1_600_000_000, "per-message install timestamp");
+            assert_eq!(ts, timestamp, "per-message install timestamp");
             assert_eq!(msg[48], expected, "dump PDU order preserved");
         }
-        assert_eq!(
-            c_rx.recv().await.unwrap()[48],
-            0xCC,
-            "delta accepted before Complete flushes after terminal EoR"
-        );
 
         // 3. Live emission continues seamlessly after the dump.
-        event_tx
-            .send(BmpEvent::LocRibRouteMonitoring {
-                update_pdu: Bytes::from_static(&[0xF7; 23]),
-                timestamp: UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
-                path_status: None,
-            })
-            .await
-            .unwrap();
+        event_tx.send(change(0xF7)).await.unwrap();
         let live = c_rx.recv().await.unwrap();
         assert_eq!(live[48], 0xF7);
 
@@ -4618,7 +4580,10 @@ mod tests {
         req1.reply
             .send(chunk(
                 0xA1,
-                Some(crate::types::BmpDumpCursor::Unicast(resume)),
+                Some(crate::types::BmpDumpCursor::Unicast {
+                    keys: vec![resume],
+                    part: None,
+                }),
             ))
             .unwrap();
         let row = c_rx.recv().await.unwrap();
@@ -4670,10 +4635,9 @@ mod tests {
     /// or before terminal completion, makes the 0xEE row arrive before `EoR`.
     /// Dump-vs-live serialization (LAN-289/LAN-193): a live Loc-RIB
     /// event arriving while the initial dump streams is held back and
-    /// delivered after the dump's final chunk, so a collector never
-    /// sees an older dump announcement after a newer live withdrawal
-    /// for the same key — the wire order is dump rows → `EoR` → live
-    /// deltas.
+    /// delivered after the chunk in work (here the only one), so a collector
+    /// never sees an older dump announcement after a newer live withdrawal
+    /// for the same key.
     #[tokio::test]
     async fn live_loc_rib_events_flush_after_dump_completes() {
         let (event_tx, event_rx) = mpsc::channel(16);
@@ -4746,6 +4710,64 @@ mod tests {
         let third = c_rx.recv().await.unwrap();
         assert_eq!(third[48], 0xF7);
 
+        drop(event_tx);
+        drop(control_tx);
+        handle.await.unwrap();
+    }
+
+    /// Changes wait for the chunk in work only. A dump of many chunks ends
+    /// although more changes than the buffer holds arrive while it streams.
+    #[tokio::test]
+    async fn loc_rib_changes_follow_each_chunk_so_a_long_dump_ends() {
+        const CHANGES: usize = LOC_RIB_DUMP_LIVE_BUFFER_CAP * 3 / 4;
+        const CHUNKS: u8 = 4;
+        let (event_tx, event_rx) = mpsc::channel(CHANGES);
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (dump_tx, mut dump_rx) = mpsc::channel(4);
+        let metrics = BgpMetrics::new();
+        let mgr = BmpManager::new(
+            event_rx,
+            control_rx,
+            vec![(collector_addr(0), loc_rib_filter(), BmpVersion::V3)],
+            metrics.clone(),
+        )
+        .with_loc_rib(loc_rib_config(), dump_tx);
+        let handle = tokio::spawn(mgr.run());
+        let (bootstrap, mut rows) =
+            connect_collector(&control_tx, 0, collector_addr(0), 4 * CHANGES).await;
+        complete_bootstrap(&control_tx, 0, bootstrap.generation).await;
+
+        for chunk in 0..CHUNKS {
+            let request = tokio::time::timeout(std::time::Duration::from_secs(5), dump_rx.recv())
+                .await
+                .expect("the dump goes on")
+                .unwrap();
+            for _ in 0..CHANGES {
+                event_tx
+                    .send(BmpEvent::LocRibRouteMonitoring {
+                        update_pdu: Bytes::from(vec![0xC0 + chunk; 23]),
+                        timestamp: UNIX_EPOCH,
+                        path_status: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            wait_until_received(&event_tx, CHANGES).await;
+            request
+                .reply
+                .send(crate::types::BmpDumpChunk {
+                    messages: vec![(Bytes::from(vec![0xD0 + chunk; 23]), UNIX_EPOCH, None)],
+                    next: (chunk + 1 < CHUNKS).then_some(crate::types::BmpDumpCursor::Vpn(None)),
+                })
+                .unwrap();
+            let row = rows.recv().await.expect("the connection stays");
+            assert_eq!(row[48], 0xD0 + chunk, "the row of the chunk goes first");
+            for _ in 0..CHANGES {
+                let change = rows.recv().await.expect("the connection stays");
+                assert_eq!(change[48], 0xC0 + chunk);
+            }
+        }
+        assert_eq!(metric_family_sum(&metrics, "bmp_collector_drops_total"), 0);
         drop(event_tx);
         drop(control_tx);
         handle.await.unwrap();
@@ -5099,7 +5121,7 @@ mod tests {
             ActiveDump {
                 generation: 1,
                 task,
-                buffered: Vec::new(),
+                rows: SharedPostRows::default(),
             },
         );
 
@@ -5173,7 +5195,7 @@ mod tests {
             generation: 7,
             sender,
             loc_rib_peer_up: true,
-            loc_rib_buffer: vec![Bytes::new(); LOC_RIB_DUMP_LIVE_BUFFER_CAP],
+            loc_rib_buffer: vec![(0, Bytes::new()); LOC_RIB_DUMP_LIVE_BUFFER_CAP].into(),
             rib_in_post_buffer: HeldPost::new(),
             has_pre_table: false,
             started_at: std::time::SystemTime::now(),
@@ -5278,7 +5300,7 @@ mod tests {
             ActiveDump {
                 generation: 9,
                 task: task0,
-                buffered: vec![Bytes::new(); LOC_RIB_DUMP_LIVE_BUFFER_CAP],
+                rows: held_rows(Bytes::new(), LOC_RIB_DUMP_LIVE_BUFFER_CAP),
             },
         );
         manager.active_dumps.insert(
@@ -5286,7 +5308,7 @@ mod tests {
             ActiveDump {
                 generation: 9,
                 task: task1,
-                buffered: vec![Bytes::new(); LOC_RIB_DUMP_LIVE_BUFFER_CAP],
+                rows: held_rows(Bytes::new(), LOC_RIB_DUMP_LIVE_BUFFER_CAP),
             },
         );
 
@@ -5373,7 +5395,7 @@ mod tests {
             ActiveDump {
                 generation: 4,
                 task: tokio::spawn(std::future::pending()),
-                buffered: vec![Bytes::new(); LOC_RIB_DUMP_LIVE_BUFFER_CAP],
+                rows: held_rows(Bytes::new(), LOC_RIB_DUMP_LIVE_BUFFER_CAP),
             },
         );
 
@@ -5423,7 +5445,7 @@ mod tests {
             ActiveDump {
                 generation: 1,
                 task: tokio::spawn(async {}),
-                buffered: vec![Bytes::from_static(b"held"); HELD],
+                rows: held_rows(Bytes::from_static(b"held"), HELD),
             },
         );
         let done_tx = manager.dump_done_tx.clone();
@@ -5693,7 +5715,7 @@ mod tests {
                 generation: 1,
                 sender,
                 loc_rib_peer_up: true,
-                loc_rib_buffer: Vec::new(),
+                loc_rib_buffer: HeldPost::new(),
                 rib_in_post_buffer: HeldPost::new(),
                 has_pre_table: false,
                 started_at: std::time::SystemTime::now(),
@@ -5764,7 +5786,7 @@ mod tests {
             ActiveDump {
                 generation: 1,
                 task,
-                buffered: Vec::new(),
+                rows: SharedPostRows::default(),
             },
         );
         mgr.cancel_dump(0);
@@ -5826,7 +5848,7 @@ mod tests {
             ActiveDump {
                 generation: 2,
                 task,
-                buffered: Vec::new(),
+                rows: SharedPostRows::default(),
             },
         );
         mgr.handle_dump_done(&DumpDone {
@@ -5856,7 +5878,7 @@ mod tests {
         mgr.loc_rib = Some(loc_rib_config());
         let (dump_tx, _dump_rx) = mpsc::channel(1);
         mgr.dump_tx = Some(dump_tx);
-        mgr.start_loc_rib_dump(0, 1, Vec::new(), std::time::SystemTime::now());
+        mgr.start_loc_rib_dump(0, 1, HeldPost::new(), std::time::SystemTime::now());
         assert!(mgr.active_dumps.is_empty());
     }
 
@@ -5874,7 +5896,7 @@ mod tests {
         mgr.loc_rib = Some(loc_rib_config());
         let (dump_tx, _dump_rx) = mpsc::channel(1);
         mgr.dump_tx = Some(dump_tx);
-        mgr.start_loc_rib_dump(0, 999, Vec::new(), std::time::SystemTime::now());
+        mgr.start_loc_rib_dump(0, 999, HeldPost::new(), std::time::SystemTime::now());
         assert!(mgr.active_dumps.is_empty());
     }
 
@@ -5889,7 +5911,6 @@ mod tests {
 
         let flush = FlushForwarder {
             collector_tx,
-            addr_label: "test".to_string(),
             generation: Arc::new(AtomicU64::new(1)),
             dump_generation: 1,
         };
@@ -5899,17 +5920,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flush_held_loc_rib_reports_messages_remaining_after_partial_flush() {
+    async fn flush_leaves_messages_remaining_after_partial_flush_to_the_manager() {
         let (collector_tx, mut collector_rx) = mpsc::channel(1);
         let (done_tx, mut done_rx) = mpsc::channel(1);
         let forwarder = FlushForwarder {
             collector_tx,
-            addr_label: "test".to_string(),
             generation: Arc::new(AtomicU64::new(1)),
             dump_generation: 1,
         };
-        let buffered = vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")];
-        let handle = tokio::spawn(flush_held_loc_rib(forwarder, buffered, done_tx, 0));
+        let rows =
+            shared_rows([(0, Bytes::from_static(b"a")), (0, Bytes::from_static(b"b"))].into());
+        let handle = tokio::spawn(flush_held_post(forwarder, Arc::clone(&rows), done_tx, 0));
         assert_eq!(collector_rx.recv().await.unwrap(), Bytes::from_static(b"a"));
         drop(collector_rx);
         let done = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx.recv())
@@ -5919,23 +5940,18 @@ mod tests {
         let DumpOutcome::Failed(failure) = done.outcome else {
             panic!("expected flush failure");
         };
-        assert_eq!(failure.dropped(), 1);
+        assert_eq!(failure.dropped(), 0);
+        assert_eq!(lock_rows(&rows).live.len(), 1);
         handle.await.unwrap();
     }
 
     #[test]
-    fn buffer_loc_rib_message_overflows_only_past_capacity() {
-        let mut buffer = Vec::new();
+    fn buffer_post_message_overflows_only_past_capacity() {
+        let mut buffer = HeldPost::new();
         for _ in 0..LOC_RIB_DUMP_LIVE_BUFFER_CAP {
-            assert!(!buffer_loc_rib_message(
-                &mut buffer,
-                Bytes::from_static(&[0xAA])
-            ));
+            assert!(!buffer_post_message(&mut buffer, 0, Bytes::new()));
         }
-        assert!(buffer_loc_rib_message(
-            &mut buffer,
-            Bytes::from_static(&[0xAA])
-        ));
+        assert!(buffer_post_message(&mut buffer, 0, Bytes::new()));
     }
 
     #[tokio::test]
@@ -5974,11 +5990,11 @@ mod tests {
 
         manager.loc_rib = Some(loc_rib_config());
         manager.dump_tx = None;
-        manager.start_loc_rib_dump(0, 1, Vec::new(), std::time::SystemTime::now());
+        manager.start_loc_rib_dump(0, 1, HeldPost::new(), std::time::SystemTime::now());
         assert!(manager.active_dumps.is_empty());
         let (dump_tx, _dump_rx) = mpsc::channel(1);
         manager.dump_tx = Some(dump_tx);
-        manager.start_loc_rib_dump(5, 1, Vec::new(), std::time::SystemTime::now());
+        manager.start_loc_rib_dump(5, 1, HeldPost::new(), std::time::SystemTime::now());
         assert!(manager.active_dumps.is_empty());
     }
 
@@ -6038,18 +6054,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flush_held_loc_rib_superseded_before_send_reports_nothing() {
+    async fn flush_superseded_before_send_reports_nothing() {
         let (collector_tx, mut collector_rx) = mpsc::channel(1);
         let (done_tx, mut done_rx) = mpsc::channel(1);
         let forwarder = FlushForwarder {
             collector_tx,
-            addr_label: "test".to_string(),
             generation: Arc::new(AtomicU64::new(2)),
             dump_generation: 1,
         };
-        let task = tokio::spawn(flush_held_loc_rib(
+        let task = tokio::spawn(flush_held_post(
             forwarder,
-            vec![Bytes::from_static(b"held")],
+            held_rows(Bytes::from_static(b"held"), 1),
             done_tx,
             0,
         ));
@@ -6936,12 +6951,11 @@ mod tests {
             let task = if held {
                 let flush = FlushForwarder {
                     collector_tx,
-                    addr_label: "test".to_string(),
                     generation: Arc::new(AtomicU64::new(1)),
                     dump_generation: 1,
                 };
                 let (done_tx, _done_rx) = mpsc::channel(1);
-                tokio::spawn(flush_held_loc_rib(flush, vec![row; 20], done_tx, 0))
+                tokio::spawn(flush_held_post(flush, held_rows(row, 20), done_tx, 0))
             } else {
                 let forwarder = dump_forwarder(dump_tx, collector_tx);
                 let task = tokio::spawn(async move {

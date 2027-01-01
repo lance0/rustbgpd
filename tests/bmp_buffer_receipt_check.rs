@@ -42,7 +42,7 @@ fn bmp_buffer_components_reject_their_guarded_failures() {
         &sink,
         "complete-handshake duplicate-base base-withdrawal unexpected-prefix peer-identity \
          loc-rib-stats-order loc-rib-peer-down eor-order base-before-eor \
-         dump-before-live-order frame-bound complete-fin-before-scrape termination-before-scrape",
+         changes-during-dump frame-bound complete-fin-before-scrape termination-before-scrape",
     );
 
     let verifier = run(

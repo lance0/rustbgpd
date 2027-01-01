@@ -98,6 +98,16 @@ This ADR records the decisions of that arc as shipped.
    ceiling: each chunk re-scans the family's key set (O(table) per
    chunk); a sorted index is the upgrade path if dump CPU ever bites.
 
+   *Amendment (2027-01-01): each key is read once per dump.* The repeated
+   scan held up incoming routes for seconds when a collector connected while
+   full tables arrived. The cursor now holds the keys still to send. They come
+   from one of up to 16 fixed parts of the unicast table at a time. A sorted
+   index was not taken, because its first use after a load sorts the whole
+   table in one RIB turn and it then stays in memory. VPN chunks keep their
+   page of 16,384 keys per scan. Live changes are held for one chunk and sent
+   after it, no longer until the End-of-RIB, so steady changes cannot fill the
+   buffer during a long dump.
+
    *As-built reconnect-fencing amendment:* each TCP attempt now owns a fresh
    bounded live queue and a manager-owned generation. After Initiation the
    manager returns a finite bootstrap containing cached ordinary Peer Ups and,

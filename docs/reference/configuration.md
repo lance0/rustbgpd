@@ -6899,9 +6899,15 @@ additively in a later slice.
 collector triggers a full Loc-RIB dump:
 Peer Up for the emulated peer, then the current table as Route Monitoring
 messages (each stamped with its install time), closed by one End-of-RIB per
-streamed family, after which live updates continue seamlessly. Live changes
-racing the dump may be observed both in the dump and as live messages — the
-standard BMP overlap; collectors reconcile by prefix. The dump is paced to
+streamed family, after which live updates continue seamlessly. The rows come
+in no particular order. The daemon reads and sends the table in parts of at
+most 256 rows. Changes that arrive meanwhile wait only for the part in
+progress and go out before the next one, so they can come before the
+End-of-RIB markers, as RFC 7854 section 9 allows. A route that changed since
+the connection began comes as a live change instead of a table row, and a
+withdrawal can come for a route whose row was never sent. Apply every
+message in the order of arrival: the last one about a prefix is its current
+state. A change during the last part goes out after the markers. The dump is paced to
 the collector's TCP drain rate. Every TCP attempt gets a fresh queue; the client
 writes cached ordinary and Loc-RIB Peer Ups before confirming the generation,
 and only then does the manager start the dump. Request admission, RIB replies,
@@ -6910,9 +6916,10 @@ RIB-owned terminal End-of-RIB closure increments
 `bmp_collector_drops_total{phase="loc_rib_dump"}`, discards buffered live
 Loc-RIB rows, and suppresses that view until the next reconnect rather than
 releasing an incomplete snapshot. More than 8,192 live rows buffered behind
-bootstrap or an in-flight dump closes only that collector's TCP generation;
+bootstrap or one part of a dump closes only that collector's TCP generation;
 the reconnect starts a fresh cursor-less dump, so an End-of-RIB cannot certify
-a view with a dropped live delta.
+a view with a dropped live delta. This happens if best paths change faster than
+the daemon and the collector can pass the changes on.
 
 If a best route cannot fit in a BGP UPDATE after import policy changes its
 attributes, the collector gets a withdrawal instead of keeping the old route.
