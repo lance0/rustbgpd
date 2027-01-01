@@ -560,14 +560,24 @@ mod proofs {
         assert!(detect.is_some() == remote_seen);
         kani::cover!(detect.is_none(), "no packet yet");
         if let Some(us) = detect {
-            let local =
-                u64::from(remote_detect_mult) * u64::from(required_min_rx_interval_us.max(1));
+            let mult = u64::from(remote_detect_mult);
+            let required = u64::from(required_min_rx_interval_us.max(1));
+            let desired = u64::from(remote_desired_min_tx_us);
+            let local = mult * required;
             kani::cover!(
                 us == 300_000_000 && local < 300_000_000,
                 "peer reaches the cap"
             );
             kani::cover!(us > u64::from(u32::MAX), "long local window");
-            assert!(us >= local && us <= local.max(300_000_000));
+            assert!(us != 0 && us <= local.max(300_000_000));
+            // Prove the floor by the source of the timer. Comparing two symbolic
+            // products directly is expensive; the positive multiplier is shared
+            // and both u8 × u32 products fit in u64.
+            assert!(
+                us == local
+                    || (us == 300_000_000 && local <= 300_000_000)
+                    || (desired > required && us == mult * desired)
+            );
         }
     }
 }
