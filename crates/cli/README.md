@@ -974,6 +974,10 @@ commands keep their arrays. `page_version.epoch` is a decimal string, which keep
 all 64 bits exact; `page_version.generation` is a number. Received rows are
 retained accepted post-policy input; advertised rows are local export state and
 keep their source peer.
+Human VPN, labeled, RTC and BGP-LS listings show the same leading `S` (GR
+stale) or `L` (LLGR stale) marker column as unicast when any row is stale;
+fresh tables are unchanged. JSON rows include `"stale": true` or
+`"llgr_stale": true` when set.
 VPN and labeled `--prefix` filters use a canonical CIDR, match exactly by
 default, and include more specific routes with `--longer`. On best views,
 `--neighbor` filters the winning route's source; received and advertised views

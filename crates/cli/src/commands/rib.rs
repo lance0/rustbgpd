@@ -23,6 +23,7 @@ use rustbgpctl::community::{JsonCommunities, from_text};
 use serde::Serialize;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io::Write;
 
 /// Parsed route filter options from CLI flags.
@@ -829,39 +830,101 @@ fn render_human_route_listing(listing: &RouteListing, show_age: bool) -> String 
     payload
 }
 
+/// Leading marker column for a family table, matching the unicast route
+/// table: one character (`S` or `L`, or a space for a fresh row) followed
+/// by the usual column separator, shown only when at least one row is stale.
+fn family_stale_prefix(any_stale: bool, stale: bool, llgr_stale: bool) -> String {
+    if any_stale {
+        format!("{} ", output::format_stale_marker(stale, llgr_stale))
+    } else {
+        String::new()
+    }
+}
+
+fn family_header_prefix(any_stale: bool) -> &'static str {
+    if any_stale { "  " } else { "" }
+}
+
+fn render_bgpls_routes(routes: &[BgpLsRouteEntry]) -> String {
+    let any_stale = routes.iter().any(|route| route.stale || route.llgr_stale);
+    let header_prefix = family_header_prefix(any_stale);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{header_prefix}{:<12} {:<18} {:<12} {:<18} {:<18} Payload",
+        "Family", "NLRI Type", "RD", "Next Hop", "Peer"
+    );
+    let _ = writeln!(out, "{header_prefix}{}", "-".repeat(104));
+    for route in routes {
+        let rd = if route.route_distinguisher.is_empty() {
+            "-".to_string()
+        } else {
+            hex_lower(&route.route_distinguisher)
+        };
+        let stale_prefix = family_stale_prefix(any_stale, route.stale, route.llgr_stale);
+        let _ = writeln!(
+            out,
+            "{stale_prefix}{:<12} {:<18} {:<12} {:<18} {:<18} {}",
+            bgpls_family_display(route),
+            bgpls_type_display(route),
+            rd,
+            route.next_hop,
+            route.peer_address,
+            hex_lower(&route.payload)
+        );
+    }
+    out
+}
+
 fn print_bgpls_routes(routes: &[BgpLsRouteEntry], json: bool) -> Result<(), CliError> {
     if json {
         output::print_json_pretty(&JsonBgpLsRoutes(routes))?;
     } else if routes.is_empty() {
         outln!("No BGP-LS routes")?;
     } else {
-        outln!(
-            "{:<12} {:<18} {:<12} {:<18} {:<18} Payload",
-            "Family",
-            "NLRI Type",
-            "RD",
-            "Next Hop",
-            "Peer"
-        )?;
-        outln!("{}", "-".repeat(104))?;
-        for route in routes {
-            let rd = if route.route_distinguisher.is_empty() {
-                "-".to_string()
-            } else {
-                hex_lower(&route.route_distinguisher)
-            };
-            outln!(
-                "{:<12} {:<18} {:<12} {:<18} {:<18} {}",
-                bgpls_family_display(route),
-                bgpls_type_display(route),
-                rd,
-                route.next_hop,
-                route.peer_address,
-                hex_lower(&route.payload)
-            )?;
-        }
+        output::print_text(&render_bgpls_routes(routes))?;
     }
     Ok(())
+}
+
+fn render_vpn_routes(routes: &[VpnRouteEntry]) -> String {
+    let any_stale = routes.iter().any(|route| route.stale || route.llgr_stale);
+    let header_prefix = family_header_prefix(any_stale);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{header_prefix}{:<16} {:<24} {:<14} {:<18} {:<18} Route Targets",
+        "RD", "Prefix", "Labels", "Next Hop", "Peer"
+    );
+    let _ = writeln!(out, "{header_prefix}{}", "-".repeat(110));
+    for route in routes {
+        let labels = route
+            .labels
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let stale_prefix = family_stale_prefix(any_stale, route.stale, route.llgr_stale);
+        let _ = writeln!(
+            out,
+            "{stale_prefix}{:<16} {:<24} {:<14} {:<18} {:<18} {}",
+            route.route_distinguisher_str,
+            route.prefix,
+            labels,
+            route.next_hop,
+            route.peer_address,
+            vpn_route_targets(route).join(" ")
+        );
+        if let Some(view) = &route.prefix_sid {
+            let _ = writeln!(
+                out,
+                "{}  {}",
+                family_header_prefix(any_stale),
+                output::prefix_sid_summary(view)
+            );
+        }
+    }
+    out
 }
 
 fn print_vpn_routes(routes: &[VpnRouteEntry], json: bool) -> Result<(), CliError> {
@@ -870,37 +933,36 @@ fn print_vpn_routes(routes: &[VpnRouteEntry], json: bool) -> Result<(), CliError
     } else if routes.is_empty() {
         outln!("No VPN routes")?;
     } else {
-        outln!(
-            "{:<16} {:<24} {:<14} {:<18} {:<18} Route Targets",
-            "RD",
-            "Prefix",
-            "Labels",
-            "Next Hop",
-            "Peer"
-        )?;
-        outln!("{}", "-".repeat(110))?;
-        for route in routes {
-            let labels = route
-                .labels
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            outln!(
-                "{:<16} {:<24} {:<14} {:<18} {:<18} {}",
-                route.route_distinguisher_str,
-                route.prefix,
-                labels,
-                route.next_hop,
-                route.peer_address,
-                vpn_route_targets(route).join(" ")
-            )?;
-            if let Some(view) = &route.prefix_sid {
-                outln!("  {}", output::prefix_sid_summary(view))?;
-            }
-        }
+        output::print_text(&render_vpn_routes(routes))?;
     }
     Ok(())
+}
+
+fn render_labeled_routes(routes: &[LabeledRouteEntry]) -> String {
+    let any_stale = routes.iter().any(|route| route.stale || route.llgr_stale);
+    let header_prefix = family_header_prefix(any_stale);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{header_prefix}{:<24} {:<14} {:<18} {:<18} Path ID",
+        "Prefix", "Labels", "Next Hop", "Peer"
+    );
+    let _ = writeln!(out, "{header_prefix}{}", "-".repeat(88));
+    for route in routes {
+        let labels = route
+            .labels
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let stale_prefix = family_stale_prefix(any_stale, route.stale, route.llgr_stale);
+        let _ = writeln!(
+            out,
+            "{stale_prefix}{:<24} {:<14} {:<18} {:<18} {}",
+            route.prefix, labels, route.next_hop, route.peer_address, route.path_id
+        );
+    }
+    out
 }
 
 fn print_labeled_routes(routes: &[LabeledRouteEntry], json: bool) -> Result<(), CliError> {
@@ -909,32 +971,39 @@ fn print_labeled_routes(routes: &[LabeledRouteEntry], json: bool) -> Result<(), 
     } else if routes.is_empty() {
         outln!("No labeled routes")?;
     } else {
-        outln!(
-            "{:<24} {:<14} {:<18} {:<18} Path ID",
-            "Prefix",
-            "Labels",
-            "Next Hop",
-            "Peer"
-        )?;
-        outln!("{}", "-".repeat(88))?;
-        for route in routes {
-            let labels = route
-                .labels
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            outln!(
-                "{:<24} {:<14} {:<18} {:<18} {}",
-                route.prefix,
-                labels,
-                route.next_hop,
-                route.peer_address,
-                route.path_id
-            )?;
-        }
+        output::print_text(&render_labeled_routes(routes))?;
     }
     Ok(())
+}
+
+fn render_rtc_routes(routes: &[RtcRouteEntry]) -> String {
+    let any_stale = routes.iter().any(|route| route.stale || route.llgr_stale);
+    let header_prefix = family_header_prefix(any_stale);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{header_prefix}{:<10} {:<20} {:<5} {:<18} From-Peer",
+        "Origin-AS", "Route-Target", "Len", "Next-Hop"
+    );
+    let _ = writeln!(out, "{header_prefix}{}", "-".repeat(76));
+    for route in routes {
+        let (origin_as, route_target) = if route.is_default {
+            ("-".to_string(), "default".to_string())
+        } else {
+            (route.origin_as.to_string(), route.route_target.clone())
+        };
+        let stale_prefix = family_stale_prefix(any_stale, route.stale, route.llgr_stale);
+        let _ = writeln!(
+            out,
+            "{stale_prefix}{:<10} {:<20} {:<5} {:<18} {}",
+            origin_as,
+            route_target,
+            route.prefix_len,
+            route.next_hop,
+            rtc_from_peer(route)
+        );
+    }
+    out
 }
 
 fn print_rtc_routes(routes: &[RtcRouteEntry], json: bool) -> Result<(), CliError> {
@@ -943,29 +1012,7 @@ fn print_rtc_routes(routes: &[RtcRouteEntry], json: bool) -> Result<(), CliError
     } else if routes.is_empty() {
         outln!("No RTC routes")?;
     } else {
-        outln!(
-            "{:<10} {:<20} {:<5} {:<18} From-Peer",
-            "Origin-AS",
-            "Route-Target",
-            "Len",
-            "Next-Hop"
-        )?;
-        outln!("{}", "-".repeat(76))?;
-        for route in routes {
-            let (origin_as, route_target) = if route.is_default {
-                ("-".to_string(), "default".to_string())
-            } else {
-                (route.origin_as.to_string(), route.route_target.clone())
-            };
-            outln!(
-                "{:<10} {:<20} {:<5} {:<18} {}",
-                origin_as,
-                route_target,
-                route.prefix_len,
-                route.next_hop,
-                rtc_from_peer(route)
-            )?;
-        }
+        output::print_text(&render_rtc_routes(routes))?;
     }
     Ok(())
 }
@@ -7177,5 +7224,115 @@ mod tests {
             export_gate_line(&step, &[], &statements),
             "  [STOP] export_policy  export policy denied this route; for a TOML policy, `rbgp policy get edge-out` lists its statements"
         );
+    }
+
+    #[test]
+    fn family_human_listings_mark_stale_rows_only_when_any_is_stale() {
+        owo_colors::set_override(false);
+        let bgpls = |stale, llgr_stale| BgpLsRouteEntry {
+            family: "linkstate".into(),
+            nlri_type: 1,
+            nlri_type_name: "node".into(),
+            next_hop: "192.0.2.1".into(),
+            peer_address: "192.0.2.9".into(),
+            payload: vec![0xab],
+            stale,
+            llgr_stale,
+            ..Default::default()
+        };
+        let vpn = |stale, llgr_stale| VpnRouteEntry {
+            route_distinguisher_str: "65000:100".into(),
+            prefix: "10.0.0.0/24".into(),
+            labels: vec![16],
+            next_hop: "192.0.2.1".into(),
+            peer_address: "192.0.2.9".into(),
+            extended_communities: vec!["RT:65000:100".into()],
+            stale,
+            llgr_stale,
+            ..Default::default()
+        };
+        let labeled = |stale, llgr_stale| LabeledRouteEntry {
+            prefix: "10.0.0.0/24".into(),
+            labels: vec![16],
+            next_hop: "192.0.2.1".into(),
+            peer_address: "192.0.2.9".into(),
+            stale,
+            llgr_stale,
+            ..Default::default()
+        };
+        let rtc = |stale, llgr_stale| RtcRouteEntry {
+            origin_as: 65001,
+            route_target: "RT:65000:100".into(),
+            prefix_len: 96,
+            next_hop: "192.0.2.1".into(),
+            peer_address: "192.0.2.9".into(),
+            stale,
+            llgr_stale,
+            ..Default::default()
+        };
+        let cases = [
+            (
+                "Family",
+                "linkstate",
+                render_bgpls_routes(&[bgpls(false, false)]),
+                render_bgpls_routes(&[bgpls(false, false), bgpls(true, false), bgpls(true, true)]),
+            ),
+            (
+                "RD",
+                "65000:100",
+                render_vpn_routes(&[vpn(false, false)]),
+                render_vpn_routes(&[vpn(false, false), vpn(true, false), vpn(true, true)]),
+            ),
+            (
+                "Prefix",
+                "10.0.0.0/24",
+                render_labeled_routes(&[labeled(false, false)]),
+                render_labeled_routes(&[
+                    labeled(false, false),
+                    labeled(true, false),
+                    labeled(true, true),
+                ]),
+            ),
+            (
+                "Origin-AS",
+                "65001",
+                render_rtc_routes(&[rtc(false, false)]),
+                render_rtc_routes(&[rtc(false, false), rtc(true, false), rtc(true, true)]),
+            ),
+        ];
+        for (header, first_field, fresh, stale) in cases {
+            let fresh_lines: Vec<_> = fresh.lines().collect();
+            assert!(fresh_lines[0].starts_with(header), "{fresh_lines:?}");
+            assert!(fresh_lines[2].starts_with(first_field), "{fresh_lines:?}");
+            assert!(!fresh_lines[0].starts_with("  "), "{fresh_lines:?}");
+            let stale_lines: Vec<_> = stale.lines().collect();
+            assert!(
+                stale_lines[0].starts_with(&format!("  {header}")),
+                "{stale_lines:?}"
+            );
+            assert!(stale_lines[1].starts_with("  -"), "{stale_lines:?}");
+            assert!(
+                stale_lines[2].starts_with(&format!("  {first_field}")),
+                "{stale_lines:?}"
+            );
+            assert!(
+                stale_lines[3].starts_with(&format!("S {first_field}")),
+                "{stale_lines:?}"
+            );
+            assert!(
+                stale_lines[4].starts_with(&format!("L {first_field}")),
+                "{stale_lines:?}"
+            );
+        }
+
+        let mut sid = vpn(false, false);
+        sid.prefix_sid = Some(Default::default());
+        let fresh = render_vpn_routes(std::slice::from_ref(&sid));
+        let continuation = fresh.lines().nth(3).expect("prefix_sid line");
+        assert!(continuation.starts_with("  ") && !continuation.starts_with("    "));
+        sid.stale = true;
+        let stale = render_vpn_routes(std::slice::from_ref(&sid));
+        let continuation = stale.lines().nth(3).expect("prefix_sid line");
+        assert!(continuation.starts_with("    "), "{continuation:?}");
     }
 }
