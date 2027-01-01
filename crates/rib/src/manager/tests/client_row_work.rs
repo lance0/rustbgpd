@@ -230,9 +230,15 @@ fn grouped_vpn_refresh_withdraws_every_newly_refused_row() {
         });
         let update = receivers[0].try_recv().map(delivered).unwrap();
         assert_eq!(update.vpn_announce.len(), routes - 2 * usize::from(reject));
+        // The withdrawals come from a hash set, in any order.
         assert_eq!(
-            update.vpn_withdraw,
-            if reject { refused.to_vec() } else { vec![] }
+            update.vpn_withdraw.len(),
+            refused.len() * usize::from(reject)
+        );
+        assert!(
+            refused
+                .iter()
+                .all(|key| update.vpn_withdraw.contains(key) == reject)
         );
         assert_eq!(prior, expected);
     }

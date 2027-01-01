@@ -39,6 +39,7 @@ pub(super) enum Op {
     /// A peer returns as a client of the reflector, or as a non-client.
     Role(usize),
     Wide(super::wide::Op),
+    Limited(super::limited::Op),
 }
 
 thread_local! {
@@ -138,6 +139,7 @@ impl Harness {
             Op::Turns(count) => turns(count).await,
             Op::Swap(seed) => self.swap(seed).await,
             Op::Wide(op) => self.apply_wide(op).await,
+            Op::Limited(_) => unreachable!("`apply` takes it"),
             Op::Role(peer) => {
                 self.non_clients ^= 1 << peer;
                 self.up(peer).await;
@@ -463,6 +465,7 @@ fn a_resync_beside_a_policy_removal_reaches_a_per_client_best_member() {
         credit: Some(16),
         settle_ms: 2500,
         contract: None,
+        limited: super::limited::Setup::default(),
     };
     let update = |announce, body| super::Op::Update {
         peer: 4,

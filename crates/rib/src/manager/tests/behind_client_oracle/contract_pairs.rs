@@ -167,6 +167,7 @@ fn config(pair: Pair) -> Config {
         credit: None,
         settle_ms: 0,
         contract: Some(pair),
+        limited: super::limited::Setup::default(),
     }
 }
 

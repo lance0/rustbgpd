@@ -49,6 +49,7 @@ use crate::update::{
 
 mod contract_pairs;
 mod families;
+mod limited;
 mod restart_histories;
 mod small_pages;
 mod wide;
@@ -209,6 +210,7 @@ struct Config {
     credit: Option<usize>,
     settle_ms: u64,
     contract: Option<contract_pairs::Pair>,
+    limited: limited::Setup,
 }
 
 /// What a route carries besides its key: a preference and who may not see it.
@@ -605,6 +607,7 @@ struct Link {
     outgrown: bool,
     /// Keys an open RFC 7313 refresh window has not replaced yet.
     unreplaced: BTreeMap<Fam, BTreeSet<Key>>,
+    watch: limited::Watch,
 }
 
 fn unicast_key(prefix: Prefix, path_id: u32) -> Key {
@@ -721,7 +724,9 @@ impl Link {
     /// with markers takes it away.
     fn plant(&mut self, families: Vec<Fam>) {
         if self.enhanced {
-            let rows = families.into_iter().map(|fam| (fam, UNSENT.into(), 0));
+            // A family whose filter has not come yet is left out of the answer.
+            let families = families.into_iter().filter(|&fam| !self.watch.waits(fam));
+            let rows = families.map(|fam| (fam, UNSENT.into(), 0));
             self.held.extend(rows.map(|key| (key, String::new())));
         }
     }
@@ -736,16 +741,28 @@ impl Link {
             self.unreplaced.insert(fam, keys);
         }
         let (withdrawn, announced) = rows(update);
-        let mut named = BTreeSet::new();
-        for key in withdrawn.iter().chain(announced.iter().map(|row| &row.0)) {
-            if !named.insert(key) {
-                return Err(format!("conflict: one envelope names {key:?} twice"));
+        // A forced replay owes a row to both its pages and the change log, so an
+        // envelope may announce it twice, but only with the same content.
+        let mut named = BTreeMap::new();
+        let gone = withdrawn.iter().map(|key| (key, None));
+        for (key, value) in gone.chain(announced.iter().map(|(key, value)| (key, Some(value)))) {
+            if let Some(first) = named.insert(key, value)
+                && (first.is_none() || first != value)
+            {
+                return Err(format!(
+                    "conflict: one envelope names {key:?} twice: {first:?}, {value:?}"
+                ));
             }
         }
         for key in &withdrawn {
             self.held.remove(key);
         }
         self.lower_allowance();
+        let keys: Vec<Key> = if self.watch.on() {
+            announced.iter().map(|row| row.0.clone()).collect()
+        } else {
+            Vec::new()
+        };
         for (key, value) in announced {
             if let Some(keys) = self.unreplaced.get_mut(&key.0) {
                 keys.remove(&key);
@@ -781,6 +798,9 @@ impl Link {
             *unread -= 1;
         }
         self.start_limits();
+        if self.watch.on() {
+            self.watch.read(&self.held, &keys)?;
+        }
         Ok(())
     }
 
@@ -855,6 +875,9 @@ struct Harness {
     routes: [BTreeMap<(Fam, u8), Body>; PEERS + 1],
     policies: [u8; CLIENTS],
     limits: [u8; CLIENTS],
+    limits6: [u8; CLIENTS],
+    /// What each client filters, by family.
+    filters: [[limited::Filter; 2]; CLIENTS],
     non_clients: u8,
     attached: [bool; CLIENTS],
     withheld: [bool; CLIENTS],
@@ -900,7 +923,7 @@ impl Harness {
                 manager.flush_poll_budget = Duration::from_mins(1);
             }
         }
-        let wide = wide::on();
+        let wide = wide::on() && !config.limited.stop;
         let recorder = manager.metrics.rib_actor_slice_recorder();
         let suspended = Arc::clone(&manager.actor_suspended);
         let actor = tokio::spawn(async move {
@@ -925,6 +948,8 @@ impl Harness {
             routes: Default::default(),
             policies: config.clients.map(|client| client.policy),
             limits: config.clients.map(|client| client.limit),
+            limits6: config.limited.limits6,
+            filters: Default::default(),
             non_clients: config.non_clients,
             attached: config.clients.map(|client| client.conditional),
             withheld: config.clients.map(|client| client.withheld),
@@ -991,6 +1016,8 @@ impl Harness {
             neighbors: neighbors.collect(),
             ..Default::default()
         };
+        let both = self.config.limited.limits(self.limits, self.limits6);
+        let config = both.unwrap_or(config);
         let prepared = self
             .ask(|reply| RibUpdate::PrepareOutboundPrefixLimits { txn, config, reply })
             .await;
@@ -1030,7 +1057,8 @@ impl Harness {
     }
 
     async fn install_conditions(&self) {
-        let set = conditional_set(self.attached, self.config.settle_ms);
+        let mut set = conditional_set(self.attached, self.config.settle_ms);
+        self.config.limited.conditions(&mut set);
         self.ask(|reply| RibUpdate::InstallConditionalAdvertisements {
             set,
             prior_gates: BTreeMap::new(),
@@ -1107,6 +1135,7 @@ impl Harness {
                 contract_pairs::add_session_options(pair, peer, &mut update);
             }
             wide::registration(&self.config, peer, &mut update);
+            self.config.limited.registration(peer, &mut update);
             match &mut update {
                 RibUpdate::SetPeerExportContext { local_role, .. } => {
                     *local_role = client.and_then(|client| client.role);
@@ -1141,6 +1170,7 @@ impl Harness {
             new_limits: VecDeque::new(),
             outgrown: false,
             unreplaced: BTreeMap::new(),
+            watch: limited::Watch::default(),
         });
         let mut tables = BTreeMap::<Fam, Vec<(u8, Body)>>::new();
         for (&(fam, index), &body) in &self.routes[peer] {
@@ -1169,6 +1199,7 @@ impl Harness {
             .await;
         }
         self.registered(peer).await;
+        self.limited_registered(peer).await;
         if peer == PEERS - 1 {
             self.set_condition(self.condition).await;
         }
@@ -1345,6 +1376,7 @@ impl Harness {
                 self.tick().await?;
             }
             Op::Sync => self.sync().await,
+            Op::Paged(small_pages::Op::Limited(op)) => self.apply_limited(op).await?,
             Op::Paged(op) => self.apply_paged(op).await,
             Op::Refresh(client) => {
                 let _ = self
@@ -1368,12 +1400,14 @@ impl Harness {
                 }
             }
             Op::RouteRefresh(client, fam) => {
-                let session = self.sessions[client].as_ref().expect("a live client");
+                let session = self.sessions[client].as_mut().expect("a live client");
                 if self.config.clients[client].families().contains(&fam) {
+                    session.watch.refreshed(fam);
+                    let session_id = session.session_id;
                     let (afi, safi) = fam.afi_safi();
                     self.send(RibUpdate::RouteRefreshRequest {
                         peer: id(client),
-                        session_id: session.session_id,
+                        session_id,
                         afi,
                         safi,
                         queued: Arc::default(),
@@ -1572,8 +1606,11 @@ impl Harness {
         for source in std::mem::take(&mut self.restarted) {
             self.up(source).await;
         }
+        self.ask_for_the_rest().await;
         self.settle().await?;
+        let open = self.check_usage().await?;
         let limits = std::mem::take(&mut self.limits);
+        let limits6 = std::mem::take(&mut self.limits6);
         let mut held = Vec::new();
         for (client, session) in self.sessions[..CLIENTS].iter().enumerate() {
             let Some(session) = session else { continue };
@@ -1593,12 +1630,16 @@ impl Harness {
             self.up(client).await;
         }
         self.settle().await?;
+        if self.config.limited.on() {
+            limited::note_wanted(&self.sessions);
+        }
         for (client, held, allowance) in &held {
             let fresh = self.sessions[*client].as_ref().expect("reconnected");
-            compare(held, &fresh.held, usize::from(limits[*client]), *allowance)
+            let held = limited::complete(*client, held, &fresh.held, limits6[*client], &open)?;
+            compare(&held, &fresh.held, usize::from(limits[*client]), *allowance)
                 .map_err(|(kind, what)| format!("{kind}: client {client} {what}"))?;
         }
-        Ok(())
+        self.check_conditions().await
     }
 }
 
@@ -1693,6 +1734,7 @@ fn random_config(rng: &mut Rng) -> Config {
         settle_ms: rng.pick(&[0, 2500]),
         filler: false,
         contract: None,
+        limited: limited::Setup::default(),
     }
 }
 
@@ -1989,6 +2031,11 @@ fn paged_sends() -> [usize; PAGED_SENDS.len()] {
 
 /// What the history exercised, or what went wrong.
 fn run(config: Config, ops: &[Op]) -> Result<Reach, String> {
+    if config.limited.stop {
+        let mut whole = config;
+        whole.limited.stop = false;
+        run(whole, ops)?;
+    }
     let before = paged_sends();
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2003,9 +2050,13 @@ fn run(config: Config, ops: &[Op]) -> Result<Reach, String> {
             }
             // The new sessions of the check start paged replays of their own.
             let after = paged_sends();
-            harness.check().await?;
-            if wide::on() {
-                harness.delete_all().await?;
+            if config.limited.stop {
+                harness.stop().await?;
+            } else {
+                harness.check().await?;
+                if wide::on() {
+                    harness.delete_all().await?;
+                }
             }
             let Harness {
                 tx,

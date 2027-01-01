@@ -18,7 +18,7 @@ use rustbgpd_wire::{AddressPrefixOrf, LlgrFamily, OrfAction, OrfMatch, WhenToRef
 pub(super) const WIDE: u8 = 1 << 7;
 const RANKED: u8 = 1 << 6;
 /// In a client's families: it sends an outbound filter.
-const ORF: u8 = 1 << 7;
+pub(super) const ORF: u8 = 1 << 7;
 /// Wide histories are heavier than the plain paged ones; this keeps the
 /// default test run under ten seconds in a debug build.
 const WIDE_HISTORIES: u64 = 120;
@@ -577,7 +577,7 @@ fn wide_event(rng: &mut Rng) -> Paged {
     clippy::too_many_lines,
     reason = "one generator for the layered history"
 )]
-fn wide_history(seed: u64) -> (Config, Vec<super::Op>) {
+pub(super) fn wide_history(seed: u64) -> (Config, Vec<super::Op>) {
     let (mut config, mut ops) = if seed.is_multiple_of(3) {
         small_pages::reflector_history(seed)
     } else {
