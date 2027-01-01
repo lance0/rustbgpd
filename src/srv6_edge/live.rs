@@ -12,6 +12,7 @@ pub(super) struct Active {
     pub imports: Option<Imports>,
     pub vrfs: Vec<Vrf>,
     pub retired: Vec<Vrf>,
+    pub orphans: super::receipt::Orphans,
     plan: Arc<ResolvedSrv6>,
     monitor: SidMonitor,
     claims: Vec<Route>,
@@ -78,6 +79,7 @@ impl Active {
             monitor,
             claims: Vec::new(),
             retired: Vec::new(),
+            orphans: super::receipt::Orphans::default(),
         })
     }
 
@@ -87,6 +89,48 @@ impl Active {
                 .feed
                 .local_sid_events(vrfs.iter().flat_map(|v| v.services.iter().map(|s| s.0))),
         )
+    }
+
+    pub async fn apply_plan(
+        &mut self,
+        plan: &Arc<ResolvedSrv6>,
+        rib: &Rib,
+        stop: &CancellationToken,
+    ) -> Result<(), String> {
+        if self.orphans.is_empty() {
+            return self.change(plan, rib, stop).await;
+        }
+        let cleanup = self.orphans.retry(&mut self.kernel, plan).await;
+        let available = self.orphans.available(plan);
+        let change = if self.plan != available || !self.retired.is_empty() {
+            self.change(&available, rib, stop).await
+        } else {
+            Ok(())
+        };
+        cleanup?;
+        change?;
+        if self.orphans.is_empty() {
+            Ok(())
+        } else {
+            Err(super::receipt::RETAINED.into())
+        }
+    }
+
+    async fn reconfigure_imports(
+        &mut self,
+        plan: &ResolvedSrv6,
+        rib: &Rib,
+        stop: &CancellationToken,
+    ) -> Result<(), String> {
+        Imports::reconfigure(
+            &mut self.imports,
+            plan,
+            rib,
+            &mut self.kernel,
+            stop,
+            &self.vrfs,
+        )
+        .await
     }
 
     pub async fn change(
@@ -129,9 +173,7 @@ impl Active {
                     .cloned()
                     .collect();
             }
-            if let Err(error) =
-                Imports::reconfigure(&mut self.imports, &kept, rib, &mut self.kernel, stop).await
-            {
+            if let Err(error) = self.reconfigure_imports(&kept, rib, stop).await {
                 errors.push(error);
                 // A partial drain leaves failed tables in the import owner.
                 // Keep their SIDs and remap the survivors after compaction.
@@ -180,7 +222,7 @@ impl Active {
             .map(|v| (v.rd.expect("validated RD"), v.table_id))
             .collect();
         hand_off_conflicts(&mut self.vrfs, &rd_owners, rib).await?;
-        Imports::reconfigure(&mut self.imports, &next, rib, &mut self.kernel, stop).await?;
+        self.reconfigure_imports(&next, rib, stop).await?;
         let mut old: BTreeMap<_, _> = std::mem::take(&mut self.vrfs)
             .into_iter()
             .map(|v| (v.status.table_id, v))
@@ -255,6 +297,7 @@ impl Active {
                 });
             }
         }
+        self.orphans.append_status(&mut rows, reason);
         publish.send_replace(rows);
     }
 
@@ -264,6 +307,9 @@ impl Active {
         shutdown: &CancellationToken,
         pending: Option<&ResolvedSrv6>,
     ) -> Result<(), String> {
+        if self.vrfs.is_empty() {
+            return Ok(());
+        }
         let underlay = self
             .plan
             .underlay_device

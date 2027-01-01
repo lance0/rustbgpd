@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
+use std::sync::Arc;
 
 use rustbgpd_evpn_linux::Dataplane;
 use rustbgpd_evpn_linux::linux::srv6::{Behavior, EncapState, LocalState, Route};
@@ -162,16 +163,6 @@ fn scan_receipts(receipts: &Receipts) -> Result<Scanned, String> {
     Ok(scanned)
 }
 
-pub(super) fn has_orphans(receipts: &Receipts, plan: &ResolvedSrv6) -> Result<bool, String> {
-    let configured = Configured::new(plan);
-    let scanned = scan_receipts(receipts)?;
-    Ok(scanned.sids.iter().any(|item| !configured.has_sid(item))
-        || scanned
-            .encaps
-            .iter()
-            .any(|&table| !configured.has_import(table)))
-}
-
 pub(in crate::srv6_edge) trait EncapCleanup {
     fn receipts(&self) -> &Receipts;
     async fn vrf_links(&mut self) -> Result<VrfLinks, String>;
@@ -240,35 +231,142 @@ impl EncapCleanup for Linux {
     }
 }
 
-pub(super) async fn cleanup_orphans(kernel: &mut Linux, plan: &ResolvedSrv6) -> Result<(), String> {
-    cleanup_with(kernel, plan).await
+// Only startup receipts enter this set. Retrying a failed table must never
+// sweep a receipt created later by an unrelated active VRF.
+#[derive(Default)]
+pub(in crate::srv6_edge) struct Orphans {
+    sids: Vec<SidReceipt>,
+    books: BTreeSet<u32>,
+    saved: Vec<SidReceipt>,
 }
 
-async fn cleanup_with(kernel: &mut impl CleanupKernel, plan: &ResolvedSrv6) -> Result<(), String> {
-    let configured = Configured::new(plan);
-    let scanned = scan_receipts(kernel.receipts())?;
-    let orphan_sids: Vec<SidReceipt> = scanned
-        .sids
-        .iter()
-        .copied()
-        .filter(|item| !configured.has_sid(item))
-        .collect();
-    let orphan_encaps: Vec<u32> = scanned
-        .encaps
-        .iter()
-        .copied()
-        .filter(|&table| !configured.has_import(table))
-        .collect();
-    if orphan_sids.is_empty() && orphan_encaps.is_empty() {
+impl Orphans {
+    pub(in crate::srv6_edge) fn discover(
+        receipts: &Receipts,
+        plan: &ResolvedSrv6,
+    ) -> Result<Self, String> {
+        let configured = Configured::new(plan);
+        let scanned = scan_receipts(receipts)?;
+        let (sids, saved): (Vec<_>, Vec<_>) = scanned
+            .sids
+            .into_iter()
+            .partition(|s| !configured.has_sid(s));
+        // A replacement interface cannot verify stamps made with the old
+        // index, even when the table still imports under a different SID.
+        let obsolete: BTreeSet<_> = sids.iter().map(|s| s.table).collect();
+        let books = scanned
+            .encaps
+            .into_iter()
+            .filter(|t| !configured.has_import(*t) || obsolete.contains(t))
+            .collect();
+        let mut pending = Self { sids, books, saved };
+        pending.prune();
+        Ok(pending)
+    }
+
+    pub(in crate::srv6_edge) fn is_empty(&self) -> bool {
+        self.sids.is_empty() && self.books.is_empty()
+    }
+
+    fn prune(&mut self) {
+        let tables = self.tables();
+        self.saved.retain(|s| tables.contains(&s.table));
+    }
+
+    fn tables(&self) -> BTreeSet<u32> {
+        self.books
+            .iter()
+            .copied()
+            .chain(self.sids.iter().map(|s| s.table))
+            .collect()
+    }
+
+    pub(in crate::srv6_edge) fn available(&self, plan: &Arc<ResolvedSrv6>) -> Arc<ResolvedSrv6> {
+        if self.is_empty() {
+            return plan.clone();
+        }
+        let tables = self.tables();
+        let sids: BTreeSet<_> = self.saved.iter().chain(&self.sids).map(|s| s.sid).collect();
+        let mut next = (**plan).clone();
+        next.vrfs.retain(|v| {
+            !tables.contains(&v.table_id)
+                && ![v.sids.dt4, v.sids.dt6, v.sids.dt46]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| sids.contains(&s))
+        });
+        Arc::new(next)
+    }
+
+    pub(in crate::srv6_edge) fn append_status(
+        &self,
+        rows: &mut Vec<crate::srv6_edge::VrfState>,
+        reason: &str,
+    ) {
+        if self.is_empty() {
+            return;
+        }
+        let mut indices: BTreeMap<_, _> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.table_id, i))
+            .collect();
+        for table_id in self.tables() {
+            let index = *indices.entry(table_id).or_insert_with(|| {
+                rows.push(crate::srv6_edge::VrfState {
+                    name: format!("table-{table_id}"),
+                    table_id,
+                    ..Default::default()
+                });
+                rows.len() - 1
+            });
+            let row = &mut rows[index];
+            row.ready = false;
+            row.reason = format!("startup cleanup pending: {reason}");
+            row.sids.clear();
+        }
+        for s in self.saved.iter().chain(&self.sids) {
+            rows[indices[&s.table]].sids.push(s.sid.to_string());
+        }
+    }
+
+    pub(in crate::srv6_edge) async fn retry(
+        &mut self,
+        kernel: &mut Linux,
+        plan: &ResolvedSrv6,
+    ) -> Result<(), String> {
+        cleanup_with(kernel, plan, self).await
+    }
+}
+
+async fn cleanup_with(
+    kernel: &mut impl CleanupKernel,
+    plan: &ResolvedSrv6,
+    pending: &mut Orphans,
+) -> Result<(), String> {
+    if pending.is_empty() {
         return Ok(());
     }
+    // A reload may remove a SID which was still configured when its table
+    // was blocked. No active VRF owns any of the saved bindings.
+    let configured = Configured::new(plan);
+    pending
+        .sids
+        .extend(pending.saved.extract_if(.., |s| !configured.has_sid(s)));
     let links = kernel.vrf_links().await.map_err(|error| {
         format!("SRv6 orphan receipt cleanup: VRF link inventory failed: {error}")
     })?;
     let mut errors = Vec::new();
-    let unresolved_tables =
-        cleanup_encap_books(kernel, &scanned.sids, &orphan_encaps, &links, &mut errors).await;
-    cleanup_sid_receipts(kernel, &orphan_sids, &unresolved_tables, &mut errors).await;
+    pending.books = cleanup_encap_books(
+        kernel,
+        pending.saved.iter().chain(&pending.sids),
+        &pending.books,
+        &links,
+        &mut errors,
+    )
+    .await;
+    cleanup_sid_receipts(kernel, &mut pending.sids, &pending.books, &mut errors).await;
+    pending.prune();
     if errors.is_empty() {
         Ok(())
     } else {
@@ -276,9 +374,9 @@ async fn cleanup_with(kernel: &mut impl CleanupKernel, plan: &ResolvedSrv6) -> R
     }
 }
 
-fn saved_identities(
+fn saved_identities<'a>(
     receipts: &Receipts,
-    sids: &[SidReceipt],
+    sids: impl IntoIterator<Item = &'a SidReceipt>,
     tables: &BTreeSet<u32>,
 ) -> BTreeMap<u32, BTreeSet<u32>> {
     let mut identities: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
@@ -300,6 +398,7 @@ pub(in crate::srv6_edge) async fn drain_unbound(
     table: u32,
     kernel: &mut impl EncapCleanup,
     stop: Option<&tokio_util::sync::CancellationToken>,
+    held: &[Claim],
 ) -> Result<(), String> {
     let Some(mut book) = EncapBook::open_existing(kernel.receipts(), table, 0)? else {
         return Ok(());
@@ -308,41 +407,60 @@ pub(in crate::srv6_edge) async fn drain_unbound(
         return forget_book(kernel, &book);
     }
     let scanned = scan_receipts(kernel.receipts())?;
-    let saved = saved_identities(kernel.receipts(), &scanned.sids, &BTreeSet::from([table]));
+    let mut saved = saved_identities(kernel.receipts(), &scanned.sids, &BTreeSet::from([table]));
+    for claim in held {
+        claim.verify(kernel.receipts())?;
+        saved.entry(table).or_default().insert(claim.vrf_index);
+    }
     let links = kernel.vrf_links().await?;
-    let rows = kernel.encap_snapshot(table).await?;
-    let reserved = rows.iter().any(|row| {
-        matches!(
-            row,
-            Route::Encap {
-                metric: SID_METRIC,
-                ..
+    let mut rows = kernel.encap_snapshot(table).await?;
+    let reserved = |rows: &[Route]| {
+        rows.iter().any(|row| {
+            matches!(
+                row,
+                Route::Encap {
+                    metric: SID_METRIC,
+                    ..
+                }
+            )
+        })
+    };
+    let identity = resolve_identity(table, &links, &saved);
+    if !matches!(identity, Identity::Proven(_)) && !reserved(&rows) {
+        // No index to check the stamps with. Require the same quiet rereads
+        // as recovery before declaring the reserved metric empty.
+        let mut guard = crate::kernel_route_notify::absence::Retry::default();
+        for _ in 1..crate::fib::MAX_MISSED_READS {
+            tokio::time::sleep(crate::fib::MISSED_READ_PAUSE).await;
+            rows = guard
+                .read(|id| id == table, kernel.encap_snapshot(table))
+                .await?;
+            if reserved(&rows) {
+                break;
             }
-        )
-    });
-    match resolve_identity(table, &links, &saved) {
+        }
+        if !reserved(&rows) {
+            return forget_book(kernel, &book);
+        }
+    }
+    match identity {
         Identity::Proven(index) => book.vrf_index = index,
         Identity::MatchOnly(index) => {
             book.vrf_index = index;
             if !book.matches_any(&rows)? {
-                if !reserved {
-                    return Ok(());
-                }
                 return Err("no matching import receipt for the current VRF".into());
             }
         }
         Identity::Conflict(reason) => {
-            if !reserved {
-                return Ok(());
-            }
             return Err(reason);
         }
     }
     let index = book.vrf_index;
     let owned = book.recover(rows, false, kernel).await?;
-    delete_owned_book(kernel, book, table, index, owned, stop)
-        .await
-        .map(|_| ())
+    match delete_owned_book(kernel, book, table, index, owned, stop).await? {
+        BookOutcome::Clean => Ok(()),
+        BookOutcome::Retained => Err("import receipt changed during drain".into()),
+    }
 }
 
 enum BookOutcome {
@@ -350,15 +468,14 @@ enum BookOutcome {
     Retained,
 }
 
-async fn cleanup_encap_books(
+async fn cleanup_encap_books<'a>(
     kernel: &mut impl CleanupKernel,
-    sids: &[SidReceipt],
-    books: &[u32],
+    sids: impl IntoIterator<Item = &'a SidReceipt>,
+    books: &BTreeSet<u32>,
     links: &VrfLinks,
     errors: &mut Vec<String>,
 ) -> BTreeSet<u32> {
-    let tables: BTreeSet<u32> = books.iter().copied().collect();
-    let identities = saved_identities(kernel.receipts(), sids, &tables);
+    let identities = saved_identities(kernel.receipts(), sids, books);
     let mut unresolved = BTreeSet::new();
     for &table in books {
         let result = match resolve_identity(table, links, &identities) {
@@ -594,11 +711,12 @@ fn forget_book(kernel: &mut impl EncapCleanup, book: &EncapBook) -> Result<(), S
 
 async fn cleanup_sid_receipts(
     kernel: &mut impl CleanupKernel,
-    sids: &[SidReceipt],
+    sids: &mut Vec<SidReceipt>,
     unresolved_tables: &BTreeSet<u32>,
     errors: &mut Vec<String>,
 ) {
-    for item in sids {
+    for i in (0..sids.len()).rev() {
+        let item = sids[i];
         if unresolved_tables.contains(&item.table) {
             continue;
         }
@@ -608,7 +726,10 @@ async fn cleanup_sid_receipts(
         };
         let mut claim = match opened {
             Ok(Some(claim)) => claim,
-            Ok(None) => continue,
+            Ok(None) => {
+                sids.swap_remove(i);
+                continue;
+            }
             Err(error) => {
                 warn!(
                     sid = %item.sid,
@@ -636,6 +757,8 @@ async fn cleanup_sid_receipts(
                         "SRv6 orphan SID {} table {}: {error}",
                         item.sid, item.table
                     ));
+                } else {
+                    sids.swap_remove(i);
                 }
             }
             LocalState::Conflict => {
@@ -653,6 +776,8 @@ async fn cleanup_sid_receipts(
                                 "SRv6 orphan SID {} table {}: {error}",
                                 item.sid, item.table
                             ));
+                        } else {
+                            sids.swap_remove(i);
                         }
                     }
                     Err(error) => errors.push(format!(
@@ -677,7 +802,14 @@ mod tests {
     use super::*;
     use crate::PinnedRuntimeStateDirectory;
     use rustbgpd_evpn_linux::linux::srv6::Mode;
-    use std::sync::Arc;
+    fn has_orphans(receipts: &Receipts, plan: &ResolvedSrv6) -> Result<bool, String> {
+        Ok(!Orphans::discover(receipts, plan)?.is_empty())
+    }
+
+    async fn cleanup_with(kernel: &mut Fake, plan: &ResolvedSrv6) -> Result<(), String> {
+        let mut pending = Orphans::discover(&kernel.receipts, plan)?;
+        super::cleanup_with(kernel, plan, &mut pending).await
+    }
 
     const SOURCE: &str = r#"
 [global]
@@ -1313,5 +1445,118 @@ sid_behavior = "per_family"
         cleanup_with(&mut fake, &empty).await.unwrap();
         assert_eq!(fake.deleted_local, vec![local]);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn obsolete_sid_drains_imports_before_rebinding_the_same_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipts = Receipts::new(directory(&dir)).unwrap();
+        receipt_sid(&receipts, blue_sid(), Behavior::Dt46, 10, 3);
+        let row = encap_row(1);
+        receipt_encap(&receipts, 3, &[row]);
+        let mut fake = Fake::new(receipts, Fake::links_with(&[(10, 9)]));
+        fake.env.insert(10, vec![row]);
+        let current = imported_plan();
+        fake.fail.insert("snapshot");
+        assert!(cleanup_with(&mut fake, &current).await.is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        fake.fail.clear();
+        cleanup_with(&mut fake, &current).await.unwrap();
+        assert_eq!(fake.deleted_encap, [row]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn unbound_drain_uses_the_locked_identity_after_device_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipts = Receipts::new(directory(&dir)).unwrap();
+        let held = receipts
+            .open(red_sid(), Behavior::Dt46, 10, Some((7, 3)))
+            .unwrap()
+            .unwrap();
+        let row = encap_row(1);
+        receipt_encap(&receipts, 3, &[row]);
+        let mut fake = Fake::new(receipts, Fake::links_with(&[(10, 9)]));
+        fake.env.insert(10, vec![row]);
+        drain_unbound(10, &mut fake, None, std::slice::from_ref(&held))
+            .await
+            .unwrap();
+        assert_eq!(fake.deleted_encap, [row]);
+        held.verify(&fake.receipts).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unbound_drain_does_not_trust_a_single_empty_dump() {
+        for links in [VrfLinks::new(), Fake::links_with(&[(10, 9)])] {
+            let dir = tempfile::tempdir().unwrap();
+            let receipts = Receipts::new(directory(&dir)).unwrap();
+            let row = encap_row(1);
+            receipt_encap(&receipts, 3, &[row]);
+            let mut fake = Fake::new(receipts, links);
+            fake.env.insert(10, vec![row]);
+            fake.fail.insert("omit_imports");
+            assert!(drain_unbound(10, &mut fake, None, &[]).await.is_err());
+            assert_eq!(fake.env[&10], [row]);
+            fake.env.clear();
+            fake.snapshots = 0;
+            drain_unbound(10, &mut fake, None, &[]).await.unwrap();
+            assert_eq!(fake.snapshots, crate::fib::MAX_MISSED_READS);
+        }
+    }
+
+    #[tokio::test]
+    async fn unbound_drain_reports_revocation_during_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipts = Receipts::new(directory(&dir)).unwrap();
+        receipt_sid(&receipts, red_sid(), Behavior::Dt46, 10, 3);
+        let row = encap_row(1);
+        receipt_encap(&receipts, 3, &[row]);
+        let path = dir.path().join(receipts.encap_name(10));
+        let mut fake = Fake::new(receipts, VrfLinks::new());
+        fake.revoke = Some((0, path));
+        fake.env.insert(10, vec![row]);
+        assert!(drain_unbound(10, &mut fake, None, &[]).await.is_err());
+        assert_eq!(fake.env[&10], [row]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_orphan_blocks_only_its_table_and_sid_and_stays_visible_until_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipts = Receipts::new(directory(&dir)).unwrap();
+        receipt_sid(&receipts, red_sid(), Behavior::Dt46, 10, 3);
+        let row = encap_row(1);
+        receipt_encap(&receipts, 3, &[row]);
+        let mut fake = Fake::new(receipts, VrfLinks::new());
+        fake.env.insert(10, vec![row]);
+        fake.fail.insert("snapshot");
+        let empty = plan("");
+        let mut pending = Orphans::discover(&fake.receipts, &empty).unwrap();
+        assert!(
+            super::cleanup_with(&mut fake, &empty, &mut pending)
+                .await
+                .is_err()
+        );
+        let mut rows = Vec::new();
+        pending.append_status(&mut rows, "snapshot failed");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].table_id, 10);
+        assert!(!rows[0].ready && rows[0].reason.contains("snapshot failed"));
+        assert_eq!(rows[0].sids, [red_sid().to_string()]);
+        let both = Arc::new(imported_plan());
+        let available = pending.available(&both);
+        assert_eq!(available.vrfs.len(), 1);
+        assert_eq!(available.vrfs[0].table_id, 11);
+        let mut moved = (*both).clone();
+        moved.vrfs[0].table_id = 12;
+        assert_eq!(pending.available(&Arc::new(moved)).vrfs.len(), 1);
+        fake.fail.clear();
+        super::cleanup_with(&mut fake, &both, &mut pending)
+            .await
+            .unwrap();
+        assert_eq!(fake.deleted_encap, [row]);
+        assert_eq!(pending.available(&both).vrfs.len(), 2);
+        rows.clear();
+        pending.append_status(&mut rows, "");
+        assert_eq!(rows, []);
     }
 }

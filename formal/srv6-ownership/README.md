@@ -67,7 +67,9 @@ The runner checks the normal configurations with four workers. It then drops
 one named guard per run and requires the intended counterexample, including
 the TLC exit code. `withdraw-first` restores the failure where retrying a
 stuck SID prevented the next withdrawal. `keep-index` loses the identity
-needed after a crash. The source inventory is in `functions.txt`.
+needed after a crash. `unknown-new` lets an unknown source authorize a new
+tunnel; `Authorized` records any such write. The source inventory is in
+`functions.txt`.
 
 A future planned restart could freeze `plan` and `rows` in `Edge`, then use
 `phase` to distinguish a committed handoff from ordinary shutdown. Neither

@@ -158,13 +158,15 @@ ip -6 route show table 10
 `rbgp doctor` does not check VRFs; use `rbgp vrf`.
 `VrfService.ListVrfs` is a sensitive read. `ready` means the daemon has
 verified the Linux devices, table binding and SID routes and reconciled
-a known prefix snapshot. `announced_routes` counts local routes accepted
-by the RIB, not routes received by any particular peer. A VRF can be ready
+a known prefix snapshot. `announced_routes` counts local routes submitted to the RIB, including
+any awaiting confirmation after a timeout. It does not measure peer receipt. A VRF can be ready
 with zero routes. Check peer policy, negotiated families and Route Target
 interest separately.
 
 Only usable unicast routes with protocol `kernel`, `boot` or `static` are
-candidates. Protocol 197 is reserved for the SRv6 edge. Default, link-local, multicast, source-specific, TOS-specific
+candidates. For the same prefix, a lower-metric unreachable route or
+an excluded route tied at the lowest metric prevents export. A route that Linux
+marks `dead` or `local` does not. Protocol 197 is reserved for the SRv6 edge. Default, link-local, multicast, source-specific, TOS-specific
 and BGP routes are excluded. An unreadable prefix snapshot keeps the last
 announcements. Loss of the VRF, its table binding or a SID triggers withdrawal
 before cleanup. A check that gets no answer, for example because links
@@ -213,6 +215,12 @@ with only these three sections changed. You can request a confirmation
 timer, confirm after checking traffic, or abort to restore the old plan.
 A successful commit accepts the configuration. Check `rbgp vrf` for kernel
 readback, pending cleanup and import counts. The owner retries failed work.
+
+After a restart, `rbgp vrf` also lists tables awaiting cleanup even if the
+file no longer contains any VRFs. A removed table appears as `table-ID`
+with reason `startup cleanup pending`. Wait for that row to disappear
+before reusing the table or its SIDs. An unrelated VRF can start while
+cleanup retries.
 
 The table ID identifies a VRF. Renaming it keeps its SID. Moving a name to
 another table removes one binding and adds another. To change the prefixes
@@ -305,8 +313,9 @@ Reserve imported route keys (`protocol 197`, `metric 42760`) for rustbgpd
 too. The daemon does not adopt an identical row installed before its first
 add: the exclusive add fails and the prefix reports `kernel_error` until
 that row is gone. It saves a page of ownership receipts before the first
-add, so a crash between saving a receipt and the add leaves a reservation
-with no kernel row. Linux can skip a live row while routes are changing.
+add. If a crash interrupts that sequence, recovery cannot distinguish
+an identical pre-existing row from one the daemon added. Keep other writers
+off these reserved keys. Linux can skip a live row while routes are changing.
 Before clearing missing imports or SID receipts, rustbgpd reads up to two
 more times, half a second apart. Missing imports share the table reads.
 A failed read or ambiguous import key keeps the unproven receipts. A row

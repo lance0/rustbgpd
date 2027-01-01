@@ -8,7 +8,9 @@ use crate::PeerId;
 use crate::route::{LocalVpnRoute, RouteOrigin, VpnRibRouteKey};
 use crate::test_support::peer_v4;
 use crate::update::RibCommandError;
-use crate::{EorGraceConfig, EorGracePeerConfig};
+use crate::{
+    EorGraceConfig, EorGracePeerConfig, SelectionDeferralConfig, SelectionDeferralWaiterConfig,
+};
 use rustbgpd_wire::{ExtendedCommunity, Srv6SidStructure, VpnRouteKey};
 
 const V4_VPN: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
@@ -90,6 +92,32 @@ fn register_peer(
     is_ebgp: bool,
     export_policy: Option<rustbgpd_policy::PolicyChain>,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
+    register_peer_with(
+        manager,
+        peer,
+        families,
+        is_ebgp,
+        false,
+        None,
+        Vec::new(),
+        export_policy,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one registration fixture covers plain, ORR and Add-Path VPN peers"
+)]
+fn register_peer_with(
+    manager: &mut RibManager,
+    peer: PeerId,
+    families: Vec<(Afi, Safi)>,
+    is_ebgp: bool,
+    route_reflector_client: bool,
+    orr_vantage: Option<IpAddr>,
+    add_path_send_families: Vec<((Afi, Safi), u32)>,
+    export_policy: Option<rustbgpd_policy::PolicyChain>,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
     let (outbound_tx, outbound_rx) = mpsc::channel(64);
     manager.handle_update(RibUpdate::PeerUp {
         supersedes: None,
@@ -101,11 +129,11 @@ fn register_peer(
         export_policy,
         sendable_families: families,
         is_ebgp,
-        route_reflector_client: false,
-        orr_vantage: None,
+        route_reflector_client,
+        orr_vantage,
         per_client_best: false,
         interpret_rfc1997: true,
-        add_path_send_families: vec![],
+        add_path_send_families,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -746,4 +774,595 @@ fn invalid_replacement_leaves_the_local_path_intact() {
         );
     }
     assert!(withdraw_vpn(&mut manager, v6_key()).is_err());
+}
+
+/// A local VPN withdrawal must not wait for a selection hold: the `SRv6`
+/// owner deletes its SIDs once the RIB acknowledges the withdrawal, so the
+/// old local advertisement has to leave the Loc-RIB and its peers first.
+#[test]
+fn local_vpn_withdrawal_bypasses_selection_hold() {
+    let (_tx, rx) = mpsc::channel(8);
+    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 50));
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_mins(1),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: waiter.into(),
+                families: vec![V4_VPN],
+            }],
+        });
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+    let mut target_rx = register_peer(&mut manager, target, vec![V4_VPN], true, None);
+    drain_initial_eor(&mut target_rx);
+
+    inject_vpn(&mut manager, own_v4()).unwrap();
+    drain_route_chunks(&mut manager);
+    let announced = vpn_announced(&take_updates(&mut target_rx));
+    assert_eq!(announced.len(), 1);
+
+    super::arm_selection_waiter(&mut manager, waiter, &[V4_VPN]);
+    assert!(manager.selection_deferred(V4_VPN));
+
+    withdraw_vpn(&mut manager, v4_key()).unwrap();
+    drain_route_chunks(&mut manager);
+    assert!(
+        manager.loc_rib.get_vpn(&v4_key()).is_none(),
+        "the withdrawn local route leaves the Loc-RIB during the hold"
+    );
+    let updates = take_updates(&mut target_rx);
+    assert!(vpn_announced(&updates).is_empty());
+    assert_eq!(
+        vpn_withdrawn(&updates),
+        vec![VpnRibRouteKey {
+            nlri_key: v4_key(),
+            path_id: 0,
+        }],
+        "the peer stops using the deleted SID before the hold releases"
+    );
+}
+
+fn deferred_vpn_manager(waiter: PeerId) -> RibManager {
+    let (_tx, rx) = mpsc::channel(8);
+    RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()).with_selection_deferral(
+        SelectionDeferralConfig {
+            timeout: Duration::from_mins(1),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: waiter.into(),
+                families: vec![V4_VPN],
+            }],
+        },
+    )
+}
+
+/// A local withdrawal during the hold must leave a frozen remote winner
+/// untouched, even when the received candidate changed or left Adj-RIB-In.
+#[test]
+fn local_vpn_withdrawal_keeps_frozen_remote_winner() {
+    let key = v4_key();
+    for remote_removed in [false, true] {
+        let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 50));
+        let mut manager = deferred_vpn_manager(waiter);
+        let target = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+        let mut target_rx = register_peer(&mut manager, target, vec![V4_VPN], true, None);
+        drain_initial_eor(&mut target_rx);
+
+        let source_addr = Ipv4Addr::new(192, 0, 2, 1);
+        let source = peer_v4(source_addr);
+        manager.handle_update(registering_peer_up(source, 0));
+        let remote = received_vpn(&key, source_addr, 200);
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            session_id: 0,
+            peer: source,
+            announced: vec![remote.clone()],
+            withdrawn: vec![],
+        });
+        drain_route_chunks(&mut manager);
+        assert_eq!(manager.loc_rib.get_vpn(&key).unwrap().peer, source);
+        let _ = take_updates(&mut target_rx);
+
+        inject_vpn(&mut manager, own_v4()).unwrap();
+        drain_route_chunks(&mut manager);
+        assert_eq!(
+            manager.loc_rib.get_vpn(&key).unwrap().peer,
+            source,
+            "the remote route outranks the local one"
+        );
+        assert!(take_updates(&mut target_rx).is_empty());
+
+        super::arm_selection_waiter(&mut manager, waiter, &[V4_VPN]);
+        assert!(manager.selection_deferred(V4_VPN));
+
+        if remote_removed {
+            manager.handle_update(RibUpdate::VpnRoutesReceived {
+                session_id: 0,
+                peer: source,
+                announced: vec![],
+                withdrawn: vec![VpnRibRouteKey {
+                    nlri_key: key,
+                    path_id: 0,
+                }],
+            });
+        } else {
+            let mut replacement = received_vpn(&key, source_addr, 250);
+            replacement.next_hop = IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1));
+            manager.handle_update(RibUpdate::VpnRoutesReceived {
+                session_id: 0,
+                peer: source,
+                announced: vec![replacement],
+                withdrawn: vec![],
+            });
+        }
+        drain_route_chunks(&mut manager);
+
+        withdraw_vpn(&mut manager, key).unwrap();
+        drain_route_chunks(&mut manager);
+        let frozen = manager
+            .loc_rib
+            .get_vpn(&key)
+            .expect("frozen remote winner stays selected");
+        assert_eq!(frozen.peer, source, "remote_removed={remote_removed}");
+        assert_eq!(
+            frozen.next_hop,
+            IpAddr::V4(source_addr),
+            "remote_removed={remote_removed}: never reread from Adj-RIB-In"
+        );
+        let updates = take_updates(&mut target_rx);
+        assert!(vpn_announced(&updates).is_empty());
+        assert_eq!(vpn_withdrawn(&updates), []);
+    }
+}
+
+/// Add-Path peers holding a local non-best path withdraw it during the hold
+/// while the frozen remote winner stays selected.
+#[test]
+fn add_path_peer_withdraws_local_vpn_non_best_during_hold() {
+    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 50));
+    let mut manager = deferred_vpn_manager(waiter);
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+    let mut target_rx = register_peer_with(
+        &mut manager,
+        target,
+        vec![V4_VPN],
+        true,
+        false,
+        None,
+        vec![(V4_VPN, 2)],
+        None,
+    );
+    drain_initial_eor(&mut target_rx);
+
+    let key = v4_key();
+    let source_addr = Ipv4Addr::new(192, 0, 2, 1);
+    let source = peer_v4(source_addr);
+    manager.handle_update(registering_peer_up(source, 0));
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![received_vpn(&key, source_addr, 200)],
+        withdrawn: vec![],
+    });
+    drain_route_chunks(&mut manager);
+    inject_vpn(&mut manager, own_v4()).unwrap();
+    drain_route_chunks(&mut manager);
+    let staged = drain_final_vpn(&mut target_rx);
+    assert_eq!(staged.len(), 2, "remote best and local non-best");
+    assert_eq!(
+        staged
+            .get(&VpnRibRouteKey {
+                nlri_key: key,
+                path_id: 1,
+            })
+            .map(|route| route.peer),
+        Some(source)
+    );
+    assert_eq!(
+        staged
+            .get(&VpnRibRouteKey {
+                nlri_key: key,
+                path_id: 2,
+            })
+            .map(|route| route.peer),
+        Some(PeerId::LOCAL)
+    );
+
+    super::arm_selection_waiter(&mut manager, waiter, &[V4_VPN]);
+    assert!(manager.selection_deferred(V4_VPN));
+    withdraw_vpn(&mut manager, key).unwrap();
+    drain_route_chunks(&mut manager);
+
+    assert_eq!(
+        manager.loc_rib.get_vpn(&key).unwrap().peer,
+        source,
+        "the frozen remote winner is unchanged"
+    );
+    let updates = take_updates(&mut target_rx);
+    assert!(vpn_announced(&updates).is_empty());
+    assert_eq!(
+        vpn_withdrawn(&updates),
+        vec![VpnRibRouteKey {
+            nlri_key: key,
+            path_id: 2,
+        }],
+        "only the local non-best path leaves the wire"
+    );
+}
+
+/// An ORR peer whose vantage winner is the local non-best path withdraws it
+/// during the hold while the frozen remote Loc-RIB winner stays selected.
+#[test]
+fn orr_peer_withdraws_local_vpn_non_best_during_hold() {
+    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 50));
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 255, 0, 1)),
+        BgpMetrics::new(),
+    )
+    .with_selection_deferral(SelectionDeferralConfig {
+        timeout: Duration::from_mins(1),
+        waiters: vec![SelectionDeferralWaiterConfig {
+            peer: waiter.into(),
+            families: vec![V4_VPN],
+        }],
+    });
+    let topology_peer = peer_v4(Ipv4Addr::new(10, 9, 9, 9));
+    manager.handle_update(registering_peer_up(topology_peer, 0));
+    manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+        session_id: 0,
+        peer: topology_peer,
+        announced: crate::orr::fixtures::square_topology(Ipv4Addr::new(10, 9, 9, 9)),
+        withdrawn: vec![],
+    });
+
+    let key = v4_key();
+    let target_addr = Ipv4Addr::new(192, 0, 2, 10);
+    let target = peer_v4(target_addr);
+    let mut target_rx = register_peer_with(
+        &mut manager,
+        target,
+        vec![V4_VPN],
+        false,
+        true,
+        Some(vantage_at_node_a()),
+        Vec::new(),
+        None,
+    );
+    drain_initial_eor(&mut target_rx);
+
+    // The target's own route is the Loc-RIB best; split horizon keeps it out
+    // of the target's ORR candidate set, so the local route is its winner.
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: target,
+        announced: vec![received_vpn(&key, target_addr, 200)],
+        withdrawn: vec![],
+    });
+    drain_route_chunks(&mut manager);
+    inject_vpn(&mut manager, own_v4()).unwrap();
+    drain_route_chunks(&mut manager);
+    assert_eq!(manager.loc_rib.get_vpn(&key).unwrap().peer, target);
+    let staged = drain_final_vpn(&mut target_rx);
+    assert_eq!(
+        staged
+            .get(&VpnRibRouteKey {
+                nlri_key: key,
+                path_id: 0,
+            })
+            .map(|route| route.peer),
+        Some(PeerId::LOCAL),
+        "the ORR vantage winner is the local non-best path"
+    );
+
+    super::arm_selection_waiter(&mut manager, waiter, &[V4_VPN]);
+    assert!(manager.selection_deferred(V4_VPN));
+    withdraw_vpn(&mut manager, key).unwrap();
+    drain_route_chunks(&mut manager);
+
+    assert_eq!(
+        manager.loc_rib.get_vpn(&key).unwrap().peer,
+        target,
+        "the frozen remote winner is unchanged"
+    );
+    let updates = take_updates(&mut target_rx);
+    assert!(vpn_announced(&updates).is_empty());
+    assert_eq!(
+        vpn_withdrawn(&updates),
+        vec![VpnRibRouteKey {
+            nlri_key: key,
+            path_id: 0,
+        }],
+        "the ORR peer withdraws its local winner before the hold releases"
+    );
+}
+
+/// The local path holds a rank above a received one, so its withdrawal
+/// renumbers the received path onto the local path's ID. The hold keeps that
+/// announcement back, and the peer must still lose the local path.
+#[test]
+fn add_path_peer_loses_a_local_vpn_path_replaced_during_hold() {
+    // The local path as best of two, and as second of three.
+    for (prefs, local_id) in [(vec![50], 1), (vec![200, 50], 2)] {
+        let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 50));
+        let mut manager = deferred_vpn_manager(waiter);
+        let target = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+        let mut target_rx = register_peer_with(
+            &mut manager,
+            target,
+            vec![V4_VPN],
+            true,
+            false,
+            None,
+            vec![(V4_VPN, 3)],
+            None,
+        );
+        drain_initial_eor(&mut target_rx);
+        let key = v4_key();
+        let remotes = u32::try_from(prefs.len()).unwrap();
+        for (host, pref) in (1..).zip(prefs) {
+            let source = Ipv4Addr::new(192, 0, 2, host);
+            manager.handle_update(registering_peer_up(peer_v4(source), 0));
+            manager.handle_update(RibUpdate::VpnRoutesReceived {
+                session_id: 0,
+                peer: peer_v4(source),
+                announced: vec![received_vpn(&key, source, pref)],
+                withdrawn: vec![],
+            });
+        }
+        drain_route_chunks(&mut manager);
+        inject_vpn(&mut manager, own_v4()).unwrap();
+        drain_route_chunks(&mut manager);
+        let staged = drain_final_vpn(&mut target_rx);
+        let path = |path_id| VpnRibRouteKey {
+            nlri_key: key,
+            path_id,
+        };
+        assert_eq!(staged[&path(local_id)].peer, PeerId::LOCAL);
+
+        let _waiter_rx = hold_vpn(&mut manager, waiter);
+        withdraw_vpn(&mut manager, key).unwrap();
+        let updates = settle(&mut manager, &mut target_rx);
+        assert!(vpn_announced(&updates).is_empty());
+        assert_eq!(
+            vpn_withdrawn(&updates),
+            vec![path(local_id)],
+            "only the local path leaves the wire"
+        );
+
+        manager.expire_selection_deferral();
+        drop(settle(&mut manager, &mut target_rx));
+        let rows = &manager.adj_ribs_out[&target];
+        assert_eq!(
+            (1..=3)
+                .filter(|&id| rows.get_vpn(&path(id)).is_some())
+                .collect::<Vec<_>>(),
+            (1..=remotes).collect::<Vec<_>>(),
+            "the release announces every received path"
+        );
+    }
+}
+
+/// Run resync turns as the daemon does, for a peer that reads.
+fn settle(
+    manager: &mut RibManager,
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+) -> Vec<OutboundRouteUpdate> {
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        drain_route_chunks(manager);
+        seen.extend(take_updates(rx));
+        manager.resync_dirty_peers_bounded();
+    }
+    seen.extend(take_updates(rx));
+    seen
+}
+
+/// A restarting waiter comes up and the hold of `VPNv4` begins.
+fn hold_vpn(manager: &mut RibManager, waiter: PeerId) -> mpsc::Receiver<OutboundRouteUpdate> {
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer: waiter,
+        session_id: 7,
+        peer_restart_state: false,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: super::preserved([V4_VPN]),
+        peer_enhanced_refresh: false,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+    let (tx, rx) = mpsc::channel(64);
+    manager.handle_update(vpn_receiver_up(waiter, 7, tx));
+    assert!(manager.selection_deferred(V4_VPN));
+    rx
+}
+
+fn vpn_receiver_up(
+    peer: PeerId,
+    session_id: u64,
+    tx: mpsc::Sender<OutboundRouteUpdate>,
+) -> RibUpdate {
+    let mut up = super::registration_with_sender(peer, session_id, tx);
+    let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *sendable_families = vec![V4_VPN];
+    up
+}
+
+/// A peer that is too slow for a withdrawal gets it at the release at the
+/// latest, for a received route that left before the hold and for a local one
+/// that left during it. A hold alone announces nothing.
+#[test]
+fn slow_vpn_peer_still_gets_its_withdrawal_after_the_hold() {
+    for (local, grouped) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("local={local} grouped={grouped}");
+        let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 50));
+        let mut manager = deferred_vpn_manager(waiter);
+        let source = Ipv4Addr::new(192, 0, 2, 1);
+        manager.handle_update(registering_peer_up(peer_v4(source), 0));
+        let target = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut up = vpn_receiver_up(target, 0, tx);
+        if !grouped
+            && let RibUpdate::PeerUp {
+                add_path_send_families,
+                ..
+            } = &mut up
+        {
+            *add_path_send_families = vec![(V4_VPN, 2)];
+        }
+        manager.handle_update(up);
+        drain_initial_eor(&mut rx);
+        assert_eq!(manager.vpn_grouped_member_of(target).is_some(), grouped);
+
+        let send = |manager: &mut RibManager, announced: Vec<VpnRibRoute>, withdrawn| {
+            manager.handle_update(RibUpdate::VpnRoutesReceived {
+                session_id: 0,
+                peer: peer_v4(source),
+                announced,
+                withdrawn,
+            });
+            drain_route_chunks(manager);
+        };
+        let key = v4_key();
+        let route = received_vpn(&key, source, 200);
+        if local {
+            inject_vpn(&mut manager, own_v4()).unwrap();
+            drain_route_chunks(&mut manager);
+        } else {
+            send(&mut manager, vec![route.clone()], vec![]);
+        }
+        assert_eq!(vpn_announced(&take_updates(&mut rx)).len(), 1, "{case}");
+        // Another route fills the channel of the peer.
+        let mut other = key;
+        other.prefix = VpnPrefix::v4(Ipv4Addr::new(10, 9, 9, 0), 24).unwrap();
+        send(
+            &mut manager,
+            vec![received_vpn(&other, source, 200)],
+            vec![],
+        );
+        let _waiter_rx = if local {
+            let rx = hold_vpn(&mut manager, waiter);
+            withdraw_vpn(&mut manager, key).unwrap();
+            drain_route_chunks(&mut manager);
+            rx
+        } else {
+            send(&mut manager, vec![], vec![route.key()]);
+            hold_vpn(&mut manager, waiter)
+        };
+        assert!(
+            manager.dirty_peers.contains(&target) || manager.owes(target, V4_VPN),
+            "{case}"
+        );
+        let queued = take_updates(&mut rx);
+        assert!(vpn_withdrawn(&queued).is_empty(), "{case}");
+
+        let mut seen = settle(&mut manager, &mut rx);
+        assert!(vpn_announced(&seen).is_empty(), "{case}: held");
+
+        manager.expire_selection_deferral();
+        seen.extend(settle(&mut manager, &mut rx));
+        let withdrawn: Vec<_> = (vpn_withdrawn(&seen).iter())
+            .map(|key| key.nlri_key)
+            .collect();
+        assert_eq!(withdrawn, vec![key], "{case}");
+    }
+}
+
+/// An ORR peer with another path to fall back on loses the local one too.
+#[test]
+fn orr_peer_loses_a_local_vpn_path_replaced_during_hold() {
+    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 50));
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 255, 0, 1)),
+        BgpMetrics::new(),
+    )
+    .with_selection_deferral(SelectionDeferralConfig {
+        timeout: Duration::from_mins(1),
+        waiters: vec![SelectionDeferralWaiterConfig {
+            peer: waiter.into(),
+            families: vec![V4_VPN],
+        }],
+    });
+    let topology_peer = peer_v4(Ipv4Addr::new(10, 9, 9, 9));
+    manager.handle_update(registering_peer_up(topology_peer, 0));
+    manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+        session_id: 0,
+        peer: topology_peer,
+        announced: crate::orr::fixtures::square_topology(Ipv4Addr::new(10, 9, 9, 9)),
+        withdrawn: vec![],
+    });
+
+    let key = v4_key();
+    let target_addr = Ipv4Addr::new(192, 0, 2, 10);
+    let target = peer_v4(target_addr);
+    let mut target_rx = register_peer_with(
+        &mut manager,
+        target,
+        vec![V4_VPN],
+        false,
+        true,
+        Some(vantage_at_node_a()),
+        Vec::new(),
+        None,
+    );
+    drain_initial_eor(&mut target_rx);
+
+    // The target's own route is the Loc-RIB best; split horizon keeps it out
+    // of the target's ORR candidate set, so the local route is its winner.
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: target,
+        announced: vec![received_vpn(&key, target_addr, 200)],
+        withdrawn: vec![],
+    });
+    drain_route_chunks(&mut manager);
+    let other = Ipv4Addr::new(192, 0, 2, 3);
+    manager.handle_update(registering_peer_up(peer_v4(other), 0));
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: peer_v4(other),
+        announced: vec![received_vpn(&key, other, 50)],
+        withdrawn: vec![],
+    });
+    inject_vpn(&mut manager, own_v4()).unwrap();
+    drain_route_chunks(&mut manager);
+    assert_eq!(manager.loc_rib.get_vpn(&key).unwrap().peer, target);
+    let staged = drain_final_vpn(&mut target_rx);
+    assert_eq!(
+        staged
+            .get(&VpnRibRouteKey {
+                nlri_key: key,
+                path_id: 0,
+            })
+            .map(|route| route.peer),
+        Some(PeerId::LOCAL),
+        "the ORR vantage winner is the local non-best path"
+    );
+
+    let _waiter_rx = hold_vpn(&mut manager, waiter);
+    withdraw_vpn(&mut manager, key).unwrap();
+    let updates = settle(&mut manager, &mut target_rx);
+    assert_eq!(
+        manager.loc_rib.get_vpn(&key).unwrap().peer,
+        target,
+        "the frozen remote winner is unchanged"
+    );
+    assert!(vpn_announced(&updates).is_empty());
+    assert_eq!(
+        vpn_withdrawn(&updates),
+        vec![VpnRibRouteKey {
+            nlri_key: key,
+            path_id: 0,
+        }],
+        "the ORR peer withdraws its local winner before the hold releases"
+    );
 }

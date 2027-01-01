@@ -42,6 +42,10 @@ impl Namespace {
              ip link set altpeer up
              ip addr add 10.3.3.1/24 dev alt
              ip -6 addr add fd30:3::1/64 dev alt nodad
+             ip link add loopred type dummy
+             ip link set loopred master red
+             ip link set loopred up
+             ip -6 addr add 2001:db8::1/128 dev loopred nodad
              echo 1 > /mnt/sys/net/ipv4/conf/all/ignore_routes_with_linkdown
              echo 1 > /mnt/sys/net/ipv6/conf/all/ignore_routes_with_linkdown
              echo 1 > /mnt/sys/net/ipv4/conf/alt/ignore_routes_with_linkdown
@@ -127,6 +131,8 @@ async fn vrf_routes_inner() {
     expected.insert(v4([10, 3, 3, 0], 24));
     expected.insert(v6("fd10:1::", 64));
     expected.insert(v6("fd30:3::", 64));
+    // The address also has a local row at metric 0 in this table.
+    expected.insert(v6("2001:db8::1", 128));
     if std::env::var("VRF_SNAPSHOT_100K").as_deref() == Ok("1") {
         measure_snapshot(&expected).await;
         return;
@@ -285,6 +291,110 @@ async fn vrf_routes_inner() {
         "1001",
     ]);
     expected.insert(v4([192, 0, 2, 1], 32));
+    wait_for(&mut updates, &expected).await;
+
+    // A lower-metric unreachable route wins the Linux lookup and hides a
+    // static prefix; removing it restores the export.
+    ip(&[
+        "route",
+        "add",
+        "192.0.2.128/25",
+        "dev",
+        "cust",
+        "proto",
+        "static",
+        "metric",
+        "200",
+        "table",
+        "1001",
+    ]);
+    expected.insert(v4([192, 0, 2, 128], 25));
+    wait_for(&mut updates, &expected).await;
+    ip(&[
+        "route",
+        "add",
+        "unreachable",
+        "192.0.2.128/25",
+        "metric",
+        "100",
+        "table",
+        "1001",
+    ]);
+    expected.remove(&v4([192, 0, 2, 128], 25));
+    wait_for(&mut updates, &expected).await;
+    ip(&[
+        "route",
+        "del",
+        "table",
+        "1001",
+        "192.0.2.128/25",
+        "metric",
+        "100",
+    ]);
+    expected.insert(v4([192, 0, 2, 128], 25));
+    wait_for(&mut updates, &expected).await;
+    ip(&[
+        "route",
+        "del",
+        "table",
+        "1001",
+        "192.0.2.128/25",
+        "proto",
+        "static",
+        "metric",
+        "200",
+    ]);
+    expected.remove(&v4([192, 0, 2, 128], 25));
+    wait_for(&mut updates, &expected).await;
+
+    // A foreign route hides a static one, and its removal shows it again.
+    // Neither a wake nor the prefix may wait for the periodic read.
+    let route = |verb, args: &[&str]| {
+        ip(&[
+            &["route", verb, "table", "1001", "198.51.100.0/24"][..],
+            args,
+        ]
+        .concat());
+    };
+    route("del", &["proto", "bgp"]);
+    route("add", &["dev", "cust", "proto", "bgp", "metric", "100"]);
+    route("add", &["dev", "cust", "proto", "static", "metric", "200"]);
+    // Order this after both adds.
+    ip(&[
+        "route",
+        "add",
+        "192.0.2.3/32",
+        "dev",
+        "cust",
+        "table",
+        "1001",
+    ]);
+    expected.insert(v4([192, 0, 2, 3], 32));
+    wait_for(&mut updates, &expected).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    wait_for(&mut updates, &expected).await;
+    route("del", &["proto", "bgp", "metric", "100"]);
+    expected.insert(v4([198, 51, 100, 0], 24));
+    wait_for(&mut updates, &expected).await;
+
+    // The preferred path of this prefix dies below. Linux then uses the
+    // static route behind it, so the prefix stays exported.
+    for (metric, dev) in [("100", "alt"), ("200", "cust")] {
+        ip(&[
+            "route",
+            "add",
+            "192.0.2.4/32",
+            "dev",
+            dev,
+            "proto",
+            "static",
+            "metric",
+            metric,
+            "table",
+            "1001",
+        ]);
+    }
+    expected.insert(v4([192, 0, 2, 4], 32));
     wait_for(&mut updates, &expected).await;
 
     // Losing the carrier can mark an existing row down without a route delete.

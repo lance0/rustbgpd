@@ -3,13 +3,14 @@
 //! No failure here ends the owner. A failed read keeps the row, and a receipt
 //! that cannot be written stops additions but not removals. Both are retried.
 use super::super::receipt::Receipts;
-use super::{Installed, PAGE, RetryState, SID_METRIC, Table, Vrf, adjust, local};
+use super::{Installed, PAGE, READ_BUDGET, RetryState, SID_METRIC, Table, Vrf, adjust, local};
 use rustbgpd_evpn_linux::{
     DataplaneError,
     linux::srv6::{EncapSnapshot, EncapState, Route},
 };
 use rustbgpd_wire::VpnPrefix;
 use std::net::Ipv6Addr;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub(super) trait KernelIo {
@@ -134,6 +135,7 @@ impl Table {
         vrf: Option<&Vrf>,
         stop: Option<&CancellationToken>,
     ) {
+        let deadline = Instant::now() + READ_BUDGET;
         let mut changes = Vec::new();
         let mut snapshot = None;
         let mut released = false;
@@ -142,14 +144,14 @@ impl Table {
             None => Ok(()),
         };
         for _ in 0..PAGE {
-            if stop.is_some_and(CancellationToken::is_cancelled) {
+            if stop.is_some_and(CancellationToken::is_cancelled) || Instant::now() >= deadline {
                 break;
             }
             let Some(prefix) = self.pending.pop_first() else {
                 break;
             };
             match self
-                .prove(kernel, prefix, &mut snapshot, &mut released, stop)
+                .prove(kernel, prefix, &mut snapshot, &mut released, stop, deadline)
                 .await
             {
                 Some(true) => (),
@@ -168,6 +170,10 @@ impl Table {
                 && endpoint.up.is_none()
                 && !endpoint.failed
             {
+                if Instant::now() >= deadline {
+                    self.pending.insert(prefix);
+                    break;
+                }
                 let Some(up) = read_until_stop(stop, kernel.reachable(sid)).await else {
                     self.pending.insert(prefix);
                     break;
@@ -234,8 +240,12 @@ impl Table {
         snapshot: &mut Option<EncapSnapshot>,
         released: &mut bool,
         stop: Option<&CancellationToken>,
+        deadline: Instant,
     ) -> Option<bool> {
         if let Some(&new) = self.unanswered.get(&prefix) {
+            if Instant::now() >= deadline {
+                return None;
+            }
             let proof = read_until_stop(
                 stop,
                 matches_row(kernel, new.row, snapshot, &mut self.shadow_read),
@@ -265,6 +275,9 @@ impl Table {
             }
         }
         let entry = self.entries.get_mut(&prefix).expect("pending entry");
+        if entry.verify && Instant::now() >= deadline {
+            return None;
+        }
         if std::mem::take(&mut entry.verify)
             && let Some(old) = entry.installed
         {
@@ -357,6 +370,9 @@ impl Table {
                 self.without_receipt(change, &error)
             });
         }
+        // Start after the sync. On a slow disk it can use up the time of the
+        // whole turn, and every page would be given back without one write.
+        let deadline = Instant::now() + READ_BUDGET;
         let mut cleared = false;
         let mut silent = false;
         for Change {
@@ -366,7 +382,10 @@ impl Table {
             waiting,
         } in changes
         {
-            if silent || stop.is_some_and(CancellationToken::is_cancelled) {
+            if silent
+                || stop.is_some_and(CancellationToken::is_cancelled)
+                || Instant::now() >= deadline
+            {
                 self.pending.insert(prefix);
                 if let Some(after) = new {
                     self.release(after.slot);
@@ -491,7 +510,7 @@ async fn update(
 
 // Only discard reads. Once a write starts, settle its acknowledgement and
 // reservations before honoring cancellation.
-async fn read_until_stop<T>(
+pub(super) async fn read_until_stop<T>(
     stop: Option<&CancellationToken>,
     read: impl Future<Output = T>,
 ) -> Option<T> {

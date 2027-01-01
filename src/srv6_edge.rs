@@ -13,6 +13,7 @@ use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::evpn_ack::RIB_ACK_TIMEOUT;
 use rustbgpd_api::proto::VrfState;
 use rustbgpd_evpn::EvpnIpPrefixValue as Prefix;
 use rustbgpd_evpn_linux::linux::srv6::{Behavior, LocalState, Route, Routes};
@@ -22,6 +23,7 @@ use rustbgpd_wire::{
     ExtendedCommunity, RouteDistinguisher, Srv6SidStructure, VpnPrefix, VpnRouteKey,
 };
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
@@ -43,6 +45,8 @@ pub(super) fn check_startup_receipts(
 
 const SID_METRIC: u32 = 42760;
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+// For both phases of a planned stop together.
+const STOP_BUDGET: Duration = Duration::from_secs(10);
 
 type Rib = mpsc::Sender<RibUpdate>;
 // Measure the interval from the end of a probe, not its start. A slow
@@ -95,7 +99,7 @@ impl Handle {
         let Some(withdrawn) = self.withdrawn.take() else {
             return false;
         };
-        let budget = Duration::from_secs(10);
+        let budget = STOP_BUDGET;
         let started = tokio::time::Instant::now();
         match tokio::time::timeout(budget, withdrawn).await {
             Ok(Ok(Ok(()))) => {
@@ -203,15 +207,20 @@ impl Owner {
         loop {
             let plan = self.plans.borrow_and_update().clone();
             let mut vrfs = Vrf::resolve((*plan).clone());
-            publish_status(&self.publish, &vrfs);
-            let result = self.activate(&plan, startup).await;
+            let mut orphans = receipt::Orphans::default();
+            let result = self.activate(&plan, startup, &mut orphans, &vrfs).await;
             if result.is_ok() {
                 waiting = None;
             }
             match result {
-                Ok(Some(kernel)) if !vrfs.is_empty() => {
+                Ok(Some(kernel)) => {
                     startup = false;
-                    let mut active = Active::new(kernel, vrfs, plan, &self.rib).await?;
+                    let available = orphans.available(&plan);
+                    if !orphans.is_empty() {
+                        vrfs = Vrf::resolve((*available).clone());
+                    }
+                    let mut active = Active::new(kernel, vrfs, available, &self.rib).await?;
+                    active.orphans = orphans;
                     if self.serve(&mut active).await? {
                         active.vrfs.append(&mut active.retired);
                         return planned_stop(
@@ -220,8 +229,8 @@ impl Owner {
                             &self.rib,
                             withdrawn,
                             cleanup,
-                            async |k, _| match active.imports.as_mut() {
-                                Some(i) => i.drain(k).await,
+                            async |k, vrfs| match active.imports.as_mut() {
+                                Some(i) => i.drain(k, vrfs).await,
                                 None => Ok(()),
                             },
                         )
@@ -229,7 +238,10 @@ impl Owner {
                     }
                     continue;
                 }
-                Ok(_) => startup = false,
+                Ok(None) => {
+                    startup = false;
+                    publish_status(&self.publish, &vrfs);
+                }
                 Err(reason) => {
                     if waiting.as_ref() != Some(&reason) {
                         warn!(%reason, "SRv6 VPN activation pending");
@@ -239,11 +251,13 @@ impl Owner {
                         vrf.status.reason.clone_from(&reason);
                     }
                     waiting = Some(reason.clone());
-                    publish_status(&self.publish, &vrfs);
+                    let mut rows = vrfs.iter().map(|v| v.status.clone()).collect();
+                    orphans.append_status(&mut rows, &reason);
+                    self.publish.send_replace(rows);
                     tokio::select! {
                         () = self.shutdown.cancelled() => break,
                         () = Self::changed(&mut self.plans) => (),
-                        () = tokio::time::sleep(if reason.contains(crate::kernel_route_notify::absence::UNCLEAR) {crate::kernel_route_notify::absence::BACKOFF} else {PROBE_INTERVAL}) => (),
+                        () = tokio::time::sleep(retry_after(&reason)) => (),
                     }
                     continue;
                 }
@@ -256,25 +270,32 @@ impl Owner {
         stop_before_kernel(withdrawn, cleanup).await
     }
 
-    async fn activate(&self, plan: &ResolvedSrv6, startup: bool) -> Result<Option<Linux>, String> {
-        if plan.vrfs.is_empty()
-            && (!startup || !receipt::has_orphans(&Receipts::new(self.directory.clone())?, plan)?)
-        {
+    async fn activate(
+        &self,
+        plan: &ResolvedSrv6,
+        startup: bool,
+        orphans: &mut receipt::Orphans,
+        vrfs: &[Vrf],
+    ) -> Result<Option<Linux>, String> {
+        if startup {
+            *orphans = receipt::Orphans::discover(&Receipts::new(self.directory.clone())?, plan)?;
+        }
+        if plan.vrfs.is_empty() && orphans.is_empty() {
             return Ok(None);
         }
-        let mut kernel = Linux::connect(&self.directory).await?;
-        if startup {
-            receipt::cleanup_orphans(&mut kernel, plan).await?;
-        }
-        Ok(Some(kernel))
+        let mut rows = vrfs.iter().map(|v| v.status.clone()).collect();
+        orphans.append_status(&mut rows, "checking receipts");
+        self.publish.send_replace(rows);
+        Linux::connect(&self.directory).await.map(Some)
     }
 
     // Return true on shutdown, false on last-VRF removal. Dropping Active
     // closes the VPN feed, route monitors and request sockets together.
     async fn serve(&mut self, active: &mut Active) -> Result<bool, String> {
         let mut probe = ProbeClock::new();
-        let mut pending = false;
+        let mut pending = !active.orphans.is_empty();
         let mut backoff: Option<(tokio::time::Instant, String)> = None;
+        let mut warned = String::new();
         loop {
             let action = probe.next(&self.shutdown, async {
                 tokio::select! {
@@ -297,17 +318,19 @@ impl Owner {
                             continue;
                         }
                         backoff = None;
-                        if let Err(reason) = active.change(&plan, &self.rib, &self.shutdown).await {
+                        if let Err(reason) =
+                            active.apply_plan(&plan, &self.rib, &self.shutdown).await
+                        {
                             // A failed drain may leave the old bindings in place.
                             // Probe retained bindings without reviving withdrawn keys.
                             pending = true;
-                            warn!(%reason, "SRv6 VPN plan pending");
-                            if reason.contains(crate::kernel_route_notify::absence::UNCLEAR) {
-                                backoff = Some((
-                                    tokio::time::Instant::now()
-                                        + crate::kernel_route_notify::absence::BACKOFF,
-                                    reason.clone(),
-                                ));
+                            if warned != reason {
+                                warn!(%reason, "SRv6 VPN plan pending");
+                                warned.clone_from(&reason);
+                            }
+                            let wait = retry_after(&reason);
+                            if wait > PROBE_INTERVAL {
+                                backoff = Some((Instant::now() + wait, reason.clone()));
                             }
                             active.probe(&self.rib, &self.shutdown, Some(&plan)).await?;
                             active.publish_failure(&self.publish, &plan, &reason);
@@ -315,7 +338,9 @@ impl Owner {
                             continue;
                         }
                         pending = false;
+                        warned.clear();
                         if active.vrfs.is_empty() {
+                            publish_status(&self.publish, &active.vrfs);
                             return Ok(false);
                         }
                     }
@@ -341,6 +366,18 @@ impl Owner {
                 publish_status(&self.publish, &active.vrfs);
             }
         }
+    }
+}
+
+// Each retry of these reads whole tables and warns for every receipt. An
+// unclear read rarely clears in a second, and only an operator can settle
+// retained evidence. A configuration edit does not wait.
+fn retry_after(reason: &str) -> Duration {
+    use crate::kernel_route_notify::absence::{BACKOFF, UNCLEAR};
+    if reason.contains(UNCLEAR) || reason == receipt::RETAINED {
+        BACKOFF
+    } else {
+        PROBE_INTERVAL
     }
 }
 
@@ -390,8 +427,10 @@ async fn planned_stop<K: Kernel>(
     drain_imports: impl AsyncFnOnce(&mut K, &[Vrf]) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut failed = Vec::new();
+    // No later turn retries a withdrawal here, so use the time of the stop.
+    let deadline = Instant::now() + STOP_BUDGET;
     for vrf in vrfs.iter_mut() {
-        if let Err(error) = vrf.withdraw_all(rib).await {
+        if let Err(error) = vrf.withdraw_all_until(rib, deadline).await {
             failed.push(format!("{}: {error}", vrf.status.name));
         }
     }
@@ -611,6 +650,9 @@ struct Vrf {
     announced: BTreeSet<Prefix>,
     retiring: std::collections::BTreeMap<RouteDistinguisher, BTreeSet<Prefix>>,
     republish: bool,
+    // Announced prefixes that the RIB must get again: their attributes
+    // changed, or an earlier command for them got no answer.
+    resend: BTreeSet<Prefix>,
     local_changes: Vec<VpnPrefix>,
     importing: bool,
     receipt_binding: ReceiptBinding,
@@ -676,9 +718,19 @@ impl Vrf {
         }
     }
 
-    async fn retire_rd(&mut self, rib: &Rib, rd: RouteDistinguisher) -> Result<(), String> {
+    async fn retire_rd(
+        &mut self,
+        rib: &Rib,
+        rd: RouteDistinguisher,
+        deadline: Instant,
+    ) -> Result<(), String> {
         while let Some(&prefix) = self.retiring.get(&rd).and_then(|keys| keys.first()) {
-            Self::withdraw_key(rib, Self::vpn_key(rd, prefix)).await?;
+            match Self::withdraw_key(rib, Self::vpn_key(rd, prefix), deadline).await {
+                WithdrawOutcome::Done => {}
+                WithdrawOutcome::Failed(error) | WithdrawOutcome::Uncertain(error) => {
+                    return Err(error);
+                }
+            }
             if let Some(keys) = self.retiring.get_mut(&rd) {
                 keys.remove(&prefix);
             }
@@ -687,9 +739,9 @@ impl Vrf {
         Ok(())
     }
 
-    async fn retire_keys(&mut self, rib: &Rib) -> Result<(), String> {
+    async fn retire_keys(&mut self, rib: &Rib, deadline: Instant) -> Result<(), String> {
         while let Some(rd) = self.retiring.keys().next().copied() {
-            self.retire_rd(rib, rd).await?;
+            self.retire_rd(rib, rd, deadline).await?;
         }
         Ok(())
     }
@@ -699,12 +751,13 @@ impl Vrf {
         rib: &Rib,
         claimed_by_other: impl Fn(RouteDistinguisher) -> bool,
     ) -> Result<(), String> {
+        let deadline = Instant::now() + RIB_ACK_TIMEOUT;
         if claimed_by_other(self.rd) {
             // Another table now owns the current RD. A rolled-back plan that
             // returns it must publish the surviving snapshot again.
             self.republish = true;
             while let Some(&prefix) = self.announced.first() {
-                self.withdraw(rib, prefix).await?;
+                self.withdraw(rib, prefix, deadline).await?;
             }
         }
         let conflicts: Vec<_> = self
@@ -714,7 +767,7 @@ impl Vrf {
             .filter(|rd| claimed_by_other(*rd))
             .collect();
         for rd in conflicts {
-            self.retire_rd(rib, rd).await?;
+            self.retire_rd(rib, rd, deadline).await?;
         }
         Ok(())
     }
@@ -774,6 +827,7 @@ impl Vrf {
                     announced: BTreeSet::new(),
                     retiring: std::collections::BTreeMap::new(),
                     republish: false,
+                    resend: BTreeSet::new(),
                     local_changes: Vec::new(),
                     importing: !vrf.import_route_targets.is_empty(),
                     receipt_binding: ReceiptBinding::Unchecked,
@@ -970,18 +1024,29 @@ impl Vrf {
         else {
             return Ok(());
         };
-        self.withdraw_absent(rib, &have).await
+        self.withdraw_absent(rib, &have, Instant::now() + RIB_ACK_TIMEOUT)
+            .await
     }
 
-    async fn withdraw_absent(&mut self, rib: &Rib, have: &BTreeSet<Prefix>) -> Result<(), String> {
+    async fn withdraw_absent(
+        &mut self,
+        rib: &Rib,
+        have: &BTreeSet<Prefix>,
+        deadline: Instant,
+    ) -> Result<(), String> {
         let obsolete: Vec<_> = self.announced.difference(have).copied().collect();
         for prefix in obsolete {
-            self.withdraw(rib, prefix).await?;
+            self.withdraw(rib, prefix, deadline).await?;
         }
         for (&rd, keys) in &mut self.retiring {
             let obsolete: Vec<_> = keys.difference(have).copied().collect();
             for prefix in obsolete {
-                Self::withdraw_key(rib, Self::vpn_key(rd, prefix)).await?;
+                match Self::withdraw_key(rib, Self::vpn_key(rd, prefix), deadline).await {
+                    WithdrawOutcome::Done => {}
+                    WithdrawOutcome::Failed(error) | WithdrawOutcome::Uncertain(error) => {
+                        return Err(error);
+                    }
+                }
                 keys.remove(&prefix);
             }
         }
@@ -1049,6 +1114,7 @@ impl Vrf {
         let observer = self.observer.as_mut().expect("subscribed");
         if !fresh
             && !self.republish
+            && self.resend.is_empty()
             && self.retiring.is_empty()
             && self.status.ready
             && matches!(observer.has_changed(), Ok(false))
@@ -1060,58 +1126,112 @@ impl Vrf {
         let VrfPrefixes::Known(want) = observer.borrow_and_update().clone() else {
             return Err("VRF prefix snapshot unknown".into());
         };
+        // Kernel reads above do not use up the time of the RIB. What a timeout
+        // leaves over is sent by the next turn, which does not start again.
+        let deadline = Instant::now() + RIB_ACK_TIMEOUT;
+        if std::mem::take(&mut self.republish) {
+            self.resend.clone_from(&self.announced);
+        }
         for &prefix in &want {
             if stop.is_cancelled() {
                 return Ok(());
             }
-            if !self.republish && self.announced.contains(&prefix) {
+            if self.announced.contains(&prefix) && !self.resend.contains(&prefix) {
                 continue;
             }
             let (reply, answer) = oneshot::channel();
-            rib.send(RibUpdate::InjectVpn {
+            let update = RibUpdate::InjectVpn {
                 route: Box::new(self.announcement(prefix)),
                 reply,
-            })
-            .await
-            .map_err(|_| "RIB closed")?;
-            answer
-                .await
-                .map_err(|_| "RIB dropped injection reply")?
-                .map_err(|e| e.to_string())?;
-            if self.announced.insert(prefix) && self.importing {
+            };
+            match timeout_at(deadline, rib.send(update)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err("RIB closed".into()),
+                Err(_) => return Err("RIB injection admission timed out".into()),
+            }
+            // The RIB has the command. Keep the prefix tracked until its
+            // answer arrives so cleanup withdraws a possibly applied route.
+            let fresh = self.announced.insert(prefix);
+            let (possibly_applied, failure) = match timeout_at(deadline, answer).await {
+                Ok(Ok(Ok(()))) => {
+                    self.resend.remove(&prefix);
+                    (true, None)
+                }
+                Ok(Ok(Err(e))) => {
+                    if fresh {
+                        self.announced.remove(&prefix);
+                    }
+                    (false, Some(e.to_string()))
+                }
+                Ok(Err(_)) => {
+                    self.resend.insert(prefix);
+                    (true, Some("RIB dropped injection reply".into()))
+                }
+                Err(_) => {
+                    self.resend.insert(prefix);
+                    (true, Some("RIB injection reply timed out".into()))
+                }
+            };
+            if fresh && possibly_applied && self.importing {
                 self.local_changes.push(self.key(prefix).prefix);
             }
+            if let Some(failure) = failure {
+                return Err(failure);
+            }
         }
-        self.republish = false;
-        self.withdraw_absent(rib, &want).await?;
-        self.retire_keys(rib).await
+        self.withdraw_absent(rib, &want, deadline).await?;
+        self.retire_keys(rib, deadline).await
     }
 
-    async fn withdraw(&mut self, rib: &Rib, prefix: Prefix) -> Result<(), String> {
-        Self::withdraw_key(rib, self.key(prefix)).await?;
+    async fn withdraw(
+        &mut self,
+        rib: &Rib,
+        prefix: Prefix,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        match Self::withdraw_key(rib, self.key(prefix), deadline).await {
+            WithdrawOutcome::Done => {}
+            WithdrawOutcome::Failed(error) => return Err(error),
+            WithdrawOutcome::Uncertain(error) => {
+                self.resend.insert(prefix);
+                return Err(error);
+            }
+        }
         self.announced.remove(&prefix);
+        self.resend.remove(&prefix);
         if self.importing {
             self.local_changes.push(self.key(prefix).prefix);
         }
         Ok(())
     }
 
-    async fn withdraw_key(rib: &Rib, key: VpnRouteKey) -> Result<(), String> {
+    async fn withdraw_key(rib: &Rib, key: VpnRouteKey, deadline: Instant) -> WithdrawOutcome {
         let (reply, answer) = oneshot::channel();
-        rib.send(RibUpdate::WithdrawVpn { key, reply })
-            .await
-            .map_err(|_| "RIB closed")?;
-        match answer.await.map_err(|_| "RIB dropped withdrawal reply")? {
-            Ok(()) | Err(RibCommandError::NotFound(_)) => Ok(()),
-            Err(e) => Err(e.to_string()),
+        match timeout_at(deadline, rib.send(RibUpdate::WithdrawVpn { key, reply })).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return WithdrawOutcome::Failed("RIB closed".into()),
+            Err(_) => {
+                return WithdrawOutcome::Failed("RIB withdrawal admission timed out".into());
+            }
+        }
+        match timeout_at(deadline, answer).await {
+            Ok(Ok(Ok(()) | Err(RibCommandError::NotFound(_)))) => WithdrawOutcome::Done,
+            Ok(Ok(Err(e))) => WithdrawOutcome::Failed(e.to_string()),
+            Ok(Err(_)) => WithdrawOutcome::Uncertain("RIB dropped withdrawal reply".into()),
+            Err(_) => WithdrawOutcome::Uncertain("RIB withdrawal reply timed out".into()),
         }
     }
 
     async fn withdraw_all(&mut self, rib: &Rib) -> Result<(), String> {
+        let deadline = Instant::now() + RIB_ACK_TIMEOUT;
+        self.withdraw_all_until(rib, deadline).await
+    }
+
+    async fn withdraw_all_until(&mut self, rib: &Rib, deadline: Instant) -> Result<(), String> {
         self.observer = None;
-        self.retire_keys(rib).await?;
+        self.retire_keys(rib, deadline).await?;
         while let Some(&prefix) = self.announced.first() {
-            self.withdraw(rib, prefix).await?;
+            self.withdraw(rib, prefix, deadline).await?;
         }
         Ok(())
     }
@@ -1165,4 +1285,10 @@ impl Vrf {
         }
         Ok(())
     }
+}
+
+enum WithdrawOutcome {
+    Done,
+    Failed(String),
+    Uncertain(String),
 }

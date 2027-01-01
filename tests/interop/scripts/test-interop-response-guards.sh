@@ -120,4 +120,100 @@ for pair in '1 1' '0 1' '1 0' '0 0'; do
     }
 done
 
+# SRv6 uSID lab: each completed KEEP_LAB scenario must leave the shared bridge
+# before the next scenario reuses the same underlay addresses.
+mkdir -p "$tmp/bin" "$tmp/usid-artifacts"
+cat >"$tmp/bin/docker" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$USID_DOCKER_LOG"
+if [ -n "${USID_DOCKER_FAIL:-}" ] && [ "$*" = "$USID_DOCKER_FAIL" ]; then
+    exit 1
+fi
+exit 0
+EOF
+chmod +x "$tmp/bin/docker"
+ARTIFACT_DIR="$tmp/usid-artifacts" PATH="$tmp/bin:$PATH" \
+    USID_DOCKER_LOG="$tmp/usid-docker.log" KEEP_LAB=1 \
+    bash -c '
+set -euo pipefail
+source <(sed -e "\$d" "$0")
+USID_NET=keep-net
+USID_CONTAINERS=(keep-pe1 keep-frr)
+USID_VOLUMES=(keep-pe1-state)
+usid_scenario_teardown
+[ "${#USID_CONTAINERS[@]}" -eq 0 ] && [ "${#USID_VOLUMES[@]}" -eq 0 ]
+' "$SCRIPTS/lab-srv6-usid-frr.sh"
+for container in keep-pe1 keep-frr; do
+    grep -Eq "^network disconnect( -f)? keep-net $container$" \
+        "$tmp/usid-docker.log" || {
+        echo "KEEP_LAB scenario did not disconnect $container from the shared network" >&2
+        exit 1
+    }
+done
+[ "$(grep -Ec '^network disconnect' "$tmp/usid-docker.log")" -eq 2 ] || {
+    echo "KEEP_LAB scenario disconnected unexpected endpoints" >&2
+    exit 1
+}
+
+if ARTIFACT_DIR="$tmp/usid-artifacts" PATH="$tmp/bin:$PATH" \
+    USID_DOCKER_LOG="$tmp/usid-fail.log" \
+    USID_DOCKER_FAIL="network disconnect -f keep-net keep-frr" KEEP_LAB=1 \
+    bash -c '
+set -euo pipefail
+source <(sed -e "\$d" "$0")
+USID_NET=keep-net
+USID_CONTAINERS=(keep-pe1 keep-frr)
+USID_VOLUMES=(keep-pe1-state)
+usid_scenario_teardown
+echo AFTER_TEARDOWN
+' "$SCRIPTS/lab-srv6-usid-frr.sh" >"$tmp/usid-fail.out" 2>"$tmp/usid-fail.err"; then
+    echo "disconnect failure was ignored by KEEP_LAB teardown" >&2
+    exit 1
+fi
+if grep -q AFTER_TEARDOWN "$tmp/usid-fail.out"; then
+    echo "lab continued after KEEP_LAB disconnect failure" >&2
+    exit 1
+fi
+grep -q "failed to disconnect container keep-frr from keep-net" "$tmp/usid-fail.err" || {
+    echo "KEEP_LAB disconnect failure was not reported" >&2
+    exit 1
+}
+
+run_usid_exit_trap() { # status fail log
+    local status=$1 fail=$2 log=$3
+    : >"$log"
+    ARTIFACT_DIR="$tmp/usid-artifacts" PATH="$tmp/bin:$PATH" \
+        USID_DOCKER_LOG="$log" USID_DOCKER_FAIL="$fail" KEEP_LAB=1 \
+        bash -c '
+set -euo pipefail
+source <(sed -e "\$d" "$0")
+USID_NET=keep-net
+USID_NET_CREATED=1
+USID_CONTAINERS=(keep-pe1 keep-frr)
+USID_VOLUMES=(keep-pe1-state)
+trap usid_cleanup EXIT
+exit "$1"
+' "$SCRIPTS/lab-srv6-usid-frr.sh" "$status"
+}
+
+run_usid_exit_trap 0 "" "$tmp/usid-exit-pass.log" >/dev/null 2>&1
+[ "$(grep -Ec '^network disconnect' "$tmp/usid-exit-pass.log")" -eq 2 ] || {
+    echo "cleanup trap did not disconnect retained scenario containers" >&2
+    exit 1
+}
+rc=0
+run_usid_exit_trap 0 "network disconnect -f keep-net keep-frr" \
+    "$tmp/usid-exit-fail0.log" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || {
+    echo "cleanup trap ignored KEEP_LAB disconnect failure" >&2
+    exit 1
+}
+rc=0
+run_usid_exit_trap 17 "network disconnect -f keep-net keep-frr" \
+    "$tmp/usid-exit-fail17.log" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 17 ] || {
+    echo "cleanup trap did not preserve exit status after disconnect failure (got $rc)" >&2
+    exit 1
+}
+
 echo "interop response guards OK"
