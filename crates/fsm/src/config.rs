@@ -121,7 +121,8 @@ pub struct PeerConfig {
     /// Expected remote ASN (4-byte). `0` accepts any ASN (dynamic
     /// neighbors) unless [`Self::remote_asn_external`] is set.
     pub remote_asn: u32,
-    /// `remote_asn = "external"`: accept any ASN in OPEN except `local_asn`.
+    /// `remote_asn = "external"`: reject an OPEN if the peer ASN matches
+    /// `local_asn` or the nonzero `global_asn`, even with a local AS override.
     /// This is its own check: it does not rely on the accept-any `0`, which
     /// also admits iBGP. `remote_asn` is not compared while it is set.
     pub remote_asn_external: bool,
