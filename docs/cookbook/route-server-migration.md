@@ -92,10 +92,19 @@ A source line that asks for what rustbgpd always does, such as FRR
   the router ID as the default. rustbgpd has one `[global] cluster_id`; the
   importer reports clients that need another value.
 
-Check the source address before bringing up a session. FRR `update-source`,
-BIRD `local ADDRESS` and GoBGP `transport.config.local-address` are
-per-peer settings. `[global].listen_addresses` also binds inbound listeners
-and needs those addresses at startup. It is not a per-peer replacement.
+The importer maps BIRD `local ADDRESS as ASN` and `source address`, FRR
+`update-source` and GoBGP `transport.config.local-address` to `local_address`
+on a neighbor or group. The address must be a usable IP in the peer's
+transport family. Check the report for interface names and incompatible
+addresses. If a group cannot supply one address to all members, the importer
+writes it on compatible neighbors instead.
+
+Check both directions before bringing up the session. `local_address` binds
+outgoing BGP and requires the same destination on incoming connections. It
+does not set the BFD source. Use wildcard listeners or include that address
+in `[global].listen_addresses`. Explicit listeners need their addresses at
+startup.
+
 Static rustbgpd peers also dial out, so put the other end in passive
 mode if you need just one side to initiate the connection.
 rustbgpd does not enforce BIRD `direct` or copy a `multihop` TTL to an

@@ -52,6 +52,8 @@ import-policy-list = ["ixp-in"]
 [peer-groups.config]
 peer-group-name = "ixp-peers"
 peer-as = 64499
+[peer-groups.transport.config]
+local-address = "192.0.2.10"
 [[peer-groups.afi-safis]]
 [peer-groups.afi-safis.config]
 afi-safi-name = "ipv4-unicast"

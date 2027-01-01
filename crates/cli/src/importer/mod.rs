@@ -3,8 +3,8 @@
 //! configurations.
 //!
 //! The importer translates a bounded structural subset: local AS, router-id,
-//! neighbors (address, remote AS, description), peer groups, route reflector
-//! clients and cluster ID, address families (FRR also VPN, labeled-unicast
+//! neighbors (address, local address, remote AS, description), peer groups,
+//! route reflector clients and cluster ID, address families (FRR also VPN, labeled-unicast
 //! and EVPN), hold timers, graceful-restart settings and FRR timers,
 //! max-prefix limits and actions, administrative-down state, and BIRD
 //! route-server client and interpret-communities switches. It never guesses at
@@ -36,6 +36,7 @@ pub mod gobgp;
 
 use std::fmt::Write as _;
 use std::io::Write as IoWrite;
+use std::net::IpAddr;
 
 use serde::Serialize;
 
@@ -206,6 +207,37 @@ impl std::fmt::Display for RemoteAsn {
     }
 }
 
+const SOURCE_GUIDANCE: &str = "set local_address by hand to one usable IP in the peer's address \
+    family; it also restricts the inbound destination";
+
+/// An untranslated override must not silently fall back to a group's address.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LocalAddress {
+    #[default]
+    Inherit,
+    Bind(IpAddr),
+    Skipped,
+}
+
+impl LocalAddress {
+    fn set(&mut self, literal: Option<&str>) -> bool {
+        // Match the daemon's local_address restrictions, not next-hop rules.
+        if *self == Self::Inherit
+            && let Some(ip) = literal.and_then(|s| s.parse::<IpAddr>().ok())
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+            && !matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() || v6.is_unicast_link_local())
+        {
+            *self = Self::Bind(ip);
+            true
+        } else {
+            *self = Self::Skipped;
+            false
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Group {
     pub name: String,
@@ -218,6 +250,7 @@ pub struct Group {
     pub remote_asn: Option<RemoteAsn>,
     pub local_asn: Option<u32>,
     pub local_asn_mode: Option<String>,
+    pub local_address: LocalAddress,
     pub route_reflector_client: Option<bool>,
     pub cluster_id: Option<String>,
     pub graceful_restart: Option<bool>,
@@ -228,6 +261,8 @@ pub struct Group {
     /// The source active family list cannot be inherited safely; emit none and
     /// write each member's exact list instead.
     pub omit_families: bool,
+    /// A member cannot inherit the address. Emit it only on compatible members.
+    pub omit_local_address: bool,
     pub ipv4_limit: Option<FamilyLimit>,
     pub ipv6_limit: Option<FamilyLimit>,
     pub max_prefix_action: Option<MaxPrefixAction>,
@@ -247,6 +282,7 @@ pub struct Neighbor {
     pub remote_asn: Option<RemoteAsn>,
     pub local_asn: Option<u32>,
     pub local_asn_mode: Option<String>,
+    pub local_address: LocalAddress,
     pub route_reflector_client: Option<bool>,
     pub cluster_id: Option<String>,
     pub graceful_restart: Option<bool>,
@@ -611,10 +647,33 @@ fn finish(
             });
             continue;
         };
-        let group = neighbor
+        let mut group = neighbor
             .peer_group
             .as_ref()
-            .and_then(|name| model.groups.iter().find(|group| &group.name == name));
+            .and_then(|name| model.groups.iter_mut().find(|group| &group.name == name));
+        let inherited = group
+            .as_ref()
+            .map_or(LocalAddress::Inherit, |g| g.local_address);
+        let source = match neighbor.local_address {
+            LocalAddress::Inherit => inherited,
+            explicit => explicit,
+        };
+        if let LocalAddress::Bind(ip) = source
+            && (ip.is_ipv4() != address.is_ipv4()
+                || matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local()))
+        {
+            model.warnings.push(format!(
+                "neighbor {address}: omitted incompatible local_address {ip}; use a matching \
+                 address family and no local_address on link-local peers"
+            ));
+            neighbor.local_address = LocalAddress::Skipped;
+        }
+        if neighbor.local_address == LocalAddress::Skipped
+            && let Some(group) = &mut group
+        {
+            group.omit_local_address = true;
+        }
+        let group = group.as_deref();
         let own_remote_asn = neighbor.remote_asn;
         if neighbor.remote_asn.is_none() {
             neighbor.remote_asn = group.and_then(|group| group.remote_asn);
@@ -1140,6 +1199,17 @@ fn default_notes(
         "Unlike the source default, rustbgpd compares MED across neighboring ASes. \
          Check best paths and import policy."
     }];
+    if model
+        .groups
+        .iter()
+        .any(|g| matches!(g.local_address, LocalAddress::Bind(_)))
+        || neighbors
+            .iter()
+            .any(|n| matches!(n.local_address, LocalAddress::Bind(_)))
+    {
+        notes.push("Check local_address before connecting: it selects the outgoing BGP source and \
+                    requires that destination for inbound sessions. It does not select the BFD source.");
+    }
     if external {
         notes.push(if format == SourceFormat::Gobgp {
             "Source eBGP defaults to one hop and filters paths containing the destination AS; \
@@ -1339,6 +1409,7 @@ fn resolve_one_group_chain(
     visiting[idx] = false;
 
     let parent_remote_asn = groups[parent_idx].remote_asn;
+    let parent_address = groups[parent_idx].local_address;
     let parent_local_asn = groups[parent_idx].local_asn;
     let parent_local_asn_mode = groups[parent_idx].local_asn_mode.clone();
     let parent_rr = groups[parent_idx].route_reflector_client;
@@ -1362,6 +1433,9 @@ fn resolve_one_group_chain(
     child.bird_communities.inherit(parent_communities);
     if child.remote_asn.is_none() {
         child.remote_asn = parent_remote_asn;
+    }
+    if child.local_address == LocalAddress::Inherit {
+        child.local_address = parent_address;
     }
     if child.local_asn.is_none() {
         child.local_asn = parent_local_asn;
@@ -1929,6 +2003,11 @@ fn emit_toml(
 
     for group in &model.groups {
         let _ = write!(out, "\n[peer_groups.\"{}\"]\n", toml_escape(&group.name));
+        if !group.omit_local_address
+            && let LocalAddress::Bind(ip) = group.local_address
+        {
+            let _ = writeln!(out, "local_address = \"{ip}\"");
+        }
         if let Some(las) = group.local_asn {
             let _ = writeln!(out, "local_asn = {las}");
             if let Some(mode) = group.local_asn_mode.as_deref()
@@ -1984,6 +2063,13 @@ fn emit_neighbor(out: &mut String, format: SourceFormat, model: &Model, neighbor
         .and_then(|name| model.groups.iter().find(|g| &g.name == name));
     if let Some(group) = &neighbor.peer_group {
         let _ = writeln!(out, "peer_group = \"{}\"", toml_escape(group));
+    }
+    let source = match (neighbor.local_address, group_ref) {
+        (LocalAddress::Inherit, Some(group)) if group.omit_local_address => group.local_address,
+        (own, _) => own,
+    };
+    if let LocalAddress::Bind(ip) = source {
+        let _ = writeln!(out, "local_address = \"{ip}\"");
     }
     if let Some(las) = neighbor.local_asn {
         let _ = writeln!(out, "local_asn = {las}");

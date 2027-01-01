@@ -37,6 +37,7 @@ enforcement = "tier"
 operator = "operator"
 
 [peer_groups."TRANSIT"]
+local_address = "192.0.2.10"
 hold_time = 90
 families = ["ipv4_unicast"]
 max_prefixes_ipv4_unicast = 500000

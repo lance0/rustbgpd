@@ -1146,12 +1146,19 @@ fn neighbor_line(
                 skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
             }
         }
-        ["update-source", ..] => skip(
-            model,
-            line,
-            text.to_owned(),
-            "no per-peer source binding; [global] listen_addresses also changes inbound listeners",
-        ),
+        ["update-source", values @ ..] => {
+            let address = match entry(model, state, &peer, line) {
+                Entry::Group(g) => &mut g.local_address,
+                Entry::Neighbor(n) => &mut n.local_address,
+            };
+            let literal = match values {
+                [value] => Some(*value),
+                _ => None,
+            };
+            if !address.set(literal) {
+                skip(model, line, text.to_owned(), super::SOURCE_GUIDANCE);
+            }
+        }
         ["next-hop-self", ..] if !matches!(af, None | Some(Af::V4 | Af::V6)) => skip(
             model,
             line,
