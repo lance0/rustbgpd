@@ -2115,7 +2115,7 @@ impl BgpMetrics {
 
         let orr_spf_runs_total = IntCounter::new(
             "bgp_orr_spf_runs_total",
-            "RFC 9107 ORR SPF computations (one per distinct resolved vantage per BGP-LS topology rebuild and per newly bound resolved vantage). Stays zero while no orr_vantage is configured.",
+            "RFC 9107 ORR SPF computations (one per distinct resolved vantage per BGP-LS topology rebuild and per newly bound resolved vantage) since the daemon started. Stops rising, but keeps its value, when no orr_vantage is configured.",
         )
         .expect("valid metric definition");
 
@@ -2850,8 +2850,10 @@ impl BgpMetrics {
         let update_group_fallback_peers = IntGauge::new(
             "bgp_update_group_fallback_peers",
             "Peers using private distribution due to peer-context policy, \
-             Add-Path send, per-client best, ORR vantage, negotiated ORF, \
-             conditional advertisement, or recoverable slow-peer isolation. \
+             Add-Path send, per-client best on a session that has no unicast \
+             family or also has VPNv4, VPNv6 or RT-Constrain, ORR vantage, \
+             negotiated ORF, conditional advertisement, or recoverable \
+             slow-peer isolation. \
              Reasons surface in neighbor status.",
         )
         .expect("valid metric definition");

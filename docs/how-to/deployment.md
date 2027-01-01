@@ -557,7 +557,8 @@ cd rustbgpd
 # dev/bench helpers you don't need.)
 cargo build --release -p rustbgpd -p rustbgpctl -p rs-config-render -p birdwatcher-adapter
 sudo install -m 0755 \
-  target/release/{rustbgpd,rbgp,rs-config-render,birdwatcher-adapter} \
+  target/release/rustbgpd target/release/rbgp \
+  target/release/rs-config-render target/release/birdwatcher-adapter \
   /usr/local/bin/
 ```
 
@@ -850,8 +851,8 @@ cache or BMP collector has connected.
   `StartLimitIntervalSec=10min` stop a deterministic failure from flapping
   forever. systemd counts every start in that window, including clean
   `systemctl start`, `systemctl restart`, upgrades, and rollbacks. After
-  correcting config authority or permissions—or after five starts in ten
-  minutes—recover a rate-limited unit (`start-limit-hit`) with
+  correcting config authority or permissions, or when systemd refused a sixth
+  start in ten minutes, recover a rate-limited unit (`start-limit-hit`) with
   `systemctl reset-failed rustbgpd` followed by `systemctl start rustbgpd`. An explicit `systemctl stop` suppresses restart,
   and `TimeoutStopSec=32min` gives an already-owned mutation longer than its
   30-minute watchdog plus five-second terminal grace to settle or fail-stop.
@@ -2732,7 +2733,9 @@ once on VPN, labeled and BGP-LS route listings.
    and verify `/usr/local/bin/rustbgpd --version`:
 
    ```sh
-   sudo install -m 0755 "$candidate_root"/{rustbgpd,rbgp,rs-config-render,birdwatcher-adapter} /usr/local/bin/
+   sudo install -m 0755 "$candidate_root/rustbgpd" "$candidate_root/rbgp" \
+     "$candidate_root/rs-config-render" "$candidate_root/birdwatcher-adapter" \
+     /usr/local/bin/
    sudo install -D -m 0644 "$candidate_root/share/man/man1/rbgp.1" /usr/local/share/man/man1/rbgp.1
    sudo install -D -m 0644 "$candidate_root/share/man/man8/rustbgpd.8" /usr/local/share/man/man8/rustbgpd.8
    sudo install -D -m 0644 "$candidate_root/share/completions/rbgp.bash" \
@@ -2904,20 +2907,24 @@ It can recover matching routes from a v5 receipt, but quarantines a v6
 receipt as a whole, even for routes with protocol 186. See [which receipt
 version the daemon writes](../reference/configuration.md#changing-the-route-protocol).
 
-1. For each table, write down `table_id`, `metric` and every `protocol` number
-   used since the upgrade (186 if you never set one). Keep the configuration,
-   the state directory and the installed package as they are for now.
-2. The newer version must do the last stop. If it crashed, was killed or was
-   stopped after `prepare-restart`, start it once more:
+1. Write down every combination of `table_id`, `metric` and `protocol` used
+   since the upgrade, also for tables you removed (protocol 186 if you never
+   set one). Keep the configuration, the state directory and the installed
+   package as they are for now.
+2. The newer version must do the last stop. If it is not running, start it,
+   no matter how it stopped:
 
    ```sh
    sudo systemctl start rustbgpd
    sudo -u rustbgpd rbgp health
    ```
 
-   Continue when `rbgp health` answers. If this version no longer starts, use
+   Continue when `rbgp health` answers. If systemd refuses the start with
+   `start-limit-hit`, run `sudo systemctl reset-failed rustbgpd` and start it
+   again. If this version no longer starts, use
    [the cleanup below](#remove-leftover-kernel-routes).
-3. Stop it without preparation. The first command ends an earlier one:
+3. Stop it without preparation. The first command cancels any earlier
+   `prepare-restart`:
 
    ```sh
    sudo rbgp prepare-restart --cancel &&
@@ -2925,8 +2932,8 @@ version the daemon writes](../reference/configuration.md#changing-the-route-prot
    test "$(systemctl is-active rustbgpd)" = inactive
    ```
 
-4. Check both address families. Repeat this for every table and every protocol
-   number, with your own values for 1000, 186 and 200:
+4. Check both address families. Repeat this for every combination from step 1,
+   with your own values for 1000, 186 and 200:
 
    ```sh
    ip -N -4 route show table 1000 proto 186 metric 200
@@ -2937,13 +2944,14 @@ version the daemon writes](../reference/configuration.md#changing-the-route-prot
    the table is empty (the command exits non-zero in that case). The daemon
    spends at most 90 seconds on removing routes. If
    [cleanup](../reference/configuration.md#shutdown-and-table-retirement)
-   timed out, repeat steps 2 to 4. For routes that persist, check
+   timed out, repeat steps 2 to 4: start the daemon again, then stop it.
+   For routes that persist, check
    [ownership](#remove-leftover-kernel-routes) before deleting anything.
-5. Install the preflighted rollback config without `protocol` in any
-   `[[fib_tables]]` entry. Version 0.90.4 rejects the key even when set to 186.
-   Install the older package and start it as described above. If recent
-   restarts hit the unit's limit of five starts in ten minutes
-   (`start-limit-hit`), run `sudo systemctl reset-failed rustbgpd` first.
+5. Do the offline checks described under [Rollback](#rollback). Then install
+   the older package and the preflighted rollback config, and start the daemon.
+   Leave `protocol` out of every `[[fib_tables]]` entry: version 0.90.4 rejects
+   the key even when set to 186. If systemd refuses the start, run
+   `reset-failed` as in step 2.
 
 ##### Remove leftover kernel routes
 
@@ -2956,7 +2964,7 @@ To remove them, stop the daemon with `sudo systemctl stop rustbgpd`. Then run th
 check from step 4 again. What it still lists is left over, or belongs to another
 program that uses the same table, protocol **and** metric. FRR also uses
 protocol 186 for BGP routes. If you are sure that no other program does, delete
-them for every table and protocol number:
+them for every combination from step 1:
 
 ```sh
 sudo ip -4 route flush table 1000 proto 186 metric 200
@@ -2964,10 +2972,24 @@ sudo ip -6 route flush table 1000 proto 186 metric 200
 ```
 
 Always give all three values. Without `metric`, the command also deletes other
-programs' routes with that protocol. If another program shares all three, do not
-flush. Delete single routes whose prefix and next hops are recorded in
-`fib-owned.json`, `fib-owned.json.delta` or their `.stale` copies. Run
-the check again before you start the daemon.
+programs' routes with that protocol.
+
+If another program shares all three, do not flush. Delete a single route only if
+both of these are true:
+
+- The other program confirms that the route is not its own.
+- rustbgpd's latest record names the route, with the same protocol and next
+  hops (no `protocol` in the record means 186). Look for the table, metric and
+  prefix in `fib-owned.json.delta` first. Its last entry for them replaces the
+  one in `fib-owned.json`. If that entry has neither `previous` nor `attempted`,
+  rustbgpd no longer owns the route: leave it. Ignore the delta if its
+  `base_generation` differs from the one in `fib-owned.json`.
+
+A `.stale` copy is not proof. It can name routes that rustbgpd gave up and
+another program installed since. Use it only to find routes to ask about.
+
+Run the check again. When nothing of rustbgpd's is left, continue with step 5,
+or start the older daemon if it is already installed.
 
 ### Persistent state on disk
 
