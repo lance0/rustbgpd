@@ -231,7 +231,11 @@ peer-group/session reshape impact. Reshapes include static-neighbor peer-group
 reassignments and peer-group field edits, also of fields that SIGHUP applies in
 place, such as `max_prefixes` or `conditional_advertisements`. Only an edit that
 moves the members' policy chains and no session setting keeps their sessions;
-the plan marks the others `session_reshape`. The transaction executor captures
+the plan marks the others `session_reshape`. Likewise, adding or removing an
+explicit static-neighbor `local_address` that matches the effective
+`[global].listen_addresses` still resets that neighbor during
+`ApplyConfigTransaction` (unlike SIGHUP, which hot-applies same-source changes
+in place). The transaction executor captures
 prior static peer configs and restores them if apply or persistence fails, and
 after a successful persist it gracefully resets the live dynamic sessions an
 affected range covers so they re-accept under the committed config (ADR-0086);
