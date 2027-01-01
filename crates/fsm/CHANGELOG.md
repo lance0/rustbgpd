@@ -17,7 +17,10 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   Before, it used the first one.
 - Added `LocalAsnMode`, `PeerConfig::global_asn` and
   `PeerConfig::local_asn_mode` for sessions whose local ASN differs from the
-  speaker's global ASN. The defaults keep the previous behavior.
+  speaker's global ASN. Set them with `PeerConfig::with_local_asn` and
+  `PeerConfig::with_local_asn_mode`. With `remote_asn_external`,
+  `validate_open` then refuses a peer that uses either ASN. The defaults keep
+  the previous behavior.
 
 ## 0.17.0 - 2026-12-20
 

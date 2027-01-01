@@ -166,7 +166,8 @@ the client keeps the data and sends a Reset Query.
 The crate-root facade exports the primary application surface:
 
 - `VrpEntry`, `VrpTable`, `CoveringVrp`, `CoveringVrps`,
-  `MAX_COVERING_VRPS`, `AspaRecord`, and `AspaTable`
+  `MAX_COVERING_VRPS`, `VrpListMatch`, `VrpListPage`, `VRP_LIST_SCAN_BUDGET`,
+  `AspaRecord`, and `AspaTable`
 - `AspaInvalidHop`, `AspaVerificationResult`, and `ValidationSnapshot`
 - `rpki_origin`, which resolves the RFC 6811 §2 origin ASN of an `AS_PATH`
 - `RtrClient`, `RtrClientConfig` (`#[non_exhaustive]`; build with
@@ -210,6 +211,7 @@ Starting with `0.3.0`, these public enums have explicit evolution contracts:
 | `rtr_codec::RtrEncodeError` | `#[non_exhaustive]` | Encoding diagnostics can grow. |
 | `rtr_client::RtrError` | `#[non_exhaustive]` | Client failure diagnostics can grow. |
 | `aspa::ProviderAuth` | Exhaustive | A lookup finds a provider, finds a non-provider, or lacks an attestation. |
+| `VrpListMatch` | Exhaustive | A prefix filter selects VRPs that cover the prefix, or VRPs at or below it. |
 | `RecordLimitKind` | Exhaustive | A refused transfer exceeded either the per-cache cap or the shared total. |
 
 `AcceptedCacheState`, `CacheState`, `CacheList`, `ValidationTableUpdate`,
@@ -249,8 +251,8 @@ Adding these attributes breaks exhaustive matches accepted by `0.2.x`, including
 irrefutable destructuring of the single `RtrEncodeError` variant. The change is
 part of the `0.3.0` compatibility boundary. Future variants of these four enums
 can be added in a `0.3.x` patch release; changing existing variant fields still
-requires a breaking release. Adding variants to `ProviderAuth` or
-`RecordLimitKind` also remains a breaking change.
+requires a breaking release. Adding variants to `ProviderAuth`,
+`VrpListMatch` or `RecordLimitKind` also remains a breaking change.
 
 ## License
 

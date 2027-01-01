@@ -83,7 +83,6 @@ wire decode results to its callers, so also read the
   reports it: `Absent` (no Role capability), `Assigned(BgpRole)` (the first
   assigned value), or `Unrecognized(Bytes)` (only unassigned or wrong-length
   values; holds the first one's raw bytes). `#[non_exhaustive]`
-- **`LocalAsnMode`**, **`PeerConfig::global_asn`** and **`PeerConfig::local_asn_mode`** — the per-neighbor local ASN override (`replace`, `keep-global`, `prepend-both`).
 - **`NegotiatedSession`** — post-OPEN capabilities: families, Add-Path modes
   (use `NegotiatedSession::add_path_receive_args()` to pass the receive flags to
   `UpdateMessage::parse` / `parse_revised`), `peer_paths_limits` /
@@ -94,6 +93,11 @@ wire decode results to its callers, so also read the
   advertise experimental Link-Local Next Hop capability 77 (`bool`, default
   `false`), and whether both speakers advertised it. The embedding transport
   must supply a directly attached IPv6 peer and interface scope
+- **`PeerConfig::with_local_asn`** / **`PeerConfig::with_local_asn_mode`** —
+  use a local ASN on one session that differs from the speaker's `global_asn`.
+  The OPEN carries `local_asn`. `LocalAsnMode` (`Replace` by default,
+  `KeepGlobal` or `PrependBoth`) records how the embedding application should
+  build `AS_PATH`; the FSM itself does not change paths
 - **`PeerConfig::prefix_orf_receive`** — advertise the Address-Prefix ORF
   Receive role on each configured unicast family (`bool`, default `false`)
 - **`PeerConfig::paths_limit_receive_max`** — the preferred per-family receive
