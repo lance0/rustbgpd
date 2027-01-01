@@ -569,6 +569,7 @@ pub(crate) fn fib_status(state: proto::FibRouteState) -> crate::fib_status::FibR
             table_name: FibStatusText::new("blue"),
             table_id: 100,
             metric: 20,
+            protocol: 186,
             next_hop: Some("192.0.2.1".parse().unwrap()),
             next_hops: FibNextHops::Single("192.0.2.1".parse().unwrap()),
             peer: Some("10.0.0.1".parse().unwrap()),

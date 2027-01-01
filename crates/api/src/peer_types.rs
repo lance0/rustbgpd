@@ -2690,6 +2690,8 @@ pub struct FibTableSnapshot {
     pub table_id: u32,
     /// Kernel route metric / priority for daemon-owned rows.
     pub metric: u32,
+    /// Linux route protocol number stamped on daemon-owned kernel rows.
+    pub protocol: u8,
     /// Address families eligible for install (empty = both unicast families).
     pub families: Vec<String>,
     /// Optional peer-group allow-list (empty = all peer groups).

@@ -2792,7 +2792,7 @@ route changes through `EventService.WatchEvents`.
 | `ListBlackholeDiscards` | RFC 7999 BLACKHOLE kernel-discard install status when `[global] honor_blackhole = true` and `[global] install_blackhole_discard = true` |
 | `ListFibRoutes` | ADR-0061 general unicast Linux FIB route status for configured `[[fib_tables]]` |
 | `ListFibTables` | List the committed `[[fib_tables]]` and whether the FIB reconciler was started with an open command channel; `UNAVAILABLE` if that channel has closed. Served without querying the reconciler, so `runtime_available = true` is not a responsiveness guarantee (`sensitive_read`) |
-| `SetFibTable` | Create-or-replace a `[[fib_tables]]` entry by name (upsert; full definition, not a patch) at runtime; `metric` must be 1 through 4294967295 (0, which is also what an omitted field sends, returns `INVALID_ARGUMENT`); hot-applies through the reconciler and persists. Requires the reconciler running (≥1 table at startup) else `FAILED_PRECONDITION` (`mutating`). Validation failures return `INVALID_ARGUMENT`; persistence back-pressure or unavailability returns `UNAVAILABLE`; an internal fault that leaves nothing changed returns `INTERNAL`. A change that can be neither confirmed nor undone ends without a gRPC status (the daemon fences and exits 70) |
+| `SetFibTable` | Create-or-replace a `[[fib_tables]]` entry by name (upsert; full definition, not a patch) at runtime; `metric` must be 1 through 4294967295 (0, which is also what an omitted field sends, returns `INVALID_ARGUMENT`); optional `protocol` defaults to 186 on every set, accepts 5 through 255 except 197, and replaces owned rows at the same key; hot-applies through the reconciler and persists. Requires the reconciler running (≥1 table at startup) else `FAILED_PRECONDITION` (`mutating`). Validation failures return `INVALID_ARGUMENT`; persistence back-pressure or unavailability returns `UNAVAILABLE`; an internal fault that leaves nothing changed returns `INTERNAL`. A change that can be neither confirmed nor undone ends without a gRPC status (the daemon fences and exits 70) |
 | `DeleteFibTable` | Remove a `[[fib_tables]]` entry by name at runtime; `NOT_FOUND` if absent (`mutating`). An empty name returns `INVALID_ARGUMENT`; persistence back-pressure or unavailability returns `UNAVAILABLE`; an internal fault that leaves nothing changed returns `INTERNAL`. A change that can be neither confirmed nor undone ends without a gRPC status (the daemon fences and exits 70) |
 | `ListRouteEvents` | Recent unicast route add / withdraw / best-change / export-policy-filtered event history from the bounded in-memory RIB ring |
 
@@ -4445,12 +4445,18 @@ CLI JSON output remains a route array unless `--limit` is given (1 or
 more; omit it for the full snapshot), in which case it emits an object with `routes`,
 `next_page_token`, `total_count`, and optional `sampling` metadata.
 
-`table_id`, `metric`, `prefix`, `prefix_length`, `next_hop`, and `next_hops`
+`ListFibTables` and `ListFibRoutes` return the numeric Linux route protocol.
+For tables it is the configured value. For routes it describes the intended
+or recorded route, not the protocol of a conflicting foreign row. The CLI
+shows 186 for older servers that omit it. Upgrade the daemon before using
+`--protocol`: an older server can accept the change but ignore this field.
+
+`table_id`, `metric`, `protocol`, `prefix`, `prefix_length`, `next_hop`, and `next_hops`
 describe the route identity and forwarding value. `next_hop` is the selected
 best route's representative gateway; `next_hops` is the canonical installed
-set for ECMP / multipath rows. The CLI human table renders `Table`, `Metric`,
+set for ECMP / multipath rows. The CLI human table renders `Table`, `Metric`, `Protocol`,
 `Prefix`, `Next hop`, `State`, and `Reason`; JSON output uses `table_name`,
-`table_id`, `metric`, `prefix`, `next_hop`, `next_hops`, `peer_address`,
+`table_id`, `metric`, `protocol`, `prefix`, `next_hop`, `next_hops`, `peer_address`,
 `state`, `reason`, and optional `sampling`. Sampling is present
 on `route_limit_exceeded` rows and on projection rejection reasons
 (`peer_not_allowed`, `next_hop_family_unsupported`,
@@ -4463,7 +4469,7 @@ rows are omitted, `rbgp rib fib` also prints a `Sampling:` summary line in
 human output (even without `--limit`). Pagination still applies only to
 surfaced rows: `total_count` does not include suppressed rows. A pre-existing
 kernel row in a
-configured table is reported as `foreign_route_exists`; `RTPROT_BGP` is not
+configured table is reported as `foreign_route_exists`; the protocol is not
 ownership proof by itself because another daemon can use the same protocol
 marker. A row rustbgpd previously owned but later finds changed by another
 writer is reported as `owned_route_drifted`; the daemon releases ownership and

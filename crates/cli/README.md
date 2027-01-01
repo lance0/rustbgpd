@@ -1278,6 +1278,9 @@ gains `direction`, `path_id` on each route sample, and
 `rib received PEER --pre-policy` document is part of version 1.8 too.
 Version 1.9 adds these fields:
 
+- `protocol` on each table in `fib-table` and each route in `rib fib`.
+  The CLI reports `186` (BGP) when an older daemon omits the Linux route
+  protocol number.
 - `enabled` on `gshut`, `peer_group` on `peer-group attach`, and
   `effective_expire_seconds` on the `accepted` data of `rpki caches` (`null`
   when an older daemon does not report the lifetime).

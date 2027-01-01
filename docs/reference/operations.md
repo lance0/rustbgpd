@@ -4844,11 +4844,11 @@ rustbgpd preserves the row instead of overwriting or deleting it. After an
 ungraceful restart, rustbgpd only recovers rows that also appear in
 `<runtime_state_dir>/fib-owned.json`, belong to a table whose
 `[[fib_tables]]` signature is unchanged, and still have the exact kernel
-next-hop value the previous instance owned. A regular owned-state file that
-cannot be read or parsed, has a version other than v5, or has a payload
+next hops and protocol the previous instance owned. A regular owned-state file that
+cannot be read or parsed, has a version other than v5 or v6, or has a payload
 whose shape contradicts its version is renamed to `fib-owned.json.stale` and
 the daemon starts owning nothing. A
-changed `[[fib_tables]]` signature is handled per table: the receipt is copied
+changed `[[fib_tables]]` signature (which excludes the protocol) is handled per table: the receipt is copied
 (not renamed) to `fib-owned.json.stale`, only the changed table's rows drop
 out of ownership, and unchanged tables keep their owned routes. Rows of a
 table recorded during an interrupted runtime table change but absent from the
@@ -6955,13 +6955,13 @@ totals can be missing for that pass and are corrected on the next pass.
   stale hold.
 - `rejected` / `foreign_route_exists`: a kernel row already exists at the
   same table / metric / prefix but is not owned by this daemon instance.
-  This includes pre-existing `RTPROT_BGP` rows that are absent from
+  This includes pre-existing same-protocol rows that are absent from
   `<runtime_state_dir>/fib-owned.json`, have a mismatched `[[fib_tables]]`
   declaration, or otherwise cannot be tied to persisted owned-state; rustbgpd
   preserves them rather than taking ownership by protocol alone.
 - `rejected` / `owned_route_drifted`: rustbgpd had owned state for the row,
   but a live reconcile found that the kernel row no longer matched the recorded
-  next-hop or `RTPROT_BGP` protocol. rustbgpd releases ownership and leaves the
+  next hops or protocol. rustbgpd releases ownership and leaves the
   row in place; a later BGP withdraw will not delete the replacement.
 - `rejected` / `next_hop_family_unsupported`: the configured table family and
   BGP next-hop family do not match.

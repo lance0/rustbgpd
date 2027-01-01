@@ -21,6 +21,23 @@ pub mod rpki;
 pub mod topology;
 pub mod watch;
 
+/// Linux route protocol number used when a table leaves the protocol unset.
+pub(crate) const DEFAULT_FIB_PROTOCOL: u32 = 186;
+
+/// Effective protocol for a `FibTableConfig`; older daemons omit the field.
+pub(crate) fn effective_fib_table_protocol(protocol: Option<u32>) -> u32 {
+    protocol.unwrap_or(DEFAULT_FIB_PROTOCOL)
+}
+
+/// Effective protocol for a `FibRouteStatus`; older daemons send zero.
+pub(crate) fn effective_fib_route_protocol(protocol: u32) -> u32 {
+    if protocol == 0 {
+        DEFAULT_FIB_PROTOCOL
+    } else {
+        protocol
+    }
+}
+
 /// The lease owner a delete of injected state names (ADR-0141): `""` for an
 /// unowned entry, or an override that deletes whatever the owner.
 pub struct InjectedOwner {

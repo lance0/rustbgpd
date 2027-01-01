@@ -920,9 +920,36 @@ that also runs systemd-networkd, set `ManageForeignRoutes=no`,
 `ManageForeignNextHops=no` in `networkd.conf`. The defaults are
 `yes`, and networkd will delete routes and next-hop groups it did
 not create — including rustbgpd's, especially across a daemon
-restart (ADR-0079). Co-residency with another daemon that claims
-`proto bgp` kernel state (e.g. FRR zebra) is unsupported for the
-same reason.
+restart (ADR-0079). Changing the route protocol does not prevent this.
+
+#### Running unicast BGP beside FRR zebra
+
+On restart, zebra can remove `proto bgp` routes even in a separate
+table, without `bgpd` running. For the alpha Linux unicast FIB, give
+rustbgpd a free route protocol number. This is the setup for IPv4 and
+IPv6 with FRR 10.7.1 running zebra and `isisd`, without `bgpd`:
+
+```toml
+[[fib_tables]]
+name = "edge"
+table_id = 1001
+metric = 20
+protocol = 201
+```
+
+Check `/etc/iproute2/rt_protos`, your distribution's `rt_protos` and
+`rt_protos.d` files, and the configuration of other route writers.
+Check live routes with `ip -N -4 route show table all proto 201` and
+`ip -N -6 route show table all proto 201`. An empty result cannot rule
+out a writer that is down. Reserve the number locally. **201 is an
+example**, not a global assignment. Avoid 0 through 4 and 197 (SRv6).
+
+Keep the table, metric and prefixes separate from other writers. Linux
+can replace another writer's route at the same key regardless of protocol.
+This setup covers zebra restart, not route redistribution, competing
+writers, EVPN, blackhole discards or SRv6. Check both families after
+a restart and see [FIB recovery and downgrade](../reference/configuration.md#fib_tables)
+before changing the daemon version.
 
 #### Reserved nexthop-ID ranges (EVPN dataplane)
 

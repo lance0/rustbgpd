@@ -1481,6 +1481,10 @@ enum FibTableAction {
         /// Kernel route metric / priority for daemon-owned rows
         #[arg(long)]
         metric: u32,
+        /// Linux route protocol number (5..=255, except 197 reserved for `SRv6`).
+        /// Omitted uses the daemon default 186 (bgp).
+        #[arg(long, value_parser = commands::fib_table::parse_fib_protocol)]
+        protocol: Option<u32>,
         /// Address families (comma-separated, e.g. ipv4_unicast,ipv6_unicast).
         /// Empty defaults to both unicast families.
         #[arg(long, value_delimiter = ',')]
@@ -6603,6 +6607,7 @@ async fn run_fib_table(cli: Cli, connection: connection::Connection) -> Result<(
                 name,
                 table_id,
                 metric,
+                protocol,
                 families,
                 allowed_peer_groups,
                 allowed_neighbors,
@@ -6616,6 +6621,7 @@ async fn run_fib_table(cli: Cli, connection: connection::Connection) -> Result<(
                     &name,
                     table_id,
                     metric,
+                    protocol,
                     families,
                     allowed_peer_groups,
                     allowed_neighbors,

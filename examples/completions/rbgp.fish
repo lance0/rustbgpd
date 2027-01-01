@@ -2062,6 +2062,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_sub
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l table-id -d 'Linux route table id' -r
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l metric -d 'Kernel route metric / priority for daemon-owned rows' -r
+complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l protocol -d 'Linux route protocol number (5..=255, except 197 reserved for `SRv6`). Omitted uses the daemon default 186 (bgp)' -r
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l families -d 'Address families (comma-separated, e.g. ipv4_unicast,ipv6_unicast). Empty defaults to both unicast families' -r
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l allowed-peer-group -d 'Peer-group allow-list (repeatable / comma-separated). Empty = all' -r
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l allowed-neighbor -d 'Neighbor-address allow-list (repeatable / comma-separated). Empty = all' -r

@@ -1449,6 +1449,7 @@ import_policy_chain = ["inbound"]
             name: "edge".to_string(),
             table_id: 100,
             metric: 100,
+            protocol: super::super::DEFAULT_FIB_PROTOCOL,
             families: super::super::default_fib_families(),
             allowed_peer_groups: Vec::new(),
             allowed_neighbors: Vec::new(),

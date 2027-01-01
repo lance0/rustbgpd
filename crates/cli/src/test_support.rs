@@ -3158,6 +3158,7 @@ fn mock_fib_table() -> server_proto::FibTableConfig {
         name: "edge".to_string(),
         table_id: 1000,
         metric: 200,
+        protocol: Some(186),
         families: vec!["ipv4_unicast".to_string()],
         allowed_peer_groups: vec![],
         allowed_neighbors: vec![],

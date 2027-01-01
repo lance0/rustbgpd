@@ -332,8 +332,9 @@ async fn fib_catalog(args: &[&str]) {
     let server = test_support::spawn_mock_server(None).await;
     let response = proto::ListFibTablesResponse {
         tables: vec![proto::FibTableConfig {
-            name: "other".into(),
+            name: "edge".into(),
             table_id: 1001,
+            protocol: Some(201),
             allowed_peer_groups: (0..4200).map(|i| format!("g{i:01020}")).collect(),
             ..Default::default()
         }],
@@ -346,6 +347,7 @@ async fn fib_catalog(args: &[&str]) {
         row["tables"][0]["allowed_peer_groups"][4199],
         format!("g{:01020}", 4199)
     );
+    assert_eq!(row["tables"][0]["protocol"], 201);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -363,6 +365,8 @@ async fn over_4mib_fib_set() {
         "1000",
         "--metric",
         "200",
+        "--protocol",
+        "201",
     ])
     .await;
 }

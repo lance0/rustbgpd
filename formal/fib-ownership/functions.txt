@@ -1,20 +1,20 @@
-reviewed: 240457f533b5eb24
+reviewed: d0a9e360d605b06d
 src/fib.rs resolve_in_flight cccd8b68a2a04932
 src/fib.rs FibKernelSnapshot::unsettled_keys 87cfb3207a7f8df4
 src/fib.rs FibKernelSnapshot::update_key c6752e45a1d96170
 src/fib.rs FibKernelSnapshot::contains_owned 6ac9c2c35ba64dfd
-src/fib.rs FibKernelSnapshot::delete_conflict 6e42b1fc3ad126a2
-src/fib.rs compute_fib_diff 708c400c946def33
+src/fib.rs FibKernelSnapshot::delete_conflict 5ad8519972725c2a
+src/fib.rs compute_fib_diff b33b6ea98a8db992
 src/fib.rs record_fib_success cefb704e240e3c05
-src/fib_runtime.rs load_owned_state 1cb0839151697449
+src/fib_runtime.rs load_owned_state fdfe0643ce2a1ca6
 src/fib_runtime.rs keep_churn_op f8b3d5545e428e69
 src/fib_runtime.rs record_unconfirmed_apply 7273a6970b6a956f
 src/fib_runtime.rs apply_with_deadline ef5227bc0e1db1ae
 src/fib_runtime.rs persist_write_ahead 527d0d424d6cfd73
-src/fib_runtime.rs record_write_ahead 556481398edabd1d
+src/fib_runtime.rs record_write_ahead 50b9b8cd61815d8f
 src/fib_runtime.rs merge_pending_transition_tables 321e99e6207c9369
 src/fib_runtime.rs dump_until_settled 4c61baac8b29e46a
-src/fib_runtime.rs tables_to_dump a6c9854c7fd4b46d
+src/fib_runtime.rs tables_to_dump 21e3779190165a16
 src/fib_runtime.rs drain_owned_with_events 2ec925d4dbadaf88
 src/fib_runtime.rs drain_shown 0d7733b63481b953
 src/blackhole.rs presence_by_prefix 7b762aa895f7919f
@@ -30,9 +30,9 @@ src/blackhole/owned_state.rs OwnershipState::load c304061daacde3d7
 src/blackhole/owned_state.rs OwnershipState::flush a908303b910a2b5d
 src/fib_runtime/delta.rs Queue::after_pass df6d6c0550bd50d6
 src/fib_runtime/delta.rs Queue::apply 299f888280866da9
-src/fib_runtime/delta.rs project 1092324dbd38d94d
+src/fib_runtime/delta.rs project 87ac221bd3906134
 src/fib_runtime/continuity.rs Continuity::current d0530fd483c0f096
-src/fib_runtime/continuity.rs matches_echo 1e395819c754c12b
+src/fib_runtime/continuity.rs matches_echo c85e7b01514bbc67
 src/fib_runtime/delta_receipt.rs apply_loaded 801a725191892b22
 src/fib_runtime/delta_receipt.rs Journal::stage 2bab3e6fa9b281e0
 src/fib_runtime/delta_receipt.rs Journal::settled f3a0bde48e0c4c24

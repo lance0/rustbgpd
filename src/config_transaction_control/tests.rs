@@ -1249,6 +1249,7 @@ fn snapshot(table: &FibTableConfig) -> FibTableSnapshot {
         name: table.name.clone(),
         table_id: table.table_id,
         metric: table.metric,
+        protocol: table.protocol,
         families: table.families.clone(),
         allowed_peer_groups: table.allowed_peer_groups.clone(),
         allowed_neighbors: table.allowed_neighbors.clone(),
@@ -1259,10 +1260,22 @@ fn snapshot(table: &FibTableConfig) -> FibTableSnapshot {
     }
 }
 
+fn custom_protocol_table() -> FibTableConfig {
+    FibTableConfig {
+        protocol: 201,
+        ..table("core", 1001)
+    }
+}
+
 fn fib_config(table: &FibTableConfig) -> Config {
+    let protocol = if table.protocol == crate::config::DEFAULT_FIB_PROTOCOL {
+        String::new()
+    } else {
+        format!("protocol = {}\n", table.protocol)
+    };
     Config::load_toml_with_diagnostics(
         &base_toml(&format!(
-            "[[fib_tables]]\nname = {:?}\ntable_id = {}\nmetric = {}\nfamilies = [\"ipv4_unicast\"]\n",
+            "[[fib_tables]]\nname = {:?}\ntable_id = {}\nmetric = {}\nfamilies = [\"ipv4_unicast\"]\n{protocol}",
             table.name, table.table_id, table.metric
         )),
         "FIB transaction fixture",
@@ -4642,6 +4655,7 @@ rpol_files = ["{source_text}"]
 name = "core"
 table_id = 1001
 metric = 200
+protocol = 201
 families = ["ipv4_unicast"]
 "#
     ));
@@ -4653,7 +4667,7 @@ families = ["ipv4_unicast"]
     let (_accepted_tx, accepted_rx) = watch::channel(accepted);
 
     let original = table("edge", 1000);
-    let replacement = table("core", 1001);
+    let replacement = custom_protocol_table();
     let fib_state = Arc::new(Mutex::new(vec![original.clone()]));
     let (fib_tx, fib_rx) = mpsc::channel(8);
     tokio::spawn(fake_fib_actor(fib_rx, fib_state.clone(), None));
@@ -5055,7 +5069,10 @@ async fn v3_confirm_is_terminal_before_residue_cleanup() {
         .expect("confirm must durably remove v3 locator authority");
     assert!(!harness.locator.exists());
     assert!(!harness.journal.exists());
-    assert_eq!(*harness.fib_state.lock().await, vec![table("core", 1001)]);
+    assert_eq!(
+        *harness.fib_state.lock().await,
+        vec![custom_protocol_table()]
+    );
     harness.ack_task.abort();
 }
 
@@ -11932,7 +11949,7 @@ remote_asn = 65003
 #[tokio::test]
 async fn apply_commits_fib_full_set_after_persist_ack() {
     let original = table("edge", 1000);
-    let replacement = table("core", 1001);
+    let replacement = custom_protocol_table();
     let fib_state = Arc::new(Mutex::new(vec![original.clone()]));
     let staged = Arc::new(Mutex::new(vec![snapshot(&original)]));
     let current = Arc::new(Mutex::new(fib_config(&original)));
@@ -11965,6 +11982,10 @@ async fn apply_commits_fib_full_set_after_persist_ack() {
         {
             assert!(candidate_toml.contains("config_epoch = 1"));
             assert!(candidate_toml.contains("name = \"core\""));
+            assert!(
+                candidate_toml.contains("protocol = 201"),
+                "non-default protocol must reach the committed document: {candidate_toml}"
+            );
             ack.accept().await;
         }
     });
@@ -11983,6 +12004,7 @@ async fn apply_commits_fib_full_set_after_persist_ack() {
 name = "core"
 table_id = 1001
 metric = 200
+protocol = 201
 families = ["ipv4_unicast"]
 "#,
             ),

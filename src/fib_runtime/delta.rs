@@ -7,8 +7,8 @@ use super::{
     query_fib_exact, status_for_route, status_route_key,
 };
 use crate::fib::{
-    FibIntent, FibIntentBuilder, FibKernelProtocol, FibKernelRoute, FibKernelSnapshot, FibOp,
-    FibOwnedState, FibPlan, FibRouteKey, compute_fib_diff,
+    FibIntent, FibIntentBuilder, FibKernelRoute, FibKernelSnapshot, FibOp, FibOwnedState, FibPlan,
+    FibRouteKey, compute_fib_diff,
 };
 use crate::fib_common::table_allows_prefix;
 use crate::kernel_route_notify::{KernelRouteEvent, KernelRouteEventKind};
@@ -268,7 +268,7 @@ async fn project(
                 observed.routes.insert(
                     key,
                     FibKernelRoute {
-                        protocol: FibKernelProtocol::Bgp,
+                        protocol: row.protocol,
                         target: row.target.clone(),
                     },
                 );

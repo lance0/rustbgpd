@@ -372,6 +372,7 @@ pub(crate) fn fib_table(
         name: name.to_string(),
         table_id,
         metric,
+        protocol: crate::config::DEFAULT_FIB_PROTOCOL,
         families: families
             .iter()
             .map(|family| (*family).to_string())

@@ -9,6 +9,49 @@ fn config_round_trips_through_toml() {
 }
 
 #[test]
+fn fib_table_protocol_persists_only_when_non_default_and_round_trips() {
+    let base = || {
+        format!(
+            "{}\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n\
+             families = [\"ipv4_unicast\"]\n",
+            valid_toml()
+        )
+    };
+    let default = parse(&base()).unwrap();
+    assert_eq!(default.fib_tables[0].protocol, DEFAULT_FIB_PROTOCOL);
+    let mut default_bounded = default.clone();
+    let default_document = persisted_config_document_bounded(&mut default_bounded).unwrap();
+    assert_eq!(
+        default_document,
+        persisted_config_document(&default).unwrap()
+    );
+    assert!(
+        !default_document.contains("protocol"),
+        "default protocol must stay out of the persisted config:\n{default_document}"
+    );
+    let default_raw = toml::to_string_pretty(&default).unwrap();
+    assert!(!default_raw.contains("protocol"));
+    let reloaded: Config = toml::from_str(&default_document).unwrap();
+    assert_eq!(reloaded.fib_tables[0].protocol, DEFAULT_FIB_PROTOCOL);
+
+    let custom = parse(&format!("{}protocol = 201\n", base())).unwrap();
+    assert_eq!(custom.fib_tables[0].protocol, 201);
+    let mut custom_bounded = custom.clone();
+    let custom_document = persisted_config_document_bounded(&mut custom_bounded).unwrap();
+    assert_eq!(custom_document, persisted_config_document(&custom).unwrap());
+    assert!(
+        custom_document.contains("protocol = 201"),
+        "non-default protocol must persist:\n{custom_document}"
+    );
+    let custom_raw = toml::to_string_pretty(&custom).unwrap();
+    assert!(custom_raw.contains("protocol = 201"));
+    for document in [&custom_document, &custom_raw] {
+        let reloaded: Config = toml::from_str(document).unwrap();
+        assert_eq!(reloaded.fib_tables[0].protocol, 201);
+    }
+}
+
+#[test]
 fn runtime_snapshot_token_is_stable_and_changes_with_config() {
     let old = parse(valid_toml()).unwrap();
     let mut new = old.clone();

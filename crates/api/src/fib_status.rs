@@ -204,6 +204,8 @@ pub struct FibStatusValue {
     pub table_id: u32,
     /// Route metric of the table.
     pub metric: u32,
+    /// Kernel route protocol number (`rt_protos`) stamped on this table's rows.
+    pub protocol: u8,
     /// Single representative next-hop, kept for back-compat — the selected best
     /// route's next-hop, a member of `next_hops` for installed rows (not
     /// necessarily `next_hops[0]`, which is canonically sorted). `None` for
@@ -801,6 +803,7 @@ pub fn fib_status_to_proto(status: &FibRuntimeStatus) -> proto::FibRouteStatus {
         table_name: status.table_name.as_str().to_owned(),
         table_id: status.table_id,
         metric: status.metric,
+        protocol: u32::from(status.protocol),
         prefix: status.prefix.addr_string(),
         prefix_length: u32::from(status.prefix.prefix_len()),
         next_hop: status
@@ -953,6 +956,7 @@ mod tests {
                 table_name,
                 table_id: 1000,
                 metric: 200,
+                protocol: 186,
                 next_hop: Some("192.0.2.1".parse().unwrap()),
                 next_hops: FibNextHops::Single("192.0.2.1".parse().unwrap()),
                 peer: Some("198.51.100.1".parse().unwrap()),
@@ -982,6 +986,12 @@ mod tests {
         let proto = fib_status_to_proto(&first);
         assert_eq!(proto.table_name, "edge");
         assert_eq!(proto.next_hops, vec!["192.0.2.1".to_string()]);
+        assert_eq!(proto.protocol, 186);
+
+        // A custom table protocol is projected as stored (no default folding).
+        let mut custom = first.clone();
+        custom.protocol = 201;
+        assert_eq!(fib_status_to_proto(&custom).protocol, 201);
     }
 
     #[test]
@@ -1020,6 +1030,7 @@ mod tests {
             table_name: FibStatusText::new("edge"),
             table_id: 1000,
             metric: 200,
+            protocol: 186,
             next_hop: Some(next_hop),
             next_hops: FibNextHops::Single(next_hop),
             peer: Some("198.51.100.1".parse().unwrap()),

@@ -4002,6 +4002,21 @@ pub enum OverlayIndexModeConfig {
     Esi,
 }
 
+/// Linux `RTPROT_BGP`, used when a general FIB table omits its protocol.
+pub const DEFAULT_FIB_PROTOCOL: u8 = 186;
+
+fn default_fib_protocol() -> u8 {
+    DEFAULT_FIB_PROTOCOL
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes the field by reference"
+)]
+fn is_default_fib_protocol(protocol: &u8) -> bool {
+    *protocol == DEFAULT_FIB_PROTOCOL
+}
+
 /// Explicit opt-in for ordinary unicast kernel FIB export.
 ///
 /// ADR-0061 keeps the general FIB path separate from EVPN L3VNI and
@@ -4022,6 +4037,20 @@ pub struct FibTableConfig {
     /// Kernel route metric for daemon-owned rows. Linux treats zero as unset.
     #[schemars(range(min = 1))]
     pub metric: u32,
+    /// Kernel route protocol number written on daemon-owned rows and used to
+    /// recognize drift. Default 186 (`RTPROT_BGP`, or `proto bgp`).
+    /// 0 to 4 are kernel, boot, or static protocols; 197 is reserved for `SRv6`
+    /// edge. Both are rejected; 5 to 255 otherwise are accepted.
+    #[serde(
+        default = "default_fib_protocol",
+        skip_serializing_if = "is_default_fib_protocol"
+    )]
+    #[schemars(
+        range(min = 5, max = 255),
+        extend("default" = DEFAULT_FIB_PROTOCOL),
+        extend("not" = {"enum": [197]})
+    )]
+    pub protocol: u8,
     /// Address families eligible for install. Defaults to both IPv4
     /// and IPv6 unicast when the `[[fib_tables]]` block itself is
     /// present.

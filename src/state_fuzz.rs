@@ -50,6 +50,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 fn fixture_fib_table() -> FibTableConfig {
     FibTableConfig {
         name: "fixture".to_string(),
+        protocol: crate::config::DEFAULT_FIB_PROTOCOL,
         table_id: 1000,
         metric: 200,
         families: vec!["ipv4_unicast".to_string()],

@@ -582,7 +582,7 @@ fn kernel_route_drift_wakes(
     if event.table_id != RT_TABLE_MAIN {
         return false;
     }
-    let marker = event.protocol_is_bgp && event.route_type == KernelRouteType::BlackHole;
+    let marker = event.protocol == 186 && event.route_type == KernelRouteType::BlackHole;
     match event.kind {
         KernelRouteEventKind::Del => marker,
         KernelRouteEventKind::New => {
@@ -4148,7 +4148,7 @@ pub(super) mod tests {
             metric: 0,
             prefix,
             oif: None,
-            protocol_is_bgp,
+            protocol: if protocol_is_bgp { 186 } else { 4 },
             route_type,
         }
     }
