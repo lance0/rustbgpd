@@ -997,7 +997,15 @@ impl RtrClient {
                     error = %LoggableRtrError(&error),
                     "RTR v2 negotiation failed, falling back to v1 (no ASPA)"
                 );
+                let refusing_peer = self.last_peer;
                 self.run_v1_fallback_session().await;
+                // A different fallback server has not refused v2. Wait until
+                // its v1 session ends so it can deliver a table first.
+                if self.last_peer != refusing_peer
+                    && let Some(deadline) = &mut self.v2_reprobe_at
+                {
+                    *deadline = TokioInstant::now();
+                }
                 return Ok(());
             }
 
@@ -4817,13 +4825,27 @@ mod tests {
     /// reconnect to it continues at v2.
     #[tokio::test]
     async fn another_server_is_asked_at_v2_after_a_v1_fallback() {
+        upgrade_after_fallback(false).await;
+    }
+
+    #[tokio::test]
+    async fn fallback_server_is_asked_at_v2_on_the_next_attempt() {
+        upgrade_after_fallback(true).await;
+    }
+
+    async fn upgrade_after_fallback(switch_on_fallback: bool) {
         let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let new = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (a, b) = (old.local_addr().unwrap(), new.local_addr().unwrap());
         let (tx, mut updates) = updates(16);
-        let task = tokio::spawn(roaming_client(vec![a, a, b], tx).run());
+        let (fallback, listener) = if switch_on_fallback {
+            (b, &new)
+        } else {
+            (a, &old)
+        };
+        let task = tokio::spawn(roaming_client(vec![a, fallback, b], tx).run());
         refuse_v2(&old).await;
-        let mut v1 = accept_query(&old, 1, RtrPdu::ResetQuery).await;
+        let mut v1 = accept_query(listener, 1, RtrPdu::ResetQuery).await;
         write_pdus_version(&mut v1, &timed_table(100, &[1], 0, 7200), 1).await;
         updates.recv().await.unwrap();
         drop(v1);
