@@ -1149,6 +1149,8 @@ pub async fn events_watch(
         .await?
         .into_inner();
 
+    eprintln!("watching");
+
     // History is oldest first. Keep only the IDs printed from the bounded
     // ring: a shorter history window can omit earlier events already queued live.
     let mut backfilled = Vec::new();
