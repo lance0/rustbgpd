@@ -2810,9 +2810,11 @@ impl RibManager {
         // exact probe: withdrawals can retire rejection-overlay entries,
         // per-client-best can add OTC withdrawals, and prefix-limit recovery
         // changes blocking state below. Keep their eager snapshot.
-        let defer_grouped_refresh_prior = unicast_family
+        let defer_grouped_refresh_prior = (unicast_family
+            || (safi == Safi::MplsVpn && vpn_member_of.is_some()))
             && matches!(replay_kind, FamilyReplayKind::PeerRefresh { .. })
             && unicast.withdraw.is_empty()
+            && vpn_withdraw.is_empty()
             && member_of
                 .and_then(|gid| self.group_ribs.get(&gid))
                 .is_some_and(|group| !group.per_client_best);
@@ -2831,7 +2833,8 @@ impl RibManager {
                 crate::update::ExactExportKey::Unicast(route.prefix, route.path_id)
             }));
         }
-        if !matches!(replay_kind, FamilyReplayKind::SelectionRelease)
+        if !defer_grouped_refresh_prior
+            && !matches!(replay_kind, FamilyReplayKind::SelectionRelease)
             && let Some(gid) = vpn_member_of
             && let Some(group) = self.group_ribs.get(&gid)
         {

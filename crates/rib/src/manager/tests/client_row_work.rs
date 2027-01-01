@@ -203,6 +203,127 @@ fn routes_without_an_export_policy_build_no_policy_context() {
     }
 }
 
+#[test]
+fn grouped_vpn_refresh_withdraws_every_newly_refused_row() {
+    let (mut manager, mut receivers) = Fleet::clients(vpn_sendable()).start();
+    receive_vpn(&mut manager);
+    let routes = usize::from(ROUTES);
+    assert_eq!(
+        announced(&mut receivers),
+        vec![(0, routes); usize::from(CLIENTS)]
+    );
+    let peer = client(0);
+    let encoder = super::exportability::MockExactExportEncoder::accepting(1);
+    manager.peer_export_encoders.insert(peer, encoder.clone());
+    let refused = [1, 3].map(|n| make_vpn_rib_route(source(), n, 100, 100).key());
+    for (generation, reject, expected) in [(1, false, 0), (2, true, 2), (3, false, 0)] {
+        encoder.set_profile(
+            generation,
+            refused
+                .iter()
+                .filter(|_| reject)
+                .cloned()
+                .map(ExactExportKey::Vpn),
+        );
+        let prior = units("retired_group_prior_keys", || {
+            manager.send_route_refresh_response(peer, Afi::Ipv4, Safi::MplsVpn);
+        });
+        let update = receivers[0].try_recv().map(delivered).unwrap();
+        assert_eq!(update.vpn_announce.len(), routes - 2 * usize::from(reject));
+        assert_eq!(
+            update.vpn_withdraw,
+            if reject { refused.to_vec() } else { vec![] }
+        );
+        assert_eq!(prior, expected);
+    }
+}
+
+#[test]
+fn grouped_vpn_refresh_only_collects_the_prior_on_probe_failure() {
+    let (mut manager, mut receivers) = Fleet::clients(vpn_sendable()).start();
+    receive_vpn(&mut manager);
+    let routes = usize::from(ROUTES);
+    assert_eq!(
+        announced(&mut receivers),
+        vec![(0, routes); usize::from(CLIENTS)]
+    );
+    let peer = client(0);
+    let encoder = super::exportability::MockExactExportEncoder::accepting(1);
+    manager.peer_export_encoders.insert(peer, encoder.clone());
+    let refused = make_vpn_rib_route(source(), 3, 100, 100).key();
+    for (generation, reject, expected) in [(1, false, 0), (2, true, 1), (3, false, 0)] {
+        encoder.set_profile(
+            generation,
+            reject.then(|| ExactExportKey::Vpn(refused.clone())),
+        );
+        let prior = units("retired_group_prior_keys", || {
+            manager.send_route_refresh_response(peer, Afi::Ipv4, Safi::MplsVpn);
+        });
+        let update = receivers[0].try_recv().map(delivered).unwrap();
+        assert_eq!(update.vpn_announce.len(), routes - usize::from(reject));
+        assert_eq!(
+            update.vpn_withdraw,
+            if reject {
+                vec![refused.clone()]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(prior, expected);
+    }
+}
+
+#[test]
+fn vpn_regroup_reuses_only_a_fresh_projection_and_skips_redundant_prior() {
+    for count in [8_u8, 32] {
+        for inherited in [false, true] {
+            let (mut manager, mut receivers) = Fleet::clients(vpn_sendable()).start();
+            let peer = client(0);
+            manager.handle_update(RibUpdate::VpnRoutesReceived {
+                peer: peer_v4(source()),
+                session_id: 0,
+                announced: (0..count)
+                    .map(|n| make_vpn_rib_route(source(), n, 100, 100))
+                    .collect(),
+                withdrawn: vec![],
+            });
+            while manager.process_next_route_chunk() {}
+            let initial = receivers[0].try_recv().map(delivered).unwrap();
+            let sent: HashSet<_> = initial.vpn_announce.iter().map(VpnRibRoute::key).collect();
+            assert_eq!(sent.len(), usize::from(count));
+            if inherited {
+                assert!(manager.capture_group_admitted_keys(peer));
+            }
+            let mut checked = 0;
+            let copied = units("vpn_baseline_prior", || {
+                checked = units("vpn_baseline_retain", || {
+                    let (reply, _done) = oneshot::channel();
+                    manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                        peer,
+                        expected_registration: None,
+                        export_policy: Some(PolicyChain::new(vec![Policy {
+                            entries: vec![],
+                            default_action: PolicyAction::Deny,
+                        }])),
+                        reply,
+                    });
+                    manager.resync_dirty_peers(true);
+                });
+            });
+            let update = receivers[0].try_recv().map(delivered).unwrap();
+            assert!(update.vpn_announce.is_empty());
+            assert_eq!(
+                update.vpn_withdraw.iter().cloned().collect::<HashSet<_>>(),
+                sent
+            );
+            assert_eq!(
+                (checked, copied),
+                (if inherited { sent.len() } else { 0 }, 0)
+            );
+        }
+    }
+}
+
 /// A replaced VPN route is announced over the one a client holds. What the
 /// client held matters only where its session cannot encode the new route
 /// and it is owed a withdrawal; no other client collects those keys.

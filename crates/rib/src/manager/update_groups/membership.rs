@@ -306,9 +306,10 @@ impl RibManager {
             }
             None
         };
+        let mut captured = false;
         if previous.is_some() && (prev_gid.is_some() || new_gid.is_some()) {
             let private_receipt = self.private_join_receipt(peer);
-            self.capture_group_admitted_keys(peer);
+            captured = self.capture_group_admitted_keys(peer);
             if prev_gid.is_none() {
                 self.seed_dirty_private_join_proof(peer);
             }
@@ -493,13 +494,30 @@ impl RibManager {
                     self.replacement_checkpoint(false);
                     base.unicast.contains_key(key)
                 });
-                base.vpn.retain(|nlri_key, _| {
-                    self.replacement_checkpoint(false);
-                    admitted.contains(&ExactExportKey::Vpn(VpnRibRouteKey {
-                        nlri_key: *nlri_key,
-                        path_id: 0,
-                    }))
-                });
+                // A fresh capture from this group used the same path-zero,
+                // source, RT and rejection filters as the VPN snapshot above.
+                // Capture from a pending baseline or private table did not.
+                let same_vpn_view = captured
+                    && baseline_actual
+                    && !base.vpn.is_empty()
+                    && !self.pending_regroup_baseline.contains_key(&peer)
+                    && !self.retain_initial_group_admitted(peer)
+                    && prev_gid
+                        .and_then(|gid| self.group_ribs.get(&gid))
+                        .is_some_and(|group| {
+                            group.stages_vpn() && !group.dirty_members.contains(&peer)
+                        });
+                if !same_vpn_view {
+                    base.vpn.retain(|nlri_key, _| {
+                        #[cfg(test)]
+                        crate::manager::slice_timing::record_work("vpn_baseline_retain", 1);
+                        self.replacement_checkpoint(false);
+                        admitted.contains(&ExactExportKey::Vpn(VpnRibRouteKey {
+                            nlri_key: *nlri_key,
+                            path_id: 0,
+                        }))
+                    });
+                }
             }
             if let Some(base) = &baseline {
                 self.replacement_capacity(

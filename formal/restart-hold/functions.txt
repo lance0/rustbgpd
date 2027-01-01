@@ -1,4 +1,4 @@
-reviewed: 70987a70804485c4
+reviewed: 6f3fa9f6c3bafc24
 crates/api/src/health_probe.rs DaemonGate::begin_prepare_restart 883be767128a92d1
 crates/api/src/health_probe.rs DaemonGate::prepare_restart da6d785540d8360d
 src/main.rs take_shutdown_preparation 40a8cbc3ba6e784c
@@ -28,4 +28,4 @@ crates/rib/src/manager/outbound_owing.rs RibManager::owes_sendable_rows 0681458a
 crates/rib/src/manager/update_groups.rs RibManager::set_selection_partial_caught_up 983c3178dabfafa8
 crates/rib/src/manager/update_groups.rs RibManager::selection_partial_caught_up 7a23a80416f9adb7
 crates/rib/src/manager/update_groups.rs RibManager::mark_outbound_dirty_inner 06300386a373b350
-crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbound_update_with_group_prior_and_otc_scope 8c5425dc9f1137db
+crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbound_update_with_group_prior_and_otc_scope 738a4cb383579450

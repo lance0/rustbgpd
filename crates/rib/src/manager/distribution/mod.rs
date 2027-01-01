@@ -7801,7 +7801,9 @@ impl RibManager {
                     .iter()
                     .inspect(|_| self.replacement_checkpoint(false))
                     .any(Result::is_err);
-                capture_refresh_prior |= defer_grouped_refresh_prior && has_probe_failure;
+                let vpn_refresh = defer_grouped_refresh_prior && !vpn_announce.is_empty();
+                capture_refresh_prior |=
+                    defer_grouped_refresh_prior && !vpn_refresh && has_probe_failure;
                 let mut previously_advertised = group_prior;
                 if self.group_recovery_fallback(peer).is_some() {
                     previously_advertised.extend(
@@ -7816,7 +7818,18 @@ impl RibManager {
                     );
                 }
                 if has_probe_failure {
-                    if defer_grouped_refresh_prior
+                    if vpn_refresh {
+                        // This single-family replay already excluded self and
+                        // applied the member's RT filter. Only a newly refused
+                        // row can need a withdrawal of its previous advertisement.
+                        let rejected = self.peer_unexportable.get(&peer);
+                        for (key, result) in candidate_keys.iter().zip(&probe_results) {
+                            self.replacement_checkpoint(false);
+                            if result.is_err() && !rejected.is_some_and(|keys| keys.contains(key)) {
+                                previously_advertised.insert(key.clone());
+                            }
+                        }
+                    } else if defer_grouped_refresh_prior
                         && let Some(routes) = self.grouped_advertised_routes_iter(peer)
                     {
                         previously_advertised.extend(
@@ -9583,6 +9596,8 @@ impl RibManager {
                 .successful_enqueues
                 .saturating_add(1);
         }
+        #[cfg(test)]
+        super::slice_timing::record_work("retired_group_prior_keys", group_prior.len());
         #[cfg(test)]
         if let Some(observer) = &retirement_observer {
             observer("group_prior_retirement_before");
@@ -18811,8 +18826,10 @@ impl RibManager {
                             // prior, and a refused proof leaves a fallback in its
                             // place. Copy the proof only when a refusal could not
                             // be recorded as that fallback.
+                            let durable = (is_dirty || is_force)
+                                && self.group_recovery_fallback_durable(peer);
                             if is_dirty || is_force {
-                                if !self.group_recovery_fallback_durable(peer)
+                                if !durable
                                     && let Some(admitted) = self.pending_group_admitted.get(&peer)
                                 {
                                     self.replacement_checkpoint(true);
@@ -18878,14 +18895,20 @@ impl RibManager {
                                 prior.extend(base.unicast.keys().map(|(prefix, path_id)| {
                                     crate::update::ExactExportKey::Unicast(*prefix, *path_id)
                                 }));
-                                prior.extend(base.vpn.keys().map(|key| {
-                                    crate::update::ExactExportKey::Vpn(
-                                        crate::route::VpnRibRouteKey {
-                                            nlri_key: *key,
-                                            path_id: 0,
-                                        },
-                                    )
-                                }));
+                                // Only the exact-export gates read VPN prior keys.
+                                // They use the proof first, then its refusal fallback.
+                                if !durable || !self.pending_group_admitted.contains_key(&peer) {
+                                    prior.extend(base.vpn.keys().map(|key| {
+                                        #[cfg(test)]
+                                        super::slice_timing::record_work("vpn_baseline_prior", 1);
+                                        crate::update::ExactExportKey::Vpn(
+                                            crate::route::VpnRibRouteKey {
+                                                nlri_key: *key,
+                                                path_id: 0,
+                                            },
+                                        )
+                                    }));
+                                }
                             }
                             prior
                         } else {

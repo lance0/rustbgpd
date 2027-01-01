@@ -1476,6 +1476,9 @@ the deferrals below applies (`handle_route_refresh_request` in
   route, so the receiver's Adj-RIB-Out stays what the receiver holds
   (`refresh_before_a_dataset_evaluation_leaves_every_record_true` in
   [`tests/refresh.rs`](../../crates/rib/src/manager/tests/refresh.rs)).
+- A plain grouped VPN refresh with no withdrawals need not copy the
+  client's previous routes. If a route no longer fits, the RIB withdraws
+  it only if the client could still hold it.
 - Queued IPv4 or IPv6 unicast requests from members of one plain group,
   next to each other in the primary queue, share one replay: up to 64
   answers from one payload (`take_refresh_cohort`). A per-client-best

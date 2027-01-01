@@ -3311,7 +3311,7 @@ on cache updates. See [known issues](known-issues.md#limitations-by-design-not-b
 | `scan_repair_limit` | More rows changed behind the job's scan than its repair log holds (4,096) |
 | `cohort_lag` | A joiner fell 64 pages behind the Loc-RIB scan it shares with the other joiners of its group, and left that scan. Its writer stayed full while theirs drained, or many clients joined together while many routes changed |
 | `change_outside_scan` | A change reached the member outside its scan's repair scope |
-| `missing_proof` | The member's admitted-key proof was missing |
+| `missing_proof` | The member's admitted-key proof was missing. For grouped VPN, recovery must then consider possible withdrawals from the old table and missed changes. |
 | `peer_limit`, `daemon_limit`, `allocation_failure` | The member's admitted-key proof did not fit, as for `bgp_update_group_recovery_fallback_total`. A joiner whose replay reservation is refused as it starts reports the cap it hit |
 | `writer_unavailable` | The member's writer was full, closed or not registered |
 | `commit_refused` | A fail-closed commit gate refused the page; `bgp_outbound_commit_refusals_total` has the reason. For `initial_replay`, a page can also stop at a route that the client may have in an older form, because its address family waits again after a planned restart. A resync then sends the route; that counter does not count this stop |

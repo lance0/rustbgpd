@@ -398,9 +398,8 @@ impl RibManager {
     /// The Φ dimension (design §2.4): announce = table entries passing
     /// `pass_m`, and retention is Φ-aware (a staged key failing Φ is
     /// NOT retained). A membership delta missed while dirty is healed
-    /// through `extras`: the Φ-write seam records the keys leaving Φ as
-    /// candidate withdrawals, intersected with actually admitted keys. A
-    /// blanket failing-Φ withdrawal would include never-advertised keys.
+    /// from the admitted keys, or from `extras` when proof is missing.
+    /// A blanket failing-Φ withdrawal would include never-advertised keys.
     #[expect(
         clippy::too_many_arguments,
         reason = "the resync assembly takes the member's full pending-withdraw context"
@@ -455,6 +454,21 @@ impl RibManager {
                     route.peer != member && rt_passes(filter, group.vpn_rt_ecs(route))
                 })
         };
+        if let Some(admitted) = admitted {
+            // The proof already includes every possible loss. Baseline,
+            // tombstones and extras cannot add an admitted path-zero key.
+            checkpoint(true);
+            for key in admitted.iter_with_checkpoint(&mut *checkpoint) {
+                if let ExactExportKey::Vpn(key) = key
+                    && key.path_id == 0
+                    && !member_retains(&key.nlri_key)
+                {
+                    vpn_withdraw.push(key);
+                }
+            }
+            checkpoint(true);
+            return;
+        }
         let mut keys: FastSet<VpnRouteKey> = FastSet::default();
         if let Some(base) = baseline {
             checkpoint(true);
@@ -479,33 +493,6 @@ impl RibManager {
                 !member_retains(key)
             }));
             checkpoint(true);
-        }
-        if let Some(admitted) = admitted {
-            checkpoint(true);
-            {
-                let checkpoint = std::cell::RefCell::new(&mut *checkpoint);
-                keys.extend(
-                    admitted
-                        .iter_with_checkpoint(|force| checkpoint.borrow_mut()(force))
-                        .filter_map(|key| {
-                            checkpoint.borrow_mut()(false);
-                            match key {
-                                ExactExportKey::Vpn(key) if !member_retains(&key.nlri_key) => {
-                                    Some(key.nlri_key)
-                                }
-                                _ => None,
-                            }
-                        }),
-                );
-            }
-            checkpoint(true);
-            keys.retain(|nlri_key| {
-                checkpoint(false);
-                admitted.contains(&ExactExportKey::Vpn(VpnRibRouteKey {
-                    nlri_key: *nlri_key,
-                    path_id: 0,
-                }))
-            });
         }
         checkpoint(true);
         vpn_withdraw.extend(keys.into_iter().inspect(|_| checkpoint(false)).map(|key| {
