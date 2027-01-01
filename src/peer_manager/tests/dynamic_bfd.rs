@@ -844,3 +844,94 @@ async fn a_failed_add_over_a_live_member_leaves_no_bfd_session() {
     assert_eq!(lab.member(MEMBER).unwrap().detect_mult, 3);
     assert!(!lab.mgr.bfd_withholding(&MEMBER));
 }
+
+/// One reload drops a range and its profile from the file. A member that stays
+/// connected must not block the reloads that follow, and keeps its timers
+/// until it ends, also if the profile comes back with others.
+#[tokio::test]
+async fn bfd_catalog_dropped_range_and_profile_do_not_block_later_reloads() {
+    let mut lab = lab(range_bfd_config());
+    lab.accept(MEMBER).await;
+    let before = lab.member(MEMBER).unwrap().clone();
+    let mut file = lab.mgr.current_config.clone();
+    file.dynamic_neighbors.clear();
+    let fast = file.bfd_profiles.remove(0);
+    let mut edited = file.clone();
+    edited.peer_groups.insert(
+        "unrelated".into(),
+        crate::config::PeerGroupConfig::default(),
+    );
+    let mut back = edited.clone();
+    back.bfd_profiles.push(crate::config::BfdProfileConfig {
+        multiplier: fast.multiplier + 1,
+        ..fast
+    });
+
+    for (step, next) in [&file, &edited, &file, &back].into_iter().enumerate() {
+        let preview = lab.mgr.prepare_runtime_diff(next.clone())().unwrap();
+        assert!(
+            !preview.human_text.contains("rejected"),
+            "{}",
+            preview.human_text
+        );
+        let mut candidate = next.clone();
+        let (_, held) =
+            crate::config::BfdProfileDiff::project(&lab.mgr.current_config, &mut candidate);
+        assert_eq!(held.contains_key("fast"), step == 0, "{held:?}");
+        let outcome = lab.generation(candidate.clone()).await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(lab.mgr.current_config, candidate);
+        assert_eq!(lab.member(MEMBER), Some(&before));
+    }
+    lab.idle(MEMBER, ENDED).await;
+    assert!(lab.member(MEMBER).is_none());
+}
+
+#[tokio::test]
+async fn bfd_catalog_in_use_rejects_even_with_detach() {
+    let mut lab = lab(range_bfd_config());
+    let running = lab.mgr.current_config.clone();
+    let mut candidate = running.clone();
+    candidate.dynamic_neighbors[0].bfd = None;
+    candidate.bfd_profiles.remove(0);
+    let outcome = lab.generation(candidate).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::RejectedNoEffect(ref error)
+        if error.contains("fast") && error.contains("127.0.0.0/8")),
+        "{outcome:?}"
+    );
+    assert_eq!(lab.mgr.current_config, running);
+    assert!(lab.applied.try_recv().is_err());
+}
+
+/// Plan and stage agree with the reload, also when the plan compares the
+/// config with its RFC 8212 settings written out.
+#[tokio::test]
+async fn bfd_catalog_left_over_member_does_not_block_a_transaction() {
+    use rustbgpd_api::peer_types::RuntimeConfigTransactionStatus as Status;
+
+    let mut lab = lab(range_bfd_config());
+    lab.accept(MEMBER).await;
+    let mut removed = lab.mgr.current_config.clone();
+    removed.dynamic_neighbors.clear();
+    assert!(matches!(
+        lab.generation(removed.clone()).await,
+        ReloadGenerationOutcome::Applied(_)
+    ));
+    let mut edited = removed.clone();
+    edited.bfd_profiles[0].multiplier += 1;
+    removed.bfd_profiles.remove(0);
+    for mut candidate in [edited, removed] {
+        let plan = lab
+            .mgr
+            .plan_preloaded_config_transaction(&mut candidate, None, false)
+            .await
+            .unwrap();
+        assert!(plan.diff.has_informational_changes);
+        assert_eq!(plan.status, Status::Committable, "{}", plan.human_text);
+        assert_eq!(lab.mgr.check_bfd_profiles(&candidate), Ok(()));
+    }
+}

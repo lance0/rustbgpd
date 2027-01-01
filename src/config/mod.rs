@@ -2777,6 +2777,7 @@ pub(crate) const TRANSACTION_DYNAMIC_SECTION: &str = "[[dynamic_neighbors]]";
 pub(crate) const TRANSACTION_NEIGHBOR_ADD_SECTION: &str = "[[neighbors]] add";
 pub(crate) const TRANSACTION_NEIGHBOR_DELETE_SECTION: &str = "[[neighbors]] delete";
 pub(crate) const TRANSACTION_NEIGHBOR_MODIFY_SECTION: &str = "[[neighbors]] modify";
+pub(crate) const TRANSACTION_BFD_PROFILES_SECTION: &str = "[[bfd_profiles]]";
 pub(crate) const TRANSACTION_PEER_GROUP_CATALOG_SECTION: &str = "[peer_groups] catalog";
 pub(crate) const TRANSACTION_POLICY_DEFINITIONS_SECTION: &str = "[policy] definitions";
 pub(crate) const TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION: &str = "[policy] neighbor_sets";
@@ -3841,9 +3842,18 @@ pub struct ConfigDiff {
     /// `[global.unnumbered]` changed: the RA discovery actor takes it only
     /// when it starts, so it stays restart-required.
     pub unnumbered_changed: bool,
-    /// BFD profile definitions changed. Profiles remain startup-owned even
-    /// when no running member currently references the changed profile.
+    /// Profile edits that the reload applies, independent of declaration
+    /// order. An edit to a profile in use waits, so the reverse diff of two
+    /// files can differ.
     pub bfd_changed: bool,
+    #[serde(skip)]
+    pub(crate) bfd_profiles: BfdProfileDiff,
+    #[serde(skip)]
+    pub(crate) bfd_pending: BfdProfileUsers,
+    /// Held for this reload only: it takes their last user away, so the next
+    /// one applies the edit.
+    #[serde(skip)]
+    pub(crate) bfd_reload_again: BfdProfileUsers,
     /// Member attachments need the SIGHUP BFD coordinator; v1 transactions
     /// cannot atomically settle the BFD actor with their peer mutations.
     #[serde(skip)]
@@ -4341,6 +4351,7 @@ impl ConfigDiff {
             || self.honor_blackhole_changed
             || self.live_tcp_ao_rotation()
             || self.dynamic_neighbors_reload_applied_changed
+            || self.bfd_changed
             || self.dynamic_range_bfd_changed
             || self.dynamic_neighbor_limit_changed
             || self.gnmi_dialout_changed
@@ -4396,7 +4407,7 @@ impl ConfigDiff {
             || (self.dynamic_neighbor_tcp_ao_changed && !self.live_tcp_ao_rotation())
             || self.tcp_mss_changed
             || self.unnumbered_changed
-            || self.bfd_changed
+            || !self.bfd_pending.is_empty()
             || self.fib_tables_requires_restart
             || self.managed_netdevs_changed
             || self.security_grpc_changed
@@ -5442,7 +5453,7 @@ impl SighupReloadFamilies {
             || diff.interface_only_neighbors_changed;
         Self {
             generation,
-            bfd_members: diff.bfd_members_reload_applied_changed,
+            bfd_members: diff.bfd_changed || diff.bfd_members_reload_applied_changed,
             datasets: diff.policy.dataset_contents_changed(),
             dataset_bindings: diff.policy.datasets_changed,
             dynamic_ranges: diff.dynamic_neighbors_reload_applied_changed,
@@ -5479,6 +5490,26 @@ pub enum SighupReloadRoute {
 }
 
 impl SighupReloadRoute {
+    /// Say which profile edits a refused reload should apply on their own.
+    /// They come first: the other families may refer to a new profile.
+    #[must_use]
+    pub(crate) fn naming_bfd_profiles(mut self, profiles: &BfdProfileDiff) -> Self {
+        if let Self::Rejected { reasons } = &mut self
+            && !profiles.is_empty()
+        {
+            let names: Vec<_> = (profiles.added.iter())
+                .chain(&profiles.changed)
+                .chain(&profiles.removed)
+                .map(|name| format!("{name:?}"))
+                .collect();
+            reasons.push(format!(
+                "[[bfd_profiles]] {} (reload this edit first)",
+                names.join(", ")
+            ));
+        }
+        self
+    }
+
     /// One-line operator explanation, shared by `--diff`, the runtime
     /// config-diff API, and the reload log.
     #[must_use]
@@ -5905,7 +5936,6 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
     if diff.policy.datasets_changed {
         push_transaction_external_policy_inputs_reason(&mut class);
     }
-    fence_external_policy_inputs(&mut class, &diff.policy);
     if diff.honor_graceful_shutdown_changed {
         class
             .unsupported_sections
@@ -6066,11 +6096,23 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             .unsupported_sections
             .push("[[dynamic_neighbors]] bfd (apply via SIGHUP reload)".to_string());
     }
-    if diff.bfd_changed {
-        class
-            .restart_required_sections
-            .push("[[bfd_profiles]]".to_string());
+    // `bfd_profile_plan_note` says who uses a profile and what to do instead.
+    let profiles = TRANSACTION_BFD_PROFILES_SECTION.to_string();
+    if !diff.bfd_pending.is_empty() {
+        class.restart_required_sections.push(profiles);
+    } else if !diff.bfd_reload_again.is_empty() {
+        class.unsupported_sections.push(profiles);
+    } else if diff.bfd_changed {
+        if class.supported_sections.is_empty()
+            && !diff.bfd_members_changed
+            && !diff.dynamic_range_bfd_member_changed
+        {
+            class.supported_sections.push(profiles);
+        } else {
+            class.unsupported_sections.push(profiles);
+        }
     }
+    fence_external_policy_inputs(&mut class, &diff.policy);
     class
 }
 
@@ -6150,6 +6192,30 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
     } else {
         "Apply them one after the other, or edit the daemon's config file and run `rbgp reload`.\n"
     });
+    note
+}
+
+/// Why a transaction cannot take an edit to `[[bfd_profiles]]`.
+pub(crate) fn bfd_profile_plan_note(diff: &ConfigDiff, unsupported: &[String]) -> String {
+    use std::fmt::Write as _;
+    let mut note = String::new();
+    if !diff.bfd_pending.is_empty() {
+        note.push_str(&bfd_profile_message(&diff.bfd_pending));
+        note.push('\n');
+    }
+    if (unsupported.iter()).any(|section| section == TRANSACTION_BFD_PROFILES_SECTION) {
+        if !diff.bfd_reload_again.is_empty() {
+            let _ = writeln!(
+                note,
+                "BFD profiles in use: {}.",
+                bfd_profile_list(&diff.bfd_reload_again)
+            );
+        }
+        note.push_str(
+            "Apply [[bfd_profiles]] alone in a transaction, or use SIGHUP for profile and \
+             member edits.\n",
+        );
+    }
     note
 }
 
@@ -6500,6 +6566,7 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "dynamic_neighbor_tcp_ao_changed": rotation && diff.dynamic_neighbor_tcp_ao_changed,
             "dynamic_neighbors_changed": diff.dynamic_neighbors_reload_applied_changed,
             "dynamic_neighbors_bfd_changed": diff.dynamic_range_bfd_changed,
+            "bfd_profiles": &diff.bfd_profiles,
             "dynamic_neighbor_limit_changed": diff.dynamic_neighbor_limit_changed,
             "gnmi_dialout_changed": diff.gnmi_dialout_changed,
             "policy_explain_changed": diff.policy_explain_changed,
@@ -6553,7 +6620,7 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "dynamic_neighbor_tcp_ao_changed": !rotation && diff.dynamic_neighbor_tcp_ao_changed,
             "tcp_mss_changed": diff.tcp_mss_changed,
             "unnumbered_changed": diff.unnumbered_changed,
-            "bfd_changed": diff.bfd_changed,
+            "bfd_changed": !diff.bfd_pending.is_empty(),
         },
         "sighup_reload": serde_json::to_value(&diff.sighup_route)
             .unwrap_or(serde_json::Value::Null),
@@ -6568,6 +6635,12 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
 }
 
 fn add_restart_details(document: &mut serde_json::Value, diff: &ConfigDiff) {
+    if !diff.bfd_pending.is_empty() {
+        document["restart_required"]["bfd_profiles"] = serde_json::json!(&diff.bfd_pending);
+    }
+    if !diff.bfd_reload_again.is_empty() {
+        document["reload_again"]["bfd_profiles"] = serde_json::json!(&diff.bfd_reload_again);
+    }
     if diff.neighbor_tcp_ao_pinned {
         document["restart_required"]["neighbor_tcp_ao_held"] =
             serde_json::json!(&diff.neighbor_tcp_ao_held);
@@ -6817,6 +6890,15 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
                 style.change_marker
             );
         }
+        for (marker, names) in [
+            (&style.add_marker, &diff.bfd_profiles.added),
+            (&style.change_marker, &diff.bfd_profiles.changed),
+            (&style.remove_marker, &diff.bfd_profiles.removed),
+        ] {
+            for name in names {
+                let _ = writeln!(out, "  {marker} [[bfd_profiles]] {name:?}");
+            }
+        }
         if diff.dynamic_range_bfd_changed {
             let _ = writeln!(
                 out,
@@ -6932,7 +7014,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
     if diff.unnumbered_changed {
         restart_sections.push("[global.unnumbered]");
     }
-    if diff.bfd_changed {
+    if !diff.bfd_pending.is_empty() {
         restart_sections.push("[[bfd_profiles]]");
     }
     if !restart_sections.is_empty() {
@@ -6942,6 +7024,9 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         }
         for section in &restart_sections {
             let _ = writeln!(out, "  {} {section} changed", style.restart_marker);
+            if *section == TRANSACTION_BFD_PROFILES_SECTION {
+                let _ = writeln!(out, "      {}", bfd_profile_message(&diff.bfd_pending));
+            }
             if *section == "[[neighbors]].tcp_ao" && diff.neighbor_tcp_ao_pinned {
                 let _ = writeln!(
                     out,
@@ -6974,6 +7059,14 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
             }
         }
         out.push('\n');
+    }
+
+    if !diff.bfd_reload_again.is_empty() && !diff.reload_refused() {
+        let _ = writeln!(
+            out,
+            "{}\n",
+            bfd_reload_again_message(&diff.bfd_reload_again)
+        );
     }
 
     let tuple_spelled_out = diff.config_epoch.is_some() || diff.ebgp_requires_policy.is_some();
@@ -7174,7 +7267,8 @@ pub fn diff_config_running(
     }
     let dynamic_neighbors_reload_applied_changed =
         dynamic_ranges_changed_apart_from_bfd(old, &dynamic_reload_new);
-    let bfd_changed = !bfd_profiles_equal(&old.bfd_profiles, &new.bfd_profiles);
+    let (bfd_profiles, bfd_held) = BfdProfileDiff::project(old, &mut reload_new);
+    let bfd_changed = !bfd_profiles.is_empty();
     let bfd_members_changed = bfd_member_attachments_changed(old, new);
     let neighbor_tcp_ao_held = if tcp_ao_live_rotation {
         Vec::new()
@@ -7189,8 +7283,6 @@ pub fn diff_config_running(
     } else {
         pin_dynamic_tcp_ao_startup_only(&mut reload_new, old).err()
     };
-    // Profiles stay startup-owned; member attachments remain reload-applied.
-    pin_bfd_startup_only_runtime(&mut reload_new, old);
     let managed_svd_binding_changes = managed_svd_binding_changes(old, new);
     let mut evpn_runtime_change_class = if managed_svd_binding_changes.is_empty() {
         // With the pinned ASN, from which a reload derives route targets.
@@ -7207,6 +7299,8 @@ pub fn diff_config_running(
         copy_evpn_runtime_fields(&mut reload_new, old);
     }
     pin_managed_netdevs(&mut reload_new, old);
+    // After the pins above, which can keep a neighbor or a range.
+    let (bfd_pending, bfd_reload_again) = split_held_bfd_profiles(bfd_held, &reload_new);
     // Callers load `new` with full validation and no pin above changes a
     // credential field of a neighbor, so the credential files are not read
     // again: the peer manager compares on its own task, which must not wait
@@ -7394,6 +7488,9 @@ pub fn diff_config_running(
         interface_only_counts: interface_only_counts(old, &reload_new),
         unnumbered_changed: unnumbered_settings_changed(old, new),
         bfd_changed,
+        bfd_profiles,
+        bfd_pending,
+        bfd_reload_again,
         bfd_members_changed,
         bfd_members_reload_applied_changed: if tcp_mss_changed
             || (!tcp_ao_live_rotation
@@ -7424,7 +7521,8 @@ pub fn diff_config_running(
             classify_sighup_reload(SighupReloadFamilies::from_diff(&diff)),
             old,
             &reload_new,
-        ),
+        )
+        .naming_bfd_profiles(&diff.bfd_profiles),
     };
     if matches!(diff.sighup_route, SighupReloadRoute::Sequential { .. }) {
         for change in &mut diff.neighbors.changed {
@@ -7634,19 +7732,21 @@ fn evpn_runtime_candidate_from_config(
 
 /// Effective BFD config for a neighbor: its own `bfd`, else its peer-group's.
 fn neighbor_effective_bfd<'a>(neighbor: &'a Neighbor, config: &'a Config) -> Option<&'a BfdConfig> {
-    let resolved = if neighbor.bfd.is_some() {
-        neighbor.bfd.as_ref()
-    } else {
+    let resolved = member_bfd(config, neighbor);
+    // A disabled block (`enabled = false`) runs no session, so it is not part of
+    // the effective set — this is how a neighbor overrides an inherited
+    // peer-group block to turn BFD off.
+    resolved.filter(|bfd| bfd.enabled)
+}
+
+fn member_bfd<'a>(config: &'a Config, neighbor: &'a Neighbor) -> Option<&'a BfdConfig> {
+    neighbor.bfd.as_ref().or_else(|| {
         config
             .peer_groups
             .get(neighbor.peer_group.as_deref()?)?
             .bfd
             .as_ref()
-    };
-    // A disabled block (`enabled = false`) runs no session, so it is not part of
-    // the effective set — this is how a neighbor overrides an inherited
-    // peer-group block to turn BFD off.
-    resolved.filter(|bfd| bfd.enabled)
+    })
 }
 
 /// Compare attachment intent across addressed and interface-only neighbors,
@@ -7666,13 +7766,7 @@ pub(crate) fn bfd_member_attachments_changed(old: &Config, new: &Config) -> bool
             .neighbors
             .all()
             .filter_map(|neighbor| {
-                let bfd = neighbor.bfd.as_ref().or_else(|| {
-                    config
-                        .peer_groups
-                        .get(neighbor.peer_group.as_deref()?)?
-                        .bfd
-                        .as_ref()
-                })?;
+                let bfd = member_bfd(config, neighbor)?;
                 Some((
                     (neighbor.address.clone(), neighbor.interface.clone()),
                     (neighbor.bfd.clone(), bfd.clone()),
@@ -7972,26 +8066,145 @@ pub(crate) fn fib_table_handoff_error(new: &Config, running: &Config) -> Option<
     })
 }
 
-/// Profiles are named definitions; their declaration order has no runtime effect.
-fn bfd_profiles_equal(old: &[BfdProfileConfig], new: &[BfdProfileConfig]) -> bool {
-    fn by_name(profiles: &[BfdProfileConfig]) -> BTreeMap<&str, &BfdProfileConfig> {
-        profiles
-            .iter()
-            .map(|profile| (profile.name.as_str(), profile))
-            .collect()
-    }
-    by_name(old) == by_name(new)
+#[derive(Debug, Default, serde::Serialize)]
+pub(crate) struct BfdProfileDiff {
+    added: Vec<String>,
+    changed: Vec<String>,
+    removed: Vec<String>,
 }
 
-/// Pin startup-owned profile definitions while preserving reloadable member
-/// attachments. The resulting candidate must be validated before mutation:
-/// a reference to a newly added profile cannot resolve until restart.
-pub(crate) fn pin_bfd_startup_only_runtime(new_config: &mut Config, current: &Config) -> bool {
-    if bfd_profiles_equal(&new_config.bfd_profiles, &current.bfd_profiles) {
-        return false;
+pub(crate) type BfdProfileUsers = BTreeMap<String, Vec<String>>;
+
+/// What `pending_restart_required_fields` of a reload's record lists for a
+/// profile edit that only needs the next reload.
+pub(crate) const BFD_PROFILES_RELOAD_AGAIN: &str = "[[bfd_profiles]] (reload again, no restart)";
+
+fn bfd_profile_list(users: &BfdProfileUsers) -> String {
+    let profiles: Vec<_> = (users.iter())
+        .map(|(name, peers)| format!("{name:?} used by {}", peers.join(", ")))
+        .collect();
+    profiles.join("; ")
+}
+
+pub(crate) fn bfd_profile_message(users: &BfdProfileUsers) -> String {
+    format!(
+        "BFD profiles requiring a restart: {}",
+        bfd_profile_list(users)
+    )
+}
+
+pub(crate) fn bfd_reload_again_message(users: &BfdProfileUsers) -> String {
+    format!(
+        "BFD profiles in use until this reload: {}. Reload again to apply their edits; no \
+         restart is needed",
+        bfd_profile_list(users)
+    )
+}
+
+/// The configured users of each profile that `named` selects.
+fn bfd_profile_users(config: &Config, named: impl Fn(&str) -> bool) -> BfdProfileUsers {
+    let mut users = BfdProfileUsers::new();
+    let mut add = |bfd: Option<&BfdConfig>, user: &dyn Fn() -> String| {
+        if let Some(bfd) = bfd.filter(|bfd| named(&bfd.profile)) {
+            users.entry(bfd.profile.clone()).or_default().push(user());
+        }
+    };
+    for neighbor in config.neighbors.all() {
+        add(member_bfd(config, neighbor), &|| {
+            format!("neighbor {}", neighbor.label())
+        });
     }
-    new_config.bfd_profiles.clone_from(&current.bfd_profiles);
-    true
+    for (name, group) in &config.peer_groups {
+        add(group.bfd.as_ref(), &|| format!("peer group {name:?}"));
+    }
+    for range in &config.dynamic_neighbors {
+        add(range.bfd.as_ref(), &|| format!("range {}", range.prefix));
+    }
+    for peers in users.values_mut() {
+        peers.sort_unstable();
+    }
+    users
+}
+
+/// Split the profiles that a reload holds: those that `next`, the config it
+/// runs, still uses wait for a restart. The next reload edits the others.
+pub(crate) fn split_held_bfd_profiles(
+    held: BfdProfileUsers,
+    next: &Config,
+) -> (BfdProfileUsers, BfdProfileUsers) {
+    let used = bfd_profile_users(next, |name| held.contains_key(name));
+    (held.into_iter()).partition(|(name, _)| used.contains_key(name))
+}
+
+impl BfdProfileDiff {
+    /// Project the file onto the running catalog before combined validation.
+    /// Only the unpinned delta can require a new generation.
+    pub(crate) fn project(old: &Config, new: &mut Config) -> (Self, BfdProfileUsers) {
+        let mut diff = Self::between(old, new);
+        let held = diff.users(old);
+        if !held.is_empty() {
+            let mut restore: BTreeMap<_, _> = old
+                .bfd_profiles
+                .iter()
+                .filter(|p| held.contains_key(&p.name))
+                .map(|p| (p.name.as_str(), p))
+                .collect();
+            for profile in &mut new.bfd_profiles {
+                if let Some(prior) = restore.remove(profile.name.as_str()) {
+                    profile.clone_from(prior);
+                }
+            }
+            new.bfd_profiles.extend(restore.into_values().cloned());
+            diff.changed.retain(|name| !held.contains_key(name));
+            diff.removed.retain(|name| !held.contains_key(name));
+        }
+        (diff, held)
+    }
+
+    pub(crate) fn between(old: &Config, new: &Config) -> Self {
+        fn by_name(config: &Config) -> BTreeMap<&str, &BfdProfileConfig> {
+            config
+                .bfd_profiles
+                .iter()
+                .map(|p| (p.name.as_str(), p))
+                .collect()
+        }
+        if old.bfd_profiles == new.bfd_profiles {
+            return Self::default();
+        }
+        let old = by_name(old);
+        let new = by_name(new);
+        let mut diff = Self::default();
+        for (name, profile) in &new {
+            match old.get(name) {
+                None => diff.added.push(profile.name.clone()),
+                Some(prior) if prior != profile => diff.changed.push(profile.name.clone()),
+                _ => {}
+            }
+        }
+        for (name, profile) in old {
+            if !new.contains_key(name) {
+                diff.removed.push(profile.name.clone());
+            }
+        }
+        diff
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+    }
+
+    /// Check the running references, even if the candidate also detaches them.
+    pub(crate) fn users(&self, running: &Config) -> BfdProfileUsers {
+        if self.changed.is_empty() && self.removed.is_empty() {
+            return BfdProfileUsers::new();
+        }
+        bfd_profile_users(running, |name| {
+            [&self.changed, &self.removed]
+                .iter()
+                .any(|names| names.binary_search_by(|n| n.as_str().cmp(name)).is_ok())
+        })
+    }
 }
 
 /// Pin the full RFC 8212 epoch/raw/source/effective tuple to the live snapshot.

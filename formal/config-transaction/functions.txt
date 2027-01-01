@@ -1,4 +1,4 @@
-reviewed: f322159ddb0ae02f
+reviewed: c027939cdba138af
 src/confirm_journal/v3.rs PendingFiles::record_undo_document e170e84a9ee12017
 src/confirm_journal/v3.rs Entry::read_config_with_digest c95dcb18d940df56
 src/config_transaction_control.rs ConfigTransactionController::rollback_with_context 7fead44187cfc045
@@ -32,9 +32,9 @@ src/confirm_journal/v3.rs save_candidate_aside 5901901c1788d1bc
 src/gnmi_set_bridge.rs apply_transaction_to_config daf659f8b0d03981
 src/config/mod.rs ConfigDiff::normalize_running_fib 7bb3a18a7fbf3166
 src/peer_manager/reconcile.rs PeerManager::verified_external_inputs b844e801dd673261
-src/peer_manager/reconcile.rs PeerManager::finish_config_transaction_plan 60482823f6ee022d
+src/peer_manager/reconcile.rs PeerManager::finish_config_transaction_plan 16a836a13e692336
 src/config_transaction_control.rs ConfigTransactionController::apply_confirmed_locked ad5fc8c95cd644cf
-src/config/mod.rs classify_config_transaction_v1 fbb284ac479519b3
+src/config/mod.rs classify_config_transaction_v1 589ddf870772ba93
 src/config_transaction_control.rs resolve_static_neighbors 369012f1cec92103
 src/config_transaction_control.rs resolve_peer_session_reshape_targets 583aa17e9faf6d4f
 src/config_history.rs verify_retained_sources 97cdaa87c504d992

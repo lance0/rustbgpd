@@ -1269,7 +1269,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `max_prefix_restart_seconds` | non-zero u32 | no | unset | Opt in to one timed restart attempt after max-prefix teardown. Without a timer the latch lasts until explicit enable or daemon restart. Failure to deliver the timed session `Start` command consumes the attempt and leaves the latch in place. A dynamic peer is removed instead of dialed (see [`[[dynamic_neighbors]]`](#dynamic_neighbors)) |
 | `md5_password`         | string   | no       | --      | TCP MD5 authentication password (RFC 2385, Linux only; 1..=80 bytes, the kernel `TCP_MD5SIG` key limit). Also accepted on a peer group with the same bound |
 | `tcp_ao`               | table or array | no | -- | Ordered TCP-AO keyring for static neighbors (RFC 5925; Linux; append a non-preferred successor, then select it in a later observation-gated SIGHUP generation) |
-| `bfd`                  | table    | no       | --      | BFD attachment referencing a `[[bfd_profiles]]` entry (RFC 5880/5881/5882). Set it on a neighbor or its peer group, or on a `[[dynamic_neighbors]]` range (see [Dynamic-range BFD](#dynamic-range-bfd)). Static neighbors with global addresses can select RFC 5883 with `multihop = true`. Interface-only neighbors and ranges use single-hop BFD. Attachment changes apply on SIGHUP; profile definitions require restart |
+| `bfd`                  | table    | no       | --      | BFD attachment referencing a `[[bfd_profiles]]` entry (RFC 5880/5881/5882). Set it on a neighbor or its peer group, or on a `[[dynamic_neighbors]]` range (see [Dynamic-range BFD](#dynamic-range-bfd)). Static neighbors with global addresses can select RFC 5883 with `multihop = true`. Interface-only neighbors and ranges use single-hop BFD. Attachments and unused profile edits apply on SIGHUP |
 | `tcp_mss`              | u16      | no       | --      | TCP maximum segment size clamp in bytes (`TCP_MAXSEG`, 88..=32767; Linux). Set on the active-open socket before connect; each bound passive listener socket takes the smallest effective value across resolved static neighbors of the same address family before listen, so an IPv4 tunnel constraint does not down-clamp IPv6 sessions. Dynamic-range peer groups cannot set it. Restart-required |
 | `ttl_security`         | bool     | no       | false   | Enable GTSM / TTL security (RFC 5082, Linux >= 4.2). Outbound packets use TTL/Hop-Limit 255. Without `ttl_security_hops`, inbound packets must arrive with exactly 255, preserving the historical one-hop policy. Passive-open sessions gate reads until `TCP_INFO.tcpi_bytes_acked` covers our outbound `OPEN`, preventing pipelined pre-`accept()` flights from bypassing post-accept `IP_MINTTL` / `IPV6_MINHOPCOUNT` |
 | `ttl_security_hops`    | non-zero u8 | no    | 1 when GTSM is enabled | Maximum expected peer distance for GTSM (1--255). Requires effective `ttl_security = true`; inbound packets below `256 - ttl_security_hops` are dropped by `IP_MINTTL` / `IPV6_MINHOPCOUNT` (and passive-open sessions wait for a filtered ACK of our outbound `OPEN` before reading pipelined input). Inherits from peer groups and may be overridden per neighbor |
@@ -2420,11 +2420,28 @@ runtime changes because those authentication edits use a separate reload path.
 Adding or removing a static neighbor with its own authentication remains
 supported by the generation executor.
 
-`[[bfd_profiles]]` definitions remain **restart-required** and are pinned to
-their running values on reload. Attachments must reference a profile already
-present in that running set; adding a new profile and attaching a member to it
-requires a restart. An invalid candidate leaves the running BFD sessions
-untouched. See the [reload matrix](reload-matrix.md#bfd_profiles).
+Add a profile, including the first one, or edit or remove an unused profile
+with SIGHUP or a config transaction. In a transaction, change only
+`[[bfd_profiles]]`. With SIGHUP you can attach a new profile to a neighbor
+in the same reload or a later one. Reordering profiles has no effect.
+
+If you change or remove a profile in use, SIGHUP keeps its running definition
+and reports `[[bfd_profiles]]` as pending restart. Other valid edits still
+apply, including new and unused profiles. Transactions refuse the change.
+To avoid a restart, move the users to another profile. If the same reload
+also edits or removes the old profile, reload again to apply that edit:
+`rbgp config diff` and the log say so, and `rbgp config last-reload` lists
+`[[bfd_profiles]] (reload again, no restart)`.
+Disabled and interface-only neighbors, peer groups and dynamic ranges count
+as users. A session left over from a removed range does not: it keeps its
+own timers until it ends. `rbgp config diff` names the affected profiles
+and who uses them.
+
+Apply a profile edit on its own, and first, if other edits touch
+`[[dynamic_neighbors]]` (other than `bfd`), `[[fib_tables]]`, EVPN tables,
+`honor_graceful_shutdown`, `honor_blackhole`, a TCP-AO keyring or listener
+MD5/GTSM settings. SIGHUP refuses the combination as a whole and names the
+profile. See the [reload matrix](reload-matrix.md#bfd_profiles).
 
 Inspect sessions with
 `rbgp bfd` / `BfdService.GetBfdSessions` (see [API.md](api.md)); an older daemon
@@ -8600,7 +8617,7 @@ limits and multipath knobs; the reload-applied exceptions are
 `[global.telemetry]` `prometheus_addr`, `dataplane_readiness` and `log_format`,
 `[global.telemetry.grpc_*]` listener config, `[rpki]`, `[bmp]`,
 `[mrt]`, `[flowspec]`, `[inbound_admission]`,
-`[security.grpc]`, `[managed_netdevs]`, `[[bfd_profiles]]` definitions, and
+`[security.grpc]`, `[managed_netdevs]`, and
 `apply_bum_enforcement` are
 **restart-required** — they're surfaced under "Restart-required" in
 `rustbgpd --diff`. The [reload matrix](reload-matrix.md) is the full per-field

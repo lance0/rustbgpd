@@ -63,6 +63,30 @@ description = "{description}"
 }
 
 #[test]
+fn bfd_profiles_require_verified_external_inputs_for_a_full_snapshot() {
+    let base = valid_toml();
+    let old = parse(base).unwrap();
+    let new = parse(&format!("{base}\n[[bfd_profiles]]\nname = \"fast\"\n")).unwrap();
+    let mut diff = diff_config(&old, &new);
+    diff.policy.external_inputs_present = true;
+
+    let fenced = classify_config_transaction_v1(&diff);
+    assert_eq!(
+        fenced.unsupported_sections,
+        [TRANSACTION_EXTERNAL_POLICY_INPUTS_SECTION]
+    );
+    assert!(!fenced.is_committable());
+
+    diff.policy.external_inputs_identity = ExternalInputsIdentity::VerifiedUnchanged;
+    let verified = classify_config_transaction_v1(&diff);
+    assert_eq!(
+        verified.supported_sections,
+        [TRANSACTION_BFD_PROFILES_SECTION]
+    );
+    assert!(verified.is_committable(), "{verified:?}");
+}
+
+#[test]
 fn transaction_v1_rejects_a_plan_that_adds_or_removes_a_bfd_dynamic_range() {
     let base = format!(
         "{}\n[[bfd_profiles]]\nname = \"fast\"\n\

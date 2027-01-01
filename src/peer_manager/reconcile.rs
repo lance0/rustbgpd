@@ -395,7 +395,8 @@ impl PeerManager {
             diff.policy.files = Some(files);
             if changed && diff.reload_validation_error.is_none() {
                 // A dataset change can only take the generation or rejected route.
-                diff.sighup_route = classify_sighup_reload(SighupReloadFamilies::from_diff(&diff));
+                diff.sighup_route = classify_sighup_reload(SighupReloadFamilies::from_diff(&diff))
+                    .naming_bfd_profiles(&diff.bfd_profiles);
             }
             runtime_config_diff_from_config_diff(&diff, None)
                 .map_err(RuntimeConfigDiffError::Internal)
@@ -883,6 +884,10 @@ impl PeerManager {
             human_text.push('\n');
         }
         human_text.push_str(&crate::config::mixed_transaction_note(
+            operational_diff,
+            &classification.unsupported_sections,
+        ));
+        human_text.push_str(&crate::config::bfd_profile_plan_note(
             operational_diff,
             &classification.unsupported_sections,
         ));

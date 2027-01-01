@@ -4359,6 +4359,7 @@ impl PeerManager {
                                 | TransactionConfigScope::FullRestore => self
                                     .unnumbered_preflight(&candidate)
                                     .and_then(|()| {
+                                        self.check_bfd_profiles(&candidate)?;
                                         bfd::dynamic_range_bfd_unchanged(&self.current_config, &candidate)
                                     })
                                     .map(|()| *candidate),

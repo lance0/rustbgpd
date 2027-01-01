@@ -1651,6 +1651,8 @@ existing IP-VRF's VNI, VRF device, L3VXLAN device or table ID, the receipt
 names the changed identity fields. A reload of the same edited file reports
 the drift again. Reverting the file and reloading clears the corresponding
 entries, and so does an apply or rollback that takes the edits out of the file.
+`[[bfd_profiles]] (reload again, no restart)` means that this reload took away
+the last user of a changed or removed profile; the next reload applies that edit.
 `[policy.explain]` and `[policy.reject_retention]` need no restart and are never
 in this list. A reload that changes them records `policy.explain.sync` with the
 section name as an applied operation, and the CLI adds that the setting applies
@@ -1793,8 +1795,8 @@ the RFC 8212 `config_epoch` / `ebgp_requires_policy` tuple,
 `[global.telemetry.grpc_tcp]` and `[global.telemetry.grpc_uds]`
 listener config (including any TLS / mTLS field), `[rpki]`, `[bmp]`,
 `[mrt]`, `[flowspec]`, `[inbound_admission]`,
-`[security.grpc]`, `[managed_netdevs]`, `[[bfd_profiles]]` definitions, and
-`apply_bum_enforcement`. The [reload matrix](reload-matrix.md) is the full
+`[security.grpc]`, `[managed_netdevs]`, `[[bfd_profiles]]` definitions in
+use, and `apply_bum_enforcement`. The [reload matrix](reload-matrix.md) is the full
 per-field list. EVPN table edits are
 coordinator-gated rather than blanket restart-required: SIGHUP uses the
 same daemon actor converger as `EvpnService.ApplyEvpnRuntime` for supported

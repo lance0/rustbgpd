@@ -658,6 +658,28 @@ async fn transaction_plan_supports_full_snapshot_family_with_unchanged_external_
     responder.await.unwrap();
 }
 
+/// An edit to a profile in use is one entry in the list of dropped edits.
+#[tokio::test]
+async fn transaction_plan_names_a_dropped_bfd_profile_edit_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config_path, _rpol_path, _dataset_path) = external_inputs_fixture(dir.path());
+    let mut file = std::fs::read_to_string(&config_path).unwrap();
+    file.push_str(
+        "\n[[bfd_profiles]]\nname = \"fast\"\nmultiplier = 5\n\
+         [peer_groups.edge]\nbfd = { profile = \"fast\" }\n",
+    );
+    std::fs::write(&config_path, file).unwrap();
+    let (mut mgr, _accepted, rib_rx, _keepalive) = accepted_identity_manager(&config_path);
+    let _responder = answer_snapshot_queries(rib_rx, 1);
+    mgr.current_config.bfd_profiles[0].multiplier = 3;
+    let running = toml::to_string_pretty(&mgr.current_config).unwrap();
+    let plan = mgr.plan_config_transaction(&running, None, true).await;
+    assert_eq!(
+        plan.unwrap().supported_sections,
+        ["config file only: drop [[bfd_profiles]]"]
+    );
+}
+
 /// The accepted file has an edit that does not run. The running config as a
 /// candidate drops it from the file, but only with the accepted policy files.
 /// A candidate that is not the document for the file, as from gNMI, is a no-op.

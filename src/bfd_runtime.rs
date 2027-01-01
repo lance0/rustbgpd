@@ -6297,7 +6297,6 @@ remote_asn = 65002
 
     #[test]
     fn reload_preserves_new_member_for_socket_preflight() {
-        // Member changes survive profile pinning and reach staged socket acquisition.
         let profiles = r#"
 [[bfd_profiles]]
 name = "p"
@@ -6308,7 +6307,7 @@ remote_asn = 65002
 bfd = { profile = "p" }
 "#;
         let live = config_with(profiles);
-        let mut candidate = config_with(&format!(
+        let candidate = config_with(&format!(
             r#"{profiles}
 [[neighbors]]
 address = "2001:db8::2"
@@ -6316,17 +6315,9 @@ remote_asn = 65003
 bfd = {{ profile = "p" }}
 "#
         ));
-        let candidate_families =
-            BfdRuntimeConfig::from_config(&candidate).expect("derive candidate BFD runtime");
-        assert!(
-            candidate_families.needs_ipv6(),
-            "candidate must genuinely ask for a new family"
-        );
-        assert!(
-            !crate::config::pin_bfd_startup_only_runtime(&mut candidate, &live),
-            "unchanged profiles must not pin member changes"
-        );
-        let rc = BfdRuntimeConfig::from_config(&candidate).expect("derive pinned BFD runtime");
+        let rc =
+            BfdRuntimeConfig::from_reload(&candidate, &live, &std::collections::HashMap::new())
+                .expect("derive reloaded BFD runtime");
         assert!(rc.needs_ipv4());
         assert!(
             rc.needs_ipv6(),

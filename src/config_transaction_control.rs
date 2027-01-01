@@ -3563,11 +3563,21 @@ async fn commit_apply_family_inner(
                 progress,
             )
             .await?;
-            let file_only = crate::config::config_file_note(&supported_sections);
+            let summary = crate::config::config_file_note(&supported_sections).or_else(|| {
+                supported_sections
+                    .iter()
+                    .any(|s| s == crate::config::TRANSACTION_BFD_PROFILES_SECTION)
+                    .then(|| {
+                        format!(
+                            "Committed [[bfd_profiles]] transaction. {} profile(s) configured.\n",
+                            candidate.bfd_profiles.len()
+                        )
+                    })
+            });
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
                 supported_sections,
-                file_only.unwrap_or_else(|| format!(
+                summary.unwrap_or_else(|| format!(
                     "Committed catalog-only runtime config transaction.\n{} policy definition(s), {} neighbor set(s), {} peer group(s) active.\n",
                     candidate.policy.definitions.len(),
                     candidate.policy.neighbor_sets.len(),
@@ -3896,6 +3906,9 @@ fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
     }
     match others.as_slice() {
         [] if !next_session.is_empty() => Some(ApplyFamily::CatalogSnapshot),
+        [section] if section == crate::config::TRANSACTION_BFD_PROFILES_SECTION => {
+            Some(ApplyFamily::CatalogSnapshot)
+        }
         [section] if section == TRANSACTION_FIB_SECTION => Some(ApplyFamily::FibTables),
         [section] if section == TRANSACTION_DYNAMIC_SECTION => Some(ApplyFamily::DynamicNeighbors),
         // A live-impact transaction carries the `[policy] live impact` marker

@@ -4505,10 +4505,34 @@ async fn a_reload_keeps_a_bindings_bfd_session() {
     );
     assert_eq!(bfd_revision(&h, ll(2)), revision, "unchanged");
 
-    // A profile edit applies to the binding's session on reload.
+    // Editing the active definition is refused before the actor sees it.
+    let mut edited = h.mgr.current_config.clone();
+    edited.bfd_profiles[0].multiplier = 5;
+    assert!(
+        matches!(h.mgr.prepare_bfd_reload(&edited), Err(reason) if reason.contains("swp1") && reason.contains("fast"))
+    );
+    assert!(bfd.applied.try_recv().is_err());
+    assert_eq!(bfd_revision(&h, ll(2)), revision);
+
+    // Attaching a new profile still rebuilds the session on the same binding.
     let mut candidate = h.mgr.current_config.clone();
-    candidate.bfd_profiles[0].multiplier = 5;
-    // Mutation-red: carrying the old session over ignores the edit.
+    let mut profile = edited.bfd_profiles.remove(0);
+    "slower".clone_into(&mut profile.name);
+    let mut neighbor = candidate
+        .neighbors
+        .interface_only_on("swp1")
+        .unwrap()
+        .clone();
+    neighbor
+        .bfd
+        .as_mut()
+        .unwrap()
+        .profile
+        .clone_from(&profile.name);
+    candidate.bfd_profiles.push(profile);
+    candidate
+        .neighbors
+        .set_interface_only("swp1", Some(neighbor));
     let prepared = h.mgr.prepare_bfd_reload(&candidate).unwrap();
     h.mgr.commit_bfd_reload(prepared).await.unwrap();
     bfd.next_applied();

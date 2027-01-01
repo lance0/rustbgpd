@@ -17744,3 +17744,160 @@ async fn auto_revert_partway_restore_fences_status_to_recovery() {
         .await
         .expect_err("a fenced transaction must keep the mutation fence closed");
 }
+
+mod bfd_catalog {
+    use super::*;
+
+    const FAST: &str = "[[bfd_profiles]]\nname = \"fast\"\n";
+    const EDIT: &str = "[[bfd_profiles]]\nname = \"fast\"\nmultiplier = 5\n";
+    const MEMBER: &str = "bfd = { profile = \"fast\" }\n";
+
+    fn controller(initial: &str, fail_save: bool) -> ConfigTransactionController {
+        let current = Config::load_toml_with_diagnostics(&base_toml(initial), "current").unwrap();
+        let (rib_tx, rib_rx) = mpsc::channel(16);
+        let (query_tx, query_rx) = mpsc::channel(1);
+        let rib = rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new());
+        tokio::spawn(async move {
+            let _keep = query_tx;
+            Box::pin(rib.run()).await;
+        });
+        let (peer_tx, peer_rx) = mpsc::channel(16);
+        let (internal_tx, internal_rx) = mpsc::channel(8);
+        let manager = crate::peer_manager::PeerManager::new_with_config(
+            peer_rx,
+            internal_rx,
+            current.global.asn,
+            current.global.router_id.parse().unwrap(),
+            None,
+            None,
+            BgpMetrics::new(),
+            rib_tx,
+            None,
+            None,
+            current,
+        );
+        tokio::spawn(manager.run());
+        let (config_tx, config_rx) = mpsc::channel(8);
+        if fail_save {
+            tokio::spawn(reject_config_transaction_publishes(config_rx));
+        } else {
+            tokio::spawn(ack_config_transaction_commits(config_rx));
+        }
+        ConfigTransactionController::new(
+            deps_value(None, peer_tx, Some(config_tx), Vec::new()),
+            BgpMetrics::new(),
+        )
+        .with_preloaded_planner(internal_tx)
+    }
+
+    async fn profiles(c: &ConfigTransactionController) -> Vec<crate::config::BfdProfileConfig> {
+        crate::reload::runtime_config_snapshot(&c.deps.peer_mgr_tx)
+            .await
+            .unwrap()
+            .bfd_profiles
+    }
+
+    async fn apply(
+        c: &ConfigTransactionController,
+        extra: &str,
+        timeout: u32,
+    ) -> Result<(), ConfigTransactionApplyError> {
+        let candidate = base_toml(extra);
+        let plan = plan_candidate(&c.deps.peer_mgr_tx, candidate.clone(), String::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.status,
+            RuntimeConfigTransactionStatus::Committable,
+            "{}",
+            plan.human_text
+        );
+        let response = c
+            .clone()
+            .apply(proto::ApplyConfigTransactionRequest {
+                expected_runtime_snapshot_token: plan.runtime_snapshot_token,
+                ..confirmed_dynamic_request(
+                    candidate,
+                    if timeout == 0 { "" } else { "deploy-1" },
+                    timeout,
+                )
+            })
+            .await?;
+        assert_eq!(
+            response.status,
+            proto::ConfigTransactionPlanStatus::Committable as i32,
+            "{}",
+            response.human_text
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn add_edit_and_delete_unused() {
+        let c = controller("", false);
+        apply(&c, FAST, 0).await.unwrap();
+        assert_eq!(profiles(&c).await[0].name, "fast");
+        apply(&c, EDIT, 0).await.unwrap();
+        assert_eq!(profiles(&c).await[0].multiplier, 5);
+        apply(&c, "", 0).await.unwrap();
+        assert_eq!(
+            profiles(&c).await,
+            Vec::<crate::config::BfdProfileConfig>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn refuse_used_or_mixed() {
+        let attached = format!("{MEMBER}{FAST}");
+        for (initial, next, reason) in [
+            (attached.as_str(), format!("{MEMBER}{EDIT}"), "10.0.0.2"),
+            ("", attached.clone(), "SIGHUP"),
+        ] {
+            let c = controller(initial, false);
+            let plan = plan_candidate(&c.deps.peer_mgr_tx, base_toml(&next), String::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(plan.status, RuntimeConfigTransactionStatus::Rejected);
+            assert!(plan.human_text.contains(reason), "{}", plan.human_text);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_save_restores_catalog() {
+        let c = controller(FAST, true);
+        let before = profiles(&c).await;
+        let error = apply(&c, EDIT, 0).await.unwrap_err();
+        assert!(format!("{error:?}").contains("persist rejected by test"));
+        assert!(error.fence_reason().is_none());
+        assert_eq!(profiles(&c).await, before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_and_explicit_undo_restore_catalog() {
+        use proto::ConfigTransactionConfirmationStatus as Status;
+        for expiry in [false, true] {
+            let c = controller(FAST, false);
+            let before = profiles(&c).await;
+            apply(&c, EDIT, if expiry { 1 } else { 60 }).await.unwrap();
+            assert_eq!(profiles(&c).await[0].multiplier, 5);
+            let expected = if expiry {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                drop(c.deps.lock.acquire().await.unwrap());
+                Status::AutoReverted
+            } else {
+                c.clone()
+                    .abort(proto::AbortConfigTransactionRequest {
+                        confirm_id: "deploy-1".into(),
+                    })
+                    .await
+                    .unwrap();
+                Status::Aborted
+            };
+            assert_eq!(
+                c.status().await.unwrap().confirmation.unwrap().status,
+                expected as i32
+            );
+            assert_eq!(profiles(&c).await, before);
+        }
+    }
+}

@@ -154,6 +154,6 @@ def cases():
     core = {"name": "core", "table_id": 1001, "metric": 200}
     yield Case("fib_tables", {"fib_tables": [edge]}, {"fib_tables": [edge, core]},
                hup="live", tx="live", api=_fib_api, probe=_fib_probe)
-    # BFD profile definitions are startup-owned.
+    # Adding an unused definition is live for both SIGHUP and transactions.
     yield Case("bfd_profiles", {}, {"bfd_profiles": [{"name": "fast"}]},
-               hup="restart", tx="reject", default={"bfd_profiles": []})
+               default={"bfd_profiles": []})
