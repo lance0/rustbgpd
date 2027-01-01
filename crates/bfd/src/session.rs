@@ -3,6 +3,8 @@
 //! sockets, the real clock, and transmit jitter. Demand mode, echo, and
 //! authentication are out of scope for this implementation.
 
+use std::time::Duration;
+
 use crate::action::{Action, TimerKind};
 use crate::event::Event;
 use crate::packet::{ControlPacket, Diagnostic};
@@ -11,6 +13,9 @@ use crate::state::SessionState;
 /// RFC 5880 §6.8.3: while the session is not Up, the transmit interval must be
 /// at least one second so idle sessions consume negligible bandwidth.
 pub const SLOW_TX_INTERVAL_US: u32 = 1_000_000;
+
+// Allow up to one slow interval each way for a Poll and its Final.
+const POLL_RTT_BOUND: Duration = Duration::from_secs(2);
 
 /// Ceiling on how far the peer's advertised Desired Min TX can stretch our
 /// detection time (five minutes). RFC 5880 §6.8.4 sets no upper bound, so
@@ -184,7 +189,7 @@ impl Session {
     pub fn handle(&mut self, event: Event) -> Vec<Action> {
         match event {
             Event::PacketReceived(pkt) => self.on_packet(&pkt),
-            Event::TxTimerExpires => self.on_tx_timer(),
+            Event::TxTimerExpires { since_last_poll } => self.on_tx_timer(since_last_poll),
             Event::DetectTimerExpires => self.on_detect_timer(),
         }
     }
@@ -329,16 +334,21 @@ impl Session {
         self.sync_tx_timer(actions);
     }
 
-    fn on_tx_timer(&mut self) -> Vec<Action> {
+    fn on_tx_timer(&self, since_last_poll: Option<Duration>) -> Vec<Action> {
         if self.current_tx_interval_us.is_none() || self.state == SessionState::AdminDown {
             return Vec::new();
         }
         let interval = self.tx_interval_us();
+        // An ordinary packet can separate two Finals for the same sequence.
+        // Apply §6.8.3 option 2 as well as the F-clear check, even across
+        // a detection timeout. Never delay retransmits of the current Poll.
+        let poll = match self.poll {
+            Poll::Pending => since_last_poll.is_none_or(|age| age >= POLL_RTT_BOUND),
+            Poll::Sent | Poll::Superseded => true,
+            Poll::Idle | Poll::Answered | Poll::Deferred => false,
+        };
         vec![
-            Action::SendPacket(self.build_packet(
-                matches!(self.poll, Poll::Pending | Poll::Sent | Poll::Superseded),
-                false,
-            )),
+            Action::SendPacket(self.build_packet(poll, false)),
             Action::StartTimer {
                 kind: TimerKind::Tx,
                 interval_us: u64::from(interval),
@@ -617,7 +627,13 @@ mod tests {
 
     /// The transmit timer fires and its packet leaves the host.
     fn transmit(s: &mut Session) -> Vec<Action> {
-        let actions = s.handle(Event::TxTimerExpires);
+        transmit_after(s, POLL_RTT_BOUND)
+    }
+
+    fn transmit_after(s: &mut Session, age: Duration) -> Vec<Action> {
+        let actions = s.handle(Event::TxTimerExpires {
+            since_last_poll: Some(age),
+        });
         if sent(&actions).iter().any(|packet| packet.poll) {
             s.poll_sent();
         }
@@ -802,7 +818,10 @@ mod tests {
         clear.auth_present = false;
         let _ = s.handle(Event::PacketReceived(clear));
         // A failed send still leaves the new Poll pending.
-        assert!(sent(&s.handle(Event::TxTimerExpires))[0].poll);
+        let failed = s.handle(Event::TxTimerExpires {
+            since_last_poll: Some(POLL_RTT_BOUND),
+        });
+        assert!(sent(&failed)[0].poll);
         let _ = s.handle(Event::PacketReceived(late.clone()));
         assert!(sent(&transmit(&mut s))[0].poll);
         let _ = s.handle(Event::PacketReceived(late));
@@ -1316,8 +1335,8 @@ mod tests {
         let _ = s.handle(Event::DetectTimerExpires);
         // RTT exceeds one slow interval. The peer receives two Down Polls,
         // first while Down, then in Init. Its Init Finals arrive in order.
-        for _ in 0..2 {
-            let actions = transmit(&mut s);
+        for age_secs in [2, 1] {
+            let actions = transmit_after(&mut s, Duration::from_secs(age_secs));
             let slow = sent(&actions)[0];
             assert_eq!(slow.state, SessionState::Down);
             assert!(slow.poll);
@@ -1328,14 +1347,16 @@ mod tests {
         reply.final_bit = true;
         let _ = s.handle(Event::PacketReceived(reply.clone()));
         assert_eq!(s.state(), SessionState::Up);
-        // Lose the first periodic packet after recovery. No reply to the
-        // new interval is possible yet (RFC 5880 section 6.8.3).
-        assert!(!sent(&transmit(&mut s))[0].poll);
-        let _ = s.handle(Event::PacketReceived(reply.clone()));
-        reply.final_bit = false;
+        // The peer sends a periodic Init between the two Finals. Lose our
+        // next periodic packet: the second old Final must not acknowledge it.
+        let mut clear = reply.clone();
+        clear.final_bit = false;
+        let _ = s.handle(Event::PacketReceived(clear));
+        let lost = transmit_after(&mut s, Duration::from_secs(1));
         let _ = s.handle(Event::PacketReceived(reply));
-        let actions = transmit(&mut s);
+        let actions = transmit_after(&mut s, Duration::from_secs(2));
         let next = sent(&actions)[0];
+        assert!(!sent(&lost)[0].poll);
         assert_eq!(
             next.desired_min_tx_interval,
             cfg().desired_min_tx_interval_us

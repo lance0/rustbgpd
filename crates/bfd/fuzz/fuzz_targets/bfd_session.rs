@@ -6,6 +6,8 @@
 //! bytes: a kind, and for a packet its flags, multiplier and intervals. The
 //! packets are built directly, because `decode_bfd_control` covers the codec.
 
+use std::time::Duration;
+
 use libfuzzer_sys::fuzz_target;
 use rustbgpd_bfd::{
     Action, ControlPacket, Diagnostic, Event, Session, SessionConfig, SessionState, TimerKind,
@@ -110,6 +112,7 @@ fuzz_target!(|data: &[u8]| {
     let (mut state, mut peer, mut peer_min_rx) = (SessionState::Down, 0, 1);
     let mut poll = Poll::Idle;
     let mut need_clear = false;
+    let mut poll_age: Option<Duration> = None;
     let mut changed_while_sent = false;
 
     for event in events.as_chunks::<4>().0 {
@@ -153,7 +156,11 @@ fuzz_target!(|data: &[u8]| {
                 actions
             }
             5 | 6 if event[1] & 1 == 0 => {
-                let actions = session.handle(Event::TxTimerExpires);
+                poll_age =
+                    poll_age.map(|age| age + Duration::from_millis(u64::from(event[3]) * 10));
+                let actions = session.handle(Event::TxTimerExpires {
+                    since_last_poll: poll_age,
+                });
                 periodic = peer_min_rx != 0 && state != SessionState::AdminDown;
                 if periodic {
                     // The socket can refuse the packet.
@@ -217,13 +224,17 @@ fuzz_target!(|data: &[u8]| {
         let changed = (before, old_peer) != (state, peer);
         let report =
             changed && poll == Poll::Idle && (peer_min_rx != 0 || state == SessionState::AdminDown);
+        let send_poll = periodic
+            && !need_clear
+            && (poll == Poll::Sent
+                || (poll == Poll::Pending && poll_age.is_none_or(|age| age.as_secs() >= 2)));
         let mut packets = 0;
         for action in &actions {
             match action {
                 Action::SendPacket(sent) => {
                     packets += 1;
                     assert_eq!(sent.final_bit, reply_final);
-                    assert_eq!(sent.poll, periodic && !need_clear && poll != Poll::Idle);
+                    assert_eq!(sent.poll, send_poll);
                     assert_eq!(
                         (sent.state, sent.my_discriminator, sent.your_discriminator),
                         (state, LOCAL, peer)
@@ -253,7 +264,8 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         assert_eq!(packets, usize::from(periodic || reply_final || report));
-        if periodic && !dropped && !need_clear && poll == Poll::Pending {
+        if send_poll && !dropped {
+            poll_age = Some(Duration::ZERO);
             session.poll_sent();
             poll = Poll::Sent;
         }

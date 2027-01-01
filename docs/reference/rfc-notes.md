@@ -3040,12 +3040,13 @@ or finite.
   carry Poll. A Final received before the first such packet cannot end
   the sequence. Local administrative removal sends `AdminDown` and retires
   the session rather than negotiating another interval.
-- After a Poll is answered by a Final, rustbgpd starts another Poll sequence
-  only after it accepts a later Control packet with F clear (RFC 5880 §6.8.3,
-  third option). A packet discarded on receipt does not clear the wait, and a
-  repeated Final cannot end the next sequence. A detection-time expiration
-  resets the wait. This spacing does not change the local intervals carried on
-  the wire.
+- After a Final, rustbgpd waits for an accepted packet with F clear or a
+  detection timeout. A periodic packet can arrive between two Finals for
+  the same sequence, so rustbgpd also waits two seconds from the last
+  successful Poll transmission before starting another sequence (RFC 5880
+  §6.8.3, options 2 and 3). This allows one second each way, including peer
+  processing. BFD has no sequence ID to distinguish later replies. Neither
+  check delays periodic packets or retransmissions of an active Poll.
 - Demand mode is not implemented. rustbgpd sends D clear and ignores a peer's D
   bit, so it answers Polls but a peer's Demand mode alone does not stop periodic
   Control packets while Up as RFC 5880 §6.8.6 requires. Echo RX is advertised

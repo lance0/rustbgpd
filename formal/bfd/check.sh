@@ -62,8 +62,12 @@ timers="$(only '"lose"');s/Restarts = .*/Restarts = {}/;s/Admins = .*/Admins = {
 # Packets overtake each other. The properties that then do not hold are
 # not checked.
 overtaken="$(only '"late"');s/Retimes = .*/Retimes = {}/;s/Restarts = .*/Restarts = {}/"
-overtaken+=';/^INVARIANT NoFalseDown/d;/^INVARIANT SlowerWhenAllowed/d'
+overtaken+=';/^INVARIANT NoFalseDown/d;/^INVARIANT SlowerWhenAllowed/d;/^INVARIANT PollReplyMatches/d'
+# Resume just before a lost send and a delayed Final, in either order.
+recovery='s/^INIT .*/INIT RecoveryInit/;s/^NEXT .*/NEXT RecoveryNext/;s/^CHECK_DEADLOCK .*/CHECK_DEADLOCK FALSE/'
 
+start accept recovery "$recovery" Transmit Deliver
+start reject early-poll PollReplyMatches '"poll-wait"' "$recovery"
 start accept losses '' Deliver Transmit Timeout Tick Restart Shutdown Enable Retime Lose Cut Mend
 start accept timers "$timers" Retime Lose
 start accept repeats "$(only '"repeat", "forge"');s/Retimes = .*/Retimes = {}/" Repeat Forge

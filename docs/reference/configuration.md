@@ -2394,10 +2394,12 @@ transmits more slowly than that ceiling allows keeps the session up while its
 packets arrive inside the window, but tolerates fewer missed packets than its
 multiplier promises, and is declared down once a gap exceeds the window.
 
-After a Poll has been answered by a Final, rustbgpd waits for a later accepted
-Control packet with the Final bit clear before starting another Poll sequence;
-a detection-time expiration resets that wait. This does not change the local
-intervals carried in Control packets. See the
+After a Final, rustbgpd waits for a later accepted Control packet with Final
+clear before starting another Poll sequence. A detection timeout clears that
+requirement. In either case, the new sequence also waits until two seconds
+after the last successful Poll transmission. This protects against late replies
+on paths with a Poll round trip under two seconds. Periodic packets continue
+at the negotiated rate. See the
 [RFC notes](rfc-notes.md#rfc-58805883--bfd-for-bgp-sessions).
 
 Static neighbors attach BFD through their own or their peer group's `bfd`. A

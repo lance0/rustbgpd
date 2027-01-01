@@ -43,9 +43,12 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
 
 Time is an **input**, never read internally: the session emits
 `Action::StartTimer { kind, interval_us }` and the actor arms the real timer;
-when it fires the actor feeds back `Event::TxTimerExpires` /
-`Event::DetectTimerExpires`. This keeps the whole state machine deterministic and
-unit-testable without a clock or a socket.
+when it fires the actor feeds back `Event::TxTimerExpires` or
+`Event::DetectTimerExpires`. The transmit event includes the time since the
+last successful Poll send, including retransmissions. A new sequence waits
+two seconds from that send, even across a detection timeout. This keeps a
+late Final from completing the next sequence on paths with a Poll round
+trip under two seconds.
 
 ## License
 
