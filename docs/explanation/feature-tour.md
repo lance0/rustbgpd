@@ -10,7 +10,7 @@ the [design document](design.md) and the [ADRs](../adr).
 
 ## API-first control plane
 
-Full gRPC control surface across thirteen services (twelve native
+Full gRPC control surface across fourteen services (thirteen native
 `rustbgpd.v1` services plus the OpenConfig `gnmi.gNMI` service) and a
 thin CLI (`rbgp`) with colored tables, dynamic column alignment, and
 human-readable uptimes. Dynamic peer management, dynamic-neighbor and

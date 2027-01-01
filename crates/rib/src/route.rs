@@ -896,7 +896,94 @@ impl VpnRibRouteKey {
     }
 }
 
-/// A single VPNv4/VPNv6 route stored by the ADR-0077 route-reflector slice.
+/// Local VPN announcement. The label and Prefix-SID are derived together
+/// from the full SID, never supplied independently by the originator.
+#[derive(Debug, Clone)]
+pub struct LocalVpnRoute {
+    pub key: VpnRouteKey,
+    pub next_hop: Ipv6Addr,
+    pub route_targets: Vec<ExtendedCommunity>,
+    pub sid: Ipv6Addr,
+    pub behavior: u16,
+    pub structure: rustbgpd_wire::Srv6SidStructure,
+}
+
+impl TryFrom<LocalVpnRoute> for VpnRibRoute {
+    type Error = crate::update::RibCommandError;
+
+    fn try_from(local: LocalVpnRoute) -> Result<Self, Self::Error> {
+        use rustbgpd_wire::VpnPrefix;
+        let prefix = local.key.prefix;
+        let canonical = match prefix {
+            VpnPrefix::V4 { addr, len } => VpnPrefix::v4(addr, len),
+            VpnPrefix::V6 { addr, len } => VpnPrefix::v6(addr, len),
+        };
+        if canonical.ok() != Some(prefix) {
+            return Err(Self::Error::precondition_failed(
+                "invalid or noncanonical VPN prefix",
+            ));
+        }
+        if !matches!(
+            (prefix.family(), local.behavior),
+            (_, 20) | (VpnAddressFamily::V4, 19) | (VpnAddressFamily::V6, 18)
+        ) {
+            return Err(Self::Error::precondition_failed(
+                "incompatible VPN SID behavior",
+            ));
+        }
+        if [local.next_hop, local.sid].iter().any(|ip| {
+            ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unicast_link_local()
+                || ip.is_loopback()
+                || ip.to_ipv4_mapped().is_some()
+        }) {
+            return Err(Self::Error::precondition_failed(
+                "VPN next hop and SID must be global IPv6 unicast addresses",
+            ));
+        }
+        if local.route_targets.is_empty()
+            || local
+                .route_targets
+                .iter()
+                .any(|rt| !rt.is_transitive() || rt.route_target().is_none())
+        {
+            return Err(Self::Error::precondition_failed(
+                "expected transitive VPN route targets",
+            ));
+        }
+        let (service, label) =
+            PathAttribute::srv6_l3_service(local.sid, local.behavior, local.structure)
+                .map_err(|e| Self::Error::precondition_failed(e.to_string()))?;
+        Ok(Self {
+            nlri: VpnNlri {
+                labels: vec![label],
+                route_distinguisher: local.key.route_distinguisher,
+                prefix,
+            },
+            next_hop: local.next_hop.into(),
+            link_local_next_hop: None,
+            next_hop_scope: None,
+            peer: PeerId::LOCAL,
+            attributes: AttrSet::new(vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: Vec::new(),
+                }),
+                PathAttribute::ExtendedCommunities(local.route_targets),
+                service,
+            ]),
+            received_at: Instant::now(),
+            origin_type: RouteOrigin::Local,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            is_stale: false,
+            is_llgr_stale: false,
+            path_id: 0,
+        })
+    }
+}
+
+/// A single VPNv4/VPNv6 route, received or locally originated.
 ///
 /// rustbgpd reflects VPN routes as a route reflector / controller feed: it
 /// preserves the Route Distinguisher, MPLS label stack, and next-hop unchanged

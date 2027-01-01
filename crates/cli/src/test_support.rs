@@ -27,6 +27,7 @@ use rustbgpd_api::proto::neighbor_service_server::NeighborServiceServer;
 use rustbgpd_api::proto::peer_group_service_server::PeerGroupServiceServer;
 use rustbgpd_api::proto::policy_service_server::PolicyServiceServer;
 use rustbgpd_api::proto::rib_service_server::RibServiceServer;
+use rustbgpd_api::proto::vrf_service_server::VrfServiceServer;
 
 /// Production metric emitters and renderer, with 1000 dual-stack peers.
 pub(crate) async fn thousand_peer_metrics() -> String {
@@ -410,6 +411,7 @@ pub(crate) struct MockState {
     pub(crate) list_ethernet_segments_response:
         Mutex<Option<server_proto::ListEthernetSegmentsResponse>>,
     pub(crate) list_ip_vrfs_response: Mutex<Option<server_proto::ListIpVrfsResponse>>,
+    pub(crate) list_vrfs_response: Mutex<Option<server_proto::ListVrfsResponse>>,
     pub(crate) list_managed_netdevs_response:
         Mutex<Option<server_proto::ListManagedNetdevsResponse>>,
     pub(crate) list_evpn_nexthops_response: Mutex<Option<server_proto::ListEvpnNexthopsResponse>>,
@@ -627,6 +629,9 @@ pub(crate) async fn spawn_mock_server(auth_token: Option<&str>) -> MockServerHan
     let evpn = MockEvpnService {
         state: Arc::clone(&state),
     };
+    let vrf = MockVrfService {
+        state: Arc::clone(&state),
+    };
     let event = MockEventService {
         state: Arc::clone(&state),
     };
@@ -665,6 +670,7 @@ pub(crate) async fn spawn_mock_server(auth_token: Option<&str>) -> MockServerHan
                 evpn,
                 interceptor.clone(),
             ))
+            .add_service(VrfServiceServer::with_interceptor(vrf, interceptor.clone()))
             .add_service(EventServiceServer::with_interceptor(
                 event,
                 interceptor.clone(),
@@ -729,6 +735,9 @@ pub(crate) async fn spawn_mock_uds_server(
     let evpn = MockEvpnService {
         state: Arc::clone(&state),
     };
+    let vrf = MockVrfService {
+        state: Arc::clone(&state),
+    };
     let event = MockEventService {
         state: Arc::clone(&state),
     };
@@ -767,6 +776,7 @@ pub(crate) async fn spawn_mock_uds_server(
                 evpn,
                 interceptor.clone(),
             ))
+            .add_service(VrfServiceServer::with_interceptor(vrf, interceptor.clone()))
             .add_service(EventServiceServer::with_interceptor(
                 event,
                 interceptor.clone(),
@@ -2093,6 +2103,27 @@ impl MockRibService {
         } else {
             pages.remove(0)
         })
+    }
+}
+
+struct MockVrfService {
+    state: Arc<MockState>,
+}
+
+#[tonic::async_trait]
+impl rustbgpd_api::proto::vrf_service_server::VrfService for MockVrfService {
+    async fn list_vrfs(
+        &self,
+        _request: Request<server_proto::ListVrfsRequest>,
+    ) -> Result<Response<server_proto::ListVrfsResponse>, Status> {
+        Ok(Response::new(
+            self.state
+                .list_vrfs_response
+                .lock()
+                .await
+                .clone()
+                .unwrap_or_default(),
+        ))
     }
 }
 

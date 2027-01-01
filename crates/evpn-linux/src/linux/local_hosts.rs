@@ -1365,6 +1365,7 @@ mod tests {
             Arc::new(|_| {}),
             Arc::default(),
             Arc::clone(&places),
+            Arc::default(),
         )
         .await;
         let observation = observations

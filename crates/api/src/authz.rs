@@ -994,6 +994,12 @@ pub const METHODS: &[GrpcMethodAuthz] = &[
         "/rustbgpd.v1.EvpnService/ApplyEvpnRuntime",
         AuthTier::OperatorOnly,
     ),
+    method(
+        "rustbgpd.v1.VrfService",
+        "ListVrfs",
+        "/rustbgpd.v1.VrfService/ListVrfs",
+        AuthTier::SensitiveRead,
+    ),
 ];
 
 /// Paths of removed RPCs, matching `grpc.retired_methods` in
@@ -1039,7 +1045,7 @@ mod tests {
     const STABLE_SURFACE_JSON: &str =
         include_str!("../../../docs/reference/v1-stable-surface.json");
     const READ_TOTAL: &str = "| `read` | 1 | 0.7% |";
-    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 76 | 56.3% |";
+    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 77 | 56.6% |";
     const AUTHZ_SOURCE_PATH: &str = "crates/api/src/authz.rs";
     const PRIMARY_PROTO_PATH: &str = "proto/rustbgpd.proto";
     const ADDITIONAL_PROTO_PATHS: &[&str] =
@@ -1279,7 +1285,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
 
         assert_eq!(matrix_methods, proto_methods);
-        assert_eq!(METHODS.len(), 135);
+        assert_eq!(METHODS.len(), 136);
     }
 
     #[test]
@@ -1336,7 +1342,7 @@ mod tests {
     #[test]
     fn method_matrix_tier_counts_match_inventory() {
         assert_eq!(method_count_by_tier(AuthTier::Read), 1);
-        assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 76);
+        assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 77);
         assert_eq!(method_count_by_tier(AuthTier::Mutating), 21);
         assert_eq!(method_count_by_tier(AuthTier::OperatorOnly), 37);
     }
@@ -1489,6 +1495,14 @@ mod tests {
     }
 
     #[test]
+    fn vrf_listing_is_sensitive_read() {
+        assert_eq!(
+            method_authz("/rustbgpd.v1.VrfService/ListVrfs").map(|method| method.tier),
+            Some(AuthTier::SensitiveRead)
+        );
+    }
+
+    #[test]
     fn machine_readable_inventory_matches_method_matrix() {
         let actual = serde_json::from_str::<serde_json::Value>(INVENTORY_JSON)
             .expect("docs/reference/grpc-method-inventory.json must be valid JSON");
@@ -1565,7 +1579,7 @@ mod tests {
 
     #[test]
     fn markdown_totals_rejects_stale_percentage() {
-        let stale = INVENTORY_MD.replace(SENSITIVE_TOTAL, "| `sensitive_read` | 76 | 57.0% |");
+        let stale = INVENTORY_MD.replace(SENSITIVE_TOTAL, "| `sensitive_read` | 77 | 57.0% |");
         assert_eq!(
             verify_markdown_totals(&stale, &fixture_totals(), METHODS.len()),
             Err("percentage mismatch")

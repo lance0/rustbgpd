@@ -62,6 +62,8 @@ mod runtime_state;
 #[path = "../crates/evpn-linux/src/linux/scripted_socket.rs"]
 mod scripted_socket;
 mod sd_notify;
+#[cfg(target_os = "linux")]
+mod srv6_edge;
 #[cfg(test)]
 mod test_support;
 
@@ -5470,6 +5472,10 @@ async fn run<T>(
             e,
         );
     }));
+    #[cfg(target_os = "linux")]
+    let srv6_plan = config.resolve_srv6().unwrap_or_else(|e| {
+        fatal_startup_error("SRv6 VPN failed to re-resolve after validation", e);
+    });
     let evpn_managed_netdevs =
         std::sync::Arc::new(config.resolve_managed_netdevs().unwrap_or_else(|e| {
             fatal_startup_error(
@@ -7098,7 +7104,26 @@ async fn run<T>(
     let last_sighup_reload_read = Arc::clone(&last_sighup_reload);
     let waiting_edits_removed = Arc::clone(&config_transaction_controller.waiting_edits_removed);
     let accepted_for_last_reload = accepted_rx.clone();
+    #[cfg(target_os = "linux")]
+    let mut srv6_owner = srv6_edge::spawn(
+        srv6_plan,
+        &rib_tx,
+        runtime_state_directory
+            .as_ref()
+            .expect("pinned runtime state"),
+    );
     let mut serve_config = ServeConfig {
+        #[cfg(target_os = "linux")]
+        vrf_status: {
+            let status = srv6_owner.as_ref().map(|owner| owner.status.clone());
+            Arc::new(move || {
+                status
+                    .as_ref()
+                    .map_or_else(Vec::new, srv6_edge::read_status)
+            })
+        },
+        #[cfg(not(target_os = "linux"))]
+        vrf_status: Arc::new(Vec::new),
         asn: config.global.asn,
         router_id: config.global.router_id.clone(),
         listen_port: u32::from(config.global.listen_port),
@@ -7816,6 +7841,21 @@ async fn run<T>(
                         "gRPC supervisor exited unexpectedly; the gRPC API stays down until the daemon restarts"
                     );
                 }
+            }
+            result = async {
+                #[cfg(target_os = "linux")]
+                if let Some(owner) = srv6_owner.as_mut() {return (&mut owner.task).await;}
+                std::future::pending::<Result<Result<(),String>,tokio::task::JoinError>>().await
+            } => {
+                #[cfg(target_os = "linux")]
+                drop(srv6_owner.take());
+                // Like the FIB and EVPN owners, it does not end BGP. Its
+                // status stays not ready, and its receipts let the next
+                // start take over or remove what is in the kernel.
+                error!(
+                    ?result,
+                    "SRv6 VPN owner exited unexpectedly; SRv6 VRFs stay unmanaged until the daemon restarts"
+                );
             }
             result = &mut dampening_control_handle => {
                 dampening_control_exited = true;
@@ -8549,6 +8589,16 @@ async fn run<T>(
         }
     }
 
+    // Keep the local SIDs installed until the peer sessions close: withdraw
+    // the local VPN routes while sessions are still up, then let the owner
+    // remove its SIDs after the PeerManager drain below.
+    #[cfg(target_os = "linux")]
+    if let Some(owner) = srv6_owner.as_mut()
+        && !owner.withdraw().await
+    {
+        component_failed = true;
+    }
+
     // 1.9a Drain the EVPN local-MAC originator first — BEFORE the
     // peer manager shutdown — so its Type 2 Withdraws ride the still-
     // open BGP sessions to peers. `RibUpdate::WithdrawEvpn` recomputes
@@ -8672,23 +8722,40 @@ async fn run<T>(
     // 2. Tell PeerManager to shut down and wait for it to finish draining all
     // peers (unless the supervision arm already observed its exit and consumed
     // the handle).
-    let peer_manager_drain = shutdown_wait(None, &stop_waiting, async {
+    let peer_manager_closed = shutdown_wait(None, &stop_waiting, async {
         let stop = if restart_prepared {
             PeerManagerCommand::ShutdownForRestart
         } else {
             PeerManagerCommand::Shutdown
         };
-        let _ = peer_mgr_tx.send(stop).await;
+        let sent = peer_mgr_tx.send(stop).await.is_ok();
         if !peer_mgr_exited && let Err(e) = peer_mgr_handle.await {
             error!(error = %e, "peer manager task panicked");
+            return false;
         }
+        sent && !peer_mgr_exited
     })
     .await;
-    if let Some(reason) = peer_manager_drain.abandoned() {
+    if let Some(reason) = peer_manager_closed.abandoned() {
         warn!(
             reason,
             "stopped waiting for the peer manager; peers may not receive a Cease"
         );
+    }
+
+    // Remove the local SIDs only after the peer sessions have closed. An
+    // abandoned stop keeps them and their receipts for the next start.
+    #[cfg(target_os = "linux")]
+    if let Some(owner) = srv6_owner.take() {
+        let sessions_closed = matches!(&peer_manager_closed, ShutdownWait::Completed(true));
+        if !sessions_closed {
+            warn!(
+                "SRv6 VPN stop did not see the peer sessions close cleanly; SIDs and receipts kept for recovery"
+            );
+        }
+        if !owner.cleanup(sessions_closed).await {
+            component_failed = true;
+        }
     }
 
     // 2.3 ADR-0140 clean-shutdown release: with the EVPN sessions closed,
@@ -16272,6 +16339,9 @@ peer_group = "plain"
             evpn_ip_vrfs: Vec::new(),
             managed_netdevs: crate::config::ManagedNetdevsConfig::default(),
             fib_tables: Vec::new(),
+            vrfs: Vec::new(),
+            srv6: None,
+            srv6_locators: Vec::new(),
             bfd_profiles: Vec::new(),
             apply_bum_enforcement: false,
             inbound_admission: crate::config::InboundAdmissionConfig::default(),

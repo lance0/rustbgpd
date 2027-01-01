@@ -13360,3 +13360,49 @@ async fn config_diff_agrees_with_the_coordinator_of_the_started_daemon() {
     }
     assert!(applied > 20 && missing > 20, "{applied} {missing}");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn evpn_apply_cannot_reuse_a_startup_vrf_table_omitted_from_the_request() {
+    let plain = load_runtime_test_config(minimal_runtime_candidate_toml(), "plain");
+    let baseline = load_runtime_test_config(
+        &format!(
+            "{}\n{}",
+            minimal_runtime_candidate_toml(),
+            r#"
+[srv6]
+source_address="fd00:1::1"
+underlay_device="uplink"
+[[srv6_locators]]
+name="site"
+prefix="fd00:2::/48"
+[[vrfs]]
+name="red"
+device="red"
+table_id=5000
+rd="65001:10"
+export_route_targets=["65001:10"]
+locator="site"
+"#
+        ),
+        "startup",
+    );
+    let apply = EvpnRuntimeReloadApply::new(
+        empty_evpn_runtime_coordinator(),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(TestRuntimeConverger::ok()),
+        baseline,
+    );
+    apply.set_committed_config(&plain);
+    let candidate = load_runtime_test_config(ip_vrf_runtime_candidate_toml(), "colliding table");
+    for validate_only in [true, false] {
+        let err = apply
+            .apply_candidate_config(&candidate, validate_only)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err,GrpcEvpnRuntimeApplyError::FailedPrecondition(ref message) if message.contains("5000") && message.contains("red")),
+            "{err:?}"
+        );
+    }
+}

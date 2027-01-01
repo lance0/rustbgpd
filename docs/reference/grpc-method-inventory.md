@@ -281,6 +281,12 @@ shape itself does not raise the tier.
 | `SetEthernetSegmentDrain` | `operator_only` | ADR-0084 manual Ethernet Segment drain/undrain. Draining withdraws the ES's Type 4/EAD routes and the member VNIs' local Type 2 routes and suppresses new local-MAC origination — traffic-impacting origination control that redirects live customer traffic onto remote PEs' backup paths (a step above the per-key, restorative duplicate-MAC clear). Owns the `operator` drain reason only (ADR-0085): reasons compose, so the response's `drained` is the composed state and `reasons` lists what holds (an operator undrain does not override a `link` drain from the interface binding). Runtime-only and in-memory; restart clears it (bound segments re-evaluate carrier at startup). |
 | `ApplyEvpnRuntime` | `operator_only` | ADR-0063 full-candidate EVPN runtime validation/apply entry point. `validate_only` and no-op applies are bounded; supported shapes converge live and commit a new generation (single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine, additive build-up, atomic tenant teardown, `ip_vrf` relink, decomposable mixed edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds, Ethernet Segment link-binding updates, and `[evpn_core_isolation]` updates that can bring CE interfaces down). Operator-only because its scope extends to multi-object teardown, ES removal (same blast radius as `SetEthernetSegmentDrain`), and core-isolation link control. L3VNI/device/table IP-VRF identity redefine remains restart-required by design; unsupported dependency cycles fail closed before commit and later convergence failures fail-stop on the last committed generation. Request TOML can contain credentials and must be audit-redacted. Defense-in-depth source confinement for callers below `operator_only` remains in the converger; errors remain redacted for every caller. |
 
+### VrfService (1 RPC)
+
+| RPC | Tier | Notes |
+|-----|------|-------|
+| `ListVrfs` | `sensitive_read` | Alpha read-only status for configured `[[vrfs]]`: name, table id, RD, assigned SRv6 SIDs (full addresses), readiness and reason, and announced route count. Discloses VRF and SID topology; no mutating surface. Outside the narrow v1 contract. |
+
 ### gnmi.gNMI (4 RPCs)
 
 | RPC | Tier | Notes |
@@ -295,10 +301,10 @@ shape itself does not raise the tier.
 | Tier | Count | % |
 |------|------:|--:|
 | `read` | 1 | 0.7% |
-| `sensitive_read` | 76 | 56.3% |
-| `mutating` | 21 | 15.6% |
-| `operator_only` | 37 | 27.4% |
-| **Total** | **135** | **100%** |
+| `sensitive_read` | 77 | 56.6% |
+| `mutating` | 21 | 15.4% |
+| `operator_only` | 37 | 27.2% |
+| **Total** | **136** | **100%** |
 
 (Counts include `SetGracefulShutdown` as one `NeighborService` RPC. The total
 includes the four `gnmi.gNMI` RPCs; the remainder are native `rustbgpd.v1`

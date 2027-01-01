@@ -51,7 +51,7 @@ use netlink_sys::AsyncSocket;
 use rtnetlink::Handle;
 use rustbgpd_evpn::ip_vrf::{IpVrfRouteDump, IpVrfStatus, IpVrfTable, probe as probe_ip_vrf};
 use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, LocalMacObservation, MacAddress};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -87,7 +87,9 @@ mod request;
 mod routes;
 #[cfg(test)]
 mod scripted_socket;
+pub mod srv6;
 mod vlan_tunnel;
+pub mod vrf_routes;
 
 pub use links::{extract_altnames, read_addresses, read_every_link, read_links};
 #[cfg(test)]
@@ -110,6 +112,12 @@ pub struct LinuxDataplane {
     // Keep the multicast driver alive after the initial link dump.
     _observer: Handle,
     fdb_request: request::FdbRequest,
+    /// Fan-out of route and link notifications from the existing listener
+    /// to VRF route observers. With no receiver, the listener skips event
+    /// construction. Kept weak on purpose: when the listener exits its last
+    /// strong reference drops, closing existing observers and making later
+    /// subscriptions fall back to polling.
+    route_events: Option<std::sync::Weak<vrf_routes::RouteEvents>>,
     /// Per address family: whether `ENETUNREACH` proves that a VRF has no
     /// route. Read from the policy rules at most once for each route read.
     unreachable_means_gone: [Option<bool>; 2],
@@ -169,6 +177,20 @@ pub struct LinuxDataplane {
     vlan_inventory_required: bool,
 }
 
+/// Use the live route-event feed while its listener exists; otherwise hand out
+/// a closed receiver so the observer runs polling-only.
+fn vrf_route_events(
+    route_events: Option<&std::sync::Weak<vrf_routes::RouteEvents>>,
+    table: u32,
+    state: &Arc<watch::Sender<vrf_routes::VrfPrefixes>>,
+) -> vrf_routes::RouteWake {
+    route_events
+        .and_then(std::sync::Weak::upgrade)
+        .map_or_else(vrf_routes::polling_events, |events| {
+            events.subscribe(table, state)
+        })
+}
+
 impl LinuxDataplane {
     /// Debug-build instrumentation: FDB request counts at the netlink
     /// boundary (host dumps, exact key lookups, port VLAN scans).
@@ -186,6 +208,32 @@ impl LinuxDataplane {
     /// lost.
     pub fn take_local_host_reader(&mut self) -> Option<LocalHostReader> {
         self.local_host_reader.take()
+    }
+
+    /// Observe one VRF routing table through this dataplane's existing route
+    /// and link listener. The initial snapshot is part of the returned
+    /// handle's state: a failed dump reports [`vrf_routes::VrfPrefixes::Unknown`].
+    ///
+    /// # Errors
+    /// [`DataplaneError::Io`] when the request socket cannot be opened,
+    /// [`DataplaneError::InvalidArgument`] for the wildcard table zero.
+    ///
+    /// When the multicast listener is unavailable, or exits later, the returned
+    /// observer is polling-only: it still takes the initial snapshot and
+    /// re-reads the table periodically.
+    pub async fn observe_vrf_routes(
+        &self,
+        table: u32,
+    ) -> Result<vrf_routes::VrfRouteObserver, DataplaneError> {
+        if table == 0 {
+            return Err(DataplaneError::InvalidArgument(
+                "VRF route observation requires a nonzero table".into(),
+            ));
+        }
+        let source = request::FdbRequest::for_vrf()?;
+        let state = vrf_routes::initial_state();
+        let events = vrf_route_events(self.route_events.as_ref(), table, &state);
+        Ok(vrf_routes::spawn(table, source, events, state).await)
     }
 
     /// Open a netlink socket and spawn the rtnetlink connection task.
@@ -254,6 +302,7 @@ impl LinuxDataplane {
         //   window instead of the 60 s periodic dump.
         //   `notify::classify_link_event` keeps container-runtime
         //   veth churn out of the wake path.
+        let mut route_feed = true;
         for (group, name) in [
             (notify::RTNLGRP_NEIGH, "RTNLGRP_NEIGH"),
             (notify::RTNLGRP_IPV4_ROUTE, "RTNLGRP_IPV4_ROUTE"),
@@ -261,6 +310,9 @@ impl LinuxDataplane {
             (link_carrier::RTNLGRP_LINK, "RTNLGRP_LINK"),
         ] {
             if let Err(e) = connection.socket_mut().socket_mut().add_membership(group) {
+                if group != notify::RTNLGRP_NEIGH {
+                    route_feed = false;
+                }
                 warn!(
                     error = %e,
                     group_name = name,
@@ -330,6 +382,8 @@ impl LinuxDataplane {
         // the same full pass, so one that is waiting covers all that come
         // before it is taken, and a burst cannot queue up passes.
         let (kernel_event_tx, kernel_event_rx) = mpsc::channel(1);
+        let route_events_for_notify = Arc::new(vrf_routes::RouteEvents::default());
+        let route_events = route_feed.then(|| Arc::downgrade(&route_events_for_notify));
         let cache_for_notify = Arc::clone(&link_cache);
         let on_observation_drop: ObservationDropHook = Arc::new(on_observation_drop);
         let resync_needed = Arc::new(Notify::new());
@@ -342,6 +396,7 @@ impl LinuxDataplane {
             on_observation_drop,
             Arc::clone(&resync_needed),
             Arc::clone(&host_places),
+            route_events_for_notify,
         ));
         let (local_host_reader, queries) = LocalHostReader::channel(Arc::clone(&resync_needed));
         tokio::spawn(local_hosts::serve(
@@ -370,6 +425,7 @@ impl LinuxDataplane {
         Ok(Self {
             _observer: handle,
             fdb_request,
+            route_events,
             unreachable_means_gone: [None; 2],
             link_cache,
             local_mac_rx: Some(local_mac_rx),
@@ -410,6 +466,10 @@ fn publish_link_cache(
 /// Drain the unsolicited multicast message stream and forward
 /// classified observations to the daemon. Exits when the upstream
 /// connection task closes the stream.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one shared netlink listener fans out to independent consumers"
+)]
 async fn notify_loop(
     mut messages: futures::channel::mpsc::UnboundedReceiver<(
         netlink_packet_core::NetlinkMessage<RouteNetlinkMessage>,
@@ -421,6 +481,7 @@ async fn notify_loop(
     on_observation_drop: ObservationDropHook,
     resync_needed: Arc<Notify>,
     host_places: local_hosts::SharedHostPlaces,
+    route_events: Arc<vrf_routes::RouteEvents>,
 ) {
     // A lost observation leaves the originator's host list wrong until it
     // is compared with the kernel again.
@@ -438,6 +499,7 @@ async fn notify_loop(
             NetlinkPayload::Overrun(_) => {
                 on_observation_drop("netlink_overrun");
                 let _ = kernel_event_tx.try_send(KernelEvent::KernelStateChanged);
+                route_events.invalidate_all();
                 continue;
             }
             _ => continue,
@@ -484,20 +546,22 @@ async fn notify_loop(
                     let _ = kernel_event_tx.try_send(KernelEvent::KernelStateChanged);
                 }
             }
-            RouteNetlinkMessage::NewRoute(route)
-                if notify::classify_route(&route, notify::RouteEventKind::New) =>
-            {
+            RouteNetlinkMessage::NewRoute(route) => {
+                route_events.notify_route(&route);
                 // `try_send` is right here: the actor's coalesce
                 // window collapses bursts into a single pass, so
                 // backpressure adds latency, not correctness. A
                 // dropped wake is recovered by the next periodic
                 // dump anyway.
-                let _ = kernel_event_tx.try_send(KernelEvent::KernelStateChanged);
+                if notify::classify_route(&route, notify::RouteEventKind::New) {
+                    let _ = kernel_event_tx.try_send(KernelEvent::KernelStateChanged);
+                }
             }
-            RouteNetlinkMessage::DelRoute(route)
-                if notify::classify_route(&route, notify::RouteEventKind::Del) =>
-            {
-                let _ = kernel_event_tx.try_send(KernelEvent::KernelStateChanged);
+            RouteNetlinkMessage::DelRoute(route) => {
+                route_events.notify_route(&route);
+                if notify::classify_route(&route, notify::RouteEventKind::Del) {
+                    let _ = kernel_event_tx.try_send(KernelEvent::KernelStateChanged);
+                }
             }
             // `RTNLGRP_LINK` drift feed: bridge-port flag / state
             // writes (BUM-filter + AC-gate enforcement surface),
@@ -507,6 +571,7 @@ async fn notify_loop(
             // wake path; our own port writes echo here and cost one
             // coalesced no-op pass.
             RouteNetlinkMessage::NewLink(link) | RouteNetlinkMessage::DelLink(link) => {
+                route_events.invalidate_all();
                 // Classify against a reference-counted snapshot: a deep
                 // clone per event would be a per-event allocation on a
                 // group that is chatty under host container churn.
@@ -1188,6 +1253,37 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn route_event_receiver_falls_back_to_polling_after_listener_loss() {
+        let table = 1001;
+        let state = vrf_routes::initial_state();
+        let no_feed = vrf_route_events(None, table, &state);
+        assert!(
+            no_feed.has_changed().is_err(),
+            "a dataplane without a route feed must hand out a polling-only receiver"
+        );
+
+        let events = Arc::new(vrf_routes::RouteEvents::default());
+        let weak = Arc::downgrade(&events);
+        let mut live = vrf_route_events(Some(&weak), table, &state);
+        assert!(!live.has_changed().unwrap(), "live feed starts quiet");
+        events.invalidate_all();
+        assert!(live.has_changed().unwrap(), "live feed wakes observers");
+        live.borrow_and_update();
+
+        drop(events);
+        assert!(
+            live.has_changed().is_err(),
+            "listener loss closes existing observers"
+        );
+        assert!(
+            vrf_route_events(Some(&weak), table, &state)
+                .has_changed()
+                .is_err(),
+            "a new subscriber after listener loss must poll"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires iproute2 and permission to create a network namespace"]
     async fn fdb_reconnect_preserves_multicast_feeds() {
@@ -1394,6 +1490,7 @@ mod tests {
             hook,
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         )
         .await;
 
@@ -1507,6 +1604,7 @@ mod tests {
             hook,
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         )
         .await;
 
@@ -1566,6 +1664,7 @@ mod tests {
             obs_tx,
             event_tx,
             hook,
+            Arc::default(),
             Arc::default(),
             Arc::default(),
         ));
@@ -1687,6 +1786,7 @@ mod tests {
             hook,
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         )
         .await;
 
@@ -1739,6 +1839,7 @@ mod tests {
             event_tx,
             hook,
             Arc::clone(&resync_needed),
+            Arc::default(),
             Arc::default(),
         )
         .await;
@@ -1801,6 +1902,7 @@ mod tests {
                 event_tx,
                 Arc::new(|_| {}),
                 Arc::clone(&resync_needed),
+                Arc::default(),
                 Arc::default(),
             )
             .await;

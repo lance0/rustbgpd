@@ -2612,6 +2612,8 @@ mod rpki;
 mod rpol;
 mod schema_choices;
 mod schema_ranges;
+#[cfg(target_os = "linux")]
+mod srv6;
 mod telemetry;
 mod transaction;
 mod transport_auth;

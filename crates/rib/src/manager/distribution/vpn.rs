@@ -1,4 +1,5 @@
 use super::export_memo::TypedExport;
+use super::{AdjRibIn, LOCAL_PEER, RibCommandError};
 use super::{
     Afi, HashSet, OutboundCommitBatch, PolicyChain, RibManager, RouteContext, Safi, route_type,
     should_suppress_ibgp_inner, vpn_route_family, vpn_routes_equal_for_target, warn,
@@ -14,6 +15,50 @@ use crate::update::{ExactExportKey, OutboundRouteUpdate, SharedGroupEncode};
 use rustbgpd_policy::PolicyAction;
 use rustbgpd_wire::{ExtendedCommunity, VpnAddressFamily, VpnRouteKey};
 use std::sync::Arc;
+
+impl RibManager {
+    pub(in crate::manager) fn inject_vpn(
+        &mut self,
+        local: crate::route::LocalVpnRoute,
+    ) -> Result<(), RibCommandError> {
+        let mut route = VpnRibRoute::try_from(local)?;
+        let key = route.key();
+        self.attr_intern.intern(&mut route.attributes);
+        let replaced = self
+            .ribs
+            .entry(LOCAL_PEER)
+            .or_insert_with(|| AdjRibIn::new(LOCAL_PEER))
+            .insert_vpn(route);
+        self.recompute_vpn_keys(&HashSet::from([key]));
+        self.defer_attr_gc(usize::from(replaced));
+        self.sync_attr_intern_gauge();
+        Ok(())
+    }
+
+    pub(in crate::manager) fn withdraw_vpn(
+        &mut self,
+        nlri_key: VpnRouteKey,
+    ) -> Result<(), RibCommandError> {
+        let key = VpnRibRouteKey {
+            nlri_key,
+            path_id: 0,
+        };
+        if !self
+            .ribs
+            .get_mut(&LOCAL_PEER)
+            .is_some_and(|rib| rib.withdraw_vpn(&key))
+        {
+            return Err(RibCommandError::not_found(format!(
+                "local VPN route {nlri_key:?} not found"
+            )));
+        }
+        self.recompute_vpn_keys(&HashSet::from([key.clone()]));
+        self.retire_exact_export_rejections([ExactExportKey::Vpn(key)]);
+        self.defer_attr_gc(1);
+        self.sync_attr_intern_gauge();
+        Ok(())
+    }
+}
 
 /// The wire AFI/SAFI pair for a VPN RD+prefix identity.
 fn vpn_afi_safi(key: &VpnRouteKey) -> (Afi, Safi) {

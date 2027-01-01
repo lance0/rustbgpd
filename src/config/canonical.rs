@@ -8,7 +8,7 @@ use super::{
     EvpnCoreIsolationConfig, EvpnInstanceConfig, EvpnIpVrfConfig, FibTableConfig, FlowSpecConfig,
     Global, GnmiDialoutConfig, InboundAdmissionConfig, ManagedNetdevsConfig, MrtConfig,
     NeighborList, PeerGroupConfig, PolicyConfig, PolicyExplainConfig, PolicyRejectRetentionConfig,
-    PolicyStatementConfig, RpkiConfig, SecurityConfig,
+    PolicyStatementConfig, RpkiConfig, SecurityConfig, Srv6Config, Srv6LocatorConfig, VrfConfig,
 };
 
 const STATEMENT_CHUNK_LEN: usize = 256;
@@ -482,12 +482,22 @@ struct CanonicalConfig<'a> {
     evpn_core_isolation: &'a Option<EvpnCoreIsolationConfig>,
     evpn_ip_vrfs: &'a [EvpnIpVrfConfig],
     fib_tables: &'a [FibTableConfig],
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    vrfs: &'a [VrfConfig],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    srv6: &'a Option<Srv6Config>,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    srv6_locators: &'a [Srv6LocatorConfig],
     #[serde(skip_serializing_if = "Option::is_none")]
     managed_netdevs: Option<&'a ManagedNetdevsConfig>,
     bfd_profiles: &'a [BfdProfileConfig],
     apply_bum_enforcement: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     inbound_admission: Option<&'a InboundAdmissionConfig>,
+}
+
+fn slice_is_empty<T>(values: &&[T]) -> bool {
+    values.is_empty()
 }
 
 impl<'a> CanonicalConfig<'a> {
@@ -510,6 +520,9 @@ impl<'a> CanonicalConfig<'a> {
             evpn_core_isolation,
             evpn_ip_vrfs,
             fib_tables,
+            vrfs,
+            srv6,
+            srv6_locators,
             managed_netdevs,
             bfd_profiles,
             apply_bum_enforcement,
@@ -544,6 +557,9 @@ impl<'a> CanonicalConfig<'a> {
             evpn_core_isolation,
             evpn_ip_vrfs,
             fib_tables,
+            vrfs,
+            srv6,
+            srv6_locators,
             managed_netdevs: optional_section(managed_netdevs, optional_sections),
             bfd_profiles,
             apply_bum_enforcement: *apply_bum_enforcement,

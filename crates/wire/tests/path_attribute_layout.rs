@@ -37,6 +37,10 @@ fn path_attribute_is_sized_by_its_largest_unboxed_payload() {
         ("PmsiTunnelPartial", size_of::<PmsiTunnel>()),
         ("OnlyToCustomer", size_of::<u32>()),
         ("OnlyToCustomerPartial", size_of::<u32>()),
+        (
+            "OriginatedPrefixSid",
+            size_of::<rustbgpd_wire::attribute::OriginatedPrefixSid>(),
+        ),
         ("Unknown", size_of::<RawAttribute>()),
     ];
     let largest_payload_size = payloads

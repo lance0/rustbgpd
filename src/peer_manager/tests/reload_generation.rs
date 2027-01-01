@@ -2077,7 +2077,7 @@ async fn assert_generation_operator_read_boundaries(
     } else {
         RsFixture::new()
     };
-    let prior = fixture.load();
+    let prior = Box::new(fixture.load());
     let mut harness = GenerationHarness::new(&prior);
     let (mut candidate, prepared) = if dataset {
         harness
@@ -2341,7 +2341,7 @@ async fn assert_generation_operator_read_boundaries(
             },
             "{outcome:?}"
         );
-        assert_eq!(harness.mgr.current_config, prior);
+        assert_eq!(harness.mgr.current_config, *prior);
     } else {
         assert!(
             matches!(outcome, ReloadGenerationOutcome::Applied(_)),

@@ -117,6 +117,9 @@ pub use linux::link_carrier::{
 pub use linux::{extract_altnames, read_addresses, read_every_link, read_links};
 
 #[cfg(target_os = "linux")]
+pub use linux::vrf_routes::{VrfPrefixes, VrfRouteObserver};
+
+#[cfg(target_os = "linux")]
 pub use linux::nexthop_raw::{
     NexthopError, NexthopGroupMember, NexthopSocket, NexthopValidationError,
 };

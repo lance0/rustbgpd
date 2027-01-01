@@ -5107,6 +5107,16 @@ pub enum RibUpdate {
         /// Completion reply: whether the rule was removed, and its tag.
         reply: oneshot::Sender<Result<InjectedRemoval, RibCommandError>>,
     },
+    /// Insert or replace the local path for one VPN RD and prefix.
+    InjectVpn {
+        route: Box<crate::route::LocalVpnRoute>,
+        reply: oneshot::Sender<Result<(), RibCommandError>>,
+    },
+    /// Withdraw only the local path; a learned path may take its place.
+    WithdrawVpn {
+        key: rustbgpd_wire::VpnRouteKey,
+        reply: oneshot::Sender<Result<(), RibCommandError>>,
+    },
     /// Inject a locally-originated EVPN route (RFC 7432).
     ///
     /// Entry point for controller-driven injection — an SDN controller
@@ -5745,6 +5755,8 @@ impl RibUpdate {
             | Self::InjectLeasedFlowSpec { .. }
             | Self::InjectGuardedFlowSpec { .. }
             | Self::WithdrawGuardedFlowSpec { .. }
+            | Self::InjectVpn { .. }
+            | Self::WithdrawVpn { .. }
             | Self::InjectEvpn { .. }
             | Self::WithdrawEvpn { .. } => RibActorTurnKind::Injection,
             Self::ValidationTables { .. } => RibActorTurnKind::Validation,

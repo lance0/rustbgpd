@@ -350,6 +350,20 @@ fn config_for(definition: &str, field: &str, value: i64) -> Option<String> {
             evpn_toml_with(""),
             value.clamp(1, 4094)
         ),
+        ("VrfConfig", "table_id") | ("Srv6LocatorConfig", "block_len") => {
+            let (table, block) = if field == "table_id" {
+                (value, 32)
+            } else {
+                (10, value)
+            };
+            format!(
+                "{}\n[srv6]\nsource_address=\"fd00:1::1\"\nunderlay_device=\"uplink\"\n\
+                [[srv6_locators]]\nname=\"site\"\nprefix=\"fd00:2::/112\"\nblock_len={block}\n\
+                [[vrfs]]\nname=\"red\"\ndevice=\"red\"\ntable_id={table}\nrd=\"65001:10\"\n\
+                export_route_targets=[\"65001:10\"]\nlocator=\"site\"\n",
+                valid_toml()
+            )
+        }
         ("FibTableConfig", "table_id") => format!(
             "{}\n[[fib_tables]]\nname = \"main\"\ntable_id = {value}\n\
              metric = 100\nfamilies = [\"ipv4_unicast\"]\n",
@@ -458,6 +472,9 @@ fn check_numeric_schema(definition: &str, field: &str, schema: &serde_json::Valu
         })
         .unwrap_or_default();
     if maximum.is_none() && minimum == 0 && excluded.is_empty() {
+        return false;
+    }
+    if !cfg!(target_os = "linux") && matches!(definition, "VrfConfig" | "Srv6LocatorConfig") {
         return false;
     }
     if TYPE_ONLY.contains(&(definition, field)) {
