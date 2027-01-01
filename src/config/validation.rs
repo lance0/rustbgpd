@@ -2687,7 +2687,7 @@ impl Config {
     }
 
     /// True when any static neighbor or dynamic range's referenced peer group
-    /// has an effective `orr_vantage`, but none has `"linkstate"` in its
+    /// has an effective `orr_vantage`, but none has `"linkstate"` or `"linkstate_vpn"` in its
     /// effective `families` — i.e. the BGP-LS topology feed the ORR SPF needs
     /// would be empty. Pure so the warning condition is testable.
     pub(crate) fn orr_vantage_without_linkstate(&self) -> bool {
@@ -2711,6 +2711,7 @@ impl Config {
         if !any_vantage {
             return false;
         }
+        let topology = |f: &String| matches!(f.as_str(), "linkstate" | "linkstate_vpn");
         let static_linkstate = self.neighbors.all().any(|n| {
             let own = &n.families;
             let effective: &[String] = if own.is_empty() {
@@ -2718,10 +2719,9 @@ impl Config {
             } else {
                 own.as_slice()
             };
-            effective.iter().any(|f| f == "linkstate")
+            effective.iter().any(topology)
         });
-        let dynamic_linkstate =
-            dynamic_groups().any(|group| group.families.iter().any(|f| f == "linkstate"));
+        let dynamic_linkstate = dynamic_groups().any(|group| group.families.iter().any(topology));
         !(static_linkstate || dynamic_linkstate)
     }
 
@@ -2761,12 +2761,12 @@ impl Config {
         if self.orr_vantage_without_linkstate() {
             advisories.push(ConfigAdvisory {
                 headline: "orr_vantage is configured but no neighbor negotiates the \
-                           \"linkstate\" family.",
+                           \"linkstate\" or \"linkstate_vpn\" family.",
                 detail: "The optimal-route-reflection SPF runs on the BGP-LS topology feed, and\n\
                          nothing feeds it: the topology stays permanently empty, every vantage\n\
                          stays unresolved, and best-path selection falls back to the standard\n\
                          IGP-metric comparison for every client — the orr_vantage settings in\n\
-                         this config have no effect. Add \"linkstate\" to the families of the\n\
+                         this config have no effect. Add \"linkstate\" or \"linkstate_vpn\" to the families of the\n\
                          neighbor carrying the BGP-LS feed, or remove orr_vantage from the\n\
                          neighbors and peer groups that set it. See\n\
                          docs/adr/0095-optimal-route-reflection.md."

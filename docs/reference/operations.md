@@ -308,8 +308,9 @@ these are things to look at, not failures. These conditions are counted today:
    from legacy omission. It clears by writing an explicit pair: root
    `config_epoch = 1` with `[global] ebgp_requires_policy = false`, or
    `config_epoch = 2` with `ebgp_requires_policy = true`;
-3. `orr_vantage` configured while no neighbor negotiates the `linkstate`
-   family, so the optimal-route-reflection topology feed stays empty;
+3. `orr_vantage` configured while no neighbor negotiates the `linkstate` or
+   `linkstate_vpn` family, so the optimal-route-reflection topology feed stays
+   empty;
 4. a native gRPC TLS expiry value (`server_leaf`, `server_bundle_min` or
    `client_ca_bundle_min`) whose `notAfter`, including a past date, falls
    within a positive `tls_expiry_warning_seconds` window. The window is `0`

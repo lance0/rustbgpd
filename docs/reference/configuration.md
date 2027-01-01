@@ -8729,7 +8729,7 @@ because another setting is missing or off:
 
 | Setting | Has no effect |
 |---------|---------------|
-| `orr_vantage` | when no neighbor or dynamic range has `linkstate` in its effective families |
+| `orr_vantage` | when no neighbor or dynamic range has `linkstate` or `linkstate_vpn` in its effective families |
 | `gr_restart_time`, `gr_peer_restart_time_max`, `gr_stale_routes_time`, `llgr_stale_time` | while `graceful_restart = false` |
 | `max_prefix_action`, `max_prefix_restart_seconds` | without an inbound limit: `max_prefixes`, a `max_prefixes_<family>` key, or an enabled `add_path.receive_max` |
 | `max_prefix_warning_percent` | without `max_prefixes` or a `max_prefixes_<family>` key |
