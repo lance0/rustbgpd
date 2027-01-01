@@ -405,8 +405,11 @@ impl PeerSession {
     /// the stop itself and the report before it. Without a NOTIFICATION only
     /// where that keeps our routes at the peer (a Graceful Restart helper
     /// that did not negotiate RFC 8538) and we do not forward for it: kernel
-    /// and EVPN state goes away with the daemon, so kept routes would lead
-    /// traffic here to be dropped.
+    /// state, EVPN tunnels and local SIDs included, goes away with the daemon,
+    /// so kept routes would lead traffic here to be dropped. What we forward
+    /// for is read now, from the source of our OPEN's forwarding bits: a family
+    /// that closes this way also has its bit set after the restart, and the
+    /// helper keeps the routes until End-of-RIB (RFC 4724 section 4.2).
     pub(super) fn prepared_restart_close(
         &self,
         negotiated: &rustbgpd_fsm::NegotiatedSession,
@@ -431,9 +434,7 @@ impl PeerSession {
         if negotiated.peer_notification_gr {
             return close(false, keeps, "notification graceful restart");
         }
-        let refused = if families.contains(&(Afi::L2Vpn, Safi::Evpn)) {
-            "EVPN neighbor"
-        } else if kernel_routes {
+        let refused = if kernel_routes {
             "routes installed in the kernel"
         } else if self.config.interface_only {
             "interface-only neighbor"

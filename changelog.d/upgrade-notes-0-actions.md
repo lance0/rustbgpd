@@ -232,9 +232,10 @@
   now applies to IPv6 unicast. Its family test counts toward size and
   evaluation limits. Tests for raw route target and origin removal now
   match across encodings, as the running policy already did.
-- If a plain GR session negotiates `l2vpn_evpn`, `prepare-restart` shows
-  `EVPN neighbor`. Expect to lose **all families on that session**,
-  including unicast and VPN routes, even on a pure reflector.
+- On the stop of 0.90.4, a plain GR session with `l2vpn_evpn` shows
+  `EVPN neighbor` in `prepare-restart`. Expect to lose **all families on that
+  session**, including unicast and VPN routes, even on a pure reflector. The
+  new version keeps them unless it forwards for one of the families.
 - Check each family after replay. If the peer itself sets Restart State,
   rustbgpd sends [End-of-RIB](../docs/reference/configuration.md#planned-restart-wait-for-returning-neighbors)
   without waiting for other peers to return. Routes from slower peers can

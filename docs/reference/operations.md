@@ -7406,10 +7406,25 @@ long it can keep the routes, and why:
 | `graceful restart` | yes | without a NOTIFICATION |
 | `notification graceful restart` | yes (RFC 8538) | Cease, as on every stop |
 | `no graceful restart` | no | Cease |
-| `routes installed in the kernel` | no | Cease: this daemon forwards for the neighbor, and it cannot prove that forwarding survives the restart |
-| `EVPN neighbor` | no | Cease for every plain GR session that negotiated `l2vpn_evpn`, even on a pure EVPN route reflector |
+| `routes installed in the kernel` | no | Cease: this daemon forwards for an address family of the session, and it cannot prove that forwarding survives the restart |
 | `dynamic neighbor`, `interface-only neighbor` | no | Cease |
 | `not established`, `the session did not answer` | no | Cease if the session is up at the stop |
+
+The daemon forwards for:
+
+- IPv4 or IPv6 unicast with that family in `[[fib_tables]]`, or both with
+  `honor_blackhole` and `install_blackhole_discard`
+- EVPN with its own `[[evpn_instances]]` or `[[evpn_ip_vrfs]]`
+- VPNv4 and VPNv6 with `[[vrfs]]` for SRv6
+
+One such family is enough for a Cease, which ends all families of the
+session. Neighbors of a route reflector without these settings keep IPv4, IPv6,
+VPN and EVPN routes. VPN and EVPN routes always keep the next hop that they came
+with. If a policy makes the reflector the next hop for unicast, it forwards with
+kernel routes of another program, which a stop of the daemon leaves in place.
+The command and the stop both read the settings in effect at that
+moment, so a reload in between counts. v0.90.4 and earlier send a Cease to
+every plain graceful restart neighbor with EVPN and show `EVPN neighbor`.
 
 A neighbor from a dynamic range shows `dynamic neighbor` after another reason
 too, for example `notification graceful restart, dynamic neighbor`, and has
@@ -7450,7 +7465,13 @@ After the stop, the daemon and its sessions must be back within 00:00:40 at most
 A neighbor's own limits can be shorter, and it may not keep every address family.
 ```
 
-Such a limit isn't in the OPEN, so rustbgpd can't know it. FRR removes the
+If no neighbor in the list keeps routes, the output says that and what to do:
+
+```text
+No neighbor keeps routes through the stop: move the traffic away first, or check that the neighbors have the routes from another router or reflector.
+```
+
+A neighbor's own limit isn't in the OPEN, so rustbgpd can't know it. FRR removes the
 routes after `bgp graceful-restart stalepath-time` (360 seconds by default) if
 that ends before `gr_restart_time`, unless long-lived graceful restart follows.
 SR Linux removes them after `graceful-restart stale-routes-time` (360 seconds by
@@ -7473,7 +7494,10 @@ has a different rule. Check retention with the neighbors you deploy.
 
 - Check retention for each negotiated family. A neighbor that keeps unicast
   routes may drop FlowSpec rules at once, as FRR 10.7.1 does, and its OPEN
-  doesn't tell. If it retains a rule that you withdraw
+  doesn't tell. In a lab with one client session for IPv4, VPNv4 and EVPN,
+  FRR 10.7.1 and GoBGP 4.13.0 kept all three in their BGP tables while the
+  reflector was down for 20 seconds. The EVPN routes were Types 2, 3 and 5.
+  If a neighbor retains a FlowSpec rule that you withdraw
   while the daemon is down, it can keep the old rule until End-of-RIB or
   the end of the restart window.
 - Routes and rules injected over the API are gone after the restart until their

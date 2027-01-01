@@ -41,6 +41,17 @@ fn change_negotiated(session: &mut PeerSession, change: impl FnOnce(&mut Negotia
     session.negotiated = Some(Arc::new(negotiated));
 }
 
+/// A session with unicast, VPN and EVPN, on a daemon that forwards for `kernel`.
+fn reflects(session: &mut PeerSession, kernel: &[(Afi, Safi)]) {
+    session.config.local_forwarding_state =
+        Some(crate::ForwardingStateSource::Configured(kernel.to_vec()));
+    change_negotiated(session, |negotiated| {
+        negotiated
+            .negotiated_families
+            .extend([(Afi::Ipv4, Safi::MplsVpn), (Afi::L2Vpn, Safi::Evpn)]);
+    });
+}
+
 fn numbered_update(number: u32) -> Bytes {
     let mut frame = vec![0_u8; 1024];
     frame[..16].fill(0xff);
@@ -192,7 +203,7 @@ async fn the_reported_time_is_no_longer_than_the_neighbors_own_stale_time() {
 )]
 async fn a_prepared_restart_closes_each_kind_of_neighbor_in_its_way() {
     type Setup = fn(&mut PeerSession);
-    let cases: [(&str, Setup, bool, u64, bool); 13] = [
+    let cases: [(&str, Setup, bool, u64, bool); 15] = [
         ("graceful restart", |_| {}, true, 120, false),
         (
             "graceful restart",
@@ -256,18 +267,30 @@ async fn a_prepared_restart_closes_each_kind_of_neighbor_in_its_way() {
             120,
             false,
         ),
+        // A reflector ends no tunnel: its EVPN and VPN neighbors keep all
+        // families.
         (
-            "EVPN neighbor",
-            |session| {
-                change_negotiated(session, |negotiated| {
-                    negotiated
-                        .negotiated_families
-                        .push((Afi::L2Vpn, Safi::Evpn));
-                });
-            },
+            "graceful restart",
+            |session| reflects(session, &[]),
+            true,
+            120,
+            false,
+        ),
+        // One family that the daemon forwards for is enough: the close is the
+        // same for the whole session.
+        (
+            "routes installed in the kernel",
+            |session| reflects(session, &[(Afi::L2Vpn, Safi::Evpn)]),
             false,
             0,
+            true,
+        ),
+        (
+            "routes installed in the kernel",
+            |session| reflects(session, &[(Afi::Ipv4, Safi::MplsVpn)]),
             false,
+            0,
+            true,
         ),
         (
             "interface-only neighbor",
@@ -370,6 +393,35 @@ async fn a_prepared_restart_closes_each_kind_of_neighbor_in_its_way() {
                 "row {row}: every queued update must arrive"
             );
         }
+    }
+}
+
+/// EVPN instances come and go at run time. What the daemon forwards for when it
+/// stops decides, not what it forwarded for when the session came up.
+#[tokio::test]
+async fn a_prepared_restart_follows_evpn_instances_added_and_removed_live() {
+    const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+    for (before, at_stop) in [(vec![], vec![EVPN]), (vec![EVPN], vec![])] {
+        let roles = Arc::new(super::forwarding_state::CommittedRoles::default());
+        roles.kernel.write().unwrap().clone_from(&before);
+        let (mut session, _rib_rx, peer) = graceful_restart_session().await;
+        reflects(&mut session, &[]);
+        session.config.local_forwarding_state =
+            Some(crate::ForwardingStateSource::Live(roles.clone()));
+        let keeps = |session: &PeerSession| {
+            session
+                .prepared_restart_close(session.negotiated.as_ref().unwrap())
+                .without_notification
+        };
+        assert_eq!(keeps(&session), before.is_empty());
+        roles.kernel.write().unwrap().clone_from(&at_stop);
+        assert_eq!(keeps(&session), at_stop.is_empty());
+        let (frames, _) =
+            close_with_queued_updates(session, peer, PeerCommand::ShutdownForRestart, false).await;
+        assert_eq!(
+            frames.iter().any(|(kind, _)| *kind == NOTIFICATION),
+            !at_stop.is_empty()
+        );
     }
 }
 

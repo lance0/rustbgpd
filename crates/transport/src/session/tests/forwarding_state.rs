@@ -5,8 +5,8 @@ use std::sync::{
 };
 
 #[derive(Debug, Default)]
-struct CommittedRoles {
-    kernel: RwLock<Vec<(Afi, Safi)>>,
+pub(super) struct CommittedRoles {
+    pub(super) kernel: RwLock<Vec<(Afi, Safi)>>,
     reads: AtomicUsize,
 }
 
