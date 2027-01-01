@@ -5,7 +5,8 @@ model=formal/inbound-order/InboundOrder
 source formal/tlc.sh
 check_model 90s 2
 for action in add drop bulk down up eor refresh send detach restart promote \
-    bulk-pass down-pass up-pass eor-pass refresh-pass detach-pass restart-pass promote-pass twice; do
+    bulk-pass down-pass up-pass eor-pass refresh-pass detach-pass restart-pass promote-pass twice \
+    paid-head loaded-head; do
     grep -Fq "\"REACHED $action\"" "$work/model.log" || { echo "$action never reached" >&2; exit 1; }
 done
 
@@ -22,6 +23,9 @@ without supplier History
 without hold History
 without departure History
 without left Fenced
+without paid LaneQuiet 2
+without loaded LaneQuiet 2
+without headpass HeadPriority 2
 without head HeadService 3
 without position Position 3
 without credit Paid 3

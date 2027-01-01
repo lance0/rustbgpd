@@ -509,7 +509,27 @@ async fn outcome(
     }
     BUILD_BASE.set(None);
     let mut stable = vec![true; usize::from(RECEIVERS)];
+    // Meter alternate sources, leaving the others on the direct input path.
+    // Queue everything before the actor starts: each epoch's first two small
+    // messages use free places, then even a one-row withdrawal pays. Size the
+    // fleet for the whole history; this tests ordering, not transport waits.
+    let fleet = crate::ingest_budget::FleetIngest::with_rows(MESSAGES * WIDE as usize);
+    let mut epochs = BTreeMap::new();
     for update in queue(seed, deletes, &mut wires, &mut stable) {
+        let update = match &update {
+            RibUpdate::RoutesReceived {
+                peer, session_id, ..
+            }
+            | RibUpdate::VpnRoutesReceived {
+                peer, session_id, ..
+            } if matches!(peer.addr(), IpAddr::V4(addr) if addr.octets()[3].is_multiple_of(2)) => {
+                let epoch = epochs
+                    .entry((*peer, *session_id))
+                    .or_insert_with(crate::ingest_budget::IngestBudget::new);
+                super::inbound_overtake::meter(&fleet, epoch, update)
+            }
+            _ => update,
+        };
         tx.try_send(update).unwrap();
     }
     let actor = tokio::spawn(manager.run_actor());

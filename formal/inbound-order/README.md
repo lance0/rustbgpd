@@ -49,6 +49,12 @@ table build owns the actor. The same command runs both.
   UPDATE of another session passes them as it passes a bulk message for other
   keys. The daemon closes the lane while FlowSpec validity reads unicast paths.
 
+- `LaneQuiet` forbids a message from passing if it holds fleet rows or
+  its epoch has more than 16 unfinished rows. `HeadPriority` forbids
+  passing an admissible small head that satisfies the same priority rule.
+  `Across` and `Independent` still apply even when the head has no
+  priority. `Paid` counts departure credits, not fleet rows.
+
 The bound counts **admissions**, not polls or milliseconds. Inspections,
 queries and failed attempts that put the same head back spend no admission.
 Each page consumes one item and each dispatch removes one message. With
@@ -64,7 +70,7 @@ This covers both models.
 | `Answered` | RFC 2918 §4 and RFC 7313 §4: the answer is the whole table |
 | `Outbound` | RFC 4724 §4.1 and §4.2 for the marker, RFC 2918 §4 for the refresh |
 | `Release` | RFC 4724 §4.1 |
-| `HeadService`, `Paid` | Our own documentation only: the primary queue |
+| `HeadService`, `Paid`, `LaneQuiet`, `HeadPriority` | Our own documentation only: the primary queue and the fleet input bound |
 | `Inbound`, `Position`, `Fenced`, `Flow` | Internal consistency; no outside source |
 
 ## Action map
@@ -74,8 +80,9 @@ mapping is manual. The overtake tests live in `tests/inbound_overtake.rs`.
 
 | Model | Rust |
 |---|---|
-| `Arrive`, `Across`, `Candidate` | `parked_primaries.rs`: `classify`, `Ahead::could_pass`, `Ahead::passes`, `read_ahead`, `decide_tail` |
-| `CanPass`, `Dispatch`, `Admit` | `mod.rs`: `take_overtake`, `drain_primary_unit`, `run_actor`, `admit_fifo`; `parked_primaries.rs`: `small_head`, `take_candidate`, `admitted`, `put_classified` |
+| `Msg`, `PaidMsg`, `LoadedMsg`, `Priority` | `ingest_budget.rs`: `IngestPermit::holds_fleet_rows`, `IngestPermit::epoch_unfinished`; `parked_primaries.rs`: `priority_peer` |
+| `Arrive`, `Across`, `Candidate` | `parked_primaries.rs`: `classify`, `Ahead::could_pass`, `Ahead::passes`, `priority_peer`, `read_ahead`, `decide_tail` |
+| `CanPass`, `Dispatch`, `Admit` | `mod.rs`: `take_overtake`, `drain_primary_unit`, `run_actor`, `admit_fifo`; `parked_primaries.rs`: `priority_peer`, `small_head`, `take_candidate`, `admitted`, `put_classified` |
 | `Apply`, `Complete`, `Publish` | `mod.rs`: `handle_update`, `traced_route_chunk`; `peer_lifecycle.rs`: `handle_peer_up`, `handle_peer_down`; `route_refresh.rs`: `handle_route_refresh_request`, `resolve_end_of_rib_with_readiness` |
 | `Best` | `../best_path.rs`: `stale_tier`, for the rank of long-lived stale paths |
 | `Begin`, `Independent` | `source_departure.rs`: `install_source_departure`, `SourceDeparture::independent_routes`, `SourceDeparture::owns_no_key_of`; `graceful_restart.rs`: `RetentionPages::source_left` |
@@ -96,8 +103,13 @@ One job detaches a table, marks it stale, or removes a `NO_LLGR` path on
 promotion. Each page represents a full credit's work, including one page
 outside the visible prefixes. Selection and delivery of a page are atomic.
 
-The small message has one row (Rust admits up to 16). A bulk message has
-one visible key. Refresh uses the large-table case (at least 10,000 prefixes
+A small message has one row (Rust admits up to 16). Its classification is
+an input: paid, free with more than 16 unfinished rows in its session
+epoch, or quiet (other free or unmetered input). The model does not count
+permits or simulate their return. It samples one classification per message,
+not changes while parked. Both classes without priority can be passed just
+like bulk messages, which have one visible key. An inbound refresh reply
+is ordinary route input. Refresh uses the large-table case (at least 10,000 prefixes
 including background routes); below that threshold it stays FIFO. The
 model rechecks eligibility at every seam, so it can also try orders lost
 to a one-time parking decision, a read budget or a missed opportunity.
@@ -114,8 +126,9 @@ is atomic here. Other families, Add-Path, policy changes, session collisions
 and the details of best-path ranking are outside this check.
 
 [The recipe](check.sh) requires examples of ordinary and paged passes,
-including two passes of the same head. For each model it then removes one
-rule at a time.
+including two passes of the same head and a quiet candidate passing both
+kinds of busy small head. The negative runs remove each priority check
+(`paid`, `loaded`, `headpass`) and the other rules one at a time.
 Each negative run must violate its named invariant with TLC exit 12. A
 parse error, timeout or failure of a different property fails the recipe.
 
