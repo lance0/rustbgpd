@@ -114,6 +114,7 @@ impl From<watch::Receiver<()>> for RouteWake {
 pub(super) struct RouteEvents {
     tables: std::sync::Mutex<std::collections::BTreeMap<u32, Vec<Subscription>>>,
     pub(super) sid: std::sync::OnceLock<super::srv6::SidWatch>,
+    pub(super) encap: std::sync::OnceLock<super::srv6::EncapWatch>,
 }
 
 pub(super) fn initial_state() -> Arc<watch::Sender<VrfPrefixes>> {
@@ -145,6 +146,9 @@ impl RouteEvents {
     }
 
     pub(super) fn invalidate_all(&self) {
+        if let Some(encap) = self.encap.get() {
+            encap.invalidate();
+        }
         if let Some(sid) = self.sid.get() {
             sid.invalidate();
         }

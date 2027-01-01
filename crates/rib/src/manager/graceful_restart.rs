@@ -910,7 +910,12 @@ impl RibManager {
             for route in rib.iter_vpn_slots().inspect(|_| inventory()).flatten() {
                 if retained.contains(&route.afi_safi()) {
                     if metadata_only {
-                        self.loc_rib.copy_vpn_staleness(route);
+                        if self.loc_rib.copy_vpn_staleness(route) {
+                            Self::publish_vpn_best_key(
+                                &mut self.vpn_best_changes_tx,
+                                route.nlri.key(),
+                            );
+                        }
                     } else {
                         vpn_affected.insert(route.key());
                     }

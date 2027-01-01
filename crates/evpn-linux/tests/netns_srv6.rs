@@ -5,7 +5,7 @@
 use std::net::Ipv6Addr;
 use std::process::Command;
 
-use rustbgpd_evpn_linux::linux::srv6::{Behavior, LocalState, Mode, Route, Routes};
+use rustbgpd_evpn_linux::linux::srv6::{Behavior, EncapState, LocalState, Mode, Route, Routes};
 
 struct Namespace(String);
 
@@ -110,6 +110,10 @@ async fn exact(routes: &mut Routes, expected: &[Route]) {
     for route in expected {
         assert!(rows.contains(route), "missing {route:?} in {rows:?}");
     }
+}
+
+async fn encap_rows(routes: &mut Routes, table: u32) -> Vec<Route> {
+    routes.encap_snapshot(table).await.unwrap().rows().collect()
 }
 
 #[tokio::test]
@@ -403,6 +407,493 @@ async fn srv6_inner() {
     run(Command::new("ip").args([
         "netns", "exec", &peer_ns, "ip", "link", "set", "uplink", "up",
     ]));
+
+    let encap = |prefix: &str, len: u8, sid: &str, mode: Mode| {
+        Route::encap(
+            prefix.parse().unwrap(),
+            len,
+            1001,
+            sid.parse().unwrap(),
+            mode,
+            eth,
+            42760,
+        )
+    };
+    let owned = encap("10.2.1.0", 24, "fd00:2::1", Mode::EncapRed);
+    assert!(routes.encap_snapshot(0).await.is_err());
+    assert!(encap_rows(&mut routes, 1001).await.is_empty());
+    routes.encap_add(&owned).await.unwrap();
+    assert!(routes.encap_add(&owned).await.is_err());
+    let snapshot = routes.encap_snapshot(1001).await.unwrap();
+    assert!(!snapshot.has_ambiguity(42760));
+    assert!(snapshot.matches(&owned).unwrap());
+    assert_eq!(snapshot.rows().collect::<Vec<_>>(), vec![owned]);
+    assert_eq!(routes.encap_state(&owned).await.unwrap(), EncapState::Exact);
+
+    // A VRF lookup can fail with ENETUNREACH while its row survives.
+    run(Command::new("ip").args(["link", "set", "red", "down"]));
+    assert_eq!(encap_rows(&mut routes, 1001).await, vec![owned]);
+    assert_eq!(
+        routes.encap_state(&owned).await.unwrap(),
+        EncapState::Shadowed
+    );
+    run(Command::new("ip").args(["link", "set", "red", "up"]));
+
+    // Foreign protocol rows in the same table are excluded.
+    run(Command::new("ip").args([
+        "route",
+        "add",
+        "table",
+        "1001",
+        "10.9.0.0/24",
+        "encap",
+        "seg6",
+        "mode",
+        "encap.red",
+        "segs",
+        "fd00:2::9",
+        "dev",
+        "uplink",
+        "proto",
+        "static",
+        "metric",
+        "100",
+    ]));
+    assert_eq!(encap_rows(&mut routes, 1001).await, vec![owned]);
+    // Strict per-table snapshots never return rows from the main table.
+    let main_encap = Route::encap(
+        "10.8.0.0".parse().unwrap(),
+        24,
+        254,
+        "fd00:2::1".parse().unwrap(),
+        Mode::Encap,
+        eth,
+        42760,
+    );
+    routes.encap_add(&main_encap).await.unwrap();
+    assert_eq!(encap_rows(&mut routes, 1001).await, vec![owned]);
+    let snapshot = routes.encap_snapshot(254).await.unwrap();
+    assert!(!snapshot.has_ambiguity(42760));
+    assert!(snapshot.matches(&main_encap).unwrap());
+    assert_eq!(snapshot.rows().collect::<Vec<_>>(), vec![main_encap]);
+    run(Command::new("ip").args([
+        "route",
+        "del",
+        "10.8.0.0/24",
+        "dev",
+        "uplink",
+        "proto",
+        "197",
+        "metric",
+        "42760",
+    ]));
+    run(Command::new("ip").args([
+        "route",
+        "del",
+        "table",
+        "1001",
+        "10.9.0.0/24",
+        "proto",
+        "static",
+        "metric",
+        "100",
+    ]));
+
+    // A foreign row at the same key is shadowed, not missing; delete refuses.
+    run(Command::new("ip").args([
+        "route",
+        "add",
+        "table",
+        "1001",
+        "10.2.2.0/24",
+        "encap",
+        "seg6",
+        "mode",
+        "encap",
+        "segs",
+        "fd00:2::2",
+        "dev",
+        "uplink",
+        "proto",
+        "static",
+        "metric",
+        "42760",
+    ]));
+    let foreign = encap("10.2.2.0", 24, "fd00:2::2", Mode::Encap);
+    assert_eq!(
+        routes.encap_state(&foreign).await.unwrap(),
+        EncapState::Shadowed
+    );
+    assert!(routes.encap_delete(&foreign).await.is_err());
+    let snapshot = routes.encap_snapshot(1001).await.unwrap();
+    assert!(!snapshot.has_ambiguity(42760));
+    assert!(!snapshot.matches(&foreign).unwrap());
+    assert_eq!(snapshot.rows().collect::<Vec<_>>(), vec![owned]);
+    run(Command::new("ip").args([
+        "route",
+        "del",
+        "table",
+        "1001",
+        "10.2.2.0/24",
+        "proto",
+        "static",
+        "metric",
+        "42760",
+    ]));
+
+    // An unreachable default returns EHOSTUNREACH, not a route body. The
+    // strict table read proves the key absent, so delete is success.
+    let missing = encap("192.0.2.0", 24, "fd00:2::1", Mode::Encap);
+    assert_eq!(
+        routes.encap_state(&missing).await.unwrap(),
+        EncapState::Shadowed
+    );
+    routes.encap_delete(&missing).await.unwrap();
+
+    let replaced = encap("10.2.1.0", 24, "fd00:2::2", Mode::Encap);
+    routes.encap_replace(&owned, &replaced).await.unwrap();
+    assert_eq!(encap_rows(&mut routes, 1001).await, vec![replaced]);
+    assert!(routes.encap_replace(&owned, &replaced).await.is_err());
+    routes.encap_delete(&replaced).await.unwrap();
+    routes.encap_delete(&replaced).await.unwrap();
+    assert!(encap_rows(&mut routes, 1001).await.is_empty());
+
+    // A local static route shadows an installed encap row. The lookup says
+    // Shadowed; once a strict snapshot confirms the full row, the confirmed
+    // delete removes only our row and leaves the static route.
+    let shadowed = encap("10.2.3.0", 24, "fd00:2::1", Mode::EncapRed);
+    routes.encap_add(&shadowed).await.unwrap();
+    run(Command::new("ip").args([
+        "route",
+        "add",
+        "table",
+        "1001",
+        "10.2.3.0/24",
+        "dev",
+        "cust",
+        "proto",
+        "static",
+        "metric",
+        "10",
+    ]));
+    assert_eq!(
+        routes.encap_state(&shadowed).await.unwrap(),
+        EncapState::Shadowed
+    );
+    let snapshot = routes.encap_snapshot(1001).await.unwrap();
+    assert!(!snapshot.has_ambiguity(42760));
+    assert!(snapshot.matches(&shadowed).unwrap());
+    assert_eq!(snapshot.rows().collect::<Vec<_>>(), vec![shadowed]);
+    routes.encap_delete_confirmed(&shadowed).await.unwrap();
+    assert!(encap_rows(&mut routes, 1001).await.is_empty());
+    run(Command::new("ip").args([
+        "route",
+        "del",
+        "table",
+        "1001",
+        "10.2.3.0/24",
+        "proto",
+        "static",
+        "metric",
+        "10",
+    ]));
+    routes.encap_delete_confirmed(&shadowed).await.unwrap();
+
+    // A /24 covers the base address of the /8, so FIB_MATCH cannot prove
+    // the /8 row. A strict table read confirms it for replace and delete.
+    let wide = encap("10.0.0.0", 8, "fd00:2::1", Mode::EncapRed);
+    let narrow = encap("10.0.0.0", 24, "fd00:2::2", Mode::Encap);
+    routes.encap_add(&wide).await.unwrap();
+    routes.encap_add(&narrow).await.unwrap();
+    assert_eq!(
+        routes.encap_state(&wide).await.unwrap(),
+        EncapState::Shadowed
+    );
+    let snapshot = routes.encap_snapshot(1001).await.unwrap();
+    assert!(!snapshot.has_ambiguity(42760));
+    assert!(snapshot.matches(&wide).unwrap());
+    assert!(snapshot.matches(&narrow).unwrap());
+    assert_eq!(snapshot.rows().count(), 2);
+
+    let wide_next = encap("10.0.0.0", 8, "fd00:2::9", Mode::EncapRed);
+    routes.encap_replace(&wide, &wide_next).await.unwrap();
+    assert_eq!(
+        routes.encap_state(&wide_next).await.unwrap(),
+        EncapState::Shadowed
+    );
+    let snapshot = routes.encap_snapshot(1001).await.unwrap();
+    assert!(snapshot.matches(&wide_next).unwrap());
+    assert!(!snapshot.matches(&wide).unwrap());
+    assert!(snapshot.matches(&narrow).unwrap());
+
+    // The confirmed replace sends no lookup; require_exact falls back to the
+    // same strict read for the generic replace and delete.
+    let wide_last = encap("10.0.0.0", 8, "fd00:2::10", Mode::EncapRed);
+    routes
+        .encap_replace_confirmed(&wide_next, &wide_last)
+        .await
+        .unwrap();
+    routes.replace(&wide_last, &wide).await.unwrap();
+    let snapshot = routes.encap_snapshot(1001).await.unwrap();
+    assert!(snapshot.matches(&wide).unwrap());
+    routes.delete(&wide).await.unwrap();
+    assert_eq!(encap_rows(&mut routes, 1001).await, vec![narrow]);
+    routes.encap_delete(&narrow).await.unwrap();
+    assert!(encap_rows(&mut routes, 1001).await.is_empty());
+
+    // Two raw rows at one key are ambiguous. The lookup is shadowed by the
+    // /25, the snapshot marks the key ambiguous, and no delete or replace is
+    // proven. The key is left out of the unique rows.
+    let blocked = encap("10.2.4.0", 24, "fd00:2::1", Mode::EncapRed);
+    let cover = encap("10.2.4.0", 25, "fd00:2::2", Mode::EncapRed);
+    routes.encap_add(&blocked).await.unwrap();
+    routes.encap_add(&cover).await.unwrap();
+    run(Command::new("ip").args([
+        "route",
+        "append",
+        "table",
+        "1001",
+        "10.2.4.0/24",
+        "encap",
+        "seg6",
+        "mode",
+        "encap.red",
+        "segs",
+        "fd00:2::9",
+        "dev",
+        "uplink",
+        "proto",
+        "static",
+        "metric",
+        "42760",
+    ]));
+    assert_eq!(
+        routes.encap_state(&blocked).await.unwrap(),
+        EncapState::Shadowed
+    );
+    let snapshot = routes.encap_snapshot(1001).await.unwrap();
+    assert!(snapshot.has_ambiguity(42760));
+    assert!(snapshot.matches(&blocked).is_err());
+    assert_eq!(snapshot.rows().collect::<Vec<_>>(), vec![cover]);
+    let other = encap("10.2.4.0", 24, "fd00:2::9", Mode::Encap);
+    assert!(routes.encap_replace(&blocked, &other).await.is_err());
+    assert!(routes.encap_delete(&blocked).await.is_err());
+    assert!(routes.replace(&blocked, &other).await.is_err());
+    assert!(routes.delete(&blocked).await.is_err());
+    assert_eq!(encap_rows(&mut routes, 1001).await, vec![cover]);
+    run(Command::new("ip").args([
+        "route",
+        "del",
+        "table",
+        "1001",
+        "10.2.4.0/24",
+        "proto",
+        "static",
+        "metric",
+        "42760",
+    ]));
+    routes.encap_delete(&blocked).await.unwrap();
+    routes.encap_delete(&cover).await.unwrap();
+    assert!(encap_rows(&mut routes, 1001).await.is_empty());
+
+    // An appended duplicate behind our IPv4 row does not make the lookup or
+    // the actual replace and delete unsafe: all three take the first row at
+    // the key without a covering /25 or a strict table read. Exercise the
+    // first row and then the promoted duplicate independently.
+    let first = encap("10.2.5.0", 24, "fd00:2::1", Mode::EncapRed);
+    let second = encap("10.2.5.0", 24, "fd00:2::9", Mode::EncapRed);
+    routes.encap_add(&first).await.unwrap();
+    run(Command::new("ip").args([
+        "route",
+        "append",
+        "table",
+        "1001",
+        "10.2.5.0/24",
+        "encap",
+        "seg6",
+        "mode",
+        "encap.red",
+        "segs",
+        "fd00:2::9",
+        "dev",
+        "uplink",
+        "scope",
+        "global",
+        "proto",
+        "197",
+        "metric",
+        "42760",
+    ]));
+    assert_eq!(routes.encap_state(&first).await.unwrap(), EncapState::Exact);
+    assert_eq!(
+        routes.encap_state(&second).await.unwrap(),
+        EncapState::Shadowed
+    );
+    assert!(
+        routes
+            .encap_snapshot(1001)
+            .await
+            .unwrap()
+            .has_ambiguity(42760)
+    );
+    // First row: actual replace, then actual delete, with the duplicate behind.
+    let first_next = encap("10.2.5.0", 24, "fd00:2::2", Mode::Encap);
+    routes.encap_replace(&first, &first_next).await.unwrap();
+    assert_eq!(
+        routes.encap_state(&first_next).await.unwrap(),
+        EncapState::Exact
+    );
+    assert!(
+        routes
+            .encap_snapshot(1001)
+            .await
+            .unwrap()
+            .has_ambiguity(42760)
+    );
+    routes.encap_delete(&first_next).await.unwrap();
+    let snapshot = routes.encap_snapshot(1001).await.unwrap();
+    assert!(!snapshot.has_ambiguity(42760));
+    assert!(snapshot.matches(&second).unwrap());
+    // Promoted duplicate: replace and delete it as the first row.
+    let second_next = encap("10.2.5.0", 24, "fd00:2::3", Mode::Encap);
+    assert_eq!(
+        routes.encap_state(&second).await.unwrap(),
+        EncapState::Exact
+    );
+    routes.encap_replace(&second, &second_next).await.unwrap();
+    let snapshot = routes.encap_snapshot(1001).await.unwrap();
+    assert!(!snapshot.has_ambiguity(42760));
+    assert!(snapshot.matches(&second_next).unwrap());
+    routes.encap_delete(&second_next).await.unwrap();
+    assert!(encap_rows(&mut routes, 1001).await.is_empty());
+
+    // Reachability: main-table unicast nondefault only.
+    let peer_sid: Ipv6Addr = "fd00:2::1".parse().unwrap();
+    assert!(routes.reachable(peer_sid).await.unwrap());
+    assert!(!routes.reachable("fd99::1".parse().unwrap()).await.unwrap());
+    run(Command::new("ip").args([
+        "-6",
+        "route",
+        "add",
+        "default",
+        "via",
+        "fd00:20::2",
+        "dev",
+        "uplink",
+        "metric",
+        "999",
+    ]));
+    assert!(!routes.reachable("fd99::1".parse().unwrap()).await.unwrap());
+    run(Command::new("ip").args([
+        "-6",
+        "route",
+        "del",
+        "default",
+        "via",
+        "fd00:20::2",
+        "dev",
+        "uplink",
+        "metric",
+        "999",
+    ]));
+    run(Command::new("ip").args(["-6", "route", "add", "unreachable", "fd99:1::/64"]));
+    assert!(
+        !routes
+            .reachable("fd99:1::1".parse().unwrap())
+            .await
+            .unwrap()
+    );
+    run(Command::new("ip").args(["-6", "route", "del", "unreachable", "fd99:1::/64"]));
+    run(Command::new("ip").args(["-6", "route", "add", "blackhole", "fd99:2::/64"]));
+    assert!(
+        !routes
+            .reachable("fd99:2::1".parse().unwrap())
+            .await
+            .unwrap()
+    );
+    run(Command::new("ip").args(["-6", "route", "del", "blackhole", "fd99:2::/64"]));
+    run(Command::new("ip").args([
+        "-6",
+        "route",
+        "add",
+        "table",
+        "1001",
+        "fd99:3::/64",
+        "dev",
+        "cust",
+    ]));
+    assert!(
+        !routes
+            .reachable("fd99:3::1".parse().unwrap())
+            .await
+            .unwrap()
+    );
+    run(Command::new("ip").args([
+        "-6",
+        "route",
+        "del",
+        "table",
+        "1001",
+        "fd99:3::/64",
+        "dev",
+        "cust",
+    ]));
+    run(Command::new("ip").args(["-6", "route", "add", "local", "fd99:4::1/128", "dev", "lo"]));
+    assert!(
+        !routes
+            .reachable("fd99:4::1".parse().unwrap())
+            .await
+            .unwrap()
+    );
+    run(Command::new("ip").args(["-6", "route", "del", "local", "fd99:4::1/128", "dev", "lo"]));
+
+    // Source: explicit namespace tunsrc or unique default source on underlay.
+    let source: Ipv6Addr = "fd00:20::1".parse().unwrap();
+    run(Command::new("ip").args(["sr", "tunsrc", "set", "::"]));
+    routes.check_source(source, eth).await.unwrap();
+    assert!(
+        routes
+            .check_source("fd00:20::2".parse().unwrap(), eth)
+            .await
+            .is_err()
+    );
+    assert!(routes.check_source(source, 0).await.is_err());
+    assert!(
+        routes
+            .check_source("fe80::1".parse().unwrap(), eth)
+            .await
+            .is_err()
+    );
+    run(Command::new("ip").args([
+        "-6",
+        "addr",
+        "add",
+        "fd00:21::1/64",
+        "dev",
+        "uplink",
+        "nodad",
+    ]));
+    assert!(routes.check_source(source, eth).await.is_err());
+    run(Command::new("ip").args(["-6", "addr", "del", "fd00:21::1/64", "dev", "uplink"]));
+    routes.check_source(source, eth).await.unwrap();
+    run(Command::new("ip").args(["sr", "tunsrc", "set", "fd00:21::1"]));
+    assert!(routes.check_source(source, eth).await.is_err());
+    run(Command::new("ip").args(["sr", "tunsrc", "set", "fd00:20::1"]));
+    routes.check_source(source, eth).await.unwrap();
+    run(Command::new("ip").args(["-6", "addr", "del", "fd00:20::1/64", "dev", "uplink"]));
+    routes.check_source(source, eth).await.unwrap();
+    run(Command::new("ip").args([
+        "-6",
+        "addr",
+        "add",
+        "fd00:20::1/64",
+        "dev",
+        "uplink",
+        "nodad",
+    ]));
+    run(Command::new("ip").args(["sr", "tunsrc", "set", "::"]));
+    routes.check_source(source, eth).await.unwrap();
+
     run(Command::new("ip").args(["link", "set", "uplink", "down"]));
     let down = routes
         .check_device("red", 1001, "uplink")
@@ -410,4 +901,108 @@ async fn srv6_inner() {
         .unwrap_err()
         .to_string();
     assert!(down.contains("administratively down"), "{down}");
+
+    run(Command::new("ip").args(["link", "set", "uplink", "up"]));
+
+    // With ignore_routes_with_linkdown the lookup passes over our row while
+    // the underlay has no carrier, and a wider route answers. The row is still
+    // installed and forwards again when carrier returns. Withdraw one of each
+    // family during the outage and one only after it.
+    let quiet = |value: &str, state: &str| {
+        run(Command::new("sh").args([
+            "-ec",
+            &format!(
+                "mount -t proc -o nosuid,nodev,noexec proc /mnt
+                 for name in ipv4/conf/all ipv4/conf/uplink ipv6/conf/all ipv6/conf/uplink; do
+                     echo {value} > /mnt/sys/net/$name/ignore_routes_with_linkdown
+                 done
+                 umount /mnt"
+            ),
+        ]));
+        run(Command::new("ip").args([
+            "netns", "exec", &peer_ns, "ip", "link", "set", "uplink", state,
+        ]));
+        // Linux reports carrier changes up to one second late.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    };
+    for (family, wide) in [("-4", "10.0.0.0/8"), ("-6", "fd10::/16")] {
+        run(Command::new("ip").args([family, "route", "add", "table", "1001", wide, "dev", "cust"]));
+    }
+    let hidden = [
+        encap("10.2.9.0", 24, "fd00:2::1", Mode::EncapRed),
+        encap("fd10:9::", 64, "fd00:2::1", Mode::EncapRed),
+    ];
+    let kept = [
+        encap("10.2.10.0", 24, "fd00:2::1", Mode::EncapRed),
+        encap("fd10:10::", 64, "fd00:2::1", Mode::EncapRed),
+    ];
+    for row in hidden.iter().chain(&kept) {
+        routes.encap_add(row).await.unwrap();
+        assert_eq!(routes.encap_state(row).await.unwrap(), EncapState::Exact);
+    }
+    quiet("1", "down");
+    for row in hidden.iter().chain(&kept) {
+        assert_eq!(routes.encap_state(row).await.unwrap(), EncapState::Shadowed);
+        let snapshot = routes.encap_snapshot(1001).await.unwrap();
+        assert!(snapshot.matches(row).unwrap(), "{row:?}");
+    }
+    for row in &hidden {
+        routes.encap_delete(row).await.unwrap();
+    }
+    quiet("0", "up");
+    let rows = encap_rows(&mut routes, 1001).await;
+    assert!(rows.len() == 2 && kept.iter().all(|row| rows.contains(row)));
+    for row in &hidden {
+        routes.encap_add(row).await.unwrap();
+    }
+    for row in hidden.iter().chain(&kept) {
+        assert_eq!(routes.encap_state(row).await.unwrap(), EncapState::Exact);
+        routes.encap_delete(row).await.unwrap();
+    }
+    assert!(encap_rows(&mut routes, 1001).await.is_empty());
+
+    // Deleting the VRF device leaves the imported encap rows (they use the
+    // underlay) and makes the cached VRF ifindex stale. The failed lookup
+    // drops the cached mapping and falls back to a strict table read for
+    // replace and delete; a VRF that was never mapped takes the same path.
+    let stale = encap("10.2.6.0", 24, "fd00:2::1", Mode::EncapRed);
+    let stale_next = encap("10.2.6.0", 24, "fd00:2::9", Mode::Encap);
+    let absent = encap("10.2.7.0", 24, "fd00:2::2", Mode::EncapRed);
+    routes.encap_add(&stale).await.unwrap();
+    routes.encap_add(&absent).await.unwrap();
+    assert_eq!(routes.encap_state(&stale).await.unwrap(), EncapState::Exact);
+    run(Command::new("ip").args(["link", "del", "red"]));
+    assert_eq!(
+        routes.encap_state(&stale).await.unwrap(),
+        EncapState::Shadowed
+    );
+    let snapshot = routes.encap_snapshot(1001).await.unwrap();
+    assert!(snapshot.matches(&stale).unwrap());
+    assert!(snapshot.matches(&absent).unwrap());
+    routes.encap_replace(&stale, &stale_next).await.unwrap();
+    let snapshot = routes.encap_snapshot(1001).await.unwrap();
+    assert!(snapshot.matches(&stale_next).unwrap());
+    assert!(snapshot.matches(&absent).unwrap());
+    assert_eq!(
+        routes.encap_state(&stale_next).await.unwrap(),
+        EncapState::Shadowed
+    );
+    routes.encap_delete(&stale_next).await.unwrap();
+    assert_eq!(
+        routes.encap_state(&absent).await.unwrap(),
+        EncapState::Shadowed
+    );
+    routes.encap_delete(&absent).await.unwrap();
+    assert!(encap_rows(&mut routes, 1001).await.is_empty());
+
+    // A fresh Routes instance has no mapping entry at all for the deleted VRF.
+    let orphan = encap("10.2.8.0", 24, "fd00:2::2", Mode::EncapRed);
+    routes.encap_add(&orphan).await.unwrap();
+    let mut fresh = Routes::connect().unwrap();
+    assert_eq!(
+        fresh.encap_state(&orphan).await.unwrap(),
+        EncapState::Shadowed
+    );
+    fresh.encap_delete(&orphan).await.unwrap();
+    assert!(encap_rows(&mut routes, 1001).await.is_empty());
 }

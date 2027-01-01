@@ -58,7 +58,7 @@ In particular:
   change between pages does not cause `ABORTED`. Advertised VPN and EVPN
   pages can still return `FAILED_PRECONDITION` during outbound admission
   or recovery (see [the RibService notes](api.md#ribservice)).
-- [SRv6 VPN export](../how-to/srv6-vpn-edge.md), local SID programming,
+- [SRv6 VPN import and export](../how-to/srv6-vpn-edge.md), local SID programming,
   `VrfService.ListVrfs` and `rbgp vrf` are alpha, outside the L3VPN reflector contract.
 - Linux dataplane work, including FIB and managed-netdev behavior, remains
   outside the control-plane contract.

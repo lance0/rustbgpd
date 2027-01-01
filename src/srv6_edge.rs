@@ -1,6 +1,7 @@
 //! One owner serializes SID writes and local VPN injection. No kernel work
 //! happens until a VRF is configured. The RIB owns route selection/export.
 
+mod imports;
 mod receipt;
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,38 @@ const SID_METRIC: u32 = 42760;
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
 type Rib = mpsc::Sender<RibUpdate>;
+// Measure the interval from the end of a probe, not its start. A slow
+// sweep cannot leave an expired timer ahead of a queued VPN withdrawal.
+// Conversely a continuous stream of pages cannot overtake a due probe.
+struct ProbeClock(tokio::time::Instant);
+
+impl ProbeClock {
+    fn new() -> Self {
+        Self(tokio::time::Instant::now())
+    }
+    fn completed(&mut self) {
+        self.0 = tokio::time::Instant::now() + PROBE_INTERVAL;
+    }
+
+    async fn next<T>(
+        &self,
+        shutdown: &CancellationToken,
+        imports: impl Future<Output = T>,
+    ) -> Turn<T> {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => Turn::Stop,
+            () = tokio::time::sleep_until(self.0) => Turn::Probe,
+            result = imports => Turn::Imports(result),
+        }
+    }
+}
+
+enum Turn<T> {
+    Stop,
+    Probe,
+    Imports(T),
+}
 
 pub(super) struct Handle {
     pub task: tokio::task::JoinHandle<Result<(), String>>,
@@ -114,7 +147,7 @@ pub(super) fn spawn(
         .underlay_device
         .clone()
         .expect("validated SRv6 underlay");
-    let mut vrfs = Vrf::resolve(config);
+    let mut vrfs = Vrf::resolve(config.clone());
     let (publish, status) = watch::channel(vrfs.iter().map(|v| v.status.clone()).collect());
     let (withdrawn_tx, withdrawn_rx) = oneshot::channel();
     let (cleanup_tx, cleanup_rx) = oneshot::channel();
@@ -123,29 +156,12 @@ pub(super) fn spawn(
     let directory = directory.clone();
     let rib = rib.clone();
     let task = tokio::spawn(async move {
-        let mut kernel = loop {
-            let result = tokio::select! {
-                () = shutdown.cancelled() => {
-                    return stop_before_kernel(withdrawn_tx, cleanup_rx).await;
-                }
-                result = Linux::connect(&directory) => result,
-            };
-            match result {
-                Ok(kernel) => break kernel,
-                Err(reason) => {
-                    for vrf in &mut vrfs {
-                        vrf.report(Err(reason.clone()));
-                    }
-                    publish.send_replace(vrfs.iter().map(|v| v.status.clone()).collect());
-                    tokio::select! {
-                        () = shutdown.cancelled() => {
-                            return stop_before_kernel(withdrawn_tx, cleanup_rx).await;
-                        }
-                        () = tokio::time::sleep(PROBE_INTERVAL) => (),
-                    }
-                }
-            }
+        let mut kernel = tokio::select! {
+            () = shutdown.cancelled() => return stop_before_kernel(withdrawn_tx, cleanup_rx).await,
+            kernel = connect_when_ready(&directory, &mut vrfs, &publish) => kernel,
         };
+        let mut imports = imports::Imports::start(config, &rib, &kernel.feed).await?;
+        let mut probe = ProbeClock::new();
         let mut claims = Vec::new();
         let mut monitor = SidMonitor::new(
             kernel
@@ -153,39 +169,54 @@ pub(super) fn spawn(
                 .local_sid_events(vrfs.iter().flat_map(|vrf| vrf.services.iter().map(|s| s.0))),
         );
         loop {
-            kernel.quiet = !monitor.refresh();
-            if !kernel.quiet {
-                claims.clear();
-                claims.extend(vrfs.iter().flat_map(|v| v.claims.iter().map(|c| c.route)));
-                kernel.checked = kernel
-                    .io
-                    .check_local_sids(claims.iter().copied())
-                    .await
-                    .map_err(|e| e.to_string());
-            }
-            for vrf in &mut vrfs {
-                if shutdown.is_cancelled() {
-                    break;
-                }
-                let result = vrf.reconcile(&mut kernel, &underlay, &rib, &shutdown).await;
-                vrf.report(result);
-            }
-            publish.send_if_modified(|rows: &mut Vec<VrfState>| {
-                let mut changed = false;
-                for (row, vrf) in rows.iter_mut().zip(&vrfs) {
-                    if row != &vrf.status {
-                        row.clone_from(&vrf.status);
-                        changed = true;
+            match probe
+                .next(&shutdown, async {
+                    match imports.as_mut() {
+                        Some(imports) => imports.wait().await,
+                        None => std::future::pending().await,
                     }
+                })
+                .await
+            {
+                Turn::Stop => break,
+                Turn::Probe => {
+                    reconcile_vrfs(
+                        &mut kernel,
+                        &mut monitor,
+                        &mut claims,
+                        &mut vrfs,
+                        &underlay,
+                        &rib,
+                        &shutdown,
+                    )
+                    .await;
+                    if let Some(imports) = imports.as_mut() {
+                        imports.tick(&mut kernel, &mut vrfs, &shutdown).await?;
+                    }
+                    probe.completed();
                 }
-                changed
-            });
-            tokio::select! {
-                () = shutdown.cancelled() => break,
-                () = tokio::time::sleep(PROBE_INTERVAL) => (),
+                Turn::Imports(result) => {
+                    imports
+                        .as_mut()
+                        .expect("guarded")
+                        .advance(result?, &rib, &mut kernel, &mut vrfs, &shutdown)
+                        .await?;
+                }
             }
+            publish_status(&publish, &vrfs);
         }
-        planned_stop(&mut vrfs, &mut kernel, &rib, withdrawn_tx, cleanup_rx).await
+        planned_stop(
+            &mut vrfs,
+            &mut kernel,
+            &rib,
+            withdrawn_tx,
+            cleanup_rx,
+            async |kernel, _| match imports.as_mut() {
+                Some(i) => i.drain(kernel).await,
+                None => Ok(()),
+            },
+        )
+        .await
     });
     Some(Handle {
         task,
@@ -209,6 +240,19 @@ pub fn read_status(status: &watch::Receiver<Vec<VrfState>>) -> Vec<VrfState> {
     rows
 }
 
+fn publish_status(publish: &watch::Sender<Vec<VrfState>>, vrfs: &[Vrf]) {
+    publish.send_if_modified(|rows| {
+        let mut changed = false;
+        for (row, vrf) in rows.iter_mut().zip(vrfs) {
+            if row != &vrf.status {
+                row.clone_from(&vrf.status);
+                changed = true;
+            }
+        }
+        changed
+    });
+}
+
 async fn stop_before_kernel(
     withdrawn: oneshot::Sender<Result<(), String>>,
     cleanup: oneshot::Receiver<bool>,
@@ -218,12 +262,13 @@ async fn stop_before_kernel(
     Ok(())
 }
 
-async fn planned_stop(
+async fn planned_stop<K: Kernel>(
     vrfs: &mut [Vrf],
-    kernel: &mut impl Kernel,
+    kernel: &mut K,
     rib: &Rib,
     withdrawn: oneshot::Sender<Result<(), String>>,
     cleanup: oneshot::Receiver<bool>,
+    drain_imports: impl AsyncFnOnce(&mut K, &[Vrf]) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut failed = Vec::new();
     for vrf in vrfs.iter_mut() {
@@ -242,6 +287,7 @@ async fn planned_stop(
         return Ok(());
     }
     let mut failed = Vec::new();
+    drain_imports(kernel, vrfs).await?;
     for vrf in vrfs {
         if let Err(error) = vrf.drain(kernel, rib).await {
             failed.push(format!("{}: {error}", vrf.status.name));
@@ -365,6 +411,8 @@ struct Vrf {
     claims: Vec<Claim>,
     observer: Option<VrfRouteObserver>,
     announced: BTreeSet<Prefix>,
+    local_changes: Vec<VpnPrefix>,
+    importing: bool,
     // The last conclusive check found the device and every SID. Unlike
     // `status.ready`, it survives a check that could not be completed.
     verified: bool,
@@ -417,6 +465,7 @@ impl Vrf {
                         ready: false,
                         reason: "waiting for kernel readback".into(),
                         announced_routes: 0,
+                        ..VrfState::default()
                     },
                     device: vrf.device,
                     rd,
@@ -438,6 +487,8 @@ impl Vrf {
                     claims: Vec::new(),
                     observer: None,
                     announced: BTreeSet::new(),
+                    local_changes: Vec::new(),
+                    importing: !vrf.import_route_targets.is_empty(),
                     verified: false,
                 }
             })
@@ -672,6 +723,9 @@ impl Vrf {
                 .map_err(|_| "RIB dropped injection reply")?
                 .map_err(|e| e.to_string())?;
             self.announced.insert(prefix);
+            if self.importing {
+                self.local_changes.push(self.key(prefix).prefix);
+            }
         }
         Ok(())
     }
@@ -687,6 +741,9 @@ impl Vrf {
         match answer.await.map_err(|_| "RIB dropped withdrawal reply")? {
             Ok(()) | Err(RibCommandError::NotFound(_)) => {
                 self.announced.remove(&prefix);
+                if self.importing {
+                    self.local_changes.push(self.key(prefix).prefix);
+                }
                 Ok(())
             }
             Err(e) => Err(e.to_string()),
@@ -726,5 +783,51 @@ impl Vrf {
             self.claims.pop();
         }
         Ok(())
+    }
+}
+async fn reconcile_vrfs(
+    kernel: &mut Linux,
+    monitor: &mut SidMonitor,
+    claims: &mut Vec<Route>,
+    vrfs: &mut [Vrf],
+    underlay: &str,
+    rib: &Rib,
+    shutdown: &CancellationToken,
+) {
+    kernel.quiet = !monitor.refresh();
+    if !kernel.quiet {
+        claims.clear();
+        claims.extend(vrfs.iter().flat_map(|v| v.claims.iter().map(|c| c.route)));
+        kernel.checked = kernel
+            .io
+            .check_local_sids(claims.iter().copied())
+            .await
+            .map_err(|e| e.to_string());
+    }
+    for vrf in vrfs {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        let result = vrf.reconcile(kernel, underlay, rib, shutdown).await;
+        vrf.report(result);
+    }
+}
+
+async fn connect_when_ready(
+    directory: &Arc<PinnedRuntimeStateDirectory>,
+    vrfs: &mut [Vrf],
+    publish: &watch::Sender<Vec<VrfState>>,
+) -> Linux {
+    loop {
+        match Linux::connect(directory).await {
+            Ok(kernel) => return kernel,
+            Err(reason) => {
+                for vrf in &mut *vrfs {
+                    vrf.report(Err(reason.clone()));
+                }
+                publish_status(publish, vrfs);
+                tokio::time::sleep(PROBE_INTERVAL).await;
+            }
+        }
     }
 }

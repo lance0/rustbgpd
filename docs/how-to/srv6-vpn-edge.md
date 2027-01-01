@@ -1,9 +1,8 @@
-# Export Linux VRF routes over SRv6 (alpha)
+# Exchange Linux VRF routes over SRv6 (alpha)
 
-Use rustbgpd as the receiving end of an SRv6 VPN tunnel. It advertises
-connected and static routes from a Linux VRF as VPNv4 and VPNv6 and
-installs the local SID that decapsulates packets into that VRF. It does
-**not** import remote VPN routes or build the return tunnel.
+Use rustbgpd to advertise connected and static routes as VPNv4 and VPNv6,
+receive traffic on local service SIDs, and send traffic to remote SIDs
+for matching VPN routes.
 
 ## Prepare the host
 
@@ -33,7 +32,7 @@ The example assumes `eth0` carries the IPv6 address `fd00:111::1` and
 can reach the peer `fd00:222::2`. Route `fd00:1:1::/48` toward this PE
 in the underlay. Do not assign a service SID as an interface address.
 The peer must accept IPv6 next hops for VPNv4 and import the matching
-Route Targets. Provide a return path separately before testing a ping.
+Route Targets. Use a different RD on each PE, even when the RTs match.
 
 ## Configure the daemon
 
@@ -89,6 +88,7 @@ device = "red"
 table_id = 10
 rd = "65001:10"
 export_route_targets = ["65001:10"]
+import_route_targets = ["65001:10"]
 locator = "loc1"
 sid_behavior = "dt46"
 
@@ -98,6 +98,7 @@ device = "blue"
 table_id = 11
 rd = "65001:11"
 export_route_targets = ["65001:11"]
+import_route_targets = ["65001:11"]
 locator = "loc1"
 sid_behavior = "per_family"
 ```
@@ -131,14 +132,9 @@ and BGP routes are excluded. An unreadable prefix snapshot keeps the last
 announcements. Loss of the VRF, its table binding or a SID triggers withdrawal
 before cleanup. A check that gets no answer, for example because links
 change while Linux lists them, proves nothing: announcements, SIDs and
-their receipts stay, `ready` is false, and the reason starts with
-`check pending` until a later check succeeds. There is no time limit.
-The daemon retries after the problem clears.
-
-If the part of the daemon that manages SRv6 stops unexpectedly, BGP keeps
-running. Every VRF then reports `ready` false with the reason `SRv6 VPN
-owner stopped; restart the daemon`. Restart the daemon to take over its
-routes again.
+tunnels stay, `ready` is false, and the reason starts with `check pending`
+until a later check succeeds. There is no time limit. The daemon retries
+after the problem clears.
 
 Reserve the main-table SID `/128` routes (protocol `197`, metric `42760`)
 for rustbgpd. Do not run another writer for those keys. Linux cannot tell
@@ -151,6 +147,89 @@ configuration and state directory before changing or removing a VRF:
 unconfigured leftovers are not collected.
 
 Changes to any of the three [configuration sections](../reference/configuration.md)
-require a restart. No uSID, per-VRF BGP sessions, VPN route import, or
-outbound encapsulation is available. See the [FRR lab](../../tests/interop/scripts/lab-srv6-vpn-edge-frr.sh)
-for an isolated example with an explicit return route.
+require a restart. Compressed locators and BGP sessions inside a VRF are
+not supported.
+
+## Send traffic to the remote PE
+
+For this example, the remote locator is `fd00:2:2::/48`. If the next
+router on `eth0` is `fd00:111::2`, configure the path on the local PE:
+
+```sh
+ip -6 route replace fd00:2:2::/48 via fd00:111::2 dev eth0
+ip sr tunsrc set fd00:111::1
+```
+
+`ip sr tunsrc` affects the entire network namespace. Coordinate this with
+other SRv6 users. rustbgpd checks the setting but does not change it. If
+unset, use a single usable global or unique-local IPv6 address on the
+underlay interface, matching `source_address`. The kernel chooses the
+outer path. A default route alone does not establish SID reachability;
+provide a unicast route in the main table. `reduced` omits the segment
+routing header for one SID. Use `full` if the peer requires that header.
+
+The remote PE must send VPN routes with a matching Route Target, an SRv6
+L3 Service attribute and a SID structure. For a second rustbgpd PE, swap
+the local and peer addresses, choose a different router ID and RDs, set
+its locator to `fd00:2:2::/48`, and keep the same import and export targets.
+Use different customer subnets at that site and route the first locator
+back toward this PE. For complete runnable examples, see the
+[FRR lab](../../tests/interop/scripts/lab-srv6-vpn-edge-frr.sh) and the
+[two PEs with a reflector](../../tests/interop/scripts/lab-srv6-vpn-edge-rr.sh).
+
+Omit `import_route_targets` to export only. A match on any listed target
+is enough. Each VRF selects one remote route per prefix across matching
+RDs. A connected or static route for that prefix takes precedence. Imported
+routes use protocol 197, metric 42760, and are never exported as local
+routes. Matching two VRFs' targets on one router does not leak routes
+between them: the daemon skips its own paths and its own next hop.
+
+`receipt_unavailable` means that the state directory is full, or that
+another program linked, replaced or shortened the file. The daemon then adds
+no tunnel in that table. It still removes routes that are withdrawn or no
+longer correct, and tries again every second. Keep backup tools from
+hard-linking files in `runtime_state_dir`. BGP sessions are not affected.
+
+If the part of the daemon that manages SRv6 stops unexpectedly, BGP keeps
+running. Every VRF then reports `ready` false with the reason `SRv6 VPN
+owner stopped`. Restart the daemon to take over its routes again.
+
+Limit what each peer can send with
+[`max_prefixes_l3vpn_ipv4_unicast`](../reference/configuration.md) and
+`max_prefixes_l3vpn_ipv6_unicast`. A route counts once per Route
+Distinguisher, and every change of a prefix compares all of them.
+
+`imported_routes` counts selected remote prefixes. `installed_routes`
+counts owned encapsulation routes. Check `waiting_reasons` for a local
+route (`local_route`), missing underlay path (`sid_unreachable`), a path
+lookup without an answer (`sid_check_pending`), incorrect
+source (`source_unavailable`), unavailable VRF (`vrf_unavailable`), a
+kernel failure (`kernel_error`) or an ownership file that cannot be used
+(`receipt_unavailable`). `rejected_reasons` counts matching
+routes with an unusable SID or endpoint behavior. A route whose SID belongs
+to this router is not imported (`local_sid`). These counts describe
+this PE, not remote acceptance.
+
+Reserve imported route keys (`protocol 197`, `metric 42760`) for rustbgpd
+too. The daemon does not adopt an identical row installed before its first
+add: the exclusive add fails and the prefix reports `kernel_error` until
+that row is gone. It saves a page of ownership receipts before the first
+add, so a crash between saving a receipt and the add leaves a reservation
+with no kernel row. Recovery clears that reservation when the table read
+has no ambiguous key at metric 42760; otherwise it keeps the reservation
+until a clean recovery. A crash after an add is adopted only with both the
+exact row and its receipt. Because rows carry no owner, an identical row
+that exists with a matching receipt cannot be told apart from the daemon's
+own row.
+
+After a crash, the daemon keeps matching receipted routes while neighbors
+replay their tables. If the receipt file has slots, recovery scans once,
+reuses unchanged rows and arms a 30-second replay deadline from that scan;
+later VPN pages do not extend it. During the window, a survivor with no
+refreshed SID gets grace only for reachability: a missing VRF binding or
+confirmed source mismatch removes the row. An unanswered first source check
+keeps matching rows but cannot authorize new ones. A survivor whose VRF or
+underlay ifindex changed is removed. Unmatched survivors are scheduled for removal
+after the deadline at the next one-second reconciliation and deleted in
+pages, so removal can trail the deadline when many rows are pending.
+During that window, installed routes can outnumber selected routes.

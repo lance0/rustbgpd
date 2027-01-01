@@ -448,12 +448,6 @@ pub(crate) fn validate_srv6_supported_on(
             reason: srv6_linux_only_reason(),
         });
     }
-    if matches!(resolved.encapsulation, Srv6Encapsulation::Full) {
-        return Err(ConfigError::InvalidSrv6 {
-            reason: "srv6.encapsulation: full encapsulation is not supported yet; use reduced"
-                .to_string(),
-        });
-    }
     for locator in &resolved.locators {
         if locator.usid {
             return Err(ConfigError::InvalidSrv6 {
@@ -483,13 +477,6 @@ pub(crate) fn validate_srv6_supported_on(
             return Err(ConfigError::InvalidVrf {
                 reason: format!(
                     "{field}.rd: route distinguisher {rd} duplicates vrfs[{other}].rd; every VRF needs a unique rd"
-                ),
-            });
-        }
-        if !vrf.import_route_targets.is_empty() {
-            return Err(ConfigError::InvalidVrf {
-                reason: format!(
-                    "{field}.import_route_targets: importing routes into a VRF is not supported yet; remove import_route_targets"
                 ),
             });
         }

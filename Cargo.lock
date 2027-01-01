@@ -3257,6 +3257,7 @@ dependencies = [
  "nix 0.32.0",
  "owo-colors",
  "prometheus",
+ "proptest",
  "rs-config-render",
  "rtnetlink",
  "rustbgpctl",

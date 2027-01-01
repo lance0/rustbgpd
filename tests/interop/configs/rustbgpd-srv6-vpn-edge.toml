@@ -46,6 +46,7 @@ device = "red"
 table_id = 10
 rd = "65001:10"
 export_route_targets = ["65001:10"]
+import_route_targets = ["65001:10"]
 locator = "loc1"
 sid_behavior = "dt46"
 
@@ -55,5 +56,6 @@ device = "blue"
 table_id = 11
 rd = "65001:11"
 export_route_targets = ["65001:11"]
+import_route_targets = ["65001:11"]
 locator = "loc1"
 sid_behavior = "per_family"

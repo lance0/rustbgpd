@@ -7039,7 +7039,8 @@ message EvpnInstanceRemoteRouteDropCount {
 // VrfService — Alpha read-only status for configured `[[vrfs]]`.
 //
 // Lists each configured SRv6 VPN-edge VRF with its table id, RD, assigned
-// SIDs, readiness and announced route count. Nothing is returned when no
+// SIDs, readiness, announced/imported/installed/waiting/rejected route counts
+// and waiting/rejected reason counts. Nothing is returned when no
 // `[[vrfs]]` are configured. Outside the narrow v1 contract.
 // ---------------------------------------------------------------------------
 
@@ -7069,4 +7070,23 @@ message VrfState {
   string reason = 6;
   // Number of VPN routes currently announced for this VRF.
   uint64 announced_routes = 7;
+  // Number of remote VPN routes currently selected for import into this
+  // VRF, one winner per VRF prefix.
+  uint64 imported_routes = 8;
+  // Number of imported SRv6-encapsulated routes currently installed in the
+  // VRF's Linux table. Local, connected, static and announced routes are
+  // not included.
+  uint64 installed_routes = 9;
+  // Number of selected imports waiting to be installed, for example because
+  // the remote SRv6 SID has no route in the main table, a local route takes
+  // precedence, or the VRF or underlay source is unavailable.
+  uint64 waiting_routes = 10;
+  // Number of route-target matched candidates rejected during import, for
+  // example missing or invalid SRv6 service data or an unsupported behavior.
+  uint64 rejected_routes = 11;
+  // Count of waiting imports by stable reason token. Empty when none wait.
+  map<string, uint64> waiting_reasons = 12;
+  // Count of rejected candidates by stable reason token. Empty when none are
+  // rejected.
+  map<string, uint64> rejected_reasons = 13;
 }

@@ -4132,7 +4132,7 @@ pub struct VrfConfig {
     /// Route Distinguisher (`asn:value` or `ipv4:value`).
     #[serde(default)]
     pub rd: Option<String>,
-    /// Reserved for import. Must be empty.
+    /// Import remote VPN routes matching any of these Route Targets.
     #[serde(default)]
     pub import_route_targets: Vec<String>,
     /// Route Targets attached to routes exported from this VRF.
@@ -4162,11 +4162,11 @@ pub enum VrfSidBehaviorConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Srv6Config {
-    /// IPv6 next hop advertised for locally originated VPN routes.
+    /// IPv6 next hop for local VPN routes and outer source for imported routes.
     pub source_address: String,
     /// Existing Linux underlay device carrying outer `SRv6` packets.
     pub underlay_device: String,
-    /// Only the default `reduced` is accepted. No outbound encapsulation yet.
+    /// Outer encapsulation: `reduced` (default) or `full` with a segment routing header.
     #[serde(default)]
     pub encapsulation: Srv6EncapsulationConfig,
 }

@@ -1507,6 +1507,10 @@ pub struct RibManager {
     /// bound sends one `None`. The reconciler wakes for candidate changes
     /// that keep the Loc-RIB best and therefore publish no route event.
     fib_candidate_changes_tx: broadcast::Sender<Option<Prefix>>,
+    /// Incremental selected-VPN best-path key feed for the `SRv6` importer.
+    /// `None` until the first subscription and dropped once no receiver
+    /// remains, so a daemon without VRFs allocates nothing and sends no key.
+    vpn_best_changes_tx: Option<broadcast::Sender<rustbgpd_wire::VpnRouteKey>>,
     /// The denied unicast paths that each client without a group was told of.
     /// This keeps route-level policy-filtered events transition-based instead
     /// of re-emitting on every dirty or forced outbound resync. A client of a
@@ -3132,6 +3136,10 @@ const DIRTY_RESYNC_BACKLOG_INTERVAL: std::time::Duration = std::time::Duration::
 const ATTR_INTERN_GC_DISPLACED_LIMIT: usize = 4096;
 const ATTR_INTERN_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const ROUTE_EVENT_HISTORY_CAPACITY: usize = 4096;
+/// Broadcast ring capacity for selected VPN best-path keys. Holds a
+/// 100,000-route initial table plus headroom; allocated only while at least
+/// one subscriber exists.
+pub(super) const VPN_BEST_CHANGES_CAPACITY: usize = 131_072;
 /// Maximum number of EVPN best-path events retained in the process-local ring.
 const EVPN_ROUTE_EVENT_HISTORY_CAPACITY: usize = 4096;
 /// Maximum number of EVPN best-path events returned in a single history page so
@@ -4173,6 +4181,7 @@ impl RibManager {
             route_events_tx,
             // The first subscription allocates the full channel.
             fib_candidate_changes_tx: broadcast::channel(1).0,
+            vpn_best_changes_tx: None,
             policy_filtered_routes: HashMap::new(),
             denials_told: denials_told::DenialsTold::default(),
             export_policy_counters: HashMap::new(),
@@ -5386,6 +5395,7 @@ impl RibManager {
             // in order. The other queries here do not materialize unicast state.
             RibUpdate::SubscribeRouteEvents { .. }
             | RibUpdate::SubscribeFibCandidateChanges { .. }
+            | RibUpdate::SubscribeVpnChanges { .. }
             | RibUpdate::QueryRouteEventHistory { .. }
             | RibUpdate::QueryLocRibCount { .. }
             | RibUpdate::QueryInstalledExportChain { .. }
@@ -5409,6 +5419,8 @@ impl RibManager {
             | RibUpdate::QueryBgpLsRoutesPage { .. }
             | RibUpdate::QueryRtcRoutesPage { .. }
             | RibUpdate::QueryVpnRoutesPage { .. }
+            | RibUpdate::QueryVpnBest { .. }
+            | RibUpdate::QueryVpnBestPage { .. }
             | RibUpdate::QueryLabeledRoutesPage { .. } => false,
             // Everything else reads primary state. The import-rollback
             // confirmation is handled at admission by `handle_update`: it is
@@ -7615,6 +7627,9 @@ impl RibManager {
             RibUpdate::SubscribeEvpnRouteEvents { reply } => {
                 self.handle_subscribe_evpn_route_events(reply);
             }
+            RibUpdate::SubscribeVpnChanges { reply } => {
+                self.handle_subscribe_vpn_changes(reply);
+            }
             RibUpdate::QueryEvpnRouteEventHistory {
                 peer,
                 peer_interface,
@@ -8313,6 +8328,12 @@ impl RibManager {
                 page_size,
                 reply,
             ),
+            RibUpdate::QueryVpnBest { keys, reply } => {
+                self.handle_query_vpn_best(&keys, reply);
+            }
+            RibUpdate::QueryVpnBestPage { after, reply } => {
+                self.handle_query_vpn_best_page(after, reply);
+            }
             RibUpdate::QueryLabeledRoutesPage {
                 scope,
                 filter,
@@ -9218,7 +9239,9 @@ impl RibManager {
                         .get_vpn(&key)
                         .is_some_and(|old| old.gr_refreshed_by(&route))
                 {
-                    self.loc_rib.copy_vpn_staleness(&route);
+                    if self.loc_rib.copy_vpn_staleness(&route) {
+                        Self::publish_vpn_best_key(&mut self.vpn_best_changes_tx, route.nlri.key());
+                    }
                     refreshed = true;
                 } else {
                     affected.insert(key.clone());
@@ -9255,6 +9278,55 @@ impl RibManager {
     /// the unicast/FlowSpec/EVPN/BGP-LS recompute + distribution pattern.
     fn recompute_vpn_keys(&mut self, affected: &HashSet<crate::route::VpnRibRouteKey>) {
         self.recompute_and_distribute_vpn(affected, None, None);
+    }
+
+    /// Send one changed selected VPN key to subscribers, if any. The
+    /// channel is dropped when no receiver remains.
+    fn publish_vpn_best_key(
+        tx: &mut Option<broadcast::Sender<rustbgpd_wire::VpnRouteKey>>,
+        key: rustbgpd_wire::VpnRouteKey,
+    ) {
+        let Some(receiver_count) = tx.as_ref().map(broadcast::Sender::receiver_count) else {
+            return;
+        };
+        if receiver_count == 0 {
+            *tx = None;
+            return;
+        }
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work("vpn_best_change_keys", 1);
+        let sent = tx.as_ref().is_some_and(|sender| sender.send(key).is_ok());
+        if !sent {
+            *tx = None;
+        }
+    }
+
+    /// Send a batch of changed selected VPN keys to subscribers, if any.
+    fn publish_vpn_best_keys(
+        tx: &mut Option<broadcast::Sender<rustbgpd_wire::VpnRouteKey>>,
+        keys: &HashSet<rustbgpd_wire::VpnRouteKey>,
+    ) {
+        let Some(receiver_count) = tx.as_ref().map(broadcast::Sender::receiver_count) else {
+            return;
+        };
+        if receiver_count == 0 {
+            *tx = None;
+            return;
+        }
+        let mut closed = false;
+        if let Some(sender) = tx.as_ref() {
+            for key in keys {
+                #[cfg(test)]
+                crate::manager::slice_timing::record_work("vpn_best_change_keys", 1);
+                if sender.send(*key).is_err() {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed {
+            *tx = None;
+        }
     }
 
     fn handle_labeled_routes_received(

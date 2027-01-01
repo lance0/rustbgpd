@@ -157,6 +157,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::QueryLeasedKeys { .. }
         | RibUpdate::SubscribeRouteEvents { .. }
         | RibUpdate::SubscribeFibCandidateChanges { .. }
+        | RibUpdate::SubscribeVpnChanges { .. }
         | RibUpdate::QueryRouteEventHistory { .. }
         | RibUpdate::SubscribeEvpnRouteEvents { .. }
         | RibUpdate::QueryEvpnRouteEventHistory { .. }
@@ -204,6 +205,8 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::QueryEvpnRoutesPage { .. }
         | RibUpdate::QueryEvpnDataplaneRoutes { .. }
         | RibUpdate::QueryVpnRoutesPage { .. }
+        | RibUpdate::QueryVpnBest { .. }
+        | RibUpdate::QueryVpnBestPage { .. }
         | RibUpdate::QueryLabeledRoutesPage { .. }
         | RibUpdate::QueryBgpLsRoutesPage { .. }
         | RibUpdate::QueryRtcRoutesPage { .. }

@@ -11,7 +11,7 @@ router_id = "192.0.2.1"
 prometheus_addr = "127.0.0.1:9179"
 log_format = "json"
 "#;
-const EDGE: &str = r#"
+pub(super) const EDGE: &str = r#"
 [srv6]
 source_address = "fd00:111::1"
 underlay_device = "uplink"
@@ -34,13 +34,13 @@ export_route_targets = ["65001:11"]
 locator = "site"
 sid_behavior = "per_family"
 "#;
-fn plan(extra: &str) -> ResolvedSrv6 {
+pub(super) fn plan(extra: &str) -> ResolvedSrv6 {
     let config: crate::config::Config = toml::from_str(&format!("{SOURCE}{extra}")).unwrap();
     let resolved = config.resolve_srv6().unwrap();
     config.validate_srv6_supported(&resolved).unwrap();
     resolved
 }
-fn directory(dir: &tempfile::TempDir) -> Arc<PinnedRuntimeStateDirectory> {
+pub(super) fn directory(dir: &tempfile::TempDir) -> Arc<PinnedRuntimeStateDirectory> {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     Arc::new(PinnedRuntimeStateDirectory::prepare(dir.path()).unwrap())
@@ -391,6 +391,7 @@ async fn planned_stop_withdraws_and_waits_for_sessions_before_deleting_sids() {
         &rib,
         withdrawn_tx,
         cleanup_rx,
+        async |_, _| Ok(()),
     ));
     let outcome = tokio::select! {
         result = &mut stop => panic!("stop finished before sessions closed: {result:?}"),
@@ -431,6 +432,7 @@ async fn abandoned_planned_stop_keeps_sids_and_receipts() {
             &rib,
             withdrawn_tx,
             cleanup_rx,
+            async |_, _| Ok(()),
         ));
         let outcome = tokio::select! {
             result = &mut stop => panic!("stop finished before cleanup: {result:?}"),
@@ -465,6 +467,7 @@ async fn planned_stop_withdrawal_refusal_keeps_sids_after_sessions_close() {
         &blocked,
         withdrawn_tx,
         cleanup_rx,
+        async |_, _| Ok(()),
     ));
     let (stopped, ()) = tokio::join!(&mut stop, async {
         let Some(RibUpdate::WithdrawVpn { reply, .. }) = rx.recv().await else {
@@ -482,86 +485,142 @@ async fn planned_stop_withdrawal_refusal_keeps_sids_after_sessions_close() {
     assert!(!lab.events.lock().unwrap().contains(&"delete"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn slow_probes_and_continuous_imports_both_progress_until_planned_stop() {
+    let stop = CancellationToken::new();
+    let mut clock = ProbeClock::new();
+    let (tx, mut rx) = mpsc::channel(1);
+    for key in 0..3 {
+        tx.send(key).await.unwrap();
+        assert!(matches!(clock.next(&stop, rx.recv()).await, Turn::Probe));
+        tokio::time::advance(PROBE_INTERVAL * 3).await;
+        clock.completed();
+        let Turn::Imports(Some(received)) = clock.next(&stop, rx.recv()).await else {
+            panic!("a slow probe starved the waiting withdrawal")
+        };
+        assert_eq!(received, key);
+        tokio::time::advance(PROBE_INTERVAL).await;
+    }
+    stop.cancel();
+    tx.send(3).await.unwrap();
+    assert!(matches!(clock.next(&stop, rx.recv()).await, Turn::Stop));
+    assert_eq!(rx.try_recv(), Ok(3));
+}
+
+#[tokio::test]
+async fn failed_import_drain_preserves_sid_receipts_for_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let mut vrfs = Vrf::resolve(plan(EDGE));
+    for vrf in &mut vrfs {
+        step(vrf, &mut lab, &rib).await;
+    }
+    let (withdrawn, answer) = oneshot::channel();
+    let (sessions, cleanup) = oneshot::channel();
+    sessions.send(true).unwrap();
+    let result = planned_stop(
+        &mut vrfs,
+        &mut lab,
+        &rib,
+        withdrawn,
+        cleanup,
+        async |_, _| Err("import remains".into()),
+    )
+    .await;
+    assert!(answer.await.unwrap().is_ok());
+    assert_eq!(result.unwrap_err(), "import remains");
+    assert_eq!(lab.rows.len(), 3);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
 #[test]
 fn a_stopped_owner_never_reads_as_ready() {
     let (publish, status) = watch::channel(vec![VrfState {
         name: "red".into(),
         ready: true,
-        announced_routes: 7,
+        installed_routes: 7,
         ..VrfState::default()
     }]);
     assert_eq!(read_status(&status), *status.borrow());
     drop(publish);
     let row = read_status(&status).remove(0);
     assert!(!row.ready && row.reason.contains("stopped"), "{row:?}");
-    assert_eq!(row.announced_routes, 7);
+    assert_eq!(row.installed_routes, 7);
 }
 
 #[tokio::test]
 async fn inconclusive_checks_keep_routes_and_sids_until_a_read_shows_the_loss() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut lab = Lab::new(&dir);
-    let rib = lab.rib();
-    // Two SIDs: an unanswered read of one must not hide the loss of the other.
-    let mut vrf = Vrf::resolve(plan(EDGE)).remove(1);
-    step(&mut vrf, &mut lab, &rib).await;
-    assert!(vrf.status.ready && vrf.verified);
-    let claims = vrf.claims.len();
-    assert_eq!(claims, 2);
-    let (sid, behavior) = vrf.services[0];
-    let receipt = dir
-        .path()
-        .join(lab.receipts.sid_name(sid, behavior, vrf.status.table_id));
-    let copy = dir.path().join("backup");
-    lab.events.lock().unwrap().clear();
-
-    for cause in 0..5 {
-        match cause {
-            0 => lab.device_error = Some(DataplaneError::Unconfirmed("interrupted".into())),
-            1 => lab.device_error = Some(DataplaneError::Unanswered("timeout".into())),
-            2 => lab.device_error = Some(DataplaneError::Io(std::io::Error::other("read"))),
-            3 => lab.reject_readback = true,
-            _ => std::fs::hard_link(&receipt, &copy).unwrap(),
+    for import in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(&dir);
+        let rib = lab.rib();
+        let mut source = EDGE.to_owned();
+        if import {
+            source = source.replace(
+                "export_route_targets",
+                "import_route_targets = [\"65001:99\"]\nexport_route_targets",
+            );
         }
+        // Two SIDs: an unanswered read of one must not hide the loss of the other.
+        let mut vrf = Vrf::resolve(plan(&source)).remove(1);
         step(&mut vrf, &mut lab, &rib).await;
-        assert!(!vrf.status.ready && vrf.verified, "cause {cause}");
+        assert!(vrf.status.ready && vrf.verified);
+        let claims = vrf.claims.len();
+        assert_eq!(claims, 2);
+        let (sid, behavior) = vrf.services[0];
+        let receipt = dir.path().join(lab.receipts.sid_name(sid, behavior, 11));
+        let copy = dir.path().join("backup");
+        lab.events.lock().unwrap().clear();
+
+        for cause in 0..5 {
+            match cause {
+                0 => lab.device_error = Some(DataplaneError::Unconfirmed("interrupted".into())),
+                1 => lab.device_error = Some(DataplaneError::Unanswered("timeout".into())),
+                2 => lab.device_error = Some(DataplaneError::Io(std::io::Error::other("read"))),
+                3 => lab.reject_readback = true,
+                _ => std::fs::hard_link(&receipt, &copy).unwrap(),
+            }
+            step(&mut vrf, &mut lab, &rib).await;
+            assert!(!vrf.status.ready && vrf.verified, "cause {cause}");
+            assert!(
+                vrf.status.reason.starts_with("check pending: "),
+                "{}",
+                vrf.status.reason
+            );
+            assert_eq!(vrf.status.announced_routes, 1);
+            assert_eq!((vrf.claims.len(), lab.rows.len()), (claims, claims));
+            let _ = std::fs::remove_file(&copy);
+            step(&mut vrf, &mut lab, &rib).await;
+            assert!(vrf.status.ready, "cause {cause}: {}", vrf.status.reason);
+        }
         assert!(
-            vrf.status.reason.starts_with("check pending: "),
-            "{}",
-            vrf.status.reason
+            lab.events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|event| *event == "readback"),
+            "an unanswered read must change nothing"
         );
-        assert_eq!(vrf.status.announced_routes, 1);
-        assert_eq!((vrf.claims.len(), lab.rows.len()), (claims, claims));
-        let _ = std::fs::remove_file(&copy);
-        step(&mut vrf, &mut lab, &rib).await;
-        assert!(vrf.status.ready, "cause {cause}: {}", vrf.status.reason);
-    }
-    assert!(
-        lab.events
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|event| *event == "readback"),
-        "an unanswered read must change nothing"
-    );
 
-    // A prefix that left the VRF does not wait for the check.
-    let extra = Prefix::V4(Ipv4Prefix::new("198.51.100.0".parse().unwrap(), 24));
-    for (error, have) in [(false, vec![prefix(), extra]), (true, vec![prefix()])] {
-        let have = BTreeSet::from_iter(have);
-        lab.source.send_replace(VrfPrefixes::Known(have.clone()));
-        lab.device_error = error.then(|| DataplaneError::Unanswered("timeout".into()));
-        step(&mut vrf, &mut lab, &rib).await;
-        assert_eq!(vrf.status.ready, !error);
-        assert_eq!(vrf.announced, have);
-    }
+        // A prefix that left the VRF does not wait for the check.
+        let extra = Prefix::V4(Ipv4Prefix::new("198.51.100.0".parse().unwrap(), 24));
+        for (error, have) in [(false, vec![prefix(), extra]), (true, vec![prefix()])] {
+            let have = BTreeSet::from_iter(have);
+            lab.source.send_replace(VrfPrefixes::Known(have.clone()));
+            lab.device_error = error.then(|| DataplaneError::Unanswered("timeout".into()));
+            step(&mut vrf, &mut lab, &rib).await;
+            assert_eq!(vrf.status.ready, !error);
+            assert_eq!(vrf.announced, have);
+        }
 
-    lab.reject_readback = true;
-    lab.rows.pop();
-    step(&mut vrf, &mut lab, &rib).await;
-    assert!(!vrf.verified);
-    assert_eq!(vrf.status.announced_routes, 0);
-    assert!(lab.events.lock().unwrap().contains(&"withdraw"));
+        lab.reject_readback = true;
+        lab.rows.pop();
+        step(&mut vrf, &mut lab, &rib).await;
+        assert!(!vrf.verified);
+        assert_eq!(vrf.status.announced_routes, 0);
+        assert!(lab.events.lock().unwrap().contains(&"withdraw"));
+    }
 }
 
 #[tokio::test]
