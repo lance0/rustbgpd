@@ -3547,19 +3547,17 @@ fn state_set(metrics: &str, family: &str) -> HashMap<String, BTreeSet<String>> {
 /// segment while `[evpn_core_isolation] enabled = true`, from the daemon's
 /// `evpn_es_core_isolation_state` gauge, plus `evpn.core_isolation.uplinks`
 /// when every configured uplink lacks carrier while EVPN sessions are up.
-fn evpn_core_isolation_checks(document: &toml::Value, metrics: Option<&str>) -> Vec<Check> {
-    let enabled = document
-        .get("evpn_core_isolation")
+fn evpn_core_isolation_checks(document: Option<&toml::Value>, metrics: Option<&str>) -> Vec<Check> {
+    let isolation = document.and_then(|doc| doc.get("evpn_core_isolation"));
+    let enabled = isolation
         .and_then(|t| t.get("enabled"))
         .and_then(toml::Value::as_bool)
         .unwrap_or(false);
     let states = state_set(metrics.unwrap_or_default(), "evpn_es_core_isolation_state");
-    let state_dir = config_state_dir(document).unwrap_or_else(|| DEFAULT_STATE_DIR.to_string());
-    let bound = if enabled {
-        config_rows(document, &["ethernet_segments"])
-    } else {
-        &[]
-    };
+    let bound = document
+        .filter(|_| enabled)
+        .map(|doc| config_rows(doc, &["ethernet_segments"]))
+        .unwrap_or_default();
     let mut checks: Vec<Check> = bound
         .iter()
         .filter_map(|row| row.get("interface").and_then(toml::Value::as_str))
@@ -3588,7 +3586,7 @@ fn evpn_core_isolation_checks(document: &toml::Value, metrics: Option<&str>) -> 
                         active.join(", ")
                     ),
                 ),
-                (Some(_), [state]) => core_isolation_status(state, interface, &state_dir),
+                (Some(_), [state]) => core_isolation_status(state, interface, document),
             };
             Check {
                 name: format!("evpn.es.{interface}.core_isolation"),
@@ -3613,7 +3611,7 @@ fn evpn_core_isolation_checks(document: &toml::Value, metrics: Option<&str>) -> 
             .collect::<Vec<_>>()
             .as_slice()
         {
-            let (status, detail) = core_isolation_status(state, interface, &state_dir);
+            let (status, detail) = core_isolation_status(state, interface, document);
             if status == CheckStatus::Fail {
                 checks.push(Check {
                     name,
@@ -3635,8 +3633,7 @@ fn evpn_core_isolation_checks(document: &toml::Value, metrics: Option<&str>) -> 
                 .map(|value| value.trim() == "1")
         })
     };
-    let uplinks_configured = document
-        .get("evpn_core_isolation")
+    let uplinks_configured = isolation
         .and_then(|t| t.get("uplinks"))
         .and_then(toml::Value::as_array)
         .is_some_and(|u| !u.is_empty());
@@ -3655,7 +3652,11 @@ fn evpn_core_isolation_checks(document: &toml::Value, metrics: Option<&str>) -> 
 
 /// Doctor mapping for one `evpn_es_core_isolation_state` (ADR-0140
 /// decision 7).
-fn core_isolation_status(state: &str, interface: &str, state_dir: &str) -> (CheckStatus, String) {
+fn core_isolation_status(
+    state: &str,
+    interface: &str,
+    document: Option<&toml::Value>,
+) -> (CheckStatus, String) {
     match state {
         "released" => (
             CheckStatus::Ok,
@@ -3693,16 +3694,28 @@ fn core_isolation_status(state: &str, interface: &str, state_dir: &str) -> (Chec
                  ActivationPolicy, NetworkManager and manual ip link use)"
             ),
         ),
-        "ownership_ambiguous" => (
-            CheckStatus::Fail,
-            format!(
-                "ownership_ambiguous: a receipt entry no longer matches its link, which is \
+        "ownership_ambiguous" => {
+            let hook = match document {
+                Some(doc) => {
+                    let state_dir = config_state_dir(doc);
+                    format!(
+                        "rustbgpd --release-core-isolation --runtime-state-dir {}",
+                        super::config::shell_word(
+                            state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR)
+                        )
+                    )
+                }
+                None => "directory unknown, check the instance's runtime_state_dir".to_string(),
+            };
+            (
+                CheckStatus::Fail,
+                format!(
+                    "ownership_ambiguous: a receipt entry no longer matches its link, which is \
                  left down (see the daemon log for the member); raise or delete the link by \
-                 hand, and the stop hook (rustbgpd --release-core-isolation \
-                 --runtime-state-dir {}) or the next start drops the entry",
-                super::config::shell_word(state_dir)
-            ),
-        ),
+                 hand, and the stop hook ({hook}) or the next start drops the entry"
+                ),
+            )
+        }
         "action_failed" => (
             CheckStatus::Fail,
             "action_failed: an admin-state write or receipt publication failed; see the daemon \
@@ -4953,24 +4966,29 @@ fn review_state_dir_ancestors(
             return Ok(review);
         }
     }
-    match fs::canonicalize(dir) {
-        Ok(canonical) => {
-            for ancestor in canonical.ancestors().skip(1) {
-                if let Some(finding) =
-                    inspect_state_dir_ancestor(ancestor, dir, daemon_user, daemon_group)?
-                    && record_state_dir_ancestor(&mut review, finding)
-                {
-                    return Ok(review);
-                }
+    // Startup creates missing components before walking up from the opened
+    // directory. Follow the nearest existing prefix even when the leaf is
+    // absent: a symlink in that prefix can hide a parent from the walk above.
+    for prefix in absolute.ancestors() {
+        let canonical = match fs::canonicalize(prefix) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot resolve {} to inspect its ancestors: {error}",
+                    prefix.display()
+                ));
+            }
+        };
+        for ancestor in canonical.ancestors().skip(1) {
+            if let Some(finding) =
+                inspect_state_dir_ancestor(ancestor, dir, daemon_user, daemon_group)?
+                && record_state_dir_ancestor(&mut review, finding)
+            {
+                return Ok(review);
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "cannot resolve runtime state dir {} to inspect its ancestors: {error}",
-                dir.display()
-            ));
-        }
+        break;
     }
     Ok(review)
 }
@@ -6024,14 +6042,18 @@ fn upgrade_transaction_check(
                 confirmation.deadline_unix_seconds
             ),
         ),
-        Confirmation::AbortFailed | Confirmation::AutoRevertFailed => (
-            CheckStatus::Fail,
-            format!(
-                "confirmed transaction {id} is {label}: {human} Retry `rbgp config abort {argument}`, \
-                 confirm with `rbgp config confirm {argument}`, or restart rustbgpd to boot-revert, \
-                 then rerun this check"
-            ),
-        ),
+        Confirmation::AbortFailed | Confirmation::AutoRevertFailed => {
+            // The status alone does not say whether mutations are fenced.
+            let advice = if human.is_empty() {
+                "Check `rbgp config status` before proceeding."
+            } else {
+                human
+            };
+            (
+                CheckStatus::Fail,
+                format!("confirmed transaction {id} is {label}: {advice}"),
+            )
+        }
         Confirmation::Confirmed | Confirmation::Aborted | Confirmation::AutoReverted => (
             CheckStatus::Ok,
             format!(
@@ -6062,32 +6084,33 @@ type SettlementLabels = HashMap<String, String>;
 /// and value when readable, and `Err(())` for a line of this metric whose
 /// labels or value cannot be parsed.
 fn parse_settlement_active_line(line: &str) -> Result<Option<(SettlementLabels, f64)>, ()> {
-    let Some(rest) = line.strip_prefix(SETTLEMENT_ACTIVE_METRIC) else {
+    let Some(rest) = line
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix(SETTLEMENT_ACTIVE_METRIC)
+    else {
         return Ok(None);
     };
-    if rest.is_empty() {
+    if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':')) {
+        return Ok(None); // A different metric, e.g. the _total counter.
+    }
+    let (labels, sample) = if let Some(after_brace) = rest.strip_prefix('{') {
+        let (labels, after) = after_brace.split_once('}').ok_or(())?;
+        (parse_metric_labels(labels).ok_or(())?, after)
+    } else {
+        (HashMap::new(), rest)
+    };
+    if !sample.starts_with([' ', '\t']) {
         return Err(());
     }
-    let (labels, value) = if let Some(after_brace) = rest.strip_prefix('{') {
-        let Some((labels, after)) = after_brace.split_once('}') else {
-            return Err(());
-        };
-        let Some(labels) = parse_metric_labels(labels) else {
-            return Err(());
-        };
-        (labels, after)
-    } else if let Some(after_name) = rest.strip_prefix(' ') {
-        (HashMap::new(), after_name)
-    } else {
-        // A different metric whose name starts with this one, such as
-        // bgp_runtime_config_settlement_active_total.
-        return Ok(None);
-    };
-    let value = value
-        .split_whitespace()
-        .next()
-        .and_then(|token| token.parse::<f64>().ok())
-        .ok_or(())?;
+    let mut fields = sample.split_ascii_whitespace();
+    let value = fields.next().ok_or(())?.parse::<f64>().map_err(|_| ())?;
+    // Prometheus text permits one optional millisecond timestamp.
+    if let Some(timestamp) = fields.next() {
+        timestamp.parse::<i64>().map_err(|_| ())?;
+    }
+    if fields.next().is_some() || !value.is_finite() {
+        return Err(());
+    }
     Ok(Some((labels, value)))
 }
 
@@ -6710,11 +6733,9 @@ async fn run_with_deadlines(
             }
 
             // Release failures remain actionable even without a current binding.
-            let no_bindings = toml::Value::Table(toml::Table::new());
-            for check in evpn_core_isolation_checks(
-                effective_config.as_ref().unwrap_or(&no_bindings),
-                metrics_text.as_deref(),
-            ) {
+            for check in
+                evpn_core_isolation_checks(effective_config.as_ref(), metrics_text.as_deref())
+            {
                 reporter.record(check.name, check.status, check.detail)?;
             }
 
@@ -11371,14 +11392,14 @@ paths = ["x"]
             ("ownership_ambiguous", CheckStatus::Fail),
             ("uplink_overlap", CheckStatus::Fail),
         ] {
-            let checks = evpn_core_isolation_checks(&document(true), Some(&row(state)));
+            let checks = evpn_core_isolation_checks(Some(&document(true)), Some(&row(state)));
             assert_eq!(checks.len(), 1, "only bound segments get a check");
             assert_eq!(checks[0].name, "evpn.es.bond0.core_isolation");
             assert_eq!(checks[0].status, status, "{state}: {}", checks[0].detail);
             assert!(checks[0].detail.starts_with(state), "{}", checks[0].detail);
         }
         let ambiguous =
-            evpn_core_isolation_checks(&document(true), Some(&row("ownership_ambiguous")));
+            evpn_core_isolation_checks(Some(&document(true)), Some(&row("ownership_ambiguous")));
         assert_eq!(ambiguous[0].status, CheckStatus::Fail);
         assert!(
             ambiguous[0].detail.contains(
@@ -11393,7 +11414,8 @@ paths = ["x"]
              [[ethernet_segments]]\nesi = \"auto-lacp\"\ninterface = \"bond0\"\n",
         )
         .unwrap();
-        let custom_checks = evpn_core_isolation_checks(&custom, Some(&row("ownership_ambiguous")));
+        let custom_checks =
+            evpn_core_isolation_checks(Some(&custom), Some(&row("ownership_ambiguous")));
         assert_eq!(custom_checks[0].status, CheckStatus::Fail);
         assert!(
             custom_checks[0]
@@ -11403,32 +11425,36 @@ paths = ["x"]
             custom_checks[0].detail
         );
 
-        assert!(evpn_core_isolation_checks(&document(false), Some(&row("isolated"))).is_empty());
-        assert!(evpn_core_isolation_checks(&document(false), Some(&row("disabled"))).is_empty());
+        assert!(
+            evpn_core_isolation_checks(Some(&document(false)), Some(&row("isolated"))).is_empty()
+        );
+        assert!(
+            evpn_core_isolation_checks(Some(&document(false)), Some(&row("disabled"))).is_empty()
+        );
         // Disabling must not hide a failed release, nor must unbinding.
         for state in ["action_failed", "ownership_ambiguous"] {
-            let checks = evpn_core_isolation_checks(&document(false), Some(&row(state)));
+            let checks = evpn_core_isolation_checks(Some(&document(false)), Some(&row(state)));
             assert_eq!(checks.len(), 1, "{state}");
             assert_eq!(checks[0].name, "evpn.es.bond0.core_isolation");
             assert_eq!(checks[0].status, CheckStatus::Fail);
         }
         let gone = "evpn_es_core_isolation_state{interface=\"old0\",state=\"action_failed\"} 1\n";
         let checks = evpn_core_isolation_checks(
-            &document(true),
+            Some(&document(true)),
             Some(&format!("{}{gone}", row("released"))),
         );
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[1].name, "evpn.es.old0.core_isolation");
         assert!(checks[1].human_text().contains("old0"));
         assert_eq!(checks[1].status, CheckStatus::Fail);
-        let unknown = evpn_core_isolation_checks(&document(true), Some(""));
+        let unknown = evpn_core_isolation_checks(Some(&document(true)), Some(""));
         assert_eq!(unknown[0].status, CheckStatus::Warn);
 
         let dead_uplinks = format!(
             "{}evpn_core_isolated{{signal=\"sessions\"}} 0\nevpn_core_isolated{{signal=\"uplinks\"}} 1\n",
             row("isolated")
         );
-        let checks = evpn_core_isolation_checks(&document(true), Some(&dead_uplinks));
+        let checks = evpn_core_isolation_checks(Some(&document(true)), Some(&dead_uplinks));
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[1].name, "evpn.core_isolation.uplinks");
         assert_eq!(checks[1].status, CheckStatus::Warn);
@@ -11437,7 +11463,7 @@ paths = ["x"]
             row("isolated")
         );
         assert_eq!(
-            evpn_core_isolation_checks(&document(true), Some(&both_down)).len(),
+            evpn_core_isolation_checks(Some(&document(true)), Some(&both_down)).len(),
             1,
             "a real isolation is not an uplink-list problem"
         );
@@ -13111,6 +13137,33 @@ paths = ["x"]
             unknown[0]
         );
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn missing_state_dir_checks_physical_parents_of_an_existing_symlink() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let root = private_tempdir();
+        let shared = root.path().join("shared");
+        let private = shared.join("private");
+        fs::create_dir_all(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.path().join("link");
+        symlink(&private, &link).unwrap();
+        let identity = Some(DaemonIdentity::current());
+        for mode in [0o777, 0o1777] {
+            fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).unwrap();
+            for suffix in ["absent", "absent/state"] {
+                let checks = state_dir_checks(&link.join(suffix), identity);
+                let check = &checks[0];
+                if mode == 0o777 {
+                    assert_eq!(check.status, CheckStatus::Fail, "{check:?}");
+                    assert!(check.detail.contains("shared"), "{check:?}");
+                } else {
+                    assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+                    assert!(check.detail.contains("does not exist yet"), "{check:?}");
+                }
+            }
+        }
     }
 
     /// Only an absent path is "not created yet": a regular file or a dangling
@@ -16846,7 +16899,9 @@ paths = ["x"]
         *server.state.config_effective_error.lock().await =
             Some((tonic::Code::Internal, "failed".into()));
         *server.state.metrics_text.lock().await = Some(
-            "evpn_es_core_isolation_state{interface=\"bond0\",state=\"action_failed\"} 1\n".into(),
+            "evpn_es_core_isolation_state{interface=\"bond0\",state=\"action_failed\"} 1\n\
+             evpn_es_core_isolation_state{interface=\"bond1\",state=\"ownership_ambiguous\"} 1\n"
+                .into(),
         );
         let (code, manifest) =
             run_doctor(&server.addr, &dir.path().join("bundle.tar.gz"), None).await;
@@ -16855,7 +16910,43 @@ paths = ["x"]
             manifest_check(&manifest, "evpn.es.bond0.core_isolation")["status"],
             "fail"
         );
+        let check = manifest_check(&manifest, "evpn.es.bond1.core_isolation");
+        assert_eq!(check["status"], "fail");
+        let detail = check["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("unknown, check the instance's runtime_state_dir"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains(DEFAULT_STATE_DIR) && !detail.contains("--release-core-isolation"),
+            "{detail}"
+        );
     }
+
+    #[test]
+    fn pre_upgrade_failed_undo_follows_daemon_advice_without_inventing_commands() {
+        use ConfigTransactionConfirmationStatus as S;
+        for status in [S::AbortFailed, S::AutoRevertFailed] {
+            for advice in [
+                "Recovery is required. Config mutations are fenced. Retrying abort or confirming will not help.",
+                "The transaction is still pending: retry abort, confirm, or restart to boot-revert.",
+                "",
+            ] {
+                let response = status_response(status, "deploy-1", 1800, advice);
+                let check = upgrade_transaction_check(Some(&response));
+                assert_eq!(check.status, CheckStatus::Fail);
+                let expected = if advice.is_empty() {
+                    "rbgp config status"
+                } else {
+                    advice
+                };
+                assert_detail_mentions(&check, &["deploy-1", expected]);
+                assert!(!check.detail.contains("rbgp config abort"), "{check:?}");
+                assert!(!check.detail.contains("rbgp config confirm"), "{check:?}");
+            }
+        }
+    }
+
     #[test]
     fn pre_upgrade_transaction_check_fails_closed_on_every_nonterminal_or_unavailable_state() {
         use ConfigTransactionConfirmationStatus as S;
@@ -16884,7 +16975,7 @@ paths = ["x"]
             assert_detail_mentions(&check, &[fragment, "not a fence"]);
         }
         // Red: every nonterminal state names the exact operator action.
-        let cases: [(Result<_, tonic::Status>, &[&str]); 7] = [
+        let cases: [(Result<_, tonic::Status>, &[&str]); 5] = [
             (
                 status_response(S::Pending, "deploy-1", u64::MAX, "awaiting confirmation"),
                 &[
@@ -16924,33 +17015,6 @@ paths = ["x"]
                     "still applying",
                     "rbgp config confirm deploy-1",
                     "rbgp config abort deploy-1",
-                ],
-            ),
-            (
-                status_response(
-                    S::AbortFailed,
-                    "deploy-1",
-                    1800,
-                    "Abort rollback failed; the transaction is still pending",
-                ),
-                &[
-                    "abort_failed",
-                    "Abort rollback failed",
-                    "rbgp config abort deploy-1",
-                    "boot-revert",
-                ],
-            ),
-            (
-                status_response(
-                    S::AutoRevertFailed,
-                    "deploy-1",
-                    1800,
-                    "Automatic rollback failed",
-                ),
-                &[
-                    "auto_revert_failed",
-                    "rbgp config confirm deploy-1",
-                    "boot-revert",
                 ],
             ),
             (
@@ -17049,6 +17113,19 @@ paths = ["x"]
         assert_eq!(check.status, CheckStatus::Fail);
         assert_detail_mentions(&check, &["fence_reason=known_divergence", "exit 70"]);
 
+        for sample in [
+            "\t1",
+            " 1 1700000000000",
+            "{kind=\"apply\"}\t1\t1700000000000",
+        ] {
+            let text = format!("{SETTLEMENT_ACTIVE_METRIC}{sample}\n");
+            let check = upgrade_settlement_check(Ok(&text));
+            assert_eq!(check.status, CheckStatus::Fail);
+            assert_detail_mentions(&check, &["active runtime-config settlement owner"]);
+        }
+        let idle = format!("{SETTLEMENT_ACTIVE_METRIC}\t0\t1700000000000\n");
+        assert_eq!(upgrade_settlement_check(Ok(&idle)).status, CheckStatus::Ok);
+
         // A different series sharing the prefix is not the gauge.
         let lookalike = "bgp_runtime_config_settlement_active_total 1\n";
         assert_eq!(
@@ -17070,6 +17147,12 @@ paths = ["x"]
             "bgp_runtime_config_settlement_active{fence_reason=\"none\"} 0\n\
              bgp_runtime_config_settlement_active garbage\n",
             "bgp_runtime_config_settlement_active\n",
+            "bgp_runtime_config_settlement_active\tgarbage\n",
+            "bgp_runtime_config_settlement_active 0 garbage\n",
+            "bgp_runtime_config_settlement_active{kind=\"apply\"} 0 garbage\n",
+            "bgp_runtime_config_settlement_active 0 1700000000000 extra\n",
+            "bgp_runtime_config_settlement_active{kind=\"apply\"}0\n",
+            "bgp_runtime_config_settlement_active NaN\n",
         ] {
             let check = upgrade_settlement_check(Ok(metrics));
             assert_eq!(check.status, CheckStatus::Fail, "{metrics:?}: {check:?}");
