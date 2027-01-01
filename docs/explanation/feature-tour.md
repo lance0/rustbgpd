@@ -47,6 +47,8 @@ discarded, with no VRF import or forwarding. See the
 and [limitations](../reference/limitations.md).
 Per-RFC conformance notes: [RFC implementation notes](../reference/rfc-notes.md).
 
+Each neighbor can set its own `local_address`, and for eBGP a `local_asn` override with a `local_asn_mode` ([configuration](../reference/configuration.md#local-asn-override-local_asn-and-local_asn_mode)).
+
 ## Origin and path validation
 
 An RTR client (RFC 8210) feeds RPKI origin validation (RFC 6811) and ASPA
@@ -56,6 +58,7 @@ rejecting an Invalid route is an explicit policy decision. An opt-in setting
 also ranks paths by state in best-path selection. In practice only Invalid
 ranks lower: RPKI NotFound is the same for every path of a prefix, and ASPA
 Valid and Unknown tie.
+The VRP table is also listed through `rbgp rpki list` and the `ListVrps` RPC ([API](../reference/api.md#rpkiservice)).
 Configuration: [`[rpki]`](../reference/configuration.md#rpki); ASPA
 procedure-by-procedure status: [ASPA conformance](../reference/aspa-conformance.md).
 
@@ -65,7 +68,7 @@ TCP-AO (RFC 5925) on Linux with ordered static and dynamic-prefix keyrings
 and reload-driven key rollover, alongside TCP MD5 and GTSM. BFD (RFC 5880 /
 5881 / 5883) single-hop and multihop asynchronous sessions for static
 neighbors, and IPv4 and IPv6 global single-hop non-strict sessions for
-`[[dynamic_neighbors]]` ranges, tear BGP down on a BFD Down. Scope and
+`[[dynamic_neighbors]]` ranges, tear BGP down on a BFD Down. Unused `[[bfd_profiles]]` can be reloaded without a restart ([configuration](../reference/configuration.md)). Scope and
 follow-up work:
 [transport and session limitations](../reference/limitations.md#transport-and-session-features).
 
@@ -81,7 +84,7 @@ inbound BGP connections. Prerequisites and shared-address restrictions:
 RFC 7999 BLACKHOLE discard routes and configured
 [`[[fib_tables]]`](../reference/configuration.md#fib_tables) unicast
 installation, with per-peer allow-lists, per-table route caps, and opt-in
-ECMP. Linux dataplane behavior is outside the v1 contract.
+ECMP. Each table sets its route protocol ([details](../reference/configuration.md#changing-the-route-protocol)), and kernel routes can be kept across a [prepared restart](../reference/configuration.md#prepared-restart). Linux dataplane behavior is outside the v1 contract.
 
 ## EVPN
 

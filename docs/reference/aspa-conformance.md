@@ -216,6 +216,7 @@ penalty that `[rpki] rank_by_validation` enables is local: an Invalid
 path selected elsewhere and learned over iBGP arrives as Unknown.
 
 <a id="aspa-transport-over-rtr-v2-draft-ietf-sidrops-8210bis-31"></a>
+<a id="aspa-transport-over-rtr-v2-draft-ietf-sidrops-8210bis-32"></a>
 ## ASPA transport over RTR v2 (draft-ietf-sidrops-8210bis-32)
 
 | # | Requirement | Status | What exists | Evidence |

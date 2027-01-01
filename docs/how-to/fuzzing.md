@@ -160,8 +160,8 @@ availability does not change the result of the completed test campaign.
 
 `.github/workflows/fuzz.yml` runs nightly (04:00 UTC) and on manual
 dispatch: every target in all eight fuzz crates for 60 seconds each, starting
-from tracked seeds or the validated prior wire corpus. The 48 targets use 48
-minutes, and building the fuzz crates about 30 more, inside the job's 90-minute
+from tracked seeds or the validated prior wire corpus. The targets take one
+minute each, and building the fuzz crates about 30 more, inside the job's 90-minute
 bound; a run that reaches the bound saves no corpus. The job does not cancel
 an older lineage writer and retains failure artifacts for 14 days. Budget choice:
 all targets briefly rather than a rotating subset — every surface gets
@@ -197,7 +197,7 @@ which cannot meet rustbgpd's fail-closed corpus-reuse rule. ClusterFuzzLite's
 Rust integration also documents AddressSanitizer as the only supported
 sanitizer, so the manual workflow does not claim unsupported coverage mode.
 
-`scripts/check_fuzz_target_inventory.py` gates the exact 48-target inventory in
+`scripts/check_fuzz_target_inventory.py` gates the exact target inventory (`scripts/check_fuzz_target_inventory.py --print-targets` lists it) in
 the ordinary PR/push `CI / core` job (which feeds the aggregate `CI / check`
 result), before a manual ClusterFuzzLite build,
 and again inside the shared fuzzer build path. It compares cargo metadata and

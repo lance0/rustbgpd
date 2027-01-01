@@ -93,6 +93,7 @@ Look up commands, configuration, and compatibility boundaries.
 | [Reload matrix](reference/reload-matrix.md) | When each configuration change takes effect. |
 | [RIB lifecycle](reference/rib-lifecycle.md) | What the RIB does at each stage of a session, per session shape, and what has been measured. |
 | [Operations](reference/operations.md) | Reload semantics, metrics, failure modes, and audit events. |
+| [Older neighbors](reference/older-neighbors.md) | Interop results for older BGP peer releases as route-server members and reflector clients. |
 | [gRPC API](reference/api.md) | Services, RPCs, and request examples. |
 | [gRPC authorization inventory](reference/grpc-method-inventory.md) | Method tiers and their authorization classification. |
 | [gRPC inventory JSON](reference/grpc-method-inventory.json) | Machine-readable authorization inventory. |

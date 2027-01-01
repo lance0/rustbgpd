@@ -11,6 +11,8 @@ newer. Release-by-release crate changes are recorded in the
 
 - **VRP table** — a synchronous, immutable `VrpTable` for RFC 6811 origin
   validation plus a deterministic, 256-row-bounded covering-VRP diagnostic.
+  Paged listing uses `VrpTable::list_page`, with `VrpListPage`, `VrpListMatch`
+  and `VRP_LIST_SCAN_BUDGET`.
 - **RTR client** — an asynchronous client that prefers the ASPA-capable
   protocol v2 shape and falls back to RFC 8210 version 1 when the cache
   rejects v2, or when it closes the connection, answers at a lower version, or

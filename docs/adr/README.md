@@ -58,7 +58,7 @@ event history was removed), is Superseded.
 | [0031](0031-large-communities.md) | Large Communities (RFC 8092) | Accepted | 2026-03-02 | Active |
 | [0032](0032-extended-messages.md) | Extended Messages (RFC 8654) | Accepted | 2026-03-02 | Active |
 | [0033](0033-add-path.md) | Add-Path (RFC 7911) | Accepted | 2026-03-02 | Active |
-| [0034](0034-rpki-origin-validation.md) | RPKI Origin Validation (RFC 6811 + RFC 8210) | Accepted | 2026-03-03 | Active |
+| [0034](0034-rpki-origin-validation.md) | RPKI Origin Validation (RFC 6811 + RFC 8210) | Accepted (best-path step 0.5 is opt-in since [0149](0149-opt-in-validation-ranking.md)) | 2026-03-03 | Active |
 | [0035](0035-flowspec.md) | FlowSpec (RFC 8955 / RFC 8956); deferred feasibility decision superseded by [0135](0135-flowspec-feasibility.md) | Accepted | 2026-03-03 | Active |
 | [0036](0036-policy-chaining.md) | Policy Chaining + Named Policies | Accepted | 2026-03-04 | Active |
 | [0037](0037-extended-nexthop.md) | Extended Next Hop Encoding (RFC 8950) | Accepted | 2026-03-04 | Active |
@@ -73,7 +73,7 @@ event history was removed), is Superseded.
 | [0046](0046-notification-gr.md) | Notification GR (RFC 8538) | Accepted | 2026-03-05 | Active |
 | [0047](0047-grpc-security-hardening.md) | gRPC Security Hardening | Accepted | 2026-03-06 | Active |
 | [0048](0048-rib-memory-optimizations.md) | RIB Memory Optimizations | Accepted | 2026-03-08 | Active |
-| [0049](0049-aspa-verification.md) | ASPA Path Verification | Accepted | 2026-03-13 | Active |
+| [0049](0049-aspa-verification.md) | ASPA Path Verification | Accepted (Valid and Unknown tie since [0148](0148-aspa-preference-parity.md); best-path step 0.7 is opt-in since [0149](0149-opt-in-validation-ranking.md)) | 2026-03-13 | Active |
 | [0050](0050-evpn-route-reflector.md) | EVPN Route Reflector (RFC 7432 Phase 1) | Accepted | 2026-04-23 | Active |
 | [0051](0051-per-peer-outbound-writer-task.md) | Per-peer outbound writer task | Accepted | 2026-04-27 | Active |
 | [0052](0052-evpn-vtep-foundation.md) | EVPN VTEP Foundation — Local EVI/VNI Domain Model | Accepted | 2026-05-01 | Active |
@@ -142,7 +142,7 @@ event history was removed), is Superseded.
 | [0114](0114-as4-path-migration.md) | RFC 6793 AS4 path migration across legacy peers | Accepted | 2026-07-21 | Active |
 | [0115](0115-lean-daemon-build-flavors.md) | Lean daemon build flavors | Accepted (no additional flavor) | 2026-07-22 | Active |
 | [0116](0116-rfc-9857-sr-policy-state.md) | RFC 9857 SR Policy state in BGP-LS | Accepted (feature implementation demand-gated) | 2026-07-22 | Active |
-| [0117](0117-authenticated-single-hop-bfd-decision.md) | Authenticated single-hop BFD remains demand and interoperability gated | Accepted (implementation NO-GO; evidence-gated) | 2026-07-22 | Active |
+| [0117](0117-authenticated-single-hop-bfd-decision.md) | Authenticated single-hop BFD remains demand and interoperability gated | Accepted (implementation NO-GO; evidence-gated reconsideration) | 2026-07-22 | Active |
 | [0118](0118-presence-preserving-runtime-neighbor-create.md) | Presence-preserving runtime neighbor creation | Accepted — fully shipped | 2026-07-29 | Active |
 | [0119](0119-rfc-8212-secure-default-config-epoch.md) | RFC 8212 secure-default config epoch | Accepted (implemented; activation shipped) | 2026-07-29 | Active |
 | [0120](0120-inbound-connection-admission.md) | Inbound connection admission rate limiting | Accepted | 2026-07-30 | Active |

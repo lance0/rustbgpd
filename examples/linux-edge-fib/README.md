@@ -26,7 +26,7 @@ sudo ip -6 rule add priority 1000 lookup 1000
 That rule is intentionally catch-all. For selected traffic, add a selector such
 as `fwmark`, `from`, `to`, or `iif` before `lookup 1000`.
 
-The daemon writes routes with `RTPROT_BGP` and metric `200` into table `1000`
+The daemon writes routes with the default protocol `RTPROT_BGP` (186; set `protocol` on the table to change it) and metric `200` into table `1000`
 only. Existing rows at the same prefix / table / metric that rustbgpd cannot
 prove it owns are preserved and reported as `foreign_route_exists`.
 
