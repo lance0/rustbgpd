@@ -3071,7 +3071,8 @@ Graceful Restart is enabled by default. rustbgpd implements:
   restored from config, using a marker file under `runtime_state_dir`.
   This helps peers retain our routes while we reconnect, but
   `forwarding_preserved` remains false for families with configured kernel
-  installers. Control-plane-only families advertise F=1, independently of R,
+  installers and for families with startup withdrawals from removed FIB
+  tables. Control-plane-only families advertise F=1, independently of R,
   under the [per-family role rules](rfc-notes.md#3--graceful-restart-capability).
   rustbgpd does not restore routing state or verify kernel-state survival.
   The optional shutdown warm checkpoint is publication-only and does not

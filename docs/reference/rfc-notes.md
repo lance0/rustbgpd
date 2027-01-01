@@ -1629,6 +1629,10 @@ restarting-speaker behavior is described in §4.1 and ADR-0040.
   unicast families when `honor_blackhole` and `install_blackhole_discard` are
   enabled, and for EVPN when an L2 instance or IP-VRF is configured. This does
   not claim kernel-state preservation or restore.
+- If startup recovers routes to withdraw from a removed FIB table, both
+  bits stay clear for those routes’ address families until the next start.
+  This includes writes with an unknown outcome. A plain offline edit that
+  leaves the routes untouched does not trigger this rule.
 - Committed role changes and rollback affect the next OPEN, including an
   already-running session's reconnect. Staged candidates do not change these
   bits or restart unchanged peers. Restart-required blackhole settings stay

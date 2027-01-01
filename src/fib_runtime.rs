@@ -399,6 +399,33 @@ fn spawn_with_fib_state<F>(
 where
     F: UnicastFib + Send + 'static,
 {
+    // Peer registration follows spawn, not the worker's first poll. Hand
+    // the worker the same validated rows that determined the OPEN flags.
+    let owned = initial_owned.unwrap_or_else(|| load_owned_state(&config));
+    if !owned.transition_tables.is_empty()
+        && let Some(state) = &forwarding_state
+    {
+        // The reader admits only matching tables and transition withdrawals.
+        // Shared signatures can appear in both generations, so test the key.
+        let current: BTreeSet<_> = config
+            .tables
+            .iter()
+            .map(|table| FibTableKey {
+                table_id: table.table_id,
+                metric: table.metric,
+            })
+            .collect();
+        let mut withdrawing = [false; 2];
+        for key in owned.routes.keys().chain(owned.in_flight.keys()) {
+            if !current.contains(&key.table_key()) {
+                withdrawing[usize::from(matches!(key.prefix, Prefix::V6(_)))] = true;
+                if withdrawing == [true; 2] {
+                    break;
+                }
+            }
+        }
+        state.record_fib_recovery(withdrawing);
+    }
     let task_shutdown = shutdown.clone();
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
     let progress = fib.worker_progress().subscribe();
@@ -417,7 +444,7 @@ where
             task_shutdown,
             &task_remaining,
             forwarding_state,
-            initial_owned,
+            owned,
             recovery_only,
         )
         .await;
@@ -449,7 +476,7 @@ async fn run_loop<F>(
     shutdown: CancellationToken,
     drain_remaining: &OnceLock<AtomicUsize>,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
-    initial_owned: Option<FibOwnedState>,
+    mut owned: FibOwnedState,
     recovery_only: bool,
 ) where
     F: UnicastFib,
@@ -460,7 +487,6 @@ async fn run_loop<F>(
         Kernel(Option<KernelRouteEvent>),
     }
 
-    let mut owned = initial_owned.unwrap_or_else(|| load_owned_state(&config));
     let mut unresolved = UnresolvedHolds::default();
     let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -9490,6 +9516,95 @@ metric = 200
         );
     }
 
+    fn startup_roles(
+        prefix: Prefix,
+        in_flight: bool,
+        transition: bool,
+        unreadable: bool,
+    ) -> Arc<crate::forwarding_state::ForwardingState> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let (kept, removed, hop) = match prefix {
+            Prefix::V4(_) => ("ipv6_unicast", "ipv4_unicast", ip("198.51.100.2")),
+            Prefix::V6(_) => ("ipv4_unicast", "ipv6_unicast", ip("2001:db8::2")),
+        };
+        let a = table("a", 1000, 200, &[kept]);
+        let b = table("b", 1001, 200, &[removed]);
+        let route = fib_route_in("b", 1001, 200, prefix, hop);
+        let mut owned = FibOwnedState::default();
+        if transition {
+            owned.transition_tables.push(a.clone());
+        }
+        if in_flight {
+            owned.in_flight.insert(route.key, route);
+        } else {
+            owned.routes.insert(route.key, route);
+        }
+        if unreadable {
+            std::fs::create_dir(&path).unwrap();
+        } else {
+            write_owned_state(&path, &[a.clone(), b], &owned).unwrap();
+        }
+        let mut config: crate::config::Config = toml::from_str("[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n[global.telemetry]\nlog_format = \"json\"").unwrap();
+        config.fib_tables = vec![a];
+        let state = Arc::new(crate::forwarding_state::ForwardingState::new(&config));
+        let mut cfg = config_with(config.fib_tables);
+        cfg.owned_state_path = Some(path);
+        let (tx, _rx) = mpsc::channel(4);
+        let handle = spawn_with_connector(
+            cfg,
+            tx.clone(),
+            tx,
+            metrics(),
+            watch::channel(Arc::default()).0,
+            broadcast::channel(16).0,
+            CancellationToken::new(),
+            Some(state.clone()),
+            |_| Ok::<_, std::io::Error>(FakeFib::default()),
+        )
+        .unwrap();
+        // No yield: the first OPEN cannot depend on a worker having run.
+        handle.task.abort();
+        state
+    }
+
+    fn check_recovery_flag(prefix: Prefix, family: Afi, in_flight: bool) {
+        use rustbgpd_transport::LocalForwardingState;
+        let state = startup_roles(prefix, in_flight, true, false);
+        assert_eq!(
+            state.kernel_families(),
+            [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)]
+        );
+        state.publish_fib(&[]);
+        assert_eq!(state.kernel_families(), [(family, Safi::Unicast)]);
+        let both = table("both", 1002, 200, &["ipv4_unicast", "ipv6_unicast"]);
+        state.record_fib_attempt(std::slice::from_ref(&both));
+        state.publish_fib(&[both]);
+        assert_eq!(state.kernel_families().len(), 2);
+        state.publish_fib(&[]);
+        assert_eq!(state.kernel_families(), [(family, Safi::Unicast)]);
+    }
+
+    #[tokio::test]
+    async fn recovery_flag_owned_ipv4() {
+        check_recovery_flag(v4(24), Afi::Ipv4, false);
+    }
+    #[tokio::test]
+    async fn recovery_flag_owned_ipv6() {
+        check_recovery_flag(v6(64), Afi::Ipv6, false);
+    }
+    #[tokio::test]
+    async fn recovery_flag_in_flight() {
+        check_recovery_flag(v6(64), Afi::Ipv6, true);
+    }
+    #[tokio::test]
+    async fn recovery_flag_excludes_offline_edits_and_unreadable_receipts() {
+        use rustbgpd_transport::LocalForwardingState;
+        for unreadable in [false, true] {
+            let state = startup_roles(v6(64), false, false, unreadable);
+            assert_eq!(state.kernel_families(), [(Afi::Ipv4, Safi::Unicast)]);
+        }
+    }
     #[tokio::test]
     async fn empty_startup_after_offline_removal_of_both_nonempty_generations_skips_recovery() {
         let dir = tempfile::tempdir().unwrap();
