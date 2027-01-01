@@ -10,8 +10,8 @@ use rustbgpd_policy::{
     RouteModifications,
 };
 use rustbgpd_transport::{
-    MaxPrefixAction, RemovePrivateAs, TcpAoAlgorithm, TcpAoConfig as TransportTcpAoConfig,
-    TcpAoKeyring, TransportConfig,
+    MaxPrefixAction, RemovePrivateAs, SessionOptions, TcpAoAlgorithm,
+    TcpAoConfig as TransportTcpAoConfig, TcpAoKeyring, TransportConfig,
 };
 use rustbgpd_wire::{Afi, Safi};
 
@@ -1513,6 +1513,7 @@ impl Config {
             .map(|s| s.parse::<IpAddr>().expect("validated in Config::load"));
         transport.local_address =
             configured_local_address.or_else(|| self.active_source_for(peer_addr));
+        transport.session_options = Self::resolved_session_options(neighbor, group);
         transport.peer_interface = peer_interface;
         transport.vrf = neighbor.vrf();
         transport.peer_scope_id = peer_scope_id;
@@ -1829,6 +1830,8 @@ impl Config {
             local_address: None,
             local_asn: None,
             local_asn_mode: None,
+            allow_own_as: None,
+            as_override: None,
             local_ipv6_nexthop: None,
             route_reflector_client: None,
             orr_vantage: None,
@@ -1907,6 +1910,22 @@ impl Config {
         )
     }
 
+    /// The neighbor's session options, else its group's. A written default is
+    /// the same as none.
+    fn resolved_session_options(
+        neighbor: &Neighbor,
+        group: Option<&PeerGroupConfig>,
+    ) -> SessionOptions {
+        SessionOptions {
+            allow_own_as: (neighbor.allow_own_as)
+                .or_else(|| group.and_then(|g| g.allow_own_as))
+                .filter(|&times| times != 0),
+            as_override: (neighbor.as_override)
+                .or_else(|| group.and_then(|g| g.as_override))
+                .filter(|&on| on),
+        }
+    }
+
     fn dynamic_member(
         addr: IpAddr,
         remote_asn: u32,
@@ -1929,6 +1948,7 @@ impl Config {
                 || group.role.is_some()
                 || group.next_hop_ownership.is_some()
                 || group.remove_private_as.is_some()
+                || group.as_override == Some(true)
                 || group.local_asn.is_some())
         {
             super::RemoteAsn::External

@@ -2201,6 +2201,23 @@
             "null"
           ]
         },
+        "allow_own_as": {
+          "description": "Accept a received route whose `AS_PATH` holds our own AS, up\nto this many times (0..=10). Overrides any value inherited\nfrom `peer_group`. Default 0: refuse such a route as a loop.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 10,
+          "minimum": 0
+        },
+        "as_override": {
+          "description": "Put our AS in place of the neighbor's in the `AS_PATH` of\nexported routes, so that a site accepts the routes of\nanother site in the same AS. eBGP only, and not with\n`route_server_client`. Overrides any value inherited from\n`peer_group`. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "bfd": {
           "description": "BFD (RFC 5880/5881/5883) attachment, referencing a\n`[[bfd_profiles]]` entry. Presence enables BFD for this neighbor.\nAttachments and unused profile edits apply on SIGHUP.",
           "anyOf": [
@@ -2984,6 +3001,23 @@
           "description": "Shutdown communication inherited by neighbors in this group.\nSee the neighbor-level `admin_down_reason`.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "allow_own_as": {
+          "description": "How often our own AS may appear in a received `AS_PATH`,\ninherited by neighbors (and dynamic neighbors) in this\ngroup. See neighbor `allow_own_as`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 10,
+          "minimum": 0
+        },
+        "as_override": {
+          "description": "Put our AS in place of the neighbor's in the `AS_PATH` of\nexported routes, inherited by neighbors (and dynamic\nneighbors) in this group. See neighbor `as_override`.",
+          "type": [
+            "boolean",
             "null"
           ]
         },

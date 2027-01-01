@@ -84,6 +84,7 @@ fn transport_config(addr: SocketAddr) -> TransportConfig {
     TransportConfig {
         supersedes_session: None,
         quiet_connection: false,
+        session_options: rustbgpd_transport::SessionOptions::default(),
         peer: test_peer_config(),
         remote_addr: addr,
         local_address: None,

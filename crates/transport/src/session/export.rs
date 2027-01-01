@@ -45,11 +45,14 @@ pub(crate) struct SessionExportProfile {
     route_reflector_client: bool,
     send_non_transitive_extended_communities: bool,
     remove_private_as: RemovePrivateAs,
+    /// The neighbor's AS when `as_override` replaces it in the path. The AS
+    /// is part of the encoding then, so neighbors in other ASes must differ.
+    as_override: Option<u32>,
     cluster_id: Option<Ipv4Addr>,
     configured_local_ipv6_nexthop: Option<Ipv6Addr>,
-    /// Current encoding rules consume the remote ASN only through this class.
-    /// Any future rule that depends on the ASN value must add the negotiated
-    /// remote ASN to this immutable profile before sharing wire results.
+    /// Encoding rules consume the remote ASN only through this class and
+    /// `as_override`. Any further rule that depends on the ASN value must add
+    /// it to this immutable profile before sharing wire results.
     is_ebgp: bool,
     four_octet_as: bool,
     extended_messages: bool,
@@ -83,6 +86,7 @@ impl std::fmt::Debug for SessionExportProfile {
                 &self.send_non_transitive_extended_communities,
             )
             .field("remove_private_as", &self.remove_private_as)
+            .field("as_override", &self.as_override)
             .field("cluster_id", &self.cluster_id)
             .field(
                 "configured_local_ipv6_nexthop",
@@ -170,6 +174,15 @@ fn llgr_export_families(neg: &super::NegotiatedSession) -> &[(Afi, Safi)] {
     }
 }
 
+/// The neighbor's AS when `as_override` applies to this session. An iBGP
+/// session and a route-server client send the path unchanged.
+fn overridden_asn(config: &TransportConfig, remote_asn: u32) -> Option<u32> {
+    (config.session_options.as_override == Some(true)
+        && !config.route_server_client
+        && remote_asn != config.peer.local_asn)
+        .then_some(remote_asn)
+}
+
 impl SessionExportProfile {
     /// Whether two profiles produce identical bytes for the same candidate.
     ///
@@ -177,9 +190,8 @@ impl SessionExportProfile {
     /// not affect the bytes. Exhaustively destructuring `Self` without `..`
     /// keeps newly-added wire inputs in this proof by default (adding a field
     /// fails to compile until classified here) without cloning either profile.
-    /// Remote ASN identity is deliberately absent because current rules
-    /// consume only the stored eBGP/iBGP class; a value-dependent rule must
-    /// restore it here.
+    /// The remote ASN counts only with `as_override`. Every other rule
+    /// consumes just the stored eBGP/iBGP class.
     pub(super) fn has_same_wire_encoding(&self, other: &Self) -> bool {
         let Self {
             owner_id: _,
@@ -193,6 +205,7 @@ impl SessionExportProfile {
             route_reflector_client,
             send_non_transitive_extended_communities,
             remove_private_as,
+            as_override,
             cluster_id,
             configured_local_ipv6_nexthop,
             is_ebgp,
@@ -211,6 +224,7 @@ impl SessionExportProfile {
         } = self;
         *local_addr == other.local_addr
             && *remove_private_as == other.remove_private_as
+            && *as_override == other.as_override
             && *four_octet_as == other.four_octet_as
             && *advertise_graceful_shutdown == other.advertise_graceful_shutdown
             && *send_non_transitive_extended_communities
@@ -250,6 +264,8 @@ impl SessionExportProfile {
         let scoped_link_local_peer = matches!(session.peer_ip, IpAddr::V6(v6) if is_ipv6_link_local(&v6))
             && session.config.peer_interface.is_some()
             && session.config.peer_scope_id.is_some();
+        let remote_asn = (session.negotiated.as_ref())
+            .map_or(session.config.peer.remote_asn, |neg| neg.peer_asn);
         Self {
             owner_id: 0,
             generation: 0,
@@ -264,12 +280,10 @@ impl SessionExportProfile {
                 .config
                 .send_non_transitive_extended_communities,
             remove_private_as: session.config.remove_private_as,
+            as_override: overridden_asn(&session.config, remote_asn),
             cluster_id: session.config.cluster_id,
             configured_local_ipv6_nexthop: session.config.local_ipv6_nexthop,
-            is_ebgp: session.negotiated.as_ref().map_or(
-                session.config.peer.remote_asn != session.config.peer.local_asn,
-                |neg| neg.peer_asn != session.config.peer.local_asn,
-            ),
+            is_ebgp: remote_asn != session.config.peer.local_asn,
             four_octet_as: session
                 .negotiated
                 .as_ref()
@@ -349,6 +363,7 @@ impl SessionExportProfile {
             send_non_transitive_extended_communities: config
                 .send_non_transitive_extended_communities,
             remove_private_as: config.remove_private_as,
+            as_override: overridden_asn(config, config.peer.remote_asn),
             cluster_id: config.cluster_id,
             configured_local_ipv6_nexthop: config.local_ipv6_nexthop,
             is_ebgp: config.peer.remote_asn != config.peer.local_asn,
@@ -396,8 +411,19 @@ impl SessionExportProfile {
         }
     }
 
+    /// The `AS_PATH` an ordinary eBGP neighbor gets. Export policy has run
+    /// already. Private ASNs go first, then our AS takes the place of the
+    /// neighbor's, and our own prepends come last, in front.
     fn prepend_outbound_as_path(&self, as_path: &AsPath) -> AsPath {
-        let cleaned = remove_private_asns(as_path, self.remove_private_as, self.local_asn);
+        let mut cleaned = remove_private_asns(as_path, self.remove_private_as, self.local_asn);
+        if let Some(neighbor) = self.as_override {
+            for segment in &mut cleaned.segments {
+                let (AsPathSegment::AsSequence(asns) | AsPathSegment::AsSet(asns)) = segment;
+                for asn in asns.iter_mut().filter(|asn| **asn == neighbor) {
+                    *asn = self.local_asn;
+                }
+            }
+        }
         let prepend = self.outbound_as_prepend();
         let mut new_segments = vec![AsPathSegment::AsSequence(prepend)];
         for segment in &cleaned.segments {
@@ -3110,6 +3136,7 @@ pub fn fanout_bench_add_path_export_encoder() -> Arc<dyn ExactExportEncoder> {
         route_reflector_client: false,
         send_non_transitive_extended_communities: false,
         remove_private_as: RemovePrivateAs::Disabled,
+        as_override: None,
         cluster_id: Some(Ipv4Addr::new(10, 255, 255, 255)),
         configured_local_ipv6_nexthop: None,
         is_ebgp: false,
@@ -3148,6 +3175,7 @@ fn fanout_bench_encoder(
         route_reflector_client: false,
         send_non_transitive_extended_communities: false,
         remove_private_as: RemovePrivateAs::Disabled,
+        as_override: None,
         cluster_id,
         configured_local_ipv6_nexthop: None,
         is_ebgp,
@@ -4832,6 +4860,7 @@ mod tests {
             route_reflector_client: false,
             send_non_transitive_extended_communities: false,
             remove_private_as: RemovePrivateAs::Disabled,
+            as_override: None,
             cluster_id: Some(Ipv4Addr::new(192, 0, 2, 10)),
             configured_local_ipv6_nexthop: Some(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
             is_ebgp: true,
@@ -4880,7 +4909,7 @@ mod tests {
         }
 
         // Every wire-affecting field must break equality when changed alone.
-        let wire_mutations: [(&str, ProfileMutation); 23] = [
+        let wire_mutations: [(&str, ProfileMutation); 24] = [
             ("local_asn", |p| p.local_asn = 65_002),
             ("global_asn", |p| p.global_asn = 65_003),
             ("local_asn_mode", |p| {
@@ -4900,6 +4929,7 @@ mod tests {
             ("remove_private_as", |p| {
                 p.remove_private_as = RemovePrivateAs::Remove;
             }),
+            ("as_override", |p| p.as_override = Some(65_010)),
             ("cluster_id", |p| p.cluster_id = None),
             ("configured_local_ipv6_nexthop", |p| {
                 p.configured_local_ipv6_nexthop = None;
@@ -5070,6 +5100,98 @@ mod tests {
                 _ => None,
             })
             .expect("AS_PATH present")
+    }
+
+    /// Private removal first, then our AS for the neighbor's, then our own
+    /// prepends. 65200 is the neighbor.
+    #[test]
+    fn as_override_runs_between_private_removal_and_our_prepends() {
+        use LocalAsnMode::{KeepGlobal, PrependBoth, Replace};
+        use RemovePrivateAs::{All, Disabled, Remove};
+        const SITE: u32 = 65_200;
+        type Case<'a> = (u32, LocalAsnMode, RemovePrivateAs, &'a [u32], &'a [u32]);
+        let path = [SITE, 3333, SITE, SITE, 64_999];
+        let cases: [Case; 9] = [
+            (2222, Replace, Disabled, &[SITE], &[2222, 2222]),
+            (
+                2222,
+                Replace,
+                Disabled,
+                &path,
+                &[2222, 2222, 3333, 2222, 2222, 64_999],
+            ),
+            (
+                2222,
+                KeepGlobal,
+                Disabled,
+                &[SITE, 1],
+                &[2222, 1111, 2222, 1],
+            ),
+            (
+                2222,
+                PrependBoth,
+                Disabled,
+                &[SITE, 1],
+                &[2222, 1111, 2222, 1],
+            ),
+            (1111, Replace, Disabled, &[SITE, 1], &[1111, 1111, 1]),
+            // A private neighbor AS that is removed is not there to replace.
+            (2222, Replace, All, &path, &[2222, 3333]),
+            (2222, Replace, Remove, &[SITE, 64_999], &[2222]),
+            (
+                2222,
+                Replace,
+                Remove,
+                &path,
+                &[2222, 2222, 3333, 2222, 2222, 64_999],
+            ),
+            (
+                2222,
+                Replace,
+                RemovePrivateAs::Replace,
+                &path,
+                &[2222, 2222, 3333, 2222, 2222, 2222],
+            ),
+        ];
+        for (local, mode, removal, stored, expected) in cases {
+            let mut profile = export_profile_for_mode(local, 1111, mode);
+            profile.remove_private_as = removal;
+            profile.as_override = Some(SITE);
+            let out = profile.prepend_outbound_as_path(&AsPath {
+                segments: vec![AsPathSegment::AsSequence(stored.to_vec())],
+            });
+            let sent: Vec<u32> = out.asns().collect();
+            assert_eq!(sent, expected, "{local} {mode:?} {removal:?} {stored:?}");
+        }
+        let mut profile = export_profile_for_mode(2222, 1111, Replace);
+        profile.as_override = Some(SITE);
+        let out = profile.prepend_outbound_as_path(&AsPath {
+            segments: vec![AsPathSegment::AsSet(vec![7, SITE])],
+        });
+        assert_eq!(out.segments[1], AsPathSegment::AsSet(vec![7, 2222]));
+    }
+
+    /// Only an ordinary eBGP session replaces the AS, and two neighbors can
+    /// share the bytes when they are in the same AS.
+    #[test]
+    fn as_override_names_the_neighbor_as_on_plain_ebgp_only() {
+        let profile = |on, local_asn, remote_asn, rs| {
+            let mut config = config_with_auth_secret("not-retained");
+            config.peer.local_asn = local_asn;
+            config.peer.global_asn = local_asn;
+            config.peer.remote_asn = remote_asn;
+            config.route_server_client = rs;
+            config.session_options.as_override = on;
+            SessionExportProfile::initial(&config, None, false)
+        };
+        let site = profile(Some(true), 1111, 65_200, false);
+        assert_eq!(site.as_override, Some(65_200));
+        assert_eq!(profile(None, 1111, 65_200, false).as_override, None);
+        assert_eq!(profile(Some(true), 1111, 1111, false).as_override, None);
+        assert_eq!(profile(Some(true), 1111, 65_200, true).as_override, None);
+        assert!(site.has_same_wire_encoding(&profile(Some(true), 1111, 65_200, false)));
+        assert!(!site.has_same_wire_encoding(&profile(Some(true), 1111, 65_201, false)));
+        assert!(!site.has_same_wire_encoding(&profile(None, 1111, 65_200, false)));
     }
 
     #[test]

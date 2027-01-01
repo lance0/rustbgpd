@@ -6067,7 +6067,7 @@ fn frr_reflector_differences_are_reported_table() {
         );
         for line in [
             "neighbor 10.0.0.2 maximum-prefix 100",
-            "neighbor 10.0.0.2 allowas-in",
+            "neighbor 10.0.0.2 allowas-in origin",
             "neighbor 10.0.0.2 soft-reconfiguration inbound",
             "neighbor 10.0.0.2 addpath-tx-all-paths",
             "neighbor 10.0.0.2 default-originate",
@@ -6940,4 +6940,144 @@ fn import_frr_local_as_ibgp_and_group_global_member_warn() {
         Some(65100)
     );
     assert_eq!(by_addr("192.0.2.4")["peer_group"].as_str(), Some("MIG"));
+}
+
+/// The emitted `[[neighbors]]` or `[peer_groups]` value of a session option.
+fn emitted<'a>(doc: &'a toml::Value, owner: &str, key: &str) -> Option<&'a toml::Value> {
+    (doc.get("peer_groups").and_then(|groups| groups.get(owner)))
+        .or_else(|| {
+            (doc["neighbors"].as_array().unwrap().iter())
+                .find(|n| n["address"].as_str() == Some(owner))
+        })
+        .expect(owner)
+        .get(key)
+}
+
+#[test]
+fn own_as_acceptance_translates_from_all_three_sources() {
+    let frr = "router bgp 65001\n bgp router-id 192.0.2.1\n neighbor SITES peer-group\n \
+        neighbor SITES remote-as 65002\n neighbor 192.0.2.2 peer-group SITES\n \
+        neighbor 192.0.2.3 remote-as 65003\n neighbor 192.0.2.4 remote-as 65004\n \
+        neighbor 192.0.2.5 remote-as 65005\n address-family ipv4 unicast\n  \
+        neighbor SITES allowas-in 2\n  neighbor 192.0.2.3 allowas-in\n  \
+        neighbor 192.0.2.4 allowas-in origin\n  neighbor 192.0.2.5 allowas-in 11\n \
+        exit-address-family\n!\n";
+    let bird = "router id 192.0.2.1;\ntemplate bgp SITES {\n  local as 65001;\n  \
+        allow local as 2;\n}\nprotocol bgp a from SITES {\n  neighbor 192.0.2.2 as 65002;\n}\n\
+        protocol bgp b {\n  local as 65001;\n  neighbor 192.0.2.3 as 65003;\n  \
+        allow local as 3;\n}\nprotocol bgp c {\n  local as 65001;\n  \
+        neighbor 192.0.2.4 as 65004;\n  allow local as;\n}\nprotocol bgp d {\n  \
+        local as 65001;\n  neighbor 192.0.2.5 as 65005;\n  allow local as 11;\n}\n";
+    let go = |peer: &str, asn: u32, times: &str| {
+        format!(
+            "[[neighbors]]\n[neighbors.config]\nneighbor-address = \"{peer}\"\npeer-as = {asn}\n\
+             [neighbors.as-path-options.config]\nallow-own-as = {times}\n"
+        )
+    };
+    let gobgp = format!(
+        "[global.config]\nas = 65001\nrouter-id = \"192.0.2.1\"\n\
+         [[peer-groups]]\n[peer-groups.config]\npeer-group-name = \"SITES\"\npeer-as = 65002\n\
+         [peer-groups.as-path-options.config]\nallow-own-as = 2\n\
+         [[neighbors]]\n[neighbors.config]\nneighbor-address = \"192.0.2.2\"\n\
+         peer-group = \"SITES\"\n{}{}{}",
+        // GoBGP writes some whole numbers like this.
+        go("192.0.2.3", 65003, "3.0"),
+        go("192.0.2.4", 65004, "true"),
+        go("192.0.2.5", 65005, "11"),
+    );
+    for (format, source) in [
+        (SourceFormat::Frr, frr),
+        (SourceFormat::Bird, bird),
+        (SourceFormat::Gobgp, gobgp.as_str()),
+    ] {
+        let imported = import_source(format, "source", source).expect("translates");
+        let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid TOML");
+        let times = |owner| emitted(&doc, owner, "allow_own_as").and_then(toml::Value::as_integer);
+        let case = format!("{format:?}\n{}", imported.config_toml);
+        assert_eq!(times("SITES"), Some(2), "{case}");
+        assert_eq!(times("192.0.2.2"), None, "inherited: {case}");
+        assert_eq!(times("192.0.2.3"), Some(3), "{case}");
+        // No number in BIRD and `origin` in FRR have no equivalent, and more
+        // than ten is out of range here. The report names each of them.
+        assert_eq!(times("192.0.2.4"), None, "{case}");
+        assert_eq!(times("192.0.2.5"), None, "{case}");
+        let report = &imported.report;
+        let named = (report.skipped.iter())
+            .filter(|skip| skip.guidance.contains("allow_own_as"))
+            .count()
+            + (report.warnings.iter())
+                .filter(|warning| warning.contains("set allow_own_as by hand"))
+                .count();
+        assert_eq!(named, 2, "{:?} {:?}", report.skipped, report.warnings);
+    }
+}
+
+#[test]
+fn a_frr_setting_of_some_families_warns_that_it_will_cover_all() {
+    for (second, warns) in [("", true), ("  neighbor 192.0.2.2 allowas-in 1\n", false)] {
+        let source = format!(
+            "router bgp 65001\n bgp router-id 192.0.2.1\n neighbor 192.0.2.2 remote-as 65002\n \
+             address-family ipv4 unicast\n  neighbor 192.0.2.2 allowas-in 1\n exit-address-family\n \
+             address-family ipv6 unicast\n  neighbor 192.0.2.2 activate\n{second} \
+             exit-address-family\n!\n"
+        );
+        let report = import_source(SourceFormat::Frr, "frr.conf", &source)
+            .expect("translates")
+            .report;
+        let warned =
+            (report.warnings.iter()).any(|w| w.contains("allowas-in is not set for ipv6_unicast"));
+        assert_eq!(warned, warns, "{:?}", report.warnings);
+    }
+}
+
+#[test]
+fn as_override_translates_except_on_ibgp() {
+    let frr = "router bgp 65001\n bgp router-id 192.0.2.1\n neighbor SITES peer-group\n \
+        neighbor SITES remote-as 65002\n neighbor 192.0.2.2 peer-group SITES\n \
+        neighbor 192.0.2.3 remote-as 65003\n neighbor 192.0.2.4 remote-as 65001\n \
+        address-family ipv4 unicast\n  neighbor SITES as-override\n  \
+        neighbor 192.0.2.3 as-override\n  neighbor 192.0.2.4 as-override\n \
+        exit-address-family\n!\n";
+    let go = |peer: &str, asn: u32, on: &str| {
+        format!(
+            "[[neighbors]]\n[neighbors.config]\nneighbor-address = \"{peer}\"\npeer-as = {asn}\n\
+             [neighbors.as-path-options.config]\nreplace-peer-as = {on}\n"
+        )
+    };
+    let gobgp = format!(
+        "[global.config]\nas = 65001\nrouter-id = \"192.0.2.1\"\n\
+         [[peer-groups]]\n[peer-groups.config]\npeer-group-name = \"SITES\"\npeer-as = 65002\n\
+         [peer-groups.as-path-options.config]\nreplace-peer-as = true\n\
+         [[neighbors]]\n[neighbors.config]\nneighbor-address = \"192.0.2.2\"\n\
+         peer-group = \"SITES\"\n{}{}{}",
+        go("192.0.2.3", 65003, "true"),
+        go("192.0.2.4", 65001, "true"),
+        go("192.0.2.5", 65005, "1"),
+    );
+    for (format, source) in [
+        (SourceFormat::Frr, frr),
+        (SourceFormat::Gobgp, gobgp.as_str()),
+    ] {
+        let imported = import_source(format, "source", source).expect("translates");
+        let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid TOML");
+        let on = |owner| emitted(&doc, owner, "as_override").and_then(toml::Value::as_bool);
+        let case = format!("{format:?}\n{}", imported.config_toml);
+        assert_eq!(on("SITES"), Some(true), "{case}");
+        assert_eq!(on("192.0.2.2"), None, "inherited: {case}");
+        assert_eq!(on("192.0.2.3"), Some(true), "{case}");
+        assert_eq!(on("192.0.2.4"), Some(false), "{case}");
+        let warned = |text: &str| imported.report.warnings.iter().any(|w| w.contains(text));
+        assert!(
+            warned("192.0.2.4: AS override has no use on iBGP"),
+            "{case}"
+        );
+        if format == SourceFormat::Gobgp {
+            assert_eq!(on("192.0.2.5"), None, "{case}");
+            assert!(
+                warned("set as_override by hand"),
+                "{:?}",
+                imported.report.warnings
+            );
+        }
+    }
 }

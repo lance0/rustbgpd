@@ -809,6 +809,8 @@ log_format = "json"
             local_address: None,
             local_asn: None,
             local_asn_mode: None,
+            allow_own_as: None,
+            as_override: None,
             local_ipv6_nexthop: None,
             route_reflector_client: Some(false),
             orr_vantage: None,

@@ -179,6 +179,7 @@ fn config_for(definition: &str, field: &str, value: i64) -> Option<String> {
             | "gr_stale_routes_time"
             | "llgr_stale_time"
             | "local_asn"
+            | "allow_own_as"
             | "max_prefixes_out_ipv4_unicast"
             | "max_prefixes_out_ipv6_unicast"
             | "slow_peer_threshold_pct"

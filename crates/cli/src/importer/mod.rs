@@ -238,6 +238,29 @@ impl LocalAddress {
     }
 }
 
+/// Session settings that translate one to one. `None`: not in the source.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    pub allow_own_as: Option<u8>,
+    pub as_override: Option<bool>,
+}
+
+impl Options {
+    fn inherit(&mut self, parent: Self) {
+        self.allow_own_as = self.allow_own_as.or(parent.allow_own_as);
+        self.as_override = self.as_override.or(parent.as_override);
+    }
+
+    fn write(self, out: &mut String) {
+        if let Some(times) = self.allow_own_as {
+            let _ = writeln!(out, "allow_own_as = {times}");
+        }
+        if let Some(on) = self.as_override {
+            let _ = writeln!(out, "as_override = {on}");
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Group {
     pub name: String,
@@ -250,6 +273,7 @@ pub struct Group {
     pub remote_asn: Option<RemoteAsn>,
     pub local_asn: Option<u32>,
     pub local_asn_mode: Option<String>,
+    pub options: Options,
     pub local_address: LocalAddress,
     pub route_reflector_client: Option<bool>,
     pub cluster_id: Option<String>,
@@ -282,6 +306,7 @@ pub struct Neighbor {
     pub remote_asn: Option<RemoteAsn>,
     pub local_asn: Option<u32>,
     pub local_asn_mode: Option<String>,
+    pub options: Options,
     pub local_address: LocalAddress,
     pub route_reflector_client: Option<bool>,
     pub cluster_id: Option<String>,
@@ -842,6 +867,16 @@ fn finish(
                     }
                 }
             }
+        }
+        let overrides = (neighbor.options.as_override)
+            .or_else(|| group.and_then(|g| g.options.as_override))
+            == Some(true);
+        if overrides && neighbor.remote_asn == Some(RemoteAsn::Number(local_asn)) {
+            model.warnings.push(format!(
+                "neighbor {}: AS override has no use on iBGP; not enabling as_override",
+                neighbor.address
+            ));
+            neighbor.options.as_override = Some(false);
         }
         if neighbor
             .route_reflector_client
@@ -1412,6 +1447,7 @@ fn resolve_one_group_chain(
     let parent_address = groups[parent_idx].local_address;
     let parent_local_asn = groups[parent_idx].local_asn;
     let parent_local_asn_mode = groups[parent_idx].local_asn_mode.clone();
+    let parent_options = groups[parent_idx].options;
     let parent_rr = groups[parent_idx].route_reflector_client;
     let parent_cluster_id = groups[parent_idx].cluster_id.clone();
     let parent_restart = groups[parent_idx].graceful_restart;
@@ -1427,6 +1463,7 @@ fn resolve_one_group_chain(
     let parent_admin_reason = groups[parent_idx].admin_down_reason.clone();
 
     let child = &mut groups[idx];
+    child.options.inherit(parent_options);
     child.route_reflector_client = child.route_reflector_client.or(parent_rr);
     child.cluster_id = child.cluster_id.take().or(parent_cluster_id);
     child.graceful_restart = child.graceful_restart.or(parent_restart);
@@ -2016,6 +2053,7 @@ fn emit_toml(
                 let _ = writeln!(out, "local_asn_mode = \"{mode}\"");
             }
         }
+        group.options.write(&mut out);
         write_admin_down(
             &mut out,
             group.admin_down,
@@ -2082,6 +2120,7 @@ fn emit_neighbor(out: &mut String, format: SourceFormat, model: &Model, neighbor
             let _ = writeln!(out, "local_asn_mode = \"{mode}\"");
         }
     }
+    neighbor.options.write(out);
     write_admin_down(
         out,
         neighbor.admin_down,

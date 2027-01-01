@@ -259,6 +259,10 @@ fn build_transport_config_reflects_every_transport_field() {
         local_address: Some("10.255.0.1".parse().unwrap()),
         local_asn: Some(65100),
         local_asn_mode: None,
+        session_options: rustbgpd_transport::SessionOptions {
+            allow_own_as: Some(2),
+            as_override: Some(true),
+        },
         hold_time: Some(240),
         send_hold_time: Some(600),
         slow_peer_threshold_pct: 77,
@@ -403,6 +407,7 @@ fn build_transport_config_reflects_every_transport_field() {
         min_hold_time,
         discard_path_attributes: _,
         local_asn_mode: _,
+        session_options,
     } = &config;
 
     let t = mgr.build_transport_config(&config);
@@ -413,6 +418,7 @@ fn build_transport_config_reflects_every_transport_field() {
     assert_eq!(t.peer_scope_id, *scope_id, "scope_id");
     assert_eq!(t.peer.local_asn, local_asn.unwrap(), "local_asn");
     assert_eq!(t.peer.global_asn, 65001, "global_asn");
+    assert_eq!(t.session_options, *session_options, "session_options");
     assert_eq!(t.peer.remote_asn, *remote_asn, "remote_asn");
     assert_eq!(
         t.peer.remote_asn_external, *remote_asn_external,

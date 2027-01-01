@@ -991,6 +991,8 @@ fn test_neighbor(addr: &str, asn: u32) -> Neighbor {
         local_address: None,
         local_asn: None,
         local_asn_mode: None,
+        allow_own_as: None,
+        as_override: None,
         local_ipv6_nexthop: None,
         route_reflector_client: Some(false),
         orr_vantage: None,
@@ -2138,6 +2140,8 @@ const RELOAD_MATRIX_NEIGHBOR_FIELDS: &[&str] = &[
     "gr_eor_grace_time",
     "llgr_stale_time",
     "local_address",
+    "allow_own_as",
+    "as_override",
     "local_ipv6_nexthop",
     "route_reflector_client",
     "route_server_client",
@@ -2191,6 +2195,8 @@ const RELOAD_MATRIX_PEER_GROUP_FIELDS: &[&str] = &[
     "gr_eor_grace_time",
     "llgr_stale_time",
     "local_address",
+    "allow_own_as",
+    "as_override",
     "local_ipv6_nexthop",
     "route_reflector_client",
     "route_server_client",
@@ -2612,6 +2618,7 @@ mod rpki;
 mod rpol;
 mod schema_choices;
 mod schema_ranges;
+mod session_options;
 #[cfg(target_os = "linux")]
 mod srv6;
 mod srv6_import;

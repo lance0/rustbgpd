@@ -1576,6 +1576,15 @@ enum NeighborAction {
         /// How local_asn modifies AS_PATH (replace, keep-global, or prepend-both)
         #[arg(long, value_parser = ["replace", "keep-global", "prepend-both"])]
         local_asn_mode: Option<String>,
+        /// Accept routes with our own AS in the path, up to N times (0 refuses them)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..=10))]
+        allow_own_as: Option<u32>,
+        /// Put our AS in place of the neighbor's in the AS_PATH sent to it (eBGP only)
+        #[arg(long, conflicts_with = "no_as_override")]
+        as_override: bool,
+        /// Turn off as_override inherited from a peer group
+        #[arg(long)]
+        no_as_override: bool,
         /// Restart delay after a max-prefix teardown (must be greater than zero)
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max_prefix_restart_seconds: Option<u32>,
@@ -5325,6 +5334,9 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
                     local_address,
                     local_asn,
                     local_asn_mode,
+                    allow_own_as,
+                    as_override,
+                    no_as_override,
                     max_prefix_restart_seconds,
                     families,
                     required_families,
@@ -5367,6 +5379,10 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
                         local_address,
                         local_asn,
                         local_asn_mode,
+                        allow_own_as,
+                        as_override: as_override
+                            .then_some(true)
+                            .or_else(|| no_as_override.then_some(false)),
                         max_prefix_restart_seconds,
                         families,
                         required_families,

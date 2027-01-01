@@ -138,6 +138,9 @@ struct ParseState {
     /// is a client if it or its group has the flag: FRR's `no` form on a
     /// member restores the group's setting.
     rr_clients: HashMap<String, HashSet<&'static str>>,
+    /// Families that carry a setting which rustbgpd has per neighbor, by
+    /// neighbor or group: the FRR keyword and the family.
+    family_options: HashMap<String, HashSet<(&'static str, &'static str)>>,
     /// Neighbor keys whose family state was changed by a member-level command
     /// since the last bind.
     touched: HashSet<String>,
@@ -148,6 +151,11 @@ struct ParseState {
 }
 
 impl ParseState {
+    fn family_option(&mut self, peer: &str, keyword: &'static str, family: &'static str) {
+        let set = self.family_options.entry(canonical_peer_key(peer));
+        set.or_default().insert((keyword, family));
+    }
+
     fn is_rr_client(&self, peer: &str, group: Option<&str>, family: &str) -> bool {
         [Some(peer), group]
             .into_iter()
@@ -177,6 +185,7 @@ pub fn parse(input: &str) -> Model {
         groups: HashMap::new(),
         peers: HashMap::new(),
         rr_clients: HashMap::new(),
+        family_options: HashMap::new(),
         touched: HashSet::new(),
         out_route_maps: Vec::new(),
         allow_outbound_policy: false,
@@ -540,6 +549,12 @@ fn finalize_families(model: &mut Model, state: &ParseState) {
             neighbor.graceful_restart = neighbor.graceful_restart.or(model.frr_gr_mode);
         }
         resolve_neighbor_rr(neighbor, &active, state, &mut warnings);
+        for option in [
+            ("allowas-in", "allow_own_as"),
+            ("as-override", "as_override"),
+        ] {
+            warn_family_option(option, neighbor, &active, state, &mut warnings);
+        }
         let labeled = active
             .iter()
             .filter(|family| family.contains("l3vpn") || family.contains("labeled"))
@@ -603,6 +618,34 @@ fn resolve_neighbor_rr(
         warnings.push(format!(
             "neighbor {}: route-reflector-client is set only in inactive families and has no effect",
             neighbor.address
+        ));
+    }
+}
+
+/// A setting of some families only applies to all of them in rustbgpd.
+fn warn_family_option(
+    (keyword, key): (&str, &str),
+    neighbor: &Neighbor,
+    active: &[String],
+    state: &ParseState,
+    warnings: &mut Vec<String>,
+) {
+    let set: HashSet<&str> = [Some(&neighbor.address), neighbor.peer_group.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|name| state.family_options.get(name))
+        .flatten()
+        .filter_map(|(name, family)| (*name == keyword).then_some(*family))
+        .collect();
+    let others: Vec<&str> = (active.iter().map(String::as_str))
+        .filter(|family| !set.contains(family))
+        .collect();
+    if !set.is_empty() && !others.is_empty() {
+        warnings.push(format!(
+            "neighbor {}: {keyword} is not set for {}; rustbgpd applies {key} to every family of \
+             the neighbor",
+            neighbor.address,
+            others.join(", ")
         ));
     }
 }
@@ -1107,6 +1150,33 @@ fn neighbor_line(
                 );
             }
         }
+        ["allowas-in", options @ ..] => {
+            let times = match options {
+                // FRR's count when none is given.
+                [] => Some(3),
+                [times] => times.parse().ok().filter(|times| (1..=10).contains(times)),
+                _ => None,
+            };
+            let family = af.copied().unwrap_or(Af::V4).family();
+            if let (Some(times), Some(family)) = (times, family) {
+                let options = entry(model, state, &peer, line).options();
+                options.allow_own_as = options.allow_own_as.max(Some(times));
+                state.family_option(&peer, "allowas-in", family);
+            } else {
+                skip(
+                    model,
+                    line,
+                    text.to_owned(),
+                    "set allow_own_as = 1 to 10 by hand; to accept only routes that started in \
+                     your AS, as `origin` does, also check the path's origin in import policy",
+                );
+            }
+        }
+        ["as-override"] if af.copied().unwrap_or(Af::V4).family().is_some() => {
+            entry(model, state, &peer, line).options().as_override = Some(true);
+            let family = af.copied().unwrap_or(Af::V4).family();
+            state.family_option(&peer, "as-override", family.expect("checked"));
+        }
         ["description", ..] => {
             let description = attr[1..].join(" ");
             entry(model, state, &peer, line).description(description);
@@ -1433,7 +1503,13 @@ fn entry<'a>(model: &'a mut Model, state: &mut ParseState, peer: &str, line: usi
     Entry::Neighbor(model.neighbors.last_mut().expect("just pushed"))
 }
 
-impl Entry<'_> {
+impl<'a> Entry<'a> {
+    fn options(self) -> &'a mut super::Options {
+        match self {
+            Entry::Group(g) => &mut g.options,
+            Entry::Neighbor(n) => &mut n.options,
+        }
+    }
     fn remote_asn(self, asn: RemoteAsn) {
         match self {
             Entry::Group(g) => g.remote_asn = Some(asn),

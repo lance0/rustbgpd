@@ -438,6 +438,7 @@ _arguments "${_arguments_options[@]}" : \
 '--local-address=[Optional local source and inbound destination IP address for this neighbor]:LOCAL_ADDRESS:_default' \
 '--local-asn=[Optional per-neighbor local ASN override (eBGP-only)]:LOCAL_ASN:_default' \
 '--local-asn-mode=[How local_asn modifies AS_PATH (replace, keep-global, or prepend-both)]:LOCAL_ASN_MODE:(replace keep-global prepend-both)' \
+'--allow-own-as=[Accept routes with our own AS in the path, up to N times (0 refuses them)]:N:_default' \
 '--max-prefix-restart-seconds=[Restart delay after a max-prefix teardown (must be greater than zero)]:MAX_PREFIX_RESTART_SECONDS:_default' \
 '*--families=[Address families (comma-separated)]:FAMILIES:_default' \
 '*--required-families=[Families that must be negotiated (comma-separated)]:REQUIRED_FAMILIES:_default' \
@@ -452,6 +453,8 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'(--no-as-override)--as-override[Put our AS in place of the neighbor'\''s in the AS_PATH sent to it (eBGP only)]' \
+'--no-as-override[Turn off as_override inherited from a peer group]' \
 '(--no-route-server-client)--route-server-client[Enable transparent route-server client mode (eBGP only)]' \
 '--no-route-server-client[Explicitly disable inherited transparent route-server client mode]' \
 '(--no-per-client-best --no-route-server-client)--per-client-best[RFC 7947 per-client best-path (path-hiding mitigation); effective route-server-client mode is validated by the daemon]' \
@@ -709,6 +712,7 @@ _arguments "${_arguments_options[@]}" : \
 '--local-address=[Optional local source and inbound destination IP address for this neighbor]:LOCAL_ADDRESS:_default' \
 '--local-asn=[Optional per-neighbor local ASN override (eBGP-only)]:LOCAL_ASN:_default' \
 '--local-asn-mode=[How local_asn modifies AS_PATH (replace, keep-global, or prepend-both)]:LOCAL_ASN_MODE:(replace keep-global prepend-both)' \
+'--allow-own-as=[Accept routes with our own AS in the path, up to N times (0 refuses them)]:N:_default' \
 '--max-prefix-restart-seconds=[Restart delay after a max-prefix teardown (must be greater than zero)]:MAX_PREFIX_RESTART_SECONDS:_default' \
 '*--families=[Address families (comma-separated)]:FAMILIES:_default' \
 '*--required-families=[Families that must be negotiated (comma-separated)]:REQUIRED_FAMILIES:_default' \
@@ -723,6 +727,8 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'(--no-as-override)--as-override[Put our AS in place of the neighbor'\''s in the AS_PATH sent to it (eBGP only)]' \
+'--no-as-override[Turn off as_override inherited from a peer group]' \
 '(--no-route-server-client)--route-server-client[Enable transparent route-server client mode (eBGP only)]' \
 '--no-route-server-client[Explicitly disable inherited transparent route-server client mode]' \
 '(--no-per-client-best --no-route-server-client)--per-client-best[RFC 7947 per-client best-path (path-hiding mitigation); effective route-server-client mode is validated by the daemon]' \

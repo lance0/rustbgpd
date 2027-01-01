@@ -152,6 +152,7 @@ struct EffectivePeerModes {
     per_client_best: bool,
     next_hop_ownership: bool,
     remove_private_as: bool,
+    as_override: bool,
     role: bool,
     strict_role: bool,
 }
@@ -188,6 +189,10 @@ impl EffectivePeerModes {
                 .is_some(),
             remove_private_as: neighbor.remove_private_as.is_some()
                 || group.is_some_and(|g| g.remove_private_as.is_some()),
+            as_override: neighbor
+                .as_override
+                .or_else(|| group.and_then(|g| g.as_override))
+                .unwrap_or(false),
             role: neighbor
                 .role
                 .or_else(|| group.and_then(|g| g.role))
@@ -211,6 +216,7 @@ impl EffectivePeerModes {
             per_client_best: group.per_client_best.unwrap_or(false),
             next_hop_ownership: group.next_hop_ownership.is_some(),
             remove_private_as: group.remove_private_as.is_some(),
+            as_override: group.as_override.unwrap_or(false),
             role: group.role.is_some(),
             strict_role: group.strict_role.unwrap_or(false),
         }
@@ -441,6 +447,20 @@ pub(super) fn parse_local_asn_mode(
     })
 }
 
+/// More than ten of our own AS numbers in one path is a real loop.
+fn validate_allow_own_as(address: &str, value: Option<u8>) -> Result<(), ConfigError> {
+    match value {
+        Some(times) if times > 10 => Err(ConfigError::InvalidNeighborConfig {
+            address: address.to_string(),
+            field: "allow_own_as".to_string(),
+            reason: format!(
+                "allow_own_as {times} is out of range; use 1 to 10, or 0 to refuse such routes"
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
 fn parse_usable_unicast_local_address(value: &str) -> Result<IpAddr, String> {
     let addr = value.parse::<IpAddr>().map_err(|error| error.to_string())?;
     let usable = match addr {
@@ -591,6 +611,24 @@ fn validate_effective_peer_modes(
             "remove_private_as requires eBGP (remote_asn {} == local asn {local_asn})",
             modes.remote_asn
         )));
+    }
+    if modes.as_override && modes.remote_asn == local_asn {
+        return Err(PeerModeViolation::Neighbor {
+            field: "as_override",
+            reason: format!(
+                "as_override requires eBGP (remote_asn {} == local asn {local_asn}); remove it, or \
+                 set it to false here to leave the peer group's value",
+                modes.remote_asn
+            ),
+        });
+    }
+    if modes.as_override && modes.route_server_client {
+        return Err(PeerModeViolation::Neighbor {
+            field: "as_override",
+            reason: "as_override cannot be combined with route_server_client, which sends the \
+                     AS_PATH unchanged; remove one of them"
+                .to_string(),
+        });
     }
     Ok(())
 }
@@ -1655,6 +1693,7 @@ impl Config {
                 group,
             )?;
 
+            validate_allow_own_as(&neighbor.label(), neighbor.allow_own_as)?;
             if let Some(las) = neighbor.local_asn {
                 validate_neighbor_local_asn_value(&neighbor.label(), las, self.global.asn)?;
             }
@@ -4897,6 +4936,7 @@ fn validate_peer_group(
         validate_local_address(value)?;
     }
 
+    validate_allow_own_as(&format!("peer_group.{name}"), group.allow_own_as)?;
     if let Some(las) = group.local_asn {
         validate_neighbor_local_asn_value(&format!("peer_group.{name}"), las, local_asn)?;
         if group.route_reflector_client == Some(true) {

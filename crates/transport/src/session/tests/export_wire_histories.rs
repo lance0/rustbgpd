@@ -305,6 +305,8 @@ const ROUTER_ID: Ipv4Addr = Ipv4Addr::new(10, 7, 7, 7);
 #[expect(clippy::struct_excessive_bools, reason = "one flag per session option")]
 struct Shape {
     kind: Kind,
+    remote_asn: u32,
+    as_override: bool,
     link: Link,
     local_asn: u32,
     global_asn: u32,
@@ -375,8 +377,11 @@ impl Shape {
             Some(BgpRole::RouteServer),
             Some(BgpRole::Customer),
         ];
+        let (remote_asn, as_override) = Self::random_override(rng);
         Self {
             kind,
+            remote_asn: if external { remote_asn } else { local_asn },
+            as_override: external && as_override,
             link: rng.pick(&[Link::V4, Link::V4, Link::V6, Link::Scoped]),
             local_asn,
             global_asn,
@@ -401,6 +406,12 @@ impl Shape {
         }
     }
 
+    /// The neighbor's AS, often one that stored paths hold, and whether ours
+    /// takes its place there.
+    fn random_override(rng: &mut Rng) -> (u32, bool) {
+        (rng.pick(&[65_010, 64_999, 3, 70_000]), rng.one_in(2))
+    }
+
     fn external(&self) -> bool {
         matches!(self.kind, Kind::Ebgp | Kind::RouteServerClient)
     }
@@ -422,11 +433,7 @@ impl Shape {
     }
 
     async fn session(&self) -> (PeerSession, TcpStream) {
-        let remote = if self.external() {
-            65_010
-        } else {
-            self.local_asn
-        };
+        let remote = self.remote_asn;
         let mut peer = PeerConfig::new(self.local_asn, remote, Ipv4Addr::new(10, 0, 0, 1));
         peer.global_asn = self.global_asn;
         peer.local_asn_mode = self.mode;
@@ -438,6 +445,7 @@ impl Shape {
         };
         let mut config = TransportConfig::new(peer, remote_addr);
         config.remove_private_as = self.private_as;
+        config.session_options.as_override = self.as_override.then_some(true);
         config.route_server_client = self.kind == Kind::RouteServerClient;
         config.route_reflector_client = self.kind == Kind::ReflectorClient;
         config.cluster_id = (self.kind == Kind::ReflectorClient).then_some(CLUSTER);
@@ -580,6 +588,11 @@ impl Shape {
                 for asn in path.iter_mut().filter(|asn| private(**asn)) {
                     *asn = self.local_asn;
                 }
+            }
+        }
+        if self.as_override {
+            for asn in path.iter_mut().filter(|asn| **asn == self.remote_asn) {
+                *asn = self.local_asn;
             }
         }
         let both = self.mode != rustbgpd_fsm::LocalAsnMode::Replace
@@ -1469,6 +1482,11 @@ async fn grouped_history(seed: u64) {
         // The message limit is not part of what a group must agree on.
         let mut shape = shape.clone();
         shape.extended &= id != 3;
+        // Nor is the AS to replace. The RIB does not know it, so sessions
+        // that differ in it must not share the bytes.
+        if shape.external() && rng.one_in(2) {
+            (shape.remote_asn, shape.as_override) = Shape::random_override(&mut rng);
+        }
         let (session, server) = shape.session().await;
         members.push(Member {
             id,
@@ -1523,7 +1541,10 @@ async fn grouped_history(seed: u64) {
                     rules.push(rule);
                 }
             }
-            rows.push((input, rule, verdicts[0][at].1.clone().unwrap()));
+            let of_member: BTreeMap<u8, Arc<Row>> = (members.iter().zip(&verdicts))
+                .map(|(member, rows)| (member.id, rows[at].1.clone().unwrap()))
+                .collect();
+            rows.push((input, rule, of_member));
         }
         let (announce, overrides) = (Arc::new(announce), Arc::new(overrides));
         let (vpn, evpn, rules) = (Arc::new(vpn), Arc::new(evpn), Arc::new(rules));
@@ -1539,7 +1560,8 @@ async fn grouped_history(seed: u64) {
                 }
             }
             let skips_rules = rng.one_in(2);
-            for (input, rule, row) in &rows {
+            for (input, rule, of_member) in &rows {
+                let row = &of_member[&member.id];
                 if input.source != member.id && !(skips_rules && *rule != 0) {
                     let old = member.table.insert(input.key.clone(), Arc::clone(row));
                     // Withdrawn and announced again in one burst.

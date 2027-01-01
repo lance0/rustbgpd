@@ -73,6 +73,8 @@ const SHARED: &[Row] = &[
         "'replace'",
         "'keep-global'",
     ),
+    ("allow_own_as", EBGP, "", "0", "1"),
+    ("as_override", EBGP, "", "false", "true"),
     ("local_ipv6_nexthop", EBGP, DUAL, "'2001:db8::1'", "'2001:db8::2'"),
     ("route_reflector_client", IBGP, "", "false", "true"),
     ("orr_vantage", IBGP, "route_reflector_client = true", "'192.0.2.1'", "'192.0.2.2'"),

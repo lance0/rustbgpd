@@ -1247,10 +1247,10 @@ What happens:
    even on different peers. It is also rejected when an import policy change
    comes together with a change of an inbound prefix limit or
    `max_prefix_action`, even on a different peer, or of
-   `discard_path_attributes`, `accept_origin_validation_state` or
-   `next_hop_ownership` on a neighbor whose import policy changes in an earlier
+   `discard_path_attributes`, `accept_origin_validation_state`,
+   `next_hop_ownership` or `allow_own_as` on a neighbor whose import policy changes in an earlier
    reload step. One neighbor record, or one peer-group definition, that changes
-   its own import policy together with one of these three settings is accepted.
+   its own import policy together with one of these settings is accepted.
    In these policy cases reload the authentication change first, then the rest
    together.
    See the

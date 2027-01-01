@@ -188,6 +188,7 @@ pub(super) fn make_config(addr: IpAddr, asn: u32) -> PeerManagerNeighborConfig {
         local_address: None,
         local_asn: None,
         local_asn_mode: None,
+        session_options: rustbgpd_transport::SessionOptions::default(),
         local_ipv6_nexthop: None,
         route_reflector_client: false,
         orr_vantage: None,
@@ -1537,6 +1538,8 @@ fn config_neighbor(addr: IpAddr, remote_asn: u32) -> crate::config::Neighbor {
         local_address: None,
         local_asn: None,
         local_asn_mode: None,
+        allow_own_as: None,
+        as_override: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -2320,6 +2323,7 @@ mod recovery;
 pub(super) mod reload_generation;
 mod rfc8212;
 mod session_crash;
+mod session_options;
 mod session_wait_rounds;
 mod snapshots;
 mod soft_reset;

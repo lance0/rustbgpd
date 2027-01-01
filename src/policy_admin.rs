@@ -8,6 +8,7 @@ use rustbgpd_api::peer_types::{
     NeighborSetDefinition, PeerGroupDefinition, PeerKey, PolicyAsPathPrependConfig,
     PolicyChainAssignment, PolicyStatementDefinition, PresenceAwareNeighborCreate,
 };
+use rustbgpd_transport::SessionOptions;
 
 use crate::config::{
     AddPathConfig, AsPathPrependConfig, BgpRoleConfig, Config, ConfigError, FibTableConfig,
@@ -191,6 +192,7 @@ pub(crate) fn apply_peer_group_definition(
         local_address,
         local_asn,
         local_asn_mode,
+        session_options,
         local_ipv6_nexthop,
         route_reflector_client,
         orr_vantage,
@@ -228,6 +230,8 @@ pub(crate) fn apply_peer_group_definition(
         }),
         local_asn,
         local_asn_mode,
+        allow_own_as: session_options.allow_own_as,
+        as_override: session_options.as_override,
         local_ipv6_nexthop,
         route_reflector_client,
         orr_vantage,
@@ -277,6 +281,10 @@ pub(crate) fn config_peer_group_to_api(definition: &PeerGroupConfig) -> PeerGrou
         local_address: definition.local_address.clone(),
         local_asn: definition.local_asn,
         local_asn_mode: definition.local_asn_mode.clone(),
+        session_options: SessionOptions {
+            allow_own_as: definition.allow_own_as,
+            as_override: definition.as_override,
+        },
         local_ipv6_nexthop: definition.local_ipv6_nexthop.clone(),
         route_reflector_client: definition.route_reflector_client,
         orr_vantage: definition.orr_vantage.clone(),
@@ -622,6 +630,8 @@ fn raw_neighbor(raw: &PresenceAwareNeighborCreate) -> Result<Neighbor, ConfigErr
         local_address: raw.local_address.map(|addr| addr.to_string()),
         local_asn: raw.local_asn,
         local_asn_mode: raw.local_asn_mode.clone(),
+        allow_own_as: raw.session_options.allow_own_as,
+        as_override: raw.session_options.as_override,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -1169,6 +1179,18 @@ remote_asn = 65002
     }
 
     #[test]
+    fn a_peer_group_definition_keeps_its_session_options() {
+        let group = PeerGroupConfig {
+            allow_own_as: Some(0),
+            as_override: Some(true),
+            ..PeerGroupConfig::default()
+        };
+        let stored = apply_peer_group_definition(None, config_peer_group_to_api(&group));
+        assert_eq!(stored.allow_own_as, Some(0));
+        assert_eq!(stored.as_override, Some(true));
+    }
+
+    #[test]
     fn raw_neighbor_persists_canonical_family_labels() {
         let families = rustbgpd_wire::CONFIGURED_FAMILIES
             .iter()
@@ -1184,6 +1206,7 @@ remote_asn = 65002
             local_address: None,
             local_asn: None,
             local_asn_mode: None,
+            session_options: rustbgpd_transport::SessionOptions::default(),
             hold_time: None,
             min_hold_time: None,
             send_hold_time: None,
@@ -1224,9 +1247,16 @@ remote_asn = 65002
             let raw = PresenceAwareNeighborCreate {
                 local_role: Some(wire),
                 discard_path_attributes: Some(vec![4, 8]),
+                session_options: SessionOptions {
+                    allow_own_as: Some(0),
+                    as_override: Some(false),
+                },
                 ..raw.clone()
             };
             let neighbor = raw_neighbor(&raw).unwrap();
+            // A written default has to stay, it leaves the group's value.
+            assert_eq!(neighbor.allow_own_as, Some(0));
+            assert_eq!(neighbor.as_override, Some(false));
             assert_eq!(neighbor.role, Some(role));
             assert_eq!(neighbor.discard_path_attributes, Some([4, 8].into()));
         }
@@ -2095,6 +2125,7 @@ peer_group = "fabric"
                     local_address: None,
                     local_asn: None,
                     local_asn_mode: None,
+                    session_options: rustbgpd_transport::SessionOptions::default(),
                     hold_time: None,
                     min_hold_time: Some(30),
                     send_hold_time: None,
@@ -2150,6 +2181,7 @@ peer_group = "fabric"
                     local_address: None,
                     local_asn: None,
                     local_asn_mode: None,
+                    session_options: rustbgpd_transport::SessionOptions::default(),
                     hold_time: None,
                     min_hold_time: Some(30),
                     send_hold_time: None,
@@ -2197,6 +2229,7 @@ peer_group = "fabric"
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one field per line")]
     fn peer_group_event_preserves_every_config_file_only_field() {
         let mut config = config_with_peer_group_dependencies();
         let bfd = crate::config::BfdConfig {
@@ -2271,6 +2304,8 @@ peer_group = "fabric"
                 local_address: None,
                 local_asn: None,
                 local_asn_mode: None,
+                allow_own_as: None,
+                as_override: None,
                 local_ipv6_nexthop: None,
                 route_reflector_client: None,
                 orr_vantage: None,

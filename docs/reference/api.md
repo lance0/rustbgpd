@@ -1804,7 +1804,7 @@ observations stay valid. Start a fresh list to retry the complete inventory.
 address. A nonzero `range.remote_asn` requires an exact match. For RR or ORR
 clients, set it to the local ASN. Zero or omission rejects the range.
 For other groups, zero (the default) admits any ASN except that a group with `route_server_client`
-enabled, `role`, `next_hop_ownership` or `remove_private_as` excludes the
+or `as_override` enabled, `role`, `next_hop_ownership` or `remove_private_as` excludes the
 local ASN. An empty description means no description.
 
 `ListNeighbors` and `GetNeighborState` set `is_dynamic` and, for a dynamic
@@ -1969,7 +1969,9 @@ report the effective configured or inherited `local_asn` when overridden). Omit
 `local_asn_mode` to inherit any peer-group `local_asn_mode` or default to
 `"replace"` (`"replace"`, `"keep-global"`, or `"prepend-both"`; only valid
 together with `local_asn`; `route_server_client` allows only `"replace"`; reads
-report the effective mode whenever `local_asn` is set). Omit `min_hold_time` and `send_hold_time`
+report the effective mode whenever `local_asn` is set). Omit `allow_own_as` (0 to
+10) or `as_override` (eBGP only) to inherit it; reads omit each at its default,
+0 and false. Omit `min_hold_time` and `send_hold_time`
 to inherit. An explicit `min_hold_time` must be 3–65535 seconds and no
 greater than the effective hold time, which must be nonzero. It rules out
 a peer proposal of zero. `send_hold_time` defaults to the greater of

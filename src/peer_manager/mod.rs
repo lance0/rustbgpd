@@ -2742,6 +2742,7 @@ impl PeerManager {
         transport.local_address = config
             .local_address
             .or_else(|| self.current_config.active_source_for(config.address));
+        transport.session_options = config.session_options;
         transport.peer_interface.clone_from(&config.interface);
         transport.vrf.clone_from(&config.vrf);
         transport.peer_scope_id = scope_id;

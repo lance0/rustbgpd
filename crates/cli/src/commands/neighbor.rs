@@ -599,6 +599,8 @@ fn json_neighbor_detail(n: &crate::proto::NeighborState) -> JsonNeighborDetail {
             .and_then(|c| c.local_asn_mode.as_deref())
             .filter(|m| !m.is_empty())
             .map(ToOwned::to_owned),
+        allow_own_as: cfg.and_then(|c| c.allow_own_as),
+        as_override: cfg.and_then(|c| c.as_override),
         remote_asn: cfg.map(|c| c.remote_asn).unwrap_or(0),
         remote_asn_mode: output::remote_asn_mode_label(cfg),
         learned_peer_address: n.learned_peer_address.clone(),
@@ -859,6 +861,12 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
         {
             rows.field(0, "Local ASN Mode", mode);
         }
+    }
+    if !retained && let Some(times) = cfg.and_then(|c| c.allow_own_as) {
+        rows.field(0, "Allow Own AS", times);
+    }
+    if !retained && let Some(on) = cfg.and_then(|c| c.as_override) {
+        rows.field(0, "AS Override", on);
     }
     if let Some(discovery) = output::discovery_state_label(n) {
         let learned = if n.learned_peer_address.is_empty() {
@@ -1729,6 +1737,8 @@ pub struct AddNeighborOpts {
     pub local_address: Option<String>,
     pub local_asn: Option<u32>,
     pub local_asn_mode: Option<String>,
+    pub allow_own_as: Option<u32>,
+    pub as_override: Option<bool>,
     pub max_prefix_restart_seconds: Option<u32>,
     pub families: Vec<String>,
     pub required_families: Vec<String>,
@@ -1792,6 +1802,8 @@ fn add_neighbor_request(address: &str, opts: AddNeighborOpts) -> AddNeighborRequ
                 local_address: opts.local_address,
                 local_asn: opts.local_asn,
                 local_asn_mode: opts.local_asn_mode,
+                allow_own_as: opts.allow_own_as,
+                as_override: opts.as_override,
                 description: opts.description.unwrap_or_default(),
                 hold_time: opts.hold_time.unwrap_or(0),
                 min_hold_time: opts.min_hold_time,
@@ -2521,6 +2533,8 @@ mod tests {
                 local_address: None,
                 local_asn: None,
                 local_asn_mode: None,
+                allow_own_as: None,
+                as_override: None,
             }),
             state: 6,
             uptime_seconds: u64::MAX,
@@ -3871,6 +3885,8 @@ Last Error:                  last_error-value
             local_address: None,
             local_asn: None,
             local_asn_mode: None,
+            allow_own_as: None,
+            as_override: None,
             max_prefix_restart_seconds: None,
             families: Vec::new(),
             required_families: Vec::new(),

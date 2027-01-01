@@ -1517,6 +1517,8 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
                 local_address: None,
                 local_asn: None,
                 local_asn_mode: None,
+                allow_own_as: None,
+                as_override: None,
                 remote_asn: 65002,
                 description: "peer-2".to_string(),
                 hold_time: 90,
