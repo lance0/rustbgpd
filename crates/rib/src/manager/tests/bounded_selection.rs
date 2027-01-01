@@ -292,7 +292,7 @@ macro_rules! assert_same_best {
                 expected.peer == actual.peer
                     && expected.path_id == actual.path_id
                     && expected.is_stale == actual.is_stale
-                    && expected.is_llgr_stale == actual.is_llgr_stale
+                    && expected.is_llgr_stale() == actual.is_llgr_stale()
                     && expected.next_hop == actual.next_hop
                     && expected.peer_router_id == actual.peer_router_id
                     && expected.nlri == actual.nlri

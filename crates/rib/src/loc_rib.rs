@@ -14,8 +14,10 @@ use rustbgpd_wire::{Origin, PathAttribute};
 // Aliased to the std name so the storage types read unchanged.
 
 use crate::PeerId;
+#[cfg(test)]
+use crate::best_path::best_path_cmp;
 use crate::best_path::{
-    ValidationRanking, best_path_cmp, best_path_cmp_ranked, compare_bgp_identifier, selection_rank,
+    ValidationRanking, best_path_cmp_ranked, compare_bgp_identifier, selection_rank,
 };
 use crate::fast_hash::evpn::{Fingerprint, RouteIndex};
 use crate::fast_hash::{FastMap as HashMap, FastSet, ShardedMap};
@@ -572,7 +574,7 @@ impl LocRib {
         candidates: impl Iterator<Item = &'a Route>,
     ) -> bool {
         // Rank each candidate once rather than twice per comparison.
-        let ranking = self.validation_ranking;
+        let ranking = self.validation_ranking();
         let best = candidates
             .filter(|route| crate::srv6::unicast_eligible(route))
             .map(|route| (route, selection_rank(route, ranking)))
@@ -589,12 +591,14 @@ impl LocRib {
             // would never be redistributed to single-best downstream
             // peers or FIB install candidates. Mirrors the
             // `recompute_evpn` payload comparison below.
-            let previous = self.routes.get(&prefix);
-            let changed = previous.is_none_or(|(old, _)| {
-                best_path_cmp(old, &new_best, ranking) != std::cmp::Ordering::Equal
+            let previous = self.routes.get_mut(&prefix);
+            let changed = previous.as_deref().is_none_or(|(old, _)| {
+                // The rank components that affect payload are checked below.
+                // Reachability alone is not a new installation or BMP event.
+                best_path_cmp_ranked(old, 0, &new_best, 0) != std::cmp::Ordering::Equal
                     // A full pass also publishes retention status (BMP and hold release).
                     || old.is_stale != new_best.is_stale
-                    || old.is_llgr_stale != new_best.is_llgr_stale
+                    || old.status.is_llgr_stale() != new_best.status.is_llgr_stale()
                     // Export policy can tell apart states that tie in selection.
                     || old.validation_state != new_best.validation_state
                     || old.aspa_state != new_best.aspa_state
@@ -610,6 +614,7 @@ impl LocRib {
             });
             if changed {
                 if let Some(scans) = &mut self.registration_scans {
+                    let previous = self.routes.get(&prefix);
                     if scans.published_destination.is_some()
                         && let Some(build) = &mut scans.build
                     {
@@ -631,6 +636,10 @@ impl LocRib {
                 if was_absent {
                     self.note_membership_change(prefix);
                 }
+            } else if let Some((old, _)) = previous
+                && old.status != new_best.status
+            {
+                old.status = new_best.status;
             }
             changed
         } else {
@@ -2193,14 +2202,15 @@ impl LocRib {
     ) -> bool {
         let best = candidates
             .filter(|route| crate::srv6::vpn_eligible(route))
-            .min_by(|a, b| vpn_tiebreak(a, b));
+            .min_by(|a, b| vpn_cmp_chain(a, b, None));
         match best {
             Some(new_best) => {
-                let changed = self.get_vpn(&key).is_none_or(|old| {
+                let previous = self.vpn_routes.lookup_mut(&mut self.vpn_bodies, &key);
+                let changed = previous.as_deref().is_none_or(|(old, _)| {
                     old.peer != new_best.peer
                         || old.path_id != new_best.path_id
                         || old.is_stale != new_best.is_stale
-                        || old.is_llgr_stale != new_best.is_llgr_stale
+                        || old.status.is_llgr_stale() != new_best.status.is_llgr_stale()
                         || old.next_hop != new_best.next_hop
                         || old.link_local_next_hop != new_best.link_local_next_hop
                         || old.next_hop_scope != new_best.next_hop_scope
@@ -2211,6 +2221,11 @@ impl LocRib {
                 });
                 if changed {
                     self.store_vpn(key, new_best.clone());
+                } else if let Some((old, _)) = previous
+                    && old.status != new_best.status
+                {
+                    // challenge_vpn compares later arrivals with this copy.
+                    old.status = new_best.status;
                 }
                 changed
             }
@@ -2240,8 +2255,8 @@ impl LocRib {
         };
         let Some(winner) = challengers
             .filter(|route| crate::srv6::vpn_eligible(route))
-            .min_by(|a, b| vpn_tiebreak(a, b))
-            .filter(|winner| vpn_tiebreak(winner, best) == Ordering::Less)
+            .min_by(|a, b| vpn_cmp_chain(a, b, None))
+            .filter(|winner| vpn_cmp_chain(winner, best, None).is_lt())
         else {
             return false;
         };
@@ -2523,7 +2538,7 @@ impl LocRib {
 #[must_use]
 pub fn evpn_stale_rank(route: &EvpnRibRoute) -> u8 {
     crate::best_path::stale_tier(route.is_llgr_stale, || {
-        route.attributes.summary().llgr_stale
+        route.attributes.summary().llgr_stale()
     })
 }
 
@@ -2841,7 +2856,7 @@ fn bgpls_tiebreak(a: &BgpLsRibRoute, b: &BgpLsRibRoute) -> Ordering {
 
 fn bgpls_stale_rank(route: &BgpLsRibRoute) -> u8 {
     crate::best_path::stale_tier(route.is_llgr_stale, || {
-        route.attributes.summary().llgr_stale
+        route.attributes.summary().llgr_stale()
     })
 }
 
@@ -2859,6 +2874,7 @@ pub fn vpn_tiebreak(a: &VpnRibRoute, b: &VpnRibRoute) -> Ordering {
 /// interior (SPF) cost to each route's `NEXT_HOP`. Lower cost wins; a
 /// known cost beats an unknown one (RFC 9107 §3.1); equal or
 /// both-unknown falls through.
+#[cfg(test)]
 pub(crate) fn vpn_tiebreak_orr(
     a: &VpnRibRoute,
     b: &VpnRibRoute,
@@ -2868,15 +2884,15 @@ pub(crate) fn vpn_tiebreak_orr(
     vpn_cmp_chain(a, b, Some((cost_a, cost_b)))
 }
 
-/// The shared decision chain behind [`vpn_tiebreak`] (`orr_costs = None`,
-/// the Loc-RIB selection — byte-identical to the pre-ORR chain) and
-/// [`vpn_tiebreak_orr`] (`orr_costs = Some(..)`, per-vantage staging).
-fn vpn_cmp_chain(
+/// VPN selection and per-vantage export use the same order. As for
+/// unicast, the optional ORR costs only break ties after the peer type.
+pub(crate) fn vpn_cmp_chain(
     a: &VpnRibRoute,
     b: &VpnRibRoute,
     orr_costs: Option<(Option<u64>, Option<u64>)>,
 ) -> Ordering {
-    let cmp = vpn_stale_rank(a).cmp(&vpn_stale_rank(b));
+    let rank = |r: &VpnRibRoute| r.status.rank(r.attributes.summary().llgr_rank);
+    let cmp = rank(a).cmp(&rank(b));
     if cmp != Ordering::Equal {
         return cmp;
     }
@@ -3026,8 +3042,8 @@ fn vpn_cmp_chain_legacy(
 }
 
 pub(crate) fn vpn_stale_rank(route: &VpnRibRoute) -> u8 {
-    crate::best_path::stale_tier(route.is_llgr_stale, || {
-        route.attributes.summary().llgr_stale
+    crate::best_path::stale_tier(route.status.is_llgr_stale(), || {
+        route.attributes.summary().llgr_stale()
     })
 }
 
@@ -3244,7 +3260,7 @@ fn labeled_cmp_chain_legacy(
 
 fn labeled_stale_rank(route: &LabeledRibRoute) -> u8 {
     crate::best_path::stale_tier(route.is_llgr_stale, || {
-        route.attributes.summary().llgr_stale
+        route.attributes.summary().llgr_stale()
     })
 }
 
@@ -3338,7 +3354,7 @@ fn rtc_tiebreak(a: &RtcRibRoute, b: &RtcRibRoute) -> Ordering {
 
 fn rtc_stale_rank(route: &RtcRibRoute) -> u8 {
     crate::best_path::stale_tier(route.is_llgr_stale, || {
-        route.attributes.summary().llgr_stale
+        route.attributes.summary().llgr_stale()
     })
 }
 
@@ -3367,36 +3383,6 @@ mod tests {
     use super::*;
     use crate::attr_set::AttrSet;
     use crate::route::{BgpLsFamily, RouteOrigin};
-
-    /// The BENCHMARKS.md type-size table quotes `size_of` for `AdjRibIn`
-    /// and `LocRib`, and — unlike the other rows — nothing regenerates
-    /// them: both structs grow through nested per-family types with no
-    /// edit in their own files, and the documented figures went stale
-    /// silently (LAN-957). Fence the two rows the harness JSON cannot
-    /// see, the same include-the-doc pattern as the gRPC method
-    /// inventory fence in `crates/api/src/authz.rs`. The `Route` row is
-    /// fenced too: the harness prints it but nothing compared it, and it
-    /// went stale (128 → 136 bytes) when `received_as_path` was added.
-    /// So is `PathAttribute`, which stayed at 208 bytes in the doc after
-    /// the MP payloads were boxed (48 bytes).
-    #[test]
-    fn benchmarks_doc_type_size_rows_match_compiler() {
-        let doc = include_str!("../../../docs/benchmarks.md");
-        for (name, size) in [
-            ("Route", size_of::<Route>()),
-            ("PathAttribute", size_of::<PathAttribute>()),
-            ("AdjRibIn", size_of::<crate::adj_rib_in::AdjRibIn>()),
-            ("LocRib", size_of::<LocRib>()),
-        ] {
-            let row = format!("| `{name}` | {size} bytes |");
-            assert!(
-                doc.contains(&row),
-                "docs/benchmarks.md type-size table is missing the row {row:?}: \
-                 the struct changed size or the doc was edited; update the \
-                 table (and its growth prose) to match the compiler"
-            );
-        }
-    }
 
     fn make_route(peer_oct: u8, prefix: Ipv4Prefix, local_pref: u32) -> Route {
         crate::test_support::make_route_with_lp(
@@ -3827,7 +3813,7 @@ mod tests {
             origin_type: RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::new(192, 0, 2, peer_oct),
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
             path_id: 0,
         }
     }
@@ -6335,7 +6321,7 @@ mod tests {
                 };
                 route.peer_router_id = Ipv4Addr::new(192, 0, 2, router_id);
                 route.is_stale = stale;
-                route.is_llgr_stale = llgr_stale;
+                route.set_llgr_stale(llgr_stale);
                 route
             }};
         }

@@ -44,7 +44,7 @@ pub(crate) fn unicast_route(prefix: Prefix, peer: IpAddr) -> rustbgpd_rib::Route
         origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
         peer_router_id: std::net::Ipv4Addr::UNSPECIFIED,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,

@@ -407,7 +407,7 @@ fn make_route_with_attributes(prefix: Prefix, peer_idx: u32, attributes: Arc<Att
         origin_type: RouteOrigin::Ebgp,
         peer_router_id: Ipv4Addr::new(10, 0, peer_idx as u8, 1),
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -814,7 +814,7 @@ fn bench_attr_intern_manager_vpn_churn(c: &mut Criterion) {
                         origin_type: RouteOrigin::Ebgp,
                         peer_router_id: Ipv4Addr::new(10, 0, 1, 1),
                         is_stale: false,
-                        is_llgr_stale: false,
+                        status: rustbgpd_rib::route::PathStatus::default(),
                         path_id: 0,
                     }
                 };

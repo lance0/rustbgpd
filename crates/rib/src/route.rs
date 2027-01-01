@@ -350,12 +350,22 @@ impl AspaContexts {
 // flag are the only changes. Exhaustive patterns force a decision for new
 // fields, including those used by validation, reflection and forwarding.
 macro_rules! gr_replay {
-    ($ty:ident, $($field:ident),+) => {
+    (@set status, $route:ident, $value:ident) => { $route.status.set_llgr_stale($value) };
+    (@set is_llgr_stale, $route:ident, $value:ident) => { $route.is_llgr_stale = $value };
+    ($ty:ident, $retention:ident $(.$llgr:ident())?, $($field:ident),+) => {
         impl $ty {
+            pub(crate) fn is_llgr_stale(&self) -> bool {
+                self.$retention$(.$llgr())?
+            }
+
+            pub(crate) fn set_llgr_stale(&mut self, value: bool) {
+                gr_replay!(@set $retention, self, value);
+            }
+
             pub(crate) fn gr_refreshed_by(&self, new: &Self) -> bool {
-                let Self { is_stale, is_llgr_stale, received_at: _, peer,
+                let Self { is_stale, $retention, received_at: _, peer,
                     origin_type, peer_router_id, attributes, $($field),+ } = self;
-                *is_stale && !*is_llgr_stale && !new.is_stale && !new.is_llgr_stale
+                *is_stale && !self.is_llgr_stale() && !new.is_stale && *$retention == new.$retention
                     && *peer == new.peer && *origin_type == new.origin_type
                     && *peer_router_id == new.peer_router_id && *attributes == new.attributes
                     $(&& *$field == new.$field)+
@@ -366,6 +376,7 @@ macro_rules! gr_replay {
 
 gr_replay!(
     Route,
+    status.is_llgr_stale(),
     prefix,
     path_id,
     next_hop,
@@ -376,10 +387,25 @@ gr_replay!(
     received_as_path,
     aspa_context
 );
-gr_replay!(FlowSpecRoute, rule, afi, rd, path_id, received_as_path);
-gr_replay!(EvpnRibRoute, route, next_hop, link_local_next_hop);
+gr_replay!(
+    FlowSpecRoute,
+    is_llgr_stale,
+    rule,
+    afi,
+    rd,
+    path_id,
+    received_as_path
+);
+gr_replay!(
+    EvpnRibRoute,
+    is_llgr_stale,
+    route,
+    next_hop,
+    link_local_next_hop
+);
 gr_replay!(
     VpnRibRoute,
+    status.is_llgr_stale(),
     nlri,
     path_id,
     next_hop,
@@ -388,14 +414,67 @@ gr_replay!(
 );
 gr_replay!(
     LabeledRibRoute,
+    is_llgr_stale,
     nlri,
     path_id,
     next_hop,
     link_local_next_hop,
     next_hop_scope
 );
-gr_replay!(BgpLsRibRoute, family, nlri, path_id, next_hop);
-gr_replay!(RtcRibRoute, nlri, path_id, next_hop);
+gr_replay!(
+    BgpLsRibRoute,
+    is_llgr_stale,
+    family,
+    nlri,
+    path_id,
+    next_hop
+);
+gr_replay!(RtcRibRoute, is_llgr_stale, nlri, path_id, next_hop);
+
+/// Local LLGR retention and next-hop reachability share the byte selection
+/// already reads. A known outage outweighs LLGR (RFC 9494 §5). A received
+/// `LLGR_STALE` community contributes to selection, not local retention.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct PathStatus(u8);
+
+impl From<bool> for PathStatus {
+    fn from(llgr_stale: bool) -> Self {
+        Self(u8::from(llgr_stale) * Self::LLGR)
+    }
+}
+
+impl PathStatus {
+    // Bits 0..=2 are reserved for validation in the selection key.
+    pub(crate) const DOWN: u8 = 1 << 4;
+    pub(crate) const LLGR: u8 = 1 << 3;
+
+    /// Whether the local helper retained this path in LLGR.
+    #[must_use]
+    pub fn is_llgr_stale(self) -> bool {
+        self.0 & Self::LLGR != 0
+    }
+
+    /// Change retention without losing a next-hop verdict.
+    pub fn set_llgr_stale(&mut self, stale: bool) {
+        self.0 = (self.0 & Self::DOWN) | (u8::from(stale) * Self::LLGR);
+    }
+
+    /// False for an unknown, untracked or reachable next hop.
+    #[must_use]
+    pub fn next_hop_down(self) -> bool {
+        self.0 & Self::DOWN != 0
+    }
+
+    pub(crate) fn set_next_hop_down(&mut self, down: bool) {
+        self.0 = (self.0 & Self::LLGR) | (u8::from(down) * Self::DOWN);
+    }
+
+    #[inline]
+    pub(crate) fn rank(self, tagged: Self) -> u8 {
+        self.0 | tagged.0
+    }
+}
 
 /// A single route stored in the Adj-RIB-In.
 #[derive(Debug, Clone)]
@@ -430,8 +509,8 @@ pub struct Route {
     pub peer_router_id: Ipv4Addr,
     /// Whether this route is stale due to a peer graceful restart.
     pub is_stale: bool,
-    /// Whether this route is in long-lived graceful restart stale phase (RFC 9494).
-    pub is_llgr_stale: bool,
+    /// Local LLGR retention and next-hop rank.
+    pub status: PathStatus,
     /// Add-Path path identifier (RFC 7911). 0 = no Add-Path / default path.
     pub path_id: u32,
     /// RPKI origin validation state (RFC 6811). Default: `NotFound`.
@@ -985,7 +1064,7 @@ impl TryFrom<LocalVpnRoute> for VpnRibRoute {
             origin_type: RouteOrigin::Local,
             peer_router_id: Ipv4Addr::UNSPECIFIED,
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
             path_id: 0,
         })
     }
@@ -1024,8 +1103,8 @@ pub struct VpnRibRoute {
     pub peer_router_id: Ipv4Addr,
     /// Whether this route is stale due to graceful restart.
     pub is_stale: bool,
-    /// Whether this route is in LLGR stale phase (RFC 9494).
-    pub is_llgr_stale: bool,
+    /// Local LLGR retention and next-hop rank.
+    pub status: PathStatus,
     /// Add-Path path identifier. Zero means no Add-Path.
     pub path_id: u32,
 }
@@ -2030,7 +2109,7 @@ mod tests {
             origin_type: RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
             path_id,
         }
     }

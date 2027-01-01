@@ -55,7 +55,7 @@ pub(super) fn ibgp_route(
         origin_type: RouteOrigin::Ibgp,
         peer_router_id: crate::test_support::session_router_id(IpAddr::V4(src)),
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -118,7 +118,7 @@ pub(super) fn vpn_route(
         origin_type: RouteOrigin::Ibgp,
         peer_router_id: src,
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
     }
 }
@@ -5947,7 +5947,7 @@ pub(super) fn rs_route(
         origin_type: RouteOrigin::Ebgp,
         peer_router_id: crate::test_support::session_router_id(IpAddr::V4(src)),
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,

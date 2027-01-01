@@ -154,7 +154,7 @@ fn route(prefix: Ipv4Prefix, peer: Ipv4Addr) -> Route {
         origin_type: RouteOrigin::Ibgp,
         peer_router_id: peer,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: RpkiValidation::NotFound,
         aspa_state: AspaValidation::Unknown,
@@ -521,7 +521,10 @@ async fn run_owned(
     let wire_resources = checkpoint(metrics, output, "wire", run_started, &identity.cgroup_path)?;
     assert_established(&tasks.sessions, run_deadline).await?;
     let mut file = BufWriter::new(File::create(output.join("per-peer.tsv"))?);
-    writeln!(file, "peer\tstaged\tnlri\tmessages\twithdrawals\tduplicates\toutside\tdecode_failures\tcoverage\tbitmap_digest\tinitial_eor\twire_ms")?;
+    writeln!(
+        file,
+        "peer\tstaged\tnlri\tmessages\twithdrawals\tduplicates\toutside\tdecode_failures\tcoverage\tbitmap_digest\tinitial_eor\twire_ms"
+    )?;
     for row in &rows {
         writeln!(
             file,

@@ -1157,7 +1157,7 @@ async fn eorr_preserves_llgr_stale_routes_awaiting_eor() {
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::task::yield_now().await;
     let best = query_best_routes(&tx).await;
-    assert!(best.iter().all(|r| r.is_llgr_stale));
+    assert!(best.iter().all(|r| r.status.is_llgr_stale()));
 
     // Peer re-establishes during LLGR (moves back to the GR wait-for-EoR
     // phase, routes keep their LLGR-stale flag).
@@ -1221,9 +1221,12 @@ async fn eorr_preserves_llgr_stale_routes_awaiting_eor() {
         2,
         "LLGR-stale route must survive the EoRR sweep until End-of-RIB"
     );
-    assert!(!received[0].is_llgr_stale, "re-advertised route is fresh");
     assert!(
-        received[1].is_llgr_stale,
+        !received[0].status.is_llgr_stale(),
+        "re-advertised route is fresh"
+    );
+    assert!(
+        received[1].status.is_llgr_stale(),
         "non-readvertised route stays LLGR-stale after EoRR"
     );
 
@@ -1239,7 +1242,7 @@ async fn eorr_preserves_llgr_stale_routes_awaiting_eor() {
     let received = query_received_routes(&tx, source).await;
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].prefix, Prefix::V4(kept_prefix));
-    assert!(!received[0].is_llgr_stale);
+    assert!(!received[0].status.is_llgr_stale());
 
     drop(tx);
     handle.await.unwrap();

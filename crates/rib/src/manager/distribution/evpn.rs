@@ -762,7 +762,7 @@ impl RibManager {
             // Skip the deep attribute clone when nothing changes.
             // Interning the result lets every receiver's row share it.
             let mut modified = best.clone();
-            modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
+            modified.is_llgr_stale |= best.attributes.summary().llgr_stale();
             if !result.modifications.is_empty() {
                 checkpoint();
                 let (attrs, nh) = memo.apply_attrs(&best.attributes, &result.modifications);

@@ -10692,7 +10692,7 @@ fn ranked_rs_route(prefix: Ipv4Prefix, src: Ipv4Addr, rank: u32) -> Route {
         origin_type: crate::route::RouteOrigin::Ebgp,
         peer_router_id: session_router_id(IpAddr::V4(src)),
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,

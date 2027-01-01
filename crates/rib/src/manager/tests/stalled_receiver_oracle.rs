@@ -326,7 +326,7 @@ fn unicast_route(src: usize, family: Fam, index: u8, variant: u8) -> Route {
         origin_type: crate::route::RouteOrigin::Ibgp,
         peer_router_id: session_router_id(IpAddr::V4(addr)),
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
         validation_state: RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,

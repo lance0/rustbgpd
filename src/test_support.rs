@@ -421,7 +421,7 @@ pub(crate) fn route_from_peer(
         origin_type,
         peer_router_id: Ipv4Addr::new(192, 0, 2, 1),
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id,
         validation_state: RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,

@@ -338,8 +338,8 @@ async fn received_llgr_stale_best_has_consistent_loc_rib_status() {
             attrs.push(PathAttribute::Communities(vec![COMMUNITY_LLGR_STALE]));
         });
     }
-    assert!(!unicast.is_stale && !unicast.is_llgr_stale);
-    assert!(!vpn.is_stale && !vpn.is_llgr_stale);
+    assert!(!unicast.is_stale && !unicast.status.is_llgr_stale());
+    assert!(!vpn.is_stale && !vpn.status.is_llgr_stale());
 
     tx.send(registering_peer_up(peer_v4(peer), 0))
         .await
@@ -2222,7 +2222,7 @@ fn model_vpn_route(
         origin_type: crate::route::RouteOrigin::Ibgp,
         peer_router_id: peer_addr,
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id,
     }
 }

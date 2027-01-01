@@ -130,7 +130,7 @@ fn vpn_route(
         origin_type: RouteOrigin::Ibgp,
         peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id,
     }
 }
@@ -211,7 +211,7 @@ fn routes_from_bgp_payload(hex: &str) -> Vec<VpnRibRoute> {
                     origin_type: RouteOrigin::Ibgp,
                     peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
                     is_stale: false,
-                    is_llgr_stale: false,
+                    status: rustbgpd_rib::route::PathStatus::default(),
                     path_id: entry.path_id,
                 });
             }

@@ -41,7 +41,7 @@ fn regroup_retirement_pages_next_hop_overrides_and_vpn() {
             origin_type: route.origin_type,
             peer_router_id: route.peer_router_id,
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
             path_id: 0,
         };
         baseline.vpn.insert(vpn.nlri.key(), vpn);

@@ -3773,7 +3773,7 @@ pub(super) mod tests {
             origin_type,
             peer_router_id: Ipv4Addr::new(203, 0, 113, 1),
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,

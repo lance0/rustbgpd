@@ -15202,7 +15202,6 @@ impl RibManager {
             return self.recompute_best(affected);
         }
         self.record_selection_input_changes(affected);
-        let ranking = self.loc_rib.validation_ranking();
         let partial = self.unicast_release_partial();
         // Some(true): install the challenger directly (case 5).
         // Some(false): provably unchanged, skip (case 4).
@@ -15222,6 +15221,7 @@ impl RibManager {
                 needs_full.insert(*prefix);
                 continue;
             }
+            let ranking = self.loc_rib.validation_ranking();
             let verdict = 'fast: {
                 let Some(best) = self.loc_rib.get(prefix) else {
                     break 'fast None; // case 1
@@ -15239,12 +15239,12 @@ impl RibManager {
                 let challenger = self.ribs.get(&peer).and_then(|rib| {
                     rib.iter_prefix(prefix)
                         .filter(|route| crate::srv6::unicast_eligible(route))
-                        .min_by(|a, b| crate::best_path::best_path_cmp(a, b, ranking))
+                        .min_by(|a, b| crate::best_path::ranked_cmp(a, b, ranking))
                 });
                 let Some(challenger) = challenger else {
                     break 'fast None; // no eligible challenger: rescan
                 };
-                match crate::best_path::best_path_cmp(challenger, best_in_rib, ranking) {
+                match crate::best_path::ranked_cmp(challenger, best_in_rib, ranking) {
                     Ordering::Greater => Some(false),                      // case 4
                     Ordering::Less if self.bmp_tx.is_none() => Some(true), // case 5
                     _ => None, // case 5 with BMP on, or case 6
@@ -15262,7 +15262,7 @@ impl RibManager {
                     let Some(winner) = self.ribs.get(&peer).and_then(|rib| {
                         rib.iter_prefix(prefix)
                             .filter(|route| crate::srv6::unicast_eligible(route))
-                            .min_by(|a, b| crate::best_path::best_path_cmp(a, b, ranking))
+                            .min_by(|a, b| crate::best_path::ranked_cmp(a, b, ranking))
                     }) else {
                         needs_full.insert(*prefix);
                         continue;
@@ -15393,7 +15393,6 @@ impl RibManager {
                 let mut candidates: smallvec::SmallVec<[&crate::route::Route; 8]> =
                     smallvec::SmallVec::new();
                 let ribs = &self.ribs;
-                let ranking = self.loc_rib.validation_ranking();
                 if self.selection_deferred(prefix_family(prefix)) {
                     checkpoint();
                     if let Some(rib) = ribs.get(&LOCAL_PEER) {
@@ -15437,16 +15436,15 @@ impl RibManager {
                 // ineligible ones; LocRib::recompute applies eligibility.
                 let did_change = self.loc_rib.recompute(*prefix, candidates.iter().copied());
                 if did_change && self.bmp_tx.is_some() {
+                    let ranking = self.loc_rib.validation_ranking();
                     let reason = self.loc_rib.get(prefix).and_then(|best| {
                         let runner_up = candidates
                             .iter()
                             .copied()
                             .filter(|c| !(c.peer == best.peer && c.path_id == best.path_id))
                             .filter(|route| crate::srv6::unicast_eligible(route))
-                            .min_by(|a, b| crate::best_path::best_path_cmp(a, b, ranking))?;
-                        Some(
-                            crate::best_path::best_path_cmp_with_reason(best, runner_up, ranking).1,
-                        )
+                            .min_by(|a, b| crate::best_path::ranked_cmp(a, b, ranking))?;
+                        Some(crate::best_path::ranked_cmp_with_reason(best, runner_up, ranking).1)
                     });
                     self.emit_unicast_best_bmp(*prefix, reason);
                 }

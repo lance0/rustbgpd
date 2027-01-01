@@ -222,7 +222,7 @@ async fn no_llgr_promotion() {
         .unwrap();
         let best = result.await.unwrap();
         assert_eq!(best.len(), 1);
-        assert!(best[0].is_stale && !best[0].is_llgr_stale);
+        assert!(best[0].is_stale && !best[0].status.is_llgr_stale());
         assert!(
             best[0]
                 .communities()

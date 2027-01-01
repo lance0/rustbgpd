@@ -817,8 +817,8 @@ async fn check_forwarding_state_on_reconnect(long_lived: bool) {
         let stale = query_received_routes(&session.rib_tx, peer).await;
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].prefix, Prefix::V4(prefix));
-        assert!(stale[0].is_stale || stale[0].is_llgr_stale);
-        assert_eq!(stale[0].is_llgr_stale, long_lived);
+        assert!(stale[0].is_stale || stale[0].status.is_llgr_stale());
+        assert_eq!(stale[0].status.is_llgr_stale(), long_lived);
 
         open.peer_restart_state = true;
         if long_lived {

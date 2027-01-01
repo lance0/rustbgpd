@@ -635,7 +635,7 @@ async fn gr_withdraws_non_gr_family_routes() {
         origin_type: crate::route::RouteOrigin::Ebgp,
         peer_router_id: session_router_id(source.addr()),
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -751,7 +751,7 @@ async fn llgr_gr_timer_promotes_to_llgr_stale() {
     let best = query_best_routes(&tx).await;
     assert_eq!(best.len(), 1);
     assert!(best[0].is_stale);
-    assert!(!best[0].is_llgr_stale);
+    assert!(!best[0].status.is_llgr_stale());
 
     // Advance past GR timer — should promote to LLGR-stale
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -760,7 +760,7 @@ async fn llgr_gr_timer_promotes_to_llgr_stale() {
     let best = query_best_routes(&tx).await;
     assert_eq!(best.len(), 1, "route should still be present during LLGR");
     assert!(!best[0].is_stale, "GR-stale flag should be cleared");
-    assert!(best[0].is_llgr_stale, "route should be LLGR-stale");
+    assert!(best[0].status.is_llgr_stale(), "route should be LLGR-stale");
 
     drop(tx);
     handle.await.unwrap();
@@ -819,7 +819,7 @@ async fn llgr_timer_sweeps_llgr_stale_routes() {
 
     let best = query_best_routes(&tx).await;
     assert_eq!(best.len(), 1);
-    assert!(best[0].is_llgr_stale);
+    assert!(best[0].status.is_llgr_stale());
 
     // Advance past LLGR timer → sweeps routes
     tokio::time::advance(Duration::from_secs(11)).await;
@@ -880,7 +880,7 @@ async fn llgr_eor_clears_llgr_stale() {
     tokio::task::yield_now().await;
 
     let best = query_best_routes(&tx).await;
-    assert!(best.iter().all(|r| r.is_llgr_stale));
+    assert!(best.iter().all(|r| r.status.is_llgr_stale()));
 
     // Peer re-establishes during LLGR
     let (out_tx, mut out_rx) = mpsc::channel(64);
@@ -940,7 +940,7 @@ async fn llgr_eor_clears_llgr_stale() {
     );
     assert_eq!(best[0].prefix, Prefix::V4(kept_prefix));
     assert!(
-        !best[0].is_llgr_stale,
+        !best[0].status.is_llgr_stale(),
         "LLGR-stale should be cleared by EoR"
     );
     assert!(!best[0].is_stale, "GR-stale should also be cleared");
@@ -1001,7 +1001,7 @@ async fn late_end_of_rib_after_llgr_promotion_from_a_registered_session() {
     // The restarted session comes up within the GR window.
     tx.send(registering_peer_up(source, 0)).await.unwrap();
     let best = query_best_routes(&tx).await;
-    assert!(best.iter().all(|r| r.is_stale && !r.is_llgr_stale));
+    assert!(best.iter().all(|r| r.is_stale && !r.status.is_llgr_stale()));
 
     // The PeerUp re-armed the GR deadline at the stale-routes time (5 s). No
     // End-of-RIB arrives before it, so the routes go LLGR-stale.
@@ -1010,7 +1010,7 @@ async fn late_end_of_rib_after_llgr_promotion_from_a_registered_session() {
     let best = query_best_routes(&tx).await;
     assert_eq!(best.len(), 2);
     assert!(
-        best.iter().all(|r| r.is_llgr_stale),
+        best.iter().all(|r| r.status.is_llgr_stale()),
         "the routes are promoted to LLGR-stale while the session is registered"
     );
 
@@ -1026,7 +1026,7 @@ async fn late_end_of_rib_after_llgr_promotion_from_a_registered_session() {
     let best = query_best_routes(&tx).await;
     assert_eq!(best.len(), 1, "the unrefreshed LLGR-stale route is removed");
     assert_eq!(best[0].prefix, Prefix::V4(kept_prefix));
-    assert!(!best[0].is_llgr_stale && !best[0].is_stale);
+    assert!(!best[0].status.is_llgr_stale() && !best[0].is_stale);
 
     drop(tx);
     handle.await.unwrap();
@@ -1082,7 +1082,7 @@ async fn llgr_peer_down_aborts_llgr() {
     tokio::task::yield_now().await;
 
     let best = query_best_routes(&tx).await;
-    assert!(best[0].is_llgr_stale);
+    assert!(best[0].status.is_llgr_stale());
 
     // PeerDown during LLGR — should clear everything
     tx.send(RibUpdate::PeerDown {
@@ -2147,8 +2147,8 @@ async fn llgr_mixed_stale_times_sweep_per_family() {
     // Past the GR timer: both families promote to LLGR-stale.
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::task::yield_now().await;
-    assert!(query_best_routes(&tx).await[0].is_llgr_stale);
-    assert!(query_vpn_routes(&tx).await[0].is_llgr_stale);
+    assert!(query_best_routes(&tx).await[0].status.is_llgr_stale());
+    assert!(query_vpn_routes(&tx).await[0].status.is_llgr_stale());
 
     // Past the unicast stale time only: unicast swept, VPN retained.
     tokio::time::advance(Duration::from_secs(11)).await;
@@ -2163,7 +2163,7 @@ async fn llgr_mixed_stale_times_sweep_per_family() {
         1,
         "longer-stale-time family must survive the shorter family's sweep"
     );
-    assert!(vpn[0].is_llgr_stale);
+    assert!(vpn[0].status.is_llgr_stale());
 
     // Past the VPN stale time: the remaining family is swept.
     tokio::time::advance(Duration::from_secs(50)).await;
@@ -2207,7 +2207,7 @@ async fn llgr_reconnect_and_second_down_preserve_original_deadline() {
     assert!(query_best_routes(&tx).await[0].is_stale);
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::task::yield_now().await;
-    assert!(query_best_routes(&tx).await[0].is_llgr_stale);
+    assert!(query_best_routes(&tx).await[0].status.is_llgr_stale());
 
     // ~t=13: re-establish during LLGR, then drop again WITHOUT refreshing.
     // A restarted timer would push the sweep out to ~t=33.
@@ -2226,7 +2226,7 @@ async fn llgr_reconnect_and_second_down_preserve_original_deadline() {
         1,
         "LLGR-stale route must be retained across consecutive resets"
     );
-    assert!(best[0].is_llgr_stale);
+    assert!(best[0].status.is_llgr_stale());
     assert!(!best[0].is_stale, "must not be demoted back to GR-stale");
 
     // ...but only until the ORIGINAL deadline (~t=23): at ~t=25 it is gone,
@@ -2283,7 +2283,7 @@ async fn llgr_reestablish_carries_llgr_stale_until_eor() {
     let best = query_best_routes(&tx).await;
     assert_eq!(best.len(), 1);
     assert!(
-        best[0].is_llgr_stale,
+        best[0].status.is_llgr_stale(),
         "LLGR_STALE state must carry through re-establishment until EoR"
     );
     assert!(
@@ -2309,7 +2309,7 @@ async fn llgr_reestablish_carries_llgr_stale_until_eor() {
     send_eor(&tx, source, Afi::Ipv4, Safi::Unicast).await;
     let best = query_best_routes(&tx).await;
     assert_eq!(best.len(), 1);
-    assert!(!best[0].is_stale && !best[0].is_llgr_stale);
+    assert!(!best[0].is_stale && !best[0].status.is_llgr_stale());
     assert!(
         !best[0]
             .communities()
@@ -2376,7 +2376,7 @@ async fn llgr_reconnect_refresh_and_eor_preserve_canonical_fresh_attributes() {
         query_best_routes(&tx)
             .await
             .iter()
-            .all(|route| route.is_llgr_stale)
+            .all(|route| route.status.is_llgr_stale())
     );
     let _out_rx = channel_peer_up(&tx, source, ipv4_sendable()).await;
     tx.send(announce(routes(2))).await.unwrap();
@@ -2384,7 +2384,7 @@ async fn llgr_reconnect_refresh_and_eor_preserve_canonical_fresh_attributes() {
     assert_eq!(refreshed.len(), 3, "the unrefreshed route waits for EoR");
     let fresh: Vec<_> = refreshed
         .iter()
-        .filter(|route| !route.is_llgr_stale)
+        .filter(|route| !route.status.is_llgr_stale())
         .collect();
     assert_eq!(fresh.len(), 2);
     assert!(Arc::ptr_eq(&fresh[0].attributes, &fresh[1].attributes));
@@ -2394,7 +2394,7 @@ async fn llgr_reconnect_refresh_and_eor_preserve_canonical_fresh_attributes() {
     let completed = query_best_routes(&tx).await;
     assert_eq!(completed.len(), 2, "EoR sweeps the unrefreshed route");
     for route in completed {
-        assert!(!route.is_stale && !route.is_llgr_stale);
+        assert!(!route.is_stale && !route.status.is_llgr_stale());
         assert!(
             !route
                 .communities()
@@ -2509,8 +2509,8 @@ async fn llgr_reconnect_before_expiry_across_families() {
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::task::yield_now().await;
 
-    assert!(query_best_routes(&tx).await[0].is_llgr_stale);
-    assert!(query_vpn_routes(&tx).await[0].is_llgr_stale);
+    assert!(query_best_routes(&tx).await[0].status.is_llgr_stale());
+    assert!(query_vpn_routes(&tx).await[0].status.is_llgr_stale());
     assert!(query_labeled_routes(&tx).await[0].is_llgr_stale);
     assert!(query_evpn_routes(&tx).await[0].is_llgr_stale);
     assert!(query_rtc_routes(&tx).await[0].is_llgr_stale);
@@ -2531,10 +2531,10 @@ async fn llgr_reconnect_before_expiry_across_families() {
         1,
         "unicast must survive reconnect-before-expiry"
     );
-    assert!(!best[0].is_stale && !best[0].is_llgr_stale);
+    assert!(!best[0].is_stale && !best[0].status.is_llgr_stale());
     let vpn = query_vpn_routes(&tx).await;
     assert_eq!(vpn.len(), 1, "VPN must survive reconnect-before-expiry");
-    assert!(!vpn[0].is_stale && !vpn[0].is_llgr_stale);
+    assert!(!vpn[0].is_stale && !vpn[0].status.is_llgr_stale());
     let labeled = query_labeled_routes(&tx).await;
     assert_eq!(
         labeled.len(),
@@ -2920,7 +2920,10 @@ fn adj_route(manager: &RibManager, peer: PeerId, prefix: Prefix) -> Option<Route
 
 fn assert_llgr_stale(route: Option<Route>, what: &str) {
     let route = route.unwrap_or_else(|| panic!("{what}: route must be retained"));
-    assert!(route.is_llgr_stale, "{what}: route must be LLGR-stale");
+    assert!(
+        route.status.is_llgr_stale(),
+        "{what}: route must be LLGR-stale"
+    );
     assert!(!route.is_stale, "{what}: route must not be GR-stale");
     assert!(
         route
@@ -3076,7 +3079,10 @@ async fn partial_gr_retains_llgr_only_family_and_promotes_gr_family_later() {
     ));
 
     let v4 = adj_route(&manager, source, retention_v4_prefix()).expect("v4 retained");
-    assert!(v4.is_stale && !v4.is_llgr_stale, "v4 is in the GR phase");
+    assert!(
+        v4.is_stale && !v4.status.is_llgr_stale(),
+        "v4 is in the GR phase"
+    );
     assert_llgr_stale(
         adj_route(&manager, source, retention_v6_prefix()),
         "v6 absent from the GR capability",
@@ -3184,7 +3190,7 @@ async fn partial_gr_reconnect_waits_for_eor_across_both_phases() {
     }
     for prefix in [retention_v4_prefix(), retention_v6_prefix()] {
         let route = adj_route(&manager, source, prefix).expect("refreshed route");
-        assert!(!route.is_stale && !route.is_llgr_stale);
+        assert!(!route.is_stale && !route.status.is_llgr_stale());
     }
     assert!(!manager.gr_peers.contains_key(&source));
     assert!(!manager.llgr_peers.contains_key(&source));
@@ -3596,11 +3602,17 @@ async fn gr_eor_after_llgr_reconnect_resolves_mixed_paths() {
     let _second_rx = reconnect_with_capabilities(&mut manager, source, &dual, &dual);
     announce(&mut manager, source, vec![route(shared, 23)]);
     assert!(manager.ribs[&source].get(&shared, 0).unwrap().is_stale);
-    assert!(manager.ribs[&source].get(&shared, 7).unwrap().is_llgr_stale);
+    assert!(
+        manager.ribs[&source]
+            .get(&shared, 7)
+            .unwrap()
+            .status
+            .is_llgr_stale()
+    );
     assert_eq!(
         manager.ribs[&source]
             .iter()
-            .filter(|route| route.is_stale || route.is_llgr_stale)
+            .filter(|route| route.is_stale || route.status.is_llgr_stale())
             .count(),
         5,
     );
@@ -3618,7 +3630,7 @@ async fn gr_eor_after_llgr_reconnect_resolves_mixed_paths() {
     assert!(manager.ribs[&source].get(&shared, 0).is_none());
     assert!(manager.ribs[&source].get(&shared, 7).is_none());
     let retained = manager.ribs[&source].get(&shared, 23).unwrap();
-    assert!(!retained.is_stale && !retained.is_llgr_stale);
+    assert!(!retained.is_stale && !retained.status.is_llgr_stale());
     assert!(
         retained
             .communities()

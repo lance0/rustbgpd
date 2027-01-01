@@ -135,7 +135,7 @@ fn route(prefix: Ipv4Prefix, source: Ipv4Addr) -> Route {
         origin_type: RouteOrigin::Ibgp,
         peer_router_id: source,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: RpkiValidation::NotFound,
         aspa_state: AspaValidation::Unknown,
@@ -593,12 +593,20 @@ fn main() -> Result<()> {
             rr1000_support::runtime(12)?.block_on(rr1000::run(output, true))
         }
         [mode, output, peers_flag, peers, rows_flag, rows]
-            if mode == "grouped-old-capture" && peers_flag == "--peers" && rows_flag == "--rows" =>
+            if mode == "grouped-old-capture"
+                && peers_flag == "--peers"
+                && rows_flag == "--rows" =>
         {
             let peers = peers.parse().context("parse grouped client count")?;
             let rows = rows.parse().context("parse grouped table rows")?;
-            ensure!((1..=700).contains(&peers), "grouped clients must be in 1..=700");
-            ensure!((3..=400_000).contains(&rows), "grouped rows must be in 3..=400000");
+            ensure!(
+                (1..=700).contains(&peers),
+                "grouped clients must be in 1..=700"
+            );
+            ensure!(
+                (3..=400_000).contains(&rows),
+                "grouped rows must be in 3..=400000"
+            );
             // Sessions, peers and harness; the cell gives the RIB actor its own thread.
             rr1000_support::runtime(12)?.block_on(grouped_old::run(Path::new(output), peers, rows))
         }

@@ -464,7 +464,7 @@ async fn policy_ipv6_next_hop_on_injected_self_route_falls_back_to_self_on_the_w
                 origin_type: rustbgpd_rib::RouteOrigin::Local,
                 peer_router_id: Ipv4Addr::UNSPECIFIED,
                 is_stale: false,
-                is_llgr_stale: false,
+                status: rustbgpd_rib::route::PathStatus::default(),
                 path_id: 0,
                 validation_state: rustbgpd_wire::RpkiValidation::NotFound,
                 aspa_state: rustbgpd_wire::AspaValidation::Unknown,

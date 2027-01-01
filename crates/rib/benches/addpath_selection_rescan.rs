@@ -211,7 +211,7 @@ fn unicast_route(key: Key, path_id: u32, attributes: &Arc<AttrSet>) -> Route {
         origin_type: RouteOrigin::Ibgp,
         peer_router_id: ROUTER_ID,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id,
         validation_state: RpkiValidation::NotFound,
         aspa_state: AspaValidation::Unknown,
@@ -260,7 +260,7 @@ fn vpn_route(key: Key, path_id: u32, attributes: &Arc<AttrSet>) -> VpnRibRoute {
         origin_type: RouteOrigin::Ibgp,
         peer_router_id: ROUTER_ID,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id,
     }
 }

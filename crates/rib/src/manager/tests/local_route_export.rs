@@ -2951,7 +2951,7 @@ fn injected_unicast_is_exported_during_selection_deferral() {
         assert!(
             retained
                 .iter()
-                .all(|route| !route.is_stale && !route.is_llgr_stale)
+                .all(|route| !route.is_stale && !route.status.is_llgr_stale())
         );
         assert_eq!(
             manager
@@ -3193,7 +3193,7 @@ fn unicast_deferral_exempts_only_local_rtbh_candidates() {
         assert!(
             manager.ribs[&source]
                 .iter()
-                .all(|route| !route.is_stale && !route.is_llgr_stale)
+                .all(|route| !route.is_stale && !route.status.is_llgr_stale())
         );
         for prefix in &immediate {
             let selected = manager.loc_rib.get(prefix).unwrap();

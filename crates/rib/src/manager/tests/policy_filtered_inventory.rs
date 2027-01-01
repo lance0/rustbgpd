@@ -40,7 +40,7 @@ fn candidate(source: Ipv4Addr, prefix_index: u8, path_id: u32, local_pref: u32) 
     // Equal retention tiers keep every denial ahead of the first permit
     // on the per-client-best transition path.
     route.is_stale = prefix_index == 0;
-    route.is_llgr_stale = prefix_index == 1;
+    route.status.set_llgr_stale(prefix_index == 1);
     route.aspa_context = crate::route::AspaContextId::intern_scoped(
         rustbgpd_wire::AspaValidationContext::default(),
         Some(if source == SOURCES[0] {

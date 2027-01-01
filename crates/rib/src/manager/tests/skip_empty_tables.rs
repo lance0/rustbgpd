@@ -216,8 +216,8 @@ fn restart(random: &mut Random, peer: PeerId, session_id: u64) -> RibUpdate {
 macro_rules! same_best {
     ($context:expr, $full:expr, $chosen:expr) => {
         assert_eq!(
-            $full.map(|r| (r.peer, r.is_stale, r.is_llgr_stale, r.attributes.clone())),
-            $chosen.map(|r| (r.peer, r.is_stale, r.is_llgr_stale, r.attributes.clone())),
+            $full.map(|r| (r.peer, r.is_stale, r.is_llgr_stale(), r.attributes.clone())),
+            $chosen.map(|r| (r.peer, r.is_stale, r.is_llgr_stale(), r.attributes.clone())),
             "{}",
             $context
         );

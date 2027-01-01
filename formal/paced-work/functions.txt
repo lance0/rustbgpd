@@ -1,4 +1,4 @@
-reviewed: a31a5eaebbdbf591
+reviewed: 596e377d7dd3e023
 crates/rib/src/manager/initial_member_replay.rs RibManager::join_cohort_scan c34e92d75f656c36
 crates/rib/src/manager/initial_member_replay.rs RibManager::leave_cohort_scan 7a1db5e0c5c805a3
 crates/rib/src/loc_rib.rs LocRib::cohort_replay_lap_end b2539f08582f4cc6
@@ -47,15 +47,15 @@ crates/rib/src/manager/route_refresh.rs RefreshStale::resent 9b9f833e8162e8c7
 crates/rib/src/manager/route_refresh.rs RefreshStale::begin 4ec4da88907781f4
 crates/rib/src/manager/route_refresh.rs RefreshStale::add bd181afaf9234152
 crates/rib/src/manager/route_refresh.rs take_refresh_stale 2a4ef916a68f4fc2
-crates/rib/src/manager/route_refresh.rs RibManager::begin_route_refresh_with_readiness 781ca640b7b6073e
+crates/rib/src/manager/route_refresh.rs RibManager::begin_route_refresh_with_readiness 79597109b9d91e91
 crates/rib/src/manager/route_refresh.rs RibManager::finish_route_refresh_with_readiness d1069bfb4e42b425
 crates/rib/src/manager/distribution/unicast.rs RibManager::process_withdraw_chunk c614ffbc4246d60e
-crates/rib/src/manager/distribution/unicast.rs RibManager::process_announce_chunk d6f93de4617360b3
+crates/rib/src/manager/distribution/unicast.rs RibManager::process_announce_chunk c05eac96ef9ee602
 crates/rib/src/manager/distribution/flowspec.rs RibManager::process_flowspec_withdraw_chunk ecc352b3dd7fc9c1
 crates/rib/src/manager/distribution/flowspec.rs RibManager::process_flowspec_announce_chunk 477ff691317a06ae
 crates/rib/src/manager/distribution/evpn.rs RibManager::ingest_evpn_withdraw_chunk 79c5aca0fef3cad9
 crates/rib/src/manager/distribution/evpn.rs RibManager::ingest_evpn_announce_chunk a1556c3ae172b9ca
 crates/rib/src/manager/mod.rs RibManager::handle_bgpls_routes_received a401227bc946d0ca
-crates/rib/src/manager/mod.rs RibManager::handle_vpn_routes_received 5dd174dec08d21c5
+crates/rib/src/manager/mod.rs RibManager::handle_vpn_routes_received 6b6dfdd9e2ab193a
 crates/rib/src/manager/mod.rs RibManager::handle_labeled_routes_received 0a91ed5049689e2a
 crates/rib/src/manager/mod.rs RibManager::handle_rtc_routes_received 08178d4a4e96dfe1

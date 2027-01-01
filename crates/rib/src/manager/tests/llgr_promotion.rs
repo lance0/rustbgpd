@@ -73,7 +73,7 @@ fn announce_case(manager: &mut RibManager, family: (Afi, Safi), index: u8, other
             }
             route.attributes = AttrSet::new(attrs);
             route.is_stale = stale;
-            route.is_llgr_stale = llgr;
+            route.status.set_llgr_stale(llgr);
             unicast.push(route);
             None
         }
@@ -128,7 +128,7 @@ fn announce_case(manager: &mut RibManager, family: (Afi, Safi), index: u8, other
             }
             route.attributes = AttrSet::new(attrs);
             route.is_stale = stale;
-            route.is_llgr_stale = llgr;
+            route.status.set_llgr_stale(llgr);
             Some(RibUpdate::VpnRoutesReceived {
                 session_id: 0,
                 peer,
@@ -186,7 +186,7 @@ fn retention_rows(rib: &AdjRibIn, family: (Afi, Safi)) -> Vec<(bool, bool, bool,
                 .map(|route| {
                     (
                         route.is_stale,
-                        route.is_llgr_stale,
+                        route.is_llgr_stale(),
                         route.attributes.iter().any(|attr| {
                             attr.communities().is_some_and(|values| {
                                 values.contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE)
@@ -766,7 +766,7 @@ fn run_sparse_unicast_case(total: u16, kept: u16, promote: bool) -> usize {
     let answered = sweep_gr_stale_with_readiness_probe(&mut manager, readiness_tx, peer);
     let retained: Vec<_> = manager.ribs[&peer]
         .iter()
-        .map(|route| (route.is_stale, route.is_llgr_stale))
+        .map(|route| (route.is_stale, route.status.is_llgr_stale()))
         .collect();
     if promote {
         assert_eq!(retained, vec![(false, true); usize::from(kept)]);

@@ -249,7 +249,7 @@ async fn history(seed: u64, count: &mut BTreeMap<&'static str, usize>) -> Result
                         expected[f].retain(|key| {
                             let long_lived = rib
                                 .and_then(|rib| rib.get(&key.0, key.1))
-                                .is_some_and(|route| route.is_llgr_stale);
+                                .is_some_and(|route| route.status.is_llgr_stale());
                             kept[f][usize::from(long_lived)]
                         });
                         if expected[f].len() < before {
@@ -451,7 +451,7 @@ async fn history(seed: u64, count: &mut BTreeMap<&'static str, usize>) -> Result
             let mut stale = 0;
             for route in m.ribs.get(&peer).into_iter().flat_map(AdjRibIn::iter) {
                 let key = (route.prefix, route.path_id);
-                let fresh = !route.is_stale && !route.is_llgr_stale;
+                let fresh = !route.is_stale && !route.status.is_llgr_stale();
                 ensure!(
                     fresh == (up && current.contains(&key)),
                     "side {index} {key:?} fresh {fresh}"

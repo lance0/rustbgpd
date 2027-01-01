@@ -339,7 +339,10 @@ async fn one_phase_of_two_families_leaves_in_pages() {
         let rib = &end.ribs[&peer_v4(SOURCE)];
         assert_eq!(rib.len(), count as usize, "keeps GR {keeps_gr}");
         assert!(rib.iter().all(|route| route.is_stale == keeps_gr));
-        assert!(rib.iter().all(|route| route.is_llgr_stale != keeps_gr));
+        assert!(
+            rib.iter()
+                .all(|route| route.status.is_llgr_stale() != keeps_gr)
+        );
         assert_eq!(all, count as usize);
         assert!(selected <= PAGE, "{selected}");
         let deadlines = end.llgr_stale_deadlines.for_peer(peer_v4(SOURCE));

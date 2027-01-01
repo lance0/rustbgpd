@@ -31,7 +31,7 @@ fn make_vpn_v6_rib_route(peer: Ipv4Addr, local_pref: u32) -> VpnRibRoute {
         origin_type: crate::route::RouteOrigin::Ibgp,
         peer_router_id: peer,
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
     }
 }

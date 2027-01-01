@@ -825,9 +825,12 @@ impl Link {
         }
     }
 
-    /// `limit` counts from behind the `unread` envelopes.
-    fn set_limit(&mut self, unread: usize, limit: u8) {
-        self.new_limits.push_back((unread, most(limit)));
+    /// `unread` as for [`new_limit_from`].
+    fn set_limit(&mut self, unread: [usize; 2], limit: u8) {
+        let limit = most(limit);
+        let old = self.new_limits.back().map_or(self.limit, |last| last.1);
+        self.new_limits
+            .push_back((new_limit_from(old, limit, unread), limit));
         self.start_limits();
     }
 
@@ -840,6 +843,15 @@ impl Link {
             self.outgrown |= self.allowance > limit;
         }
     }
+}
+
+/// How many unread envelopes come before the first one under a new limit.
+/// `unread` counts them ahead of the request and behind its answer. The RIB
+/// can send a page after the first count and ahead of the activation, or after
+/// the activation and ahead of the second count. Nothing tells the two apart,
+/// so a page between the counts may use the larger limit.
+fn new_limit_from(old: usize, new: usize, [before, after]: [usize; 2]) -> usize {
+    if new > old { before } else { after }
 }
 
 /// Zero is no limit.
@@ -1044,6 +1056,8 @@ impl Harness {
                 self.tick().await?;
             }
         }
+        let unread = client.and_then(|client| self.sessions[client].as_ref());
+        let before = unread.map_or(0, |session| session.rx.len());
         let applied = self
             .ask(|reply| RibUpdate::ApplyOutboundPrefixLimits {
                 txn,
@@ -1057,9 +1071,7 @@ impl Harness {
         if let Some(client) = client
             && let Some(session) = &mut self.sessions[client]
         {
-            // The RIB may send a page between any count ahead of the
-            // activation and the activation itself.
-            session.set_limit(session.rx.len(), self.limits[client]);
+            session.set_limit([before, session.rx.len()], self.limits[client]);
         }
         Ok(true)
     }

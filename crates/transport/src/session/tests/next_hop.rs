@@ -373,7 +373,7 @@ async fn route_server_client_extended_nexthop_preserves_ipv6_next_hop() {
             origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::UNSPECIFIED,
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -771,7 +771,7 @@ async fn route_server_client_ipv6_preserves_next_hop() {
             origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
             peer_router_id: Ipv4Addr::UNSPECIFIED,
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
             validation_state: rustbgpd_wire::RpkiValidation::NotFound,
             aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -3783,7 +3783,7 @@ async fn exported_mpls_v6_next_hop_field(
             origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::new(10, 0, 0, 3),
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id: 0,
         }]
         .into();

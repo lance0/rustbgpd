@@ -1055,7 +1055,7 @@ async fn vpnv4_client_reflection_keeps_source_originator_and_next_hop() {
         origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
         peer_router_id: source_id,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
     };
     vpn_session.send_route_update(OutboundRouteUpdate {

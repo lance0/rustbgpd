@@ -7,7 +7,7 @@ use rustbgpd_wire::{Afi, Prefix};
 
 use super::{BestSource, RibManager};
 use crate::best_path::{
-    ValidationRanking, best_path_cmp_ranked, best_path_cmp_with_reason, selection_rank,
+    ValidationRanking, best_path_cmp_ranked, ranked_cmp_with_reason, selection_rank,
 };
 use crate::manager::helpers::{UNICAST_FAMILIES, gauge_val, set_loc_rib_prefixes};
 use crate::manager::{PrefixAnnouncers, UnicastPrefixPeers};
@@ -102,7 +102,6 @@ impl RibManager {
         budget: &mut usize,
     ) -> Poll<bool> {
         let prefix = selection.prefix;
-        let ranking = self.loc_rib.validation_ranking();
         while *budget > 0 {
             let epoch = self
                 .unicast_prefix_peers
@@ -122,7 +121,12 @@ impl RibManager {
                         let reason =
                             best.zip(selection.runner_up.as_ref())
                                 .map(|(best, (other, _))| {
-                                    best_path_cmp_with_reason(best, other, ranking).1
+                                    ranked_cmp_with_reason(
+                                        best,
+                                        other,
+                                        self.loc_rib.validation_ranking(),
+                                    )
+                                    .1
                                 });
                         self.emit_unicast_best_bmp(prefix, reason);
                     }
@@ -142,7 +146,11 @@ impl RibManager {
                 *budget -= 1;
                 if let Some(route) = paths.next() {
                     selection.after_path = Some(route.path_id);
-                    selection.consider(route, ranking, self.bmp_tx.is_some());
+                    selection.consider(
+                        route,
+                        self.loc_rib.validation_ranking(),
+                        self.bmp_tx.is_some(),
+                    );
                 } else {
                     if selection.after_path.take().is_some() {
                         self.unicast_prefix_peers.keep_release_announcer(
@@ -326,10 +334,13 @@ mod tests {
         let key = Prefix::V4(prefix);
         let addr = Ipv4Addr::new(198, 51, 100, 1);
         let peer = peer_v4(addr);
-        // Path Marking has a code for LOCAL_PREF but none for RPKI.
-        for (ranking, winner, reason) in [
-            (ValidationRanking::Off, 1, Some(0x0003)),
-            (ValidationRanking::On, 2, None),
+        // Path Marking has no code for validation or next-hop reachability.
+        let hop = |id| std::net::IpAddr::V4(Ipv4Addr::from(u32::from(addr) + id));
+        for (ranking, down, winner, reason) in [
+            (ValidationRanking::Off, None, 1, Some(0x0003)),
+            (ValidationRanking::On, None, 2, None),
+            (ValidationRanking::On, Some(2), 1, None),
+            (ValidationRanking::Off, Some(1), 2, None),
         ] {
             let (tx, mut rx) = mpsc::channel(4);
             let mut manager = RibManager::new(
@@ -341,10 +352,13 @@ mod tests {
             )
             .with_validation_ranking(ranking)
             .with_bmp_tx(tx);
+
             let mut rib = AdjRibIn::new(peer);
             for (id, lp, state) in [(1, 200, Invalid), (2, 100, Valid)] {
                 let mut route = make_route_with_lp(prefix, addr, lp);
                 route.path_id = id;
+                route.next_hop = hop(id);
+                route.status.set_next_hop_down(down == Some(id));
                 route.validation_state = state;
                 rib.insert(route);
             }

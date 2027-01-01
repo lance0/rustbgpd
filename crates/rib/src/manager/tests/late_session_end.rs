@@ -741,7 +741,7 @@ fn held(manager: &RibManager, octet: u8) -> Option<(bool, bool, bool)> {
         .ribs
         .get(&peer())
         .and_then(|rib| rib.get(&v4(octet), 0))
-        .map(|route| (route.is_stale, route.is_llgr_stale, selected))
+        .map(|route| (route.is_stale, route.status.is_llgr_stale(), selected))
 }
 
 /// Session 1 went down under graceful restart holding route 1; its
@@ -1475,7 +1475,7 @@ async fn second_reconnect_omitting_only_gr_keeps_the_original_llgr_path() {
                 Some((false, true, true)),
                 "end_first={end_first}"
             );
-            assert!(m.loc_rib.get(&v4(2)).unwrap().is_llgr_stale);
+            assert!(m.loc_rib.get(&v4(2)).unwrap().status.is_llgr_stale());
             assert_eq!(m.llgr_stale_deadlines[&key], deadline);
             assert_eq!(super::gr_llgr::gr_gauges(&m, peer()), (1.0, 1.0));
 
@@ -1526,7 +1526,11 @@ async fn replacement_after_gr_only_omission_preserves_llgr_stale_path() {
         Some((false, true, true)),
         "replacement must preserve the deadline-only LLGR-stale path"
     );
-    assert!(m.loc_rib.get(&v4(2)).is_some_and(|r| r.is_llgr_stale));
+    assert!(
+        m.loc_rib
+            .get(&v4(2))
+            .is_some_and(|r| r.status.is_llgr_stale())
+    );
     assert_eq!(m.llgr_stale_deadlines[&key], deadline);
 }
 
@@ -1704,7 +1708,7 @@ async fn original_llst_while_down_expires_both_stale_kinds_without_renewal() {
     assert!(m.loc_rib.get(&v4(2)).is_none());
     assert_eq!(m.next_gr_deadline(), None);
     assert_eq!(m.llgr_stale_deadlines[&v6_key], deadline);
-    assert!(m.loc_rib.get(&prefix).unwrap().is_llgr_stale);
+    assert!(m.loc_rib.get(&prefix).unwrap().status.is_llgr_stale());
     assert_paced_fallbacks(&m.metrics, &[("source_departure", "ineligible_shape", 1.0)]);
     late_restart(&mut m, 2);
     assert_eq!(retention(&m), (1, 1, false), "only IPv6 is retained");
@@ -1737,7 +1741,7 @@ async fn original_llst_while_down_preserves_another_familys_gr_timer() {
     assert!(m.loc_rib.get(&prefix).unwrap().is_stale);
     tokio::time::advance(deadline - tokio::time::Instant::now()).await;
     m.sweep_gr_stale(peer());
-    assert!(m.loc_rib.get(&prefix).unwrap().is_llgr_stale);
+    assert!(m.loc_rib.get(&prefix).unwrap().status.is_llgr_stale());
     assert!(
         !m.llgr_stale_deadlines
             .contains_key(&(peer(), Afi::Ipv4, Safi::Unicast))
@@ -2184,7 +2188,7 @@ fn llgr_only_scenario(complete_v6: bool, superseded_first: bool) -> (bool, bool,
             .ribs
             .get(&peer())
             .and_then(|rib| rib.get(&v6_route.prefix, 0))
-            .is_some_and(|route| route.is_llgr_stale),
+            .is_some_and(|route| route.status.is_llgr_stale()),
     )
 }
 

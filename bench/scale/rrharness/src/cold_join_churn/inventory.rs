@@ -334,7 +334,7 @@ fn check_attributes(
         || route.link_local_next_hop.is_some()
         || route.next_hop_scope.is_some()
         || route.is_stale
-        || route.is_llgr_stale
+        || route.status.is_llgr_stale()
     {
         return Err(format!(
             "incorrect source, next hop, or stale flag on {:?}",
@@ -357,7 +357,7 @@ fn check_attributes(
                 return Err(format!(
                     "unexpected attribute {attr:?} on {:?}",
                     route.prefix
-                ))
+                ));
             }
         };
         if mask & bit != 0 {

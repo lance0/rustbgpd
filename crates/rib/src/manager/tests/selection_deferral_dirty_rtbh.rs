@@ -464,7 +464,7 @@ fn assert_rtbh_dirty_recovery_preserves_frozen_ordinary(grouped: bool, regroup: 
             .ribs
             .values()
             .flat_map(AdjRibIn::iter)
-            .all(|route| !route.is_stale && !route.is_llgr_stale)
+            .all(|route| !route.is_stale && !route.status.is_llgr_stale())
     );
 }
 
@@ -715,7 +715,7 @@ fn dirty_recovery_preserves_target_ordinary_choice_when_global_rtbh_is_denied() 
                     .ribs
                     .values()
                     .flat_map(AdjRibIn::iter)
-                    .all(|route| !route.is_stale && !route.is_llgr_stale)
+                    .all(|route| !route.is_stale && !route.status.is_llgr_stale())
             );
         }
     }
@@ -888,7 +888,7 @@ fn final_encoder_refusal_keeps_frozen_ordinary_capacity_and_recovery_owned() {
     assert_eq!(wire.len(), 1);
     assert!(
         wire.values()
-            .all(|route| !route.is_stale && !route.is_llgr_stale)
+            .all(|route| !route.is_stale && !route.status.is_llgr_stale())
     );
 }
 

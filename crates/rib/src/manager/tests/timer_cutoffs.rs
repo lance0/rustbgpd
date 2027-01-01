@@ -1291,7 +1291,7 @@ async fn zero_restart_time_queued_reconnect_cannot_extend_retention() {
         let best = query_best_routes(&tx).await;
         if llgr {
             assert_eq!(best.len(), 1);
-            assert!(best[0].is_llgr_stale);
+            assert!(best[0].status.is_llgr_stale());
             tokio::time::advance(Duration::from_secs(11)).await;
             barrier(&tx).await;
             assert!(
@@ -1604,7 +1604,7 @@ async fn promoted_offline_llgr_source_withdraws_each_retained_path_through_the_p
     while let Ok(update) = out.try_recv().map(delivered) {
         assert!(update.unicast_withdrawals().next().is_none());
         for r in update.announce.iter() {
-            assert!(r.is_llgr_stale && promoted.insert(r.prefix));
+            assert!(r.status.is_llgr_stale() && promoted.insert(r.prefix));
         }
     }
     assert_eq!(promoted, keys);

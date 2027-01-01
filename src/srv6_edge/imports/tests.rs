@@ -51,7 +51,7 @@ fn row(n: u8) -> VpnRibRoute {
         received_at: std::time::Instant::now(),
         origin_type: RouteOrigin::Ibgp,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
     }
 }
@@ -342,7 +342,7 @@ fn row_with(n: u8, rd: &str, target: &str) -> VpnRibRoute {
         received_at: std::time::Instant::now(),
         origin_type: RouteOrigin::Ibgp,
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
     }
 }

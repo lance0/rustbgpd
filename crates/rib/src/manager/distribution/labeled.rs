@@ -295,7 +295,7 @@ impl RibManager {
                     }
 
                     let mut modified = (*candidate).clone();
-                    modified.is_llgr_stale |= candidate.attributes.summary().llgr_stale;
+                    modified.is_llgr_stale |= candidate.attributes.summary().llgr_stale();
                     if !result.modifications.is_empty() {
                         checkpoint.borrow_mut()();
                         let nh = export.get_or_insert_with(&mut start_export).apply(
@@ -638,7 +638,7 @@ impl RibManager {
             }
 
             let mut modified = best.clone();
-            modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
+            modified.is_llgr_stale |= best.attributes.summary().llgr_stale();
             if !result.modifications.is_empty() {
                 checkpoint.borrow_mut()();
                 let nh = export.get_or_insert_with(&mut start_export).apply(

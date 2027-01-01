@@ -3086,7 +3086,7 @@ mod tests {
             for path_id in 0..count {
                 let route = rib.get(&prefix, path_id).unwrap();
                 assert_eq!(route.path_id, path_id);
-                assert!(!route.is_stale && !route.is_llgr_stale);
+                assert!(!route.is_stale && !route.status.is_llgr_stale());
                 assert_eq!(
                     rib.next_hop_override(&prefix, path_id),
                     Some(&NextHopAction::Self_)
@@ -4707,7 +4707,7 @@ mod tests {
             origin_type: crate::route::RouteOrigin::Ibgp,
             peer_router_id: Ipv4Addr::new(192, 0, 2, peer_oct),
             is_stale: false,
-            is_llgr_stale: false,
+            status: crate::route::PathStatus::default(),
             path_id: 0,
         }
     }

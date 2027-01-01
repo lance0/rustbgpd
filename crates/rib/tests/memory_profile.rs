@@ -366,7 +366,7 @@ fn make_route(prefix: Prefix, peer_idx: u32, attrs: &[PathAttribute]) -> Route {
         origin_type: RouteOrigin::Ebgp,
         peer_router_id: Ipv4Addr::new(10, 0, peer_idx as u8, 1),
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
@@ -1144,4 +1144,25 @@ fn measure_window_ignores_frees_on_sibling_threads() {
     sibling.join().unwrap();
     assert_eq!(live_bytes, 4096);
     assert_eq!(peak_bytes, 4096);
+}
+
+/// Check the sizes quoted in `docs/benchmarks.md` against the library as
+/// built for consumers.
+#[test]
+fn benchmarks_doc_type_size_rows_match_compiler() {
+    let doc = include_str!("../../../docs/benchmarks.md");
+    for (name, size) in [
+        ("Route", size_of::<Route>()),
+        ("PathAttribute", size_of::<PathAttribute>()),
+        ("AdjRibIn", size_of::<AdjRibIn>()),
+        ("LocRib", size_of::<LocRib>()),
+    ] {
+        let row = format!("| `{name}` | {size} bytes |");
+        assert!(
+            doc.contains(&row),
+            "docs/benchmarks.md type-size table is missing the row {row:?}: \
+             the struct changed size or the doc was edited; update the \
+             table (and its growth prose) to match the compiler"
+        );
+    }
 }

@@ -3874,7 +3874,13 @@ fn randomized_departure_and_retention_match_unbounded_across_500_histories() {
             .map(|r| {
                 (
                     r.prefix,
-                    (r.peer, r.path_id, r.next_hop, r.is_stale, r.is_llgr_stale),
+                    (
+                        r.peer,
+                        r.path_id,
+                        r.next_hop,
+                        r.is_stale,
+                        r.status.is_llgr_stale(),
+                    ),
                 )
             })
             .collect();

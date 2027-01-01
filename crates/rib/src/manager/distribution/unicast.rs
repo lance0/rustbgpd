@@ -487,7 +487,7 @@ fn candidate_stop(
     // a stale candidate must not occupy an Add-Path rank (or the
     // filtered-best slot) toward a non-LLGR eBGP peer.
     super::llgr_stale_export_suppressed(
-        route.is_llgr_stale,
+        route.status.is_llgr_stale(),
         route.communities(),
         family,
         target_is_ebgp,
@@ -649,8 +649,8 @@ impl RibManager {
         local_candidate_stop: &mut Option<(crate::update::ExportGateStep, Vec<String>)>,
     ) -> ExplainAdvertisedRoute {
         use crate::best_path::{
-            BestPathReason, best_path_cmp_orr, best_path_cmp_orr_with_reason,
-            best_path_reason_detail, orr_interior_cost_detail,
+            BestPathReason, orr_interior_cost_detail, ranked_cmp_orr, ranked_cmp_orr_with_reason,
+            ranked_reason_detail,
         };
         use crate::update::ExportGateVerdict::{NotApplicable, Pass, Stop};
 
@@ -871,7 +871,7 @@ impl RibManager {
             )
             .collect();
             ranked.sort_by(|a, b| {
-                best_path_cmp_orr(
+                ranked_cmp_orr(
                     a,
                     b,
                     spf.cost_to(topology, a.next_hop),
@@ -930,12 +930,12 @@ impl RibManager {
                     spf.cost_to(topology, winner.next_hop),
                     spf.cost_to(topology, runner_up.next_hop),
                 );
-                let (_, reason) =
-                    best_path_cmp_orr_with_reason(winner, runner_up, cost_w, cost_r, ranking);
+                let decision @ (_, reason) =
+                    ranked_cmp_orr_with_reason(winner, runner_up, cost_w, cost_r, ranking);
                 let detail = if reason == BestPathReason::OrrInteriorCost {
                     orr_interior_cost_detail(cost_w, cost_r)
                 } else {
-                    best_path_reason_detail(reason, winner, runner_up)
+                    ranked_reason_detail(decision, winner, runner_up)
                 };
                 explain.reasons.push(ExplainReason {
                     code: reason.code(),
@@ -999,14 +999,14 @@ impl RibManager {
                     );
                     record_stop(route, rung, code, message.clone(), Vec::new());
                     suppressed += 1;
-                    if best_stop.is_none_or(|(prior, _, _)| crate::best_path::best_path_cmp(route, prior, ranking).is_lt()) {
+                    if best_stop.is_none_or(|(prior, _, _)| crate::best_path::ranked_cmp(route, prior, ranking).is_lt()) {
                         best_stop = Some((route, rung, explain.reasons.len()));
                     }
                     explain.reasons.push(ExplainReason { code, message });
                 },
             )
             .collect();
-            ranked.sort_by(|a, b| crate::best_path::best_path_cmp(a, b, ranking));
+            ranked.sort_by(|a, b| crate::best_path::ranked_cmp(a, b, ranking));
             if ranked.is_empty() {
                 if let Some((_, rung, index)) = best_stop {
                     let reason = &explain.reasons[index];
@@ -1420,7 +1420,7 @@ impl RibManager {
 
         // RFC 9494 §4.3 — same helper the live bodies gate with.
         if super::llgr_stale_export_suppressed(
-            best.is_llgr_stale,
+            best.status.is_llgr_stale(),
             best.communities(),
             family,
             target_is_ebgp,
@@ -1450,7 +1450,7 @@ impl RibManager {
             "llgr",
             Pass,
             super::llgr_stale_pass_detail(
-                best.is_llgr_stale,
+                best.status.is_llgr_stale(),
                 best.communities(),
                 family,
                 target_is_ebgp,
@@ -1626,7 +1626,7 @@ impl RibManager {
         explain.modifications = super::effective_explain_modifications(
             result.modifications.clone(),
             &mut explain.gates,
-            best.is_llgr_stale,
+            best.status.is_llgr_stale(),
             best.communities(),
             family,
             target_is_ebgp,
@@ -1688,7 +1688,7 @@ impl RibManager {
             };
             match orr {
                 Some((topology, spf, _)) => ranked.sort_by(|a, b| {
-                    best_path_cmp_orr(
+                    ranked_cmp_orr(
                         a,
                         b,
                         spf.cost_to(topology, a.next_hop),
@@ -1696,7 +1696,7 @@ impl RibManager {
                         ranking,
                     )
                 }),
-                None => ranked.sort_by(|a, b| crate::best_path::best_path_cmp(a, b, ranking)),
+                None => ranked.sort_by(|a, b| crate::best_path::ranked_cmp(a, b, ranking)),
             }
 
             let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string)
@@ -2220,9 +2220,20 @@ impl RibManager {
     pub(in crate::manager) fn process_announce_chunk(
         &mut self,
         peer: PeerId,
-        announced: Vec<crate::route::Route>,
+        mut announced: Vec<crate::route::Route>,
         validated_with: Option<&crate::update::ValidationProvenance>,
     ) {
+        if let Some(down) = &self.down_next_hops {
+            for route in &mut announced {
+                route
+                    .status
+                    .set_next_hop_down(crate::manager::next_hop_down(
+                        down,
+                        route.origin_type,
+                        route.next_hop,
+                    ));
+            }
+        }
         let active_refresh = self
             .refresh_in_progress
             .get(&peer)
@@ -2624,7 +2635,7 @@ impl RibManager {
         force: bool,
         checkpoint: &mut impl FnMut(),
     ) {
-        use crate::best_path::{best_path_cmp, best_path_cmp_orr};
+        use crate::best_path::{ranked_cmp, ranked_cmp_orr};
 
         // Sendable family check
         let family = match prefix {
@@ -2686,7 +2697,7 @@ impl RibManager {
         match orr {
             Some((topology, spf)) => candidates.sort_by(|a, b| {
                 checkpoint();
-                best_path_cmp_orr(
+                ranked_cmp_orr(
                     a,
                     b,
                     spf.cost_to(topology, a.next_hop),
@@ -2696,7 +2707,7 @@ impl RibManager {
             }),
             None => candidates.sort_by(|a, b| {
                 checkpoint();
-                best_path_cmp(a, b, ranking)
+                ranked_cmp(a, b, ranking)
             }),
         }
 
@@ -2976,7 +2987,7 @@ impl RibManager {
         otc_blocked: &mut Vec<crate::route::Route>,
         checkpoint: &mut impl FnMut(),
     ) -> PerClientBestPrefixStage {
-        use crate::best_path::best_path_cmp;
+        use crate::best_path::ranked_cmp;
 
         let family = match prefix {
             Prefix::V4(_) => (Afi::Ipv4, Safi::Unicast),
@@ -3013,7 +3024,7 @@ impl RibManager {
             checkpoint();
             #[cfg(test)]
             crate::manager::slice_timing::record_work("first_pcb_comparisons", 1);
-            best_path_cmp(a, b, ranking)
+            ranked_cmp(a, b, ranking)
         });
 
         let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string);
@@ -3234,7 +3245,7 @@ impl RibManager {
         // RFC 9494 §4.3: LLGR-stale best toward a non-LLGR eBGP peer is
         // suppressed (withdraw-if-present). See `llgr_stale_export_suppressed`.
         if super::llgr_stale_export_suppressed(
-            best.is_llgr_stale,
+            best.status.is_llgr_stale(),
             best.communities(),
             family,
             target_is_ebgp,
@@ -3253,7 +3264,7 @@ impl RibManager {
         }
         target.gate("llgr", "llgr", Pass, || {
             super::llgr_stale_pass_detail(
-                best.is_llgr_stale,
+                best.status.is_llgr_stale(),
                 best.communities(),
                 family,
                 target_is_ebgp,
@@ -3416,7 +3427,7 @@ impl RibManager {
             trace.modifications = super::effective_explain_modifications(
                 policy_result.modifications.clone(),
                 &mut trace.gates,
-                best.is_llgr_stale,
+                best.status.is_llgr_stale(),
                 best.communities(),
                 family,
                 target_is_ebgp,
@@ -3617,7 +3628,7 @@ impl RibManager {
     /// and filtered per target peer exactly like
     /// [`Self::distribute_multipath_prefix_with_checkpoint`] (all Adj-RIB-Ins, split
     /// horizon, iBGP/RR suppression), then the winner is picked with
-    /// [`crate::best_path::best_path_cmp_orr`] using the vantage's SPF
+    /// [`crate::best_path::ranked_cmp_orr`] using the vantage's SPF
     /// cost to each candidate's `NEXT_HOP`. The export tail (policy,
     /// modifications, Adj-RIB-Out diff) mirrors
     /// [`Self::distribute_single_best_prefix`].
@@ -3665,7 +3676,7 @@ impl RibManager {
         force: bool,
         checkpoint: &mut impl FnMut(),
     ) {
-        use crate::best_path::best_path_cmp_orr;
+        use crate::best_path::ranked_cmp_orr;
 
         let existing_path_ids = rib_out.path_ids_for_prefix(prefix);
 
@@ -3711,7 +3722,7 @@ impl RibManager {
         // each NEXT_HOP breaks ties between step 5 and step 5.5.
         let Some(best) = candidates.into_iter().min_by(|a, b| {
             checkpoint();
-            best_path_cmp_orr(
+            ranked_cmp_orr(
                 a,
                 b,
                 orr_spf.cost_to(orr_topology, a.next_hop),
@@ -3731,7 +3742,7 @@ impl RibManager {
         // comparator), so gating the winner suppresses exactly the
         // stale-only case toward a non-LLGR eBGP peer.
         if super::llgr_stale_export_suppressed(
-            best.is_llgr_stale,
+            best.status.is_llgr_stale(),
             best.communities(),
             family,
             target_is_ebgp,

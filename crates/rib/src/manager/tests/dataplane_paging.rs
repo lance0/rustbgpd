@@ -282,7 +282,10 @@ pub(super) fn assert_route_field_equivalent(actual: &Route, expected: &Route) {
     assert_eq!(actual.origin_type, expected.origin_type);
     assert_eq!(actual.peer_router_id, expected.peer_router_id);
     assert_eq!(actual.is_stale, expected.is_stale);
-    assert_eq!(actual.is_llgr_stale, expected.is_llgr_stale);
+    assert_eq!(
+        actual.status.is_llgr_stale(),
+        expected.status.is_llgr_stale()
+    );
     assert_eq!(actual.path_id, expected.path_id);
     assert_eq!(actual.validation_state, expected.validation_state);
     assert_eq!(actual.aspa_state, expected.aspa_state);

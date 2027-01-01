@@ -10,7 +10,7 @@
     "crates/wire/README.md": ["crates/wire/src/lib.rs", "crates/wire/tests/readme_contract.rs"],
     "docs/adr/0118-presence-preserving-runtime-neighbor-create.md": ["crates/api/src/neighbor_service.rs"],
     "docs/adr/README.md": ["crates/api/src/neighbor_service.rs"],
-    "docs/benchmarks.md": ["crates/rib/src/loc_rib.rs"],
+    "docs/benchmarks.md": ["crates/rib/tests/memory_profile.rs"],
     "docs/cookbook/route-server.md": ["crates/cli/src/main.rs", "tests/starter_configs_check_strict.rs"],
     "docs/cookbook/rr-pair-day2.md": ["crates/cli/src/main.rs", "src/config/tests/mod.rs"],
     "docs/explanation/architecture.md": ["tests/architecture_contract.rs"],

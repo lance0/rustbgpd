@@ -233,7 +233,11 @@ impl Rig {
     fn announce(&mut self, (name, source, origin, local_pref): Path) {
         let asns = vec![NEIGHBOR_AS, origin];
         let mut route = make_multipath_route(orr_prefix(), source, asns, local_pref);
-        route.next_hop = if name == 'E' { orr_nh_y() } else { orr_nh_x() };
+        route.next_hop = match name {
+            'W' => orr_nh_x(),
+            'E' => orr_nh_y(),
+            _ => source.into(),
+        };
         route.aspa_context = crate::route::AspaContextId::intern(AspaValidationContext {
             neighbor_asn: Some(NEIGHBOR_AS),
             local_role: None,
@@ -346,7 +350,7 @@ impl Rig {
             orr,
             multipath,
         };
-        self.check_explain(prefix, &view);
+        self.check_explain(&view);
         view
     }
 
@@ -398,9 +402,92 @@ impl Rig {
         full
     }
 
+    fn exact(&mut self, peer: Option<PeerId>) -> crate::update::ExplainBestPath {
+        let (reply, mut explain) = oneshot::channel();
+        self.manager.handle_update(RibUpdate::ExplainBestPath {
+            prefix: orr_prefix_key().0,
+            peer,
+            reply,
+        });
+        explain.try_recv().unwrap().unwrap()
+    }
+
+    fn advertised(
+        &mut self,
+        n: usize,
+        source: Option<crate::update::RouteSourceIdentity>,
+    ) -> crate::update::ExplainAdvertisedRoute {
+        let (reply, mut explain) = oneshot::channel();
+        self.manager
+            .handle_update(RibUpdate::ExplainAdvertisedRoute {
+                peer: self.receivers[n].0,
+                prefix: orr_prefix_key().0,
+                rd: None,
+                labeled: false,
+                source,
+                reply,
+            });
+        explain.try_recv().unwrap().unwrap()
+    }
+
+    // With two paths the down exit is the runner-up. With three, the
+    // lower-preference V beats that exit and loses to the winner on LP.
+    fn check_down(&mut self, down: Path, hop: IpAddr, runner_up: BestPathReason) {
+        let detail = format!("next_hop {hop} unreachable");
+        let add_path = self.receivers[2].0;
+        let orr = self.receivers[3].0;
+        for explain in [
+            self.lookup(),
+            self.exact(None),
+            self.exact(Some(add_path)),
+            self.exact(Some(orr)),
+        ] {
+            assert_eq!(explain.best_reason, Some(runner_up));
+            if runner_up == BestPathReason::NextHopUnreachable {
+                assert_eq!(explain.best_reason_detail, detail);
+            }
+            let loser = explain
+                .candidates
+                .iter()
+                .find(|c| c.route.peer == peer_v4(down.1))
+                .unwrap();
+            assert_eq!(loser.vs_best_reason, BestPathReason::NextHopUnreachable);
+            assert_eq!(loser.vs_best_detail, detail);
+            assert_eq!(loser.multipath, crate::MultipathEligibility::None);
+            if explain.peer == Some(add_path) {
+                for c in explain.candidates {
+                    let name = path_name(c.route.peer);
+                    let sent = self.receivers[2]
+                        .2
+                        .iter()
+                        .find_map(|(&id, &src)| (name == src).then_some(id));
+                    assert_eq!(c.advertised_path_id, sent.unwrap_or(0));
+                    let source = crate::update::RouteSourceIdentity {
+                        peer: c.route.peer,
+                        path_id: c.route.path_id,
+                    };
+                    let advertised = self.advertised(2, Some(source));
+                    assert_eq!(advertised.path_id, sent.unwrap_or(0));
+                    assert_eq!(
+                        advertised.decision == crate::update::ExplainDecision::Advertise,
+                        sent.is_some()
+                    );
+                }
+            }
+        }
+        if runner_up == BestPathReason::NextHopUnreachable {
+            assert!(
+                self.advertised(3, None)
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == "next_hop_unreachable" && r.message.contains(&detail))
+            );
+        }
+    }
+
     /// Explain reports the setting and the paths that are really in use, and
     /// names a validation step only when that step ran.
-    fn check_explain(&mut self, prefix: Prefix, view: &View) {
+    fn check_explain(&mut self, view: &View) {
         let step = match self.shape.source {
             Source::Rpki => BestPathReason::RpkiPreference,
             Source::Aspa => BestPathReason::AspaPreference,
@@ -410,17 +497,7 @@ impl Rig {
             (1, &view.per_client_best),
             (3, &view.orr),
         ] {
-            let (reply, mut explain) = oneshot::channel();
-            self.manager
-                .handle_update(RibUpdate::ExplainAdvertisedRoute {
-                    peer: self.receivers[n].0,
-                    prefix,
-                    rd: None,
-                    labeled: false,
-                    source: None,
-                    reply,
-                });
-            let explain = explain.try_recv().unwrap().unwrap();
+            let explain = self.advertised(n, None);
             let advertised = path_name(explain.route_peer.unwrap());
             assert_eq!(advertised.to_string(), *held, "{:?}", self.shape);
         }
@@ -430,13 +507,7 @@ impl Rig {
             (Some(self.receivers[2].0), &view.loc_rib),
             (Some(self.receivers[3].0), &view.orr),
         ] {
-            let (reply, mut explain) = oneshot::channel();
-            self.manager.handle_update(RibUpdate::ExplainBestPath {
-                prefix,
-                peer,
-                reply,
-            });
-            explains.push((peer, best, explain.try_recv().unwrap().unwrap()));
+            explains.push((peer, best, self.exact(peer)));
         }
         for (peer, best, explain) in explains {
             assert_eq!(explain.validation_ranking, self.shape.ranking);
@@ -473,6 +544,102 @@ impl Rig {
             });
             drain(&mut self.manager);
         }
+    }
+}
+
+/// E is the ORR winner and the global runner-up. A change to E must reach
+/// both ORR and Add-Path even though the global best stays put.
+#[test]
+fn next_hop_changes_the_runner_up_without_moving_the_best() {
+    for shape in shapes().into_iter().filter(|s| s.source == Source::Rpki) {
+        let mut rig = Rig::new(shape);
+        for path in PATHS {
+            rig.announce(path);
+        }
+        if shape.held {
+            rig.manager.set_down_next_hops([orr_nh_y()]);
+        }
+        rig.release();
+        let normal = expected(shape.ranking, "");
+        let demoted = View {
+            orr: "W".into(),
+            add_path: "WV".into(),
+            multipath: "W".into(),
+            ..expected(shape.ranking, "")
+        };
+        assert_eq!(&rig.view(), if shape.held { &demoted } else { &normal });
+        let survivor = rig.receivers[2]
+            .2
+            .iter()
+            .find_map(|(id, name)| (*name == 'W').then_some(*id))
+            .unwrap();
+        for down in [!shape.held, shape.held, true] {
+            rig.manager.set_down_next_hops(down.then(orr_nh_y));
+
+            drain(&mut rig.manager);
+            assert_eq!(
+                &rig.view(),
+                if down { &demoted } else { &normal },
+                "{shape:?}"
+            );
+            assert_eq!(rig.receivers[2].2[&survivor], 'W');
+            if down {
+                rig.check_down(PATHS[1], orr_nh_y(), BestPathReason::HigherLocalPref);
+            }
+        }
+        let ranked = rig.view();
+        rig.join();
+        assert_eq!(rig.view(), ranked);
+        rig.refresh();
+        assert_eq!(rig.view(), ranked);
+    }
+}
+
+#[test]
+fn next_hop_sole_down_still_exports_then_loses_to_an_alternative() {
+    let mut rig = Rig::new(Shape {
+        ranking: ValidationRanking::Off,
+        source: Source::Rpki,
+        ungrouped: false,
+        held: false,
+    });
+    rig.manager.bmp_tx = None; // Permit the incremental challenger shortcut.
+    rig.manager.set_down_next_hops([orr_nh_x()]);
+    rig.announce(PATHS[0]);
+    rig.receive();
+    for (_, _, held) in &rig.receivers {
+        assert_eq!(set(held.values().copied()), "W");
+    }
+    rig.announce(PATHS[1]);
+    rig.receive();
+    rig.check_down(PATHS[0], orr_nh_x(), BestPathReason::NextHopUnreachable);
+    // Per-client policy denies E. Both eligible exits still fit send-max 2.
+    for ((_, _, held), want) in rig.receivers.iter().zip(["E", "W", "WE", "E"]) {
+        assert_eq!(set(held.values().copied()), want);
+    }
+}
+
+/// The per-client receiver denies E. It must take V over the down W,
+/// including when release or registration ranks the prefix in pages.
+#[test]
+fn next_hop_per_client_fallback_across_release_join_and_refresh() {
+    for shape in shapes()
+        .into_iter()
+        .filter(|s| s.source == Source::Rpki && s.ranking == ValidationRanking::Off)
+    {
+        let mut rig = Rig::new(shape);
+        rig.manager.set_down_next_hops([orr_nh_x()]);
+        for path in PATHS {
+            rig.announce(path);
+        }
+        rig.release();
+        let want = expected(ValidationRanking::On, "EV");
+        assert_eq!(rig.view(), want, "live or release: {shape:?}");
+        rig.check_down(PATHS[0], orr_nh_x(), BestPathReason::HigherLocalPref);
+        rig.join();
+        assert_eq!(rig.view(), want, "join: {shape:?}");
+        rig.refresh();
+        assert_eq!(rig.view(), want, "refresh: {shape:?}");
     }
 }
 
@@ -626,6 +793,15 @@ fn a_new_state_of_an_unmoved_best_path_reaches_export_policy() {
 /// `RANKING_FIRST=1000 RANKING_SEEDS=2000` runs other histories.
 #[test]
 fn random_histories_end_like_a_fresh_table() {
+    histories(false);
+}
+
+#[test]
+fn next_hop_random_histories_end_like_a_fresh_table() {
+    histories(true);
+}
+
+fn histories(tracking: bool) {
     let first = setting("RANKING_FIRST", 0);
     for seed in first..first + setting("RANKING_SEEDS", 40) {
         for ranking in [ValidationRanking::Off, ValidationRanking::On] {
@@ -634,7 +810,17 @@ fn random_histories_end_like_a_fresh_table() {
             let mut routes = BTreeMap::new();
             let mut tables = Tables::default();
             let mut lived = Fleet::new(ranking, ungrouped, &tables);
+            let mut down = Vec::new();
+            let mut flips = Rng::new(seed ^ 0x7c38_01b2);
             for _ in 0..12 + rng.next(12) {
+                if tracking && flips.next(3) == 0 {
+                    down = [orr_nh_x(), orr_nh_y()]
+                        .into_iter()
+                        .filter(|_| flips.next(2) == 0)
+                        .collect();
+                    lived.manager.set_down_next_hops(down.iter().copied());
+                    lived.settle();
+                }
                 match rng.next(10) {
                     0..=4 => {
                         let key = (rng.next(SOURCES), rng.next(PREFIXES), rng.next(2));
@@ -658,6 +844,9 @@ fn random_histories_end_like_a_fresh_table() {
                 }
             }
             let mut fresh = Fleet::new(ranking, ungrouped, &tables);
+            if tracking {
+                fresh.manager.set_down_next_hops(down);
+            }
             let mut last: Vec<_> = routes.into_iter().collect();
             for n in (1..last.len()).rev() {
                 last.swap(n, rng.next(n + 1));
@@ -746,6 +935,7 @@ impl Tables {
 /// Four kinds of receiver, each without and with a policy on validation state.
 struct Fleet {
     manager: RibManager,
+    turns: Option<Rng>,
     receivers: Vec<(mpsc::Receiver<OutboundRouteUpdate>, Held)>,
 }
 
@@ -774,6 +964,7 @@ impl Fleet {
         manager.handle_update(feed_update(topology, vec![]));
         let mut fleet = Self {
             manager,
+            turns: None,
             receivers: Vec::new(),
         };
         for n in 0..RECEIVERS {
@@ -889,6 +1080,7 @@ impl Fleet {
 
     /// The tables that differ change in one update, whole or by their delta.
     fn revalidate(&mut self, old: &Tables, new: &Tables, whole: bool) {
+        while self.manager.advance_validation_walk() {}
         let vrps = (whole || old.vrps != new.vrps).then(|| {
             let changed = |a: &[VrpEntry], b: &[VrpEntry]| {
                 let gone = a.iter().filter(|entry| !b.contains(entry));
@@ -910,7 +1102,13 @@ impl Fleet {
     }
 
     fn settle(&mut self) {
-        while self.manager.advance_validation_walk() {}
+        if let Some(rng) = &mut self.turns {
+            for _ in 0..rng.next(3) {
+                self.manager.advance_validation_walk();
+            }
+        } else {
+            while self.manager.advance_validation_walk() {}
+        }
         drain(&mut self.manager);
         for (rx, held) in &mut self.receivers {
             while let Ok(update) = rx.try_recv() {
@@ -1030,6 +1228,7 @@ impl Fleet {
                 (
                     r.peer,
                     r.path_id,
+                    r.status,
                     r.validation_state,
                     r.aspa_state,
                     r.attributes.clone(),
@@ -1108,4 +1307,68 @@ fn two_routers_with_different_caches_loop_only_when_ranking_by_validation() {
         hops(ValidationRanking::On),
         [IpAddr::V4(r2), IpAddr::V4(r1)]
     );
+}
+
+#[test]
+fn next_hop_runner_up_changes_during_paged_repair() {
+    let first = setting("RANKING_WALK_FIRST", 700_000);
+    for seed in first..first + setting("RANKING_WALK_SEEDS", 16) {
+        for ranking in [ValidationRanking::Off, ValidationRanking::On] {
+            let mut rng = Rng::new(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
+            let rows = crate::loc_rib::TEST_PAGE_ROWS.replace(1 + rng.next(4));
+            let ungrouped = rng.next(2) == 0;
+            let mut routes = BTreeMap::new();
+            let mut tables = Tables::default();
+            let mut lived = Fleet::new(ranking, ungrouped, &tables);
+            let mut down = Vec::new();
+            lived.turns = Some(Rng::new(seed | 1));
+            for _ in 0..20 + rng.next(20) {
+                match rng.next(14) {
+                    0..=3 => {
+                        down = [orr_nh_x(), orr_nh_y()]
+                            .into_iter()
+                            .filter(|_| rng.next(2) == 0)
+                            .collect();
+                        while lived.manager.advance_validation_walk() {}
+                        lived.manager.handle_update(RibUpdate::NextHopSnapshot {
+                            down: Arc::new(down.iter().copied().collect()),
+                        });
+                        lived.settle();
+                    }
+                    4..=9 => {
+                        let key = (rng.next(SOURCES), rng.next(PREFIXES), rng.next(2));
+                        let path = (rng.next(3), 100 + 100 * rng.next(2), rng.next(2) == 0);
+                        routes.insert(key, path);
+                        lived.announce(&[(key, path)]);
+                    }
+                    10 => {
+                        let nth = rng.next(routes.len().max(1));
+                        if let Some(&key) = routes.keys().nth(nth) {
+                            routes.remove(&key);
+                            lived.withdraw(key);
+                        }
+                    }
+                    11..=12 => {
+                        let new = tables.next(&mut rng);
+                        lived.revalidate(&tables, &new, rng.next(3) == 0);
+                        tables = new;
+                    }
+                    _ => lived.reconnect(rng.next(RECEIVERS), rng.next(2) == 0),
+                }
+            }
+            lived.turns = None;
+            lived.settle();
+            let mut fresh = Fleet::new(ranking, ungrouped, &tables);
+            fresh.manager.set_down_next_hops(down);
+            let last: Vec<_> = routes.into_iter().collect();
+            fresh.announce(&last);
+            assert_eq!(lived.state(), fresh.state(), "{ranking:?} seed {seed}");
+            assert_eq!(
+                lived.sources(),
+                lived.sorted(ranking),
+                "sorted {ranking:?} seed {seed}"
+            );
+            crate::loc_rib::TEST_PAGE_ROWS.set(rows);
+        }
+    }
 }

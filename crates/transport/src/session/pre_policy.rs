@@ -479,7 +479,7 @@ impl PeerSession {
                 .as_ref()
                 .map_or(std::net::Ipv4Addr::UNSPECIFIED, |n| n.peer_router_id),
             is_stale: false,
-            is_llgr_stale: false,
+            status: rustbgpd_rib::route::PathStatus::default(),
             path_id,
             validation_state: validation.map_or(RpkiValidation::NotFound, |tables| {
                 tables.validate_rpki(&prefix, common.origin_asn)

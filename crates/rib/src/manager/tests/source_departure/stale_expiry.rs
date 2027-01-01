@@ -536,7 +536,7 @@ async fn check_terminal_departure(
             for row in update.announce.iter() {
                 assert!(remaining.is_empty());
                 assert_eq!((row.peer, row.prefix), (peer, Prefix::V4(prefix(0))));
-                assert!(!row.is_stale && !row.is_llgr_stale);
+                assert!(!row.is_stale && !row.status.is_llgr_stale());
                 announcements += 1;
             }
         }
@@ -671,7 +671,11 @@ fn gr_llgr_source_with_observer(
     let mut promoted = BTreeSet::new();
     while let Ok(update) = observer_rx.try_recv().map(delivered) {
         assert!(update.unicast_withdrawals().next().is_none());
-        for route in update.announce.iter().filter(|route| route.is_llgr_stale) {
+        for route in update
+            .announce
+            .iter()
+            .filter(|route| route.status.is_llgr_stale())
+        {
             promoted.insert(route.prefix);
         }
     }
@@ -831,7 +835,7 @@ async fn llgr_expiry_during_a_second_restart_pages_before_session_events() {
                 for row in update.announce.iter() {
                     assert_eq!(withdrawn.len(), PAGED_ROWS as usize);
                     assert_eq!(row.prefix, Prefix::V4(prefix(0)));
-                    assert!(!row.is_stale && !row.is_llgr_stale);
+                    assert!(!row.is_stale && !row.status.is_llgr_stale());
                     announced = true;
                 }
             }

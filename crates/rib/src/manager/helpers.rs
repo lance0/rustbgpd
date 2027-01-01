@@ -165,7 +165,7 @@ fn exports_equal(a: &crate::route::Route, b: &crate::route::Route) -> bool {
         // Interface scope controls whether a link-local hop can be exported.
         && a.next_hop_scope == b.next_hop_scope
         && a.peer == b.peer
-        && a.is_llgr_stale == b.is_llgr_stale
+        && a.status.is_llgr_stale() == b.status.is_llgr_stale()
         && (Arc::ptr_eq(&a.attributes, &b.attributes) || a.attributes.same_export(&b.attributes))
 }
 
@@ -310,7 +310,7 @@ pub(super) fn vpn_routes_equal(
         && a.next_hop_scope == b.next_hop_scope
         && a.peer == b.peer
         && a.path_id == b.path_id
-        && a.is_llgr_stale == b.is_llgr_stale
+        && a.status.is_llgr_stale() == b.status.is_llgr_stale()
         && (Arc::ptr_eq(&a.attributes, &b.attributes) || a.attributes == b.attributes)
 }
 

@@ -391,7 +391,7 @@ impl Side {
     ) {
         let mut committed = BTreeMap::new();
         for row in routes {
-            let listed = (row.is_stale, row.is_llgr_stale);
+            let listed = (row.is_stale, row.status.is_llgr_stale());
             let (stale, llgr) = flags
                 .get(&(row.peer, row.prefix))
                 .copied()
@@ -420,7 +420,7 @@ impl Side {
                     .get(&(row.prefix, row.path_id))
                     .is_some_and(|(stale, llgr)| {
                         stale.is_none_or(|stale| stale == row.is_stale)
-                            && llgr.is_none_or(|llgr| llgr == row.is_llgr_stale)
+                            && llgr.is_none_or(|llgr| llgr == row.status.is_llgr_stale())
                     })
             })),
             after: None,
@@ -445,7 +445,7 @@ impl Side {
             for route in &routes {
                 let current = (
                     route.is_stale,
-                    route.is_llgr_stale
+                    route.status.is_llgr_stale()
                         || route
                             .communities()
                             .contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE),

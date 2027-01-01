@@ -4571,7 +4571,7 @@ fn vpn_route(n: u8, src: PeerId) -> VpnRibRoute {
         origin_type: crate::route::RouteOrigin::Ibgp,
         peer_router_id: crate::test_support::session_router_id(src.addr()),
         is_stale: false,
-        is_llgr_stale: false,
+        status: crate::route::PathStatus::default(),
         path_id: 0,
     }
 }

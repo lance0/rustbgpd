@@ -211,7 +211,7 @@ impl RibManager {
         let keys = if all {
             let mut keys = Vec::new();
             for route in rib.iter_slots().inspect(|_| inventory()).flatten() {
-                if route.is_stale || route.is_llgr_stale {
+                if route.is_stale || route.status.is_llgr_stale() {
                     keys.push((route.prefix, route.path_id));
                 }
             }

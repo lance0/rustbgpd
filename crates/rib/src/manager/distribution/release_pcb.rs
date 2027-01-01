@@ -138,7 +138,7 @@ impl RibManager {
                 super::super::slice_timing::record_work("first_pcb_comparisons", 1);
             }
             match (route(a), route(b)) {
-                (Some(a), Some(b)) => crate::best_path::best_path_cmp(a, b, ranking).is_lt(),
+                (Some(a), Some(b)) => crate::best_path::ranked_cmp(a, b, ranking).is_lt(),
                 _ => false,
             }
         };

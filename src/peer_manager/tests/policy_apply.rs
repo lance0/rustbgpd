@@ -2384,7 +2384,7 @@ fn window_route_evaluation(peer_addr: IpAddr, session_id: u64) -> impl Fn(bool) 
         origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
         peer_router_id: Ipv4Addr::new(192, 0, 2, 1),
         is_stale: false,
-        is_llgr_stale: false,
+        status: rustbgpd_rib::route::PathStatus::default(),
         path_id: 0,
         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
