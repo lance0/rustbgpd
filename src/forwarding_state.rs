@@ -34,6 +34,8 @@ pub(crate) fn configured_kernel_families(config: &Config) -> Vec<(Afi, Safi)> {
 /// One snapshot of committed responsibility and possible unconfirmed effects.
 #[derive(Debug)]
 struct Roles {
+    // Recovery withdrawals affect every OPEN until a fresh start, even after reload.
+    fib_recovery: [bool; 2],
     committed: [bool; 3],
     potential: [bool; 3],
     evpn_uncertain: bool,
@@ -67,6 +69,7 @@ impl ForwardingState {
         Self {
             blackhole: config.global.honor_blackhole && config.global.install_blackhole_discard,
             roles: RwLock::new(Roles {
+                fib_recovery: [false; 2],
                 committed: [
                     kernel.contains(&(Afi::Ipv4, Safi::Unicast)),
                     kernel.contains(&(Afi::Ipv6, Safi::Unicast)),
@@ -76,6 +79,24 @@ impl ForwardingState {
                 evpn_uncertain: false,
             }),
             settlement: None,
+        }
+    }
+
+    pub(crate) fn covers_both_unicast_families(&self) -> bool {
+        let roles = self
+            .roles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        roles.committed[0] && roles.committed[1]
+    }
+
+    pub(crate) fn record_fib_recovery(&self, withdrawing: [bool; 2]) {
+        let mut roles = self
+            .roles
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (marked, removed) in roles.fib_recovery.iter_mut().zip(withdrawing) {
+            *marked |= removed;
         }
     }
 
@@ -218,6 +239,9 @@ impl LocalForwardingState for ForwardingState {
         // linearization point relative to publication and fence transitions.
         let fenced = self.fenced();
         let mut kernel = roles.committed;
+        for (installs, removed) in kernel.iter_mut().zip(roles.fib_recovery) {
+            *installs |= removed;
+        }
         for (index, installs) in kernel.iter_mut().enumerate() {
             if fenced || (index == 2 && roles.evpn_uncertain) {
                 *installs |= roles.potential[index];
