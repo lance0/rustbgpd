@@ -1592,8 +1592,8 @@ resolved.
   buffered live Loc-RIB rows are discarded and that view stays
   suppressed until the next reconnect rather than being released as
   an incomplete snapshot. The same fail-closed reconnect occurs if more than
-  8,192 live rows accumulate during bootstrap or the dump; TCP EOF invalidates
-  the incomplete BMP session before a new generation starts fresh. For a route
+  8,192 live rows accumulate during bootstrap or one part of the dump; TCP EOF
+  invalidates the incomplete BMP session before a new generation starts fresh. For a route
   reflector the post-policy Loc-RIB is the view most dump consumers actually
   want. Rib-out dump synthesis was
   evaluated and deliberately deferred: `AdjRibOut` stores post-policy

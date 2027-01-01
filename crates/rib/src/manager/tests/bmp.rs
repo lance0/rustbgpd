@@ -145,6 +145,17 @@ async fn drive_loc_rib_dump_from(
     (messages, requests)
 }
 
+/// A prefix whose row the dump has still to send.
+fn not_yet_dumped(cursor: &BmpDumpCursor) -> Ipv4Prefix {
+    match cursor {
+        BmpDumpCursor::Unicast { keys, .. } => match keys[0] {
+            Prefix::V4(prefix) => prefix,
+            Prefix::V6(_) => unreachable!("an IPv4 table"),
+        },
+        BmpDumpCursor::Vpn(_) => panic!("the unicast walk has not ended"),
+    }
+}
+
 /// Announced unicast prefixes across a slice of dump messages, in dump
 /// order (End-of-RIB and VPN PDUs contribute none).
 fn dumped_unicast_prefixes(
@@ -1026,9 +1037,8 @@ async fn loc_rib_dump_chunks_stream_complete_table() {
 /// Live RIB commands interleave between dump chunk requests, and the
 /// key-based cursor is robust to mutations mid-dump: a stats query
 /// fired between chunks is serviced before the dump resumes, a route
-/// inserted mid-dump stays off the dump whether its key sorts behind
-/// or ahead of the cursor (post-`started_at` installs are live-stream
-/// territory, held back until End-of-RIB — LAN-885), and a
+/// inserted mid-dump stays off the dump (post-`started_at` installs are
+/// live-stream territory — LAN-885), and a
 /// not-yet-dumped route withdrawn between chunks never appears. The
 /// dump still completes with the End-of-RIB set.
 #[expect(
@@ -1043,7 +1053,6 @@ async fn loc_rib_dump_interleaves_live_commands_between_chunks() {
 
     let peer = Ipv4Addr::new(10, 0, 0, 1);
     let total = BMP_DUMP_CHUNK_SIZE + 44;
-    // Ascending insertion order == cursor (key) order for these prefixes.
     let prefixes: Vec<Ipv4Prefix> = (0..total)
         .map(|i| {
             Ipv4Prefix::new(
@@ -1088,8 +1097,8 @@ async fn loc_rib_dump_interleaves_live_commands_between_chunks() {
     .unwrap();
     barrier_rx.await.unwrap();
 
-    // First chunk by hand (the forwarder's opening request): exactly
-    // the chunk-size smallest prefixes, with a resume cursor.
+    // First chunk by hand (the forwarder's opening request), with a
+    // resume cursor that holds the keys still to come.
     let dump_started = SystemTime::now();
     let (reply, chunk_rx) = oneshot::channel();
     tx.send(RibUpdate::QueryBmpLocRibDump {
@@ -1106,13 +1115,12 @@ async fn loc_rib_dump_interleaves_live_commands_between_chunks() {
     assert_eq!(first.messages.len(), BMP_DUMP_CHUNK_SIZE);
     let cursor = first.next.expect("table larger than one chunk");
 
-    // Mutate the table between chunk requests: one post-start prefix
-    // sorting before the cursor and one after (the dump must skip
-    // both — they belong to the held-back live stream), and withdraw
-    // a not-yet-dumped prefix.
+    // Mutate the table between chunk requests: two post-start prefixes
+    // (the dump must skip both — they belong to the live stream), and
+    // withdraw a not-yet-dumped prefix.
     let low = Ipv4Prefix::new(Ipv4Addr::new(1, 0, 0, 0), 24);
     let high = Ipv4Prefix::new(Ipv4Addr::new(240, 0, 0, 0), 24);
-    let withdrawn_mid = prefixes[BMP_DUMP_CHUNK_SIZE + 10];
+    let withdrawn_mid = not_yet_dumped(&cursor);
     tx.send(RibUpdate::RoutesReceived {
         peer: peer_v4(peer),
         session_id: 0,
@@ -1172,8 +1180,7 @@ async fn loc_rib_dump_interleaves_live_commands_between_chunks() {
     );
     assert!(
         !dumped.contains(&low) && !dumped.contains(&high),
-        "post-start insertion is live-stream territory regardless of \
-         which side of the cursor its key sorts on (LAN-885)"
+        "post-start insertion is live-stream territory (LAN-885)"
     );
 
     drop(tx);
@@ -1182,10 +1189,7 @@ async fn loc_rib_dump_interleaves_live_commands_between_chunks() {
 
 /// LAN-885 dump/live boundary: a Loc-RIB mutation admitted after the
 /// collector's generation started must never be emitted as dump
-/// content, even when its key sorts ahead of the cursor — the BMP
-/// manager holds its live delta back for post-End-of-RIB replay, and
-/// the walker emitting it would put a post-generation-start update on
-/// the wire before the dump's `EoR` (the red 2026-08-04 IRR receipt).
+/// content — its live delta brings it to the collector.
 /// Covers a fresh insert, an attribute replace of a not-yet-dumped
 /// route (install-time refresh), and a post-start VPN install.
 #[expect(
@@ -1261,12 +1265,12 @@ async fn loc_rib_dump_excludes_routes_admitted_after_dump_start() {
         .expect("RIB manager replies");
     let cursor = first.next.expect("table larger than one chunk");
 
-    // Post-start churn, all sorting ahead of the cursor: a fresh
-    // prefix, a replace (changed local-pref refreshes the stored
-    // install time) of a route the dump has not reached yet, and a
-    // fresh VPN route ahead of the (not yet started) VPN phase.
+    // Post-start churn: a fresh prefix, a replace (changed local-pref
+    // refreshes the stored install time) of a route the dump has not
+    // reached yet, and a fresh VPN route ahead of the (not yet
+    // started) VPN phase.
     let fresh = Ipv4Prefix::new(Ipv4Addr::new(240, 0, 0, 0), 24);
-    let replaced = prefixes[BMP_DUMP_CHUNK_SIZE + 4];
+    let replaced = not_yet_dumped(&cursor);
     tx.send(RibUpdate::RoutesReceived {
         peer: peer_v4(peer),
         session_id: 0,
@@ -3372,4 +3376,369 @@ fn post_unicast_rows_have_the_receive_time_of_their_route() {
             "receive time {stamp:?} outside {earliest:?}..{before:?}"
         );
     }
+}
+
+fn numbered_prefix(i: u32) -> Ipv4Prefix {
+    Ipv4Prefix::new(Ipv4Addr::from(0x0A00_0000 + (i << 8)), 24)
+}
+
+fn loc_rib_with(routes: u32) -> RibManager {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    install_bests(&mut manager, 0..routes);
+    manager
+}
+
+fn install_bests(manager: &mut RibManager, routes: std::ops::Range<u32>) {
+    let peer = Ipv4Addr::new(192, 0, 2, 1);
+    for i in routes {
+        let route = make_route_with_lp(numbered_prefix(i), peer, 100);
+        manager
+            .loc_rib
+            .recompute(Prefix::V4(numbered_prefix(i)), std::iter::once(&route));
+    }
+}
+
+fn loc_rib_chunk(
+    manager: &RibManager,
+    cursor: Option<BmpDumpCursor>,
+    started_at: SystemTime,
+) -> rustbgpd_bmp::BmpDumpChunk {
+    let (reply, mut reply_rx) = oneshot::channel();
+    manager.handle_query_bmp_loc_rib_dump(cursor, started_at, reply);
+    reply_rx.try_recv().expect("Loc-RIB dump chunk")
+}
+
+/// A dump reads each key of the table once, so the keys read per row do not
+/// grow with the table. No chunk reads more than one part of it.
+#[test]
+fn loc_rib_dump_reads_each_key_once_at_any_table_size() {
+    for routes in [1_000_u32, 10_000, 100_000] {
+        let manager = loc_rib_with(routes);
+        let started_at = SystemTime::now() + Duration::from_secs(1);
+        let (mut cursor, mut rows, mut reads, mut most) = (None, 0, 0, 0);
+        loop {
+            let (chunk, work) = crate::manager::grouped_move_work::measured(|| {
+                loc_rib_chunk(&manager, cursor.take(), started_at)
+            });
+            let read = work.total("best route iter visits");
+            reads += read;
+            most = most.max(read);
+            rows += dumped_unicast_prefixes(&chunk.messages).len();
+            cursor = chunk.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let routes = routes as usize;
+        assert_eq!((rows, reads), (routes, routes), "rows sent, keys read");
+        assert!(most <= crate::fast_hash::SHARD_SPLIT_AT, "{most} keys");
+    }
+}
+
+/// The table can split or grow between two chunks. Every route from before the
+/// dump is still sent once.
+#[test]
+fn loc_rib_dump_survives_a_table_that_splits_and_grows() {
+    let split = u32::try_from(crate::fast_hash::SHARD_SPLIT_AT).unwrap();
+    for (before, added) in [(split - 300, 600), (split + 300, 4 * split)] {
+        for chunks_first in [1, 3] {
+            let mut manager = loc_rib_with(before);
+            let started_at = SystemTime::now();
+            let (mut cursor, mut sent, mut chunks) = (None, Vec::new(), 0);
+            loop {
+                let chunk = loc_rib_chunk(&manager, cursor.take(), started_at);
+                sent.extend(dumped_unicast_prefixes(&chunk.messages));
+                chunks += 1;
+                if chunks == chunks_first {
+                    std::thread::sleep(Duration::from_millis(2));
+                    install_bests(&mut manager, before..before + added);
+                }
+                cursor = chunk.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            sent.sort_unstable();
+            let old: Vec<_> = (0..before).map(numbered_prefix).collect();
+            assert!(sent == old, "{} rows of {before}", sent.len());
+        }
+    }
+}
+
+/// What a collector has from its current connection.
+#[derive(Default)]
+struct CollectorView {
+    connections: usize,
+    markers: usize,
+    /// Changes that came before the End-of-RIB markers of any connection.
+    early_changes: usize,
+    table: BTreeMap<Ipv4Prefix, u32>,
+}
+
+/// A collector that reads at a random pace, closes some connections, and
+/// connects again whenever its connection ends.
+async fn model_collector(
+    collector_id: usize,
+    control: mpsc::Sender<rustbgpd_bmp::BmpControlEvent>,
+    view: std::sync::Arc<std::sync::Mutex<CollectorView>>,
+    steady: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut seed: u64,
+) {
+    use rustbgpd_bmp::BmpControlEvent as Control;
+    let collector_addr = "192.0.2.9:1790".parse().unwrap();
+    let steady = || steady.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let size = [16, 64, 512, 4096][usize::try_from(model_rand(&mut seed, 4)).unwrap()];
+        let (sender, mut rows) = mpsc::channel(size);
+        let (reply, bootstrap) = oneshot::channel();
+        let connected = Control::CollectorConnected {
+            collector_id,
+            collector_addr,
+            sender,
+            bootstrap: reply,
+        };
+        if control.send(connected).await.is_err() {
+            return;
+        }
+        let Ok(bootstrap) = bootstrap.await else {
+            return;
+        };
+        let generation = bootstrap.generation;
+        {
+            let mut view = view.lock().unwrap();
+            let (connections, early_changes) = (view.connections + 1, view.early_changes);
+            *view = CollectorView {
+                connections,
+                early_changes,
+                ..CollectorView::default()
+            };
+        }
+        let done = Control::CollectorBootstrapComplete {
+            collector_id,
+            generation,
+        };
+        let _ = control.send(done).await;
+        let mut left = 200 + model_rand(&mut seed, 6_000);
+        while let Some(message) = rows.recv().await {
+            {
+                let mut view = view.lock().unwrap();
+                let pdu = decode_pdu(&message.slice(48..));
+                if pdu.announced.is_empty() && pdu.withdrawn.is_empty() {
+                    view.markers += 1;
+                }
+                for row in &pdu.withdrawn {
+                    view.table.remove(&row.prefix);
+                    view.early_changes += usize::from(view.markers == 0);
+                }
+                for row in &pdu.announced {
+                    let preference = pdu.attributes.iter().find_map(|attribute| match attribute {
+                        PathAttribute::LocalPref(value) => Some(*value),
+                        _ => None,
+                    });
+                    view.table.insert(row.prefix, preference.unwrap());
+                }
+            }
+            if model_rand(&mut seed, 8) == 0 {
+                tokio::task::yield_now().await;
+            }
+            left = left.saturating_sub(1);
+            if left == 0 && !steady() {
+                break;
+            }
+        }
+        drop(rows);
+        let gone = Control::CollectorDisconnected {
+            collector_id,
+            collector_addr,
+            generation,
+        };
+        let _ = control.send(gone).await;
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Random changes and withdrawals while two collectors connect, lose their
+/// connections and read at their own pace, also during each other's table. At
+/// the end both have the Loc-RIB.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one history: managers, collector, changes, comparison"
+)]
+async fn loc_rib_collector_table_equals_the_loc_rib_after_random_histories() {
+    use rustbgpd_bmp::{BmpManager, BmpMonitorFilter, BmpVersion};
+    let split = u32::try_from(crate::fast_hash::SHARD_SPLIT_AT).unwrap();
+    let (mut early, mut connections, mut overlaps) = (0, 0, 0);
+    for (seed, size) in [
+        (3, 300),
+        (14, 900),
+        (15, 2_500),
+        (92, 5_000),
+        (65, split - 200),
+    ] {
+        let mut random = seed;
+        let (tx, rx) = mpsc::channel(4);
+        let (query_tx, query_rx) = mpsc::channel(4);
+        let (bmp_tx, bmp_rx) = mpsc::channel(4096);
+        let (control_tx, control_rx) = mpsc::channel(4);
+        let (dump_tx, mut dump_rx) = mpsc::channel::<rustbgpd_bmp::BmpDumpRequest>(8);
+        let router_id = Ipv4Addr::new(192, 0, 2, 1);
+        let filter = BmpMonitorFilter {
+            loc_rib: true,
+            ..BmpMonitorFilter::default()
+        };
+        let bmp = BmpManager::new(
+            bmp_rx,
+            control_rx,
+            vec![("192.0.2.9:1790".parse().unwrap(), filter, BmpVersion::V3); 2],
+            BgpMetrics::new(),
+        )
+        .with_loc_rib(
+            rustbgpd_bmp::BmpLocRibConfig {
+                local_asn: 65001,
+                router_id,
+                open_pdu: crate::bmp_sync::loc_rib_open_pdu(65001, router_id),
+            },
+            dump_tx,
+        );
+        let manager = RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
+            .with_bmp_tx(bmp_tx)
+            .with_bmp_loc_rib_loss(bmp.loc_rib_loss_signal());
+        let rib = tokio::spawn(manager.run());
+        let bmp = tokio::spawn(bmp.run());
+        let bridge = tokio::spawn(async move {
+            let mut random = seed;
+            while let Some(request) = dump_rx.recv().await {
+                let (reply, chunk) = oneshot::channel();
+                let query = RibUpdate::QueryBmpLocRibDump {
+                    cursor: request.cursor,
+                    started_at: request.started_at,
+                    reply,
+                };
+                if query_tx.send(query).await.is_err() {
+                    break;
+                }
+                // Routes can change between the read and the delivery.
+                let chunk = chunk.await.unwrap();
+                for _ in 0..model_rand(&mut random, 30) {
+                    tokio::task::yield_now().await;
+                }
+                let _ = request.reply.send(chunk);
+            }
+        });
+
+        let peer = Ipv4Addr::new(10, 0, 0, 1);
+        tx.send(registering_peer_up(peer_v4(peer), 0))
+            .await
+            .unwrap();
+        let change = async |announced: Vec<(u32, u32)>, withdrawn: Vec<u32>| {
+            let update = RibUpdate::RoutesReceived {
+                peer: peer_v4(peer),
+                session_id: 0,
+                announced: announced
+                    .iter()
+                    .map(|&(i, lp)| make_route_with_lp(numbered_prefix(i), peer, lp))
+                    .collect(),
+                withdrawn: withdrawn
+                    .iter()
+                    .map(|&i| (Prefix::V4(numbered_prefix(i)), 0))
+                    .collect(),
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            };
+            tx.send(update).await.unwrap();
+        };
+        let mut expected: BTreeMap<Ipv4Prefix, u32> =
+            (0..size).map(|i| (numbered_prefix(i), 100)).collect();
+        change((0..size).map(|i| (i, 100)).collect(), vec![]).await;
+
+        let views: [std::sync::Arc<std::sync::Mutex<CollectorView>>; 2] = Default::default();
+        let steady = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let collectors = [0, 1].map(|id| {
+            tokio::spawn(model_collector(
+                id,
+                control_tx.clone(),
+                views[id].clone(),
+                steady.clone(),
+                seed + id as u64,
+            ))
+        });
+        for step in 0..600_u32 {
+            // A route changes once per UPDATE. Later steps also add routes, so
+            // the largest table splits while a dump reads it.
+            let space = u64::from(size + step);
+            let (mut announced, mut withdrawn) = (BTreeMap::new(), Vec::new());
+            for _ in 0..=model_rand(&mut random, 30) {
+                let i = u32::try_from(model_rand(&mut random, space)).unwrap();
+                let preference = 101 + step;
+                if announced.contains_key(&i) || withdrawn.contains(&i) {
+                    continue;
+                }
+                if model_rand(&mut random, 3) == 0 {
+                    withdrawn.push(i);
+                    expected.remove(&numbered_prefix(i));
+                } else {
+                    announced.insert(i, preference);
+                    expected.insert(numbered_prefix(i), preference);
+                }
+            }
+            change(announced.into_iter().collect(), withdrawn).await;
+            for _ in 0..model_rand(&mut random, 12) {
+                tokio::task::yield_now().await;
+            }
+            overlaps += usize::from(views.iter().all(|view| {
+                let view = view.lock().unwrap();
+                view.markers == 0 && !view.table.is_empty()
+            }));
+        }
+        steady.store(true, std::sync::atomic::Ordering::Relaxed);
+        let equal = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let equal = views.iter().all(|view| {
+                    let view = view.lock().unwrap();
+                    view.markers == crate::bmp_sync::LOC_RIB_FAMILIES.len()
+                        && view.table == expected
+                });
+                if equal {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        for view in &views {
+            let view = view.lock().unwrap();
+            early += view.early_changes;
+            connections += view.connections;
+            let wrong: Vec<_> = (view.table.iter())
+                .filter(|(prefix, value)| expected.get(prefix) != Some(value))
+                .take(5)
+                .collect();
+            assert!(
+                equal.is_ok(),
+                "seed {seed}: {} rows of {}, {} markers, wrong {wrong:?}",
+                view.table.len(),
+                expected.len(),
+                view.markers
+            );
+        }
+        for collector in &collectors {
+            collector.abort();
+        }
+        drop((tx, control_tx));
+        rib.await.unwrap();
+        bmp.abort();
+        bridge.abort();
+    }
+    // The histories must have had what they are for.
+    assert!(early > 100, "{early} withdrawals during a dump");
+    assert!(connections > 20, "{connections} connections");
+    assert!(
+        overlaps > 100,
+        "{overlaps} steps with two tables in progress"
+    );
 }

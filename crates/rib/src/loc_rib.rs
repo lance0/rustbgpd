@@ -1706,6 +1706,21 @@ impl LocRib {
         })
     }
 
+    /// The prefixes in part `part` of the best-route table, and the part that
+    /// comes after it. A full read costs one visit per route and keeps no
+    /// index. No route moves to another part while the table changes, so a
+    /// route that stays in the table during the read is never missed.
+    pub(crate) fn prefix_part(&self, part: usize) -> (Vec<Prefix>, Option<usize>) {
+        let parts = self.routes.shards();
+        let keys = parts.get(part).map_or_else(Vec::new, |rows| {
+            #[cfg(test)]
+            crate::manager::grouped_move_work::count("best route iter visits", rows.len());
+            rows.iter().map(|(prefix, _)| *prefix).collect()
+        });
+        // A table that splits later was one part, and this read had all of it.
+        (keys, (part + 1 < parts.len()).then_some(part + 1))
+    }
+
     /// Every prefix with a unicast best route, each exactly once (the
     /// table's own keys).
     #[cfg(test)]

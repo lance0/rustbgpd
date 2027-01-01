@@ -431,8 +431,8 @@ pub(super) const BMP_DUMP_CHUNK_SIZE: usize = 256;
 /// The `n` smallest keys strictly greater than `after`, ascending,
 /// selected in one pass over an unordered key iterator with a max-heap
 /// capped at `n` — the mutation-robust cursor step of the resumable
-/// BMP Loc-RIB dump. Returns fewer than `n` keys iff the walk past
-/// `after` is exhausted.
+/// BMP VPN dumps. Every call walks all keys, so ask for a large page.
+/// Returns fewer than `n` keys iff the walk past `after` is exhausted.
 /// The `n` smallest export destinations strictly after `after`, ascending,
 /// holding at most `n` at any time. A destination listed both as a
 /// registered session and as a managed peer (same address and scope) is kept
@@ -940,20 +940,19 @@ impl RibManager {
     /// full table is never materialized at once and every other RIB
     /// command interleaves between chunk requests.
     ///
-    /// Cursor semantics: unicast chunks select the `N` smallest prefixes
-    /// strictly greater than the cursor; VPN chunks consume a sorted key
+    /// Cursor semantics: unicast chunks consume the keys of one part of the
+    /// table at a time ([`LocRib::prefix_part`](crate::loc_rib::LocRib::prefix_part));
+    /// VPN chunks consume a sorted key
     /// page collected once per 16,384 keys over the unordered Loc-RIB map. That makes the cursor
     /// robust to mutations between chunks — a route that survives the
     /// dump is emitted exactly once, a removed route simply stops
     /// matching, and any route installed after `started_at` (behind
     /// *or ahead of* the cursor) reaches the collector only via the
-    /// live stream, which the BMP manager holds back until the dump's
-    /// End-of-RIB — so no post-generation-start update can precede the
-    /// `EoR` on the wire (LAN-885). A phase yielding fewer than `N`
-    /// keys is exhausted:
-    /// unicast hands over to VPN, VPN closes the dump with one
-    /// End-of-RIB per streamed family (dump→EoR→live ordering).
-    // Unicast re-scans its key set per chunk; VPN amortizes the scan over
+    /// live stream, which the BMP manager holds back while it forwards a
+    /// chunk, so no change can precede an older row of its route.
+    /// Unicast hands over to VPN, and VPN closes the dump with one
+    /// End-of-RIB per streamed family.
+    // Unicast reads each key once per dump. VPN amortizes its scan over
     // 64 chunks through the cursor page, so per-chunk allocation stays bounded.
     pub(super) fn handle_query_bmp_loc_rib_dump(
         &self,
@@ -974,17 +973,18 @@ impl RibManager {
             Option<rustbgpd_bmp::BmpPathStatus>,
         )> = Vec::with_capacity(BMP_DUMP_CHUNK_SIZE);
         let next = match cursor {
-            None | Some(Cursor::Unicast(_)) => {
-                let after = match cursor {
-                    Some(Cursor::Unicast(prefix)) => Some(prefix),
-                    _ => None,
+            None | Some(Cursor::Unicast { .. }) => {
+                let (mut keys, mut part) = match cursor {
+                    Some(Cursor::Unicast { keys, part }) => (keys, part),
+                    _ => (Vec::new(), Some(0)),
                 };
-                let keys = smallest_keys_after(
-                    self.loc_rib.iter().map(|r| r.prefix),
-                    after.as_ref(),
-                    BMP_DUMP_CHUNK_SIZE,
-                );
-                for key in &keys {
+                if keys.is_empty()
+                    && let Some(at) = part
+                {
+                    (keys, part) = self.loc_rib.prefix_part(at);
+                }
+                let rest = keys.len().saturating_sub(BMP_DUMP_CHUNK_SIZE);
+                for key in &keys.split_off(rest) {
                     // Stored wall-clock install time (RFC 9069 per-peer
                     // header timestamp) — identical to the live tap's
                     // emission timestamp for the same install, immune to
@@ -995,13 +995,10 @@ impl RibManager {
                     };
                     // LAN-885: the walk reads the live table, so a route
                     // admitted after the collector's generation began must
-                    // not become dump content — its held-back live delta
-                    // replays after End-of-RIB instead. Emitting it here
-                    // would leak a post-generation-start update across the
-                    // dump/live boundary. (Stored wall-clock install times:
-                    // a backward clock step mid-dump could readmit such a
-                    // route — accepted; a monotonic install sequence is the
-                    // upgrade path.)
+                    // not become dump content: its live delta brings it.
+                    // (Stored wall-clock install times: a backward clock
+                    // step mid-dump could readmit such a route — accepted,
+                    // because the row is then its current state.)
                     if installed_at > started_at {
                         continue;
                     }
@@ -1012,9 +1009,10 @@ impl RibManager {
                     };
                     messages.push((pdu, installed_at, status));
                 }
-                match keys.last() {
-                    Some(&last) if keys.len() == BMP_DUMP_CHUNK_SIZE => Some(Cursor::Unicast(last)),
-                    _ => Some(Cursor::Vpn(None)),
+                if keys.is_empty() && part.is_none() {
+                    Some(Cursor::Vpn(None))
+                } else {
+                    Some(Cursor::Unicast { keys, part })
                 }
             }
             Some(Cursor::Vpn(mut page)) => {

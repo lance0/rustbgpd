@@ -383,22 +383,25 @@ pub struct BmpVpnKeyPage<K> {
 
 /// Resume position within a resumable Loc-RIB table dump.
 ///
-/// Produced by the RIB manager (the last key it emitted per family
-/// phase) and round-tripped verbatim by the BMP dump forwarder on the
-/// next [`BmpDumpRequest`]. Because it names a *key*, not a table
-/// position, it stays valid across route insertions and removals
-/// between chunks: each chunk is "the smallest keys strictly greater
-/// than the cursor", so a surviving route is emitted exactly once and
+/// Produced by the RIB manager (the keys it has still to emit) and
+/// round-tripped verbatim by the BMP dump forwarder on the
+/// next [`BmpDumpRequest`]. Because it names *keys*, not table
+/// positions, it stays valid across route insertions and removals
+/// between chunks: a surviving route is emitted exactly once and
 /// mutations land on the live stream — routes installed after the
 /// request's `started_at` are excluded from dump content (LAN-885).
 /// The BMP manager holds a collector's live Loc-RIB messages back
-/// until the dump's End-of-RIB, so on the wire the deltas always
-/// follow the snapshot rows they supersede (dump → `EoR` → live; no
-/// dump-vs-live reordering).
+/// while it forwards one chunk, so on the wire a change always
+/// follows the dump row that it supersedes.
 #[derive(Debug, Clone)]
 pub enum BmpDumpCursor {
-    /// Resuming the unicast Loc-RIB walk after this prefix.
-    Unicast(rustbgpd_wire::Prefix),
+    /// Resuming the unicast Loc-RIB walk.
+    Unicast {
+        /// Keys read from the table and not yet emitted, in no order.
+        keys: Vec<rustbgpd_wire::Prefix>,
+        /// The part of the table whose keys come next; `None` after the last.
+        part: Option<usize>,
+    },
     /// Unicast walk done; resuming the VPN walk with this key page
     /// (`None` = VPN walk not yet started).
     Vpn(Option<BmpVpnKeyPage<rustbgpd_wire::VpnRouteKey>>),
@@ -418,12 +421,10 @@ pub struct BmpDumpRequest {
     /// Resume position; `None` starts a fresh dump.
     pub cursor: Option<BmpDumpCursor>,
     /// When this collector's connection generation began — the instant
-    /// the BMP manager started holding back live Loc-RIB deltas for
-    /// post-End-of-RIB replay. The dump walk emits only routes
-    /// installed at or before this instant; anything newer reaches the
-    /// collector exclusively via the held-back live replay, so no
-    /// post-generation-start update can precede the dump's End-of-RIB
-    /// on the wire (LAN-885).
+    /// the BMP manager started to accept live Loc-RIB deltas for it.
+    /// The dump walk emits only routes installed at or before this
+    /// instant; anything newer reaches the collector exclusively as a
+    /// live delta (LAN-885).
     pub started_at: SystemTime,
     /// Reply channel for this chunk.
     pub reply: oneshot::Sender<BmpDumpChunk>,

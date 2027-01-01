@@ -266,18 +266,6 @@ class ReceiptState:
     post_eor_churn: bool = False
     frames: int = 0
 
-    def boundary_detail(self, prefix: str, body: bytes) -> str:
-        """Failure context for a dump/live boundary breach: the offending
-        prefix, its per-peer-header BMP timestamp, and where in the dump
-        stream it landed (frame index, EoRs and dump rows seen so far)."""
-        seconds = int.from_bytes(body[34:38], "big")
-        microseconds = int.from_bytes(body[38:42], "big")
-        return (
-            f"prefix={prefix} bmp_timestamp={seconds}.{microseconds:06d}"
-            f" frame_index={self.frames} eors_seen={len(self.eors)}"
-            f" base_rows_seen={len(self.base_seen)}"
-        )
-
     def observe(self, frame: bytes) -> None:
         self.frames += 1
         msg_type = frame[5]
@@ -323,13 +311,8 @@ class ReceiptState:
                 kind, _ = prefix_class(prefix, self.total_prefixes)
                 if kind == "base":
                     raise ReceiptError(f"base-table withdrawal during dump: {prefix}")
-                if len(self.eors) != len(EXPECTED_EORS):
-                    raise ReceiptError(
-                        "churn withdrawal appeared before dump End-of-RIB: "
-                        + self.boundary_detail(prefix, body)
-                    )
                 self.churn_withdrawals += 1
-                self.post_eor_churn = True
+                self.post_eor_churn = self.eors == EXPECTED_EORS
             for prefix in announced:
                 kind, index = prefix_class(prefix, self.total_prefixes)
                 if kind == "base":
@@ -339,13 +322,8 @@ class ReceiptState:
                         raise ReceiptError(f"duplicate base-table announcement: {prefix}")
                     self.base_seen.add(index)
                 else:
-                    if len(self.eors) != len(EXPECTED_EORS):
-                        raise ReceiptError(
-                            "churn announcement appeared before dump End-of-RIB: "
-                            + self.boundary_detail(prefix, body)
-                        )
                     self.churn_announces += 1
-                    self.post_eor_churn = True
+                    self.post_eor_churn = self.eors == EXPECTED_EORS
             return
         if msg_type == 2:
             peer, _ = parse_peer_header(body)
@@ -686,22 +664,23 @@ def self_test() -> int:
         "base-before-eor",
         lambda: early_eor.observe(sample_rm(sample_update(eor=(1, 1)))),
     )
+    # Changes can come between the rows of the dump. Only later ones prove that
+    # the stream goes on after it.
     before_eor = primed_state()
-    expect_rejected(
-        "dump-before-live-order",
-        lambda: before_eor.observe(sample_rm(sample_update(announced="172.16.0.0/24"))),
-        contains=(
-            "prefix=172.16.0.0/24",
-            "bmp_timestamp=0.000000",
-            "frame_index=5",
-            "eors_seen=0",
-        ),
-    )
-    expect_rejected(
-        "churn-withdrawal-before-eor",
-        lambda: primed_state().observe(sample_rm(sample_update(withdrawn="172.16.0.0/24"))),
-        contains=("prefix=172.16.0.0/24", "bmp_timestamp=", "frame_index="),
-    )
+    for update in (
+        {"announced": "172.16.0.0/24"},
+        {"announced": "20.0.0.0/24"},
+        {"withdrawn": "172.16.0.0/24"},
+        {"announced": "20.0.1.0/24"},
+    ):
+        before_eor.observe(sample_rm(sample_update(**update)))
+    for family in EXPECTED_EORS:
+        before_eor.observe(sample_rm(sample_update(eor=family)))
+    assert before_eor.churn_announces == before_eor.churn_withdrawals == 1
+    assert not before_eor.complete()
+    before_eor.observe(sample_rm(sample_update(announced="172.16.0.0/24")))
+    assert before_eor.complete()
+    print("proof:changes-during-dump")
     oversized = bytes([3]) + struct.pack("!I", MAX_FRAME_BYTES + 1) + bytes([0])
     expect_rejected("frame-bound", lambda: validated_frame_length(oversized))
 
