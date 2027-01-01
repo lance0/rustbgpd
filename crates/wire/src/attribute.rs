@@ -3522,7 +3522,19 @@ pub fn encode_path_attributes(
     four_octet_as: bool,
     add_path_mp: bool,
 ) -> Result<(), EncodeError> {
-    encode_path_attributes_iter(attrs.iter(), buf, four_octet_as, add_path_mp)
+    encode_path_attributes_iter(
+        attrs.iter(),
+        buf,
+        four_octet_as,
+        add_path_mp,
+        AttributeUse::Advertise,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttributeUse {
+    Advertise,
+    Monitor,
 }
 
 pub(crate) fn encode_path_attributes_iter<'a>(
@@ -3530,6 +3542,7 @@ pub(crate) fn encode_path_attributes_iter<'a>(
     buf: &mut Vec<u8>,
     four_octet_as: bool,
     add_path_mp: bool,
+    usage: AttributeUse,
 ) -> Result<(), EncodeError> {
     let start = buf.len();
     let mut value_scratch = Vec::new();
@@ -3538,6 +3551,7 @@ pub(crate) fn encode_path_attributes_iter<'a>(
         buf,
         four_octet_as,
         add_path_mp,
+        usage,
         &mut value_scratch,
     ) {
         buf.truncate(start);
@@ -3555,6 +3569,7 @@ fn encode_path_attributes_with_scratch<'a>(
     buf: &mut Vec<u8>,
     four_octet_as: bool,
     add_path_mp: bool,
+    usage: AttributeUse,
     value_scratch: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
     // RFC 4271 §5: a type appears at most once per UPDATE. With the
@@ -3838,7 +3853,10 @@ fn encode_path_attributes_with_scratch<'a>(
                 // sent, so a received nonzero value is not propagated.
                 let received = raw.flags & 0xf0;
                 let optional_transitive = attr_flags::OPTIONAL | attr_flags::TRANSITIVE;
-                flags = if (received & optional_transitive) == optional_transitive {
+                // A monitor reports the stored attribute, not a propagation hop.
+                flags = if usage == AttributeUse::Advertise
+                    && (received & optional_transitive) == optional_transitive
+                {
                     received | attr_flags::PARTIAL
                 } else {
                     received
@@ -10492,6 +10510,7 @@ mod tests {
             &mut Vec::new(),
             true,
             false,
+            AttributeUse::Advertise,
             &mut scratch,
         )
         .unwrap();
@@ -10504,6 +10523,7 @@ mod tests {
             &mut Vec::new(),
             true,
             false,
+            AttributeUse::Advertise,
             &mut scratch,
         )
         .unwrap();
@@ -10518,6 +10538,7 @@ mod tests {
             &mut encoded,
             true,
             false,
+            AttributeUse::Advertise,
             &mut invocation_scratch,
         )
         .unwrap();

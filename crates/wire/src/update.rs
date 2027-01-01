@@ -573,6 +573,49 @@ impl UpdateMessage {
         add_path: bool,
         ipv4_unicast_mode: Ipv4UnicastMode,
     ) -> Result<Self, EncodeError> {
+        Self::build_with_usage(
+            announced,
+            withdrawn,
+            attributes,
+            four_octet_as,
+            add_path,
+            ipv4_unicast_mode,
+            crate::attribute::AttributeUse::Advertise,
+        )
+    }
+
+    /// Build a monitoring announcement without setting Partial on unknown
+    /// transitive attributes. Never use this to advertise routes to a peer.
+    /// IPv4 body NLRI go in `announced`; MP NLRI go in the attributes.
+    ///
+    /// # Errors
+    /// Returns the same encoding errors as [`Self::try_build`].
+    pub fn try_build_monitoring_announcement<'a>(
+        announced: &[Ipv4NlriEntry],
+        attributes: impl IntoIterator<Item = &'a PathAttribute>,
+        four_octet_as: bool,
+        add_path: bool,
+    ) -> Result<Self, EncodeError> {
+        Self::build_with_usage(
+            announced,
+            &[],
+            attributes,
+            four_octet_as,
+            add_path,
+            Ipv4UnicastMode::Body,
+            crate::attribute::AttributeUse::Monitor,
+        )
+    }
+
+    fn build_with_usage<'a>(
+        announced: &[Ipv4NlriEntry],
+        withdrawn: &[Ipv4NlriEntry],
+        attributes: impl IntoIterator<Item = &'a PathAttribute>,
+        four_octet_as: bool,
+        add_path: bool,
+        ipv4_unicast_mode: Ipv4UnicastMode,
+        usage: crate::attribute::AttributeUse,
+    ) -> Result<Self, EncodeError> {
         if matches!(ipv4_unicast_mode, Ipv4UnicastMode::MpReach)
             && (!announced.is_empty() || !withdrawn.is_empty())
         {
@@ -591,6 +634,7 @@ impl UpdateMessage {
             &mut attrs_buf,
             four_octet_as,
             add_path,
+            usage,
         )?;
         let mut nlri_buf = Vec::new();
         if matches!(ipv4_unicast_mode, Ipv4UnicastMode::Body) {

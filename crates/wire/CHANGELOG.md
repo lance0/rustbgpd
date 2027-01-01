@@ -5,6 +5,10 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## 0.31.0 - Unreleased
 
+- **Additive API:** `UpdateMessage::try_build_monitoring_announcement` preserves
+  the Partial bit on unknown transitive attributes for post-policy monitoring.
+  Use the existing builders for BGP advertisements.
+
 - **Additive API:** `encode_prefix_sid_l3_service` returns a complete SRv6
   Prefix-SID attribute and its VPN label together. Use `Srv6SidStructure::new`
   for a full SID or `Srv6SidStructure::with_transposition` to carry function
