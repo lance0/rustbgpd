@@ -4,13 +4,28 @@ use std::borrow::Cow;
 
 use super::{
     Config, DEFAULT_BMP_SYS_NAME, DEFAULT_DYNAMIC_NEIGHBOR_LIMIT, DEFAULT_ES_RECOVERY_DELAY_SECS,
-    Global, GrpcMaxTierConfig, GrpcUdsListenerConfig,
+    FibTableConfig, Global, GrpcMaxTierConfig, GrpcUdsListenerConfig,
 };
 
 /// Give `next` the running form if both mean the same.
 fn keep<T: Copy + PartialEq>(next: &mut Option<T>, running: Option<T>, default: T) {
     if next.unwrap_or(default) == running.unwrap_or(default) {
         *next = running;
+    }
+}
+
+/// A FIB table without `maximum_paths` installs one path, like `1`. The saved
+/// ownership of kernel routes must treat both the same, as a reload does.
+pub(crate) fn keep_fib_maximum_paths(next: &mut Option<u32>, running: Option<u32>) {
+    keep(next, running, 1);
+}
+
+/// [`keep_running_form`] for `[[fib_tables]]`.
+pub(crate) fn keep_fib_tables(next: &mut [FibTableConfig], running: &[FibTableConfig]) {
+    for next in next {
+        if let Some(prior) = running.iter().find(|t| t.table_id == next.table_id) {
+            keep_fib_maximum_paths(&mut next.maximum_paths, prior.maximum_paths);
+        }
     }
 }
 
@@ -95,11 +110,7 @@ pub(crate) fn keep_running_form<'a>(candidate: &'a Config, running: &Config) -> 
         result.to_mut().ethernet_segments = segments;
     }
     let mut tables = candidate.fib_tables.clone();
-    for next in &mut tables {
-        if let Some(prior) = (running.fib_tables.iter()).find(|t| t.table_id == next.table_id) {
-            keep(&mut next.maximum_paths, prior.maximum_paths, 1);
-        }
-    }
+    keep_fib_tables(&mut tables, &running.fib_tables);
     if tables != candidate.fib_tables {
         result.to_mut().fib_tables = tables;
     }

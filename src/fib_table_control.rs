@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::config::{Config, FibTableConfig};
+use crate::config::{Config, FibTableConfig, keep_fib_tables};
 use crate::fib_runtime::{FibRuntimeCommand, OwnedFibReplaceOutcome};
 use rustbgpd_api::health_probe::DaemonGate;
 use rustbgpd_api::peer_types::ConfigPersistCommitOutcome;
@@ -750,14 +750,17 @@ pub(crate) async fn read_current_tables(
 }
 
 fn accepted_fib_tables_mismatch(accepted: &Config, running: &[FibTableConfig]) -> Option<String> {
-    if accepted.fib_tables == running {
+    // A reload applies nothing when the file only writes out the default
+    // `maximum_paths`, or leaves it out again.
+    let mut accepted = accepted.fib_tables.clone();
+    keep_fib_tables(&mut accepted, running);
+    if accepted == running {
         return None;
     }
     // Compare parsed tables matched by name, so row order alone is not a
-    // difference. Explicit multipath fields remain significant because the
+    // difference. The path limits per class remain significant because the
     // planner and durable signatures treat them so.
     let accepted_by_name: BTreeMap<&str, &FibTableConfig> = accepted
-        .fib_tables
         .iter()
         .map(|table| (table.name.as_str(), table))
         .collect();
@@ -2197,6 +2200,15 @@ metric = 200
             None,
             "an accepted config matching the reconciler must not refuse"
         );
+        let mut default_written = running.fib_tables.clone();
+        default_written[1].maximum_paths = Some(1);
+        assert_eq!(
+            accepted_fib_tables_mismatch(&accepted, &default_written),
+            None,
+            "a default that only one side writes out must not refuse"
+        );
+        default_written[1].maximum_paths = Some(2);
+        assert!(accepted_fib_tables_mismatch(&accepted, &default_written).is_some());
         let mut without_override = running.fib_tables.clone();
         without_override[0].maximum_paths_ebgp = None;
         let message = accepted_fib_tables_mismatch(&accepted, &without_override).unwrap();
@@ -2209,7 +2221,7 @@ metric = 200
         reason = "one fixture exercises accepted-versus-running tables through persistence, peer-manager and FIB stubs"
     )]
     #[tokio::test]
-    async fn fib_table_mutation_accepts_reordered_accepted_tables() {
+    async fn fib_table_mutation_takes_another_spelling_of_accepted_fib_tables() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
         std::fs::write(
@@ -2228,6 +2240,7 @@ log_format = "json"
 name = "edge"
 table_id = 100
 metric = 200
+maximum_paths = 1
 
 [[fib_tables]]
 name = "core"
@@ -2255,6 +2268,7 @@ name = "core"
 table_id = 101
 metric = 200
 families = ["ipv4_unicast"]
+maximum_paths = 1
 
 [[fib_tables]]
 name = "edge"
@@ -2328,7 +2342,7 @@ metric = 200
         .await;
         assert!(
             matches!(outcome, OwnedRuntimeConfigOutcome::PublishedDurable(_)),
-            "reordered accepted and running tables must not refuse"
+            "another order and a default that one side writes out must not refuse"
         );
     }
 

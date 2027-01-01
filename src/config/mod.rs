@@ -8,7 +8,7 @@ pub mod profiles;
 mod resolution;
 pub(crate) use resolution::{ChunkedSetStore, transport_tcp_ao_keyring};
 mod restart_fields;
-pub(crate) use defaults::keep_running_form;
+pub(crate) use defaults::{keep_fib_maximum_paths, keep_fib_tables, keep_running_form};
 mod schema;
 pub(crate) mod source_provenance;
 mod srv6;

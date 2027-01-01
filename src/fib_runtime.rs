@@ -29,7 +29,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{DEFAULT_FIB_PROTOCOL, FibTableConfig};
+use crate::config::{DEFAULT_FIB_PROTOCOL, FibTableConfig, keep_fib_maximum_paths};
 use crate::confirm_journal::AtomicPublishError;
 use crate::fib::{
     FibDrop, FibDropSampling, FibIntent, FibIntentBuilder, FibKernelRoute, FibKernelSnapshot,
@@ -3108,7 +3108,8 @@ struct PersistedFibTableSignature {
     /// ECMP width. `#[serde(default)]` so a v1 file (which lacked the field)
     /// deserializes as `None`, matching a config with `maximum_paths` unset —
     /// preserving crash-restart owned-state across the v1→v2 upgrade. Changing
-    /// `maximum_paths` changes this signature and forces a clean re-projection.
+    /// `maximum_paths` changes this signature and forces a clean re-projection,
+    /// except between unset and its default `1`; see [`Self::same_table`].
     #[serde(default)]
     maximum_paths: Option<u32>,
     /// v3 per-class ECMP caps. These are part of the daemon-owned route-shape
@@ -3240,6 +3241,14 @@ impl PersistedFibTableSignature {
             table_id: self.table_id,
             metric: self.metric,
         }
+    }
+
+    /// Whether both describe the same table. A reload takes a default that is
+    /// written out as no change, so the record can still have the other form.
+    fn same_table(&self, saved: &Self) -> bool {
+        let mut current = self.clone();
+        keep_fib_maximum_paths(&mut current.maximum_paths, saved.maximum_paths);
+        current == *saved
     }
 }
 
@@ -3565,7 +3574,7 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
         );
     }
     // ADR-0079: per-table, set-wise signature comparison. A persisted
-    // table's routes survive iff an IDENTICAL signature still exists in
+    // table's routes survive iff the SAME signature still exists in
     // the startup config — matched by `(table_id, metric)`, the same
     // identity the routes themselves carry — so reordering
     // `[[fib_tables]]` stanzas or editing/removing one table no longer
@@ -3607,7 +3616,7 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
     for signature in generations() {
         let key = signature.key();
         match current_by_key.get(&key) {
-            Some(current) if current == signature || kept_on_purpose => {
+            Some(current) if current.same_table(signature) || kept_on_purpose => {
                 valid_tables.insert(key);
             }
             None if signature.metric != 0
@@ -3736,7 +3745,10 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
             }
             let current = current_by_key.get(&key);
             let other = generations()
-                .find(|signature| signature.key() == key && Some(*signature) != current)
+                .find(|signature| {
+                    signature.key() == key
+                        && current.is_none_or(|current| !current.same_table(signature))
+                })
                 .or_else(|| generations().find(|signature| signature.key() == key));
             if let Some(signature) = other {
                 owned
@@ -11263,6 +11275,63 @@ metric = 200
     }
 
     #[test]
+    fn writing_out_the_default_maximum_paths_keeps_owned_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let mut config = config();
+        config.owned_state_path = Some(path.clone());
+        let route = fib_route(v4(24), ip("192.0.2.1"));
+        let mut owned = FibOwnedState::default();
+        owned.routes.insert(route.key, route);
+        for (saved, current, kept) in [
+            (None, Some(1), true),
+            (Some(1), None, true),
+            (Some(1), Some(2), false),
+            (Some(2), None, false),
+        ] {
+            config.tables[0].maximum_paths = saved;
+            write_owned_state(&path, &config.tables, &owned).unwrap();
+            config.tables[0].maximum_paths = current;
+            let loaded = load_owned_state(&config);
+            assert_eq!(loaded == owned, kept, "{saved:?} then {current:?}");
+            assert_eq!(
+                loaded.routes.is_empty(),
+                !kept,
+                "{saved:?} then {current:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn writing_out_the_default_maximum_paths_keeps_a_v0_90_4_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let mut config = config();
+        config.owned_state_path = Some(path.clone());
+        config.tables[0].families = vec!["ipv4_unicast".to_string()];
+        for (saved, current, rows) in [
+            ("null", Some(1), 1),
+            ("1", None, 1),
+            ("1", Some(1), 1),
+            ("null", Some(2), 0),
+        ] {
+            let record = r#"{"version": 5, "tables": [{"name": "edge", "table_id": 1000,
+                "metric": 200, "families": ["ipv4_unicast"], "allowed_peer_groups": [],
+                "allowed_neighbors": [], "max_routes": null, "maximum_paths": SAVED,
+                "maximum_paths_ebgp": null, "maximum_paths_ibgp": null}], "routes": [
+                {"table_name": "edge", "table_id": 1000, "metric": 200,
+                "prefix_addr": "10.2.1.0", "prefix_len": 24, "next_hop": "192.0.2.2",
+                "next_hops": ["192.0.2.2"], "weights": [1], "next_hop_ifindexes": [0],
+                "peer": "127.0.0.2", "origin_type": "ebgp", "path_id": 0}]}"#
+                .replace("SAVED", saved);
+            write_private_fixture(&path, record.into_bytes()).unwrap();
+            config.tables[0].maximum_paths = current;
+            let loaded = load_owned_state(&config);
+            assert_eq!(loaded.routes.len(), rows, "{saved} then {current:?}");
+        }
+    }
+
+    #[test]
     fn changing_per_class_maximum_paths_invalidates_owned_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fib-owned.json");
@@ -14223,6 +14292,40 @@ metric = 200
             fib.applied
         );
         assert!(fib.kernel.routes.contains_key(&shared_route.key));
+    }
+
+    #[test]
+    fn a_written_default_of_maximum_paths_does_not_hide_the_other_set_of_tables() {
+        // A stop during a change left both sets. The start must keep the one it
+        // did not use, so that a restart with that file still knows the rows.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let withdrawn = table("a", 1000, 200, &["ipv4_unicast"]);
+        let used = table("b", 1001, 200, &["ipv4_unicast"]);
+        let mut other = used.clone();
+        other.maximum_paths = Some(2);
+        let rows = [
+            fib_route_in("a", 1000, 200, v4(24), ip("198.51.100.1")),
+            fib_route_in("b", 1001, 200, v4(24), ip("198.51.100.1")),
+        ];
+        let owned = FibOwnedState {
+            routes: rows.into_iter().map(|row| (row.key, row)).collect(),
+            transition_tables: vec![withdrawn, other.clone()],
+            ..Default::default()
+        };
+        write_owned_state(&path, std::slice::from_ref(&used), &owned).unwrap();
+
+        let mut written = used;
+        written.maximum_paths = Some(1);
+        let mut config = config_with(vec![written]);
+        config.owned_state_path = Some(path);
+        let loaded = load_owned_state(&config);
+        assert_eq!(loaded.routes.len(), 2);
+        assert!(
+            loaded.transition_tables.contains(&other),
+            "{:?}",
+            loaded.transition_tables
+        );
     }
 
     #[tokio::test]

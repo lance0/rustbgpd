@@ -7425,7 +7425,8 @@ daemon tries to rename the file to `fib-owned.json.stale`.
 
 After an offline edit, the table signature must also match unless the
 previous daemon [recorded a prepared stop](#prepared-restart). Changing
-only `protocol` preserves the signature. For other changes rustbgpd copies
+only `protocol` preserves the signature, and so does writing out
+`maximum_paths = 1` or leaving it out. For other changes rustbgpd copies
 the receipt to `fib-owned.json.stale` and gives up ownership only in the
 changed tables. An interrupted live edit can leave two sets of signatures.
 
