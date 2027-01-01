@@ -1,6 +1,9 @@
 ### Fixed
 
-- `rbgp rib vpn`, `rib labeled`, `rib rtc` and `rib bgpls` show the leading
-  `S` (GR stale) or `L` (LLGR stale) marker column on human listings when
-  any row is stale, matching `rbgp rib`; fresh tables are unchanged. JSON
-  rows already carried `stale` and `llgr_stale`.
+- VPN, labeled, RTC and BGP-LS tables mark stale rows like unicast without
+  changing fresh tables or JSON. Empty EVPN continuations say no further
+  matches. After a lost injection reply, check local paths, including non-best
+  and VPN FlowSpec.
+- `rbgp neighbor add` help clarifies that zero hold time or prefix limit
+  inherits group or default values, unlike TOML. `--send-hold-time 0` disables
+  the timer. Use `rbgp neighbor` for session status, `rbgp watch` for routes.

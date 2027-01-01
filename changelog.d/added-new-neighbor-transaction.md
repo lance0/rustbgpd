@@ -1,8 +1,7 @@
 ### Added
 
-- Add static neighbors with their new peer groups, policies and neighbor sets in
-  [one config transaction](../docs/reference/reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
-  Existing members must be unaffected, and each address must be free across
-  all links. Abort or expiry removes the additions together. To remove them
-  after confirmation, delete the neighbors first, then remove the unused
-  groups, policies and sets.
+- [Add static peers with new groups, policies and neighbor
+  sets](../docs/reference/reload-matrix.md#adding-static-neighbors-with-their-group-and-policy)
+  in one transaction. Leave existing members unchanged and use addresses free
+  on all links. Abort or expiry removes all additions; after confirmation
+  delete peers first.

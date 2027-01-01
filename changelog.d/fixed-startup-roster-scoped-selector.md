@@ -1,9 +1,9 @@
 ### Fixed
 
-- Peer-scoped gRPC reads and dry runs now return retryable `UNAVAILABLE`, not
-  `NOT_FOUND`, during the startup window before the configured-peer roster is
-  installed when a scoped selector would otherwise miss the published roster.
-  This includes `GetNeighborState` requests by interface alone and restores
-  the documented startup answer for
-  `GetNeighborPolicyChains`, scoped `GetPolicyStats`, `ExplainAdvertisedRoute`,
-  peer-scoped route listings, EVPN explain and `GetBfdSessions`.
+- Scoped gRPC reads and dry runs missing a peer during startup return
+  retryable `UNAVAILABLE`, not `NOT_FOUND`, including interface-only
+  `GetNeighborState`, `GetNeighborPolicyChains`, `GetPolicyStats`,
+  `ExplainAdvertisedRoute`, route lists, EVPN explain and `GetBfdSessions`.
+  `GetNeighborState` rejects `compare_interface` alone with
+  `INVALID_ARGUMENT`. Link-local selectors accept `:` aliases and `%`
+  alternative names.

@@ -1,14 +1,18 @@
 ### Fixed
 
-- When one RPKI cache transfer changes VRPs and ASPA records, routes are checked
-  against both in one step. A change also reaches a neighbor whose session was
-  busy; before, an invalid route could stay accepted until the next change.
-- RTR uses TCP keepalives and drops expired data before the first query.
-  A refused incremental update, No Data Available or a new session ID in
-  Serial Notify triggers a full retry, even across reconnects.
-- After a cache restart, only Unsupported Protocol Version forces v1 while
-  v2 data is held. The fallback log names the error. Transport Failure
-  (code 10) preserves data. Conflicting IDs and corrupt Prefix PDUs clear
-  it. A withdrawal in a v2 full table gets code 0 and a version above 2
-  after negotiation gets code 8. See
-  [RTR behavior](../docs/reference/aspa-conformance.md#changes-in-8210bis-32).
+- VRP and ASPA changes from one transfer apply together and reach busy
+  sessions. `retain_pre_policy` rechecks kept routes even with
+  `local_revalidation` off and Route Refresh available. Local replay works
+  even if enabled late on a single-family peer. Neither negotiated unicast
+  family may have gaps other than routes withheld by a received-prefix limit.
+  Those routes need reannouncement.
+- Serial updates count retained VRPs and ASPA providers, not repeats. RTR uses
+  TCP keepalives and expires data before querying without losing a scheduled
+  retry (default interval 10 minutes). A refused incremental update, No Data
+  Available or changed Serial Notify session ID forces a full retry across
+  reconnects.
+- With v2 data, only Unsupported Protocol Version forces v1. The fallback log
+  names the error. Code 10 preserves data. Conflicting session IDs and corrupt
+  Prefix PDUs (even over 65,535 octets) clear it. A v2 full-table withdrawal
+  gets code 0; versions above 2 after negotiation get 8. See [RTR
+  behavior](../docs/reference/aspa-conformance.md#changes-in-8210bis-32).

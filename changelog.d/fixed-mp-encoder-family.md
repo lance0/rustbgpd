@@ -1,9 +1,13 @@
 ### Fixed
 
-- `rustbgpd-wire` now rejects `MP_REACH_NLRI` and `MP_UNREACH_NLRI` payloads
-  that do not match the declared AFI before writing bytes: unicast prefixes
-  whose family differs from the MP AFI, an IPv4 next hop under an IPv6 AFI,
-  and a second link-local next hop for a family or primary next hop that does
-  not send one. `encode_path_attributes` and `UpdateMessage::try_build` return
-  `EncodeError::ValueOutOfRange`; before, they emitted frames this crate's
-  decoder rejected or silently dropped the second next hop.
+- Without classic IPv4 announcements, a bad `NEXT_HOP` such as `0.0.0.0` no
+  longer withdraws MP routes or resets withdrawal-only sessions ([RFC
+  4760](../docs/reference/rfc-notes.md#3--mp_reach_nlri-type-14)).
+- Reset notifications include the whole bad MP_REACH next-hop attribute or
+  PMSI Tunnel attribute. PMSI reports Attribute Length Error or Optional
+  Attribute Error, not Malformed Attribute List.
+- In `rustbgpd-wire`, `encode_path_attributes` and `UpdateMessage::try_build`
+  fail before writing with `EncodeError::ValueOutOfRange` for mismatched MP
+  unicast families, IPv4 hops under IPv6 AFI or unencodable second link-local
+  hops. Unknown MULTI_PROTOCOL families preserve and compare the reserved
+  octet in `Capability::Unknown`.

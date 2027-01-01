@@ -1,11 +1,25 @@
 ### Fixed
 
-- `rbgp doctor` writes its support bundle with mode `0600` and stores the
-  files inside it as `0600`. The bundle carries the effective config, peer
-  state and optional log lines; it used to follow the process umask, usually
-  `0644`, also when it fell back to the shared temporary directory. An
-  existing regular file named by `--output` is replaced by a fresh `0600`
-  file, leaving the old file readable to anyone who already had it open;
-  a failed write leaves the old file. A symlink is followed as before,
-  narrowing its target to `0600` when regular; a non-regular file such as
-  `/dev/null` keeps its mode.
+- `rbgp doctor` stores bundles and entries as `0600` even in shared temporary
+  directories. It replaces regular `--output` files on success only; open
+  handles retain old contents. It follows symlinks, narrowing regular targets
+  to `0600` but keeping device modes.
+- Bundle text hides PEM private keys (even tails starting mid-key),
+  `authorization`, `private key`, `private-key` and `private_key` fields, and
+  lines with `passphrase`, `api_key`, `apikey` or `key_hex`.
+- Doctor times outages from the first attempt, marks backward times unknown,
+  reports paging failures and preserves redacted errors' gRPC codes. It skips
+  pipes during config discovery and saves local evidence without repeated RPC
+  waits on an unresponsive Unix socket.
+- Doctor probes scoped IPv6 and uses the IPv6 port for `listen_port = 0`.
+  After a successful bind, check firewall and kernel limits. It flags
+  incomplete session history, names caches with record refusals since startup
+  and identifies affected Ethernet Segment interfaces.
+- `state_dir.writable` checks all existing parents, for foreign owners or
+  unsafe shared writes without sticky protection. Unknown daemon group gives a
+  warning for group writes. For `ownership_ambiguous`, doctor supplies
+  `--runtime-state-dir DIR` to `rustbgpd --release-core-isolation` or asks for
+  the instance directory.
+- `doctor --pre-upgrade` fails on malformed
+  `bgp_runtime_config_settlement_active` samples. After the confirmation
+  deadline check rollback progress rather than retrying.
