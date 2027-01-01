@@ -55,7 +55,7 @@ impl Rng {
 type Key = ((u16, u8), u32, Vec<u8>);
 
 /// What one announced route means to the neighbor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Row {
     /// In `MP_REACH_NLRI`, or the classic IPv4 fields.
     mp: bool,
@@ -66,7 +66,8 @@ struct Row {
     attrs: BTreeMap<u8, (u8, Vec<u8>)>,
 }
 
-type Table = BTreeMap<Key, Row>;
+/// Rows are immutable, so checkpoints share them.
+type Table = BTreeMap<Key, Arc<Row>>;
 
 // The second decoder: RFC 4271, 4760, 6793, 7911, 8277, 4364, 7432 and 8955.
 
@@ -271,7 +272,7 @@ impl Receiver {
     }
     fn announce(&mut self, key: Key, row: Row) {
         self.changed(&key);
-        self.table.insert(key, row);
+        self.table.insert(key, Arc::new(row));
     }
 }
 
@@ -1226,7 +1227,7 @@ fn admitted(
     shape: &Shape,
     snapshot: &dyn ExactExportSnapshot,
     inputs: Vec<Input>,
-) -> Vec<(Input, Option<Row>)> {
+) -> Vec<(Input, Option<Arc<Row>>)> {
     enum Any {
         Unicast(Box<Route>, Option<NextHopAction>),
         Vpn(Box<rustbgpd_rib::VpnRibRoute>),
@@ -1263,7 +1264,7 @@ fn admitted(
         .into_iter()
         .zip(answers)
         .map(|(input, answer)| {
-            let row = shape.expect(&input);
+            let row = shape.expect(&input).map(Arc::new);
             assert_eq!(
                 answer.is_ok(),
                 row.is_some(),
@@ -1388,9 +1389,12 @@ async fn private_history(seed: u64) -> (usize, usize) {
         };
         squeeze(&mut session);
         session.handle_outbound_route_update(update).await;
+        // The writer task controls how many turns this takes, so polling must
+        // not draw from the history RNG.
+        let mut poll = Rng(rng.next());
         for turn in 0.. {
             assert!(turn < 20_000, "the envelope never finishes");
-            if rng.one_in(3) {
+            if poll.one_in(3) {
                 while let Ok(frame) = frames.try_recv() {
                     sink.push(frame);
                 }
@@ -1537,7 +1541,7 @@ async fn grouped_history(seed: u64) {
             let skips_rules = rng.one_in(2);
             for (input, rule, row) in &rows {
                 if input.source != member.id && !(skips_rules && *rule != 0) {
-                    let old = member.table.insert(input.key.clone(), row.clone());
+                    let old = member.table.insert(input.key.clone(), Arc::clone(row));
                     // Withdrawn and announced again in one burst.
                     if old.is_some() && rng.one_in(4) {
                         withdraw(&mut update, input.index, &input.key);
@@ -1575,13 +1579,16 @@ async fn grouped_history(seed: u64) {
             b.session.handle_outbound_route_update(next.next().unwrap()),
             c.session.handle_outbound_route_update(next.next().unwrap()),
         );
+        // The writer tasks control how many turns this takes, so polling must
+        // not draw from the history RNG.
+        let mut poll = Rng(rng.next());
         for turn in 0.. {
             assert!(turn < 1_000_000, "an envelope never finishes");
             let mut busy = false;
             for member in &mut members {
                 if member.session.pending_outbound.is_some() {
                     busy = true;
-                    if !rng.one_in(3) {
+                    if !poll.one_in(3) {
                         member.session.advance_pending_outbound();
                     }
                 }
