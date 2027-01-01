@@ -4998,7 +4998,8 @@ message BatchListFlowSpecExportDispositionsResponse {
   string next_page_token = 2;
 }
 
-// FlowSpec match component (RFC 8955).
+// FlowSpec match component (RFC 8955). In a request, a field that the type
+// does not use must be empty or 0; anything else returns INVALID_ARGUMENT.
 message FlowSpecComponent {
   // Component type (1=destination, 2=source, 3=protocol, 4=port, etc.)
   uint32 type = 1;

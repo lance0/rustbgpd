@@ -672,6 +672,10 @@ def invalid_cases():
         pb.AddFlowSpecRequest(afi_safi=3, components=[dst, _c(1, "203.0.113.0/24")]), "INVALID_ARGUMENT")
     add("add-type99", "AddFlowSpec",
         pb.AddFlowSpecRequest(afi_safi=3, components=[_c(99, value="1")]), "INVALID_ARGUMENT")
+    add("add-unused-value", "AddFlowSpec",
+        pb.AddFlowSpecRequest(afi_safi=3, components=[_c(1, V4D, "==80")]), "INVALID_ARGUMENT")
+    add("add-unused-prefix", "AddFlowSpec",
+        pb.AddFlowSpecRequest(afi_safi=3, components=[_c(5, V4D, "==80")]), "INVALID_ARGUMENT")
     add("add-v4-len", "AddFlowSpec",
         pb.AddFlowSpecRequest(afi_safi=3, components=[_c(1, "203.0.113.0/33")]), "INVALID_ARGUMENT")
     add("add-v4-offset", "AddFlowSpec",
