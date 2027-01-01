@@ -1158,6 +1158,51 @@ locator = "site"
 }
 
 #[test]
+fn usid_terminal_services_match_classic_wire_bytes() {
+    use rustbgpd_wire::{decode_prefix_sid_services, encode_prefix_sid_l3_service};
+    let v6 = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+        "fdab::".parse().unwrap(),
+        64,
+    ));
+    for (addr, block, len) in [("fd00:1:2::", 32, 48), ("fd00:1:2:3::", 48, 64)] {
+        let layout = EDGE.replace(
+            "fd00:1:1::/48\"",
+            &format!("{addr}/{len}\"\nblock_len = {block}"),
+        );
+        let classic = Vrf::resolve(plan(&layout));
+        let terminal = Vrf::resolve(plan(
+            &layout.replace("[[srv6_locators]]", "[[srv6_locators]]\nusid = true"),
+        ));
+        for (index, network, code, function) in [
+            (0, prefix(), 20, 10_u32),
+            (0, v6, 20, 10),
+            (1, prefix(), 19, 11),
+            (1, v6, 18, 12),
+        ] {
+            let adv = terminal[index].announcement(network);
+            let original = classic[index].announcement(network);
+            let (bytes, label) =
+                encode_prefix_sid_l3_service(adv.sid, adv.behavior, adv.structure).unwrap();
+            assert_eq!(
+                (bytes, label),
+                encode_prefix_sid_l3_service(original.sid, original.behavior, original.structure)
+                    .unwrap()
+            );
+            let mut expected = [0_u8; 40];
+            expected[..11].copy_from_slice(&[0xc0, 40, 37, 5, 0, 34, 0, 1, 0, 30, 0]);
+            expected[11..27].copy_from_slice(&addr.parse::<Ipv6Addr>().unwrap().octets());
+            expected[29..].copy_from_slice(&[code, 0, 1, 0, 6, block, 16, 16, 0, 16, len]);
+            assert_eq!(bytes, expected);
+            assert_eq!(label.label, function << 4);
+            let service = decode_prefix_sid_services(&bytes[3..]).unwrap();
+            let restored =
+                rustbgpd_rib::restore_vpn_srv6_sid(&service[0].sids[0], Some(label.label)).unwrap();
+            assert_eq!(restored, adv.sid);
+        }
+    }
+}
+
+#[test]
 fn a_stopped_owner_never_reads_as_ready() {
     let (publish, status) = watch::channel(vec![VrfState {
         name: "red".into(),

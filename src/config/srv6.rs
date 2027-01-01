@@ -218,10 +218,7 @@ impl Config {
         !self.vrfs.is_empty() || self.srv6.is_some() || !self.srv6_locators.is_empty()
     }
 
-    /// Reject configured `SRv6` VPN-edge settings that the daemon does not
-    /// support yet. Only the slice-1 subset (Linux, classic locator, own-route
-    /// export) is accepted at startup; slice 2 to 5 settings stay refused with
-    /// a message naming the field.
+    /// Check Linux support and VPN edge requirements after resolving the locators.
     pub(crate) fn validate_srv6_supported(
         &self,
         resolved: &ResolvedSrv6,
@@ -448,16 +445,6 @@ pub(crate) fn validate_srv6_supported_on(
             reason: srv6_linux_only_reason(),
         });
     }
-    for locator in &resolved.locators {
-        if locator.usid {
-            return Err(ConfigError::InvalidSrv6 {
-                reason: format!(
-                    "srv6_locators[{}].usid: compressed uSID locators are not supported yet; set usid = false",
-                    locator.name
-                ),
-            });
-        }
-    }
     let mut rds: HashMap<RouteDistinguisher, &str> = HashMap::new();
     for (cfg, vrf) in config.vrfs.iter().zip(&resolved.vrfs) {
         let field = format!("vrfs[{}]", cfg.name);
@@ -628,14 +615,30 @@ fn resolve_srv6_locator(
             reason: format!("{field}.prefix: prefix length {len} exceeds 128"),
         });
     }
-    let block_len = cfg.block_len.unwrap_or(32);
-    if cfg.usid && !matches!(block_len, 32 | 48) {
-        return Err(ConfigError::InvalidSrv6 {
-            reason: format!(
-                "{field}.block_len: {block_len} is invalid for usid = true; NEXT-CSID requires block_len 32 or 48"
-            ),
-        });
-    }
+    let block_len = if cfg.usid {
+        if !matches!(len, 48 | 64) {
+            return Err(ConfigError::InvalidSrv6 {
+                reason: format!("{field}.prefix: usid = true requires a /48 or /64 locator"),
+            });
+        }
+        let block = len - 16;
+        if cfg.block_len.is_some_and(|value| value != block) {
+            return Err(ConfigError::InvalidSrv6 {
+                reason: format!(
+                    "{field}.block_len: usid = true requires block_len {block} for /{len} (16-bit node)"
+                ),
+            });
+        }
+        // A zero continuation terminates a NEXT-CSID sequence.
+        if addr.segments()[usize::from(block / 16)] == 0 {
+            return Err(ConfigError::InvalidSrv6 {
+                reason: format!("{field}.prefix: usid = true requires a nonzero node"),
+            });
+        }
+        block
+    } else {
+        cfg.block_len.unwrap_or(32)
+    };
     if block_len == 0 || block_len > len {
         return Err(ConfigError::InvalidSrv6 {
             reason: format!(

@@ -3,6 +3,8 @@
 - **Alpha, Linux only:** the [SRv6 VPN edge](../docs/how-to/srv6-vpn-edge.md)
   advertises connected and static VRF routes as VPNv4 and VPNv6. Enable
   import by Route Target to install SRv6 tunnels to remote services.
+  [uSID domains](../docs/how-to/srv6-vpn-edge.md#use-a-usid-domain) can use
+  ordinary Linux DT endpoints for the final service SID.
   `rbgp vrf` shows readiness and why routes are waiting or rejected.
   [Change VRFs and route targets](../docs/how-to/srv6-vpn-edge.md#change-a-running-vrf)
   with a reload or a confirmed transaction.

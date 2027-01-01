@@ -7476,8 +7476,8 @@ A configured VRF needs all of the following:
 | | `underlay_device` | Existing Linux interface for local SIDs and outgoing tunnels. |
 | | `encapsulation` | `"reduced"` (default) omits the SRH for a single SID. `"full"` always includes it. |
 | `[[srv6_locators]]` | `name`, `prefix` | Unique name and distinct IPv6 prefix, at most `/112`. |
-| | `block_len` | Block length in bits, from 1 through the prefix length (default 32). Remaining prefix bits form the node. |
-| | `usid` | Must be `false` (default). |
+| | `block_len` | Block length in bits, from 1 through the prefix length (default 32 for classic locators). Remaining prefix bits form the node. |
+| | `usid` | Default `false`. With `true`, use a `/48` with a 32-bit block or a `/64` with a 48-bit block. Omit `block_len` to infer it. The 16-bit node must be nonzero. The [terminal service](../how-to/srv6-vpn-edge.md#use-a-usid-domain) remains a plain DT endpoint. |
 | `[[vrfs]]` | `name`, `device` | Unique name and unique existing Linux VRF device. The daemon does not create it. |
 | | `table_id` | 1–65535 except 252–255. Unique across VRFs, FIB tables and EVPN IP-VRFs. |
 | | `rd`, `export_route_targets` | Unique Route Distinguisher and nonempty array of export Route Targets. |
