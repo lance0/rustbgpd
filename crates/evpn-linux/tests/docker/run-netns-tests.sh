@@ -139,6 +139,8 @@
 #       (SRv6 service SID, encapsulation and forwarding in two VRFs)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh vrf_routes
 #       (one VRF table on the existing listener: snapshot, events, link down)
+#   bash crates/evpn-linux/tests/docker/run-netns-tests.sh replaced_vrf
+#       (daemon releases receipted routes after VRF replacement)
 #
 # Exits 0 on green; surfaces the inner cargo exit code otherwise.
 
@@ -234,8 +236,9 @@ case "${1:-all}" in
     route_dump_skip_decision) TEST_BIN="netns_l3_install"; FILTER="route_dump_skip_decision" ;;
     srv6)               TEST_BIN="netns_srv6"; FILTER="srv6_vpn"; EXACT_FILTER=0 ;;
     vrf_routes)         TEST_BIN="netns_vrf_routes"; FILTER="" ;;
+    replaced_vrf)       FILTER="srv6_edge::tests::netns_replaced_vrf_releases_receipted_routes" ;;
     *)
-        echo "ERROR: unknown filter '$1' — pick one of: srv6, vrf_routes, spike, roundtrip, all, fdb_nhg, fdb_nhg_roundtrip, fdb_nhg_cve, fib_runtime, blackhole_discard, bfd_runtime, bfd_runtime_ipv4, bgp_unnumbered, link_carrier, ra_discovery, interface_only_neighbors, bond_lacp, auto_lacp_daemon, core_isolation, core_isolation_daemon, fast_external_failover, ac_gate, nexthop_raw, foreign_state_l2, foreign_state_l2_dst, foreign_state_nhid, foreign_state_l3, l3_route_event, dataplane_vlan_fdb, dataplane_port_churn, peer_sync_local_fdb, dataplane_remote_mac, vlan_local_mac_attribution, macip_vlan_attribution, port_permanent_mac_filter, local_hosts_startup, foreign_bridge_local_hosts, bridge_vlan_reload, local_hosts_overflow, local_hosts_ips_startup, svd_fdb_vni, flood_list, svd_flood_list, l3_multipath, l3_all_active_writer, first_install_exclusive, managed_bridge, managed_vxlan, managed_svd_vxlan, managed_vlan_upper, managed_ready, managed_ip_vrf_ready, l3_single_path_cycle, l3_foreign_route_cycle, l3_router_mac_fdb_drift, route_dump_skip_decision" >&2
+        echo "ERROR: unknown filter '$1' — pick one of: srv6, vrf_routes, replaced_vrf, spike, roundtrip, all, fdb_nhg, fdb_nhg_roundtrip, fdb_nhg_cve, fib_runtime, blackhole_discard, bfd_runtime, bfd_runtime_ipv4, bgp_unnumbered, link_carrier, ra_discovery, interface_only_neighbors, bond_lacp, auto_lacp_daemon, core_isolation, core_isolation_daemon, fast_external_failover, ac_gate, nexthop_raw, foreign_state_l2, foreign_state_l2_dst, foreign_state_nhid, foreign_state_l3, l3_route_event, dataplane_vlan_fdb, dataplane_port_churn, peer_sync_local_fdb, dataplane_remote_mac, vlan_local_mac_attribution, macip_vlan_attribution, port_permanent_mac_filter, local_hosts_startup, foreign_bridge_local_hosts, bridge_vlan_reload, local_hosts_overflow, local_hosts_ips_startup, svd_fdb_vni, flood_list, svd_flood_list, l3_multipath, l3_all_active_writer, first_install_exclusive, managed_bridge, managed_vxlan, managed_svd_vxlan, managed_vlan_upper, managed_ready, managed_ip_vrf_ready, l3_single_path_cycle, l3_foreign_route_cycle, l3_router_mac_fdb_drift, route_dump_skip_decision" >&2
         exit 2
         ;;
 esac
@@ -349,6 +352,8 @@ if [ -n "$RUSTBGPD_TEST_BIN" ]; then
     TEST_ARGS=(
         sh -c "cargo build -p rustbgpctl --bin rbgp && CARGO_BIN_EXE_rbgp=/work/target/debug/rbgp cargo test -p rustbgpd --test '${RUSTBGPD_TEST_BIN}' -- --test-threads=1 --nocapture"
     )
+elif [ "$SELECTOR" = replaced_vrf ]; then
+    TEST_ARGS=(cargo test --locked -p rustbgpd --bin rustbgpd -- --test-threads=1 --nocapture --exact "$FILTER")
 elif [ -n "$RUSTBGPD_TEST_FILTER" ]; then
     # Single-quote the filter inside the `sh -c` program so it reaches
     # `cargo test` verbatim even if it ever gains whitespace / shell

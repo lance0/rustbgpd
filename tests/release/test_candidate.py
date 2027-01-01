@@ -13,6 +13,8 @@ from unittest import mock
 import candidate
 
 SHA = "a" * 40
+CAPACITY = ("capacity cases: owner global\ncapacity passed: owner\ncapacity passed: global\n"
+            "PREFLIGHT streams=free\n")
 
 
 class CandidateTests(unittest.TestCase):
@@ -185,6 +187,26 @@ class CandidateTests(unittest.TestCase):
                     candidate.lab(self.root, lab, self.root, images)
                 self.assertEqual(set(images), expected)
 
+    def test_outer_netns_success_cannot_hide_a_skipped_inner_test(self):
+        for skipped in candidate.NETNS_TESTS:
+            def receipt(log, command, skipped=skipped, **kwargs):
+                selector = command[-1]
+                inner = candidate.NETNS_TESTS[selector]
+                result = "ignored" if selector == skipped else "ok"
+                return f"test {inner} ... {result}\ntest outer ... ok\ntest result: ok. 1 passed;\n"
+
+            with self.subTest(skipped=skipped), mock.patch.object(candidate, "image"), \
+                    mock.patch.object(candidate, "run", side_effect=receipt):
+                with self.assertRaisesRegex(ValueError, candidate.NETNS_TESTS[skipped]):
+                    candidate.lab(self.root, "srv6-netns", self.root, {})
+
+    def test_srv6_requires_final_summary_even_after_passing_probes(self):
+        for name in candidate.SRV6_LABS:
+            with self.subTest(name=name), mock.patch.object(candidate, "image"), \
+                    mock.patch.object(candidate, "run", return_value="PASS: preflight\nPASS: pings\n"):
+                with self.assertRaisesRegex(ValueError, name):
+                    candidate.lab(self.root, name, self.root, {})
+
     def test_partial_boundary_run_cannot_pass_on_successful_exit(self):
         with mock.patch.object(candidate, "run", return_value="partial.py case_one\n"), \
                 mock.patch.object(candidate, "image"):
@@ -203,6 +225,26 @@ class CandidateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incomplete write recovery"):
                     candidate.lab(self.root, "write-recovery", self.root, {})
 
+    def test_matrix_rows_require_each_declared_success_once(self):
+        for name, inventory, successes, summary in (
+            ("session-options", "session cases: ao bfd\n",
+             ["passed profile: ao\n", "passed profile: bfd\n"], "2 histories 15 steps 1s\n"),
+            ("host-and-network-trouble", "fault cases: 0:clock 1:clock\n",
+             ["end 0 clock 1s\n", "end 1 clock 2s\n"], "PASS 2\n"),
+            ("exchange-features", "exchange cases: 0:paths 1:paths\n",
+             ["PASS 0 paths initial\n", "PASS 1 paths initial\n"], "2 of 2 exchanges passed; failed seeds: []\n"),
+            ("library-crates", "feature cases: none codec\n",
+             [f"Testing: {case}\ntest result: ok. 1 passed;\n" for case in ("none", "codec")], ""),
+        ):
+            with self.subTest(name=name), mock.patch.object(candidate, "image"), \
+                    mock.patch.object(candidate, "run") as run:
+                run.return_value = inventory + "".join(successes) + summary
+                self.assertEqual(candidate.lab(self.root, name, self.root, {}), "completed")
+                for broken in (successes[:1], successes[:1] * 2, successes + successes[:1]):
+                    run.return_value = inventory + "".join(broken) + summary
+                    with self.assertRaisesRegex(ValueError, "incomplete"):
+                        candidate.lab(self.root, name, self.root, {})
+
     def test_flowspec_histories_without_capacity_probe_do_not_qualify(self):
         partial = "PREFLIGHT invalid=111 token=ok\nPASS histories=3 elapsed=30.0s\n"
         with mock.patch.object(candidate, "run", return_value=partial):
@@ -210,39 +252,32 @@ class CandidateTests(unittest.TestCase):
                 candidate.lab(self.root, "flowspec-histories", self.root, {})
 
     def test_flowspec_histories_without_invalid_probe_do_not_qualify(self):
-        partial = "PREFLIGHT limits=6 unchanged=3 streams=free\nPASS histories=3 elapsed=30.0s\n"
+        partial = CAPACITY + "PASS histories=3 elapsed=30.0s\n"
         with mock.patch.object(candidate, "run", return_value=partial):
             with self.assertRaisesRegex(ValueError, "FlowSpec input checks"):
                 candidate.lab(self.root, "flowspec-histories", self.root, {})
 
     def test_flowspec_histories_below_the_invalid_floor_does_not_qualify(self):
         for invalid in (0, 1, 110):
-            partial = (f"PREFLIGHT invalid={invalid} token=ok\n"
-                       "PREFLIGHT limits=6 unchanged=3 streams=free\n"
-                       "PASS histories=3 elapsed=30.0s\n")
+            partial = f"PREFLIGHT invalid={invalid} token=ok\n" + CAPACITY + "PASS histories=3 elapsed=30.0s\n"
             with mock.patch.object(candidate, "run", return_value=partial):
                 with self.assertRaisesRegex(ValueError, "FlowSpec input checks"):
                     candidate.lab(self.root, "flowspec-histories", self.root, {})
 
     def test_flowspec_histories_accepts_more_than_the_invalid_floor(self):
-        text = ("PREFLIGHT invalid=112 token=ok\n"
-                "PREFLIGHT limits=6 unchanged=3 streams=free\n"
-                "PASS histories=3 elapsed=30.0s\n")
+        text = "PREFLIGHT invalid=112 token=ok\n" + CAPACITY + "PASS histories=3 elapsed=30.0s\n"
         with mock.patch.object(candidate, "run", return_value=text):
             self.assertEqual(candidate.lab(self.root, "flowspec-histories", self.root, {}), "completed")
 
-    def test_flowspec_histories_with_wrong_capacity_counts_do_not_qualify(self):
-        partial = ("PREFLIGHT invalid=111 token=ok\n"
-                   "PREFLIGHT limits=5 unchanged=3 streams=free\n"
-                   "PASS histories=3 elapsed=30.0s\n")
+    def test_duplicate_capacity_success_cannot_replace_a_missing_case(self):
+        partial = ("PREFLIGHT invalid=111 token=ok\n" + CAPACITY.replace("passed: owner", "passed: global")
+                   + "PASS histories=3 elapsed=30.0s\n")
         with mock.patch.object(candidate, "run", return_value=partial):
             with self.assertRaisesRegex(ValueError, "FlowSpec capacity checks"):
                 candidate.lab(self.root, "flowspec-histories", self.root, {})
 
     def test_flowspec_histories_requires_the_three_short_histories(self):
-        partial = ("PREFLIGHT invalid=111 token=ok\n"
-                   "PREFLIGHT limits=6 unchanged=3 streams=free\n"
-                   "PASS histories=2 elapsed=30.0s\n")
+        partial = "PREFLIGHT invalid=111 token=ok\n" + CAPACITY + "PASS histories=2 elapsed=30.0s\n"
         with mock.patch.object(candidate, "run", return_value=partial):
             with self.assertRaisesRegex(ValueError, "flowspec-histories"):
                 candidate.lab(self.root, "flowspec-histories", self.root, {})
@@ -309,9 +344,7 @@ class CandidateTests(unittest.TestCase):
 
         def fake_run(log, command, **kwargs):
             seen.append([str(arg) for arg in command])
-            return ("PREFLIGHT invalid=111 token=ok\n"
-                    "PREFLIGHT limits=6 unchanged=3 streams=free\n"
-                    "PASS histories=3 elapsed=1.00s\n")
+            return "PREFLIGHT invalid=111 token=ok\n" + CAPACITY + "PASS histories=3 elapsed=1.00s\n"
 
         with mock.patch.object(candidate, "run", side_effect=fake_run), \
                 mock.patch.object(candidate, "image"):

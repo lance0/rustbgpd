@@ -323,6 +323,8 @@ async def main():
         parser.error('--count must be nonnegative')
     if (args.duration or 0) + MARGIN > 86400:  # the API's longest confirmation window
         parser.error(f'--duration must be at most {86400 - MARGIN}')
+    # The clock steps share a fault name but have distinct seeds.
+    print('fault cases:', *(f'{seed}:{name}' for seed, name in enumerate(CASES)))
     lab = Lab()
     await lab.start(args.cold, args.fallback)
     for seed in range(args.start, args.start + args.count):

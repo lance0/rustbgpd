@@ -1635,6 +1635,7 @@ def preflight_invalid(args):
                 diffs = {k: (base[k], after[k]) for k in base if base[k] != after[k]}
                 raise AssertionError(("invalid input changed state", name, diffs))
             checked.append(name)
+        assert checked == [case[0] for case in cases] and len(set(checked)) == len(checked)
         # Paging token refusals are read-only and change nothing.
         first = pb.ListFlowSpecRequest(afi_safi=0, page_size=1)
         page = raw_call("ListFlowSpecRoutes", lab.rib.ListFlowSpecRoutes, first)
@@ -1696,10 +1697,13 @@ def preflight_invalid(args):
             seen = check_limits(lab2.inj, events)
         finally:
             base_stream.cancel()
-        names = {row[0] for row in seen}
         expected = {"watch-streams", "leased-keys", "live-owners",
                     "owner-windows", "global-windows", "both-window-limits"}
-        assert names == expected, (names, seen)
+        assert sorted(row[0] for row in seen) == sorted(expected), seen
+        print("capacity cases:", *sorted(expected), "LEASE_KEY_LIMIT", "LEASE_OWNER_LIMIT",
+              "GLOBAL_WINDOW_LIMIT", flush=True)
+        for row in seen:
+            print("capacity passed:", row[0], flush=True)
         # Refused capacity calls must leave the lease table and keys alone.
         cap_base = capacity_snapshot(lab2.inj)
         def cap_refuse(name, fn, request, code, reason, limit):
@@ -1709,6 +1713,7 @@ def preflight_invalid(args):
                 name, info)
             assert capacity_snapshot(lab2.inj) == cap_base, (
                 "capacity refusal changed state", name)
+            print("capacity passed:", reason, flush=True)
         rule_probe = pb.AddFlowSpecRequest(
             afi_safi=3, components=[_c(1, "203.0.113.240/32"),
                                     _c(4, value="==20000")])
@@ -1757,7 +1762,7 @@ def preflight_invalid(args):
         finally:
             for stream in streams:
                 stream.cancel()
-        print(f"PREFLIGHT limits={len(seen)} unchanged=3 streams=free", flush=True)
+        print("PREFLIGHT streams=free", flush=True)
     finally:
         lab2.stop()
         log2.close()

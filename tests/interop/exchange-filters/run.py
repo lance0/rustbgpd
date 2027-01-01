@@ -85,11 +85,19 @@ async def exchange(root, seed, cache):
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', type=int, default=0)
-    parser.add_argument('--count', type=int)
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument('--count', type=int)
+    size.add_argument('--cycles', type=int, help='complete feature cycles, starting at seed zero')
     parser.add_argument('--keep-going', action='store_true', help='report every failing seed')
     parser.add_argument('--features', action='store_true', help='run the feature scenarios')
     args = parser.parse_args()
-    if args.count is None:
+    if args.cycles is not None:
+        if not args.features or args.seed:
+            parser.error('--cycles requires --features and seed zero')
+        from features import SCENARIOS
+        args.count = args.cycles * len(SCENARIOS)
+        print('exchange cases:', *(f'{seed}:{name}' for seed, name in enumerate(SCENARIOS * args.cycles)))
+    elif args.count is None:
         args.count = 33 if args.features else 10
     if args.count <= 0:
         parser.error('--count must be positive')

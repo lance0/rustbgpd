@@ -831,6 +831,34 @@ fn confirm_then_sigkill_retains_new_config_and_leaves_no_journal() {
     daemon.assert_still_running();
 }
 
+#[test]
+fn drain_all_and_undrain_all_change_both_neighbors() {
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    let peers = ["203.0.113.10", "203.0.113.11"];
+    let neighbors = peers.map(|address| {
+        format!("[[neighbors]]\naddress = \"{address}\"\nremote_asn = 65010\nadmin_down = true\n")
+    });
+    let config = base_toml(lab.journal_path.parent().unwrap(), &neighbors.concat());
+    std::fs::write(&lab.config_path, config).unwrap();
+    let _daemon = lab.spawn("drain.stderr.log");
+    let check = |drained: bool| {
+        for peer in peers {
+            let state = rbgp_json(&lab.grpc_addr, &["--json", "neighbor", peer]);
+            assert_eq!(
+                state["graceful_shutdown_advertise_intent"], drained,
+                "{peer}: {state}"
+            );
+        }
+    };
+    check(false);
+    for (flag, drained) in [("--yes", true), ("--clear", false)] {
+        let output = rbgp(&lab.grpc_addr, &["gshut", "--all", flag]);
+        assert!(output.status.success(), "{output:?}");
+        check(drained);
+    }
+}
+
 /// A crash during the confirm window, and a confirm followed by a crash, both
 /// start every neighbor from configuration. Runtime enable/disable toggles and
 /// graceful-shutdown drains do not survive, including the drain that

@@ -1533,6 +1533,7 @@ fn netns_replaced_vrf_releases_receipted_routes() {
         "{text}{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    print!("{text}");
 }
 
 // Answer the import feed of an empty VPN table.

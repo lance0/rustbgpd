@@ -87,6 +87,7 @@ def run(request):
                 print(exc.stderr, exc.stdout[-1800:])
             l.diagnostics()
             raise
+    print('passed profile:', kind, flush=True)
     return recoveries
 
 
@@ -101,6 +102,7 @@ def main():
     args = parser.parse_args()
     if not __debug__ or args.histories < 1:
         parser.error('enable assertions and request at least one history')
+    print('session cases:', *PEERS, flush=True)
     start = time.monotonic()
     requests = [(k, s, args.replay or history(k, s)) for s in range(args.seed, args.seed + args.histories)
                 for k in (PEERS if args.all else args.profiles)]

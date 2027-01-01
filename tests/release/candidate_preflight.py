@@ -9,11 +9,13 @@ from pathlib import Path
 import re
 import shutil
 from shutil import which
+import socket
 import subprocess
 import tempfile
 import tomllib
 
 ROOT = Path.cwd()
+SRV6_RUNTIME = os.getenv("RB_IMAGE") or "frr-run:trixie-10.7.1"
 UV_ROW_PACKAGES = {
     "write-recovery": ("grpcio-tools==1.86.1", "googleapis-common-protos==1.76.0"),
     "documented-limits": ("grpcio-tools==1.86.1", "googleapis-common-protos==1.76.0"),
@@ -126,10 +128,46 @@ def docker_problems(selected, images):
         rc, detail = _run(["docker", "image", "inspect", "--format", "{{.Id}}", *sorted(images)])
         if rc:
             yield "image inspection failed: " + "; ".join(line for line in detail.splitlines() if not line.startswith("sha256:"))
+        elif SRV6_RUNTIME in images:
+            tools = ["ip", "tcpdump"]
+            if "srv6-usid-frr" in selected:
+                tools.append("tshark")
+            rc, detail = _run(["docker", "run", "--rm", "--pull", "never", "--network", "none",
+                               "--entrypoint", "sh", SRV6_RUNTIME, "-ec",
+                               'for tool do command -v "$tool" || { echo "missing $tool"; exit 1; }; done',
+                               "sh", *tools], seconds=15)
+            if rc:
+                yield f"SRv6 runtime {SRV6_RUNTIME}: {detail}"
+
+
+def port_problems(selected):
+    # These labs use a PID-specific loopback IP. Probe the same range to
+    # catch wildcard listeners, not unrelated services on 127.0.0.1.
+    host = str(ipaddress.IPv4Address(0x7f800000 + os.getpid()))
+    for row in sorted(selected & {"everything-on", "observer-histories", "rtr-md5"}):
+        if row == "rtr-md5":
+            bgp = os.getenv("BGP_PORT") or "11179"
+            endpoints = [("0.0.0.0", os.getenv("RTR_PORT") or "13323"),
+                         ("127.0.0.1", os.getenv("METRICS_PORT") or "19179"),
+                         ("0.0.0.0", bgp), ("::", bgp)]
+        else:
+            endpoints = [(host, port) for port in (1179, 9179, 11019, 3323, 3324)]
+            if row == "observer-histories":
+                endpoints.append((host, 11020))
+        for address, port in endpoints:
+            family = socket.AF_INET6 if address == "::" else socket.AF_INET
+            try:
+                with socket.socket(family, socket.SOCK_STREAM) as probe:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    if family == socket.AF_INET6:
+                        probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    probe.bind((address, int(port)))
+            except (OSError, ValueError, OverflowError) as exc:
+                yield f"{row} needs TCP {port} on {address}: {exc}"
 
 
 def problems(selected, images):
-    issues = []
+    issues = list(port_problems(selected))
     tools = {"git"}
     if "build" in selected:
         tools.update(("cargo", "rustc", "cc", "protoc", "jq"))
@@ -161,6 +199,13 @@ def problems(selected, images):
         for module in ("grpc", "grpc_tools", "google.rpc"):
             if not module_available(module):
                 issues.append(f"missing Python module: {module}")
+    srv6 = {row for row in selected if row.startswith("srv6-")}
+    if srv6:
+        if srv6 - {"srv6-netns"}:
+            tools.update(("ping", "timeout", "od", "tr", "realpath"))
+        for knob in ("/proc/sys/net/vrf/strict_mode", "/proc/sys/net/ipv6/conf/all/seg6_enabled"):
+            if not Path(knob).exists():
+                issues.append(f"SRv6 requires kernel support: missing {knob}")
     if "monitoring" in selected and not module_available("yaml"):
         issues.append("missing Python module: yaml")
     if selected & UV_ROWS:
