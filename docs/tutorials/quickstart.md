@@ -67,8 +67,9 @@ completions, and version-matched monitoring payloads under `share/`, plus the
 gRPC schema (`share/proto/`), route-server and route-reflector starter files
 (`share/examples/`), and the snapshot adapters for `rbgp diff advertised`
 (`share/ribsnap/`). The Grafana dashboards and Prometheus rules live in
-`share/monitoring/`; verify the alert pack without changing its relative
-`rule_files` reference:
+`share/monitoring/`; verify the alert pack with Prometheus's `promtool`
+(not included in the tarball) without changing its relative `rule_files`
+reference:
 
 ```bash
 (cd share/monitoring && promtool test rules rustbgpd-alerts_test.yml)
