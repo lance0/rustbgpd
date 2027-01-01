@@ -644,13 +644,35 @@ impl PeerManager {
         (committed, materialization)
     }
 
+    /// An interface neighbor may learn an address between plan and stage.
+    /// Recover just the additions, without diffing or cloning whole records.
+    pub(super) fn new_neighbor_addresses_still_free(&self, candidate: &Config) -> bool {
+        use crate::config::neighbor_key;
+        let current = &self.current_config;
+        let keys: HashSet<_> = current.neighbors.iter().map(neighbor_key).collect();
+        let added = candidate
+            .neighbors
+            .iter()
+            .filter(|peer| !keys.contains(&neighbor_key(peer)))
+            .map(|peer| peer.address.as_str());
+        let groups = candidate
+            .peer_groups
+            .keys()
+            .filter(|name| !current.peer_groups.contains_key(*name));
+        self.new_neighbor_addresses_free(added, groups)
+    }
+
     /// A member can outlive its accepting range. Conversely an address inside
     /// a range can gain a member between planning and staging. Exclude both,
     /// including idle members with retained routes, before taking ownership.
-    fn new_neighbor_addresses_free(&self, diff: &crate::config::ConfigDiff) -> bool {
-        let mut addresses = HashSet::with_capacity(diff.neighbors.added.len());
-        for peer in &diff.neighbors.added {
-            let Ok(address) = peer.address.parse() else {
+    fn new_neighbor_addresses_free<'a>(
+        &self,
+        added: impl Iterator<Item = &'a str>,
+        groups: impl Iterator<Item = &'a String>,
+    ) -> bool {
+        let mut addresses = HashSet::with_capacity(added.size_hint().0);
+        for ip in added {
+            let Ok(address) = ip.parse() else {
                 return false;
             };
             if !addresses.insert(address) || self.match_dynamic_range(address).is_some() {
@@ -666,7 +688,7 @@ impl PeerManager {
         }) {
             return false;
         }
-        let groups: HashSet<_> = diff.peer_groups.added.iter().collect();
+        let groups: HashSet<_> = groups.collect();
         !self.peers.iter().any(|(key, peer)| {
             addresses.contains(&key.address)
                 || (peer.is_dynamic
@@ -810,7 +832,14 @@ impl PeerManager {
                 )
         } else {
             classification.new_neighbor_catalog(operational_diff, candidate)
-                && self.new_neighbor_addresses_free(operational_diff)
+                && self.new_neighbor_addresses_free(
+                    operational_diff
+                        .neighbors
+                        .added
+                        .iter()
+                        .map(|peer| peer.address.as_str()),
+                    operational_diff.peer_groups.added.iter(),
+                )
         };
         if private_catalog {
             classification.unsupported_sections.clear();

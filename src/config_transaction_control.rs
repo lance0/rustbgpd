@@ -4091,16 +4091,22 @@ async fn commit_static_neighbors_locked(
     let permit = reserve_persist_permit(config_tx, progress).await?;
     progress.begin_mutation();
     let staged = stage_candidate_config(permit, candidate_toml, progress).await?;
-    let rollback =
-        stage_preloaded_config_snapshot(peer_mgr_internal_tx, Box::new(candidate.clone()), scope)
-            .await?;
-    let neighbor_diff = diff_neighbors(&rollback.previous().neighbors, &candidate.neighbors);
     let operation = if scope == TransactionConfigScope::FullRestore {
         TRANSACTION_NEIGHBOR_DELETE_SECTION
     } else {
         TRANSACTION_NEIGHBOR_ADD_SECTION
     };
-    if !crate::config::neighbor_catalog_sections(committed_sections, operation)
+    let catalog = crate::config::neighbor_catalog_sections(committed_sections, operation);
+    let scope = if catalog && scope == TransactionConfigScope::Full {
+        TransactionConfigScope::NewNeighborCatalog
+    } else {
+        scope
+    };
+    let rollback =
+        stage_preloaded_config_snapshot(peer_mgr_internal_tx, Box::new(candidate.clone()), scope)
+            .await?;
+    let neighbor_diff = diff_neighbors(&rollback.previous().neighbors, &candidate.neighbors);
+    if !catalog
         && committed_sections.iter().any(|s| {
             s != TRANSACTION_NEIGHBOR_ADD_SECTION
                 && s != TRANSACTION_NEIGHBOR_DELETE_SECTION

@@ -2068,9 +2068,9 @@ async fn fake_typed_transaction_manager_actor(
                 }
                 let mut current = current.lock().await;
                 let staged = match scope {
-                    TransactionConfigScope::Full | TransactionConfigScope::FullRestore => {
-                        *candidate
-                    }
+                    TransactionConfigScope::Full
+                    | TransactionConfigScope::NewNeighborCatalog
+                    | TransactionConfigScope::FullRestore => *candidate,
                     TransactionConfigScope::FibTablesOnly => {
                         let mut staged = current.clone();
                         staged.fib_tables.clone_from(&candidate.fib_tables);
@@ -4760,9 +4760,9 @@ families = ["ipv4_unicast"]
                 } => {
                     let mut current = current.lock().await;
                     let staged = match scope {
-                        TransactionConfigScope::Full | TransactionConfigScope::FullRestore => {
-                            *candidate
-                        }
+                        TransactionConfigScope::Full
+                        | TransactionConfigScope::NewNeighborCatalog
+                        | TransactionConfigScope::FullRestore => *candidate,
                         TransactionConfigScope::FibTablesOnly => {
                             let mut staged = current.clone();
                             staged.fib_tables.clone_from(&candidate.fib_tables);

@@ -1,4 +1,4 @@
-reviewed: b3398b866b1e80e6
+reviewed: d4f4703ee47fe69f
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_deletion b830dc5f36f8aab5
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::with_trial_deletion 7e5e0ba8a58f2947
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_graceful_shutdown 164e99217c600e67
@@ -46,7 +46,7 @@ src/peer_manager/policy.rs ChangedImport::still_owns d37342e880b4d156
 src/peer_manager/policy.rs PeerManager::adopt_policies_of_held_task_exit b4c34631b1e4f4f0
 src/peer_manager/mod.rs PeerManager::rolling_back_import_of 475875d45e210019
 src/peer_manager/mod.rs PeerManager::restore_transaction_config 0f1d9cd6350a6932
-src/peer_manager/mod.rs PeerManager::stage_transaction_config d09261aa9a7b622b
+src/peer_manager/mod.rs PeerManager::stage_transaction_config 0114a3e982b4dc29
 src/peer_manager/unnumbered.rs PeerManager::held_latches ccf05066388ebf9a
 src/peer_manager/unnumbered.rs PeerManager::rebind_reconfigured_port 260d3ff45eea452e
 src/peer_manager/unnumbered.rs PeerManager::release_held_trial_limit 3a0dbb135634f70a
