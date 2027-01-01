@@ -2292,6 +2292,45 @@ fn bird_port_179_is_silent_with_or_without_a_local_address() {
 }
 
 #[test]
+fn repeated_source_addresses_must_agree() {
+    for (format, source) in [
+        (
+            SourceFormat::Bird,
+            "router id 192.0.2.10; protocol bgp p {
+                local 192.0.2.10 as 64500; source address 192.0.2.10;
+                neighbor 192.0.2.1 as 64501; ipv4; }",
+        ),
+        (
+            SourceFormat::Frr,
+            "router bgp 64500
+ bgp router-id 192.0.2.10
+ neighbor 192.0.2.1 remote-as 64501
+ neighbor 192.0.2.1 update-source 192.0.2.10
+ neighbor 192.0.2.1 update-source 192.0.2.10",
+        ),
+    ] {
+        let imported = import_source(format, "repeated.conf", source).unwrap();
+        assert_eq!(
+            imported.report.exit_code, 0,
+            "{:?}",
+            imported.report.skipped
+        );
+        let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+        assert_eq!(
+            doc["neighbors"][0]["local_address"].as_str(),
+            Some("192.0.2.10")
+        );
+        for other in ["192.0.2.11", "0.0.0.0"] {
+            let (before, after) = source.rsplit_once("192.0.2.10").unwrap();
+            let source = format!("{before}{other}{after}");
+            let imported = import_source(format, "conflict.conf", &source).unwrap();
+            assert_eq!(imported.report.exit_code, 2);
+            assert!(!imported.config_toml.contains("local_address"));
+        }
+    }
+}
+
+#[test]
 fn bird_source_constants_inherit_and_explicit_overrides_win() {
     let source = "router id 192.0.2.1; define SRC = 2001:db8::1;
         template bgp base { local SRC as 64500; ipv6; }

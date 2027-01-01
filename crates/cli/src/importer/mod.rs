@@ -222,8 +222,8 @@ pub enum LocalAddress {
 impl LocalAddress {
     fn set(&mut self, literal: Option<&str>) -> bool {
         // Match the daemon's local_address restrictions, not next-hop rules.
-        if *self == Self::Inherit
-            && let Some(ip) = literal.and_then(|s| s.parse::<IpAddr>().ok())
+        if let Some(ip) = literal.and_then(|s| s.parse::<IpAddr>().ok())
+            && (*self == Self::Inherit || *self == Self::Bind(ip))
             && !ip.is_unspecified()
             && !ip.is_multicast()
             && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
