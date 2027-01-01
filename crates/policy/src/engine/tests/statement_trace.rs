@@ -2460,3 +2460,43 @@ fn inapplicable_next_hop_omitted_for_evpn_rtc_and_bgpls_in_explain() {
         }
     }
 }
+
+/// Cancelling a staged Route Target or Route Origin with a different wire
+/// encoding of the same logical community (2-octet vs 4-octet AS) renders one
+/// cancellation line, not a cancellation plus a duplicate operation.
+#[test]
+fn explain_cross_encoding_ext_community_cancellation_renders_once() {
+    let ctx = plain_ctx(v4_prefix([10, 0, 0, 0], 24));
+    let cases = [
+        (
+            "policy p1 { term a { add ext-community RT:65001:1; accept } }
+             policy p2 { term b { remove ext-community 0x02020000fde90001; accept } }
+",
+            "extended_community - RT:65001:1 (cancels an earlier addition)",
+        ),
+        (
+            "policy p1 { term a { remove ext-community RT:65001:1; accept } }
+             policy p2 { term b { add ext-community 0x02020000fde90001; accept } }
+",
+            "extended_community + RT:65001:1 (cancels an earlier removal)",
+        ),
+        (
+            "policy p1 { term a { add ext-community RO:65001:1; accept } }
+             policy p2 { term b { remove ext-community 0x02030000fde90001; accept } }
+",
+            "extended_community - RO:65001:1 (cancels an earlier addition)",
+        ),
+    ];
+    for (src, expected) in cases {
+        let file = crate::rpol::RpolFile::parse(src).expect("clean rpol");
+        let mut store = crate::sets::SetStore::new();
+        let c1 = file.compile_policy("p1", &[], &mut store).unwrap();
+        let c2 = file.compile_policy("p2", &[], &mut store).unwrap();
+        let chain = PolicyChain::from_named(vec![
+            NamedPolicy::from_rpol("p1".to_string(), std::sync::Arc::new(c1)),
+            NamedPolicy::from_rpol("p2".to_string(), std::sync::Arc::new(c2)),
+        ]);
+        let trace = explain_chain_statements(Some(&chain), &ctx);
+        assert_eq!(trace.steps[1].modifications, vec![expected.to_string()]);
+    }
+}

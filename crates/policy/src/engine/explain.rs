@@ -1506,7 +1506,7 @@ fn render_member_delta(
         (&before.communities_add, &before.communities_remove),
         (&after.communities_add, &after.communities_remove),
     );
-    let extended = presence_delta(
+    let extended = presence_delta_by(
         (
             &before.extended_communities_add,
             &before.extended_communities_remove,
@@ -1515,6 +1515,7 @@ fn render_member_delta(
             &after.extended_communities_add,
             &after.extended_communities_remove,
         ),
+        super::ext_community_identity,
     );
     let large = presence_delta(
         (
@@ -1602,15 +1603,53 @@ fn present<T: Eq + std::hash::Hash>(set: &std::collections::HashSet<T>, value: &
     set.contains(value)
 }
 
-/// Each distinct value of `values` passing `keep`, in first-seen order: one
-/// hash probe per entry.
-fn distinct<T: Copy + Eq + std::hash::Hash>(values: &[T], keep: impl Fn(&T) -> bool) -> Vec<T> {
+/// Each distinct value of `values` (by `key`) passing `keep`, in first-seen
+/// order: one hash probe per entry.
+fn distinct_by<T: Copy, K: Eq + std::hash::Hash>(
+    values: &[T],
+    key: impl Fn(T) -> K,
+    keep: impl Fn(&K) -> bool,
+) -> Vec<T> {
     let mut seen = std::collections::HashSet::new();
     values
         .iter()
         .copied()
-        .filter(|value| keep(value) && seen.insert(*value))
+        .filter(|value| {
+            let id = key(*value);
+            keep(&id) && seen.insert(id)
+        })
         .collect()
+}
+
+/// The presence delta of one kind's staged `(adds, removes)`, keyed by
+/// logical identity, linear in the entries.
+pub(super) fn presence_delta_by<T: Copy, K: Eq + std::hash::Hash>(
+    before: (&[T], &[T]),
+    after: (&[T], &[T]),
+    key: impl Fn(T) -> K,
+) -> PresenceDelta<T> {
+    let set = |values: &[T]| -> std::collections::HashSet<K> {
+        delta_steps(values.len());
+        values.iter().copied().map(&key).collect()
+    };
+    let (before_adds, before_removes) = (set(before.0), set(before.1));
+    let (after_adds, after_removes) = (set(after.0), set(after.1));
+    let cancelled_adds = distinct_by(before.0, &key, |id| !present(&after_adds, id));
+    let cancelled_removes = distinct_by(before.1, &key, |id| !present(&after_removes, id));
+    let added = distinct_by(after.0, &key, |id| {
+        // Not already added, and not the cancellation of an earlier removal.
+        !present(&before_adds, id) && (!present(&before_removes, id) || present(&after_removes, id))
+    });
+    let removed = distinct_by(after.1, &key, |id| {
+        // Not already removed, and not the cancellation of an earlier addition.
+        !present(&before_removes, id) && (!present(&before_adds, id) || present(&after_adds, id))
+    });
+    PresenceDelta {
+        cancelled_adds,
+        cancelled_removes,
+        added,
+        removed,
+    }
 }
 
 /// The presence delta of one kind's staged `(adds, removes)`, linear in the
@@ -1619,30 +1658,7 @@ pub(super) fn presence_delta<T: Copy + Eq + std::hash::Hash>(
     before: (&[T], &[T]),
     after: (&[T], &[T]),
 ) -> PresenceDelta<T> {
-    let set = |values: &[T]| -> std::collections::HashSet<T> {
-        delta_steps(values.len());
-        values.iter().copied().collect()
-    };
-    let (before_adds, before_removes) = (set(before.0), set(before.1));
-    let (after_adds, after_removes) = (set(after.0), set(after.1));
-    let cancelled_adds = distinct(before.0, |value| !present(&after_adds, value));
-    let cancelled_removes = distinct(before.1, |value| !present(&after_removes, value));
-    let added = distinct(after.0, |value| {
-        // Not already added, and not the cancellation of an earlier removal.
-        !present(&before_adds, value)
-            && (!present(&before_removes, value) || present(&after_removes, value))
-    });
-    let removed = distinct(after.1, |value| {
-        // Not already removed, and not the cancellation of an earlier addition.
-        !present(&before_removes, value)
-            && (!present(&before_adds, value) || present(&after_adds, value))
-    });
-    PresenceDelta {
-        cancelled_adds,
-        cancelled_removes,
-        added,
-        removed,
-    }
+    presence_delta_by(before, after, |value| value)
 }
 
 /// Render a compiled term's action in `.rpol` surface syntax, e.g.
