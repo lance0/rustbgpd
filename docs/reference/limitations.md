@@ -271,10 +271,17 @@ full gate ladder.
   `[[dynamic_neighbors]]` range run IPv4 and IPv6 global single-hop
   non-strict sessions configured on the range; strict and multihop range
   BFD are not supported. Multihop sessions apply no
-  receive TTL bound and cannot target an IPv6 link-local neighbor. Echo, demand
-  mode and authentication remain follow-up work. BGP
-  sessions to non-adjacent peers require no separate enablement and can be
-  distance-bounded with `ttl_security_hops`.
+  receive TTL bound and cannot target an IPv6 link-local neighbor. Echo is not
+  implemented: Echo RX is advertised as zero and no Echo packets are sent.
+  Demand mode is not implemented: rustbgpd never sets the D bit and ignores a
+  peer's D bit, so a peer's Demand mode alone does not stop periodic Control
+  packets while Up as RFC 5880 §6.8.6 requires. Authentication is not
+  supported. BGP sessions to non-adjacent peers require no separate enablement
+  and can be distance-bounded with `ttl_security_hops`.
+- Provision multihop BFD for the configured packet rates in both directions
+  (RFC 5883 §2). Local send failures do not slow transmission. Leaving `Up`
+  raises the transmit interval floor to one second only for faster profiles;
+  this is not general congestion control (RFC 5880 §7).
 - BGP unnumbered supports static IPv6 link-local neighbors, including IPv4
   unicast over RFC 8950, and Linux interface-only neighbors discovered through
   Router Advertisements or inbound BGP connections. See

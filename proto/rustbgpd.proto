@@ -4326,7 +4326,7 @@ message BfdSessionEvent {
   // Local diagnostic for this transition (RFC 5880 section 4.1), as a stable
   // snake_case name (see BfdSession.diagnostic).
   string diagnostic = 6;
-  // Stable operator-facing reason/summary string for this event.
+  // Empty. Use diagnostic for the local cause and BgpEvent.summary for display.
   string reason = 7;
   // Interface of a scoped (IPv6 link-local) neighbor; empty for a numbered
   // one, as on BfdSession.
