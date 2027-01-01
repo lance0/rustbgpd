@@ -38,6 +38,7 @@ mod evpn_segment;
 mod evpn_svi;
 mod fib;
 mod fib_common;
+mod fib_lookup_rules;
 mod fib_runtime;
 mod fib_table_control;
 mod forwarding_state;
@@ -7103,6 +7104,19 @@ async fn run<T>(
     // The gate and watchdog are process singletons shared by every watched
     // runtime-config owner and the readiness/admission surfaces.
     let daemon_gate = DaemonGate::new();
+    if !config.fib_tables.is_empty()
+        && let Some(reason) = fib_runtime::startup_error(fib_cmd_tx.is_some(), &metrics)
+    {
+        error!(%reason, "no route in [[fib_tables]] can be installed");
+        daemon_gate.set_fib_tables_error(Some(reason.clone()));
+        if let Some(accepted) = accepted_rx.clone() {
+            tokio::spawn(fib_runtime::watch_tables_error(
+                daemon_gate.clone(),
+                reason,
+                accepted,
+            ));
+        }
+    }
     daemon_gate.arm_initial_roster();
     if let Some(store) = gr_restart_marker_store.clone() {
         daemon_gate.set_restart_marker_check(spawn_restart_marker_checks(store));

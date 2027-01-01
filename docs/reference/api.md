@@ -2805,7 +2805,7 @@ route changes through `EventService.WatchEvents`.
 | `ListOrrStatus` | Scoped RR-only: RFC 9107 ORR vantages with outbound peer registrations, their resolution and bound peers (link-local peers scoped as `fe80::1%eth0`) |
 | `ListBlackholeDiscards` | RFC 7999 BLACKHOLE kernel-discard install status when `[global] honor_blackhole = true` and `[global] install_blackhole_discard = true` |
 | `ListFibRoutes` | ADR-0061 general unicast Linux FIB route status for configured `[[fib_tables]]` |
-| `ListFibTables` | List the committed `[[fib_tables]]` and whether the FIB reconciler was started with an open command channel; `UNAVAILABLE` if that channel has closed. Served without querying the reconciler, so `runtime_available = true` is not a responsiveness guarantee (`sensitive_read`) |
+| `ListFibTables` | List the committed `[[fib_tables]]` and whether the FIB reconciler was started with an open command channel; `UNAVAILABLE` if that channel has closed. Served without querying the reconciler, so `runtime_available = true` is not a responsiveness guarantee. `lookups` says for each table whether an `ip rule` looks it up (`sensitive_read`) |
 | `SetFibTable` | Create-or-replace a `[[fib_tables]]` entry by name (upsert; full definition, not a patch) at runtime; `metric` must be 1 through 4294967295 (0, which is also what an omitted field sends, returns `INVALID_ARGUMENT`); optional `policy` names a decision-only `.rpol` policy (omission clears it); optional `protocol` defaults to 186 on every set, accepts 5 through 255 except 197, and replaces owned rows at the same key; hot-applies through the reconciler and persists. Requires the reconciler running (≥1 table at startup) else `FAILED_PRECONDITION` (`mutating`). Validation failures return `INVALID_ARGUMENT`; persistence back-pressure or unavailability returns `UNAVAILABLE`; an internal fault that leaves nothing changed returns `INTERNAL`. A change that can be neither confirmed nor undone ends without a gRPC status (the daemon fences and exits 70) |
 | `DeleteFibTable` | Remove a `[[fib_tables]]` entry by name at runtime; `NOT_FOUND` if absent (`mutating`). An empty name returns `INVALID_ARGUMENT`; persistence back-pressure or unavailability returns `UNAVAILABLE`; an internal fault that leaves nothing changed returns `INTERNAL`. A change that can be neither confirmed nor undone ends without a gRPC status (the daemon fences and exits 70) |
 | `ListRouteEvents` | Recent unicast route add / withdraw / best-change / export-policy-filtered event history from the bounded in-memory RIB ring |
@@ -6520,6 +6520,9 @@ or a runtime-config settlement arms its recovery fence, `GetHealth` returns
 `DAEMON_SHUTTING_DOWN` or `RUNTIME_CONFIG_RECOVERY_FENCE`. That state lasts
 until the process exits, so a retry does not help. `CheckLiveness` never
 consults the gate.
+`fib_tables_error` says why no route in `[[fib_tables]]` can be installed, if
+the daemon found a reason at startup. It does not change `healthy`. Like
+`[[fib_tables]]`, this field is alpha.
 `daemon_version` gives the daemon package version; an older daemon can
 leave it empty. `active_peers` counts managed peers whose session reports
 `Established`, including dynamically admitted peers.

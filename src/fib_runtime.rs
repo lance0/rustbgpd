@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use rustbgpd_api::health_probe::DaemonGate;
 use rustbgpd_evpn_linux::worker_progress::{WorkerProgress, WorkerProgressState};
 #[cfg(test)]
 use rustbgpd_rib::FibInstallCandidate;
@@ -29,7 +30,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{DEFAULT_FIB_PROTOCOL, FibTableConfig, keep_fib_maximum_paths};
+use crate::config::{
+    AcceptedConfigSnapshot, DEFAULT_FIB_PROTOCOL, FibTableConfig, keep_fib_maximum_paths,
+};
 use crate::confirm_journal::AtomicPublishError;
 use crate::fib::{
     FibDrop, FibDropSampling, FibIntent, FibIntentBuilder, FibKernelRoute, FibKernelSnapshot,
@@ -354,6 +357,59 @@ fn load_recovery(
     owned
 }
 
+/// Why no route can be written, found at startup. Linux checks the capability
+/// only when a route is written, so without this check a daemon that has no
+/// routes yet looks fine.
+#[must_use]
+pub fn startup_error(started: bool, metrics: &BgpMetrics) -> Option<String> {
+    if !started {
+        return Some("the kernel route socket could not be opened; see the daemon log".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    if std::fs::read_to_string("/proc/self/status").is_ok_and(|status| lacks_net_admin(&status)) {
+        metrics.record_fib_kernel_failure("setup");
+        return Some(
+            "the daemon has no CAP_NET_ADMIN, so Linux refuses every route in [[fib_tables]]. \
+             In a container, add the capability NET_ADMIN. With systemd, install the drop-in \
+             /usr/share/doc/rustbgpd/examples/rustbgpd-dataplane.conf in \
+             /etc/systemd/system/rustbgpd.service.d/, run systemctl daemon-reload and restart \
+             rustbgpd"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Show the startup error in health only while tables are configured: they can
+/// be removed and added back without a restart.
+pub async fn watch_tables_error(
+    gate: DaemonGate,
+    reason: String,
+    mut accepted: watch::Receiver<Arc<AcceptedConfigSnapshot>>,
+) {
+    loop {
+        let configured = !(accepted.borrow_and_update().config_ref())
+            .fib_tables
+            .is_empty();
+        gate.set_fib_tables_error(configured.then(|| reason.clone()));
+        if accepted.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// `status` is the text of `/proc/self/status`. An unexpected format is no
+/// finding.
+#[cfg(target_os = "linux")]
+fn lacks_net_admin(status: &str) -> bool {
+    const CAP_NET_ADMIN: u32 = 12;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
+        .is_some_and(|caps| caps & (1 << CAP_NET_ADMIN) == 0)
+}
+
 /// Spawn the Linux-backed general FIB reconciler. Returns `None`
 /// when no `[[fib_tables]]` are configured and no unfinished runtime
 /// transition receipt needs recovery, or when the platform has no
@@ -434,7 +490,7 @@ where
                 load_recovery(&config, forwarding_state.as_deref());
             }
             metrics.record_fib_kernel_failure("setup");
-            warn!(error = %e, "general FIB install requested, but netlink setup failed");
+            error!(error = %e, "general FIB install requested, but netlink setup failed");
             None
         }
     }
@@ -1655,6 +1711,7 @@ where
             &tables_by_key,
         );
     let mut plan = compute_fib_diff(&intent, owned, &kernel);
+    warn_drifted(&plan.drops, &kernel);
     drop(kernel);
     if !missing.is_empty() {
         // These withdrawals have no positive evidence yet. They still
@@ -1749,6 +1806,7 @@ where
                 for key in missing {
                     crate::fib::plan_withdrawal(&mut withdrawals, &later, &owned.routes[&key]);
                 }
+                warn_drifted(&withdrawals.drops, &later);
                 drop(later);
                 for drop in &withdrawals.drops {
                     metrics.record_fib_route_rejected(drop_reason(drop));
@@ -2100,6 +2158,39 @@ impl HeldRetry {
             Self::Keys(keys) => keys.contains(&key),
         }
     }
+}
+
+/// Ownership ends with this pass, so each change is reported once.
+fn warn_drifted(drops: &[FibDrop], kernel: &FibKernelSnapshot) {
+    let hops = |target: &FibRouteTarget| {
+        let hops: Vec<_> = target
+            .next_hops
+            .iter()
+            .map(|hop| hop.addr.to_string())
+            .collect();
+        hops.join(", ")
+    };
+    let mut drifted = drops.iter().filter_map(|drop| match drop {
+        FibDrop::OwnedRouteDrifted { route } => Some(route),
+        _ => None,
+    });
+    let Some(route) = drifted.next() else {
+        return;
+    };
+    let now = kernel.routes.get(&route.key);
+    warn!(
+        table = %route.table_name,
+        table_id = route.key.table_id,
+        metric = route.key.metric,
+        prefix = %route.key.prefix,
+        our_next_hop = %hops(&route.target),
+        our_protocol = route.protocol,
+        kernel_next_hop = %now.map(|row| hops(&row.target)).unwrap_or_default(),
+        kernel_protocol = now.map(|row| row.protocol),
+        routes = 1 + drifted.count(),
+        "another program changed a BGP route in Linux; leaving its route alone. \
+         To get ours back, delete the changed route"
+    );
 }
 
 /// A small update or a pass that a route event started can run several times a
@@ -18341,6 +18432,72 @@ metric = 200
 
         assert_eq!(unresolved, held);
         assert_eq!(fib.applied.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_capability_is_found_without_a_route() {
+        let status = |caps: &str| format!("Name:\tx\nCapPrm:\t0000000000001000\nCapEff:\t{caps}\n");
+        assert!(lacks_net_admin(&status("0000000000000400")));
+        assert!(!lacks_net_admin(&status("0000000000001400")));
+        assert!(!lacks_net_admin("Name:\tx\n"));
+    }
+
+    /// Without a table there is nothing that cannot be installed.
+    #[tokio::test]
+    async fn the_startup_error_is_shown_only_while_tables_are_configured() {
+        let accepted = |tables: &str| {
+            let global = "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+                          [global.telemetry]\nprometheus_addr = \"127.0.0.1:9179\"\n\
+                          log_format = \"json\"\n";
+            AcceptedConfigSnapshot::from_config_for_test(
+                toml::from_str(&format!("{global}{tables}")).unwrap(),
+            )
+        };
+        let table = "[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n";
+        let gate = DaemonGate::new();
+        let (config, seen) = watch::channel(accepted(table));
+        let task = tokio::spawn(watch_tables_error(gate.clone(), "why".to_string(), seen));
+        for (tables, expected) in [(table, Some("why")), ("", None), (table, Some("why"))] {
+            config.send_replace(accepted(tables));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while gate.fib_tables_error().as_deref() != expected {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        drop(config);
+        task.await.unwrap();
+    }
+
+    /// The row another program changed is named once, with both next hops.
+    #[tokio::test]
+    async fn a_changed_row_warns_once_with_both_next_hops() {
+        let (log, _guard) = crate::test_support::capture_json_log();
+        let mut owned = one_owned_route();
+        let key = *owned.routes.keys().next().unwrap();
+        let ours = owned.routes[&key].target.primary();
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            key,
+            FibKernelRoute {
+                target: FibRouteTarget::single(ip("192.0.2.99")),
+                protocol: 186,
+            },
+        );
+        for _ in 0..2 {
+            reconcile_for_test(vec![route(key.prefix, ours)], &mut fib, &mut owned).await;
+        }
+        let warned: Vec<_> = crate::test_support::json_log_rows(&log)
+            .into_iter()
+            .filter(|row| row["level"] == "WARN")
+            .collect();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        let fields = &warned[0]["fields"];
+        assert_eq!(fields["our_next_hop"], ours.to_string());
+        assert_eq!(fields["kernel_next_hop"], "192.0.2.99");
+        assert_eq!(fields["routes"], 1);
     }
 
     /// One cause fails a whole plan: one line for each action, while the

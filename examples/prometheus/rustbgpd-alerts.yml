@@ -603,6 +603,39 @@ groups:
             planning warning for the failing stage and compare rbgp rib fib
             with the configured kernel tables.
 
+      - alert: BgpFibKernelFailures
+        # The setup failure is counted once at start, so it has no increase.
+        # Every other failed route is tried again at least every 30 seconds.
+        # `for` is longer than the window, so one failure that the next try
+        # repaired does not fire.
+        expr: >-
+          sum by (instance, job) (increase(bgp_fib_kernel_failures_total[5m])) > 0
+          or sum by (instance, job) (bgp_fib_kernel_failures_total{action="setup"}) > 0
+        for: 6m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Linux refuses BGP routes on {{ $labels.instance }}"
+          description: >-
+            Traffic may use other routes or be dropped, while BGP sessions
+            stay up. Run rbgp doctor and rbgp rib fib --state failed.
+
+      - alert: BgpFibRoutesRejected
+        # Each pass counts a rejected route again, at least every 30 seconds.
+        # `for` is longer than the window, as above. Routes that an allow-list
+        # leaves out are not a fault.
+        expr: >-
+          sum by (instance, job, reason) (increase(bgp_fib_routes_rejected_total{reason=~"foreign_route_exists|owned_route_drifted|route_limit_exceeded|next_hop_family_unsupported|link_local_next_hop_scope_missing"}[5m])) > 0
+        for: 6m
+        labels:
+          severity: warning
+        annotations:
+          summary: "BGP routes missing from Linux on {{ $labels.instance }} ({{ $labels.reason }})"
+          description: >-
+            owned_route_drifted or foreign_route_exists means another program
+            has a route for the same prefix. route_limit_exceeded means the
+            table is at max_routes. Run rbgp rib fib --state rejected.
+
       - alert: RpkiVrpTableEmpty
         # Series only exist once an RTR cache has delivered data, so
         # this cannot fire on deployments without RPKI configured. An

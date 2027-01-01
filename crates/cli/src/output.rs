@@ -959,6 +959,9 @@ pub struct JsonHealth {
     /// The running daemon's version; `null` from a daemon that does not
     /// report one.
     pub daemon_version: Option<String>,
+    /// Why no route in `[[fib_tables]]` can be installed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fib_tables_error: Option<String>,
 }
 
 #[derive(Serialize)]

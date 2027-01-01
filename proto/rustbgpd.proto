@@ -3821,6 +3821,23 @@ message DeleteFibTableRequest {
 
 message ListFibTablesRequest {}
 
+// Whether a Linux routing policy rule (`ip rule`) looks up a table.
+enum FibLookupRule {
+  // The daemon could not read the rules, or is older than this field.
+  FIB_LOOKUP_RULE_UNSPECIFIED = 0;
+  // A rule looks up the table, or the table belongs to a VRF device. It may
+  // select only part of the traffic.
+  FIB_LOOKUP_RULE_PRESENT = 1;
+  // No rule looks up the table: traffic does not use its routes.
+  FIB_LOOKUP_RULE_NONE = 2;
+}
+
+message FibTableLookup {
+  uint32 table_id = 1;
+  FibLookupRule ipv4 = 2;
+  FibLookupRule ipv6 = 3;
+}
+
 message ListFibTablesResponse {
   // For Set/Delete: the full accepted runtime table set after the operation.
   // For List: the current configured set.
@@ -3835,6 +3852,8 @@ message ListFibTablesResponse {
   // setup failure). List returns UNAVAILABLE instead when the reconciler's
   // command channel has closed.
   bool runtime_available = 2;
+  // One entry per table in `tables`, read from the kernel for this response.
+  repeated FibTableLookup lookups = 3;
 }
 
 message ListRouteEventsRequest {
@@ -6408,6 +6427,11 @@ message HealthResponse {
   // Daemon package version (e.g. "0.50.0"). Empty when answered by a
   // daemon predating the field.
   string daemon_version = 5;
+  // Why Linux will refuse every route in `[[fib_tables]]`, for example a
+  // missing CAP_NET_ADMIN. Empty when no such problem was found at startup,
+  // and while no table is configured.
+  // It does not change `healthy`, which is about BGP.
+  string fib_tables_error = 6;
 }
 
 message MetricsRequest {}

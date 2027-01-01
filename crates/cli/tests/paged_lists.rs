@@ -339,6 +339,7 @@ async fn fib_catalog(args: &[&str]) {
             ..Default::default()
         }],
         runtime_available: true,
+        lookups: vec![],
     };
     assert!(response.encoded_len() > 4 * 1024 * 1024);
     *server.state.fib_table_response.lock().await = Some(response);

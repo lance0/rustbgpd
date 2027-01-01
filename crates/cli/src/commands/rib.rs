@@ -1,4 +1,5 @@
 use crate::commands::effective_fib_route_protocol;
+use crate::commands::fib_table::lookup_notes;
 use crate::commands::neighbor::{bare_ip_rpc_address, scope_address, scope_row_source};
 use crate::connection::{Connection, MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc};
 use crate::error::CliError;
@@ -15,10 +16,10 @@ use crate::proto::{
     ExplainAdvertisedRouteRequest, ExplainBestPathRequest, ExplainBestPathResponse,
     ExplainDecision, ExportGateVerdict, FibRouteState, GetNeighborStateRequest, LabeledRouteEntry,
     ListBgpLsRibRoutesRequest, ListBlackholeDiscardsRequest, ListFibRoutesRequest,
-    ListFibRoutesResponse, ListLabeledRibRoutesRequest, ListPrePolicyRoutesRequest,
-    ListPrePolicyRoutesResponse, ListRejectedRoutesRequest, ListRejectedRoutesResponse,
-    ListRoutesRequest, ListRtcRibRoutesRequest, ListVpnRibRoutesRequest, LookupBestPathRequest,
-    Route, RtcRouteEntry, VpnRouteEntry,
+    ListFibRoutesResponse, ListFibTablesRequest, ListLabeledRibRoutesRequest,
+    ListPrePolicyRoutesRequest, ListPrePolicyRoutesResponse, ListRejectedRoutesRequest,
+    ListRejectedRoutesResponse, ListRoutesRequest, ListRtcRibRoutesRequest,
+    ListVpnRibRoutesRequest, LookupBestPathRequest, Route, RtcRouteEntry, VpnRouteEntry,
 };
 use rustbgpctl::community::{JsonCommunities, from_text};
 use serde::Serialize;
@@ -2636,7 +2637,25 @@ pub async fn fib(
             filters.peer.as_deref(),
         );
     }
-    print_fib_routes(&resp, json, include_fib_page_meta(&filters))
+    print_fib_routes(&resp, json, include_fib_page_meta(&filters))?;
+    if json || resp.routes.is_empty() {
+        return Ok(());
+    }
+    // `installed` does not mean that traffic uses the route. The rows are
+    // already out, so a failure here only leaves out the notes.
+    if let Ok(tables) = read_rpc(
+        "ListFibTables",
+        client.list_fib_tables(ListFibTablesRequest {}),
+    )
+    .await
+    {
+        for note in lookup_notes(tables.get_ref()) {
+            if resp.routes.iter().any(|row| row.table_name == note.table) {
+                outln!("{note}")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn bgpls(

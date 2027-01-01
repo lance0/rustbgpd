@@ -36,6 +36,7 @@ const NOT_MIRRORED: &[&str] = &[
     "evpn_runtime_converger",
     "evpn_segment",
     "evpn_svi",
+    "fib_lookup_rules",
     "fib_table_control",
     // Host diagnostics are main/CLI consumers, outside config's lib closure.
     "host_ipv6",

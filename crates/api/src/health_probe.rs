@@ -41,6 +41,7 @@ struct DaemonGateInner {
     shutting_down: AtomicBool,
     initial_roster_pending: AtomicBool,
     grpc_server_down: AtomicBool,
+    fib_tables_error: Mutex<Option<String>>,
     prepared_restart: Mutex<PreparedRestart>,
     restart_marker_check: OnceLock<RestartMarkerCheckTx>,
 }
@@ -81,6 +82,27 @@ impl DaemonGate {
     #[must_use]
     pub fn initial_roster_pending(&self) -> bool {
         self.inner.initial_roster_pending.load(Ordering::Acquire)
+    }
+
+    /// Record why no configured kernel table can be written, or `None` while
+    /// no table is configured. It does not affect readiness: BGP works without
+    /// them.
+    pub fn set_fib_tables_error(&self, error: Option<String>) {
+        *self
+            .inner
+            .fib_tables_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = error;
+    }
+
+    /// Why no configured kernel table can be written.
+    #[must_use]
+    pub fn fib_tables_error(&self) -> Option<String> {
+        self.inner
+            .fib_tables_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Record a fatal availability fault. First reason wins; later calls
