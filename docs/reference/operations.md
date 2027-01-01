@@ -5349,6 +5349,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `IPv6 unicast negotiated but withheld from export for this session: no usable local IPv6 next hop; set local_ipv6_nexthop to export it` | WARN | Once per session, at establishment, for an eBGP session (not a route-server client) with no IPv6 next hop to advertise. Fields `peer`, `family`, `reason`; counted in `bgp_export_family_suppressed_total`. Set `local_ipv6_nexthop` and reload; no session reset is needed |
 | `local_ipv6_nexthop now provides an IPv6 next hop: exporting IPv6 unicast` | INFO | A reload supplied a next hop to a session that withheld IPv6 unicast. The session keeps running and receives its full IPv6 unicast table and End-of-RIB |
 | `gRPC TCP listener bound to a non-loopback address` | WARN | Security posture warning |
+| `changed general FIB routes` | INFO / DEBUG | Kernel routes that one pass or small update changed: one line per table and `family`, with the counts `installed`, `replaced`, `removed`, `released` and `refreshed`, and `elapsed_ms`. INFO at startup, after a table change, in the periodic 30-second pass however few the changes, and for work with at least 1,000 changes over all its lines; DEBUG for smaller work that a route event started. For single routes see [general FIB route status](#view-general-fib-route-status) |
 | `unnumbered: peer address learned` | INFO | Discovery saw a new Router Advertisement source on an interface-only neighbor's link (`interface`, `address`) |
 | `unnumbered: peer address learned from an inbound connection` | INFO | An interface-only neighbor bound the source of a connection that arrived on its interface |
 | `unnumbered: peer address changed` | INFO | An interface-only neighbor was bound to a new address (`previous`, `address`); counted in `bgp_unnumbered_address_changes_total` |
@@ -6958,6 +6959,16 @@ rbgp rib fib --table edge --state rejected --reason route_limit_exceeded
 rbgp rib fib --prefix 203.0.113.0/24 --neighbor 198.51.100.2
 rbgp rib fib --limit 100
 ```
+
+The daemon log has counts, not single routes: at INFO, except for small updates
+([details](#key-log-messages)). For one line per installed, replaced, removed or
+released route, start the daemon with
+`RUST_LOG=info,rustbgpd::fib_runtime=debug`. With a large table this can exceed
+the rate limit of journald, which then drops other daemon messages too. To
+follow installs, replacements and removals without that, use
+`rbgp events watch --category dataplane`. It has no event for a released route:
+one that rustbgpd no longer owns because the kernel route is gone or was
+changed by another program.
 
 This reports only the ADR-0061 configured-table runtime, not the ordinary
 Loc-RIB. Rows are `installed`, `rejected`, `failed`, or `unresolved`. The filters compose

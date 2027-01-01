@@ -143,6 +143,7 @@ impl Queue {
         shutdown: &CancellationToken,
     ) -> bool {
         self.deadline = None;
+        let started = tokio::time::Instant::now();
         let dirty = std::mem::take(&mut self.dirty);
         if !self.armed
             || dirty.is_empty()
@@ -190,7 +191,7 @@ impl Queue {
             owned.receipt_pending = persist_owned_state(config, owned, metrics).is_err();
             return false;
         }
-        let outcome = apply_plan(
+        let mut outcome = apply_plan(
             config,
             fib,
             metrics,
@@ -205,6 +206,7 @@ impl Queue {
             Batch::Delta,
         )
         .await;
+        std::mem::take(&mut outcome.changes).log(started, true);
         if let Err(error) = self.journal.settled(config, owned, &ops) {
             warn!(%error, "general FIB delta could not retire attempted targets");
             owned.receipt_pending = persist_owned_state(config, owned, metrics).is_err();
