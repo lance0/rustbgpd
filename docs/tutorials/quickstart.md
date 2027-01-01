@@ -16,7 +16,7 @@ Grab the pre-built release tarball — no Rust toolchain, no compile:
 
 <!-- release-install-contract:tarball:start -->
 ```bash
-SUFFIX=linux-amd64   # or linux-arm64
+SUFFIX=linux-amd64   # or linux-arm64, linux-amd64-musl, linux-arm64-musl
 TARBALL="rustbgpd-${SUFFIX}.tar.gz"
 curl -fLO "https://github.com/lance0/rustbgpd/releases/latest/download/${TARBALL}"
 curl -fLO "https://github.com/lance0/rustbgpd/releases/latest/download/checksums-${SUFFIX}.txt"

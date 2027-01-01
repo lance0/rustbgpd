@@ -1,0 +1,93 @@
+#!/sbin/openrc-run
+# OpenRC service script for rustbgpd on Alpine Linux and other OpenRC hosts.
+#
+# Install to /etc/init.d/rustbgpd (mode 0755). Override defaults in
+# /etc/conf.d/rustbgpd instead of editing this file:
+#
+#   RUSTBGPD_CONFIG="/etc/rustbgpd/config.toml"
+#   RUSTBGPD_STATE_DIR="/var/lib/rustbgpd"
+#   RUSTBGPD_USER="rustbgpd:rustbgpd"
+#   # Default: CAP_NET_BIND_SERVICE only (bind TCP port 179 as non-root).
+#   # Add ^cap_net_admin for kernel dataplane ([[fib_tables]], blackhole, EVPN).
+#   # Add ^cap_net_raw for interface-only (unnumbered) neighbors.
+#   RUSTBGPD_CAPABILITIES="^cap_net_bind_service"
+#   rc_ulimit="-n 65536"
+
+name="rustbgpd"
+description="rustbgpd BGP daemon"
+
+: "${RUSTBGPD_BIN:=/usr/local/bin/rustbgpd}"
+: "${RUSTBGPD_CONFIG:=/etc/rustbgpd/config.toml}"
+: "${RUSTBGPD_STATE_DIR:=/var/lib/rustbgpd}"
+: "${RUSTBGPD_USER:=rustbgpd:rustbgpd}"
+: "${RUSTBGPD_CAPABILITIES:=^cap_net_bind_service}"
+
+_rustbgpd_quote() {
+	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+supervisor="supervise-daemon"
+command="${RUSTBGPD_BIN}"
+command_args="--runtime-state-dir $(_rustbgpd_quote "${RUSTBGPD_STATE_DIR}") $(_rustbgpd_quote "${RUSTBGPD_CONFIG}")"
+command_user="${RUSTBGPD_USER}"
+capabilities="${RUSTBGPD_CAPABILITIES}"
+no_new_privs="yes"
+umask="0077"
+
+# Bound crash restarts (matches systemd StartLimitBurst=5 / 10min).
+respawn_delay="${RUSTBGPD_RESPAWN_DELAY:-5}"
+respawn_max="${RUSTBGPD_RESPAWN_MAX:-5}"
+respawn_period="${RUSTBGPD_RESPAWN_PERIOD:-600}"
+
+# Allow an owned runtime-config mutation its 30-minute settlement watchdog
+# plus fail-stop grace during an explicit stop (matches systemd 32min).
+retry="${RUSTBGPD_STOP_RETRY:-TERM/1920/KILL/10}"
+
+extra_commands="checkconfig"
+extra_started_commands="reload"
+
+depend() {
+	need net
+	after firewall
+}
+
+checkconfig() {
+	ebegin "Checking ${RC_SVCNAME} configuration"
+	su -s /bin/sh "${RUSTBGPD_USER%%:*}" -c \
+		"$(_rustbgpd_quote "${RUSTBGPD_BIN}") --check $(_rustbgpd_quote "${RUSTBGPD_CONFIG}")"
+	eend $?
+}
+
+start_pre() {
+	checkconfig || return 1
+	checkpath -d -o "${RUSTBGPD_USER}" -m 0700 "${RUSTBGPD_STATE_DIR}"
+}
+
+reload() {
+	# Validate before signaling so a broken config leaves the running
+	# daemon alone. Sends SIGHUP like `systemctl reload`; automation that
+	# needs to wait for the reload outcome should run `rbgp reload` instead.
+	checkconfig || return 1
+	ebegin "Reloading ${RC_SVCNAME}"
+	supervise-daemon "${RC_SVCNAME}" --signal HUP
+	eend $?
+}
+
+stop_post() {
+	# EVPN core-isolation hold: after any exit, raise CE-facing links the
+	# daemon took down. Run with the service's user and capabilities so
+	# CAP_NET_ADMIN is available when configured. Exits 0 when there is
+	# nothing to release.
+	set -- --start \
+		--pidfile /dev/null \
+		--user "${RUSTBGPD_USER}" \
+		--no-new-privs \
+		--umask 0077
+	if [ -n "${RUSTBGPD_CAPABILITIES}" ]; then
+		set -- "$@" --capabilities "${RUSTBGPD_CAPABILITIES}"
+	fi
+	if ! start-stop-daemon "$@" --exec "${RUSTBGPD_BIN}" -- \
+		--release-core-isolation --runtime-state-dir "${RUSTBGPD_STATE_DIR}"; then
+		ewarn "${RC_SVCNAME}: failed to release EVPN core-isolation holds in ${RUSTBGPD_STATE_DIR}"
+	fi
+}

@@ -49,6 +49,7 @@ use netlink_packet_core::DefaultNla;
 use netlink_packet_route::AddressFamily;
 use netlink_packet_route::link::{LinkAttribute, LinkMessage, LinkProtoInfoBridge};
 
+use super::netlink_request::netlink_errno;
 use super::request::{FdbRequest, LinkWrite};
 use crate::ac_gate::{BR_STATE_DISABLED, BR_STATE_FORWARDING};
 use crate::error::DataplaneError;
@@ -108,16 +109,15 @@ pub(crate) async fn apply_ac_port_state(
         .write_link_with(
             LinkWrite::SetLink,
             build_ac_port_state_message(ifindex, blocked),
-            |e| classify_set_state_error(&e.to_string(), ifindex),
+            |e| classify_set_state_error(e, ifindex),
         )
         .await
 }
 
-/// Classify the stringified rtnetlink error — same
-/// substring-dispatch approach as the BUM filter's
-/// `classify_set_port_error`, with one difference: `EOPNOTSUPP` /
-/// `EINVAL` here mean "the ifindex is not (or no longer) a bridge
-/// port" rather than a kernel-version gap (`IFLA_BRPORT_STATE`
+/// Classify the rtnetlink error by kernel errno — same numeric dispatch as
+/// the BUM filter's `classify_set_port_error`, with one difference:
+/// `EOPNOTSUPP` / `EINVAL` here mean "the ifindex is not (or no longer) a
+/// bridge port" rather than a kernel-version gap (`IFLA_BRPORT_STATE`
 /// predates every kernel rustbgpd supports), so they map to
 /// a TRANSIENT class (`DataplaneError::Other`): "not currently a
 /// bridge port" legitimately heals at runtime (`nomaster`/`master`
@@ -126,29 +126,21 @@ pub(crate) async fn apply_ac_port_state(
 /// — the wrong failure posture for a forwarding-correctness block).
 /// The cost is one retried netlink message per reconcile pass while
 /// the port stays un-enslaved.
-fn classify_set_state_error(msg: &str, ifindex: u32) -> DataplaneError {
-    let lower = msg.to_lowercase();
-    if lower.contains("permission denied")
-        || lower.contains("operation not permitted")
-        || lower.contains("eperm")
-        || lower.contains("eacces")
-    {
-        DataplaneError::PermissionDenied(msg.to_string())
-    } else if lower.contains("no such device") || lower.contains("enodev") {
-        DataplaneError::LinkNotFound {
+fn classify_set_state_error(e: &rtnetlink::Error, ifindex: u32) -> DataplaneError {
+    classify_set_state_errno(netlink_errno(e), e.to_string(), ifindex)
+}
+
+fn classify_set_state_errno(errno: Option<i32>, msg: String, ifindex: u32) -> DataplaneError {
+    match errno {
+        Some(libc::EPERM | libc::EACCES) => DataplaneError::PermissionDenied(msg),
+        Some(libc::ENODEV) => DataplaneError::LinkNotFound {
             name: format!("AC bridge port ifindex {ifindex} ({msg})"),
-        }
-    } else if lower.contains("operation not supported")
-        || lower.contains("eopnotsupp")
-        || lower.contains("invalid argument")
-        || lower.contains("einval")
-    {
-        DataplaneError::Other(format!(
+        },
+        Some(libc::EOPNOTSUPP | libc::EINVAL) => DataplaneError::Other(format!(
             "ifindex {ifindex} is not currently a bridge port ({msg}); \
              retrying until it is re-enslaved"
-        ))
-    } else {
-        DataplaneError::Other(msg.to_string())
+        )),
+        _ => DataplaneError::Other(msg),
     }
 }
 
@@ -212,15 +204,21 @@ mod tests {
         assert_eq!(buf[16 + 4 + 4], BR_STATE_FORWARDING);
     }
 
+    fn netlink_error(errno: i32) -> rtnetlink::Error {
+        let mut message = netlink_packet_core::ErrorMessage::default();
+        message.code = std::num::NonZeroI32::new(-errno);
+        rtnetlink::Error::NetlinkError(message)
+    }
+
     #[test]
     fn classifies_eperm_as_permission_denied() {
-        let err = classify_set_state_error("Operation not permitted (EPERM)", 10);
+        let err = classify_set_state_error(&netlink_error(libc::EPERM), 10);
         assert!(matches!(err, DataplaneError::PermissionDenied(_)));
     }
 
     #[test]
     fn classifies_enodev_as_link_not_found_with_ifindex_in_name() {
-        let err = classify_set_state_error("No such device (ENODEV)", 42);
+        let err = classify_set_state_error(&netlink_error(libc::ENODEV), 42);
         match err {
             DataplaneError::LinkNotFound { name } => {
                 assert!(
@@ -241,11 +239,8 @@ mod tests {
         // per-op-fingerprint suppression would latch the enforcement
         // gate off silently. NOT KernelTooOld either:
         // IFLA_BRPORT_STATE predates every kernel rustbgpd supports.
-        for msg in [
-            "Operation not supported (EOPNOTSUPP)",
-            "Invalid argument (EINVAL)",
-        ] {
-            let err = classify_set_state_error(msg, 10);
+        for errno in [libc::EOPNOTSUPP, libc::EINVAL] {
+            let err = classify_set_state_error(&netlink_error(errno), 10);
             assert_eq!(
                 err.class(),
                 crate::error::FailureClass::Transient,
@@ -265,8 +260,46 @@ mod tests {
 
     #[test]
     fn classifies_other_as_other() {
-        let err = classify_set_state_error("some unfamiliar error", 10);
+        let err = classify_set_state_error(&rtnetlink::Error::RequestFailed, 10);
         assert!(matches!(err, DataplaneError::Other(_)));
+    }
+
+    #[test]
+    fn classifies_by_errno_independent_of_strerror_text() {
+        // musl strerror(EOPNOTSUPP) is "Not supported", not glibc's
+        // "Operation not supported". Classification must use the numeric
+        // errno, never the C library's error text.
+        for text in ["Not supported", "arbitrary non-english text", ""] {
+            for errno in [libc::EOPNOTSUPP, libc::EINVAL] {
+                let err = classify_set_state_errno(Some(errno), text.to_string(), 10);
+                assert_eq!(err.class(), crate::error::FailureClass::Transient);
+                assert!(
+                    matches!(err, DataplaneError::Other(ref detail)
+                        if detail.contains("not currently a bridge port")),
+                    "errno {errno} with text {text:?} must include not-a-bridge-port hint: {err:?}"
+                );
+            }
+            assert!(
+                matches!(
+                    classify_set_state_errno(Some(libc::EACCES), text.to_string(), 10),
+                    DataplaneError::PermissionDenied(_)
+                ),
+                "EACCES with text {text:?} must classify as PermissionDenied"
+            );
+            assert!(
+                matches!(
+                    classify_set_state_errno(Some(libc::ENODEV), text.to_string(), 42),
+                    DataplaneError::LinkNotFound { ref name } if name.contains("ifindex 42")
+                ),
+                "ENODEV with text {text:?} must classify as LinkNotFound"
+            );
+        }
+        // Without a matching errno, glibc-shaped text must not trigger a
+        // false positive.
+        assert!(matches!(
+            classify_set_state_errno(None, "Operation not supported".to_string(), 10),
+            DataplaneError::Other(ref detail) if !detail.contains("not currently a bridge port")
+        ));
     }
 
     #[tokio::test(start_paused = true)]

@@ -49,6 +49,7 @@ INPUTS = (
     contract.SYSTEMD_UNIT,
     contract.SYSTEMD_TEMPLATE,
     contract.SYSTEMD_CONTAINER_UNIT,
+    contract.OPENRC_SERVICE,
     *(f"examples/systemd/{name}" for name in contract.DROP_INS),
     contract.COMPOSE_FILE,
     contract.LICENSE_MAP,
@@ -271,6 +272,18 @@ MUTATIONS = (
     ),
     (
         RELEASE,
+        "                   share/openrc/rustbgpd \\\n",
+        "",
+        "tarball payload assertions",
+    ),
+    (
+        RELEASE,
+        "          install -Dm755 -t staging/share/openrc examples/openrc/rustbgpd\n",
+        "",
+        "tarball package commands",
+    ),
+    (
+        RELEASE,
         "                   share/monitoring/rustbgpd-alerts_test.yml; do",
         "                   removed-alert-tests.yml; do\n          # share/monitoring/rustbgpd-alerts_test.yml; do",
         "tarball payload assertions",
@@ -323,6 +336,37 @@ MUTATIONS = (
         TAR_SIZE_ASSERT,
         TAR_SIZE_ASSERT.replace("tar -xOzf", "echo 'tar -xOzf") + "'",
         "tarball active assertions",
+    ),
+    (
+        RELEASE,
+        "          - target: x86_64-unknown-linux-musl\n"
+        "            suffix: linux-amd64-musl\n"
+        "            runner: ubuntu-latest\n"
+        "            packages: false\n",
+        "",
+        "release build matrix",
+    ),
+    (
+        RELEASE,
+        "          - target: aarch64-unknown-linux-musl\n"
+        "            suffix: linux-arm64-musl\n"
+        "            runner: ubuntu-24.04-arm\n"
+        "            packages: false\n",
+        "",
+        "release build matrix",
+    ),
+    (
+        RELEASE,
+        "if readelf -d \"$path\" 2>/dev/null | grep -q '(NEEDED)'; then",
+        "if false; then",
+        "musl static binary assertions",
+    ),
+    (
+        RELEASE,
+        "sha256sum rustbgpd-${{ matrix.suffix }}.tar.gz \\\n"
+        "              > checksums-${{ matrix.suffix }}.txt",
+        "true",
+        "per-arch checksum commands",
     ),
     (
         RELEASE,

@@ -1024,8 +1024,8 @@ Before rolling any versions:
    workflows were already green; those main-only workflows do not rerun for a
    tag. Confirm the tag's `semver-checks.yml` run is green before publishing
    any crate. Then verify both tag-triggered publication workflows pass: **Release
-   Binaries** (`release.yml`, including the x86_64 + aarch64 build matrix,
-   artifacts, and GitHub Release) and **Container Image** (`container.yml`,
+   Binaries** (`release.yml`, including the x86_64 + aarch64 glibc and static
+   musl build matrix, artifacts, and GitHub Release) and **Container Image** (`container.yml`,
    including native amd64 + arm64 runtime verification and the GHCR manifest
    push). Both are fail-closed: each gates publication on a
    `verify-tag-version` job (the tag must match `[workspace.package]` version)
@@ -1053,18 +1053,21 @@ Before rolling any versions:
    both architectures but cannot authenticate to GHCR or publish.
 11. **Verify release tarballs and packages** under
     [GitHub Releases](https://github.com/lance0/rustbgpd/releases) — each
-    tag should publish version-less `rustbgpd-linux-amd64.tar.gz` and
-    `rustbgpd-linux-arm64.tar.gz`, per-arch `.deb`/`.rpm` packages, the
-    standalone config schema, the tagged `rustbgpd.proto` with its
-    `rustbgpd.proto.sha256`, plus per-arch `checksums-<arch>.txt`
-    (covering the tarball and packages).
+    tag should publish version-less `rustbgpd-linux-amd64.tar.gz`,
+    `rustbgpd-linux-arm64.tar.gz`, `rustbgpd-linux-amd64-musl.tar.gz`, and
+    `rustbgpd-linux-arm64-musl.tar.gz`, per-arch `.deb`/`.rpm` packages for the
+    glibc targets, the standalone config schema, the tagged `rustbgpd.proto`
+    with its `rustbgpd.proto.sha256`, plus per-arch `checksums-<arch>.txt`
+    (`checksums-linux-amd64.txt`, `checksums-linux-arm64.txt`,
+    `checksums-linux-amd64-musl.txt`, and `checksums-linux-arm64-musl.txt`).
     Each tarball contains `rustbgpd`, `rbgp`, `rs-config-render`,
     `birdwatcher-adapter`, `LICENSE-MIT`, `LICENSE-APACHE`, `LICENSES.md`,
     and `rustbgpd.schema.json`. The archive's shared assets contain the CLI and
     daemon man pages, shell completions, the BIRD, FRR and GoBGP snapshot
     adapters, the gRPC schema, the route-server and route-reflector starter
     files, `rustbgpd.service`, `rustbgpd@.service`, `rustbgpd-container.service`,
-    the opt-in dataplane and unnumbered drop-ins, Grafana dashboards, and
+    the opt-in dataplane and unnumbered drop-ins, `share/openrc/rustbgpd`,
+    Grafana dashboards, and
     Prometheus alert rules with their tests. The workflow asserts these files
     and the root payload except the schema; the runtime image likewise ships both licenses
     at `/`.

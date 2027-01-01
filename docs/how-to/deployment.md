@@ -28,8 +28,9 @@ before swapping it in. FlowSpec controllers should also follow the
 to verify server outcomes and view acknowledgements, then reconcile desired
 rules after restart.
 
-The supported daemon targets are Linux x86_64 and aarch64. Published binaries
-use a glibc 2.31 baseline. See the canonical
+The supported daemon targets are Linux x86_64 and aarch64. Published glibc
+binaries use a glibc 2.31 baseline, and static musl tarballs are published for
+both architectures. See the canonical
 [platform support contract](../../SUPPORT.md#platform-support) for CI and
 non-Linux boundaries.
 
@@ -106,9 +107,12 @@ and `rbgp health` use `X.Y.Z-rc.N` instead.
 
 ### Pre-built binary tarball
 
-Tagged releases publish `rustbgpd-linux-amd64.tar.gz` and
-`rustbgpd-linux-arm64.tar.gz` under
-[GitHub Releases](https://github.com/lance0/rustbgpd/releases). Each
+Tagged releases publish four version-less tarballs under
+[GitHub Releases](https://github.com/lance0/rustbgpd/releases):
+`rustbgpd-linux-amd64.tar.gz` and `rustbgpd-linux-arm64.tar.gz` (glibc 2.31
+baseline), plus `rustbgpd-linux-amd64-musl.tar.gz` and
+`rustbgpd-linux-arm64-musl.tar.gz` (static-PIE musl builds with no shared
+library dependencies). Each
 ships `rustbgpd` (the daemon), `rbgp` (the CLI),
 `rs-config-render` (the route-server config renderer), and
 `birdwatcher-adapter` (the Alice-LG shim), plus man pages
@@ -132,6 +136,7 @@ share/systemd/rustbgpd@.service         opt-in per-handle systemd unit
 share/systemd/rustbgpd-dataplane.conf   opt-in CAP_NET_ADMIN drop-in
 share/systemd/rustbgpd-unnumbered.conf  opt-in CAP_NET_RAW drop-in
 share/systemd/rustbgpd-container.service host-network container unit
+share/openrc/rustbgpd                   OpenRC service script
 share/monitoring/rustbgpd-overview.json Grafana overview dashboard
 share/monitoring/rustbgpd-evpn.json     Alpha EVPN Grafana dashboard
 share/monitoring/rustbgpd-alerts.yml    Prometheus alert rules
@@ -150,8 +155,8 @@ version bump.
 
 <!-- release-install-contract:tarball:start -->
 ```sh
-# Pick the right arch.
-SUFFIX=linux-amd64    # or linux-arm64
+# Pick the right arch (add -musl for Alpine or static binaries).
+SUFFIX=linux-amd64    # or linux-arm64, linux-amd64-musl, linux-arm64-musl
 TARBALL=rustbgpd-${SUFFIX}.tar.gz
 
 curl -fL -o "$TARBALL" \
@@ -342,6 +347,139 @@ the [tool README](../../tools/rs-config-render/README.md#exit-codes):
 | 8 | **output unusable** — the candidate directory is not an absent or empty private directory (IXP Manager mode), could not be created or written (arouteserver mode), or a `prune --apply` removal failed |
 | 9 | **strict check failed** — `rustbgpd --check --strict` ran and rejected the rendered IXP Manager candidate (the only path to this code); its files stay in the candidate directory without a receipt |
 
+### Alpine Linux and small routers
+
+Use the static musl release archives on Alpine Linux, BusyBox-based images,
+and small Linux routers without a glibc 2.31+ userland:
+
+- `rustbgpd-linux-amd64-musl.tar.gz` with `checksums-linux-amd64-musl.txt` (x86_64)
+- `rustbgpd-linux-arm64-musl.tar.gz` with `checksums-linux-arm64-musl.txt` (aarch64)
+
+Each static archive carries the same binaries (`rustbgpd`, `rbgp`,
+`rs-config-render`, `birdwatcher-adapter`), schemas, man pages, completions,
+and monitoring files as the glibc tarballs. The binaries are static-PIE musl
+builds with `jemalloc` enabled and no shared library dependencies (`PT_INTERP`
+and `DT_NEEDED` are absent). `packaging/install.sh` targets glibc 2.31+ hosts
+only; on Alpine or other musl hosts, fetch and verify the musl archive
+directly:
+
+```sh
+SUFFIX=linux-amd64-musl    # or linux-arm64-musl
+TARBALL="rustbgpd-${SUFFIX}.tar.gz"
+BASE="https://github.com/lance0/rustbgpd/releases/latest/download"
+
+wget -qO "$TARBALL" "${BASE}/${TARBALL}"
+wget -qO "checksums-${SUFFIX}.txt" "${BASE}/checksums-${SUFFIX}.txt"
+awk -v file="$TARBALL" '$2 == file || $2 == "./" file { print }' \
+  "checksums-${SUFFIX}.txt" | sha256sum -c -
+tar -xzf "$TARBALL"
+install -m 0755 rustbgpd rbgp rs-config-render birdwatcher-adapter /usr/local/bin/
+```
+
+#### Packages needed
+
+- **None** for control-plane-only operation (route server, route reflector, or
+  BGP speaker without local route inspection tools). `rustbgpd` and `rbgp`
+  are statically linked and talk to Linux netlink directly when kernel FIB or
+  EVPN dataplane features are enabled.
+- `iproute2` (optional) — for operator inspection (`ip route`, `bridge fdb`,
+  `ss`) and external network setup scripts; `rustbgpd` does not invoke `ip`
+  or `bridge`.
+- `ca-certificates` (optional) — when using system trust roots for TLS/mTLS.
+- `openrc` and `libcap` (optional) — when supervising `rustbgpd` with OpenRC
+  or granting Linux capabilities without running as root.
+
+#### Permissions and OpenRC service
+
+Create an unprivileged `rustbgpd` account with private runtime state (`0700`,
+required by the runtime-state owner guard) and restricted configuration
+permissions:
+
+```sh
+addgroup -S rustbgpd
+adduser -S -D -H -h /var/lib/rustbgpd -s /sbin/nologin -G rustbgpd rustbgpd
+install -d -o rustbgpd -g rustbgpd -m 0700 /var/lib/rustbgpd
+install -d -o rustbgpd -g rustbgpd -m 0750 /etc/rustbgpd
+rustbgpd --init-config edge > /etc/rustbgpd/config.toml
+chown root:rustbgpd /etc/rustbgpd/config.toml
+chmod 0640 /etc/rustbgpd/config.toml
+```
+
+If runtime config persistence is enabled, give `rustbgpd` write access to
+`/etc/rustbgpd` (the daemon replaces the config file atomically inside its
+parent directory).
+
+Linux capabilities follow the same least-privilege split as systemd:
+
+- **Control-plane only:** `CAP_NET_BIND_SERVICE` (bind TCP port 179 as
+  non-root).
+- **Kernel dataplane** (`[[fib_tables]]`, `install_blackhole_discard`, EVPN
+  VTEP/IRB): add `CAP_NET_ADMIN`.
+- **Interface-only (unnumbered) neighbors:** add `CAP_NET_RAW`.
+
+An OpenRC service script is shipped in every release archive at
+`share/openrc/rustbgpd` (source:
+[`examples/openrc/rustbgpd`](../../examples/openrc/rustbgpd)). It runs
+`rustbgpd` under `supervise-daemon` as `rustbgpd:rustbgpd` with
+`capabilities="^cap_net_bind_service"` and `no_new_privs="yes"` by default
+(override `RUSTBGPD_CAPABILITIES`, `RUSTBGPD_CONFIG`, `RUSTBGPD_STATE_DIR`,
+or `rc_ulimit` in `/etc/conf.d/rustbgpd`), validates the configuration in
+`checkconfig` and before `start` and `reload` (so a broken file leaves a
+running daemon untouched), bounds crash respawns, and runs
+`--release-core-isolation` on stop:
+
+```sh
+install -m 0755 share/openrc/rustbgpd /etc/init.d/rustbgpd
+# Edit /etc/rustbgpd/config.toml, then validate and start:
+rc-service rustbgpd checkconfig
+rc-update add rustbgpd default
+rc-service rustbgpd start
+rbgp doctor
+```
+
+#### What was tested
+
+Static-PIE `musl + jemalloc` binaries (`rustbgpd` and `rbgp`) were exercised
+on Alpine 3.21 across five interoperability scenarios (68/68 assertions):
+dual-stack IPv4/IPv6 MP-BGP with FRR and gRPC, GoBGP with gRPC route
+injection, TCP MD5 + GTSM + IPv6 dynamic neighbors with FRR, Linux
+`rtnetlink` kernel FIB installation and drain with FRR, and gRPC tier
+authorization over `aws-lc-rs` mTLS. Both `x86_64-unknown-linux-musl` and
+`aarch64-unknown-linux-musl` builds and touched-crate musl unit tests were
+verified; broader scale, soak, and endurance evidence remains on the Linux
+glibc hosts documented in [size a host](size-a-host.md) and
+[operational proof](../operational-proof.md).
+
+#### Size and memory on musl and small hosts
+
+Release `rustbgpd` binaries (`opt-level = 3`, fat LTO, `strip = "symbols"`,
+`jemalloc`) are **62.1 MB** (`x86_64-unknown-linux-musl`, static-PIE) vs
+**61.8 MB** (`x86_64-unknown-linux-gnu`), with `rbgp` around 21 MB. An
+Alpine 3.21 (`12.9 MB`) daemon-only container image is roughly 75 MB,
+compared with 246 MB for the Debian runtime image carrying `rustbgpd`,
+`rbgp`, and `birdwatcher-adapter`.
+
+The table below compares full-table ingest (**1,000,000 IPv4 `/24` + 230,000
+IPv6 `/48`**, one neighbor, 15,375 origin ASes, median [min–max] of five
+alternating rounds). **These runs were measured on a shared host** without
+quiet isolation, so treat them as a relative comparison rather than an
+absolute timing guarantee:
+
+| Build (`--release`) | Binary size | Convergence wall (s) | Total CPU (s) | Peak RSS `VmHWM` (MiB) | Steady RSS (MiB) | `jemalloc_alloc` (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `glibc + jemalloc` (shipped glibc) | 61.8 MB | 3.26 [2.94–3.99] | 3.38 [3.04–4.16] | 695.3 [689.2–764.6] | 660.6 [659.1–729.5] | 618.2 [617.1–618.6] |
+| `musl + jemalloc` (shipped musl) | 62.1 MB | 3.39 [3.10–3.95] | 3.46 [3.20–4.03] | 721.3 [690.6–759.8] | 691.3 [656.5–725.4] | 618.1 [617.5–618.5] |
+| `musl + mallocng` (no `jemalloc`) | 61.0 MB | 4.60 [3.88–4.92] | 4.81 [4.04–5.12] | 679.1 [676.0–680.3] | 644.8 [643.9–645.2] | n/a |
+| `glibc + ptmalloc2` (no `jemalloc`) | 60.9 MB | 3.16 [2.92–3.87] | 3.27 [3.01–3.90] | 695.6 [690.5–780.2] | 662.4 [661.6–751.4] | n/a |
+
+`jemalloc` stays enabled on the published musl archives: live heap matches
+glibc (`618.1` vs `618.2 MiB`), user CPU matches (`2.88s`), and dropping
+`jemalloc` for musl's `mallocng` saves ~16–46 MiB steady RSS at the cost of
++41% convergence wall time and 2.8× system CPU. For full-VM RAM sizing on
+small routers that also install full tables in the Linux FIB (2–3 GiB
+examples), see
+[small routers with full Internet feeds](size-a-host.md#small-routers-with-full-internet-feeds).
+
 ### Debian / RPM packages
 
 Tagged releases also publish native packages built with
@@ -496,14 +634,15 @@ complete.
 
 ### Verifying release artifacts
 
-Each architecture has a `checksums-<arch>.txt` manifest covering its
-tarball and native packages. Select the exact downloaded filename before
+Each release archive target has a `checksums-<suffix>.txt` manifest covering
+its tarball (and native `.deb`/`.rpm` packages for the glibc targets). Select
+the exact downloaded filename before
 passing the row to `sha256sum`; checking the whole manifest fails when the
 other package formats have not also been downloaded:
 
 ```sh
-SUFFIX=linux-amd64
-ARTIFACT=rustbgpd-linux-amd64.tar.gz
+SUFFIX=linux-amd64          # or linux-arm64, linux-amd64-musl, linux-arm64-musl
+ARTIFACT=rustbgpd-${SUFFIX}.tar.gz
 curl -fLO "https://github.com/lance0/rustbgpd/releases/latest/download/${ARTIFACT}"
 curl -fLO "https://github.com/lance0/rustbgpd/releases/latest/download/checksums-${SUFFIX}.txt"
 awk -v file="$ARTIFACT" '$2 == file || $2 == "./" file { print }' \

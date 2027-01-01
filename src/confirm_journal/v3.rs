@@ -1092,16 +1092,16 @@ impl Entry {
     }
 
     fn rename_to(&self, target: &str) -> io::Result<Self> {
-        use nix::fcntl::{RenameFlags, renameat2};
+        use rustix::fs::{RenameFlags, renameat_with};
 
-        renameat2(
+        renameat_with(
             &self.directory.file,
             Path::new(&self.name),
             &self.directory.file,
             Path::new(target),
-            RenameFlags::RENAME_NOREPLACE,
+            RenameFlags::NOREPLACE,
         )
-        .map_err(errno)?;
+        .map_err(io::Error::from)?;
         Ok(Self::fixed(Arc::clone(&self.directory), target))
     }
 
@@ -1179,8 +1179,9 @@ impl Entry {
         role: PublishRole,
         step: &mut impl FnMut(PublishStep) -> io::Result<()>,
     ) -> Result<FileIdentity, EntryPublishError> {
-        use nix::fcntl::{OFlag, RenameFlags, openat, renameat2};
+        use nix::fcntl::{OFlag, openat};
         use nix::sys::stat::{Mode, fchmod};
+        use rustix::fs::{RenameFlags, renameat_with};
 
         let stage = self.stage_name().map_err(|error| EntryPublishError {
             error,
@@ -1221,14 +1222,14 @@ impl Entry {
             file.sync_all()?;
             drop(file);
             step(PublishStep::for_role(role, 1))?;
-            renameat2(
+            renameat_with(
                 &self.directory.file,
                 Path::new(&stage),
                 &self.directory.file,
                 Path::new(&self.name),
-                RenameFlags::RENAME_NOREPLACE,
+                RenameFlags::NOREPLACE,
             )
-            .map_err(errno)?;
+            .map_err(io::Error::from)?;
             renamed = true;
             step(PublishStep::for_role(role, 2))?;
             self.directory.file.sync_all()

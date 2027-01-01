@@ -24,6 +24,7 @@ on:
       - examples/systemd/rustbgpd-container.service
       - examples/systemd/rustbgpd-dataplane.conf
       - examples/systemd/rustbgpd-unnumbered.conf
+      - examples/openrc/rustbgpd
       - examples/prometheus/rustbgpd-alerts.yml
       - examples/prometheus/rustbgpd-alerts_test.yml
       - .github/workflows/release.yml
@@ -63,6 +64,7 @@ on:
       - examples/systemd/rustbgpd-container.service
       - examples/systemd/rustbgpd-dataplane.conf
       - examples/systemd/rustbgpd-unnumbered.conf
+      - examples/openrc/rustbgpd
       - examples/prometheus/rustbgpd-alerts.yml
       - examples/prometheus/rustbgpd-alerts_test.yml
       - .github/workflows/release.yml

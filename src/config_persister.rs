@@ -1968,6 +1968,7 @@ log_format = "json"
     #[test]
     fn staged_commit_refuses_a_replaced_target_and_drops_the_stage() {
         type Replace = fn(&std::path::Path) -> std::io::Result<()>;
+        let eloop = format!("(os error {})", libc::ELOOP);
         let cases: [(&str, Replace, &str); 3] = [
             ("removed", |_| Ok(()), CONFIG_CHANGED_ON_DISK),
             (
@@ -1978,7 +1979,7 @@ log_format = "json"
             (
                 "symlink loop",
                 |path| std::os::unix::fs::symlink("config.toml", path),
-                "Too many levels of symbolic links",
+                eloop.as_str(),
             ),
         ];
         for (case, replace, expected) in cases {

@@ -26,6 +26,7 @@ use netlink_packet_core::{DefaultNla, Nla};
 use netlink_packet_route::AddressFamily;
 use netlink_packet_route::link::{InfoBridgePort, LinkAttribute, LinkMessage, LinkProtoInfoBridge};
 
+use super::netlink_request::netlink_errno;
 use super::request::{FdbRequest, LinkWrite};
 use crate::bum_filter::BumPortFlags;
 use crate::error::DataplaneError;
@@ -67,30 +68,28 @@ pub(crate) async fn apply_bum_port_flags(
 }
 
 fn classify_set_port_error(e: &rtnetlink::Error, ifindex: u32) -> DataplaneError {
-    // Preserve the existing classification of rtnetlink's errno text.
-    let msg = e.to_string();
-    let lower = msg.to_lowercase();
-    if lower.contains("operation not supported") || lower.contains("eopnotsupp") {
-        // Broadcast flood control arrived in upstream Linux 4.12;
-        // EOPNOTSUPP alone does not identify the unsupported feature.
-        DataplaneError::KernelTooOld {
-            feature: "IFLA_BRPORT_BCAST_FLOOD (Linux ≥4.12)".to_string(),
+    classify_set_port_errno(netlink_errno(e), e.to_string(), ifindex)
+}
+
+fn classify_set_port_errno(errno: Option<i32>, msg: String, ifindex: u32) -> DataplaneError {
+    match errno {
+        Some(libc::EOPNOTSUPP) => {
+            // Broadcast flood control arrived in upstream Linux 4.12;
+            // EOPNOTSUPP alone does not identify the unsupported feature.
+            DataplaneError::KernelTooOld {
+                feature: "IFLA_BRPORT_BCAST_FLOOD (Linux ≥4.12)".to_string(),
+            }
         }
-    } else if lower.contains("permission denied")
-        || lower.contains("operation not permitted")
-        || lower.contains("eperm")
-        || lower.contains("eacces")
-    {
-        DataplaneError::PermissionDenied(msg)
-    } else if lower.contains("no such device") || lower.contains("enodev") {
-        // The ifindex the operator can act on, plus the underlying
-        // errno text for context. Without the ifindex the report is
-        // an opaque blob no operator can correlate.
-        DataplaneError::LinkNotFound {
-            name: format!("bridge port ifindex {ifindex} ({msg})"),
+        Some(libc::EPERM | libc::EACCES) => DataplaneError::PermissionDenied(msg),
+        Some(libc::ENODEV) => {
+            // The ifindex the operator can act on, plus the underlying
+            // errno text for context. Without the ifindex the report is
+            // an opaque blob no operator can correlate.
+            DataplaneError::LinkNotFound {
+                name: format!("bridge port ifindex {ifindex} ({msg})"),
+            }
         }
-    } else {
-        DataplaneError::Other(msg)
+        _ => DataplaneError::Other(msg),
     }
 }
 
@@ -145,6 +144,43 @@ mod tests {
     fn classifies_other_as_other() {
         let err = classify_set_port_error(&rtnetlink::Error::RequestFailed, 10);
         assert!(matches!(err, DataplaneError::Other(_)));
+    }
+
+    #[test]
+    fn classifies_by_errno_independent_of_strerror_text() {
+        // musl strerror(EOPNOTSUPP) is "Not supported", not glibc's
+        // "Operation not supported". Classification must use the numeric
+        // errno, never the C library's error text.
+        for text in ["Not supported", "arbitrary non-english text", ""] {
+            assert!(
+                matches!(
+                    classify_set_port_errno(Some(libc::EOPNOTSUPP), text.to_string(), 10),
+                    DataplaneError::KernelTooOld { ref feature }
+                        if feature == "IFLA_BRPORT_BCAST_FLOOD (Linux ≥4.12)"
+                ),
+                "EOPNOTSUPP with text {text:?} must classify as KernelTooOld"
+            );
+            assert!(
+                matches!(
+                    classify_set_port_errno(Some(libc::EACCES), text.to_string(), 10),
+                    DataplaneError::PermissionDenied(_)
+                ),
+                "EACCES with text {text:?} must classify as PermissionDenied"
+            );
+            assert!(
+                matches!(
+                    classify_set_port_errno(Some(libc::ENODEV), text.to_string(), 42),
+                    DataplaneError::LinkNotFound { ref name } if name.contains("ifindex 42")
+                ),
+                "ENODEV with text {text:?} must classify as LinkNotFound"
+            );
+        }
+        // Without a matching errno, glibc-shaped text must not trigger a
+        // false positive.
+        assert!(matches!(
+            classify_set_port_errno(None, "Operation not supported".to_string(), 10),
+            DataplaneError::Other(_)
+        ));
     }
 
     #[tokio::test(start_paused = true)]

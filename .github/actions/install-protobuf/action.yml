@@ -13,19 +13,19 @@ runs:
       run: |
         set -euo pipefail
 
-        if [[ "$(uname -m)" != "x86_64" ]]; then
-          echo "::error::the pinned protoc archive supports only x86_64 runners"
-          exit 1
-        fi
-
+        case "$(uname -m)" in
+          x86_64) arch="x86_64" ;;
+          aarch64) arch="aarch_64" ;;
+          *) echo "::error::unsupported runner arch: $(uname -m)"; exit 1 ;;
+        esac
         version="25.3"
-        name="protoc-${version}-linux-x86_64.zip"
+        name="protoc-${version}-linux-${arch}.zip"
         sha256="$(.github/scripts/archive-pin.sh "$name")"
         {
           echo "version=${version}"
           echo "name=${name}"
           echo "sha256=${sha256}"
-          echo "key=protoc-${version}-linux-x86_64-${sha256}"
+          echo "key=protoc-${version}-linux-${arch}-${sha256}"
         } >> "$GITHUB_OUTPUT"
 
     # The key carries the pinned digest, so a new pin never reuses an old

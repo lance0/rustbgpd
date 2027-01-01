@@ -10,6 +10,12 @@ from pathlib import Path
 
 
 BINARIES = ("rustbgpd", "rbgp", "rs-config-render", "birdwatcher-adapter")
+RELEASE_TARGETS = (
+    ("x86_64-unknown-linux-gnu", "linux-amd64", "true"),
+    ("aarch64-unknown-linux-gnu", "linux-arm64", "true"),
+    ("x86_64-unknown-linux-musl", "linux-amd64-musl", "false"),
+    ("aarch64-unknown-linux-musl", "linux-arm64-musl", "false"),
+)
 LICENSES = ("LICENSE-MIT", "LICENSE-APACHE", "LICENSES.md")
 DROP_INS = ("rustbgpd-dataplane.conf", "rustbgpd-unnumbered.conf")
 SYSTEMD = (
@@ -18,6 +24,8 @@ SYSTEMD = (
     *(f"share/systemd/{name}" for name in DROP_INS),
     "share/systemd/rustbgpd-container.service",
 )
+OPENRC = ("share/openrc/rustbgpd",)
+OPENRC_SERVICE = "examples/openrc/rustbgpd"
 MONITORING = (
     (
         "docs/grafana/rustbgpd-overview.json",
@@ -638,6 +646,8 @@ def check(root: Path) -> list[str]:
             if clause not in license_map:
                 errors.append(f"license map: missing CDLA clause {clause!r}")
         release = read(".github/workflows/release.yml")
+        if not read(OPENRC_SERVICE).strip():
+            errors.append(f"openrc service missing or empty: {OPENRC_SERVICE}")
         read(INSTALLER)
         for source, _, _ in PACKAGED_FILES:
             if not read(source).strip():
@@ -673,6 +683,7 @@ def check(root: Path) -> list[str]:
         ) + (
             r"^cp LICENSE-MIT LICENSE-APACHE LICENSES\.md staging/$",
             exact("cp " + " ".join(path.replace("share/", "examples/") for path in SYSTEMD) + " staging/share/systemd/"),
+            exact("install -Dm755 -t staging/share/openrc examples/openrc/rustbgpd"),
             r"^cp docs/grafana/rustbgpd-overview\.json docs/grafana/rustbgpd-evpn\.json staging/share/monitoring/$",
             r"^cp examples/prometheus/rustbgpd-alerts\.yml examples/prometheus/rustbgpd-alerts_test\.yml staging/share/monitoring/$",
             exact("install -Dm644 -t staging/share/proto proto/rustbgpd.proto"),
@@ -691,6 +702,7 @@ def check(root: Path) -> list[str]:
             BINARIES
             + LICENSES
             + SYSTEMD
+            + OPENRC
             + tuple(tar for _, tar, _ in MONITORING)
             + tuple(tar for _, tar, _ in PACKAGED_FILES)
         )
@@ -711,6 +723,55 @@ def check(root: Path) -> list[str]:
             )
         )
         require_patterns(errors, "tarball active assertions", assertion, tar_checks)
+
+        declared_targets = set(
+            re.findall(
+                r"(?m)^          - target: (\S+)\n"
+                r"            suffix: (\S+)\n"
+                r"            runner: \S+\n"
+                r"            packages: (true|false)$",
+                release,
+            )
+        )
+        missing_targets = set(RELEASE_TARGETS) - declared_targets
+        if missing_targets:
+            errors.append(
+                f"release build matrix: missing targets {sorted(missing_targets)!r}"
+            )
+        static_assertion = select_script(
+            release,
+            "musl static binary assertions",
+            "for bin in rustbgpd rbgp rs-config-render birdwatcher-adapter; do",
+        )
+        static_checks = tuple(
+            exact(condition).removesuffix("$")
+            + r'\necho "::error::[^\n]*"\nexit 1\nfi$'
+            for condition in (
+                "if readelf -l \"$path\" | grep -q 'INTERP'; then",
+                "if readelf -d \"$path\" 2>/dev/null | grep -q '(NEEDED)'; then",
+            )
+        )
+        require_patterns(
+            errors, "musl static binary assertions", static_assertion, static_checks
+        )
+        checksums = select_script(
+            release,
+            "per-arch checksum commands",
+            "sha256sum rustbgpd-${{ matrix.suffix }}.tar.gz > checksums-${{ matrix.suffix }}.txt",
+        )
+        require_patterns(
+            errors,
+            "per-arch checksum commands",
+            checksums,
+            (
+                exact(
+                    "sha256sum rustbgpd-${{ matrix.suffix }}.tar.gz ./*.deb ./*.rpm > checksums-${{ matrix.suffix }}.txt"
+                ),
+                exact(
+                    "sha256sum rustbgpd-${{ matrix.suffix }}.tar.gz > checksums-${{ matrix.suffix }}.txt"
+                ),
+            ),
+        )
 
         nfpm = read("packaging/nfpm.yaml")
         needrestart_conf = read(NEEDRESTART_CONF)

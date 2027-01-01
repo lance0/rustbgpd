@@ -3112,7 +3112,7 @@ fn metrics_listener_bind_failure_exits_nonzero() {
         "the diagnostic must identify the configured address\n{logs}"
     );
     assert!(
-        logs.contains("Address already in use"),
+        logs.contains(&format!("(os error {})", libc::EADDRINUSE)),
         "the diagnostic must preserve the bind cause\n{logs}"
     );
     assert_eq!(

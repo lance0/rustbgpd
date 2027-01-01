@@ -15,7 +15,9 @@ The rest of the project remains alpha and may change between minor releases.
 ## Platform support
 
 The distributed and supported `rustbgpd` daemon targets are Linux x86_64 and
-Linux aarch64. Published binaries use a glibc 2.31 baseline; see the
+Linux aarch64. Published glibc binaries use a glibc 2.31 baseline, and static
+musl tarballs are published for both architectures (for Alpine Linux and other
+musl or older-glibc hosts); see the
 [deployment guide](docs/how-to/deployment.md#pre-built-binary-tarball). macOS, BSD,
 and Windows daemon builds are unsupported: they may not compile or run, and
 there is no degraded daemon mode for those systems.
