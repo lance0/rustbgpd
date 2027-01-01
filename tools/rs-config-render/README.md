@@ -448,8 +448,9 @@ verb changed nothing, so it exits 2. The
 [manual-recovery runbook](../../docs/cookbook/activation-manual-recovery.md)
 shows each verb's exact output and keeps the hand procedures as an appendix.
 
-Release tarballs (`rustbgpd-linux-amd64.tar.gz` and
-`rustbgpd-linux-arm64.tar.gz` on the [releases
+Release tarballs (`rustbgpd-linux-amd64.tar.gz`,
+`rustbgpd-linux-arm64.tar.gz`, `rustbgpd-linux-amd64-musl.tar.gz`, and
+`rustbgpd-linux-arm64-musl.tar.gz` on the [releases
 page](https://github.com/lance0/rustbgpd/releases)) ship
 `rs-config-render` and `birdwatcher-adapter` alongside `rustbgpd` and `rbgp`;
 from source, `cargo build --release -p rs-config-render`.

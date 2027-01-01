@@ -129,9 +129,10 @@ fn record_with_parent(
     principal: Option<&str>,
     mut step: impl FnMut(WriteStep) -> io::Result<()>,
 ) -> io::Result<(bool, usize)> {
-    use nix::fcntl::{OFlag, RenameFlags, openat, renameat2};
+    use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::{Mode, fchmod};
     use nix::unistd::{UnlinkatFlags, unlinkat};
+    use rustix::fs::{RenameFlags, renameat_with};
 
     let _guard = WRITER_LOCK
         .lock()
@@ -293,14 +294,14 @@ fn record_with_parent(
 
         evict_to(&directory, &mut rows, super::HISTORY_LIMIT - 1, &mut step)?;
         step(WriteStep::Publish)?;
-        renameat2(
+        renameat_with(
             &directory,
             stage_name.as_str(),
             &directory,
             final_name.as_str(),
-            RenameFlags::RENAME_NOREPLACE,
+            RenameFlags::NOREPLACE,
         )
-        .map_err(errno)?;
+        .map_err(io::Error::from)?;
         stage_exists = false;
         published = true;
         step(WriteStep::FinalSync)?;
@@ -2752,7 +2753,7 @@ mod tests {
                 "        directory.sync_all()",
             ],
             &["static WRITER_LOCK: Mutex<", "()> = Mutex::new(());"],
-            &["RenameFlags::RENAME_", "NOREPLACE"],
+            &["RenameFlags::", "NOREPLACE"],
             &[
                 ".lock()\n        .map_err(|_| io::Error::other(",
                 "\"config history writer lock is poisoned\"))?;",
@@ -2772,7 +2773,7 @@ mod tests {
             .unwrap();
         let publication = selection
             + source[selection..]
-                .find(&["renameat2", "("].concat())
+                .find(&["renameat_with", "("].concat())
                 .unwrap();
         assert!(lock < selection && selection < publication);
 

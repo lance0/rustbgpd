@@ -25,7 +25,10 @@ ROOTS = (
     r"(?:src|crates|tests|docs|scripts|bench|examples|proto|tools|share|"
     r"\.cargo|\.github|fuzz)"
 )
-GENERATED_PATH_PREFIX_SOURCES = {"share/systemd/": "examples/systemd/"}
+GENERATED_PATH_PREFIX_SOURCES = {
+    "share/openrc/": "examples/openrc/",
+    "share/systemd/": "examples/systemd/",
+}
 BACKTICKED = re.compile(r"`([^`\s]+)`")
 BARE = re.compile(rf"(?<![\w/`.-])({ROOTS}/[\w./-]*[\w/])")
 IS_PATH = re.compile(rf"^{ROOTS}/")

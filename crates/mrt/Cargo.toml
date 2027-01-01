@@ -22,6 +22,7 @@ fuzz-support = []
 [dependencies]
 bytes.workspace = true
 nix = { workspace = true, features = ["dir", "feature", "fs", "user"] }
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # Warm-checkpoint content digests; already present in the workspace graph.

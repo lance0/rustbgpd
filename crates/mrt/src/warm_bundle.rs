@@ -32,9 +32,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::{OFlag, RenameFlags, open, openat, renameat2};
+use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::Mode;
 use nix::unistd::{UnlinkatFlags, geteuid, unlinkat};
+use rustix::fs::{RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -1914,15 +1915,15 @@ fn write_atomic_at(
         #[cfg(test)]
         fail_if(fault, stage(role, 2)).map_err(|source| io_error(&display, source))?;
         let publication = match role {
-            AtomicRole::Artifact => match renameat2(
+            AtomicRole::Artifact => match renameat_with(
                 &directory.file,
                 temp_name.as_str(),
                 &directory.file,
                 name,
-                RenameFlags::RENAME_NOREPLACE,
+                RenameFlags::NOREPLACE,
             ) {
                 Ok(()) => AtomicPublication::Created,
-                Err(Errno::EEXIST) => {
+                Err(rustix::io::Errno::EXIST) => {
                     verify_existing_entry(
                         directory,
                         name,
@@ -1945,29 +1946,29 @@ fn write_atomic_at(
                     cancel_at_boundary_if(fault, role, AtomicBoundary::DirectorySync)?;
                     return Ok(AtomicPublication::Reused);
                 }
-                Err(error) => return Err(io_error(&display, errno_io(error))),
+                Err(error) => return Err(io_error(&display, io::Error::from(error))),
             },
-            AtomicRole::Manifest => match renameat2(
+            AtomicRole::Manifest => match renameat_with(
                 &directory.file,
                 temp_name.as_str(),
                 &directory.file,
                 name,
-                RenameFlags::RENAME_EXCHANGE,
+                RenameFlags::EXCHANGE,
             ) {
                 Ok(()) => AtomicPublication::Replaced,
-                Err(Errno::ENOENT) => {
-                    renameat2(
+                Err(rustix::io::Errno::NOENT) => {
+                    renameat_with(
                         &directory.file,
                         temp_name.as_str(),
                         &directory.file,
                         name,
-                        RenameFlags::RENAME_NOREPLACE,
+                        RenameFlags::NOREPLACE,
                     )
-                    .map_err(errno_io)
+                    .map_err(io::Error::from)
                     .map_err(|source| io_error(&display, source))?;
                     AtomicPublication::Created
                 }
-                Err(error) => return Err(io_error(&display, errno_io(error))),
+                Err(error) => return Err(io_error(&display, io::Error::from(error))),
             },
         };
         committed = Some(publication);
@@ -2093,14 +2094,14 @@ fn rollback_atomic_destination(
                 .map_err(|source| io_error(&display, source))?;
         }
         AtomicPublication::Replaced => {
-            renameat2(
+            renameat_with(
                 &directory.file,
                 temp_name,
                 &directory.file,
                 name,
-                RenameFlags::RENAME_EXCHANGE,
+                RenameFlags::EXCHANGE,
             )
-            .map_err(errno_io)
+            .map_err(io::Error::from)
             .map_err(|source| io_error(&display, source))?;
         }
         AtomicPublication::Reused => return Ok(()),

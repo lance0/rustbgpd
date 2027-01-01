@@ -12,9 +12,10 @@ use std::sync::{Mutex, PoisonError};
 use jiff::Timestamp;
 use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, RenameFlags, open, openat, renameat, renameat2};
+use nix::fcntl::{AtFlags, OFlag, open, openat, renameat};
 use nix::sys::stat::{Mode, SFlag, fstatat};
 use nix::unistd::{PathconfVar, UnlinkatFlags, fpathconf, geteuid, unlinkat};
+use rustix::fs::{RenameFlags, renameat_with};
 use tracing::{debug, info, warn};
 
 use crate::types::MrtWriterConfig;
@@ -428,7 +429,8 @@ impl StagedFile {
 
     fn finish(self, cancelled: &AtomicBool) -> std::io::Result<u64> {
         self.finish_with(cancelled, |dir, tmp, name| {
-            renameat2(dir, tmp, dir, name, RenameFlags::RENAME_NOREPLACE)
+            renameat_with(dir, tmp, dir, name, RenameFlags::NOREPLACE)
+                .map_err(|error| Errno::from_raw(error.raw_os_error()))
         })
     }
 
