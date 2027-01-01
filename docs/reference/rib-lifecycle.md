@@ -2539,34 +2539,42 @@ in one turn. This
 threshold applies to ordinary loss outside graceful restart.
 [Admission and page sizing](../../crates/rib/src/manager/source_departure.rs).
 
-- While a primary UPDATE waits, private unicast, per-client best and FlowSpec
-  pages take up to 16 keys. A plain grouped unicast roster can stage up to 256 keys.
-  An independent, unicast-only UPDATE from another peer at the head of
-  the primary queue can run once the staged page finishes its receiver
-  pass. A conflicting head stays in place and holds later messages.
-- On an empty queue, or behind a head already known to conflict, the
-  actor can run consecutive delivery units for a nominal 10 ms. The limit
-  is 2.5 ms once a unit delivers FlowSpec rules, or unicast prefixes to a
+- With an UPDATE waiting at the head of the primary queue, ordinary private
+  unicast, ranked unicast and FlowSpec pages take up to 16 keys. Plain
+  groups without private receivers can stage up to 256 keys. An independent
+  UPDATE can run between pages under the rules above, never partway through
+  delivery of a page.
+- With both plain groups and private receivers, divide 16,384 by the
+  receiver count and round down, with a minimum of one and a maximum of
+  256 keys per page. An already inspected, unfenced head or a refusal
+  lookup caps that width at 16. If the queue was empty at setup and the
+  mixed keys could fit in one page, the actor checks the queue again
+  before opening that page.
+  Private delivery takes at most 16 keys and eight receivers at a time,
+  including for Add-Path. These are keys, not a limit on paths. Each plain
+  group stages the whole page. Mixed rosters with ranked groups, private
+  per-client best, resolved private ORR and private-only Add-Path keep
+  the 16-key page limit.
+- With an empty queue or a head known to conflict, the actor can run
+  consecutive delivery units for a nominal 10 ms. Once a unicast page is
+  open, a waiting UPDATE does not interrupt this loop. The page keeps its
+  width and receivers until delivery finishes. Dirty, forced, owing or
+  helper-stale receivers stop the loop but do not by themselves narrow a
+  mixed page. The actor yields when the page closes. The budget drops to
+  2.5 ms once a unit delivers FlowSpec rules, or unicast prefixes to a
   client outside an update group that has an export policy, or to one for
   which policy denied one of these prefixes. A private unicast or FlowSpec
   unit that has run for 2.5 ms also stops before its next client. If the pages
   belong to a restart, the end of a stale timer, an End-of-RIB, or a deleted
-  or replaced session, the actor runs one unit per turn. A quiet
-  private unicast or FlowSpec page is 65,536 divided by the receiver count,
-  with a minimum of one key and a maximum of 256. A quiet page for a plain
-  grouped unicast roster is up to 1,024 keys, whatever the roster size.
-  If every receiver of the family is grouped and at least one group uses
-  per-client best, the page limit is the smaller of 8,192 divided by the
-  roster size and 256 divided by the number of per-client best groups, but
-  at least 16 prefixes. Each such group ranks the page for itself, so with 16
-  or more of them pages stay at 16. Larger pages reduce the number of
-  small withdrawals. An independent UPDATE arriving during a page waits
-  for that page to finish.
-  Dirty, forced, owing or helper-stale receivers keep the narrow schedule.
-  Mixed private and grouped rosters, Add-Path send, private per-client best
-  and resolved ORR keep narrow unicast key pages. The actor checks the queue between units.
-  The late-arrival tests check the new best route before the last
-  withdrawal for private unicast, grouped unicast and FlowSpec.
+  or replaced session, the actor runs one unit per turn.
+- A quiet private unicast or FlowSpec page takes 65,536 divided by the
+  receiver count, with a minimum of one key and a maximum of 256. A quiet
+  page for plain groups alone takes up to 1,024 keys. If every receiver of
+  the family is grouped and at least one group uses per-client best, the
+  quiet limit is the smaller of 8,192 divided by the roster size and 256
+  divided by the number of per-client best groups, but at least 16 prefixes.
+  Each such group ranks the page for itself, so with 16 or more of them
+  pages stay at 16.
   [Actor tests](../../crates/rib/src/manager/tests/source_departure.rs).
 - An empty staging buffer for policy-filtered candidates needs no forced
   checkpoint around allocation or release. Owned buffers and nonempty
@@ -2664,6 +2672,8 @@ or a request to resend a client's table behind an export-policy change:
 ### What paced source departure and reload builds hold
 
 A large source departure or an accepted export-policy reload build splits its work into pages, but neither has a limit in seconds. Page limits bound one poll, not the job's length. While a source departs, summary reads can wait until the departure ends; gaps of about 10 seconds were measured in a large lab.
+
+A mixed departure holds one plain group stage at a time, with up to 240 more keys and their payloads than a 16-key stage, not a separate copy for every receiver.
 
 | Source departure | While the job is live |
 | --- | --- |

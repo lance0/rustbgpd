@@ -851,13 +851,22 @@ impl RibManager {
                     PrimaryTurn::with_head(pages, parked_head, next)
                 }
             };
+        } else if work.unicast.iter().zip(exporters).any(|(keys, kind)| {
+            kind == Exporters::MixedPlain && !keys.is_empty() && keys.len() <= WIDE_KEYS_PER_PAGE
+        }) {
+            // With no inspected head, one mixed page can consume several
+            // estimated batches. Check for an arrival across the setup yield.
+            work.primary = PrimaryTurn::CheckFrom {
+                head: None,
+                offset: 0,
+            };
         }
         self.source_departure = Some(work);
     }
 
     /// Nothing admissible waits behind the departure. A fenced FIFO head
     /// cannot run before the departure ends, so wider pages only bring it
-    /// forward. A lagging receiver keeps the narrow path.
+    /// forward. A lagging receiver stops the loop, not a pinned page.
     pub(super) fn source_departure_quiet(&self) -> bool {
         let fenced = self
             .source_departure
