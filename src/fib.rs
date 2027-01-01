@@ -938,6 +938,29 @@ impl FibOwnedState {
         Some(row)
     }
 
+    /// Whether a later prefix can still fill the limited table, so that this
+    /// changed best path never reaches the kernel. Until
+    /// [`Self::accept_planned`] it is no answer to a restart hold.
+    fn limit_undecided(&self, table: &FibTableConfig, projected: &FibRoute) -> bool {
+        let key = &projected.key;
+        table.max_routes.is_some()
+            && self.holds(key.prefix)
+            && (self.in_flight.contains_key(key)
+                || !self
+                    .routes
+                    .get(key)
+                    .is_some_and(|row| row.same_owned_row(projected)))
+    }
+
+    /// The limit decisions are final: what is still planned was accepted.
+    pub(crate) fn accept_planned(&mut self, intent: &FibIntent) {
+        if self.recovery.is_some() {
+            for key in intent.routes.keys() {
+                let _ = self.accept_best(key);
+            }
+        }
+    }
+
     /// Whether the restart still waits for a best path for this row.
     pub(crate) fn awaits_best(&self, row: &FibRoute) -> bool {
         row.replay == Replay::Awaited && self.holds(row.key.prefix)
@@ -1840,6 +1863,7 @@ impl FibIntentBuilder {
                 let projected = state.values.project(key, table.table, route, target);
                 let prior = owned
                     .as_deref_mut()
+                    .filter(|owned| !owned.limit_undecided(table.table, &projected))
                     .and_then(|owned| owned.accept_best(&key));
                 state.intent.insert_projected(
                     projected,

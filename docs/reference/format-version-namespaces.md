@@ -55,8 +55,11 @@ The namespaces deliberately do not share one policy:
   lists a newer release's history row as unreadable and skips recording
   (with a warning) while it exists, so it never reuses that row's sequence or
   evicts it.
-  start v0.87.0 with the existing FIB configuration and state directory and
-  verify the rewrite to v5 before upgrading.
+- **Known versions only** (FIB owned state). rustbgpd reads v5 and v6. It
+  quarantines any other version and starts without ownership of the old
+  routes. Only for a v1–v4 receipt, first start v0.87.0 with the existing FIB
+  configuration and state directory and verify the rewrite to v5 before
+  upgrading.
 - **Opaque equality values** (runtime snapshot tokens): tokens are keyed and
   process-local; the only supported operation is passing one back verbatim
   for equality comparison. Never parse a token or depend on its prefix, and

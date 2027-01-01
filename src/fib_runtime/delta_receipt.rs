@@ -30,7 +30,9 @@
 //! touched, which replace earlier ones for the same key. Every line is synced
 //! before the actor goes on, so a crash can only damage the last one. A damaged
 //! last line is ignored: its batch never reached the kernel (`stage`), or the
-//! staged entries still describe it (`settled`). Damage before that fails closed.
+//! staged entries still describe it (`settled`). Damage before that fails
+//! closed. One case is not noticed: if a line break is lost together with the
+//! end of the record before it, both lines count as the damaged last one.
 //!
 //! On load, entries for tables whose persisted signature no longer matches
 //! the current config are ignored by the same rules that filter base rows.
@@ -238,6 +240,25 @@ fn appended_payload(line: &[u8]) -> Option<&[u8]> {
     (checksum == line_checksum(payload).as_bytes()).then_some(payload)
 }
 
+/// Whether a damaged line starts with a whole record: then only the end of that
+/// record is damaged, and another record follows. A torn append stops inside
+/// its record or loses just the line end.
+fn hides_a_record(line: &[u8]) -> bool {
+    let Some((checksum, rest)) = line.split_at_checked(16) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(b" ") else {
+        return false;
+    };
+    let mut values =
+        serde_json::Deserializer::from_slice(rest).into_iter::<serde::de::IgnoredAny>();
+    if !matches!(values.next(), Some(Ok(_))) {
+        return false;
+    }
+    let (payload, tail) = rest.split_at(values.byte_offset());
+    tail.len() > 1 && checksum == line_checksum(payload).as_bytes()
+}
+
 /// `None` means the file belongs to another full receipt.
 fn read_sidecar(file: &File, base_generation: &str) -> Result<Option<Recovered>, String> {
     let file_length = file.metadata().map_err(|e| e.to_string())?.len();
@@ -277,7 +298,7 @@ fn read_sidecar(file: &File, base_generation: &str) -> Result<Option<Recovered>,
             .read_until(b'\n', &mut line)
             .map_err(|e| e.to_string())? as u64;
         let Some(payload) = appended_payload(&line) else {
-            if length + read == file_length {
+            if length + read == file_length && !hides_a_record(&line) {
                 break;
             }
             return Err("delta receipt is damaged before its last line".to_string());
@@ -1316,6 +1337,19 @@ mod tests {
         let (lengths, _) = journal_with_two_batches(&config);
         let mut bytes = std::fs::read(sidecar_path(path)).unwrap();
         bytes[lengths[0] + 40] ^= 1;
+        std::fs::write(sidecar_path(path), bytes).unwrap();
+        assert!(super::super::load_owned_state(&config).routes.is_empty());
+        assert!(!path.exists() && stale_sidecar_path(path).exists());
+    }
+
+    #[test]
+    fn a_damaged_line_end_before_the_last_line_owns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _) = base_and_journal(dir.path());
+        let path = config.owned_state_path.as_deref().unwrap();
+        let (lengths, _) = journal_with_two_batches(&config);
+        let mut bytes = std::fs::read(sidecar_path(path)).unwrap();
+        bytes[lengths[1] - 1] ^= 1;
         std::fs::write(sidecar_path(path), bytes).unwrap();
         assert!(super::super::load_owned_state(&config).routes.is_empty());
         assert!(!path.exists() && stale_sidecar_path(path).exists());
