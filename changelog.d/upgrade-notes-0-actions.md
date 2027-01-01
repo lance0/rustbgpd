@@ -60,10 +60,18 @@
   the state directory and its `activation/current/config.toml`. Pass the
   instance endpoint before each live `rbgp` command, normally
   `--addr unix:///var/lib/rustbgpd/<handle>/grpc.sock`.
-- Move traffic off kernel routes and verify the alternate path. Local routes
-  can disappear even if peers keep yours. Check free space and write access
-  to the state directory yourself: 0.90.4 skips the marker test. The new
-  daemon tests `gr-restart-check.toml` and refuses preparation on a
+- **Rolling back to 0.90.4 with `[[fib_tables]]`? Do not prepare the stop.**
+  Follow [Rollback with kernel route tables](../docs/how-to/deployment.md#rollback-with-kernel-route-tables)
+  instead of the stop below. The old daemon ignores the delta file and
+  rejects the entire v6 receipt, including routes with the default protocol.
+- Move traffic off kernel routes and verify the alternate path. Even after
+  preparation, 0.90.4 tries to remove unicast routes at shutdown. Check
+  [both families after upgrade](../docs/how-to/deployment.md#upgrade).
+  Upgrade the daemon before using a custom `protocol`: older servers
+  ignore the RPC field. Include the number on [each full table upsert](../docs/reference/configuration.md#changing-the-route-protocol).
+- Check free space and write access to the state directory yourself:
+  0.90.4 skips the marker test. The new daemon tests `gr-restart-check.toml`
+  and refuses preparation on a
   write failure or a delay over five seconds. Check socket directory
   permissions too: the daemon must be able to create its Unix socket.
   ```sh
@@ -74,7 +82,7 @@
   Treat the shortest known retention time shown by the new CLI as an
   upper bound. Allow dynamic peers time to dial back.
   To cancel, run `sudo -u rustbgpd rbgp prepare-restart --cancel`.
-- [Prepare before rollback too](../docs/reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors).
+- Without kernel tables, [prepare before rollback](../docs/reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors).
   Without preparation, a plain Graceful Restart (GR) peer drops routes
   on the shutdown notification. A peer that negotiated Notification GR
   (RFC 8538) can keep them on either stop.
@@ -108,7 +116,8 @@
   file with the old binary **before stopping**. Reconcile later edits.
   Remove `local_address`, `local_asn` and `local_asn_mode` from neighbors
   and peer groups and `rank_by_validation` from `[rpki]` (even `false`).
-  Install the rollback file only after stopping.
+  Omit `protocol` from `[[fib_tables]]` even for 186. Install the rollback
+  file only after stopping.
 
 ##### RPKI and ASPA
 

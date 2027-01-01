@@ -4401,8 +4401,9 @@ rbgp rib fib --limit 100
 
 Returns one row per desired route, daemon-owned route, or one-pass
 reconciliation outcome in the ADR-0061 general unicast Linux FIB runtime.
-The runtime is default-off and only starts when at least one `[[fib_tables]]`
-block is configured. `state` is a `FibRouteState` enum (`FIB_ROUTE_STATE_INSTALLED`,
+Route installation requires at least one `[[fib_tables]]` entry at startup.
+With none, a [recovery worker](configuration.md#shutdown-and-table-retirement)
+can still withdraw old routes. `state` is a `FibRouteState` enum (`FIB_ROUTE_STATE_INSTALLED`,
 `FIB_ROUTE_STATE_REJECTED`, `FIB_ROUTE_STATE_FAILED`, or
 `FIB_ROUTE_STATE_UNRESOLVED`); `reason`
 carries values such as `owned`, `restart_hold`, `foreign_route_exists`,
@@ -4474,13 +4475,10 @@ table/metric/reason set, the configured `max_routes` (`0` for non-limit
 reasons), the status sample cap, and whether the sample is complete. When any
 rows are omitted, `rbgp rib fib` also prints a `Sampling:` summary line in
 human output (even without `--limit`). Pagination still applies only to
-surfaced rows: `total_count` does not include suppressed rows. A pre-existing
-kernel row in a
-configured table is reported as `foreign_route_exists`; the protocol is not
-ownership proof by itself because another daemon can use the same protocol
-marker. A row rustbgpd previously owned but later finds changed by another
-writer is reported as `owned_route_drifted`; the daemon releases ownership and
-does not delete that replacement on a later withdraw.
+surfaced rows: `total_count` does not include suppressed rows. See [FIB route status](operations.md#view-general-fib-route-status) for the
+difference between a foreign route and one that changed under rustbgpd.
+The daemon releases ownership of a changed route and does not delete the
+replacement on a later withdrawal.
 
 ---
 
@@ -6448,7 +6446,7 @@ Daemon lifecycle, health checks, and metrics.
 | `GetHealth` | Returns health status, uptime, active peers and `total_routes` (best routes across all Loc-RIB families, not just unicast); core actor probes are bounded by the same 200 ms deadline as HTTP `/readyz` |
 | `GetMetrics` | Returns Prometheus metrics as text. Returns `INTERNAL` if the render thread cannot start; retry once resources are available. Returns `DEADLINE_EXCEEDED` when waiting for the shared one-at-a-time render slot plus the render itself exceeds 5 s; the render itself is not canceled |
 | `Shutdown` | Requests ordinary shutdown, sending a Cease to every neighbor, including peers `PrepareRestart` would have spared. `OK` acknowledges the request, not Cease delivery or process exit. The daemon logs the optional `reason` as text. |
-| `PrepareRestart` | Prepares the running daemon for one planned restart, for 5 minutes: the next SIGTERM or SIGINT closes eligible static neighbors (configured address, plain Graceful Restart, no negotiated EVPN family, and the daemon does not forward for a negotiated family) without a NOTIFICATION, so they keep the routes. Dynamic and interface-only neighbors still get a Cease. Returns for each neighbor what the stop would do, how long at most the neighbor keeps the routes, whether it is dynamic (`is_dynamic`), and whether the daemon forwards for a family of its session (`kernel_routes`). Both fields are optional; absence means the daemon does not report it. Only `[[fib_tables]]` routes stay in the kernel during the restart, so traffic on the kept routes of a forwarding session can be lost until the daemon is back. `cancel = true` ends the preparation. `FAILED_PRECONDITION` while the last start is not finished, the restart marker cannot be written to the state directory within 5 seconds, or the daemon is shutting down; `ABORTED` when a later call replaced this one. Outside the narrow v1 contract; servers before v0.90.1 return `UNIMPLEMENTED`. Servers through v0.90.4 lack the disk check. See [Planned restart](operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors) |
+| `PrepareRestart` | Prepares the running daemon for one planned restart, for 5 minutes: the next SIGTERM or SIGINT closes eligible static neighbors (configured address, plain Graceful Restart, no negotiated EVPN family, and the daemon does not forward for a negotiated family) without a NOTIFICATION, so they keep the routes. Dynamic and interface-only neighbors still get a Cease. Returns for each neighbor what the stop would do, how long at most the neighbor keeps the routes, whether it is dynamic (`is_dynamic`), and whether the daemon forwards for a family of its session (`kernel_routes`). Both fields are optional; absence means the daemon does not report it. A [prepared stop](configuration.md#prepared-restart) can keep unicast FIB routes, but `kernel_routes` does not promise forwarding continuity. `cancel = true` ends the preparation. `FAILED_PRECONDITION` while the last start is not finished, the restart marker cannot be written to the state directory within 5 seconds, or the daemon is shutting down; `ABORTED` when a later call replaced this one. Outside the narrow v1 contract; servers before v0.90.1 return `UNIMPLEMENTED`. Servers through v0.90.4 lack the disk check. See [Planned restart](operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors) |
 | `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), canceling an unfinished queued or in-flight dump while leaving an already-published file committed. Returns `FAILED_PRECONDITION` when MRT export is not configured, `UNAVAILABLE` when the manager cannot accept the trigger, and `INTERNAL` for any manager failure: preflight, snapshot, encode, or write (no file published), or a post-rename sync failure (final file remains on disk) |
 
 **Error answers.** Besides [those of every method](#error-answers-by-service):

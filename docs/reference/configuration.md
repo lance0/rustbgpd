@@ -3128,13 +3128,9 @@ Graceful Restart is enabled by default. rustbgpd implements:
   one of its families was removed. Control-plane-only families advertise
   F=1, independently of R,
   under the [per-family role rules](rfc-notes.md#3--graceful-restart-capability).
-  rustbgpd does not restore routing state or verify kernel-state survival.
-  The optional shutdown warm checkpoint is publication-only and does not
-  change that claim.
-  ADR-0061 FIB programming is opt-in and scoped; crash recovery re-owns only
-  exact-match rows recorded in `fib-owned.json` (see
-  [`[[fib_tables]]`](#fib_tables)), and other crash-left rows are reported as
-  foreign rather than adopted.
+  A warm checkpoint does not restore the RIB. The unicast FIB checks
+  [recorded routes against Linux](#recovering-kernel-routes), but cannot
+  prove forwarding survived the outage.
 
 ```toml
 [[neighbors]]
@@ -6926,15 +6922,11 @@ allowed_neighbors = ["198.51.100.2"]
 max_routes = 1000
 ```
 
-When at least one table is configured on Linux, rustbgpd starts a
-level-triggered reconciler that projects Loc-RIB best routes into the
-declared tables only. The actor preserves foreign kernel rows, writes
-routes with the configured table, metric and protocol (default 186, `bgp`), attempts to
-drain daemon-owned rows on coordinated shutdown, and publishes per-route
-status through `RibService.ListFibRoutes` and
-`rbgp rib fib`. The actor also writes a crash-recovery owned-state
-file at `<runtime_state_dir>/fib-owned.json` so an ungraceful process
-restart can recover routes the previous rustbgpd instance installed.
+On Linux, rustbgpd installs eligible Loc-RIB best routes only in the
+configured tables. It preserves foreign routes. Check `rbgp rib fib` or
+`RibService.ListFibRoutes` for [per-route status](operations.md#view-general-fib-route-status).
+Before a stop, check whether to [keep routes for replay](#prepared-restart)
+or [withdraw them](#shutdown-and-table-retirement).
 
 After a complete kernel read, rustbgpd can update just the prefixes whose
 install candidates changed. It uses a separate route and interface
@@ -6947,21 +6939,34 @@ After a change to any other route or interface on the host, even in an
 unrelated table, the next update is a full pass.
 The 30-second periodic check remains independent of these updates.
 
-Keep `fib-owned.json` and `fib-owned.json.delta` together. The second file
-records changes since the last full receipt, including pending replacements
-and confirmed removals. Each update appends and syncs two lines that hold only
-its own routes, one before and one after the kernel write. At 16 MiB the file
-is rewritten with the latest state of each route. A line cut short by a crash
-or a full disk is ignored. The file applies only to the generation of the first
-file that it names. If the changes are otherwise unreadable, the daemon cannot
-trust the older receipt alone. It sets both files aside, the second as
-`fib-owned.json.delta.stale`, and starts with no owned routes. A full receipt
-supersedes both. It is written after 16,384 different changed routes, and by a
-full pass that changes routes. Before downgrading to a
-version that reads only `fib-owned.json`, stop the daemon normally and check
-that the managed routes have drained.
+### Kernel route records
 
-**Changing the protocol.** Choose a [locally unused number](../how-to/deployment.md#running-unicast-bgp-beside-frr-zebra).
+Keep `fib-owned.json` and `fib-owned.json.delta` together in `runtime_state_dir`.
+The first file records which routes rustbgpd owns. Small updates record
+only the affected routes in the delta, before and after the kernel write.
+That includes attempted replacements and confirmed removals. A full receipt
+supersedes the delta. Without the delta, the next start can miss a change
+and leave routes forwarding without an owner.
+
+The delta holds up to 16,384 distinct route keys. Before exceeding
+that limit, the daemon tries to write a full receipt and runs a full pass.
+It compacts the delta
+when the next write would exceed twice its initial record size, with a
+minimum threshold of 16 MiB and a maximum of 64 MiB.
+
+At startup rustbgpd ignores an incomplete final append, not a damaged
+first line. It sets aside a delta from another receipt generation as
+`fib-owned.json.delta.stale`. If it
+cannot read or parse the matching delta, it tries to set **both** files aside
+and starts with no owned routes. See [recovery](#recovering-kernel-routes).
+
+### Changing the route protocol
+
+Choose a [locally unused number](../how-to/deployment.md#running-unicast-bgp-beside-frr-zebra).
+Upgrade the daemon first: older servers ignore the new RPC field. Include
+`--protocol` on every `rbgp fib-table set` for a custom table. Omission
+resets the protocol to 186.
+
 A protocol-only change keeps the table signature. For each matching owned
 route with a current best path, rustbgpd requests a replacement at the same
 key, without deleting the route first. This also applies after an offline
@@ -6970,15 +6975,11 @@ both the old and attempted values. On restart rustbgpd checks which value
 matches the live route. A withdrawal names the recorded protocol, even
 while a different one is configured.
 
-**Downgrade to 0.90.4.** A default-only receipt uses v5 (implicit 186).
-A table or an outstanding route with another protocol requires v6, with
-an explicit protocol on each route. Version 0.90.4 rejects the `protocol`
-option and quarantines a v6 receipt as a whole, losing ownership even
-of default routes in it. The kernel can keep forwarding those routes.
-Stop the current daemon normally and check both families for leftover
-rows under **all** numbers used, including 186. If any remain, recover
-with the current binary, config and receipts and finish the drain before
-removing the option and starting the old version.
+A default-only receipt uses v5 (implicit 186). A custom table or an
+outstanding route with another protocol requires v6 (explicit protocols).
+Before downgrading, follow [Rollback with kernel route tables](../how-to/deployment.md#rollback-with-kernel-route-tables).
+
+### Next-hop retries
 
 Unscoped, same-family, non-link-local next hops whose complete Add/Replace
 target Linux rejects with the family-specific unreachable errno, and targets
@@ -6990,15 +6991,20 @@ an `RTM_NEWROUTE` (`fe80::/64`) or `RTNLGRP_LINK` link-up event matching a
 held scoped link-local next hop's output interface, and the periodic reconcile
 all wake retries. These holds are derived runtime state and are not persisted.
 
-Peer and route-count guardrails are enforced before any kernel apply.
-If `allowed_peer_groups` or `allowed_neighbors` is non-empty, a best
-route is eligible when its source peer matches either allow-list. If
-`max_routes` is set and the eligible route count for that table exceeds
-the cap, the table freezes for that pass: still-eligible owned rows stay in
-place, and owned rows that are no longer eligible are removed. No new
-growth or replacements are emitted, and over-cap candidates that are not
-already owned are reported as `route_limit_exceeded`. Normal reconciliation
-resumes once the eligible count is at or below the cap.
+### FIB route limits
+
+If either `allowed_peer_groups` or `allowed_neighbors` is nonempty, the
+source peer must match at least one list. `allowed_neighbors` accepts
+addresses not in `[[neighbors]]`, including dynamic peers. A link-local
+address matches on every interface. Use `allowed_peer_groups` to distinguish
+peers that share an address.
+
+`max_routes` covers both address families together. If current eligible
+best paths alone exceed it, the table freezes for that pass. The daemon
+keeps still-eligible owned routes and removes ineligible ones. It neither
+grows the table nor replaces existing routes. New candidates show
+`rejected/route_limit_exceeded`. The [restart hold](#start-after-a-crash)
+can also use slots, but current best paths take priority.
 
 A row that Linux removes from a frozen table, for example with its link, comes
 back with the next hops it had. This needs room for all recorded rows, and the
@@ -7011,32 +7017,31 @@ Raise `max_routes` or reduce the number of eligible routes. The daemon then
 installs the current best paths, which can take two passes. The
 rejected status list is sampled for very large over-cap tables so the cap
 does not produce an unbounded API payload.
-`allowed_neighbors` entries are not required to appear in `[[neighbors]]`;
-this keeps the knob usable for dynamic-neighbor ranges and staged peers.
-`allowed_neighbors` matches bare IP addresses (without an interface scope), so
-a link-local address shared across multiple interfaces admits neighbors on
-every interface; use `allowed_peer_groups` when you need a per-neighbor limit.
 
-A protocol number alone cannot prove ownership. A route that already
-exists in a configured table before this daemon instance owns it is
-reported as `foreign_route_exists`, even if its protocol matches. Crash
-recovery uses the persisted owned-state file, an unchanged signature for the
-row's `[[fib_tables]]` entry, and an exact live-kernel value match; if any of
-those checks fail, the row stays foreign. A state file with an unsupported
-(newer) version, or whose payload shape contradicts its version, is renamed to
-`fib-owned.json.stale` and nothing is owned. If rustbgpd cannot read or parse
-a regular receipt file, it also tries to set the file aside under that name
-and starts with no owned routes. A changed table signature only
-drops that table's rows: the file is copied to `fib-owned.json.stale` as
-evidence and unchanged tables keep their owned routes. Each reconcile pass records the
-routes it is about to install or replace before it sends them to the
-kernel, and every write fsyncs the file and its directory, so a crash at
-any point in a pass leaves the rows it installed recoverable. If that write
-fails, the pass holds its installs and replacements (status
+### Recovering kernel routes
+
+A protocol number alone cannot prove ownership. The daemon checks live
+routes against the [receipt and delta](#kernel-route-records). The table
+ID, metric, prefix, protocol and next hops must match. If the daemon never
+owned the route, it reports `foreign_route_exists` and leaves it alone.
+An unreadable, malformed or unsupported receipt means no ownership. The
+daemon tries to rename the file to `fib-owned.json.stale`.
+
+After an offline edit, the table signature must also match unless the
+previous daemon [recorded a prepared stop](#prepared-restart). Changing
+only `protocol` preserves the signature. For other changes rustbgpd copies
+the receipt to `fib-owned.json.stale` and gives up ownership only in the
+changed tables. An interrupted live edit can leave two sets of signatures.
+
+Before an install or replacement, rustbgpd saves the intended routes.
+It syncs each delta append and syncs the directory when publishing a new
+file. If the write fails, the pass holds installs and replacements (status
 `owned_state_persist_failed`, metric
 `bgp_fib_owned_state_persist_failures_total`) while removals continue, and
 a runtime table change that cannot be recorded is reverted rather than
-reported as applied. A runtime table change records both the previous and the new table set, because
+reported as applied.
+
+A runtime table change records both the previous and the new table set, because
 the config file is saved only after the change is applied: a restart under
 either set keeps that set's rows, and rows in a table unique to one recorded
 generation that the restarted config no longer declares are withdrawn when
@@ -7076,25 +7081,38 @@ shutdown cleanup. It also defers a delete if an earlier route could match
 the same request. These checks use the last kernel dump and do not serialize
 changes another writer makes to the same prefix between the dump and the write.
 
-**Hosts that run systemd-networkd.** By default, networkd removes routes it
-did not configure, and that includes the routes rustbgpd installed. It does
-so when it restarts, when an interface is reconfigured, and when a reload
-finds a changed file. rustbgpd installs the routes again, but traffic can be
-lost in between. networkd also keeps its own copy of every route: about
-370 MiB with a full IPv4 and IPv6 table in a test on Debian 13. Turn both off
-before you add a table:
+### Hosts that run systemd-networkd
+
+By default, networkd tracks routes it did not configure and can delete
+them on restart, interface reconfiguration or reload of a changed file.
+This includes `install_blackhole_discard` routes. Traffic can be lost
+before rustbgpd reinstalls them. Check whether other services need this
+behavior. To stop networkd managing foreign routes, set:
 
 ```ini
 # /etc/systemd/networkd.conf.d/rustbgpd.conf
 [Network]
 ManageForeignRoutes=no
+ManageForeignRoutingPolicyRules=no
 ```
 
 Run `systemctl restart systemd-networkd` while rustbgpd has no routes
 installed. The default also applies to routes from
-`install_blackhole_discard`.
+`install_blackhole_discard`. See
+[host sizing with full feeds](../how-to/size-a-host.md#small-routers-with-full-internet-feeds).
 
-**Start after a crash.** On the same boot, rustbgpd keeps matching kernel
+rustbgpd does not write to the Linux `main` table (`254`). To forward traffic
+through a configured table, add a routing policy rule, for example
+`ip rule add lookup 1000`, or a `[RoutingPolicyRule]` section in
+`systemd-networkd` so that it survives reboots.
+
+`ip link set DEV down` makes Linux remove the routes through that interface,
+also with `ManageForeignRoutes=no`. rustbgpd installs them again when the
+interface returns.
+
+### Start after a crash
+
+On the same boot, rustbgpd keeps matching kernel
 routes while neighbors send their tables again. It applies new best routes
 and changed next hops immediately. Until the table first accepts a best path
 for a prefix, it waits to withdraw the old route, which `rbgp rib fib` shows
@@ -7104,14 +7122,20 @@ A best path that the table does not accept is no answer yet. This covers the
 allow-lists, a next hop that the table cannot use, and the route limit.
 Another neighbor may still send a route that the table accepts. After the
 wait, the usual rules apply. IPv4 and IPv6 finish independently.
-A family finishes when every enabled, configured neighbor for that family
-has sent End-of-RIB, or when the longest applicable `gr_restart_time`
-expires (default 120 seconds). A neighbor without Graceful Restart may send
-no End-of-RIB. Opening its session does not release the old routes. A neighbor
+
+For each family, the daemon waits for End-of-RIB from the static and
+interface-only neighbors enabled for that family at startup, or until the
+restart deadline. Both families share one deadline. Without a valid restart
+marker, it runs from startup for the longest applicable `gr_restart_time`
+among GR-enabled sources (120 seconds if none supplies a nonzero value).
+A valid marker supplies the remaining time instead. Even at the deadline,
+rustbgpd waits for any deferred selection in that family to finish.
+
+A neighbor without Graceful Restart may send no End-of-RIB. Opening its
+session does not release the old routes. A neighbor
 that loses its session before the family finishes must send End-of-RIB again.
-The neighbors are those that were enabled at the start. A neighbor that a
-reload deletes during the wait is no longer waited for, even if it is added
-again. One that you disable during the wait can make it last until the
+Deleting a neighbor during the wait removes it from the set, even if
+you add it again. One that you disable during the wait can make it last until the
 deadline. One that you enable or add does not extend it.
 If a configured dynamic neighbor range can supply a table, the affected
 families wait until the deadline. The set of clients that will reconnect
@@ -7120,7 +7144,9 @@ is unknown. An answer for a prefix still ends its wait immediately.
 `max_routes` counts waiting routes across both families. Current eligible
 best paths take priority. If one needs a slot, rustbgpd withdraws a waiting
 route before installing it. Remaining slots go to waiting routes in prefix
-order (IPv4 first, then IPv6, by address and prefix length). If a withdrawal
+order (IPv4 first, then IPv6, by address and prefix length). A recorded route
+that is missing from the kernel also takes a slot during the wait, so a
+waiting route that is present can be withdrawn. If a withdrawal
 fails or an alias makes it unsafe, that route still counts toward the limit.
 This also applies after a crash: an install recorded before the kernel
 request does not entitle a missing route to bypass the limit.
@@ -7142,15 +7168,20 @@ the receipt alone. Until replay finishes, a retained route can still point
 to an unreachable next hop. Check forwarding independently of BGP session
 state.
 
-**Prepared restart.** After `PrepareRestart`, a signal stop with a renewed
-restart marker leaves the routes in place. The next start uses the remaining
-marker time and waits for any deferred selection to finish. If renewal
-fails, the daemon stops normally. The stop records that the routes were kept
-on purpose, so you can edit `[[fib_tables]]` before the next start on the
+### Prepared restart
+
+After [`rbgp prepare-restart`](operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors),
+a signal stop keeps unicast FIB routes only if the daemon renews the restart
+marker. Otherwise it attempts an [ordinary drain](#shutdown-and-table-retirement).
+This feature needs the new daemon on both sides. See the [upgrade](../how-to/deployment.md#upgrade)
+and [rollback](../how-to/deployment.md#rollback-with-kernel-route-tables) exceptions.
+
+The daemon records that it kept the routes on purpose, so you can edit
+`[[fib_tables]]` before the next start on the
 same boot. That start finds the rows by `table_id` and `metric`. It withdraws
 those of a table or address family that is gone and treats the others as
-above. If the stop cannot write that record, it logs a warning, and the next
-start takes over only the routes of tables with unchanged settings. Only
+in [Start after a crash](#start-after-a-crash). If the stop cannot write that
+record, it logs a warning. The next start uses the usual signature checks. Only
 matching kernel rows are changed or removed. Without a later
 start, the routes stay in the kernel until a reboot or until you delete
 them. Keeping local routes does not set the
@@ -7161,14 +7192,18 @@ forwarding survived for the entire family, including other forwarding
 owners, the interfaces and next hops, through the outage and until selection
 finishes. The receipt alone cannot establish that.
 
-**Shutdown and table retirement.** An ordinary stop records the drain
-before deleting routes. A restart during cleanup resumes reconciliation
-without another replay delay. If the record cannot be written, for example
-on a full disk, the daemon logs a warning and deletes the routes anyway. The daemon allows up to 90 seconds, leaving
-30 seconds of the supplied service's 32-minute stop limit for teardown.
-It logs progress every five seconds and reports any rows still owned.
+### Shutdown and table retirement
 
-It deletes the recorded rows that a kernel dump shows,
+An ordinary stop records the drain before deleting routes. If cleanup stops
+partway through, the next start resumes without another replay delay. If the
+record write fails, the daemon warns and tries to withdraw the routes anyway.
+
+Cleanup gets **at most 90 seconds**. It ends sooner if the daemon has
+already spent most of the service's 32-minute stop allowance: the last
+30 seconds are reserved for teardown. The log reports progress every five
+seconds and any rows still owned at the end.
+
+The daemon deletes the recorded rows that a kernel dump shows,
 and reads up to two more times if a recorded row is missing. A row that no
 dump shows stays in the owned state for the next start, and the warning below
 counts it. The daemon sends no delete for it, because the same request could
@@ -7187,7 +7222,7 @@ remove the table by live reload and check `ip -N -4 route show table 1000`
 and `ip -N -6 route show table 1000`. If shutdown was incomplete,
 restart with the original configuration and receipt first. Editing the
 file while stopped does not create a two-generation transition receipt.
-If you remove all tables offline, rustbgpd leaves the routes alone unless
+Without a prepared stop, removing all tables offline leaves routes in place unless
 one of the recorded table sets was empty. If you added table B alongside
 table A at runtime and restart with only A, rustbgpd may withdraw B's
 matching routes. The saved record cannot distinguish removing B offline
@@ -7203,13 +7238,13 @@ delete other writers' routes at any metric.
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `name` | string | yes | -- | Operator-facing table name used in status output. Must be unique and match rustbgpd's identifier rules |
-| `table_id` | u32 | yes | -- | Linux route table id. Must be unique and cannot be `0`, `252`, `253`, `254`, or `255` |
+| `table_id` | u32 | yes | -- | Linux route table id. Must be unique and cannot be `0`, `252`, `253`, `254` (`main`), or `255` |
 | `metric` | u32 | yes | -- | Kernel route metric, `1` through `4294967295`. Part of the daemon-owned route identity. Linux treats `0` as unset: IPv6 uses `1024`, and an IPv4 delete can match any metric |
 | `protocol` | u8 | no | `186` | Linux route protocol (`bgp` by default). Use `5` through `255` except `197`, reserved for SRv6. Check for conflicts on the host |
 | `families` | string[] | no | `["ipv4_unicast", "ipv6_unicast"]` | Address families eligible for install. Only IPv4 and IPv6 unicast are accepted |
 | `allowed_peer_groups` | string[] | no | `[]` | Optional source peer-group allow-list. Entries must reference existing `[peer_groups.NAME]` blocks |
 | `allowed_neighbors` | string[] | no | `[]` | Optional source neighbor-address allow-list. Entries must parse as bare IPv4 or IPv6 addresses (a shared link-local address matches on every interface; use `allowed_peer_groups` for a per-neighbor limit) |
-| `max_routes` | u32 | no | unset | Optional hard cap. `0` is rejected; exceeding the cap freezes existing owned rows and suppresses growth for that table |
+| `max_routes` | u32 | no | unset | Positive [route limit](#fib-route-limits) shared by both families. Counts routes waiting for replay |
 | `maximum_paths` | u32 | no | `1` | Unicast multipath/ECMP: install up to N equal-cost next-hops per prefix as a kernel `RTA_MULTIPATH` route (ADR-0066). `1` (or unset) = single next-hop, today's behavior. Validated `>= 1`, capped at 256 |
 | `maximum_paths_ebgp` | u32 | no | unset | Per-class ECMP cap for **eBGP** groups (FRR's `maximum-paths`). Overrides `maximum_paths` for eBGP best routes; falls back to `maximum_paths` then `1`. Validated `>= 1`, capped at 256 |
 | `maximum_paths_ibgp` | u32 | no | unset | Per-class ECMP cap for **iBGP** groups (FRR's `maximum-paths ibgp`). Overrides `maximum_paths` for iBGP best routes; falls back to `maximum_paths` then `1`. Validated `>= 1`, capped at 256 |
@@ -7251,9 +7286,8 @@ again.
 **gRPC / CLI runtime CRUD** (same lifecycle rules as SIGHUP): `RibService`
 exposes `SetFibTable` (create-or-replace by name — the request carries the full
 table definition, not a patch), `DeleteFibTable`, and `ListFibTables`, surfaced
-as `rbgp fib-table {list,set,delete}`. Include `--protocol` on every `set`
-of a custom table: omission resets it to 186. Upgrade the daemon first;
-an older server ignores the new field. A `set` that changes `table_id` or
+as `rbgp fib-table {list,set,delete}`. See [Changing the route protocol](#changing-the-route-protocol)
+before replacing a custom table. A `set` that changes `table_id` or
 `metric` for an existing name is a table-key move: the old kernel rows withdraw
 and the new table back-fills. The candidate is validated against the live config
 (reserved/duplicate ids, families, ECMP caps, peer-group references) before it
