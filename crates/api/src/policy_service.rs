@@ -7885,6 +7885,72 @@ policy client-x {
         );
     }
 
+    /// `ComparePolicy` enforces the same 255-ASN cumulative prepend bound as
+    /// config load, across both candidate-only chains and `--replace` splices.
+    #[tokio::test]
+    async fn compare_policy_enforces_chain_prepend_bound() {
+        let source = "\
+policy p1 { term t { prepend as 65001 150; accept } }
+policy p2 { term t { prepend as 65002 105; accept } }
+policy p3 { term t { prepend as 65002 106; accept } }
+";
+        let ok = run_compare(
+            vec![test_route("192.0.2.0", 24)],
+            None,
+            compare_request(source, &["p1", "p2"], ""),
+        )
+        .await
+        .expect("exact 255-ASN chain fits");
+        assert!(ok.compiled);
+        assert_eq!(ok.newly_rejected, 0);
+
+        let error = run_compare(
+            vec![test_route("192.0.2.0", 24)],
+            None,
+            compare_request(source, &["p1", "p3"], ""),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(
+            error.message().contains("256") && error.message().contains("255"),
+            "{}",
+            error.message()
+        );
+
+        // Replacing one member also sums the retained installed member's bound.
+        let file = rustbgpd_policy::rpol::RpolFile::parse(
+            "policy keep { term t { prepend as 65001 150; accept } }
+             policy old { term t { accept } }
+",
+        )
+        .unwrap();
+        let mut store = rustbgpd_policy::sets::SetStore::new();
+        let installed = rustbgpd_policy::PolicyChain::from_named(vec![
+            rustbgpd_policy::NamedPolicy::from_rpol(
+                "keep".into(),
+                Arc::new(file.compile_policy("keep", &[], &mut store).unwrap()),
+            ),
+            rustbgpd_policy::NamedPolicy::from_rpol(
+                "old".into(),
+                Arc::new(file.compile_policy("old", &[], &mut store).unwrap()),
+            ),
+        ]);
+        let error = run_compare(
+            vec![test_route("192.0.2.0", 24)],
+            Some(&installed),
+            compare_request(source, &["p3"], "old"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(
+            error.message().contains("256") && error.message().contains("255"),
+            "{}",
+            error.message()
+        );
+    }
+
     /// `prepend as self` resolves to the daemon's ASN even when the peer has
     /// no export chain to carry one.
     #[tokio::test]

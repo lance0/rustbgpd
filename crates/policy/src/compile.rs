@@ -42,10 +42,10 @@ const CHAIN_LOOP_FUEL_LIMIT: &str =
 /// Each policy, term, action, guard and value-expression node counts once.
 /// Loop bodies count once structurally, and repeated members count separately.
 /// [`Self::add_policy`] also sums each member's static named-set loop
-/// iterations against `MAX_EVAL_COST`.
+/// iterations against `MAX_EVAL_COST`, and the ASNs its members can prepend
+/// to one route by [`crate::engine::MAX_PREPEND_ASNS`].
 /// [`Self::add_named`] also bounds the chain's merged dataset table by the
-/// [`MAX_UNIT_DATASETS`] slots one evaluation pins, and the ASNs its members
-/// can prepend to one route by [`crate::engine::MAX_PREPEND_ASNS`].
+/// [`MAX_UNIT_DATASETS`] slots one evaluation pins.
 /// Public infallible compilation and hand-built IR remain trusted embedding
 /// boundaries; callers accepting untrusted chains must check this budget.
 #[derive(Debug)]
@@ -110,23 +110,36 @@ impl ChainNodeBudget {
         })
     }
 
-    /// Charge one compiled policy, stopping at the first node or static
-    /// loop-iteration total over the limit.
+    fn add_prepend_bound(&mut self, bound: u64) -> Result<(), String> {
+        self.prepends = self.prepends.saturating_add(bound);
+        let limit = crate::engine::MAX_PREPEND_ASNS;
+        if self.prepends > limit as u64 {
+            return Err(format!(
+                "the chain can prepend {} ASNs to one route; at most {limit} fit",
+                self.prepends
+            ));
+        }
+        Ok(())
+    }
+
+    /// Charge one compiled policy, stopping at the first node, static
+    /// loop-iteration, or cumulative `AS_PATH` prepend total over the limit.
     ///
     /// # Errors
-    /// Returns a diagnostic when the cumulative chain exceeds the node cap or
-    /// `MAX_EVAL_COST` static loop iterations.
-    pub fn add_policy(&mut self, policy: &CompiledPolicy) -> Result<(), &'static str> {
+    /// Returns a diagnostic when the cumulative chain exceeds the node cap,
+    /// `MAX_EVAL_COST` static loop iterations, or
+    /// [`crate::engine::MAX_PREPEND_ASNS`] prepended ASNs.
+    pub fn add_policy(&mut self, policy: &CompiledPolicy) -> Result<(), String> {
         if self.exhausted(1) || policy.terms.iter().any(|term| self.term_exhausted(term)) {
-            return Err(CHAIN_NODE_LIMIT);
+            return Err(CHAIN_NODE_LIMIT.to_owned());
         }
         self.static_loop_iterations = self
             .static_loop_iterations
             .saturating_add(policy.static_loop_iterations);
         if self.static_loop_iterations > crate::eval::MAX_EVAL_COST {
-            return Err(CHAIN_LOOP_FUEL_LIMIT);
+            return Err(CHAIN_LOOP_FUEL_LIMIT.to_owned());
         }
-        Ok(())
+        self.add_prepend_bound(policy.prepend_bound)
     }
 
     /// Charge one named member using the same IR accounting for both frontends.
@@ -141,29 +154,18 @@ impl ChainNodeBudget {
     /// ASNs to one route than [`crate::engine::MAX_PREPEND_ASNS`].
     pub fn add_named(&mut self, named: &NamedPolicy, store: &mut SetStore) -> Result<(), String> {
         self.add_named_nodes(named, store)?;
-        // Prepends accumulate across the chain, so the members' bounds add.
-        // A TOML policy runs one statement, so it adds its largest.
-        let bound = match named.rpol.as_deref() {
-            Some(chain) => chain
-                .policies
-                .iter()
-                .map(|policy| policy.prepend_bound)
-                .fold(0, u64::saturating_add),
-            None => named
+        // `.rpol` members already charged each policy's `prepend_bound`
+        // through `add_policy` above. A TOML policy runs one statement, so it
+        // adds its largest through the same check.
+        if named.rpol.is_none() {
+            let bound = named
                 .policy
                 .entries
                 .iter()
                 .map(|statement| statement.modifications.prepend_len() as u64)
                 .max()
-                .unwrap_or(0),
-        };
-        self.prepends = self.prepends.saturating_add(bound);
-        let limit = crate::engine::MAX_PREPEND_ASNS;
-        if self.prepends > limit as u64 {
-            return Err(format!(
-                "the chain can prepend {} ASNs to one route; at most {limit} fit",
-                self.prepends
-            ));
+                .unwrap_or(0);
+            self.add_prepend_bound(bound)?;
         }
         Ok(())
     }
@@ -1086,6 +1088,29 @@ policy bogon-filter {
         };
         budget.add_policy(&policy).unwrap();
         assert!(budget.add_policy(&policy).is_err());
+    }
+
+    #[test]
+    fn chain_node_budget_add_policy_enforces_prepend_bound() {
+        use super::ChainNodeBudget;
+        use crate::ir::{CompiledPolicy, PolicySource};
+
+        let make = |prepend_bound| CompiledPolicy {
+            name: None,
+            terms: vec![],
+            default_action: crate::PolicyAction::Permit,
+            source: PolicySource::Rpol,
+            prepend_bound,
+            static_loop_iterations: 0,
+        };
+        let mut exact = ChainNodeBudget::default();
+        exact.add_policy(&make(150)).unwrap();
+        exact.add_policy(&make(105)).unwrap();
+
+        let mut over = ChainNodeBudget::default();
+        over.add_policy(&make(150)).unwrap();
+        let err = over.add_policy(&make(106)).unwrap_err();
+        assert!(err.contains("256") && err.contains("255"), "{err}");
     }
 
     #[test]

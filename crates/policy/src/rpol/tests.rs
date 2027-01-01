@@ -16087,16 +16087,24 @@ test exceeds {
         );
     }
 
-    /// A chain composed without the attach check (here every policy of a
-    /// file, which `compile_rpol` composes) fails a route closed above 255
-    /// prepended ASNs, on the evaluation-error rail, in the live walk and
-    /// the dry run alike.
+    /// A chain composed without the attach check (via `splice_compiled`,
+    /// bypassing `ChainNodeBudget`) fails a route closed above 255 prepended
+    /// ASNs, on the evaluation-error rail, in the live walk and the dry run
+    /// alike.
     #[test]
     fn the_runtime_cap_fails_closed() {
-        let chain = compile_ok(
+        let file = super::super::RpolFile::parse(
             "policy a { term t { prepend as 65000 200 } }
              policy b { term t { prepend as 65001 56; accept } }",
-        );
+        )
+        .unwrap();
+        let mut store = super::SetStore::new();
+        let a = file.compile_policy("a", &[], &mut store).unwrap();
+        let b = file.compile_policy("b", &[], &mut store).unwrap();
+        let chain = crate::compile::splice_compiled(&[
+            (Some(std::sync::Arc::from("a")), &a, 0),
+            (Some(std::sync::Arc::from("b")), &b, 0),
+        ]);
         let ctx = super::route_ctx(
             super::v4(192, 0, 2, 0, 24),
             &[],
