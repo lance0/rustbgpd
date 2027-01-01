@@ -2358,6 +2358,51 @@ async fn configured_bfd_registration_batches_redundant_publications() {
     assert!(!mgr.bfd_withholding(&disabled));
 }
 
+/// The manager's first publication must preserve the resolved administrative
+/// state used to build the startup desired set, not enable every configured
+/// session before `AddConfiguredPeers`.
+#[tokio::test]
+async fn startup_admin_down_neighbor_stays_off_in_the_first_publication() {
+    let enabled_peer: IpAddr = "10.0.0.2".parse().unwrap();
+    let disabled_peer: IpAddr = "10.0.0.3".parse().unwrap();
+    let config: Config = toml::from_str(
+        "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+         [global.telemetry]\nlog_format = \"json\"\n\
+         [[bfd_profiles]]\nname = \"p\"\n\
+         [peer_groups.down]\nadmin_down = true\n\
+         [[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\n\
+         bfd = { profile = \"p\" }\n\
+         [[neighbors]]\naddress = \"10.0.0.3\"\nremote_asn = 65003\n\
+         peer_group = \"down\"\nbfd = { profile = \"p\" }\n",
+    )
+    .unwrap();
+    let startup = crate::bfd_runtime::BfdRuntimeConfig::from_config(&config).unwrap();
+    let configured: HashMap<_, _> = startup
+        .sessions
+        .iter()
+        .cloned()
+        .map(|params| (params.peer, params))
+        .collect();
+    assert!(
+        !configured[&disabled_peer].enabled,
+        "the inherited admin_down neighbor is resolved off"
+    );
+    assert!(configured[&enabled_peer].enabled);
+
+    let (desired_tx, mut desired) = watch::channel(startup);
+    let (_state_tx, state_rx) = crate::bfd_runtime::state_change_channel();
+    let mut mgr = test_peer_manager().with_bfd_coupling(desired_tx, state_rx, configured);
+    mgr.republish_bfd_desired();
+    let first = desired.borrow_and_update().clone();
+    let by_peer: HashMap<_, _> = first
+        .sessions
+        .into_iter()
+        .map(|params| (params.peer, params))
+        .collect();
+    assert!(!by_peer[&disabled_peer].enabled);
+    assert!(by_peer[&enabled_peer].enabled);
+}
+
 #[tokio::test]
 async fn configured_bfd_registration_partial_error_resyncs_and_ends_batch() {
     let first = IpAddr::V4(Ipv4Addr::new(127, 24, 1, 1));

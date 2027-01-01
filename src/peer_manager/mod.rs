@@ -4102,9 +4102,7 @@ impl PeerManager {
             interval.tick().await;
         }
 
-        // Publish the initial desired set (the configured set overlaid with
-        // the disabled/deleted set — empty at startup, so every configured
-        // peer starts enabled).
+        // Publish the configured sessions with the startup admin overlay.
         self.republish_bfd_desired();
 
         loop {
