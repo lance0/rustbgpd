@@ -1154,10 +1154,17 @@ Interpretation decisions:
 ### §5.1.3 — NEXT_HOP Attribute
 
 - 4 bytes decoded as IPv4 address.
-- Validated: 0.0.0.0, 127.0.0.0/8, 224.0.0.0/4, 255.255.255.255 are
-  Invalid NEXT_HOP Attribute (3, 8) and are treat-as-withdraw under
-  RFC 7606; the session stays Established unless the UPDATE encodes no
-  reachable NLRI, which RFC 7606 §5.2 escalates to a session reset.
+- Validated when the UPDATE announces classic IPv4 NLRI: 0.0.0.0,
+  127.0.0.0/8, 224.0.0.0/4, 255.255.255.255 are Invalid NEXT_HOP Attribute
+  (3, 8) and are treat-as-withdraw under RFC 7606; the session stays
+  Established.
+- Without classic IPv4 NLRI the address is ignored (RFC 4760 §3): an UPDATE
+  that announces only MP routes installs them, and one that only withdraws,
+  in Withdrawn Routes or MP_UNREACH_NLRI, withdraws its routes and keeps the
+  session. Nothing is logged and no malformed-UPDATE counter increases, as
+  the address applies to no route. A length other than 4 is still malformed
+  (RFC 7606 §7.3), with the §5.2 session reset if the UPDATE encodes no
+  reachable NLRI.
 - RFC 4271 §5 requires NEXT_HOP for classic IPv4 announcements on both
   eBGP and iBGP, whatever address family carries the session. An omission
   triggers treat-as-withdraw under RFC 7606 §3 (d), also when the UPDATE
@@ -1193,7 +1200,8 @@ Interpretation decisions:
   - (3,3) Missing Well-known Attribute — ORIGIN and AS_PATH for any
     announcement, plus NEXT_HOP for classic IPv4 body NLRI
   - (3,4) Attribute Flags Error — well-known with wrong Optional/Transitive
-  - (3,8) Invalid NEXT_HOP Attribute — reserved/multicast/loopback address
+  - (3,8) Invalid NEXT_HOP Attribute — reserved/multicast/loopback address,
+    for classic IPv4 body NLRI only
   - (3,11) Malformed AS_PATH — empty segment, refused before an AS4_PATH is
     merged in
 - Validation is separate from decode (ADR-0012). Withdrawal-only UPDATEs
@@ -1458,7 +1466,9 @@ AFI (2 bytes) | SAFI (1) | NH-Len (1) | Next Hop (variable) | Reserved (1) | NLR
 - When `MP_REACH_NLRI` is present in an UPDATE, the body NEXT_HOP attribute
   (type 3) is not required — the next-hop is carried inside the MP attribute.
   `validate_update_attributes()` requires NEXT_HOP for every UPDATE that
-  carries body NLRI (`has_body_nlri`), on eBGP and iBGP alike.
+  carries body NLRI (`has_body_nlri`), on eBGP and iBGP alike. Without body
+  NLRI it ignores the address of a NEXT_HOP that is present, as §3 recommends
+  ("the BGP speaker that receives the message SHOULD ignore this attribute").
 
 ### §4 — MP_UNREACH_NLRI (Type 15)
 

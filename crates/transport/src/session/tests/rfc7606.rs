@@ -3649,6 +3649,111 @@ async fn scoped_link_local_rfc8950_session_still_accepts_classic_ipv4_eor() {
     }
 }
 
+/// RFC 4760 section 3: `NEXT_HOP` is ignored in an UPDATE without classic IPv4
+/// NLRI, whether it announces MP routes or only withdraws. An unusable address
+/// there costs neither the routes nor the session.
+#[tokio::test]
+async fn unusable_next_hop_without_body_nlri_is_ignored() {
+    let peer_v6: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+    let net_v6 = "2001:db8:1::".parse().unwrap();
+    let v4 = Ipv4NlriEntry {
+        path_id: 0,
+        prefix: Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+    };
+    let v6 = rustbgpd_wire::NlriEntry {
+        path_id: 0,
+        prefix: Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(net_v6, 64)),
+    };
+    let update = |announced: &[Ipv4NlriEntry],
+                  withdrawn: &[Ipv4NlriEntry],
+                  next_hop: Ipv4Addr,
+                  mp: Option<PathAttribute>| {
+        let mut attributes = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::NextHop(next_hop),
+        ];
+        attributes.extend(mp);
+        UpdateMessage::build(
+            announced,
+            withdrawn,
+            &attributes,
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        )
+    };
+    let reach = || {
+        Some(PathAttribute::MpReachNlri(Box::new(
+            rustbgpd_wire::MpReachNlri::unicast(Afi::Ipv6, IpAddr::V6(peer_v6), vec![v6]),
+        )))
+    };
+    let unreach = || {
+        Some(PathAttribute::MpUnreachNlri(Box::new(
+            rustbgpd_wire::MpUnreachNlri::unicast(Afi::Ipv6, vec![v6]),
+        )))
+    };
+    let families = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    let usable = Ipv4Addr::new(10, 0, 0, 2);
+    let mut results = Vec::new();
+    for next_hop in [
+        usable,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(224, 0, 0, 1),
+        Ipv4Addr::BROADCAST,
+    ] {
+        for (shape, setup, tested, routes) in [
+            (
+                "MP announcement",
+                None,
+                update(&[], &[], next_hop, reach()),
+                1,
+            ),
+            (
+                "MP withdrawal",
+                Some(update(&[], &[], usable, reach())),
+                update(&[], &[], next_hop, unreach()),
+                0,
+            ),
+            (
+                "classic withdrawal",
+                Some(update(&[v4], &[], usable, None)),
+                update(&[], &[v4], next_hop, None),
+                0,
+            ),
+        ] {
+            let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+            let (client, _server) = connected_stream_pair().await;
+            session.test_install_stream(client);
+            session.config.peer.families = families.to_vec();
+            session.fsm = rustbgpd_fsm::Session::new(session.config.peer.clone());
+            let mut caps = families
+                .map(|(afi, safi)| Capability::MultiProtocol { afi, safi })
+                .to_vec();
+            caps.push(Capability::FourOctetAs { asn: 65002 });
+            establish_session_with_open_caps(&mut session, 65002, caps).await;
+            rfc7606_drain(&mut rib_rx);
+            if let Some(setup) = setup {
+                session.process_update(setup).await;
+                assert_eq!(session.known_prefix_count(), 1, "{shape}: setup");
+            }
+            session.process_update(tested).await;
+            let got = (
+                session.fsm.state(),
+                session.known_prefix_count(),
+                malformed_cause_rows(&session),
+            );
+            if got != (SessionState::Established, routes, Vec::new()) {
+                results.push((next_hop, shape, got));
+            }
+        }
+    }
+    assert!(results.is_empty(), "{results:#?}");
+}
+
 /// Regression: on an IPv6-only session under strict next-hop ownership, a
 /// mixed UPDATE carrying negotiated `MP_REACH_NLRI` IPv6 (with the peer's own
 /// IPv6 next hop) plus unnegotiated classic IPv4 body NLRI (with a foreign
@@ -4246,9 +4351,11 @@ async fn labeled_ipv4_mp_reach_next_hop_length_boundary() {
 }
 
 /// RFC 4271 §6.3: an Invalid `NEXT_HOP` NOTIFICATION carries the entire
-/// erroneous attribute, not just its address octets.
+/// erroneous attribute, not just its address octets. Only a next hop in
+/// `MP_REACH_NLRI` can reset the session: `NEXT_HOP` itself is checked only
+/// beside classic IPv4 NLRI, which is then treated as withdrawn.
 #[tokio::test]
-async fn invalid_body_next_hop_notification_carries_the_received_attribute() {
+async fn invalid_mp_next_hop_notification_carries_the_received_attribute() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
     let (client, mut server) = connected_stream_pair().await;
     session.test_install_stream(client);
@@ -4257,9 +4364,10 @@ async fn invalid_body_next_hop_notification_carries_the_received_attribute() {
     let attrs = [
         0x40, 1, 1, 0, // ORIGIN
         0x40, 2, 6, 2, 1, 0, 0, 0xFD, 0xEA, // AS_PATH
-        // Extended-length NEXT_HOP 0.0.0.0: the received header differs from
-        // the canonical attribute a validator would synthesize.
-        0x50, 3, 0, 4, 0, 0, 0, 0,
+        // Extended-length MP_REACH_NLRI with next hop 0.0.0.0 and no NLRI: the
+        // received header differs from the canonical attribute a validator
+        // would synthesize.
+        0x90, 14, 0, 9, 0, 1, 1, 4, 0, 0, 0, 0, 0,
     ];
     session
         .process_update(rfc7606_update(attrs.to_vec(), &[]))
@@ -4278,7 +4386,7 @@ async fn invalid_body_next_hop_notification_carries_the_received_attribute() {
     assert_eq!(
         notification.data.as_ref(),
         &attrs[13..],
-        "notification data must be the received NEXT_HOP attribute"
+        "notification data must be the received MP_REACH_NLRI attribute"
     );
 }
 
