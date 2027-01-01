@@ -203,25 +203,43 @@ the collector or dump path needs investigation before the next burst.
 
 **Events (watch, then snapshot):** the event stream is live only. A
 controller opens the watch first and buffers it, then reads the state it
-needs, then applies the buffered events, skipping any the snapshot already
-reflects. Share a watch where you can: all listeners share the
+needs. The snapshot has no event watermark, so you cannot tell which events
+it already reflects. Drain the buffer in arrival order, re-read the affected
+prefixes and peers, and replace or remove their cached rows.
+Share a watch where you can: all listeners share the
 [`WatchEvents` limit](../reference/api.md#watch-unified-events) (currently
 64 calls). At capacity the daemon returns `RESOURCE_EXHAUSTED`. Repeat the
-sequence after reconnecting:
+sequence after `stream_lagged` or any stream closure, even during the snapshot.
 
-```console
-$ rbgp -j events watch --category route,session > events.ndjson &
-$ rbgp -j neighbor
+Run this Bash script in a fresh directory. It buffers events in `events.ndjson`,
+takes a neighbor snapshot, then keeps recording until the watch ends. It
+allows about ten seconds for startup:
+
+```bash
+set -eu
+: >watch.log
+rbgp -j events watch --category route,session >events.ndjson 2>watch.log &
+watch_pid=$!
+trap 'kill "$watch_pid" 2>/dev/null || true' EXIT
+for ((i = 0; i < 100; i++)); do
+    grep -Fxq watching watch.log && break
+    kill -0 "$watch_pid" 2>/dev/null || break
+    sleep 0.1
+done
+if ! grep -Fxq watching watch.log || ! kill -0 "$watch_pid" 2>/dev/null; then
+    cat watch.log >&2
+    echo "Watch failed to start" >&2
+    exit 1
+fi
+rbgp -j neighbor >neighbors.json
+wait "$watch_pid"
 ```
 
-That shell pair is illustrative only: backgrounding the watch does not wait
-for the subscription to exist, `rbgp events watch` prints nothing when its
-stream is established, and the snapshot can finish first. A client that needs
-a gap-free handoff calls `EventService.WatchEvents` and waits for its response
-headers, which the daemon sends only after it has subscribed to every
-requested source, and only then requests state. No event is sent at stream
-start, so do not wait for a first message. The separate RPCs give no atomic handoff: reading state first and
-opening the watch afterwards loses any change in between, with no lag signal.
+`watching` on stderr means the daemon has subscribed, not that an event
+has arrived. An idle stream can stay silent on stdout indefinitely. Keep
+stderr separate from the event file. This example only records the feed;
+a controller must also check for lag and reconcile the snapshot as
+[described in the API guide](../reference/api.md#watch-unified-events).
 gNMI `Subscribe` ON_CHANGE on neighbor `session-state` does the
 subscribe-before-snapshot step internally: every subscription starts with a
 fresh snapshot and `sync_response`, then streams changes. Neither replays the

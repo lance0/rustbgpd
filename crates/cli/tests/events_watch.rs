@@ -234,3 +234,43 @@ async fn an_empty_history_prints_no_json_line() {
         assert!(human.contains("events recorded"), "{command}: {human}");
     }
 }
+
+#[tokio::test]
+async fn watching_requires_admission_but_not_a_first_event() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    for json in [false, true] {
+        let server = test_support::spawn_mock_server(None).await;
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rbgp"));
+        command
+            .args(["--addr", &server.addr, "events", "watch"])
+            .args(json.then_some("--json"))
+            .env_remove("RUSTBGPD_TOKEN_FILE")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        *server.state.watch_events_admission_error.lock().await =
+            Some((tonic::Code::ResourceExhausted, "full".into()));
+        let rejected = command.output().await.unwrap();
+        assert!(!rejected.status.success());
+        assert_eq!(server.state.watch_events_calls.load(Ordering::SeqCst), 1);
+        assert!(!String::from_utf8_lossy(&rejected.stderr).contains("watching"));
+        assert!(rejected.stdout.is_empty());
+
+        *server.state.watch_events_admission_error.lock().await = None;
+        let mut child = command.spawn().unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), stderr.next_line())
+            .await
+            .expect("idle subscription must signal readiness")
+            .unwrap();
+        assert_eq!(line.as_deref(), Some("watching"));
+        assert_eq!(server.state.watch_events_active.load(Ordering::SeqCst), 1);
+        child.kill().await.unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.stdout.is_empty());
+        assert_eq!(stderr.next_line().await.unwrap(), None);
+    }
+}

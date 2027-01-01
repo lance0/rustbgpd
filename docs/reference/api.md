@@ -4636,6 +4636,8 @@ There is no durable event cursor. On each connection:
    [`stream.Header()` in Go](../../examples/api-go/main.go) or
    [`stream.initial_metadata()` in Python](../../examples/python-client/README.md#watch-events-from-python).
    The daemon subscribes to all requested sources before sending headers.
+   `rbgp events watch` writes `watching` to stderr when it receives them,
+   including with `--json`.
    Proxies must forward them without waiting for an event. An idle stream
    may never send one.
 2. Buffer events while reading the snapshot. Neither `ListBestRoutes` nor
@@ -4647,6 +4649,9 @@ There is no durable event cursor. On each connection:
 
 On `STREAM_LAGGED` or stream closure (even a clean end or `UNAVAILABLE`),
 start over from step 1, including while draining the buffer.
+Session events dropped before publication produce no lag warning. If
+`bgp_session_event_source_dropped_total{kind="state_change"}` increases,
+refresh the neighbor snapshot before applying more session changes.
 
 The separate RPCs give no atomic
 handoff: a change between a state read and a later stream open is lost with no

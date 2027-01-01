@@ -4319,7 +4319,8 @@ for a quiet connection) or local teardown cause.
 `WatchEvents` is a live tail, not a durable queue. Non-zero
 `bgp_event_stream_lagged_total` means a subscriber or shared bridge fell behind.
 On a `stream_lagged` warning, open a new live watch, then take a fresh
-snapshot or `ListRouteEvents` query. There is no durable event cursor: a
+snapshot. `ListRouteEvents` is bounded history and cannot guarantee recovery
+of missed events. There is no durable event cursor: a
 consumer that reconnects opens and buffers a new watch before re-reading state,
 because separate RPCs give no atomic handoff and a change between a state read
 and a later watch is lost with no lag signal. gNMI `Subscribe` ON_CHANGE
