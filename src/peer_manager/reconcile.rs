@@ -644,6 +644,41 @@ impl PeerManager {
         (committed, materialization)
     }
 
+    /// A member can outlive its accepting range. Conversely an address inside
+    /// a range can gain a member between planning and staging. Exclude both,
+    /// including idle members with retained routes, before taking ownership.
+    fn new_neighbor_addresses_free(&self, diff: &crate::config::ConfigDiff) -> bool {
+        let mut addresses = HashSet::with_capacity(diff.neighbors.added.len());
+        for peer in &diff.neighbors.added {
+            let Ok(address) = peer.address.parse() else {
+                return false;
+            };
+            if !addresses.insert(address) || self.match_dynamic_range(address).is_some() {
+                return false;
+            }
+        }
+        // A configured peer can have no task yet (for example, a missing
+        // interface). Its address is still owned, irrespective of scope.
+        if self.current_config.neighbors.iter().any(|peer| {
+            peer.address
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| addresses.contains(&ip))
+        }) {
+            return false;
+        }
+        let groups: HashSet<_> = diff.peer_groups.added.iter().collect();
+        !self.peers.iter().any(|(key, peer)| {
+            addresses.contains(&key.address)
+                || (peer.is_dynamic
+                    && peer
+                        .accepted_dynamic_range
+                        .as_ref()
+                        .is_none_or(|range| groups.contains(&range.peer_group)))
+        }) && !self.retained_dynamic.iter().any(|(key, peer)| {
+            addresses.contains(&key.address) || groups.contains(&peer.accepted.peer_group)
+        })
+    }
+
     /// Every guard on a forward edit. The abort of a transaction, whose new
     /// neighbors replace any member and which enables no RR mode, has neither.
     fn classify_forward_transaction(
@@ -765,6 +800,21 @@ impl PeerManager {
         } else {
             self.classify_forward_transaction(operational_diff, candidate)
         };
+        // Only the pending transaction owns the inverse. A history rollback
+        // is a fresh forward request, never permission to delete a catalog.
+        let private_catalog = if restore {
+            classification.only_mixed_families()
+                && crate::config::neighbor_catalog_sections(
+                    &classification.supported_sections,
+                    crate::config::TRANSACTION_NEIGHBOR_DELETE_SECTION,
+                )
+        } else {
+            classification.new_neighbor_catalog(operational_diff, candidate)
+                && self.new_neighbor_addresses_free(operational_diff)
+        };
+        if private_catalog {
+            classification.unsupported_sections.clear();
+        }
         if writes_file && classification.is_noop() {
             classification.supported_sections = self.file_only_sections(restore);
             crate::config::fence_external_policy_inputs(

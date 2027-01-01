@@ -256,6 +256,27 @@ dynamic range. Use SIGHUP instead. The new settings apply to future connections.
 Transactions also refuse mixed policy/session effective-impact candidates,
 even though SIGHUP can reconcile some of those changes.
 
+### Adding static neighbors with their group and policy
+
+You can add numbered static neighbors with the new peer groups, named
+policies and neighbor sets they use. Attach the chains to the new neighbors
+or their new groups. Leave existing records and global chains unchanged.
+The plan lists the additions separately. They share one file write, one
+history entry and, if requested, one confirmation deadline.
+
+The daemon refuses this combination if an addition is unused, if an existing
+member would be affected, or if a dynamic range covers a new address. A
+dynamic member can still own an address after its range goes away. The
+usual listener and restart restrictions still apply.
+
+Abort or expiry removes the additions together. A history rollback is a new
+request: from the original configuration you can roll back to the entry
+that added the neighbors. From the new configuration, **rolling back to the
+entry before the addition is refused** if it would delete the group or
+policies together with the neighbors. `rbgp config diff --history N` reports
+`mixed transaction families`. Nothing changes. To remove them after
+confirmation, delete the neighbors first, then the unused group and policies.
+
 ### Neighbor fields that keep the session
 
 If the resolved settings of a static neighbor stay the same, neither a

@@ -3125,10 +3125,17 @@ async fn apply_config_transaction_locked_with_preloaded(
             ));
         }
         RuntimeConfigTransactionStatus::Rejected => {
-            return Ok((
-                rejected_response(plan.runtime_snapshot_token),
-                SessionReport::default(),
-            ));
+            let mut response = rejected_response(plan.runtime_snapshot_token);
+            if typed_plan
+                && crate::config::neighbor_catalog_sections(
+                    &plan.supported_sections,
+                    TRANSACTION_NEIGHBOR_DELETE_SECTION,
+                )
+            {
+                // A history entry has no candidate file to pass to Plan.
+                response.human_text = plan.human_text;
+            }
+            return Ok((response, SessionReport::default()));
         }
         RuntimeConfigTransactionStatus::Committable => {}
     }
@@ -3851,6 +3858,11 @@ fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
         TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str())
             || s.starts_with(TRANSACTION_CONFIG_FILE_SECTION)
     });
+    if crate::config::neighbor_catalog_sections(sections, TRANSACTION_NEIGHBOR_ADD_SECTION)
+        || crate::config::neighbor_catalog_sections(sections, TRANSACTION_NEIGHBOR_DELETE_SECTION)
+    {
+        return Some(ApplyFamily::StaticNeighbors);
+    }
     match others.as_slice() {
         [] if !next_session.is_empty() => Some(ApplyFamily::CatalogSnapshot),
         [section] if section == TRANSACTION_FIB_SECTION => Some(ApplyFamily::FibTables),
@@ -4083,13 +4095,20 @@ async fn commit_static_neighbors_locked(
         stage_preloaded_config_snapshot(peer_mgr_internal_tx, Box::new(candidate.clone()), scope)
             .await?;
     let neighbor_diff = diff_neighbors(&rollback.previous().neighbors, &candidate.neighbors);
-    if committed_sections.iter().any(|s| {
-        s != TRANSACTION_NEIGHBOR_ADD_SECTION
-            && s != TRANSACTION_NEIGHBOR_DELETE_SECTION
-            && s != TRANSACTION_NEIGHBOR_MODIFY_SECTION
-            && s != TRANSACTION_SESSION_RESHAPE_SECTION
-            && !TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str())
-    }) {
+    let operation = if scope == TransactionConfigScope::FullRestore {
+        TRANSACTION_NEIGHBOR_DELETE_SECTION
+    } else {
+        TRANSACTION_NEIGHBOR_ADD_SECTION
+    };
+    if !crate::config::neighbor_catalog_sections(committed_sections, operation)
+        && committed_sections.iter().any(|s| {
+            s != TRANSACTION_NEIGHBOR_ADD_SECTION
+                && s != TRANSACTION_NEIGHBOR_DELETE_SECTION
+                && s != TRANSACTION_NEIGHBOR_MODIFY_SECTION
+                && s != TRANSACTION_SESSION_RESHAPE_SECTION
+                && !TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str())
+        })
+    {
         let error = ConfigTransactionApplyError::Internal(
             "static-neighbor transaction executor received a non-static-neighbor diff".to_string(),
         );

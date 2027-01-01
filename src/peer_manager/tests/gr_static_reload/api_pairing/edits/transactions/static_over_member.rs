@@ -988,3 +988,81 @@ async fn a_member_disabled_after_dynamic_accept_stays_disabled() {
         daemon.stop();
     }
 }
+
+/// Unlike a plain static add, an add with a private catalog must not
+/// displace even a member whose accepting range has since gone away.
+#[tokio::test]
+async fn new_neighbor_catalog_leaves_the_accepted_member_alone() {
+    use RuntimeConfigTransactionStatus as Status;
+    let mut before = range_config("permit-all");
+    let (f, mut socket) = Box::pin(range_client(before.clone())).await;
+    let mut daemon = run(f);
+    let customer = |address: &str| {
+        range_config_with(
+            "permit-all",
+            &format!(
+                r#"
+[policy.definitions.customer-in]
+default_action = "permit"
+[peer_groups.customer]
+import_policy_chain = ["customer-in"]
+[[neighbors]]
+address = "{address}"
+remote_asn = 65003
+peer_group = "customer"
+admin_down = true
+"#
+            ),
+        )
+    };
+    let mut outside = customer("127.0.1.50");
+    let mut occupied = customer(&SOURCE.to_string());
+    // An empty slot in the range could be filled between plan and stage.
+    let mut changed = outside.clone();
+    changed.peer_groups.get_mut("edge").unwrap().hold_time = Some(120);
+    let mut unused = outside.clone();
+    unused
+        .peer_groups
+        .insert("unused".into(), crate::config::PeerGroupConfig::default());
+    let mut shadowed = outside.clone();
+    shadowed.neighbors[0].import_policy_chain = vec!["permit-all".into()];
+    for next in [
+        &customer("127.0.0.50"),
+        &occupied,
+        &changed,
+        &unused,
+        &shadowed,
+    ] {
+        let plan = daemon.plan(next).await;
+        assert_eq!(plan.status, Status::Rejected, "{plan:?}");
+        assert!(
+            plan.unsupported_sections
+                .iter()
+                .any(|s| s == "mixed transaction families")
+        );
+        let response = daemon.apply(next, "", async { true }).await.unwrap();
+        assert_eq!(
+            response.status,
+            proto::ConfigTransactionPlanStatus::Rejected as i32
+        );
+        assert_eq!(daemon.plan(&before).await.status, Status::Noop);
+    }
+    before.dynamic_neighbors.clear();
+    daemon.commit(&before).await;
+    occupied.dynamic_neighbors.clear();
+    assert_eq!(daemon.plan(&occupied).await.status, Status::Rejected);
+    outside.dynamic_neighbors.clear();
+    let trial = daemon
+        .apply(&outside, "customer", async { true })
+        .await
+        .unwrap();
+    assert_eq!(
+        trial.status,
+        proto::ConfigTransactionPlanStatus::Committable as i32
+    );
+    assert_eq!(daemon.plan(&before).await.status, Status::Rejected);
+    daemon.abort("customer").await.unwrap();
+    assert_eq!(daemon.plan(&before).await.status, Status::Noop);
+    assert!(target_reaches(&daemon.rib_tx, &mut socket).await);
+    daemon.stop();
+}

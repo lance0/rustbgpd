@@ -349,7 +349,7 @@ for `grpc_authz` logs and the related Prometheus metrics live in
 | Service | Read-only RPCs (`read`/`sensitive_read`) | RPCs above `sensitive_read` rejected on its ceiling (`mutating` and `operator_only`) |
 |---------|----------------|---------------------------------------|
 | `GlobalService` | `GetGlobal` | — |
-| `ConfigService` | `GetConfigTransactionStatus`, `GetLastSighupReload`, `GetEffectiveConfig`, `ListConfigHistory`, `PreviewConfigRollback` | `DiffRuntimeConfig`, `PlanConfigTransaction`, `StreamPlanConfigTransaction` (operator-only: they compare candidate TOML with the live config, including its secrets), `StreamApplyConfigTransaction`, `ApplyConfigTransaction` (pure `[[fib_tables]]`, pure `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify, catalog-only policy/neighbor-set/peer-group/global-chain changes, pure live policy-chain impact for static neighbors and accepted dynamic peers, or peer-group/session reshape impact for static members and live dynamic sessions; mixed or unsupported candidates rejected without mutation), `ConfirmConfigTransaction`, `AbortConfigTransaction`, `RollbackConfigTransaction` |
+| `ConfigService` | `GetConfigTransactionStatus`, `GetLastSighupReload`, `GetEffectiveConfig`, `ListConfigHistory`, `PreviewConfigRollback` | `DiffRuntimeConfig`, `PlanConfigTransaction`, `StreamPlanConfigTransaction` (operator-only: they compare candidate TOML with the live config, including its secrets), `StreamApplyConfigTransaction`, `ApplyConfigTransaction` (see the [transaction overlay](reload-matrix.md#transaction-overlay) for supported combinations), `ConfirmConfigTransaction`, `AbortConfigTransaction`, `RollbackConfigTransaction` |
 | `NeighborService` | `ListNeighbors`, `GetNeighborState`, `ListDynamicNeighbors` | `AddNeighbor`, `DeleteNeighbor`, `EnableNeighbor`, `DisableNeighbor`, `SoftResetIn`, `RefreshOutbound`, `ReplayOutbound`, `ResetNeighbor`, `AddDynamicNeighbor`, `DeleteDynamicNeighbor`, `SetGracefulShutdown` |
 | `PolicyService` | `ListPolicies`, `GetPolicy`, `ListNeighborSets`, `GetNeighborSet`, `GetGlobalPolicyChains`, `GetNeighborPolicyChains`, `ExplainImportPolicy`, `ListRejectedRoutes`, `ListPrePolicyRoutes`, `TestPolicy`, `ComparePolicy`, `GetPolicyStats`, `GetValidationPolicyPosture`, `ListConditionalAdvertisements` | `SetPolicy`, `DeletePolicy`, `SetNeighborSet`, `DeleteNeighborSet`, `SetGlobalImportChain`, `SetGlobalExportChain`, `ClearGlobalImportChain`, `ClearGlobalExportChain`, `SetNeighborImportChain`, `SetNeighborExportChain`, `ClearNeighborImportChain`, `ClearNeighborExportChain` |
 | `PeerGroupService` | `ListPeerGroups`, `GetPeerGroup` | `SetPeerGroup`, `DeletePeerGroup`, `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` |
@@ -1103,7 +1103,7 @@ or abort response. These receive limits do not raise the request limits.
 | `PlanConfigTransaction` | `operator_only` tier. Validate candidate TOML, return a runtime snapshot token, and classify v1 transaction support without mutating daemon state |
 | `StreamPlanConfigTransaction` | Outside-v1 authenticated operator stream for plan-only candidates larger than the unary ceiling; returns the unchanged plan plus an optional ephemeral plan token |
 | `StreamApplyConfigTransaction` | Outside-v1 authenticated operator stream that consumes an exact streamed-plan binding and invokes the existing transaction executor |
-| `ApplyConfigTransaction` | `operator_only` commit entry point for ADR-0076 config transactions; currently commits one pure runtime family at a time: full-set `[[fib_tables]]`, full-set `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify changes, catalog-only policy/neighbor-set/peer-group/global-chain changes, pure live policy-chain impact for static neighbors and accepted dynamic peers, or peer-group/session reshape impact for static members with post-persist best-effort reset of live dynamic sessions |
+| `ApplyConfigTransaction` | `operator_only` commit entry point for ADR-0076 config transactions. See the [transaction overlay](reload-matrix.md#transaction-overlay) for supported combinations, including new static neighbors with their groups and policies. |
 | `ConfirmConfigTransaction` | Confirm a pending confirmed transaction before its timer expires |
 | `AbortConfigTransaction` | Abort a pending confirmed transaction and roll back immediately |
 | `GetConfigTransactionStatus` | Return redacted confirmed-transaction lifecycle state |
@@ -1284,6 +1284,7 @@ state-changing apply future or restores the token.
   authorization credential; re-plan after a daemon restart.
 - `supported_sections`: sections the v1 transaction model can commit
   (`[[fib_tables]]`, `[[dynamic_neighbors]]`, static neighbor add/delete/modify,
+  static additions with their new peer groups, policies and neighbor sets,
   catalog-only `[policy]` / `[peer_groups]` changes with no effective impact on
   static neighbors or dynamic ranges, pure live policy-chain impact for
   static neighbors or accepted dynamic peers, and peer-group/session
@@ -1316,10 +1317,12 @@ gracefully reset post-persist).
 
 The planner is intentionally stricter than SIGHUP: "reload-applied" does not
 mean "transaction-committable" unless the section appears in
-`supported_sections`. `ApplyConfigTransaction` commits one pure runtime family
-at a time. Cross-family candidates, mixed policy/session effective impacts,
-and other valid-but-unsupported sections return `REJECTED` without mutation
-until their section executor lands.
+`supported_sections`. Check the plan status for the whole candidate.
+For [new static neighbors with their group and policy](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy),
+the plan lists each section and `ApplyConfigTransaction` commits them together.
+Other unsupported combinations, including mixed policy/session changes to
+existing members, return `REJECTED` without mutation. Later versions may
+support more combinations. Plan against the daemon that will apply the change.
 
 Native plan/apply/rollback admit a full-snapshot family with external
 `.rpol` main/import files or `[policy.datasets]` snapshots declared only when

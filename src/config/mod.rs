@@ -6014,7 +6014,7 @@ pub(crate) fn materialize_rfc8212_transaction_candidate(
     let mutation = classify_config_transaction_v1(&operational_diff);
     candidate.config_epoch = candidate_raw.0;
     candidate.global.ebgp_requires_policy = candidate_raw.1;
-    if !mutation.is_committable() {
+    if !mutation.is_committable() && !mutation.new_neighbor_catalog(&operational_diff, candidate) {
         return None;
     }
 
@@ -6056,6 +6056,116 @@ fn session_reshape_transaction(diff: &ConfigDiff) -> bool {
                     && impact.interface == neighbor.interface
             })
     })
+}
+
+/// A static add and its private catalog, or the inverse during a confirmed
+/// undo. The section names alone do not prove ownership; the planner checks
+/// the documents and the peer manager's membership before admitting the add.
+pub(crate) fn neighbor_catalog_sections(sections: &[String], operation: &str) -> bool {
+    sections.len() > 1
+        && sections.iter().any(|section| section == operation)
+        && sections.iter().all(|section| {
+            section == operation
+                || matches!(
+                    section.as_str(),
+                    TRANSACTION_PEER_GROUP_CATALOG_SECTION
+                        | TRANSACTION_POLICY_DEFINITIONS_SECTION
+                        | TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION
+                )
+        })
+}
+
+impl ConfigTransactionSectionClassification {
+    /// Leave every other refusal intact, including the mixed-family reason
+    /// when a second check also failed.
+    pub(crate) fn only_mixed_families(&self) -> bool {
+        self.unsupported_sections == [TRANSACTION_MIXED_FAMILIES]
+            && self.restart_required_sections.is_empty()
+    }
+
+    /// Both documents have validated references. An unchanged owner cannot
+    /// name a newly added object. Walk from the new peers to reject unrelated
+    /// additions too, including policies hidden by a member override.
+    pub(crate) fn new_neighbor_catalog(&self, diff: &ConfigDiff, candidate: &Config) -> bool {
+        let policy = &diff.policy;
+        if !self.only_mixed_families()
+            || !neighbor_catalog_sections(
+                &self.supported_sections,
+                TRANSACTION_NEIGHBOR_ADD_SECTION,
+            )
+            || !diff.neighbors.changed.is_empty()
+            || !diff.peer_groups.changed.is_empty()
+            || !diff.peer_groups.removed.is_empty()
+            || !policy.definitions_changed.is_empty()
+            || !policy.definitions_removed.is_empty()
+            || !policy.neighbor_sets_changed.is_empty()
+            || !policy.neighbor_sets_removed.is_empty()
+            || !policy.conditional_advertisements_changed.is_empty()
+            || policy.route_flap_dampening_changed
+        {
+            return false;
+        }
+        let added: HashSet<_> = diff
+            .neighbors
+            .added
+            .iter()
+            .map(|n| (n.address.as_str(), n.interface.as_deref()))
+            .collect();
+        let mut groups = HashSet::new();
+        let mut definitions = HashSet::new();
+        let mut sets = HashSet::new();
+        for peer in candidate
+            .neighbors
+            .iter()
+            .filter(|peer| added.contains(&neighbor_key(peer)))
+        {
+            let group = peer.peer_group.as_ref().and_then(|name| {
+                groups.insert(name);
+                candidate.peer_groups.get(name)
+            });
+            definitions.extend(direct_policy_names(peer));
+            sets.extend(inline_neighbor_sets(peer));
+            if let Some(group) = group {
+                if peer.import_policy_chain.is_empty() && peer.import_policy.is_empty() {
+                    definitions.extend(&group.import_policy_chain);
+                    sets.extend(
+                        group
+                            .import_policy
+                            .iter()
+                            .filter_map(|s| s.match_neighbor_set.as_ref()),
+                    );
+                }
+                if peer.export_policy_chain.is_empty() && peer.export_policy.is_empty() {
+                    definitions.extend(&group.export_policy_chain);
+                    sets.extend(
+                        group
+                            .export_policy
+                            .iter()
+                            .filter_map(|s| s.match_neighbor_set.as_ref()),
+                    );
+                }
+            }
+        }
+        for name in &policy.definitions_added {
+            if !definitions.contains(name) {
+                return false;
+            }
+            sets.extend(
+                candidate.policy.definitions[name]
+                    .statements
+                    .iter()
+                    .filter_map(|s| s.match_neighbor_set.as_ref()),
+            );
+        }
+        diff.peer_groups
+            .added
+            .iter()
+            .all(|name| groups.contains(name))
+            && policy
+                .neighbor_sets_added
+                .iter()
+                .all(|name| sets.contains(name))
+    }
 }
 
 fn transaction_sections_are_one_family(sections: &[String]) -> bool {

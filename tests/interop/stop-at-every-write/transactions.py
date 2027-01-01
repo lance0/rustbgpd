@@ -1,6 +1,7 @@
 """Distinguish a refused mutation from a lost reply and a terminal decision."""
 import hashlib
 import json
+from pathlib import Path
 import signal
 import subprocess
 import time
@@ -9,7 +10,7 @@ import tomllib
 from google.protobuf.field_mask_pb2 import FieldMask
 import rustbgpd_pb2 as pb
 
-CASES = ('reload', 'apply', 'stream', 'start', 'confirm', 'expiry', 'abort', 'revert', 'rollback', 'api')
+CASES = ('reload', 'apply', 'mixed_new_neighbor', 'stream', 'start', 'confirm', 'expiry', 'abort', 'revert', 'rollback', 'api')
 PEER = '[[neighbors]]\naddress = "127.0.0.12"\nremote_asn = 64512\nadmin_down = true\n'
 
 
@@ -47,6 +48,13 @@ def setup(d):
     d.prior = json.loads(first.read_bytes())['normalized_toml'].encode()
     d.locator = d.root / 'config.toml.commit-confirm-locator.json'
     d.text = d.old.decode() + PEER
+    if d.name == 'mixed_new_neighbor':
+        d.text += '''peer_group = "customer"
+[peer_groups.customer]
+import_policy_chain = ["customer-in"]
+[policy.definitions.customer-in]
+default_action = "deny"
+'''
     if d.name == 'reload':
         d.path.write_text(d.text)
     if d.name in ('confirm', 'abort', 'expiry', 'revert'):
@@ -75,7 +83,7 @@ def act(d):
     cfg = d.service('Config')
     if d.name == 'reload':
         reload_config(d)
-    elif d.name == 'apply':
+    elif d.name in ('apply', 'mixed_new_neighbor'):
         apply(d, d.text)
     elif d.name == 'stream':
         data = d.text.encode()
@@ -118,7 +126,7 @@ def live(d):
         expected = {'start': 'PENDING', 'abort': 'ABORTED', 'confirm': 'CONFIRMED', 'expiry': 'AUTO_REVERTED'}
         assert actual == getattr(pb, 'CONFIG_TRANSACTION_CONFIRMATION_STATUS_' + expected[d.name]), actual
         assert d.locator.exists() == (d.name == 'start')
-    if d.name in ('apply', 'stream', 'api', 'rollback', 'reload'):
+    if d.name in ('apply', 'mixed_new_neighbor', 'stream', 'api', 'rollback', 'reload'):
         rows = d.service('Neighbor').ListNeighbors(pb.ListNeighborsRequest(), timeout=3).neighbors
         assert bool(rows) == (d.ok != (d.name == 'rollback')), (d.ok, rows)
 
@@ -127,6 +135,18 @@ def check(d):
     raw = d.path.read_bytes()
     peers = tomllib.loads(raw.decode()).get('neighbors', [])
     new = bool(peers)
+    if d.name == 'mixed_new_neighbor':
+        if d.mode in ('before', 'after') and d.events[-1] == ('rename', Path('config.toml')):
+            assert new == (d.mode == 'after'), (d.mode, raw)
+        assert len(d.history['entries']) == (2 if new else 1), d.history
+        groups = d.service('PeerGroup').ListPeerGroups(pb.ListPeerGroupsRequest(), timeout=3).peer_groups
+        policies = d.service('Policy').ListPolicies(pb.ListPoliciesRequest(), timeout=3).policies
+        assert [g.name for g in groups] == (['customer'] if new else []), groups
+        assert [p.name for p in policies] == (['customer-in'] if new else []), policies
+        if new:
+            assert peers[0]['peer_group'] == 'customer'
+            assert groups[0].definition.import_policy_chain == ['customer-in']
+            assert policies[0].definition.default_action == 'deny'
     if new:
         assert [(p['address'], p['remote_asn']) for p in peers] == [('127.0.0.12', 64512)]
         if d.name != 'api':
