@@ -12,6 +12,12 @@ struct Backend;
 
 #[tonic::async_trait]
 impl RpkiService for Backend {
+    async fn list_vrps(
+        &self,
+        _: Request<proto::ListVrpsRequest>,
+    ) -> Result<Response<proto::ListVrpsResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn list_caches(
         &self,
         _: Request<proto::ListRpkiCachesRequest>,

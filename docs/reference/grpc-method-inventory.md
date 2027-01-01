@@ -208,7 +208,7 @@ shape itself does not raise the tier.
 |-----|------|-------|
 | `GetBfdSessions` | `sensitive_read` | ADR-0067 BFD session snapshot — peer addresses, state, diagnostics, strict flag, and multihop mode. |
 
-### RpkiService (4 RPCs)
+### RpkiService (5 RPCs)
 
 | RPC | Tier | Notes |
 |-----|------|-------|
@@ -216,6 +216,7 @@ shape itself does not raise the tier.
 | `LookupAspa` | `sensitive_read` | Bounded merged-provider lookup for one customer ASN; outside the narrow v1 contract. |
 | `VerifyAsPath` | `sensitive_read` | Literal AS_PATH diagnostic with explicit local role and neighbor ASN; outside the narrow v1 contract. |
 | `ListCaches` | `sensitive_read` | Bounded configured-cache inventory with connection state and the latest atomically accepted RTR epoch; outside the narrow v1 contract. |
+| `ListVrps` | `sensitive_read` | Paged effective VRP table listing ordered by family, prefix address, prefix length, origin ASN, and max length; bounded per-page scan and version-fenced continuation; outside the narrow v1 contract. |
 
 ### EventService (4 RPCs)
 
@@ -292,10 +293,10 @@ shape itself does not raise the tier.
 | Tier | Count | % |
 |------|------:|--:|
 | `read` | 1 | 0.7% |
-| `sensitive_read` | 75 | 56.0% |
-| `mutating` | 21 | 15.7% |
-| `operator_only` | 37 | 27.6% |
-| **Total** | **134** | **100%** |
+| `sensitive_read` | 76 | 56.3% |
+| `mutating` | 21 | 15.6% |
+| `operator_only` | 37 | 27.4% |
+| **Total** | **135** | **100%** |
 
 (Counts include `SetGracefulShutdown` as one `NeighborService` RPC. The total
 includes the four `gnmi.gNMI` RPCs; the remainder are native `rustbgpd.v1`

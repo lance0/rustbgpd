@@ -2875,6 +2875,12 @@ service RpkiService {
   rpc ValidateRouteOrigin(ValidateRouteOriginRequest) returns (ValidateRouteOriginResponse);
   // List configured RTR caches and their latest atomically accepted epoch.
   rpc ListCaches(ListRpkiCachesRequest) returns (ListRpkiCachesResponse);
+  // Page the effective VRPs from the latest authoritative VRP snapshot.
+  // Rows are ordered IPv4 before IPv6, then prefix address, prefix length,
+  // origin ASN, and max length. A continuation token names the table version;
+  // if the table changed since, the call returns ABORTED and the client must
+  // start again with an empty page_token. No copy of the table is retained.
+  rpc ListVrps(ListVrpsRequest) returns (ListVrpsResponse);
   // Merged providers for one customer, bounded to 256 sorted unique ASNs.
   rpc LookupAspa(LookupAspaRequest) returns (LookupAspaResponse);
   // Hypothetical eBGP unicast verification of an effective four-octet AS_PATH.
@@ -3004,6 +3010,45 @@ message ValidateRouteOriginResponse {
   repeated CoveringVrp covering_vrps = 4;
   bool complete = 5;
   uint64 omitted = 6;
+}
+
+message ListVrpsRequest {
+  // Optional prefix filter as a bare IPv4 or IPv6 address; prefix_length is
+  // then required. Empty = the whole table. CIDR text is rejected so /0 stays
+  // distinguishable from an omitted prefix.
+  string prefix = 1;
+  optional uint32 prefix_length = 2;
+  // With prefix: false selects VRPs covering the prefix (equal or less
+  // specific); true selects VRPs equal to or more specific than it. Must be
+  // false when prefix is empty.
+  bool below = 3;
+  // Optional origin AS filter. Presence distinguishes AS0 from no filter.
+  optional uint32 origin_asn = 4;
+  // Zero defaults to 100 rows; values above 1000 clamp. Follow
+  // next_page_token until empty. An AS-only filter may stop at the internal
+  // per-page scan bound and return an empty page with a token.
+  uint32 page_size = 5;
+  // Opaque process-local continuation returned by next_page_token. Bound to
+  // the request filters and the VRP table version; malformed, tampered, or
+  // foreign tokens return INVALID_ARGUMENT. If the table changed since the
+  // token was issued, the call returns ABORTED: start again with an empty
+  // token. page_size may change between pages.
+  string page_token = 6;
+}
+
+message ListedVrp {
+  // Canonical network address without a slash suffix.
+  string prefix = 1;
+  uint32 prefix_length = 2;
+  uint32 max_length = 3;
+  uint32 origin_asn = 4; // AS0 is preserved.
+}
+
+message ListVrpsResponse {
+  repeated ListedVrp vrps = 1;
+  // Opaque continuation for the next page; empty when the listing is
+  // complete.
+  string next_page_token = 2;
 }
 
 message GetBfdSessionsRequest {

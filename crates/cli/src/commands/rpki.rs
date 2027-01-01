@@ -1,5 +1,6 @@
 //! Bounded RPKI origin, provider-set, and AS_PATH diagnostics.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
@@ -11,9 +12,9 @@ use crate::output;
 use crate::proto::rpki_service_client::RpkiServiceClient;
 use crate::proto::{
     AspaLocalRole, AspaPathSegment, AspaSegmentKind, CoveringVrp, ListRpkiCachesRequest,
-    ListRpkiCachesResponse, LookupAspaRequest, LookupAspaResponse, RouteAspaValidation,
-    RouteOriginValidation, ValidateRouteOriginRequest, ValidateRouteOriginResponse,
-    VerifyAsPathRequest, VerifyAsPathResponse,
+    ListRpkiCachesResponse, ListVrpsRequest, ListedVrp, LookupAspaRequest, LookupAspaResponse,
+    RouteAspaValidation, RouteOriginValidation, ValidateRouteOriginRequest,
+    ValidateRouteOriginResponse, VerifyAsPathRequest, VerifyAsPathResponse,
 };
 
 #[derive(Debug, Serialize)]
@@ -181,6 +182,123 @@ async fn fetch(
 }
 
 /// Validate one route prefix and origin against the daemon's current VRPs.
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct JsonListedVrp {
+    prefix: String,
+    max_length: u32,
+    origin_asn: u32,
+}
+
+fn listed_vrp_prefix(row: &ListedVrp) -> String {
+    format!("{}/{}", row.prefix, row.prefix_length)
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct JsonVrps {
+    vrps: Vec<JsonListedVrp>,
+}
+
+fn vrps_json(rows: &[ListedVrp]) -> JsonVrps {
+    JsonVrps {
+        vrps: rows
+            .iter()
+            .map(|row| JsonListedVrp {
+                prefix: listed_vrp_prefix(row),
+                max_length: row.max_length,
+                origin_asn: row.origin_asn,
+            })
+            .collect(),
+    }
+}
+
+fn render_vrps_human(rows: &[ListedVrp]) -> String {
+    let mut rendered = String::new();
+    if rows.is_empty() {
+        rendered.push_str("VRPs: none\n");
+        return rendered;
+    }
+    writeln!(
+        rendered,
+        "{:<43} {:>10} {:>12}",
+        "Prefix", "MaxLength", "Origin ASN"
+    )
+    .expect("writing to String cannot fail");
+    for row in rows {
+        writeln!(
+            rendered,
+            "{:<43} {:>10} {:>12}",
+            listed_vrp_prefix(row),
+            row.max_length,
+            row.origin_asn
+        )
+        .expect("writing to String cannot fail");
+    }
+    rendered
+}
+
+fn list_walk_error(status: tonic::Status) -> CliError {
+    if status.code() == tonic::Code::Aborted {
+        return CliError::Rpc(
+            "aborted: the VRP table changed during the list; start again".to_string(),
+        );
+    }
+    if status.code() == tonic::Code::InvalidArgument && status.message().contains("page_token") {
+        return CliError::Rpc(format!(
+            "invalid argument: {}; start the list again",
+            status.message()
+        ));
+    }
+    status.into()
+}
+
+/// List effective VRPs, walking every page of the daemon's current table.
+pub async fn list(
+    connection: Connection,
+    prefix: Option<&str>,
+    below: bool,
+    origin_asn: Option<u32>,
+    json: bool,
+) -> Result<(), CliError> {
+    let (prefix, prefix_length) = match prefix {
+        Some(prefix) => {
+            let (address, length) = split_prefix(prefix)?;
+            (address, Some(length))
+        }
+        None => (String::new(), None),
+    };
+    let mut client =
+        RpkiServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut request = ListVrpsRequest {
+        prefix,
+        prefix_length,
+        below,
+        origin_asn,
+        page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+        page_token: String::new(),
+    };
+    let mut vrps = Vec::new();
+    let mut seen_tokens = HashSet::from([String::new()]);
+    loop {
+        let page = read_rpc("ListVrps", client.list_vrps(request.clone()))
+            .await
+            .map_err(list_walk_error)?
+            .into_inner();
+        crate::commands::rib::check_page_token(&mut seen_tokens, &page.next_page_token)?;
+        vrps.extend(page.vrps);
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        request.page_token = page.next_page_token;
+    }
+    if json {
+        output::print_json_pretty(&vrps_json(&vrps))?;
+    } else {
+        output::print_text(&render_vrps_human(&vrps))?;
+    }
+    Ok(())
+}
+
 pub async fn validate(
     connection: Connection,
     prefix: &str,
@@ -830,6 +948,13 @@ mod tests {
             Err(Status::unimplemented("unused by this fixture"))
         }
 
+        async fn list_vrps(
+            &self,
+            _request: Request<server_proto::ListVrpsRequest>,
+        ) -> Result<Response<server_proto::ListVrpsResponse>, Status> {
+            Err(Status::unimplemented("unused by this fixture"))
+        }
+
         async fn list_caches(
             &self,
             _request: Request<server_proto::ListRpkiCachesRequest>,
@@ -895,5 +1020,44 @@ mod tests {
             })
         );
         server.abort();
+    }
+
+    #[test]
+    fn vrp_list_output_is_exact_in_text_and_json() {
+        let rows = vec![
+            ListedVrp {
+                prefix: "10.0.0.0".to_string(),
+                prefix_length: 8,
+                max_length: 24,
+                origin_asn: 0,
+            },
+            ListedVrp {
+                prefix: "2001:db8::".to_string(),
+                prefix_length: 32,
+                max_length: 48,
+                origin_asn: 64_496,
+            },
+        ];
+        assert_eq!(
+            render_vrps_human(&rows),
+            concat!(
+                "Prefix                                       MaxLength   Origin ASN\n",
+                "10.0.0.0/8                                          24            0\n",
+                "2001:db8::/32                                       48        64496\n",
+            )
+        );
+        assert_eq!(
+            serde_json::to_string(&vrps_json(&rows)).unwrap(),
+            concat!(
+                r#"{"vrps":["#,
+                r#"{"prefix":"10.0.0.0/8","max_length":24,"origin_asn":0},"#,
+                r#"{"prefix":"2001:db8::/32","max_length":48,"origin_asn":64496}]}"#
+            )
+        );
+        assert_eq!(render_vrps_human(&[]), "VRPs: none\n");
+        assert_eq!(
+            serde_json::to_string(&vrps_json(&[])).unwrap(),
+            r#"{"vrps":[]}"#
+        );
     }
 }

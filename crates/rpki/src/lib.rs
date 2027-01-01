@@ -79,7 +79,10 @@ pub use rtr_client::{
     DEFAULT_MAX_CACHE_RECORDS, DEFAULT_MAX_TOTAL_RECORDS, EXPIRE_MAX_SECS as RTR_EXPIRE_MAX_SECS,
     RecordBudget, RecordLimitKind, RtrClient, RtrClientConfig,
 };
-pub use vrp::{CoveringVrp, CoveringVrps, MAX_COVERING_VRPS, VrpEntry, VrpTable};
+pub use vrp::{
+    CoveringVrp, CoveringVrps, MAX_COVERING_VRPS, VRP_LIST_SCAN_BUDGET, VrpEntry, VrpListMatch,
+    VrpListPage, VrpTable,
+};
 pub use vrp_manager::{
     AcceptedCacheState, AspaTableUpdate, CacheInventoryAttachment, CacheList, CacheQueryError,
     CacheQueryHandle, CacheState, CacheUpdateHandle, RpkiTableUpdate, ValidationTableUpdate,

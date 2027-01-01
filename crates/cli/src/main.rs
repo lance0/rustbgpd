@@ -1873,6 +1873,17 @@ enum RpkiAction {
     },
     /// List configured RTR caches and accepted validation epochs
     Caches,
+    /// List effective VRPs from the current authoritative table
+    List {
+        /// Prefix in CIDR form; without --below, lists VRPs covering it
+        prefix: Option<String>,
+        /// With PREFIX, list entries equal to or more specific than PREFIX
+        #[arg(long, requires = "prefix")]
+        below: bool,
+        /// Filter by authorized origin AS number (AS0 is valid)
+        #[arg(long)]
+        origin_asn: Option<u32>,
+    },
     /// Validate one CIDR prefix and origin ASN
     Validate {
         /// Route prefix in CIDR form, for example 192.0.2.0/24
@@ -6997,6 +7008,11 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
 
         Command::Rpki { action } => match action {
             RpkiAction::Caches => commands::rpki::caches(connection, json).await,
+            RpkiAction::List {
+                prefix,
+                below,
+                origin_asn,
+            } => commands::rpki::list(connection, prefix.as_deref(), below, origin_asn, json).await,
             RpkiAction::Aspa { customer_asn } => {
                 commands::rpki::aspa(connection, customer_asn, json).await
             }
