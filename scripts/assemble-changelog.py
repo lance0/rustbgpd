@@ -13,6 +13,7 @@ version section that `release.yml` extracts.
 A fragment is `### <Category>` on its first line, then one or more `- ` bullets
 in the changelog's hard-wrapped style; continuation lines are indented by two
 spaces. Upgrade notes can also have a leading table and subheadings.
+A paragraph of an `[Unreleased]` category that links to a fragment is dropped.
 Lines are kept byte-for-byte, except that a link target written relative
 to `changelog.d/` (`](../docs/...)`) outside an inline code span loses its
 leading `../` so it resolves from the root `CHANGELOG.md`. `changelog.d/README.md` documents the format.
@@ -163,6 +164,16 @@ def subsections(body: str) -> tuple[str, list[tuple[str, str]]]:
     return preamble.strip("\n"), parts
 
 
+def drop_pointers(text: str, fragments: list[Fragment]) -> str:
+    """Drop each paragraph that only points to a fragment: the text itself follows."""
+    links = [f"]({fragment.name}" for fragment in fragments]
+    return "\n\n".join(
+        paragraph
+        for paragraph in text.split("\n\n")
+        if paragraph.startswith("- ") or not any(link in paragraph for link in links)
+    )
+
+
 def append_text(text: str, addition: str) -> str:
     """Join two fragments of a category, with a blank line before a heading or table."""
     if not text:
@@ -180,6 +191,7 @@ def assemble(changelog: str, fragments: list[Fragment]) -> str:
     if not fragments:
         return changelog
     preamble, parts = subsections(body)
+    parts = [(category, drop_pointers(text, fragments)) for category, text in parts]
     for index, (existing, _) in enumerate(parts):
         if existing == CATEGORIES[0] and index:
             parts.insert(0, parts.pop(index))

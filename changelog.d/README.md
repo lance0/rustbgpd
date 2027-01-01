@@ -43,6 +43,8 @@ deletes the consumed files. The published changelog stays an ordinary reviewed
 
 - Leave `[Unreleased]` alone in a pull request; add a fragment. Entries that
   are already in `[Unreleased]` stay there until the next release rolls them.
+  A paragraph there that links to a fragment points readers to text that is not
+  in place yet; the assembler drops it when it adds the fragment.
 - A process-only change may omit a fragment, exactly as it may omit a
   changelog entry today. There is no "every PR needs a fragment" gate.
 - `just links` checks tracked Markdown only; stage a new fragment

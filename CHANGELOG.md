@@ -15,9 +15,12 @@ Three defaults change what your neighbors or tools receive. Decide on them
 before you stop the first router: RPKI and ASPA results no longer rank unicast
 routes, route servers pass on `NO_ADVERTISE` routes of other clients, and
 `ListFlowSpecRoutes` returns 100 rules unless you ask for more. Start with the
-table below and read the sections for your role.
+table in the upgrade notes and read the sections for your role.
 
 ### Upgrade notes
+
+Until this release is prepared, the table and the sections for each role are in
+[the pending upgrade notes](changelog.d/upgrade-notes-0-actions.md).
 
 ### Highlights
 
