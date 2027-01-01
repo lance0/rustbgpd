@@ -220,7 +220,10 @@ pub(crate) fn apply_peer_group_definition(
         gr_peer_restart_time_max,
         gr_stale_routes_time,
         llgr_stale_time,
-        local_address,
+        local_address: local_address.map(|raw| {
+            raw.parse::<std::net::IpAddr>()
+                .map_or(raw, |addr| addr.to_string())
+        }),
         local_ipv6_nexthop,
         route_reflector_client,
         orr_vantage,
@@ -803,6 +806,7 @@ pub(crate) fn precheck_catalog_delete(
 /// Apply a config event to a config snapshot and validate the result.
 pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<(), ConfigError> {
     apply_config_event_unvalidated(config, event)?;
+    config.canonicalize_neighbor_addresses();
     // These events preserve listener credentials; full transaction documents
     // above still pass through the production loader before reaching this check.
     config.validate_structure()
@@ -817,6 +821,7 @@ pub fn apply_config_events(config: &mut Config, events: &[ConfigEvent]) -> Resul
     for event in events {
         apply_config_event_unvalidated(config, event)?;
     }
+    config.canonicalize_neighbor_addresses();
     config.validate_structure()
 }
 

@@ -538,3 +538,51 @@ peer_group = "core"
         .local_address = None;
     apply_hot_reload_expecting_no_flap(&mut mgr, pg_removed, &pk, sid, None).await;
 }
+
+#[test]
+fn set_peer_group_canonicalizes_ipv6_local_address_for_history_rollback() {
+    use crate::config::AcceptedConfigSnapshot;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let text = tier_authorized_uds_test_config(
+        "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n[global.telemetry]\nlog_format = \"json\"\n",
+    );
+    std::fs::write(&path, text).unwrap();
+    let original = AcceptedConfigSnapshot::load(&path, None).unwrap();
+    for local in ["fd00:ff::1", "FD00:00FF::1"] {
+        let mut definition = empty_peer_group_definition();
+        definition.local_address = Some(local.into());
+        let mut config = original.config();
+        crate::policy_admin::apply_config_event(
+            &mut config,
+            &ConfigEvent::SetPeerGroup {
+                name: "core".into(),
+                definition,
+                ack: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            config.peer_groups["core"].local_address.as_deref(),
+            Some("fd00:ff::1"),
+            "SetPeerGroup must canonicalize {local}"
+        );
+        let saved = original.derive_config(config).unwrap();
+        let manifest = crate::config_history::stored_manifest(&saved);
+        let loaded = AcceptedConfigSnapshot::load_retained_for_rollback(
+            saved.normalized_toml(),
+            &path,
+            None,
+            manifest.toml_sha256,
+            saved.source_sha256(),
+        )
+        .unwrap_or_else(|_| panic!("load {local}"));
+        crate::config_history::verify_retained_snapshot(
+            &loaded,
+            saved.normalized_toml(),
+            &manifest,
+            saved.source_sha256(),
+        )
+        .unwrap_or_else(|e| panic!("{local}: {e}"));
+    }
+}
