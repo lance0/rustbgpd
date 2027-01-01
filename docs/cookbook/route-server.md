@@ -273,7 +273,10 @@ To keep that time short:
 If no invalid route may pass at all, block the members' TCP port 179 until the
 cache is ready. A member without Route Refresh keeps its earlier result until it
 announces the route again or reconnects, unless you set
-[`local_revalidation`](../reference/configuration.md#local-re-evaluation-rfc-9324).
+[`local_revalidation`](../reference/configuration.md#local-re-evaluation-rfc-9324)
+or retain complete input with
+[`retain_pre_policy`](../reference/configuration.md#keep-pre-policy-routes-retain_pre_policy):
+retained input replays locally even with `local_revalidation` off.
 
 ### Mark, then reject ASPA-invalid paths
 

@@ -4798,3 +4798,64 @@ async fn treat_as_withdraw_applies_a_flowspec_withdrawal() {
     assert!(session.known_flowspec.is_empty());
     assert_eq!(session.fsm.state(), SessionState::Established);
 }
+
+#[tokio::test]
+async fn strict_ownership_mixed_update_withdraws_prior_ipv6_route() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let peer_v6: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+    session.peer_ip = IpAddr::V6(peer_v6);
+    session.config.remote_addr = std::net::SocketAddr::new(session.peer_ip, 179);
+    session.config.next_hop_ownership_strict_peer = true;
+    session.config.route_server_client = true;
+    install_dual_stack_session(&mut session, false);
+    let prefix = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+        "2001:db8:1::".parse().unwrap(),
+        64,
+    ));
+    for mixed in [false, true] {
+        let mut body = vec![];
+        let mut attrs = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri::unicast(
+                Afi::Ipv6,
+                IpAddr::V6(peer_v6),
+                vec![rustbgpd_wire::NlriEntry { path_id: 0, prefix }],
+            ))),
+        ];
+        if mixed {
+            body.push(Ipv4NlriEntry {
+                path_id: 0,
+                prefix: Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+            });
+            attrs.push(PathAttribute::NextHop(Ipv4Addr::new(198, 51, 100, 99)));
+        }
+        session
+            .process_update(UpdateMessage::build(
+                &body,
+                &[],
+                &attrs,
+                true,
+                false,
+                Ipv4UnicastMode::Body,
+            ))
+            .await;
+        let RibUpdate::RoutesReceived {
+            announced,
+            withdrawn,
+            ..
+        } = rib_rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        if mixed {
+            assert!(announced.is_empty());
+            assert_eq!(withdrawn, vec![(prefix, 0)]);
+        } else {
+            assert_eq!(announced.len(), 1);
+            assert_eq!(announced[0].prefix, prefix);
+        }
+    }
+}

@@ -7134,4 +7134,48 @@ mod tests {
         assert!(rejected_note(connection, "10.0.0.2").await.is_none());
         assert!(server.state.last_get_neighbor_state.lock().await.is_none());
     }
+
+    #[test]
+    fn export_gate_lines_render_stop_reasons() {
+        // Non-policy stops show the gate column and never the validation labels.
+        for (gate, detail, expected) in [
+            (
+                "rs_control",
+                "route-server control stop",
+                "  [STOP] rs_control     route-server control stop",
+            ),
+            ("orf", "filtered", "  [STOP] orf            filtered"),
+            (
+                "outbound_prefix_limit",
+                "limit reached",
+                "  [STOP] outbound_prefix_limit limit reached",
+            ),
+            ("llgr", "stale", "  [STOP] llgr           stale"),
+        ] {
+            let step = crate::proto::ExportGateStep {
+                gate: gate.into(),
+                code: "any_stop".into(),
+                verdict: ExportGateVerdict::Stop as i32,
+                detail: detail.into(),
+            };
+            let labels = ["rpki_invalid".to_string()];
+            assert_eq!(export_gate_line(&step, &labels, &[]), expected);
+        }
+
+        let step = crate::proto::ExportGateStep {
+            gate: "export_policy".into(),
+            code: "policy_denied".into(),
+            verdict: ExportGateVerdict::Stop as i32,
+            detail: "export policy denied this route".into(),
+        };
+        let statements = [crate::proto::ImportExplainStatementStep {
+            action: "deny".into(),
+            policy_name: "edge-out".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            export_gate_line(&step, &[], &statements),
+            "  [STOP] export_policy  export policy denied this route; for a TOML policy, `rbgp policy get edge-out` lists its statements"
+        );
+    }
 }

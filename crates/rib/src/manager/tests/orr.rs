@@ -7092,3 +7092,87 @@ async fn plain_rr_reflects_both_unicast_paths_only_to_add_path_client() {
         Some(orr_nh_x())
     );
 }
+
+#[tokio::test]
+async fn ranked_orr_skips_suppressed_vantage_best() {
+    let (tx, handle) = orr_rr_manager().await;
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 33));
+    let (outbound_tx, mut rx) = mpsc::channel(32);
+    tx.send(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: target,
+        session_id: 0,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx,
+        export_policy: None,
+        sendable_families: ipv4_sendable(),
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: Some(vantage_at_node_b()),
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: add_path_limits(ipv4_sendable(), 1),
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    })
+    .await
+    .unwrap();
+    drain_eor(&mut rx).await;
+    announce_divergent_bests(&tx).await;
+    assert_eq!(
+        drain_final_unicast(&mut rx)
+            .values()
+            .next()
+            .unwrap()
+            .next_hop,
+        orr_nh_y()
+    );
+    announce_unicast(
+        &tx,
+        ORR_SRC_Y,
+        vec![super::unicast::with_no_advertise(ibgp_route(
+            orr_prefix(),
+            ORR_SRC_Y,
+            orr_nh_y(),
+        ))],
+    )
+    .await;
+    let _ = query_best_routes(&tx).await;
+    let next = drain_final_unicast(&mut rx);
+    assert_eq!(next.len(), 1);
+    let x = next.values().next().unwrap();
+    assert_eq!(x.next_hop, orr_nh_x());
+    let (reply, ob) = oneshot::channel();
+    tx.send(RibUpdate::ExplainAdvertisedRoute {
+        peer: target,
+        prefix: x.prefix,
+        rd: None,
+        labeled: false,
+        source: Some(crate::update::RouteSourceIdentity {
+            peer: peer_v4(ORR_SRC_X),
+            path_id: 0,
+        }),
+        reply,
+    })
+    .await
+    .unwrap();
+    let decision = ob.await.unwrap().unwrap();
+    assert_eq!(decision.path_id, x.path_id);
+    assert!(decision.already_advertised, "{decision:?}");
+    tx.send(RibUpdate::PeerDown {
+        peer: peer_v4(ORR_SRC_X),
+        session_id: 0,
+    })
+    .await
+    .unwrap();
+    let _ = query_best_routes(&tx).await;
+    assert!(
+        rx.try_recv()
+            .unwrap()
+            .unicast_withdrawals()
+            .any(|k| *k == (x.prefix, x.path_id))
+    );
+    drop(tx);
+    handle.await.unwrap();
+}

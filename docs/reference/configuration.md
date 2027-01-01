@@ -4250,10 +4250,12 @@ by `0` or the route server's ASN (except the `0xFFFF` well-known space)
 and all large `RS:0:*`, `RS:1:*` and `RS:101:*` through `RS:103:*`
 communities. This includes tags for other targets and tags added by export
 policy. Sessions explicitly set off keep RFC 7947 §2.2
-byte-level transparency. Enabled sessions stay in shared update-groups:
-the filter is route-granular at emit, so only routes actually carrying
-a control-form community pay per-target divergence. Suppression shows
-up on the `rs_control` export-explain rung.
+byte-level transparency. Enabled sessions can still share an update-group.
+On an incremental update, adding or removing one control tag can make the
+server copy and encode even the untagged announcements in that batch for
+each enabled member. See the
+[route-server cookbook](../cookbook/route-server.md#member-set-control-communities).
+Suppression shows up on the `rs_control` export-explain rung.
 
 Full community matrix and evaluation ladder:
 [the route-server cookbook](../cookbook/route-server.md) and

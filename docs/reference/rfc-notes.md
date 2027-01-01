@@ -248,10 +248,11 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   well-known space; large `RS:{0,1,101,102,103}:*`). Disabled sessions do
   not scrub control communities. Normal decoding still drops unknown optional
   non-transitive attributes and collapses duplicate Large Communities.
-  Enabled sessions stay in shared
-  update-groups: the filter is route-granular at emit (ADR-0101 Decision 3),
-  so only routes carrying a control-form community pay per-target divergence
-  while untagged routes share staging and encoding fleet-wide.
+  Enabled sessions can still share an update-group. The server checks each
+  tagged route against the target ASN (ADR-0101 Decision 3). Adding or
+  removing a tag can also make it copy and encode untagged announcements
+  in the same incremental batch for each enabled member. See the
+  [route-server cookbook](../cookbook/route-server.md#member-set-control-communities).
 - The [Lean control community model](../../formal/rs-control/README.md) states
   the matrix and the ladder and proves, for example, that "announce to no one
   except X" reaches exactly X. A set of its cases runs through the RIB in the
@@ -1814,7 +1815,9 @@ capability are retained as stale (not just those with
 `forwarding_preserved=true`). That flag is about the restart before the
 session, so it says nothing about the one that begins now; the peer's next
 OPEN decides (see PeerUp during GR below). Routes for negotiated families NOT
-in the peer's GR capability are withdrawn immediately.
+in the peer's GR capability are withdrawn immediately, unless eligible for
+immediate LLGR (see
+[LLGR families outside the GR capability](#rfc-9494-42--llgr-families-outside-the-gr-capability)).
 
 **Stale route ranking:** `Route.is_stale` records GR retention. Ordinary
 GR-stale routes keep their normal best-path rank, including ECMP grouping,
@@ -2129,7 +2132,8 @@ longer sends beyond that time.
 - A GR-stale route that carries `NO_LLGR` is kept over the second drop too, and
   removed when the family enters the LLGR phase.
 - Without LLGR, or with a zero Long-Lived Stale Time, RFC 4724 §4.2 applies
-  alone and the second drop deletes the routes.
+  alone and the second drop deletes the routes, unless the ending session
+  negotiated Notification GR (RFC 8538).
 
 ### RFC 9494 §5 — Per-AFI/SAFI Configuration
 
@@ -2206,13 +2210,13 @@ separate from control-plane-only families advertising F=1.
   without a trailing End-of-RIB for peers without Enhanced Route Refresh.
   Before the initial End-of-RIB or under a selection hold, the existing
   forced-resync path handles the update without `BoRR` or `EoRR`.
-- A non-GR peer gets an empty End-of-RIB for a gated family at once, and a
-  withheld family's empty End-of-RIB is never held for the peer's refresh. A
-  marker held by GR or selection deferral, or by replay grace when a family
-  unlocks mid-session, waits for the gated table instead, for at most 60
-  seconds from when it was first held; after that it goes out once the hold
-  ends, unless the peer's refresh is already queued. A marker replay grace
-  holds at the initial table goes out when the grace window ends.
+- A non-GR peer normally gets an empty End-of-RIB for a gated family at
+  once. Even for a withheld family, a marker held by GR or selection
+  deferral, or by replay grace when a family unlocks mid-session, waits
+  for the gated table instead, for at most 60 seconds from when it was
+  first held. After that it goes out once the hold ends, unless the peer's
+  refresh is already queued. A marker held by replay grace at the initial
+  table goes out when the grace window ends.
 - A configured neighbor whose previous session advertised Graceful Restart
   may still hold our routes stale and deletes them at our End-of-RIB (RFC
   4724 §4.2). Its gated families' initial End-of-RIB follows the gated table
