@@ -466,7 +466,8 @@ impl PathStatus {
         self.0 & Self::DOWN != 0
     }
 
-    pub(crate) fn set_next_hop_down(&mut self, down: bool) {
+    /// Change the next-hop reachability rank without losing retention.
+    pub fn set_next_hop_down(&mut self, down: bool) {
         self.0 = (self.0 & Self::LLGR) | (u8::from(down) * Self::DOWN);
     }
 

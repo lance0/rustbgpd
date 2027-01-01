@@ -520,6 +520,10 @@ pub struct RibService {
     /// ADR-0141 lease table, for the owner and remaining lease on locally
     /// injected rows. `None` leaves those fields unset.
     injection_leases: Option<std::sync::Arc<rustbgpd_rib::injection_lease::InjectionLeases>>,
+    /// Whether `[global.next_hop_tracking]` is enabled at startup. When true,
+    /// locally ranked received/best rows and best-path explain rows report
+    /// the stored next-hop reachability bit; advertised rows omit it.
+    next_hop_tracking_enabled: bool,
 }
 
 impl RibService {
@@ -544,6 +548,7 @@ impl RibService {
             fib_table_control: None,
             known_peers: None,
             injection_leases: None,
+            next_hop_tracking_enabled: false,
         }
     }
 
@@ -561,6 +566,7 @@ impl RibService {
             fib_table_control: None,
             known_peers: None,
             injection_leases: None,
+            next_hop_tracking_enabled: false,
         }
     }
 
@@ -603,6 +609,15 @@ impl RibService {
             );
             entry.admission_revision = tag.revision.map(std::num::NonZeroU64::get);
         }
+    }
+
+    /// Report known next-hop reachability on received and best route rows
+    /// when `[global.next_hop_tracking]` is enabled at startup. Best-path
+    /// explain uses the same bit; advertised rows omit it.
+    #[must_use]
+    pub(crate) fn with_next_hop_tracking_enabled(mut self, enabled: bool) -> Self {
+        self.next_hop_tracking_enabled = enabled;
+        self
     }
 
     /// Report the lease owner and remaining lease on locally injected rows.
@@ -2799,13 +2814,19 @@ fn set_row_lease(
     *remaining_ms = Some(crate::injection_service::millis(remaining));
 }
 
+fn reports_next_hop(scope: RouteQueryScope, next_hop_tracking_enabled: bool) -> bool {
+    next_hop_tracking_enabled && !matches!(scope, RouteQueryScope::Advertised { .. })
+}
+
 fn route_page_to_response(
     page: &RoutePage,
     scope: RouteQueryScope,
     query_identity: &str,
     best: bool,
     leases: Option<&rustbgpd_rib::injection_lease::InjectionLeases>,
+    next_hop_tracking_enabled: bool,
 ) -> proto::ListRoutesResponse {
+    let report_next_hop = reports_next_hop(scope, next_hop_tracking_enabled);
     let next_page_token = if page.has_more {
         page.routes
             .last()
@@ -2838,7 +2859,7 @@ fn route_page_to_response(
             .iter()
             .enumerate()
             .map(|(index, route)| {
-                let mut row = scoped_route_to_proto(route, best, &page.peer_scope);
+                let mut row = scoped_route_to_proto(route, best, &page.peer_scope, report_next_hop);
                 if let (Some(Some(tag)), Some(leases)) = (page.injection.get(index), leases) {
                     set_row_lease(
                         &mut row.injection_owner,
@@ -3267,7 +3288,10 @@ fn explain_to_proto(explain: ExplainAdvertisedRoute) -> proto::ExplainAdvertised
     }
 }
 
-fn explain_best_path_to_proto(explain: ExplainBestPath) -> proto::ExplainBestPathResponse {
+fn explain_best_path_to_proto(
+    explain: ExplainBestPath,
+    next_hop_tracking_enabled: bool,
+) -> proto::ExplainBestPathResponse {
     // Handles resolve as they were when the RIB built the explanation.
     let peers = &explain.peer_scope;
     proto::ExplainBestPathResponse {
@@ -3276,7 +3300,7 @@ fn explain_best_path_to_proto(explain: ExplainBestPath) -> proto::ExplainBestPat
         best_route: explain
             .best
             .as_ref()
-            .map(|r| scoped_route_to_proto(r, true, peers)),
+            .map(|r| scoped_route_to_proto(r, true, peers, next_hop_tracking_enabled)),
         // The step that selected the winner (vs the runner-up). A best
         // route with no eligible competing candidates is the trivial winner:
         // "only_path". Invalid-only input retains candidate diagnostics with
@@ -3299,7 +3323,12 @@ fn explain_best_path_to_proto(explain: ExplainBestPath) -> proto::ExplainBestPat
             .map(|c| {
                 // Candidates never include the winner (filtered in RIB manager).
                 proto::BestPathCandidate {
-                    route: Some(scoped_route_to_proto(&c.route, false, peers)),
+                    route: Some(scoped_route_to_proto(
+                        &c.route,
+                        false,
+                        peers,
+                        next_hop_tracking_enabled,
+                    )),
                     aspa_invalid_hop: c.aspa_invalid_hop.map(Into::into),
                     vs_best_reason: c.vs_best_reason.to_string(),
                     vs_best_ordering: match c.vs_best_ordering {
@@ -3326,9 +3355,15 @@ fn explain_best_path_to_proto(explain: ExplainBestPath) -> proto::ExplainBestPat
 
 /// [`route_to_proto`] for a row of a reply that carries the peer table as
 /// of its RIB turn: the source address is the one the row was built with.
-fn scoped_route_to_proto(route: &Route, best: bool, peers: &PeerScope) -> proto::Route {
+fn scoped_route_to_proto(
+    route: &Route,
+    best: bool,
+    peers: &PeerScope,
+    report_next_hop: bool,
+) -> proto::Route {
     proto::Route {
         peer_address: peers.display(route.peer),
+        next_hop_unreachable: report_next_hop.then(|| route.status.next_hop_down()),
         ..route_to_proto(route, best)
     }
 }
@@ -3434,6 +3469,8 @@ pub(crate) fn route_to_proto(route: &Route, best: bool) -> proto::Route {
         injection_owner: String::new(),
         lease_generation: None,
         lease_remaining_ms: None,
+        // Known next-hop reachability, only on locally ranked rows.
+        next_hop_unreachable: None,
     }
 }
 
@@ -3535,6 +3572,7 @@ impl proto::rib_service_server::RibService for RibService {
             &query_identity,
             false,
             self.injection_leases.as_deref(),
+            self.next_hop_tracking_enabled,
         )))
     }
 
@@ -3561,6 +3599,7 @@ impl proto::rib_service_server::RibService for RibService {
             &query_identity,
             true,
             self.injection_leases.as_deref(),
+            self.next_hop_tracking_enabled,
         )))
     }
 
@@ -3597,6 +3636,7 @@ impl proto::rib_service_server::RibService for RibService {
             &query_identity,
             false,
             self.injection_leases.as_deref(),
+            self.next_hop_tracking_enabled,
         )))
     }
 
@@ -3714,7 +3754,7 @@ impl proto::rib_service_server::RibService for RibService {
                 ),
             ));
         }
-        let mut response = explain_best_path_to_proto(explain);
+        let mut response = explain_best_path_to_proto(explain, self.next_hop_tracking_enabled);
         response.peer_interface = crate::peer_selector::interface_of(key.as_ref());
         Ok(Response::new(response))
     }
@@ -3731,7 +3771,10 @@ impl proto::rib_service_server::RibService for RibService {
                 req.prefix, req.prefix_length
             ))
         })?;
-        Ok(Response::new(explain_best_path_to_proto(explain)))
+        Ok(Response::new(explain_best_path_to_proto(
+            explain,
+            self.next_hop_tracking_enabled,
+        )))
     }
 
     async fn list_blackhole_discards(
@@ -3944,11 +3987,12 @@ impl proto::rib_service_server::RibService for RibService {
         } else {
             String::new()
         };
+        let report_next_hop = reports_next_hop(scope, self.next_hop_tracking_enabled);
         Ok(Response::new(proto::ListVpnRibRoutesResponse {
             routes: page
                 .routes
                 .iter()
-                .map(|route| vpn_route_to_proto_in(route, &page.peer_scope))
+                .map(|route| vpn_route_to_proto_in(route, &page.peer_scope, report_next_hop))
                 .collect(),
             next_page_token,
             total_count: page.total,
@@ -4926,10 +4970,15 @@ fn prefix_sid_to_proto(
 
 /// Family row converters for a page row, with the source address and
 /// interface recorded in the page's RIB turn rather than resolved now.
-fn vpn_route_to_proto_in(route: &VpnRibRoute, peers: &PeerScope) -> proto::VpnRouteEntry {
+fn vpn_route_to_proto_in(
+    route: &VpnRibRoute,
+    peers: &PeerScope,
+    report_next_hop: bool,
+) -> proto::VpnRouteEntry {
     proto::VpnRouteEntry {
         peer_address: peers.display(route.peer),
         peer_interface: peer_interface_in(route.peer, peers),
+        next_hop_unreachable: report_next_hop.then(|| route.status.next_hop_down()),
         ..vpn_route_to_proto(route)
     }
 }
@@ -5053,6 +5102,7 @@ pub(crate) fn vpn_route_to_proto(route: &VpnRibRoute) -> proto::VpnRouteEntry {
             },
             None,
         ),
+        next_hop_unreachable: None,
     }
 }
 
@@ -8394,7 +8444,7 @@ mod tests {
         }
 
         let scope = RouteQueryScope::Received { peer: None };
-        let response = route_page_to_response(&page, scope, &"0".repeat(64), false, None);
+        let response = route_page_to_response(&page, scope, &"0".repeat(64), false, None, false);
         assert_eq!(response.routes[0].peer_address, "192.0.2.77");
         let cursor = decode_route_page_token(&response.next_page_token).unwrap();
         assert_eq!(cursor.after.1.addr, address);
@@ -8440,6 +8490,119 @@ mod tests {
         let entry = route_to_proto(&route, false);
         assert!(!entry.stale);
         assert!(!entry.llgr_stale);
+    }
+
+    #[test]
+    fn route_page_reports_next_hop_state_outside_advertised_views() {
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
+        let mut down = test_route(prefix, vec![]);
+        down.status.set_next_hop_down(true);
+        let page = RoutePage {
+            routes: vec![down],
+            total: 1,
+            ..RoutePage::default()
+        };
+        let peer = PeerId::from_addr("192.0.2.1".parse().unwrap());
+
+        let best = route_page_to_response(&page, RouteQueryScope::Best, "id", true, None, true);
+        assert_eq!(best.routes[0].next_hop_unreachable, Some(true));
+        let received = route_page_to_response(
+            &page,
+            RouteQueryScope::Received { peer: None },
+            "id",
+            false,
+            None,
+            true,
+        );
+        assert_eq!(received.routes[0].next_hop_unreachable, Some(true));
+        let advertised = route_page_to_response(
+            &page,
+            RouteQueryScope::Advertised { peer },
+            "id",
+            false,
+            None,
+            true,
+        );
+        assert_eq!(advertised.routes[0].next_hop_unreachable, None);
+        let disabled =
+            route_page_to_response(&page, RouteQueryScope::Best, "id", true, None, false);
+        assert_eq!(disabled.routes[0].next_hop_unreachable, None);
+    }
+
+    #[test]
+    fn vpn_conversion_reports_next_hop_state_only_when_requested() {
+        let (_, _, mut vpn, _, _) = non_unicast_routes("192.0.2.1".parse().unwrap());
+        let peers = PeerScope::default();
+
+        assert_eq!(vpn_route_to_proto(&vpn).next_hop_unreachable, None);
+        assert_eq!(
+            vpn_route_to_proto_in(&vpn, &peers, false).next_hop_unreachable,
+            None
+        );
+        assert_eq!(
+            vpn_route_to_proto_in(&vpn, &peers, true).next_hop_unreachable,
+            Some(false)
+        );
+        vpn.status.set_next_hop_down(true);
+        assert_eq!(
+            vpn_route_to_proto_in(&vpn, &peers, true).next_hop_unreachable,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn explain_best_path_reports_next_hop_state_only_when_enabled() {
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
+        let route = test_route(prefix, vec![]);
+        let explanation = rustbgpd_rib::ExplainBestPath {
+            best_aspa_invalid_hop: None,
+            peer_scope: rustbgpd_rib::PeerScope::default(),
+            prefix,
+            best: Some(route.clone()),
+            candidates: vec![rustbgpd_rib::BestPathCandidate {
+                aspa_invalid_hop: None,
+                route: Route {
+                    path_id: 1,
+                    ..route
+                },
+                vs_best_reason: rustbgpd_rib::BestPathReason::LowerPathId,
+                vs_best_ordering: std::cmp::Ordering::Greater,
+                advertised_path_id: 0,
+                vs_best_detail: "path_id 1 > 0".to_string(),
+                multipath: rustbgpd_rib::MultipathEligibility::None,
+            }],
+            peer: None,
+            orr_vantage: None,
+            add_path_send_max: 0,
+            best_reason: Some(rustbgpd_rib::BestPathReason::LowerPathId),
+            best_reason_detail: "path_id 0 < 1".to_string(),
+            validation_ranking: rustbgpd_rib::ValidationRanking::Off,
+        };
+
+        let disabled = explain_best_path_to_proto(explanation.clone(), false);
+        assert_eq!(disabled.best_route.unwrap().next_hop_unreachable, None);
+        assert_eq!(
+            disabled.candidates[0]
+                .route
+                .as_ref()
+                .unwrap()
+                .next_hop_unreachable,
+            None
+        );
+
+        let enabled = explain_best_path_to_proto(explanation, true);
+        assert_eq!(
+            enabled.best_route.unwrap().next_hop_unreachable,
+            Some(false)
+        );
+        assert_eq!(
+            enabled.candidates[0]
+                .route
+                .as_ref()
+                .unwrap()
+                .next_hop_unreachable,
+            Some(false)
+        );
     }
 
     #[test]
@@ -13354,6 +13517,7 @@ mod tests {
                 &route_page_identity(&list_routes_request()),
                 true,
                 Some(leases),
+                false,
             )
             .routes
         };
@@ -13562,6 +13726,7 @@ mod tests {
             &route_page_identity(&list_routes_request()),
             true,
             None,
+            false,
         );
 
         assert_eq!(response.routes.len(), 0);

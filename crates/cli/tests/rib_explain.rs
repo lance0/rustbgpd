@@ -874,3 +874,94 @@ async fn srv6_invalid_only_explain_keeps_candidate_details_in_text_and_json() {
     }
     assert!(server.state.last_explain_best_path.lock().await.is_some());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_reports_next_hop_unreachable_state_and_reason() {
+    let server = test_support::spawn_mock_server(None).await;
+    let route = |peer: &str, next_hop: &str, unreachable| proto::Route {
+        peer_address: peer.into(),
+        next_hop: next_hop.into(),
+        next_hop_unreachable: unreachable,
+        ..Default::default()
+    };
+    *server.state.explain_best_path_response.lock().await = Some(proto::ExplainBestPathResponse {
+        prefix: "203.0.113.0".into(),
+        prefix_length: 24,
+        best_route: Some(route("192.0.2.1", "198.51.100.1", Some(false))),
+        candidates: vec![proto::BestPathCandidate {
+            route: Some(route("192.0.2.2", "198.51.100.2", Some(true))),
+            vs_best_reason: "next_hop_unreachable".into(),
+            vs_best_detail: "next_hop 198.51.100.2 unreachable".into(),
+            vs_best_ordering: "worse".into(),
+            ..Default::default()
+        }],
+        best_reason: "next_hop_unreachable".into(),
+        best_reason_detail: "next_hop 198.51.100.2 unreachable".into(),
+        ..Default::default()
+    });
+    let run = |json: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rbgp"));
+        command.args(["--addr", &server.addr]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args(["rib", "--prefix", "203.0.113.0/24", "--explain"])
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let text = run(false);
+    assert!(text.contains("next_hop=198.51.100.1, as_path="), "{text}");
+    assert!(!text.contains("198.51.100.1 (unreachable)"), "{text}");
+    assert!(text.contains("198.51.100.2 (unreachable)"), "{text}");
+    assert!(text.contains("next_hop_unreachable"), "{text}");
+
+    let value: serde_json::Value = serde_json::from_str(&run(true)).unwrap();
+    assert_eq!(value["best_route"]["next_hop_unreachable"], false);
+    assert_eq!(
+        value["candidates"][0]["route"]["next_hop_unreachable"],
+        true
+    );
+    assert_eq!(
+        value["candidates"][0]["vs_best_reason"],
+        "next_hop_unreachable"
+    );
+    assert_eq!(value["best_reason"], "next_hop_unreachable");
+
+    // A winner that is itself known down is marked too; an absent field from
+    // an older or disabled daemon stays absent.
+    *server.state.explain_best_path_response.lock().await = Some(proto::ExplainBestPathResponse {
+        prefix: "203.0.113.0".into(),
+        prefix_length: 24,
+        best_route: Some(route("192.0.2.1", "198.51.100.1", Some(true))),
+        best_reason: "only_path".into(),
+        ..Default::default()
+    });
+    let text = run(false);
+    assert!(
+        text.contains("next_hop=198.51.100.1 (unreachable), as_path="),
+        "{text}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&run(true)).unwrap();
+    assert_eq!(value["best_route"]["next_hop_unreachable"], true);
+
+    *server.state.explain_best_path_response.lock().await = Some(proto::ExplainBestPathResponse {
+        prefix: "203.0.113.0".into(),
+        prefix_length: 24,
+        best_route: Some(route("192.0.2.1", "198.51.100.1", None)),
+        best_reason: "only_path".into(),
+        ..Default::default()
+    });
+    let text = run(false);
+    assert!(!text.contains("(unreachable)"), "{text}");
+    let value: serde_json::Value = serde_json::from_str(&run(true)).unwrap();
+    assert!(value["best_route"].get("next_hop_unreachable").is_none());
+}

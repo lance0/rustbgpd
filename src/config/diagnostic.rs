@@ -303,6 +303,7 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
         // diagnostic here. InvalidRpolFile already carries its own source.
         ConfigError::Io(_)
         | ConfigError::InvalidUnnumbered { .. }
+        | ConfigError::InvalidNextHopTracking { .. }
         | ConfigError::InvalidPolicyEntry { .. }
         | ConfigError::PolicyChainTooLarge { .. }
         | ConfigError::InvalidRpkiConfig { .. }

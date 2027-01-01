@@ -222,6 +222,7 @@ Required. Defines the local BGP speaker identity.
 | `multipath_relax`   | bool   | no       | `false`              | Alpha (ADR-0066): group unicast ECMP candidates by `AS_PATH` *length* instead of an exact `AS_PATH` match (FRR's `bgp bestpath as-path multipath-relax`). Best-path-wide; inert unless a `[[fib_tables]]` sets `maximum_paths`, `maximum_paths_ebgp`, or `maximum_paths_ibgp` above `1` |
 | `link_bandwidth_weighted` | bool | no   | `false`              | ADR-0068 weighted multipath: weight unicast ECMP next-hops by the lowest finite nonnegative RFC 10005 Link Bandwidth value when the whole equal-cost group carries a positive one; zero, missing, or unusable values fall back to equal cost. Best-path-wide; inert unless a `[[fib_tables]]` sets `maximum_paths`, `maximum_paths_ebgp`, or `maximum_paths_ibgp` above `1` |
 | `fast_external_failover` | bool | no | `true` | Daemon-wide default for [fast external failover](#fast-external-failover): close a directly connected eBGP session as soon as the kernel confirms its interface is down. A peer-group or neighbor value overrides it. Restart-required |
+| `next_hop_tracking` | table | no | `{}` (off) | `[global.next_hop_tracking]` Linux route-reflector next-hop watch ranges. Empty lists mean off and the table is omitted from canonical persistence. **Restart-required.** See [Next-hop tracking](#next-hop-tracking) |
 
 Startup validation rejects local AS 0 (RFC 7607 §2) and BGP Identifier zero
 (RFC 6286 §2.1) before any listener or peer session starts.
@@ -761,6 +762,86 @@ same effective epoch and boolean: reloading either one keeps the running tuple
 and logs nothing, `rbgp config plan` reports no
 changes, and `rustbgpd --diff` and `rbgp config diff` print the tuple
 transition as information only.
+
+### Next-hop tracking
+
+`[global.next_hop_tracking]` (alpha) watches the Linux routing table for
+next hops in the configured prefix ranges. Omitted or empty lists leave
+tracking off for that address family; when both are empty the table is also
+omitted from canonical persistence. It is an opt-in control-plane ranking
+feature and installs no routes.
+
+Use it only where the reflector follows the same IGP as its clients. It judges
+each exit from its own position: if only the reflector loses an exit, clients
+that can still reach it are moved away from it too. Where clients can take
+several paths, sending all of them with [Add-Path](#add-path-rfc-7911) needs no tracking.
+
+```toml
+[global.next_hop_tracking]
+ipv4 = ["10.239.0.0/24"]
+ipv6 = ["2001:db8:1::/64"]
+```
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `ipv4` | array of strings | no | `[]` | IPv4 CIDR ranges whose next hops are watched. Each entry must be an IPv4 `address/len` with a prefix length from 1 to 32; `/0` and wrong-family entries are rejected. |
+| `ipv6` | array of strings | no | `[]` | IPv6 CIDR ranges whose next hops are watched. Each entry must be an IPv6 `address/len` with a prefix length from 1 to 128; `/0` and wrong-family entries are rejected. |
+
+This setting is **restart-required**. SIGHUP keeps the running ranges and
+reports the edit; validation of the combined config still refuses a mixed edit
+that leaves the running ranges active with a newly incompatible role.
+`[global.next_hop_tracking]` requires Linux and a pure route reflector: it is
+refused with any `route_server_client = true` (neighbor, peer group, or dynamic
+range), with `[[fib_tables]]`, and with `install_blackhole_discard = true`.
+
+The reflector watches the global next hop after import policy on received
+unicast and VPN routes. The next-hop family chooses the list, even for IPv4
+routes with IPv6 next hops. An IPv4-mapped next hop, as on VPN-IPv6 routes
+over an IPv4 core (RFC 4659), counts as its IPv4 address. Locally originated
+routes, link-local addresses and addresses outside the ranges stay neutral.
+
+Linux must have a unicast route in the main table with a live forwarding
+leg, with or without an MPLS or other encapsulation, or the address must be
+the host's own. The route's prefix must be at least as specific as the longest
+matching watch range:
+
+| Longest main-table route for the next hop | Result with the range `10.239.0.0/24` |
+|---|---|
+| `10.239.0.7/32` or `10.239.0.0/24` from an IGP, static or connected | reachable, even without a neighbor entry |
+| `10.239.0.0/20`, such as an area summary, or a default route | unreachable. Watch `10.239.0.0/20` if the summary is withdrawn with its exits |
+| any route with protocol `bgp` | unreachable, so a fabric that carries its loopbacks in BGP cannot use tracking |
+| `blackhole`, `unreachable`, `prohibit` or `throw` | unreachable |
+| none | unreachable |
+
+The reader uses the longest cover, then the lowest metric, without searching
+behind that route. Only a route that Linux itself marks `dead` is passed over,
+as in forwarding. A qualifying static route can mask an IGP failure. The
+reader ignores policy routing and VRF tables and does not check neighbors,
+labels or SIDs.
+
+The reader lists the whole main table every 500 ms and gives a complete read
+three seconds, so it suits a host whose main table holds the IGP, not a full
+Internet table. Loss and recovery each need confirmation at least one second
+later. Clients therefore hear of a lost exit about 1.5 to 2 seconds after
+Linux drops the route, plus the time the IGP needs and the time to send the
+changed routes. Shorter flaps change nothing; a longer one moves the routes
+each time, at most once per second. The RIB coalesces changes during a walk
+and waits at least one second after it ends before starting another.
+
+On read failure or reader exit, `bgp_next_hop_tracking_degraded` rises to 1.
+The last complete answer expires after ten seconds without renewal. Unknown
+ranks with reachable, also after a daemon start until the first confirmed
+answer. `bgp_next_hop_tracking_watched` and
+`bgp_next_hop_tracking_unreachable` count the next hops, and each change logs
+the addresses. When every watched next hop is unreachable, the order is the
+ordinary one and a `WARN` says so: this is normal while the IGP starts, and
+otherwise points at the ranges or at this host's own routes.
+
+A known-down next hop loses to any reachable path, even one retained by
+long-lived graceful restart. If all paths are down, ordinary ranking still
+picks a winner. The reflector can still advertise it. This differs from
+strict next-hop exclusion under [RFC 4271 §9.1.2](https://www.rfc-editor.org/rfc/rfc4271#section-9.1.2).
+See [best-path explanations](../how-to/explain.md).
 
 ---
 
@@ -8984,9 +9065,9 @@ equivalent canonical rendering:
   default values (`dynamic_neighbors = []`, `evpn_instances = []`, and most of
   `[global]`); some, such as `cluster_id` and `dynamic_neighbor_limit`, stay
   out. Sections still at their defaults (`[security]`, `[policy]`,
-  `[flowspec]`, `[managed_netdevs]`, `[inbound_admission]`) are omitted, even
-  if you wrote them out, so a routine runtime change does not add
-  unused feature tables. Selected default-empty
+  `[flowspec]`, `[managed_netdevs]`, `[inbound_admission]`, and an empty
+  `[global.next_hop_tracking]`) are omitted, even if you wrote them out, so a
+  routine runtime change does not add unused feature tables. Selected default-empty
   collections are also omitted, including inline-policy `match_community`,
   `set_community_add`, and `set_community_remove`; omission and `[]` decode
   identically. `rbgp config effective` still shows those sections with their
@@ -9300,6 +9381,8 @@ quoting it:
 | `[[fib_tables]].allowed_peer_groups` entries must reference existing peer groups and contain no duplicates | `allowed_peer_groups references undefined peer_group` / `duplicate allowed_peer_groups entry` |
 | `[[fib_tables]].allowed_neighbors` entries must parse as IP addresses and contain no duplicates | `invalid allowed_neighbors entry` / `duplicate allowed_neighbors entry` |
 | `[[fib_tables]].max_routes` must be omitted or greater than zero | `max_routes must be greater than zero` |
+| `[global.next_hop_tracking]` requires nonzero CIDRs of the listed family | `invalid global.next_hop_tracking` |
+| `[global.next_hop_tracking]` requires Linux without route-server clients, FIB tables or BLACKHOLE discard installation | `invalid global.next_hop_tracking` |
 | `llgr_stale_time` must be <= 16777215 (24-bit) | `llgr_stale_time <value> exceeds 16777215 (24-bit max)` |
 | `route_reflector_client` requires iBGP (local ASN == remote ASN) | `route_reflector_client requires iBGP` |
 | `local_address` must be a usable unicast IP matching the neighbor or dynamic range address family (not unspecified, multicast, IPv4 broadcast, IPv4-mapped IPv6, or IPv6 link-local), is refused on IPv6 link-local and unnumbered (interface-only) neighbors, and on dynamic ranges an explicit `[global].listen_addresses` must include it | `invalid local_address` / `invalid neighbor config` / `invalid dynamic neighbor` |

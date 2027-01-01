@@ -404,12 +404,30 @@ async fn walk_route_pages(
     }
 }
 
-#[derive(Serialize)]
-struct JsonLinesHeader {
-    r#type: &'static str,
-    format: &'static str,
-    format_version: &'static str,
-    view: &'static str,
+// Flush the invariant prefix before the first RPC, so a closed pipe makes
+// no route requests. The first row determines the minor version. Only
+// fixed protocol tokens (never operator or route text) go into this line.
+const JSON_LINES_HEADER_START: &[u8] =
+    br#"{"type":"header","format":"rbgp-rib","format_version":""#;
+
+fn finish_json_lines_header(
+    writer: &mut impl Write,
+    rpc: RouteListRpc,
+    tracked: bool,
+) -> Result<(), CliError> {
+    let view = match rpc {
+        RouteListRpc::Best => "best",
+        RouteListRpc::Received => "received",
+        RouteListRpc::Advertised => "advertised",
+    };
+    let version = if tracked {
+        JSON_LINES_FORMAT_VERSION
+    } else {
+        "1.2"
+    };
+    writeln!(writer, r#"{version}","view":"{view}"}}"#)?;
+    writer.flush()?;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -428,8 +446,9 @@ struct JsonLinesEnd {
     next_page_token: String,
 }
 
-/// `rbgp-rib` stream version: 1.2 covers the optional route lease.
-const JSON_LINES_FORMAT_VERSION: &str = "1.2";
+/// `rbgp-rib` stream version: 1.3 covers optional next-hop reachability.
+/// Version 1.2 covers the optional route lease.
+const JSON_LINES_FORMAT_VERSION: &str = "1.3";
 
 async fn write_route_json_lines(
     writer: &mut impl Write,
@@ -438,35 +457,31 @@ async fn write_route_json_lines(
     request: ListRoutesRequest,
     limit: Option<u32>,
 ) -> Result<(), CliError> {
-    output::write_json_line(
-        writer,
-        &JsonLinesHeader {
-            r#type: "header",
-            format: "rbgp-rib",
-            format_version: JSON_LINES_FORMAT_VERSION,
-            view: match rpc {
-                RouteListRpc::Best => "best",
-                RouteListRpc::Received => "received",
-                RouteListRpc::Advertised => "advertised",
-            },
-        },
-    )?;
+    output::write_bytes(writer, JSON_LINES_HEADER_START)?;
+    let mut header_pending = true;
     let mut returned_count = 0;
-    let (total_count, next_page_token, _) =
-        walk_route_pages(client, &rpc, request, limit, |page| {
-            for route in page {
-                output::write_json_line(
-                    writer,
-                    &JsonLinesRoute {
-                        r#type: "route",
-                        route: JsonRouteRef(&route),
-                    },
-                )?;
-                returned_count += 1;
+    let result = walk_route_pages(client, &rpc, request, limit, |page| {
+        for route in page {
+            if header_pending {
+                header_pending = false;
+                finish_json_lines_header(writer, rpc, route.next_hop_unreachable.is_some())?;
             }
-            Ok(())
-        })
-        .await?;
+            output::write_json_line(
+                writer,
+                &JsonLinesRoute {
+                    r#type: "route",
+                    route: JsonRouteRef(&route),
+                },
+            )?;
+            returned_count += 1;
+        }
+        Ok(())
+    })
+    .await;
+    if header_pending {
+        finish_json_lines_header(writer, rpc, false)?;
+    }
+    let (total_count, next_page_token, _) = result?;
     output::write_json_line(
         writer,
         &JsonLinesEnd {
@@ -912,7 +927,7 @@ fn render_vpn_routes(routes: &[VpnRouteEntry]) -> String {
             route.route_distinguisher_str,
             route.prefix,
             labels,
-            route.next_hop,
+            output::next_hop_display(&route.next_hop, route.next_hop_unreachable),
             route.peer_address,
             vpn_route_targets(route).join(" ")
         );
@@ -1190,6 +1205,9 @@ impl Serialize for JsonVpnRouteRef<'_> {
         if route.llgr_stale {
             len += 1;
         }
+        if route.next_hop_unreachable.is_some() {
+            len += 1;
+        }
 
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("afi_safi", &route.afi_safi)?;
@@ -1216,6 +1234,9 @@ impl Serialize for JsonVpnRouteRef<'_> {
         }
         if route.llgr_stale {
             map.serialize_entry("llgr_stale", &route.llgr_stale)?;
+        }
+        if let Some(unreachable) = route.next_hop_unreachable {
+            map.serialize_entry("next_hop_unreachable", &unreachable)?;
         }
         map.end()
     }
@@ -1360,6 +1381,9 @@ impl Serialize for JsonRouteRef<'_> {
         if !route.injection_owner.is_empty() {
             len += 1;
         }
+        if route.next_hop_unreachable.is_some() {
+            len += 1;
+        }
 
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("prefix", &JsonRoutePrefix(route))?;
@@ -1419,6 +1443,9 @@ impl Serialize for JsonRouteRef<'_> {
                     route.lease_remaining_ms,
                 ),
             )?;
+        }
+        if let Some(unreachable) = route.next_hop_unreachable {
+            map.serialize_entry("next_hop_unreachable", &unreachable)?;
         }
         map.end()
     }
@@ -2385,7 +2412,7 @@ fn print_explain_best_path(
         outln!(
             "Best route: peer={}, next_hop={}, as_path={:?}",
             best.peer_address,
-            best.next_hop,
+            output::next_hop_display(&best.next_hop, best.next_hop_unreachable),
             best.as_path
         )?;
         print_aspa_verdict(best, resp.best_aspa_invalid_hop.as_ref())?;
@@ -2480,7 +2507,7 @@ fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliErr
             outln!(
                 "{:<18} {:<18} {:<22} {:<26} {:<8} {:<10} {}",
                 r.peer_address,
-                r.next_hop,
+                output::next_hop_display(&r.next_hop, r.next_hop_unreachable),
                 c.vs_best_reason,
                 c.vs_best_detail,
                 c.vs_best_ordering,
@@ -2491,7 +2518,7 @@ fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliErr
             outln!(
                 "{:<18} {:<18} {:<22} {:<26} {:<8} {}",
                 r.peer_address,
-                r.next_hop,
+                output::next_hop_display(&r.next_hop, r.next_hop_unreachable),
                 c.vs_best_reason,
                 c.vs_best_detail,
                 c.vs_best_ordering,
@@ -3851,20 +3878,16 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|entry| entry["id"] == "rbgp-rib/1.2")
+            .find(|entry| entry["id"] == "rbgp-rib/1.3")
             .unwrap();
         assert_eq!(
-            JSON_LINES_FORMAT_VERSION, "1.2",
+            JSON_LINES_FORMAT_VERSION, "1.3",
             "a format bump renames the rbgp-rib inventory contract"
         );
         let shapes = &contract["record_json_contracts"];
-        let header = serde_json::to_value(JsonLinesHeader {
-            r#type: "header",
-            format: "rbgp-rib",
-            format_version: JSON_LINES_FORMAT_VERSION,
-            view: "received",
-        })
-        .unwrap();
+        let mut bytes = JSON_LINES_HEADER_START.to_vec();
+        finish_json_lines_header(&mut bytes, RouteListRpc::Received, true).unwrap();
+        let header = serde_json::from_slice(&bytes).unwrap();
         assert_json_lines_inventory_shape(&header, &shapes["header"]);
         let mut route = route_for_json(7, "Valid");
         route.local_pref_attr = Some(100);
@@ -3881,11 +3904,13 @@ mod tests {
             sequence: 7,
         });
         route.lease_remaining_ms = Some(9_500);
+        route.next_hop_unreachable = Some(true);
         let record = serde_json::to_value(JsonLinesRoute {
             r#type: "route",
             route: JsonRouteRef(&route),
         })
         .unwrap();
+        assert_eq!(record["route"]["next_hop_unreachable"], true);
         assert_json_lines_inventory_shape(&record, &shapes["route"]);
         assert_json_lines_inventory_shape(&record["route"], &contract["nested_json_contracts"][0]);
         assert_json_lines_inventory_shape(
@@ -3931,6 +3956,7 @@ mod tests {
                     peer_interface: "eth0".into(),
                     path_id: 7,
                     injection_owner: "rtbh-pop1".into(),
+                    next_hop_unreachable: (rpc != RouteListRpc::Advertised).then_some(false),
                     ..Default::default()
                 };
                 *server.state.list_route_pages.lock().await = vec![
@@ -3968,7 +3994,14 @@ mod tests {
                     .unwrap();
                 let records = json_lines_records(&bytes);
                 assert_eq!(records[0]["format"], "rbgp-rib");
-                assert_eq!(records[0]["format_version"], "1.2");
+                assert_eq!(
+                    records[0]["format_version"],
+                    if rpc == RouteListRpc::Advertised {
+                        "1.2"
+                    } else {
+                        "1.3"
+                    }
+                );
                 let lease = records[1]["route"]["lease"].as_object().unwrap();
                 assert_eq!(lease.get("owner"), Some(&serde_json::json!("rtbh-pop1")));
                 assert_eq!(lease.get("generation"), Some(&serde_json::Value::Null));
@@ -3982,6 +4015,10 @@ mod tests {
                     }
                 );
                 assert_eq!(records[1]["route"]["path_id"], 7);
+                assert_eq!(
+                    records[1]["route"]["next_hop_unreachable"].as_bool(),
+                    (rpc != RouteListRpc::Advertised).then_some(false)
+                );
                 // Every view renders the row's recorded scope, including
                 // the unscoped best view.
                 assert_eq!(records[1]["route"]["peer_address"], "fe80::1%eth0");
@@ -4186,6 +4223,7 @@ mod tests {
             injection_owner: String::new(),
             lease_generation: None,
             lease_remaining_ms: None,
+            next_hop_unreachable: None,
         }
     }
 
@@ -5546,6 +5584,7 @@ mod tests {
             stale: true,
             llgr_stale: true,
             path_id: 18,
+            next_hop_unreachable: Some(false),
             // Detailed PrefixSidView projection has its own exhaustive test in
             // output.rs; this wrapper must still retain the optional object.
             prefix_sid: Some(Box::new(crate::proto::PrefixSidView {
@@ -5562,6 +5601,7 @@ mod tests {
             "as_path": [65001, 65002], "communities": ["NO_EXPORT", "65001:8"],
             "extended_communities": ["RT:65001:9", "SoO:65002:10"],
             "stale": true, "llgr_stale": true, "path_id": 18,
+            "next_hop_unreachable": false,
             "prefix_sid": {"raw_value": "dead", "flags": 192, "services": [], "decode_error": "malformed framing"}
         });
         assert_eq!(
@@ -5572,7 +5612,14 @@ mod tests {
         route.path_id = 0;
         route.stale = false;
         route.llgr_stale = false;
-        for key in ["prefix_sid", "path_id", "stale", "llgr_stale"] {
+        route.next_hop_unreachable = None;
+        for key in [
+            "prefix_sid",
+            "path_id",
+            "stale",
+            "llgr_stale",
+            "next_hop_unreachable",
+        ] {
             expected.as_object_mut().unwrap().remove(key);
         }
         assert_eq!(
@@ -6003,6 +6050,7 @@ mod tests {
             router_id: "192.0.2.9".to_string(),
         });
         route.atomic_aggregate = true;
+        route.next_hop_unreachable = Some(true);
         let expected = serde_json::json!({
             "prefix": "203.0.113.0/24",
             "next_hop": "198.51.100.1",
@@ -6024,6 +6072,7 @@ mod tests {
             "llgr_stale": true,
             "aggregator": {"asn": 65551, "router_id": "192.0.2.9"},
             "atomic_aggregate": true,
+            "next_hop_unreachable": true,
         });
         assert_eq!(
             crate::test_support::extended_community_strings(
@@ -6167,6 +6216,89 @@ mod tests {
         let value: serde_json::Value = serde_json::to_value(JsonRoutes(&[zero, absent])).unwrap();
         assert_eq!(value[0]["med"], 0);
         assert_eq!(value[1]["med"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn route_json_reports_next_hop_unreachable_only_when_present() {
+        let mut route = route_for_json(0, "");
+        assert!(
+            serde_json::to_value(JsonRouteRef(&route))
+                .unwrap()
+                .get("next_hop_unreachable")
+                .is_none()
+        );
+        route.next_hop_unreachable = Some(false);
+        assert_eq!(
+            serde_json::to_value(JsonRouteRef(&route)).unwrap()["next_hop_unreachable"],
+            false
+        );
+        route.next_hop_unreachable = Some(true);
+        assert_eq!(
+            serde_json::to_value(JsonRouteRef(&route)).unwrap()["next_hop_unreachable"],
+            true
+        );
+
+        let mut candidate = route.clone();
+        candidate.best = false;
+        candidate.next_hop_unreachable = Some(false);
+        let resp = ExplainBestPathResponse {
+            best_route: Some(route),
+            candidates: vec![crate::proto::BestPathCandidate {
+                route: Some(candidate),
+                vs_best_reason: "next_hop_unreachable".into(),
+                ..Default::default()
+            }],
+            best_reason: "next_hop_unreachable".into(),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(explain_best_path_to_json(&resp)).unwrap();
+        assert_eq!(value["best_route"]["next_hop_unreachable"], true);
+        assert_eq!(
+            value["candidates"][0]["route"]["next_hop_unreachable"],
+            false
+        );
+        assert_eq!(
+            value["candidates"][0]["vs_best_reason"],
+            "next_hop_unreachable"
+        );
+        assert_eq!(value["best_reason"], "next_hop_unreachable");
+    }
+
+    #[test]
+    fn vpn_json_reports_next_hop_unreachable_only_when_present() {
+        let mut route = VpnRouteEntry::default();
+        assert!(
+            serde_json::to_value(JsonVpnRoutes(&[route.clone()])).unwrap()[0]
+                .get("next_hop_unreachable")
+                .is_none()
+        );
+        route.next_hop_unreachable = Some(false);
+        assert_eq!(
+            serde_json::to_value(JsonVpnRoutes(&[route.clone()])).unwrap()[0]["next_hop_unreachable"],
+            false
+        );
+        route.next_hop_unreachable = Some(true);
+        assert_eq!(
+            serde_json::to_value(JsonVpnRoutes(&[route])).unwrap()[0]["next_hop_unreachable"],
+            true
+        );
+    }
+
+    #[test]
+    fn vpn_text_marks_unreachable_next_hop_only_when_reported() {
+        owo_colors::set_override(false);
+        let route = |unreachable| VpnRouteEntry {
+            route_distinguisher_str: "65000:100".into(),
+            prefix: "10.0.0.0/24".into(),
+            labels: vec![16],
+            next_hop: "192.0.2.1".into(),
+            peer_address: "192.0.2.9".into(),
+            next_hop_unreachable: unreachable,
+            ..Default::default()
+        };
+        assert!(!render_vpn_routes(&[route(None)]).contains("unreachable"));
+        assert!(!render_vpn_routes(&[route(Some(false))]).contains("unreachable"));
+        assert!(render_vpn_routes(&[route(Some(true))]).contains("192.0.2.1 (unreachable)"));
     }
 
     #[test]

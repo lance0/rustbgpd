@@ -77,6 +77,7 @@ def cases():
         ("global.warm_cache_checkpoint_on_shutdown",
          {"global": {"warm_cache_checkpoint_on_shutdown": True}},
          {"global": {"warm_cache_checkpoint_on_shutdown": False}}),
+        ("global.next_hop_tracking", {"global": {"next_hop_tracking": {"ipv4": ["10.239.0.0/24"]}}}, None),
         ("global.runtime_state_dir", {"global": {"runtime_state_dir": "@DIR@"}}, None),
         ("global.unnumbered.router_advertisements",
          {"global": {"unnumbered": {"router_advertisements": False}}},

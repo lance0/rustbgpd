@@ -1449,8 +1449,18 @@ impl RibManager {
         #[cfg(test)]
         let reserved = changed_keys.capacity();
         let mut vpn_ribs = None;
+        // A rank-only change of the winner leaves its payload, age and BMP
+        // event alone, but importers still have to re-read the key.
         for key in &affected_nlri {
             checkpoint();
+            let old_next_hop_down =
+                if self.vpn_best_changes_tx.is_some() && self.down_next_hops.is_some() {
+                    self.loc_rib
+                        .get_vpn(key)
+                        .map(|best| best.status.next_hop_down())
+                } else {
+                    None
+                };
             // RFC 9069 Loc-RIB tap: keep the previous best's NLRI so a
             // disappeared best can be withdrawn with its full RD +
             // prefix identity. Cloned only when the tap is installed.
@@ -1549,6 +1559,12 @@ impl RibManager {
                         .unwrap_or_else(std::time::SystemTime::now);
                     self.emit_bmp_loc_rib(pdu, path_status, timestamp);
                 }
+            } else if old_next_hop_down.is_some_and(|old| {
+                self.loc_rib
+                    .get_vpn(key)
+                    .is_some_and(|best| best.status.next_hop_down() != old)
+            }) {
+                Self::publish_vpn_best_key(&mut self.vpn_best_changes_tx, *key);
             }
         }
 

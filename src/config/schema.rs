@@ -1038,9 +1038,44 @@ pub struct Global {
     /// neighbors (ADR-0142). Restart-required.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unnumbered: Option<super::UnnumberedConfig>,
+    /// Linux kernel next-hop reachability tracking for route reflectors.
+    /// Empty IPv4 and IPv6 lists mean off; an empty table is omitted from
+    /// canonical persistence. Restart-required.
+    #[serde(default, skip_serializing_if = "NextHopTrackingConfig::is_empty")]
+    pub next_hop_tracking: NextHopTrackingConfig,
     /// Telemetry and control-plane listeners (Prometheus, gRPC,
     /// looking glass) plus logging format.
     pub telemetry: TelemetryConfig,
+}
+
+/// Opt-in Linux kernel next-hop reachability tracking for received unicast
+/// and VPN routes. Empty lists disable tracking; the table is omitted from
+/// serialized output while empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextHopTrackingConfig {
+    /// IPv4 next-hop ranges to watch, as IPv4 CIDR strings
+    /// (for example `10.239.0.0/24`). Empty means off for IPv4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("default" = []))]
+    pub ipv4: Vec<String>,
+    /// IPv6 next-hop ranges to watch, as IPv6 CIDR strings
+    /// (for example `2001:db8:1::/64`). Empty means off for IPv6.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("default" = []))]
+    pub ipv6: Vec<String>,
+}
+
+impl NextHopTrackingConfig {
+    /// Whether any next-hop range is configured for either address family.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        !self.ipv4.is_empty() || !self.ipv6.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.enabled()
+    }
 }
 
 fn default_runtime_state_dir() -> String {
@@ -4519,6 +4554,8 @@ pub enum ConfigError {
     InvalidRouterId { value: String, reason: String },
     #[error("invalid global.unnumbered: {reason}")]
     InvalidUnnumbered { reason: String },
+    #[error("invalid global.next_hop_tracking: {reason}")]
+    InvalidNextHopTracking { reason: String },
     #[error("invalid global.listen_addresses: {reason}")]
     InvalidListenAddresses { reason: String },
     #[error("invalid neighbor address {value:?}: {reason}")]

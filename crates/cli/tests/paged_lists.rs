@@ -1151,3 +1151,61 @@ async fn over_4mib_evpn_nexthops() {
         300_000
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_listing_reports_next_hop_unreachable_in_text_and_json() {
+    let route = |unreachable| proto::Route {
+        prefix: "203.0.113.0".into(),
+        prefix_length: 24,
+        next_hop: "192.0.2.1".into(),
+        peer_address: "192.0.2.9".into(),
+        next_hop_unreachable: unreachable,
+        ..Default::default()
+    };
+    for args in [&["rib"][..], &["rib", "received", "192.0.2.9"][..]] {
+        for (state, marked) in [(Some(false), false), (Some(true), true), (None, false)] {
+            let server = test_support::spawn_mock_server(None).await;
+            server
+                .state
+                .list_route_pages
+                .lock()
+                .await
+                .push(proto::ListRoutesResponse {
+                    routes: vec![route(state)],
+                    total_count: 1,
+                    ..Default::default()
+                });
+            let json = json_reply(&server.addr, args);
+            let expected = state.map(serde_json::Value::Bool);
+            assert_eq!(
+                json[0].get("next_hop_unreachable"),
+                expected.as_ref(),
+                "{args:?}: {json}"
+            );
+
+            let server = test_support::spawn_mock_server(None).await;
+            server
+                .state
+                .list_route_pages
+                .lock()
+                .await
+                .push(proto::ListRoutesResponse {
+                    routes: vec![route(state)],
+                    total_count: 1,
+                    ..Default::default()
+                });
+            let output = run(&server.addr, args);
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(
+                text.contains("192.0.2.1 (unreachable)"),
+                marked,
+                "{args:?} {state:?}: {text}"
+            );
+        }
+    }
+}

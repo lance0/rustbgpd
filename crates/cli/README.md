@@ -656,6 +656,9 @@ as ordinary route JSON. This is a daemon RIB view, not a wire-complete
 protobuf versions: additive optional fields increment the minor version;
 incompatible field types, meaning, or removal require a major version.
 Consumers must ignore unknown fields within a supported major version.
+Version 1.3 identifies the optional `route.next_hop_unreachable` boolean
+on received and best rows when `[global.next_hop_tracking]` is enabled.
+Streams without this field retain the 1.2 header.
 Version 1.2 identifies the optional `route.lease` object on owned routes.
 Some 1.1 streams already include it. It carries `owner`, `remaining_ms`
 and `generation` (decimal-string `incarnation` and numeric `sequence`);
@@ -818,6 +821,14 @@ JSON `med` comes from optional API `med_attr`: absent is `null`, and explicit
 zero is `0`. `local_pref`
 is the effective value, while optional `local_pref_attr` records attribute
 presence. This is an API route view, not a complete copy of wire attributes.
+
+With `[global.next_hop_tracking]`, received and best unicast rows, VPN
+best and received rows, and best-path explain route rows include
+`next_hop_unreachable` as `true` when the next hop is known down and
+`false` when it is neutral (reachable, unknown or untracked). When tracking
+is disabled, older daemons and advertised or pre-policy rows omit the field.
+Human route tables append `(unreachable)` to the next hop for those down
+rows; neutral and omitted states stay unchanged.
 
 In JSON route rows, `validation_state` is the route's recorded RPKI
 origin-validation verdict, not an indicator that `[rpki]` is enabled.
@@ -1299,6 +1310,8 @@ Version 1.9 adds these fields:
 - `enabled` on `gshut`, `peer_group` on `peer-group attach`, and
   `effective_expire_seconds` on the `accepted` data of `rpki caches` (`null`
   when an older daemon does not report the lifetime).
+- `next_hop_unreachable` on received and best routes and best-path
+  explanations, when `[global.next_hop_tracking]` is enabled.
 - `rank_by_validation` on the best-path explanations of `rib --explain` and
   `rib lookup`. `false` means selection ignores RPKI and ASPA state. Older
   daemons always ranked by validation and omit the key.

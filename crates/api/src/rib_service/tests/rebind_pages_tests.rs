@@ -90,7 +90,7 @@ async fn a_route_page_held_across_a_rebind_keeps_its_endpoint_and_cursor() {
 
     let scope = RouteQueryScope::Received { peer: None };
     let identity = "0".repeat(64);
-    let response = route_page_to_response(&held, scope, &identity, false, None);
+    let response = route_page_to_response(&held, scope, &identity, false, None, false);
     assert_eq!(response.routes[0].peer_address, "fe80::1");
     assert_eq!(response.routes[0].peer_interface, "");
     let cursor = decode_route_page_token(&response.next_page_token).unwrap();
@@ -242,7 +242,7 @@ fn an_explanation_held_across_a_rebind_keeps_its_endpoints() {
         None
     )));
 
-    let response = explain_best_path_to_proto(explanation);
+    let response = explain_best_path_to_proto(explanation, false);
     assert_eq!(response.best_route.unwrap().peer_address, "fe80::1");
     assert_eq!(
         response.candidates[0].route.as_ref().unwrap().peer_address,

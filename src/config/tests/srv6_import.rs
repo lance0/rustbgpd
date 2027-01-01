@@ -678,3 +678,55 @@ fn a_sid_inside_an_own_locator_is_rejected_but_a_shared_block_is_not() {
         assert_eq!((peer.routes.len(), peer.rejections.len()), (1, 0));
     }
 }
+
+/// Two RDs carrying one prefix in one VRF: a rank-only change of the
+/// preferred route makes the projection select the other RD.
+#[test]
+fn import_switches_between_two_rds_on_a_rank_only_change() {
+    let prefix = VpnPrefix::v4(Ipv4Addr::new(10, 2, 0, 0), 24).unwrap();
+    let sid_a: Ipv6Addr = "fd00:2:2::".parse().unwrap();
+    let sid_b: Ipv6Addr = "fd00:3:3::".parse().unwrap();
+    let mut preferred = vpn_route(
+        "65001:10",
+        prefix,
+        Some(160),
+        &["65001:10"],
+        Some(prefix_sid_value(sid_a, END_DT46, &[standard_structure()])),
+        200,
+        Ipv4Addr::new(10, 0, 0, 2),
+        0,
+    );
+    let backup = vpn_route(
+        "65001:20",
+        prefix,
+        Some(260),
+        &["65001:10"],
+        Some(prefix_sid_value(sid_b, END_DT46, &[standard_structure()])),
+        100,
+        Ipv4Addr::new(10, 0, 0, 3),
+        0,
+    );
+    let plan = resolved(vec![vrf("red", 10, &["65001:10"])], Some("fd00:111::1"));
+    let expected_a = import_vpn_routes(std::slice::from_ref(&preferred), &plan).routes[0].sid;
+    let expected_b = import_vpn_routes(std::slice::from_ref(&backup), &plan).routes[0].sid;
+    assert_ne!(expected_a, expected_b);
+    let routes = [preferred.clone(), backup.clone()];
+
+    let picked = import_vpn_routes(&routes, &plan);
+    assert_eq!(picked.routes.len(), 1);
+    assert_eq!(picked.routes[0].route, preferred.nlri.key());
+    assert_eq!(picked.routes[0].sid, expected_a);
+
+    // Only the reachability rank changes; the route itself is unchanged.
+    preferred.status.set_next_hop_down(true);
+    let routes = [preferred.clone(), backup.clone()];
+    let picked = import_vpn_routes(&routes, &plan);
+    assert_eq!(picked.routes.len(), 1);
+    assert_eq!(picked.routes[0].route, backup.nlri.key());
+    assert_eq!(picked.routes[0].sid, expected_b);
+
+    preferred.status.set_next_hop_down(false);
+    let routes = [preferred.clone(), backup];
+    let picked = import_vpn_routes(&routes, &plan);
+    assert_eq!(picked.routes[0].route, preferred.nlri.key());
+}

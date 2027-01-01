@@ -1373,6 +1373,20 @@ fn render_route_table(routes: &[proto::Route]) -> String {
     })
 }
 
+/// Render a route's next hop for human output. A known-down next hop from
+/// `[global.next_hop_tracking]` carries a suffix; neutral and unreported
+/// states stay as the bare address.
+pub(crate) fn next_hop_display(
+    next_hop: &str,
+    unreachable: Option<bool>,
+) -> std::borrow::Cow<'_, str> {
+    if unreachable == Some(true) {
+        std::borrow::Cow::Owned(format!("{next_hop} (unreachable)"))
+    } else {
+        std::borrow::Cow::Borrowed(next_hop)
+    }
+}
+
 /// Render a single-character Graceful Restart / LLGR stale flag (`"L"` for
 /// RFC 9494 LLGR stale, `"S"` for RFC 4724 GR stale, or `" "` when fresh),
 /// colored red on TTY stdout to match the unicast route table.
@@ -1393,11 +1407,11 @@ fn render_route_table_at(
 ) -> String {
     use std::fmt::Write as _;
 
-    struct Row {
+    struct Row<'a> {
         marker_colored: String,
         marker_plain_len: usize,
         prefix: String,
-        next_hop: String,
+        next_hop: std::borrow::Cow<'a, str>,
         as_path: String,
         lp: String,
         med: String,
@@ -1411,7 +1425,7 @@ fn render_route_table_at(
     // per RFC 9494), prepended to the best marker only when some route
     // carries a flag so the everyday table is unchanged.
     let any_stale = routes.iter().any(|r| r.stale || r.llgr_stale);
-    let rows: Vec<Row> = routes
+    let rows: Vec<Row<'_>> = routes
         .iter()
         .map(|r| {
             let path_id = if r.path_id > 0 {
@@ -1430,7 +1444,7 @@ fn render_route_table_at(
                 marker_colored,
                 marker_plain_len,
                 prefix: format!("{}/{}", r.prefix, r.prefix_length),
-                next_hop: r.next_hop.clone(),
+                next_hop: next_hop_display(&r.next_hop, r.next_hop_unreachable),
                 as_path: format_as_path(&r.as_path),
                 lp: r.local_pref.to_string(),
                 med: format_med(r.med_attr),
@@ -3044,6 +3058,23 @@ Neighbor    AS    State       Uptime   Rx Pfx Tx Pfx Description    Source      
                 "*> 10.0.1.0/24 192.0.2.1 65001   100   -  igp           01:01:01\n",
                 "*> 10.0.2.0/24 192.0.2.1 65001   100   -  igp           00:00:00\n",
             )
+        );
+    }
+
+    #[test]
+    fn route_table_marks_unreachable_next_hop_only_when_reported() {
+        owo_colors::set_override(false);
+        let neutral = route_fixture(false, false);
+        assert!(!render_route_table(std::slice::from_ref(&neutral)).contains("unreachable"));
+        let mut reachable = neutral.clone();
+        reachable.next_hop_unreachable = Some(false);
+        assert!(!render_route_table(&[reachable]).contains("unreachable"));
+        let mut unreachable = neutral;
+        unreachable.next_hop_unreachable = Some(true);
+        let rendered = render_route_table(&[unreachable]);
+        assert!(
+            rendered.contains("192.0.2.1 (unreachable)"),
+            "got: {rendered:?}"
         );
     }
 

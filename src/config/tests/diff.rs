@@ -1624,6 +1624,7 @@ fn tcp_ao_global_pin_census_has_a_decision_for_every_field() {
         gr_eor_replay_owners: _,
         runtime_state_dir: _,
         unnumbered: _,
+        next_hop_tracking: _,
         telemetry: _,
         // Pinned after validation by the RFC 8212 posture pin.
         ebgp_requires_policy: _,
@@ -2652,6 +2653,7 @@ fn reload_matrix_pins_load_bearing_field_classes() {
         ("[evpn_core_isolation]", "| coordinator-gated |"),
         ("ebgp_requires_policy", "| restart-required |"),
         ("validation", "| restart-required |"),
+        ("next_hop_tracking", "| restart-required |"),
         ("log_format", "| restart-required |"),
     ] {
         let rows = reload_matrix_rows_for(&matrix, field);
@@ -2909,7 +2911,7 @@ fn worker_threads_zero_and_omission_need_no_restart() {
 fn global_restart_required_comparator_exempts_separately_reported_knobs() {
     type Edit = fn(&mut Global);
     type Flag = fn(&ConfigDiff) -> bool;
-    let restart_required: [(&str, Edit); 5] = [
+    let restart_required: [(&str, Edit); 6] = [
         ("router_id", |g| g.router_id = "10.0.0.9".to_string()),
         ("listen_port", |g| g.listen_port = 1179),
         ("cluster_id", |g| {
@@ -2918,6 +2920,9 @@ fn global_restart_required_comparator_exempts_separately_reported_knobs() {
         ("max_as_path_length", |g| g.max_as_path_length = 64),
         ("telemetry.log_format", |g| {
             g.telemetry.log_format = LogFormatConfig::Text;
+        }),
+        ("next_hop_tracking", |g| {
+            g.next_hop_tracking.ipv4 = vec!["10.239.0.0/24".to_string()];
         }),
     ];
     let exempt: [(&str, Edit, Flag); 9] = [
@@ -3949,6 +3954,7 @@ fn empty_optional_tables_are_no_change_in_either_direction() {
         "[rpki]",
         "[rpki]\nmax_records_per_cache = 4000000\nmax_records_total = 10000000",
         "[gnmi_dialout]",
+        "[global.next_hop_tracking]",
     ] {
         let empty = load(tables);
         for (old, new) in [(&absent, &empty), (&empty, &absent)] {
