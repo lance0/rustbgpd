@@ -117,11 +117,13 @@ tokio-util = {{ version = "{codec['version']}", features = {codec['features']}, 
     for package in lock['package']:
         if package['name'].startswith('rustbgpd-') and 'source' in package:
             raise ValueError(f'not using the unpacked crate: {package}')
-    for size in range(len(features) + 1):
-        for enabled in itertools.combinations(features, size):
-            print('Testing:', enabled or 'default', flush=True)
-            subprocess.run([*cargo, 'test', '--locked', '--lib', '--target-dir', target,
-                            '--features', ','.join(enabled)], cwd=work, check=True)
+    matrix = [','.join(enabled) for size in range(len(features) + 1)
+              for enabled in itertools.combinations(features, size)]
+    print('feature cases:', *(flags or 'none' for flags in matrix), flush=True)
+    for flags in matrix:
+        print('Testing:', flags or 'none', flush=True)
+        subprocess.run([*cargo, 'test', '--locked', '--lib', '--target-dir', target,
+                        '--features', flags], cwd=work, check=True)
 
 
 if __name__ == '__main__':

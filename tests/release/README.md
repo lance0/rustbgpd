@@ -18,7 +18,13 @@ check=(python -B tests/release/candidate.py --commit "$commit" --out ../candidat
 "${check[@]}" --list  # exit 3 is expected before the checks run
 ```
 
-Preload the listed images. See the [comparison](../interop/daemon-comparison/README.md), [monitoring](../interop/monitoring/README.md) and [session](../interop/session-options/run.py) drivers for local image names. Reserve the comparison subnets `10.234.127.0/24` and `fd42:1234::/64`, exchange subnets `10.77.1.0/24` and `fd77:1::/64`, reflector subnet `10.88.77.0/24`, and loopback ports 13323, 19179 and 11179. Use a disposable worker without concurrent labs. The host must reach its private Docker bridges. The fault labs change limits and links inside disposable containers, not on the host.
+Preload the listed images. See the [comparison](../interop/daemon-comparison/README.md), [monitoring](../interop/monitoring/README.md) and [session](../interop/session-options/run.py) drivers for local image names. Reserve the comparison subnets `10.234.127.0/24` and `fd42:1234::/64`, exchange subnets `10.77.1.0/24` and `fd77:1::/64`, and reflector subnet `10.88.77.0/24`. Use a disposable worker without concurrent labs. The host must reach its private Docker bridges. The fault labs change limits and links inside disposable containers, not on the host.
+
+Preflight probes TCP ports without reserving them. `everything-on` and `observer-histories` use 1179, 9179, 11019, 3323 and 3324 on process-specific loopback addresses. `observer-histories` also uses 11020. Wildcard listeners can block both labs. `rtr-md5` defaults to 13323, 19179 and 11179 (`RTR_PORT`, `METRICS_PORT` and `BGP_PORT`).
+
+The four SRv6 labs need privileged Docker, Linux VRF strict mode, SRv6 End.DT46 and host `ping`. The packed lab also needs NEXT-CSID. Preflight starts an offline container to check `ip` and `tcpdump` in `RB_IMAGE` (default `frr-run:trixie-10.7.1`), plus `tshark` for uSID. The FRR labs require FRR 10.7.1. The labs check binary compatibility and forwarding at run time.
+
+Build the namespace test image with `docker build -f crates/evpn-linux/tests/docker/Dockerfile -t rustbgpd-netns-tests .`. The namespace row needs Docker `NET_ADMIN` and `SYS_ADMIN` and registry access for Cargo.
 
 After loading the images, run preflight. An active containerlab network blocks Docker rows even if its subnet does not overlap. Wait for the other lab to finish or use a separate worker.
 
@@ -81,7 +87,7 @@ The [release checklist](../../docs/project/release-checklist.md) still governs t
 |---|---|---|---|
 | daemon-comparison | One table and session history for each of ten roles, plus clear-F | 10–25 min | Compare received paths, including validation, per-client best, ORR, labeled routes and EVPN; check A-D withdrawal before EOR. |
 | everything-on | One 100-step history, 12 peers | <1 min | Compare mixed route-server and reflector exports, including VPN, labeled, EVPN and FlowSpec, against the input model. |
-| observer-histories | Four histories, including a lagging consumer | <1 min | Check unicast, VPN, labeled unicast and EVPN across reconnects and restarts. Compare BMP, MRT, route and EVPN events with live tables and metrics for the families each source reports. |
+| observer-histories | Four histories, including a lagging consumer | <1 min | Check unicast, VPN, labeled unicast and EVPN across reconnects and restarts. Compare BMP before and after import (MED rewrite and ASPA rejection), MRT, route and EVPN events with live tables and metrics for the families each source reports. |
 | operators-at-once | 32 histories, two workers | 1–5 min | Find a legal order for racing writes, including lease expiry and restart. |
 | flowspec-controller | Ten histories | 1–5 min | Check concurrent writes, VPN rules, CLI listings and oversized replacements at two receivers. |
 | flowspec-histories | Short form: preflight and three histories | <1 min | Two controllers, four loopback receivers, leases/windows, GR, restarts, config transactions, audit lines and fresh-daemon replay. |
@@ -89,13 +95,18 @@ The [release checklist](../../docs/project/release-checklist.md) still governs t
 | documented-limits | All boundary cases, optimized `ci` binaries | 2–10 min plus build | Fill leases before expiry and check numeric limits, refusal reasons and pagination. |
 | reload-matrix | Full settings matrix, mixed and invalid edits | 5–15 min | Check each documented reload class against live state. |
 | reflector-features | One seed per scenario | 2–5 min | Check cluster hierarchies, replay, rotation and traffic with negative controls. |
-| exchange-filters | Ten exchanges and two eleven-feature cycles | 2–6 min | Compare rendered filters with an independent reference and live BIRD tables. |
+| exchange-filters | Ten exchanges and two full feature cycles | 2–6 min | Compare rendered filters with an independent reference and live BIRD tables. |
 | session-options | One history per profile | 3–10 min | Observe socket replacement and reconnects across option changes. |
+| srv6-vpn-edge-frr | Full edge lab | Minutes | Check two VRFs against FRR, withdrawal, restarts and reload. |
+| srv6-vpn-edge-rr | Two PEs and a reflector | Minutes | Check full encapsulation and bidirectional IPv4 and IPv6 traffic. |
+| srv6-usid-frr | Classic and uSID peers | Minutes | Decode service SIDs and verify forwarding and recovery. |
+| srv6-packed | Two locator layouts | Minutes | Verify packed transit, wrong functions and removal of the transit action. |
+| srv6-netns | Three namespace tests | Minutes plus build | Require the inner tests for SRv6 forwarding, VRF route observation and VRF replacement to pass. |
 | monitoring | Two instances, fault sequence and replay | 3–10 min | Query dashboards and check alert firing and recovery. Leave million-route timing to scale runs. |
-| host-and-network-trouble | 27 histories | 5–25 min | Check recovery from resource, link, storage and clock faults. |
+| host-and-network-trouble | All fault histories | 5–25 min | Check recovery from resource, link, storage and clock faults. |
 | stop-at-every-write | Default points in all cases | 1–5 min | Interrupt file operations and boot the ordinary daemon on each recovered image. |
 | RTR TCP MD5 | Three cache cases | 1 min | Check authenticated cache sync and refusal without a matching key. |
-| library-crates | All eight wire feature sets | 3–10 min | Compile an external MSRV consumer against unpacked packages. |
+| library-crates | All wire feature combinations | 3–10 min | Compile an external MSRV consumer against unpacked packages. |
 | rrtransport smoke | Two sessions, 100 routes | 1–5 min | Match staged and decoded route sets in one update group. |
 
 ## Separate checks

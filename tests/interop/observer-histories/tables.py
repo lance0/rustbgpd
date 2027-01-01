@@ -3,7 +3,7 @@ import grpc
 import rustbgpd_pb2 as pb
 import rustbgpd_pb2_grpc as rpc
 from layout import ip
-from oracle_mix import accepted, rank
+from oracle_mix import accepted, imported, rank
 
 
 def key(route):
@@ -91,6 +91,7 @@ class Tables:
             address = ip(i)
             for (f, prefix, pid), attrs in s.sent[i].items():
                 if accepted(s, i, f, prefix, attrs):
+                    attrs = imported(s, prefix, attrs)
                     if f in ('v4', 'v6'):
                         inputs[address, f, prefix, pid] = attrs
                     candidate = (i, pid, attrs)

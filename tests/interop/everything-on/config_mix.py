@@ -125,6 +125,12 @@ monitor = {_array(views)}
 ''' for offset, views in enumerate(s.monitors))
     rpki = caches.config(s)
     mrt = readers.config(s)
+    rewrite = '' if s.import_med is None else f'''
+[[policy.definitions.reject-rpki-invalid.statements]]
+prefix = "10.1.0.0/24"
+action = "permit"
+set_med = {s.import_med}
+'''
     return f'''config_epoch = 2
 
 [global]
@@ -171,6 +177,7 @@ action = "deny"
 [[policy.definitions.reject-rpki-invalid.statements]]
 match_aspa_validation = "invalid"
 action = "deny"
+{rewrite}
 
 [policy.definitions.deny-10-1]
 default_action = "permit"

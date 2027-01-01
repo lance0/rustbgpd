@@ -11,6 +11,10 @@ LOC_FAMILIES = {'v4', 'v6', 'vpn', 'vpn6'}
 LOC_PAIRS = frozenset(wire.FAMILIES[f] for f in LOC_FAMILIES)
 
 
+def unicast(routes):
+    return {k: v for k, v in routes.items() if k[0] in ('v4', 'v6')}
+
+
 class Collector:
     def __init__(self, s, port):
         self.peers = {ip(i): i for i in s.peers}
@@ -71,11 +75,11 @@ class Collector:
                     size = opens.num(2)
                     assert opens.num() == 1
                     caps.append(wire.parse_open(opens.take(size - 19))[3])
-                self.adj[i] = ({}, {}, 'v4' in caps[0] & caps[1])
+                self.adj[i] = ({}, {}, {}, 'v4' in caps[0] & caps[1])
                 return
-            before, after, add = self.adj[i]
-            assert flags & 0x50 in (0, 0x50), ('unexpected O/L', flags)
-            table = after if flags & 0x10 else before
+            before, post, after, add = self.adj[i]
+            assert flags & 0x50 in (0, 0x40, 0x50), ('unexpected O/L', flags)
+            table = after if flags & 0x10 else post if flags & 0x40 else before
         typ, data = wire.parse_msg(body[42:])
         assert typ == 2
         for f, prefix, pid, attrs in wire.parse_update(data, add):
@@ -110,9 +114,13 @@ class BMP:
         self.probe.accept()
 
     def check(self, lab, best, received, reference):
-        _, ref_best = reference
-        # Loc-RIB streams only v4, v6, vpn and vpn6; other families stay silent.
+        ref_received, ref_best = reference
+        # Loc-RIB and post-policy Adj-RIB-In stream only v4, v6, vpn and vpn6.
         loc = {(f, k, 0): a for (f, k), (_, _, a) in ref_best.items() if f in LOC_FAMILIES}
+        post = {}
+        for (peer, f, k, pid), attrs in ref_received.items():
+            if f in LOC_FAMILIES:
+                post.setdefault(peer, {})[f, k, pid] = attrs
         for reader in (self.live, self.probe):
             reader.drain()
             if reader.adj.keys() != lab.peers.keys():
@@ -120,9 +128,16 @@ class BMP:
                 return False
             if self.why_diff('loc_rib', loc, reader.loc):
                 return False
-        for i, (before, after, _) in self.live.adj.items():
+            for i, (_, post_routes, _, _) in reader.adj.items():
+                if self.why_diff(('rib_in_post', i), post.get(ip(i), {}), post_routes):
+                    return False
+        for i, (before, _, after, _) in self.live.adj.items():
             if self.why_diff(('rib_in_pre', i), lab.s.sent[i], before) or \
                     self.why_diff(('rib_out_post', i), lab.table[i], after):
+                return False
+            # Only retained unicast is rebuilt on a collector reconnect.
+            if self.why_diff(('probe rib_in_pre', i), unicast(before),
+                             unicast(self.probe.adj[i][0])):
                 return False
         return True
 
@@ -136,7 +151,9 @@ class BMP:
         self.probe.accept()
         self.probe.drain()
         assert self.probe.adj.keys() == self.live.adj.keys(), 'missing Peer Up replay'
-        assert all(not a and not b for a, b, _ in self.probe.adj.values()), 'unexpected Adj replay'
+        assert all(not after for _, _, after, _ in self.probe.adj.values()), 'unexpected Adj-RIB-Out replay'
+        assert all(k[0] in ('v4', 'v6') for before, _, _, _ in self.probe.adj.values()
+                   for k in before), 'unexpected non-unicast Adj-RIB-In replay'
         assert self.probe.loc == self.live.loc, 'incomplete Loc-RIB at EOR'
 
     def close(self):

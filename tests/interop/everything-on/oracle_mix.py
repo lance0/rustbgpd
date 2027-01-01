@@ -25,6 +25,12 @@ def accepted(s, src, f, key, attrs):
     return key == str(VRP) and attrs['path'][-1] == 65200 + s.invalid
 
 
+def imported(s, key, attrs):
+    if s.import_med is not None and key == '10.1.0.0/24':
+        return dict(attrs, med=s.import_med)
+    return attrs
+
+
 def rank(candidate, distance):
     src, pid, attrs = candidate
     path = attrs['path']
@@ -59,7 +65,7 @@ def _collect(s):
                 targets[f].append(i)
         for (f, key, pid), attrs in s.sent[i].items():
             if accepted(s, i, f, key, attrs):
-                groups[f, key].append((i, pid, attrs))
+                groups[f, key].append((i, pid, imported(s, key, attrs)))
             if f == 'ls':
                 # Direct links from the vantage, no alternate paths.
                 src, dst = unpack('!4s4x4s', bytes.fromhex(key)[-12:])
@@ -84,7 +90,7 @@ def reference(s):
             continue
         for (f, key, pid), attrs in s.sent[i].items():
             if accepted(s, i, f, key, attrs):
-                received[ip(i), f, key, pid] = attrs
+                received[ip(i), f, key, pid] = imported(s, key, attrs)
     best = {}
     for (f, key), candidates in groups.items():
         ordered = sorted(candidates, key=lambda c: rank(c, {})) if len(candidates) > 1 else candidates

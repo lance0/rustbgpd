@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import socket
 import tempfile
 import unittest
 from unittest import mock
@@ -48,6 +49,27 @@ class PreflightTests(unittest.TestCase):
     def problems(self, selected, images=()):
         return preflight.problems(set(selected), set(images))
 
+    def test_port_collision_names_only_selected_consumers(self):
+        with mock.patch.object(preflight.socket, "socket") as create:
+            def bind(endpoint):
+                if endpoint[1] in (11019, 11020):
+                    raise OSError("address in use")
+
+            create.return_value.__enter__.return_value.bind.side_effect = bind
+            rows = {"everything-on", "observer-histories"}
+            issues = list(preflight.port_problems(rows))
+            self.assertEqual([line.split(" on ")[0] for line in issues], [
+                "everything-on needs TCP 11019", "observer-histories needs TCP 11019",
+                "observer-histories needs TCP 11020"])
+            self.assertEqual(list(preflight.port_problems({"everything-on"})), issues[:1])
+
+    def test_rtr_metrics_override_is_probed_on_loopback(self):
+        with socket.create_server(("127.0.0.1", 0)) as busy:
+            port = busy.getsockname()[1]
+            with mock.patch.dict(os.environ, METRICS_PORT=str(port)):
+                issues = list(preflight.port_problems({"rtr-md5"}))
+                self.assertTrue(any(f"rtr-md5 needs TCP {port} on 127.0.0.1" in s for s in issues))
+
     def test_ready_selection_has_no_problems(self):
         self.assertEqual(self.problems({"build"}), [])
 
@@ -62,6 +84,13 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(lines, ["image inspection failed: Error: No such image: ubuntu:24.04"])
         commands = [call.args[0] for call in self.runs.call_args_list]
         self.assertTrue(all("pull" not in command for command in commands))
+
+    def test_usid_reports_missing_packet_decoder_and_host_ping(self):
+        self.tools_except("ping")
+        self.runs.side_effect = [(0, "abc"), (0, "[]"), (0, "sha256:abc"), (1, "missing tshark")]
+        lines = self.problems({"build", "srv6-usid-frr"}, {preflight.SRV6_RUNTIME})
+        self.assertIn("missing tool: ping", lines)
+        self.assertIn(f"SRv6 runtime {preflight.SRV6_RUNTIME}: missing tshark", lines)
 
     def test_missing_docker_is_reported_once_and_skips_docker_queries(self):
         self.tools_except("docker")
@@ -155,7 +184,8 @@ class PreflightTests(unittest.TestCase):
         ]:
             with self.subTest(selected=sorted(selected)):
                 self.tools_except(*missing)
-                lines = self.problems(selected)
+                with mock.patch.object(preflight, "port_problems", return_value=[]):
+                    lines = self.problems(selected)
                 self.assertEqual(lines,
                                  [f"missing tool: {tool}" for tool in sorted(missing)])
 

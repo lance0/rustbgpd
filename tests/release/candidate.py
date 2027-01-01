@@ -29,6 +29,8 @@ import time
 import tomllib
 import uuid
 
+from candidate_preflight import SRV6_RUNTIME
+
 HERE = Path(__file__).resolve().parent
 SHOWS_WORK = runpy.run_path(str(HERE.parents[1] / "scripts/run-formal-models.py"))["shows_work"]
 PY = [sys.executable, "-B"]
@@ -120,6 +122,13 @@ def require_count(text, pattern, label, minimum):
     count = int(match.group(1))
     if count < minimum:
         raise ValueError(f"{label}: {count} is below {minimum}")
+
+
+def require_cases(text, inventory, passed, label):
+    declared = re.findall(rf"^{inventory} cases: (.+)$", text, re.M)
+    expected = declared[0].split() if len(declared) == 1 else []
+    if not expected or len(set(expected)) != len(expected) or sorted(expected) != sorted(passed):
+        raise ValueError(f"incomplete {label}")
 
 
 def promises():
@@ -354,7 +363,14 @@ INTEROP = Path("tests/interop")
 OBSERVER_QUIET_FLOOR = 4 * 41 + 2 + 4 * 4 + 4 * 5 + 27
 # invalid_cases() in tests/interop/flowspec-histories/run.py has 111 entries.
 FLOW_SPEC_INVALID_FLOOR = 111
+SRV6_LABS = ("srv6-vpn-edge-frr", "srv6-vpn-edge-rr", "srv6-usid-frr", "srv6-packed")
+NETNS_TESTS = {"srv6": "srv6_inner", "vrf_routes": "vrf_routes_inner",
+               "replaced_vrf": "srv6_edge::tests::netns_replaced_vrf_inner"}
+NETNS_IMAGE = os.getenv("IMAGE_TAG") or "rustbgpd-netns-tests:latest"
 LABS = {
+    "srv6-netns": (["bash", "crates/evpn-linux/tests/docker/run-netns-tests.sh"], r"^test {} \.\.\. ok$"),
+    **{name: (["bash", INTEROP / f"scripts/lab-{name}.sh"], r"^ALL PASS \([1-9]\d* checks\); artifacts: .+$")
+       for name in SRV6_LABS},
     "write-recovery": (["bash", HERE / "write-recovery.sh"], r"^(\w+) points [1-9]\d* trials [1-9]\d* failures 0$"),
     "rrtransport": (["cargo", "run", "--locked", "-p", "rrtransport", "--", "smoke"],
                     r"rrtransport smoke: sessions=2 groups=1 injected=100 "),
@@ -378,19 +394,24 @@ LABS = {
                            r"^PASS; controls rejected: .+"),
     "exchange-filters": (["bash", INTEROP / "exchange-filters/run.sh", "--count", "10"],
                          r"^10 of 10 exchanges passed; failed seeds: \[\]$"),
-    "exchange-features": (["bash", INTEROP / "exchange-filters/run.sh", "--features", "--count", "22"],
-                          r"^22 of 22 exchanges passed; failed seeds: \[\]$"),
-    "session-options": ([*PY, INTEROP / "session-options/run.py", "--all"], r"^11 histories [1-9]\d* steps "),
+    "exchange-features": (["bash", INTEROP / "exchange-filters/run.sh", "--features", "--cycles", "2"],
+                          r"^([1-9]\d*) of \1 exchanges passed; failed seeds: \[\]$"),
+    "session-options": ([*PY, INTEROP / "session-options/run.py", "--all"], r"^[1-9]\d* histories [1-9]\d* steps "),
     "monitoring": ([*PY, INTEROP / "monitoring/monitor.py", "--faults"],
                    r"^Replayed [1-9]\d* alerts with original holds and series expiry$"),
-    "host-and-network-trouble": (["bash", INTEROP / "host-and-network-trouble/run.sh"], r"^PASS 27$"),
+    "host-and-network-trouble": (["bash", INTEROP / "host-and-network-trouble/run.sh"], r"^PASS [1-9]\d*$"),
     "rtr-md5": (["bash", INTEROP / "scripts/test-rtr-tcp-md5.sh"], r"^RTR TCP MD5 receipt: all cases passed$"),
     "library-crates": ([*PY, INTEROP / "library-crates/run.py"], r"^test result: ok\. [1-9]\d* passed;"),
 }
 # Record the driver pins, not a second set of tags that can drift from them.
 MONITORING = runpy.run_path(str(HERE.parent / "interop/monitoring/images.py"))
 BIRD_LAB = ("python:3-slim", MONITORING["BIRD"])
+SRV6_FRR = (os.getenv("FRR_IMAGE") or
+            "quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2")
 LAB_IMAGES = {
+    "srv6-netns": (NETNS_IMAGE,),
+    **{name: (SRV6_RUNTIME, SRV6_FRR) if name.endswith("-frr") else (SRV6_RUNTIME,)
+       for name in SRV6_LABS},
     "clear-f": ("ubuntu:24.04", "python:3.12-slim"),
     "write-recovery": ("python:3.12-slim",),
     "policy-reference": ("python:3.12-slim",),
@@ -416,6 +437,9 @@ def lab(root, name, folder, images):
         env = tool_environment(tmp, "cargo", CARGO)
         env.update(BIN=str(folder), BIN_DIR=str(folder), PROFILE="debug",
                    RUSTBGPD_BIN=str(folder / "rustbgpd"), PYTHONDONTWRITEBYTECODE="1")
+        if name in SRV6_LABS:
+            env.update(RBGP_BIN=str(folder / "rbgp"), RB_IMAGE=SRV6_RUNTIME, FRR_IMAGE=SRV6_FRR,
+                       LAB_MODE="full", KEEP_LAB="0", ARTIFACT_DIR=str(root / name))
         if name.startswith("exchange-"):
             run(root / f"{name}-build.log", ["cargo", "build", "--locked", "-p", "rs-config-render"])
         command, marker = LABS[name]
@@ -430,6 +454,13 @@ def lab(root, name, folder, images):
                 ["cargo", "build", "--locked", "--profile", "ci", "-p", "rustbgpd", "-p", "rustbgpctl",
                  "--bin", "rustbgpd", "--bin", "rbgp"], seconds=1800)
             env["BIN"] = str(folder.with_name("ci"))
+        if name == "srv6-netns":
+            env.update(SKIP_BUILD="1", IMAGE_TAG=NETNS_IMAGE)
+            # Outer tests can return success without entering a namespace.
+            for selector, inner in NETNS_TESTS.items():
+                text = run(root / f"{name}-{selector}.log", [*command, selector], env=env, seconds=1800)
+                require(text, marker.format(inner), inner)
+            return "completed"
         if name == "clear-f":
             with comparison_work(root, name) as path:
                 text = run(log, [*command, path, "--binary", folder / "rustbgpd"], env=env, seconds=480)
@@ -442,18 +473,28 @@ def lab(root, name, folder, images):
     if name == "flowspec-histories":
         require_count(text, r"^PREFLIGHT invalid=(\d+) token=ok$", "FlowSpec input checks",
                       FLOW_SPEC_INVALID_FLOOR)
-        require(text, r"^PREFLIGHT limits=6 unchanged=3 streams=free$", "FlowSpec capacity checks")
+        require(text, r"^PREFLIGHT streams=free$", "FlowSpec capacity checks")
+        require_cases(text, "capacity", re.findall(r"^capacity passed: (\S+)$", text, re.M),
+                      "FlowSpec capacity checks")
     if name == "documented-limits":
         cases = {f"{path.name} {case}" for path in (INTEROP / name).glob("*.py")
                  for case in re.findall(r"^def (case_\w+)\(", path.read_text(), re.M)}
         if set(re.findall(marker, text, re.M)) != cases:
             raise ValueError("incomplete documented limits")
     if name == "write-recovery":
-        inventory = re.findall(r"^recovery cases: (.+)$", text, re.M)
-        if len(inventory) != 1 or sorted(inventory[0].split()) != sorted(re.findall(marker, text, re.M)):
-            raise ValueError("incomplete write recovery scenarios")
-    if name == "library-crates" and len(re.findall(r"^Testing:", text, re.M)) != 8:
-        raise ValueError("incomplete feature matrix")
+        require_cases(text, "recovery", re.findall(marker, text, re.M), "write recovery scenarios")
+    if name == "session-options":
+        require_cases(text, "session", re.findall(r"^passed profile: (\S+)$", text, re.M), name)
+    if name in ("host-and-network-trouble", "exchange-features"):
+        inventory, success = ("fault", "end") if name == "host-and-network-trouble" else ("exchange", "PASS")
+        passed = [f"{seed}:{case}" for seed, case in re.findall(rf"^{success} (\d+) (\S+) ", text, re.M)]
+        require_cases(text, inventory, passed, name)
+    if name == "library-crates":
+        passed = []
+        for block in re.split(r"^Testing: ", text, flags=re.M)[1:]:
+            require(block, marker, "feature tests")
+            passed.append(block.partition("\n")[0])
+        require_cases(text, "feature", passed, "feature matrix")
     return "completed"
 
 

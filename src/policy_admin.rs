@@ -2525,6 +2525,8 @@ import_chain = ["in-global-import"]
 
 [policy.neighbor_sets.used-set]
 addresses = ["10.0.0.2"]
+remote_asns = [65002]
+peer_groups = ["used-by-neighbor"]
 
 [policy.neighbor_sets.spare-set]
 addresses = ["10.0.0.9"]
@@ -2603,6 +2605,50 @@ allowed_peer_groups = ["used-by-fib"]
             err.message()
         );
         harness.assert_no_trace(&before);
+    }
+
+    #[tokio::test]
+    async fn set_neighbor_set_replaces_all_three_lists_and_clears_old_peer_groups() {
+        use rustbgpd_api::proto;
+        use rustbgpd_api::proto::policy_service_server::PolicyService as PolicyServiceRpc;
+        use tonic::Request;
+
+        let harness = RealBridgeCatalogHarness::new(CATALOG_DELETE_FIXTURE).await;
+        let definition = proto::NeighborSetDefinition {
+            addresses: vec!["192.0.2.10".to_string()],
+            remote_asns: vec![65003],
+            peer_groups: Vec::new(),
+        };
+        PolicyServiceRpc::set_neighbor_set(
+            &harness.policy_svc,
+            Request::new(proto::SetNeighborSetRequest {
+                name: "used-set".to_string(),
+                definition: Some(definition.clone()),
+            }),
+        )
+        .await
+        .expect("SetNeighborSet succeeds");
+
+        let readback = PolicyServiceRpc::get_neighbor_set(
+            &harness.policy_svc,
+            Request::new(proto::GetNeighborSetRequest {
+                name: "used-set".to_string(),
+            }),
+        )
+        .await
+        .expect("GetNeighborSet succeeds")
+        .into_inner()
+        .definition
+        .expect("definition present");
+        assert_eq!(readback, definition);
+
+        let persisted_text =
+            std::fs::read_to_string(&harness.config_path).expect("read persisted config");
+        let persisted: Config = toml::from_str(&persisted_text).expect("persisted config parses");
+        let stored = &persisted.policy.neighbor_sets["used-set"];
+        assert_eq!(stored.addresses, definition.addresses);
+        assert_eq!(stored.remote_asns, definition.remote_asns);
+        assert_eq!(stored.peer_groups, definition.peer_groups);
     }
 
     #[tokio::test]

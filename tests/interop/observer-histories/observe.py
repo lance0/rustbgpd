@@ -54,8 +54,9 @@ class Observers(Lab):
 
     def __init__(self, args, root):
         super().__init__(args, root, (1, 2, 3, 4, 5, 6, 7, 8, 11, 12))
-        self.s.monitors = [['rib_in_pre', 'rib_out_post', 'loc_rib']] * 2
+        self.s.monitors = [['rib_in_pre', 'rib_in_post', 'rib_out_post', 'loc_rib']] * 2
         self.s.retain = True
+        self.s.import_med = 77
         self.frames = self.s.frames = []
         self.points = 0
 
@@ -164,6 +165,13 @@ class Observers(Lab):
             stack.callback(self.stop)
             self.start()
             self.settle()
+            # Prove the import contrast on the live stream before any reconnect.
+            before, post, _, _ = self.bmp.live.adj[1]
+            rewritten = ('v4', '10.1.0.0/24', 0)
+            assert 'med' not in before[rewritten] and post[rewritten]['med'] == 77
+            before, post, _, _ = self.bmp.live.adj[2]
+            rejected = ('v4', '10.41.0.0/24', 0)  # unauthorized ASPA provider
+            assert rejected in before and rejected not in post
             self.mp_keys = {}
             for f in ('vpn', 'vpn6', 'lu4', 'lu6', 'evpn'):
                 mpkey = sorted(k for k in self.s.sent[7] if k[0] == f)[0]
