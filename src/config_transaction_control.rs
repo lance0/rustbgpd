@@ -4614,7 +4614,7 @@ fn resolve_peer_session_reshape_targets(
 
     let config_only: std::collections::HashSet<_> = (diff.neighbors.changed.iter())
         .filter(|change| change.config_only())
-        .map(|change| (change.address.as_str(), change.interface.as_deref()))
+        .map(crate::config::NeighborChangeSummary::key)
         .collect();
     if neighbor_diff.changed.iter().any(|neighbor| {
         !config_only.contains(&crate::config::neighbor_key(neighbor))

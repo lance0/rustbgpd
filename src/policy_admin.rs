@@ -306,6 +306,7 @@ pub(crate) fn config_peer_group_to_api(definition: &PeerGroupConfig) -> PeerGrou
 
 pub(crate) const NEIGHBOR_NOT_FOUND_REASON: &str = "neighbor not found";
 
+/// The entry of a neighbor in the global table.
 fn neighbor_mut<'a>(
     config: &'a mut Config,
     address: IpAddr,
@@ -320,7 +321,8 @@ fn neighbor_mut<'a>(
         .neighbors
         .all_mut()
         .find(|neighbor| {
-            neighbor.interface.as_ref() == interface
+            neighbor.vrf_name().is_none()
+                && neighbor.interface.as_ref() == interface
                 && (neighbor.address == addr || (interface_only && neighbor.address.is_empty()))
         })
         .ok_or_else(|| ConfigError::InvalidNeighborAddress {
@@ -852,16 +854,16 @@ fn apply_config_event_unvalidated(
                         .set_interface_only(interface, Some(neighbor));
                 }
             } else if !config.neighbors.iter().any(|configured| {
-                configured.address == neighbor.address && configured.interface == neighbor.interface
+                crate::config::neighbor_key(configured) == crate::config::neighbor_key(&neighbor)
             }) {
                 config.neighbors.push(neighbor);
             }
         }
         ConfigEvent::NeighborDeleted { peer, .. } => {
             let addr = peer.address.to_string();
-            config.neighbors.retain(|neighbor| {
-                !(neighbor.address == addr && neighbor.interface == peer.interface)
-            });
+            config
+                .neighbors
+                .retain(|neighbor| !neighbor.is_peer(peer, &addr));
         }
         ConfigEvent::InterfaceOnlyNeighborDeleted { interface, .. } => {
             config.neighbors.set_interface_only(interface, None);

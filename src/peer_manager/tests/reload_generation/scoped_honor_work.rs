@@ -55,7 +55,7 @@ pub(in crate::peer_manager) struct TracedRows<'a>(
 impl TracedRows<'_> {
     pub(in crate::peer_manager) fn remove(
         &mut self,
-        key: &(Option<IpAddr>, Option<String>),
+        key: &rustbgpd_api::peer_types::HonorPolicyKey,
     ) -> Option<HonorPolicyRow> {
         record(|c| {
             let addressed = key.0.is_some();

@@ -231,7 +231,7 @@ fn honor_policy_rows(config: &Config) -> HonorPolicyRows {
             iter.map(policy_admin::config_statement_to_api).collect()
         };
         rows.insert(
-            (addr, peer.interface.clone()),
+            (addr, peer.interface.clone(), peer.vrf()),
             HonorPolicyRow {
                 remote_asn: peer.remote_asn.resolve(config.global.asn),
                 asn_mode: match peer.remote_asn {
@@ -1408,7 +1408,7 @@ async fn mark_tcp_ao_failed(
 /// neighbors does not search the whole list for each one.
 fn neighbors_by_key(
     config: &Config,
-) -> std::collections::HashMap<(&str, Option<&str>), &config::Neighbor> {
+) -> std::collections::HashMap<config::NeighborKey<'_>, &config::Neighbor> {
     config
         .neighbors
         .iter()
@@ -3265,15 +3265,10 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     let route = config::reject_unappliable_sequential_reload(route, current, &new_config)
         .naming_bfd_profiles(&profiles);
     info!(route = %route.describe(), "reload route classified");
-    let old_map: std::collections::HashMap<(&str, Option<&str>), &config::Neighbor> = current
+    let old_map: std::collections::HashMap<config::NeighborKey<'_>, &config::Neighbor> = current
         .neighbors
         .iter()
-        .map(|neighbor| {
-            (
-                (neighbor.address.as_str(), neighbor.interface.as_deref()),
-                neighbor,
-            )
-        })
+        .map(|neighbor| (config::neighbor_key(neighbor), neighbor))
         .collect();
     let mut hot_changed = Vec::new();
     let mut rebuild_changed = Vec::new();
@@ -4637,9 +4632,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 info!(peer = %n.address, "neighbor changed (configuration only)");
                 continue;
             }
-            let old_n = old_map
-                .get(&(n.address.as_str(), n.interface.as_deref()))
-                .copied();
+            let old_n = old_map.get(&config::neighbor_key(n)).copied();
             let hot = old_n.is_some_and(|old_n| {
                 config::neighbor_change_hot_applicable_in(&new_config, old_n, n)
             });
@@ -4699,13 +4692,14 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     .await;
                 }
             };
-        let peer_map: std::collections::HashMap<(String, Option<String>), _> = peer_configs
+        let peer_map: std::collections::HashMap<config::StaticNeighborKey, _> = peer_configs
             .into_iter()
             .map(|neighbor| {
                 (
                     (
                         neighbor.transport_config.remote_addr.ip().to_string(),
                         neighbor.transport_config.peer_interface.clone(),
+                        neighbor.transport_config.vrf.clone(),
                     ),
                     neighbor,
                 )
@@ -4714,11 +4708,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         let resolve = |neighbors: &[config::Neighbor]| -> Vec<PeerManagerNeighborConfig> {
             neighbors
                 .iter()
-                .filter_map(|n| {
-                    peer_map
-                        .get(&(n.address.clone(), n.interface.clone()))
-                        .map(build_peer_mgr_config)
-                })
+                .filter_map(|n| peer_map.get(&n.identity()).map(build_peer_mgr_config))
                 .collect()
         };
 
@@ -4745,7 +4735,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             if let Some(entry) = working_config
                 .neighbors
                 .iter_mut()
-                .find(|w| w.address == n.address && w.interface == n.interface)
+                .find(|w| config::neighbor_key(w) == config::neighbor_key(n))
             {
                 *entry = n.clone();
             }

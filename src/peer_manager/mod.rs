@@ -2821,8 +2821,13 @@ impl PeerManager {
         transport
     }
 
+    /// The one neighbor at `address` in the global table. What is known by its
+    /// address alone, such as a BFD session, never belongs to a VRF.
     pub(super) fn unique_peer_key_for_address(&self, address: IpAddr) -> Option<PeerKey> {
-        let mut matches = self.peers.keys().filter(|key| key.address == address);
+        let mut matches = self
+            .peers
+            .keys()
+            .filter(|key| key.address == address && key.vrf.is_none());
         let first = matches.next()?.clone();
         matches.next().is_none().then_some(first)
     }
@@ -2833,7 +2838,7 @@ impl PeerManager {
     /// not select. Checked when the command is served, after any concurrent
     /// reload has settled.
     pub(super) fn stale_neighbor_scope(&self, key: &PeerKey) -> Option<CatalogMutationError> {
-        let keys = self.peer_keys_for_address(key.address);
+        let keys = self.peer_keys_for_address(key.address, key.vrf.as_deref());
         (!keys.is_empty() && !keys.contains(key))
             .then(|| CatalogMutationError::NotFound(format!("neighbor {key} not found")))
     }
@@ -2846,7 +2851,7 @@ impl PeerManager {
         self.current_config.bmp_identity_conflict()
     }
 
-    /// The other managed neighbors at `peer`'s address. Only a link-local
+    /// The other managed neighbors at `peer`'s address in its table. Only a link-local
     /// address can be shared, so a numbered peer never searches the table.
     pub(super) fn peers_sharing_address(&self, peer: &PeerKey) -> Vec<PeerKey> {
         if !matches!(peer.address, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
@@ -2854,7 +2859,7 @@ impl PeerManager {
         }
         self.peers
             .keys()
-            .filter(|key| key.address == peer.address && *key != peer)
+            .filter(|key| key.address == peer.address && key.vrf == peer.vrf && *key != peer)
             .cloned()
             .collect()
     }
@@ -3011,10 +3016,11 @@ impl PeerManager {
         self.peers.keys().any(|key| key.address == address)
     }
 
-    pub(super) fn peer_keys_for_address(&self, address: IpAddr) -> Vec<PeerKey> {
+    /// The neighbors at `address` in the table of `vrf`.
+    pub(super) fn peer_keys_for_address(&self, address: IpAddr, vrf: Option<&str>) -> Vec<PeerKey> {
         self.peers
             .keys()
-            .filter(|key| key.address == address)
+            .filter(|key| key.address == address && key.vrf.as_deref() == vrf)
             .cloned()
             .collect()
     }

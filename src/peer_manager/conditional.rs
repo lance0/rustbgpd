@@ -448,7 +448,7 @@ fn owner_configured(config: &Config, key: &PeerKey, interface_only: bool) -> boo
     config
         .neighbors
         .iter()
-        .any(|neighbor| neighbor.address == address && neighbor.interface == key.interface)
+        .any(|neighbor| neighbor.is_peer(key, &address))
 }
 
 /// Attach a private copy of each displaced gate. All peers moving off

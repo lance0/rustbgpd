@@ -1043,12 +1043,14 @@ impl Config {
     /// address, as [`Config::neighbor_record`] returns it, rather than a
     /// static `[[neighbors]]` entry.
     fn is_bound_interface_only(&self, record: &Neighbor) -> bool {
-        !self.neighbors.iter().any(|neighbor| {
-            neighbor.address == record.address && neighbor.interface == record.interface
-        }) && record
-            .interface
-            .as_deref()
-            .is_some_and(|interface| self.neighbors.interface_only_on(interface).is_some())
+        !self
+            .neighbors
+            .iter()
+            .any(|neighbor| super::neighbor_key(neighbor) == super::neighbor_key(record))
+            && record
+                .interface
+                .as_deref()
+                .is_some_and(|interface| self.neighbors.interface_only_on(interface).is_some())
     }
 
     /// A neighbor's effective GTSM hop limit, `None` when GTSM is off,
@@ -1538,6 +1540,7 @@ impl Config {
                     } else {
                         None
                     },
+                    neighbor.vrf_name(),
                 );
                 if !seen.insert(key) {
                     return Err(ConfigError::InvalidNeighborAddress {

@@ -320,7 +320,7 @@ impl PeerManager {
             let Some(accepted) = managed
                 .accepted_dynamic_range
                 .as_ref()
-                .filter(|_| managed.is_dynamic)
+                .filter(|_| managed.is_dynamic && key.vrf.is_none())
             else {
                 continue;
             };
@@ -1618,7 +1618,7 @@ impl PeerManager {
         live.extend(
             self.peers
                 .iter()
-                .filter(|(_, managed)| managed.is_dynamic)
+                .filter(|(key, managed)| managed.is_dynamic && key.vrf.is_none())
                 .map(|(key, _)| key.address),
         );
         let Some(coupling) = self.bfd_coupling.as_mut() else {
@@ -1885,12 +1885,11 @@ impl PeerManager {
                 .bfd_coupling
                 .as_ref()
                 .is_some_and(|c| c.bound.contains(&peer))
-                || self
-                    .current_config
-                    .neighbors
-                    .iter()
-                    .any(|neighbor| neighbor.address.parse::<IpAddr>().ok() == Some(peer));
-            if self.peer_keys_for_address(peer).is_empty() && !awaiting_peer {
+                || self.current_config.neighbors.iter().any(|neighbor| {
+                    neighbor.vrf_name().is_none()
+                        && neighbor.address.parse::<IpAddr>().ok() == Some(peer)
+                });
+            if self.peer_keys_for_address(peer, None).is_empty() && !awaiting_peer {
                 // The session's own value: scoped for a link-local neighbor.
                 let label = self
                     .bfd_coupling
@@ -1990,10 +1989,13 @@ fn disabled_from_peers(
 ) -> HashSet<IpAddr> {
     peers
         .iter()
-        .filter(|(_, managed)| !managed.enabled)
+        .filter(|(key, managed)| !managed.enabled && key.vrf.is_none())
         .map(|(key, _)| key.address)
         .chain(previously_disabled.into_iter().filter(|peer| {
-            configured.contains_key(peer) && !peers.keys().any(|key| key.address == *peer)
+            configured.contains_key(peer)
+                && !peers
+                    .keys()
+                    .any(|key| key.address == *peer && key.vrf.is_none())
         }))
         .collect()
 }

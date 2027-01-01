@@ -757,7 +757,7 @@ impl Config {
         if let Some(neighbor) = self
             .neighbors
             .iter()
-            .find(|neighbor| neighbor.address == address && neighbor.interface == peer.interface)
+            .find(|neighbor| neighbor.is_peer(peer, &address))
         {
             return Some(Cow::Borrowed(neighbor));
         }
@@ -876,14 +876,29 @@ impl Neighbor {
         self.address.is_empty() && self.interface.is_some()
     }
 
-    /// VRF of the neighbor, `None` for the global table. No setting names one
-    /// yet.
+    /// Name of the neighbor's VRF, `None` for the global table. No setting
+    /// names one yet.
     #[expect(
         clippy::unused_self,
         reason = "every caller that builds a neighbor key already asks the neighbor"
     )]
-    pub(crate) fn vrf(&self) -> Option<Arc<str>> {
+    pub(crate) fn vrf_name(&self) -> Option<&str> {
         None
+    }
+
+    /// [`Self::vrf_name`], as a runtime neighbor key holds it.
+    pub(crate) fn vrf(&self) -> Option<Arc<str>> {
+        self.vrf_name().map(Arc::from)
+    }
+
+    /// Owned [`super::neighbor_key`].
+    pub(crate) fn identity(&self) -> super::StaticNeighborKey {
+        (self.address.clone(), self.interface.clone(), self.vrf())
+    }
+
+    /// Whether this entry configures `peer`, whose address reads `address`.
+    pub(crate) fn is_peer(&self, peer: &PeerKey, address: &str) -> bool {
+        super::neighbor_key(self) == (address, peer.interface.as_deref(), peer.vrf.as_deref())
     }
 
     /// Operator name for messages: the scoped address, or `interface <name>`.
@@ -891,7 +906,7 @@ impl Neighbor {
     pub fn label(&self) -> String {
         match (&self.interface, self.address.is_empty()) {
             (Some(interface), true) => format!("interface {interface}"),
-            _ => super::scoped_neighbor_label(&self.address, self.interface.as_deref()),
+            _ => super::scoped_neighbor_label(super::neighbor_key(self)),
         }
     }
 }
@@ -899,6 +914,26 @@ impl Neighbor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighbor_labels_match_the_runtime_ones() {
+        for (address, interface, vrf) in [
+            ("192.0.2.2", None, None),
+            ("fe80::1", Some("eth0"), None),
+            ("192.0.2.2", None, Some("blue")),
+            ("fe80::1", Some("eth0"), Some("blue")),
+        ] {
+            let peer = PeerKey::new(
+                address.parse().unwrap(),
+                interface.map(str::to_string),
+                vrf.map(Arc::from),
+            );
+            assert_eq!(
+                super::super::scoped_neighbor_label((address, interface, vrf)),
+                peer.label()
+            );
+        }
+    }
 
     #[test]
     fn remote_asn_round_trips_every_form() {

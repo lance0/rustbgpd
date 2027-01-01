@@ -1667,7 +1667,7 @@ fn build_warm_checkpoint_plan(
     let mut add_path_receive = Vec::new();
 
     for session in sessions {
-        if session.peer.interface.is_some() {
+        if session.peer.interface.is_some() || session.peer.vrf.is_some() {
             return Err(format!(
                 "scoped peer {} reached the numbered-only warm checkpoint planner",
                 session.peer

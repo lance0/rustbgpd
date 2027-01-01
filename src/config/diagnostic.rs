@@ -715,7 +715,7 @@ fn neighbor_and_group_records(doc: &Document<String>) -> Vec<(String, &dyn Table
             ("", Some(interface)) => format!("neighbor interface {interface}"),
             (address, interface) => format!(
                 "neighbor {}",
-                super::scoped_neighbor_label(address, interface)
+                super::scoped_neighbor_label((address, interface, None))
             ),
         }
     };
@@ -799,7 +799,7 @@ fn neighbor_record_matches(neighbor: &toml_edit::Table, label: &str) -> bool {
     {
         label.strip_prefix("interface ") == Some(interface)
     } else {
-        super::scoped_neighbor_label(address, interface) == label
+        super::scoped_neighbor_label((address, interface, None)) == label
     }
 }
 

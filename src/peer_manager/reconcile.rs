@@ -713,7 +713,11 @@ impl PeerManager {
         self.apply_rr_enable_preflight(candidate, &mut classification);
         let added = diff.neighbors.added.iter().filter_map(|neighbor| {
             let address = neighbor.address.parse().ok()?;
-            Some(PeerKey::new(address, neighbor.interface.clone(), None))
+            Some(PeerKey::new(
+                address,
+                neighbor.interface.clone(),
+                neighbor.vrf.as_deref().map(Into::into),
+            ))
         });
         (classification.unsupported_sections)
             .extend(added.filter_map(|peer| self.refuse_over_disabled_member(&peer).err()));
@@ -760,20 +764,20 @@ impl PeerManager {
         // Transaction executors rebuild raw member edits and static reshape
         // impacts. Preserve their fresh-interface preflight while comparison
         // inventories retain accepted peers whose interface is absent.
-        // A target is `(address, interface)`: neighbors that share a
+        // A target is a `NeighborKey`: neighbors that share a
         // link-local address are separate members.
-        let fresh_targets: HashSet<(&str, Option<&str>)> = operational_diff
+        let fresh_targets: HashSet<crate::config::NeighborKey<'_>> = operational_diff
             .neighbors
             .added
             .iter()
-            .map(|neighbor| (neighbor.address.as_str(), neighbor.interface.as_deref()))
+            .map(crate::config::NeighborAddSummary::key)
             .chain(
                 operational_diff
                     .neighbors
                     .changed
                     .iter()
                     .filter(|neighbor| !neighbor.transaction_keeps_session())
-                    .map(|neighbor| (neighbor.address.as_str(), neighbor.interface.as_deref())),
+                    .map(crate::config::NeighborChangeSummary::key),
             )
             .chain(
                 operational_diff
@@ -783,13 +787,13 @@ impl PeerManager {
                         (!impact.is_dynamic_range
                             && impact.kind
                                 == crate::config::EffectiveNeighborImpactKind::SessionReshape)
-                            .then_some((impact.address.as_str(), impact.interface.as_deref()))
+                            .then_some(impact.key())
                     }),
             )
             .collect();
         let mut rebuild = BTreeSet::new();
         for neighbor in &candidate.neighbors {
-            if fresh_targets.contains(&(neighbor.address.as_str(), neighbor.interface.as_deref())) {
+            if fresh_targets.contains(&crate::config::neighbor_key(neighbor)) {
                 let resolved = candidate
                     .resolve_transaction_neighbor(neighbor, restore)
                     .map_err(|error| {

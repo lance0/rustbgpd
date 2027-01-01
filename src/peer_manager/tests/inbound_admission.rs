@@ -737,7 +737,7 @@ async fn queued_dynamic_selection_accept_reconciles_metadata_and_rotation_status
 async fn inbound_link_local_is_not_accepted_as_dynamic_peer() {
     // ADR-0069: a link-local inbound that matches no configured scoped peer must
     // be dropped, not promoted to a dynamic peer. Dynamic peers are keyed by
-    // bare address (`PeerKey::new(ip, None)`), so accepting a `fe80::` source
+    // bare address (`PeerKey::new(ip, None, None)`), so accepting a `fe80::` source
     // would create an unscoped link-local peer and re-introduce the RFC 4007
     // scope ambiguity that scoped static peers exist to remove. The dynamic
     // range below covers `fe80::/10`, so without the guard this inbound would

@@ -225,8 +225,10 @@ pub(super) fn build_peer_info(
 /// the stale placeholders a missing session observation reports.
 /// Non-numeric `remote_asn` modes by (address, interface); see
 /// [`PeerManager::non_numeric_remote_asn_modes`].
-pub(super) type RemoteAsnModes =
-    std::collections::HashMap<(String, Option<String>), rustbgpd_api::peer_types::RemoteAsnMode>;
+pub(super) type RemoteAsnModes = std::collections::HashMap<
+    crate::config::StaticNeighborKey,
+    rustbgpd_api::peer_types::RemoteAsnMode,
+>;
 
 /// The owner holding a disabled peer down. The latches, which the manager
 /// keeps outside this state, override it: a max-prefix latch in
@@ -820,7 +822,7 @@ impl PeerManager {
             crate::max_resolved_gr_seconds(&neighbors, crate::gr_retention_secs);
         let mut address_counts = HashMap::<IpAddr, usize>::new();
         for (peer, managed) in &self.peers {
-            if !managed.is_dynamic {
+            if !managed.is_dynamic && peer.vrf.is_none() {
                 *address_counts.entry(peer.address).or_default() += 1;
             }
         }
@@ -830,6 +832,8 @@ impl PeerManager {
             if managed.is_dynamic
                 || !managed.enabled
                 || peer.interface.is_some()
+                // The bundle has no field for a VRF.
+                || peer.vrf.is_some()
                 || address_counts.get(&peer.address).copied() != Some(1)
                 || !managed.transport_config.peer.graceful_restart
             {
@@ -996,7 +1000,7 @@ impl PeerManager {
                     crate::config::RemoteAsn::Internal => RemoteAsnMode::Internal,
                     crate::config::RemoteAsn::Asn(_) => return None,
                 };
-                Some(((neighbor.address.clone(), neighbor.interface.clone()), mode))
+                Some((neighbor.identity(), mode))
             })
             .collect()
     }
@@ -1023,11 +1027,15 @@ impl PeerManager {
             RemoteAsnMode::Numeric
         } else {
             modes
-                .get(&(peer.address.to_string(), peer.interface.clone()))
+                .get(&(
+                    peer.address.to_string(),
+                    peer.interface.clone(),
+                    peer.vrf.clone(),
+                ))
                 .or_else(|| {
-                    peer.interface
-                        .as_ref()
-                        .and_then(|interface| modes.get(&(String::new(), Some(interface.clone()))))
+                    peer.interface.as_ref().and_then(|interface| {
+                        modes.get(&(String::new(), Some(interface.clone()), None))
+                    })
                 })
                 .copied()
                 .unwrap_or(RemoteAsnMode::Numeric)

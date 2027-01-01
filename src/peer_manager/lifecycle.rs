@@ -1015,7 +1015,9 @@ impl PeerManager {
         let accepted = accepted.borrow().clone();
         ended.retain(|peer| {
             !accepted.config_ref().neighbors.iter().any(|neighbor| {
-                neighbor.address.parse() == Ok(peer.address) && neighbor.interface == peer.interface
+                neighbor.address.parse() == Ok(peer.address)
+                    && neighbor.interface == peer.interface
+                    && neighbor.vrf_name() == peer.vrf.as_deref()
             })
         });
         for peer in ended {
@@ -1873,9 +1875,7 @@ impl PeerManager {
         let neighbor = next_config
             .neighbors
             .iter()
-            .find(|neighbor| {
-                neighbor.address == peer.address.to_string() && neighbor.interface == peer.interface
-            })
+            .find(|neighbor| neighbor.is_peer(&peer, &peer.address.to_string()))
             .ok_or_else(|| {
                 PeerLifecycleError::Internal(format!(
                     "presence-aware neighbor {peer} missing after snapshot update"
@@ -2439,6 +2439,7 @@ impl PeerManager {
                 !prior.neighbors.iter().any(|neighbor| {
                     neighbor.address.parse() == Ok(peer.address)
                         && neighbor.interface == peer.interface
+                        && neighbor.vrf_name() == peer.vrf.as_deref()
                 })
             });
         let address = peer.address;
@@ -2669,7 +2670,7 @@ impl PeerManager {
     ) -> Result<(), PeerLifecycleError> {
         use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
 
-        let peer = PeerKey::new(config.address, config.interface.clone(), None);
+        let peer = config.key();
         if self
             .peers
             .get(&peer)
@@ -5266,10 +5267,11 @@ impl PeerManager {
         };
         // BMP's peer cache is keyed by IP address. Refuse ambiguity before
         // dispatch, so enrollment cannot reset another scoped peer's view.
+        // BMP does not monitor neighbors in a VRF.
         if self
             .peers
             .keys()
-            .any(|other| other.address == peer.address && other != &peer)
+            .any(|other| other.address == peer.address && other.vrf == peer.vrf && other != &peer)
         {
             let _ = reply.send(Err(OutboundRefreshError::ReplayUnsupported(
                 "outbound replay requires a unique peer IP address among managed peers".into(),

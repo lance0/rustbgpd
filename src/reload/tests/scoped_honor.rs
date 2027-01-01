@@ -67,7 +67,7 @@ impl Contents {
 
     fn of(rows: &HonorPolicyRows) -> Self {
         let mut result = Self::default();
-        for ((_, interface), row) in rows {
+        for ((_, interface, _), row) in rows {
             result.bytes += interface.as_ref().map_or(0, String::len);
             result.bytes += row.peer_group.as_ref().map_or(0, String::len);
             result.strings(&row.import_names);
@@ -279,7 +279,7 @@ fn harmless_context() -> rustbgpd_policy::RouteContext<'static> {
 fn permitted_markers(catalog: &Config, rows: &HonorPolicyRows, index: usize) -> [u32; 2] {
     let mut neighbor = catalog.neighbors[index].clone();
     let address = neighbor.address.parse::<IpAddr>().unwrap();
-    let row = &rows[&(Some(address), neighbor.interface.clone())];
+    let row = &rows[&(Some(address), neighbor.interface.clone(), neighbor.vrf())];
     neighbor.import_policy_chain.clone_from(&row.import_names);
     neighbor.export_policy_chain.clone_from(&row.export_names);
     let policies = catalog
@@ -654,11 +654,11 @@ async fn sequential_catalog_steps_retire_a_policy_before_its_set_only_after_ack(
             };
             let addr = Some("fe80::1".parse().unwrap());
             assert_eq!(
-                rows[&(addr, Some("eth7".into()))].export_names,
+                rows[&(addr, Some("eth7".into()), None)].export_names,
                 ["permit-b", "permit-a"]
             );
             assert_eq!(
-                rows[&(addr, Some("eth8".into()))].export[0].set_med,
+                rows[&(addr, Some("eth8".into()), None)].export[0].set_med,
                 Some(51)
             );
             let outcome = if attempt == 0 {

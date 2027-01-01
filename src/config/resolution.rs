@@ -2092,7 +2092,7 @@ pub fn outbound_prefix_limits_loosen(rollback: &Config, candidate: &Config) -> b
         || candidate.neighbors.iter().any(|neighbor| {
             neighbor_loosens(
                 rollback.neighbors.iter().find(|prior| {
-                    prior.address == neighbor.address && prior.interface == neighbor.interface
+                    super::neighbor_key(prior) == super::neighbor_key(neighbor)
                 }),
                 neighbor,
             )
