@@ -2539,12 +2539,14 @@ Each BMP client reconnects independently with backoff (default
 collector are dropped. No routing state is affected — BMP is purely
 observational. On reconnect, the client sends a fresh Initiation message and
 the manager replays cached Peer Up state. The `loc_rib` and `rib_in_post` views
-then get a fresh table dump closed by End-of-RIB. The `rib_in_pre` and
-`rib_out_post` views resume live updates without an automatic reconnect dump.
+then get a fresh table dump closed by End-of-RIB. For `rib_in_pre`, enable
+`retain_pre_policy` on the neighbor to recover its IPv4 and IPv6 unicast
+table, including rejected routes. Without retention, `rib_in_pre` resumes
+live updates only. The `rib_out_post` view always resumes live updates only.
 If the shared BMP queue drops a live change of the `loc_rib` or `rib_in_post`
 view, the daemon closes the connection of every collector of that view, at most
 about once per second while losses continue. A collector that also monitors
-`rib_in_pre` or `rib_out_post` then starts those views empty. For established
+`rib_in_pre` or `rib_out_post` then loses any history outside those tables. For established
 IPv4/IPv6 unicast sessions, the experimental
 [`replay-out` operation](api.md#replay-one-peers-unicast-routes-with-terminal-eors)
 can rebuild an eligible collector's outbound inventory by reannouncing routes
@@ -4343,7 +4345,7 @@ and the daemon logs are the durable record.
 |--------|-------------------|
 | `bmp_stream_diverged{peer}` | 1 while Peer Up is pending or a dropped Route Monitoring event requires a Peer Down/Peer Up reset. Clears when Peer Up is queued or the session ends. Removed when the peer is deleted |
 | `bmp_loc_rib_source_drops_total{event,reason}` | Loc-RIB source losses across all collectors. `route_monitoring` with `encode_error` counts each live or dump announcement that could not be encoded. A withdrawal replaces it, but the selected route still counts in statistics. A failed live handoff (`channel_full` or `channel_closed`) invalidates Loc-RIB collector connections so they can restart with a fresh dump. A `stats` loss skips one periodic report only. |
-| `bmp_collector_drops_total{collector,phase,reason}` | A bounded collector queue or table dump failure. `phase="loc_rib_dump"` ends that view until the next reconnect; `phase="rib_in_post_dump"` closes the connection, and the client gets a fresh table when it reconnects. `phase="fan_out"` with `channel_full` or `channel_closed` automatically fences only that collector generation: TCP closes without BMP Termination, the client retries after one second, cached Peer Up state is replayed, and configured Loc-RIB state is rebuilt through a fresh dump and EoR before live deltas. Healthy collectors are unaffected. Repeated increases identify a collector that cannot drain at the live event rate |
+| `bmp_collector_drops_total{collector,phase,reason}` | A bounded collector queue or table dump failure. `phase="loc_rib_dump"` ends that view until the next reconnect; `phase="rib_in_post_dump"`, which also covers the `rib_in_pre` table, closes the connection, and the client gets a fresh table when it reconnects. `phase="fan_out"` with `channel_full` or `channel_closed` automatically fences only that collector generation: TCP closes without BMP Termination, the client retries after one second, cached Peer Up state is replayed, and configured Loc-RIB state is rebuilt through a fresh dump and EoR before live deltas. Healthy collectors are unaffected. Repeated increases identify a collector that cannot drain at the live event rate |
 | `bmp_control_event_drops_total{collector,kind,reason}` | Collector lifecycle transitions that failed to reach the BMP manager. `kind` is `collector_connected`, `collector_bootstrap_complete`, or `collector_disconnected`; `reason` is `channel_full`, `channel_closed`, or (for the connected and bootstrap kinds only) `channel_timeout`. Any increase means manager state may not match the collector connection lifecycle |
 | `bmp_replay_attempts_total{collector}` | Peer Up cache replay attempts on a collector's initial connection and each reconnect, including attempts with an empty cache |
 

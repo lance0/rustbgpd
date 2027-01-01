@@ -136,7 +136,7 @@ pub(super) enum ReplayProgress {
 }
 
 pub(super) async fn poll_completion(
-    pending: &mut Option<PendingReplay>,
+    pending: &mut Option<Box<PendingReplay>>,
     completed: &mut Option<watch::Receiver<u64>>,
 ) -> ReplayProgress {
     let Some(pending) = pending else {
@@ -318,7 +318,7 @@ impl PeerSession {
         let mut peer_info = self.build_bmp_peer_info();
         peer_info.is_rib_out = true;
         peer_info.is_post_policy = true;
-        self.pending_replay = Some(PendingReplay {
+        self.pending_replay = Some(Box::new(PendingReplay {
             replay: Arc::clone(&replay),
             target: None,
             deadline,
@@ -328,7 +328,7 @@ impl PeerSession {
             scheduling: None,
             mirrors: Vec::new(),
             reply: None,
-        });
+        }));
         let result = async {
             // Reserve the RIB slot first. Begin only pins eligible collector
             // generations; the RIB can still refuse without clearing a view.
@@ -544,7 +544,7 @@ impl PeerSession {
                 // releases the copies of later live UPDATEs.
                 if !self
                     .pending_replay
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(PendingReplay::terminal_written)
                 {
                     return;

@@ -2633,6 +2633,10 @@ impl PeerSession {
                 self.answer_pre_policy_routes(afi, after.as_ref(), page_size, reply);
                 ControlFlow::Continue(())
             }
+            PeerCommand::BmpPrePolicyPage { request } => {
+                self.answer_bmp_pre_policy_page(*request);
+                ControlFlow::Continue(())
+            }
             PeerCommand::QueryImportPolicyTermHits { reply } => {
                 self.answer_import_policy_term_hits(reply);
                 ControlFlow::Continue(())

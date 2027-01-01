@@ -881,6 +881,10 @@ impl PeerSession {
                 self.answer_pre_policy_routes(afi, after.as_ref(), page_size, reply);
                 None
             }
+            crate::PeerCommand::BmpPrePolicyPage { request } => {
+                self.answer_bmp_pre_policy_page(*request);
+                None
+            }
             command => Some(command),
         }
     }

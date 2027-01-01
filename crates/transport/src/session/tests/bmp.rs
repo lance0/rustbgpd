@@ -2078,3 +2078,21 @@ async fn post_policy_redial_rejects_the_previous_connections_last_route() {
     task.abort();
     assert_eq!(&next[48..], &[0x42; 23], "old route leaked across redial");
 }
+
+#[tokio::test]
+async fn inactive_bmp_replay_and_reader_fit_the_original_session_slot() {
+    use crate::session::replay::PendingReplay;
+    let (session, _) = make_test_session_with_rib(65001, 65002);
+    assert!(session.pending_replay.is_none() && session.bmp_pre_commands.is_none());
+    eprintln!(
+        "BMP session slots: {} bytes before, {} bytes idle",
+        size_of::<Option<PendingReplay>>(),
+        std::mem::size_of_val(&session.pending_replay)
+            + std::mem::size_of_val(&session.bmp_pre_commands)
+    );
+    assert!(
+        std::mem::size_of_val(&session.pending_replay)
+            + std::mem::size_of_val(&session.bmp_pre_commands)
+            <= size_of::<Option<PendingReplay>>()
+    );
+}

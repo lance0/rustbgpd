@@ -83,6 +83,12 @@
 #       Adj-RIB-In rows (types 35/36/37) for IPv4/IPv6 unicast: one
 #       Invalid, one Valid, and one NotFound path in each family, with
 #       byte-equal v3 body / v4 Stats TLV value
+#   40  pmacct: reconnect delivers pe1's retained pre-policy rows (the
+#       policy-rejected IPv4 and IPv6 prefixes) with L clear
+#   41  gobmp: reconnect delivers pe1's retained pre-policy rows (the
+#       policy-rejected IPv4 and IPv6 prefixes) with L clear
+#   42  reconnect causes no BGP UPDATE or route-refresh messages on the
+#       GoBGP session (no new BGP events)
 #
 # Deferred (documented, not asserted): Path Marking is unavailable
 # until its draft receives a non-colliding assignment; draft-21 uses
@@ -99,7 +105,7 @@
 #   - containerlab deployed:
 #       containerlab deploy -t tests/interop/m81-bmp-trio-gobgp.clab.yml
 
-TOPO="m81-bmp-trio-gobgp"
+TOPO="${M81_TOPO:-m81-bmp-trio-gobgp}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INTEROP_TEST_OPERATOR_AUTH=1
 export INTEROP_TEST_OPERATOR_AUTH
@@ -262,6 +268,29 @@ wait_pmacct() {
     return 1
 }
 
+# Count pmacct rows whose arrival timestamp is at or after $1. The marker
+# isolates a reconnect dump whether pmbmpd truncates or appends its log.
+pmacct_count_since() {
+    local since=${1:?} expr=${2:?}
+    pmacct_json | complete_jsonl \
+        | jq -s "[.[] | select((.timestamp_arrival // \"\") >= \"$since\") | select($expr)] | length" \
+            2>/dev/null || echo 0
+}
+
+wait_pmacct_since() {
+    local since=${1:?} expr=${2:?} label=${3:?} attempts=${4:-30}
+    for i in $(seq 1 "$attempts"); do
+        if [ "$(pmacct_count_since "$since" "$expr")" -ge 1 ]; then
+            ok "pmacct: $label (attempt $i)"
+            return 0
+        fi
+        sleep 2
+    done
+    fail "pmacct: $label"
+    pmacct_json | tail -20 >&2 || true
+    return 1
+}
+
 # gobmp dumps one JSON object per message line to stdout (docker logs),
 # interleaved with glog lines — keep only JSON lines.
 gobmp_json() {
@@ -285,6 +314,36 @@ wait_gobmp() {
     fail "gobmp: $label"
     gobmp_json | tail -20 >&2 || true
     return 1
+}
+
+gobmp_count_since() {
+    local since=${1:?} expr=${2:?}
+    docker logs --since "$since" "$GOBMP" 2>&1 | grep '^{' \
+        | jq -s "[.[] | select($expr)] | length" 2>/dev/null || echo 0
+}
+
+wait_gobmp_since() {
+    local since=${1:?} expr=${2:?} label=${3:?} attempts=${4:-30}
+    for i in $(seq 1 "$attempts"); do
+        if [ "$(gobmp_count_since "$since" "$expr")" -ge 1 ]; then
+            ok "gobmp: $label (attempt $i)"
+            return 0
+        fi
+        sleep 2
+    done
+    fail "gobmp: $label"
+    docker logs --since "$since" "$GOBMP" 2>&1 | grep '^{' | tail -20 >&2 || true
+    return 1
+}
+
+gobgp_message_snapshot() {
+    gobgp "$PE1" neighbor 10.0.0.1 -j 2>/dev/null | jq -c '
+        .state.messages
+        | select((.sent.update | type) == "number" and (.received.update | type) == "number")
+        | {sent, received}
+        | .sent |= del(.keepalive, .total)
+        | .received |= del(.keepalive, .total)
+    ' 2>/dev/null || true
 }
 
 # Numbered raw-byte assertion via m81-bmp-assert.py inside the sink.
@@ -490,11 +549,15 @@ test_withdraw() {
 }
 
 test_reconnect_dump() {
-    log "Assertions 17-18: collector-connect loc-rib table sync (RFC 9069)"
+    log "Assertions 17-18, 40-42: collector-connect table sync and pe1 pre-policy rows"
+
+    local marker pmacct_marker bgp_before bgp_after
+    bgp_before=$(gobgp_message_snapshot)
+    pmacct_marker=$(date -u '+%Y-%m-%d %H:%M:%S.%6N')
+    docker restart "$PMACCT" >/dev/null
 
     # 17 — gobmp restart: rustbgpd reconnects and must re-dump the table.
-    local marker
-    marker=$(date +%s)
+    marker=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
     docker restart "$GOBMP" >/dev/null
     for i in $(seq 1 30); do
         if docker logs --since "$marker" "$GOBMP" 2>&1 | grep '^{' \
@@ -510,6 +573,24 @@ test_reconnect_dump() {
         sleep 2
     done
 
+    # 40 — pmacct reconnect must deliver pe1's retained pre-policy rows
+    # with L clear. The rejected prefixes are absent from rib-in-post,
+    # loc-rib, and rib-out, so they can only come from the pre-policy table.
+    wait_pmacct_since "$pmacct_marker" \
+        ".bmp_msg_type == \"route_monitor\" and .log_type == \"update\" and .peer_ip == \"$PE1_ADDR\" and .ip_prefix == \"$REJECT_V4_PREFIX\" and .is_in == 1 and .is_post == 0" \
+        "(40a) reconnect pre-policy RM for rejected $REJECT_V4_PREFIX with L clear"
+    wait_pmacct_since "$pmacct_marker" \
+        ".bmp_msg_type == \"route_monitor\" and .log_type == \"update\" and .peer_ip == \"$PE1_ADDR\" and .ip_prefix == \"$REJECT_V6_PREFIX\" and .is_in == 1 and .is_post == 0" \
+        "(40b) reconnect pre-policy RM for rejected $REJECT_V6_PREFIX with L clear"
+
+    # 41 — gobmp reconnect must deliver the same retained rows with L clear.
+    wait_gobmp_since "$marker" \
+        ".msg_data.peer_ip? == \"$PE1_ADDR\" and .msg_data.action? == \"add\" and .msg_data.prefix? == \"198.18.81.0\" and .msg_data.prefix_len? == 24 and .msg_data.is_adj_rib_in_post_policy? == false and .msg_data.is_adj_rib_out? != true and .msg_data.is_loc_rib? != true" \
+        "(41a) reconnect pre-policy RM for rejected $REJECT_V4_PREFIX with L clear"
+    wait_gobmp_since "$marker" \
+        ".msg_data.peer_ip? == \"$PE1_ADDR\" and .msg_data.action? == \"add\" and ((.msg_data.prefix? // \"\") | startswith(\"2001:db8:81\")) and .msg_data.prefix_len? == 48 and .msg_data.is_adj_rib_in_post_policy? == false and .msg_data.is_adj_rib_out? != true and .msg_data.is_loc_rib? != true" \
+        "(41b) reconnect pre-policy RM for rejected $REJECT_V6_PREFIX with L clear"
+
     # 18 — raw v4 dump shape: restart the sink process with a fresh
     # conn-id base; rustbgpd reconnects within reconnect_interval (5 s).
     docker exec "$SINK" pkill -f bmp-raw-sink.py || true  # alpine has pkill
@@ -524,6 +605,16 @@ test_reconnect_dump() {
     done
     raw_assert "(18) v4 reconnect dump: PeerUp + unmarked announces + 4 EoRs" \
         dump 100
+
+    # 42 — no new BGP events while the collectors reconnected.
+    bgp_after=$(gobgp_message_snapshot)
+    if [ -z "$bgp_before" ] || [ -z "$bgp_after" ]; then
+        fail "(42) could not read GoBGP neighbor message counters"
+    elif [ "$bgp_before" = "$bgp_after" ]; then
+        ok "(42) no BGP UPDATE or route-refresh messages during reconnect ($bgp_after)"
+    else
+        fail "(42) GoBGP message counters changed during reconnect: before=$bgp_before after=$bgp_after"
+    fi
 }
 
 test_stats() {
