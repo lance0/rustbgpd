@@ -2694,6 +2694,9 @@ fn route_has_ownership_marker(msg: &netlink_packet_route::route::RouteMessage) -
     if msg.header.source_prefix_length != 0
         || msg.header.protocol != RouteProtocol::Bgp
         || msg.header.kind != RouteType::BlackHole
+        // Our discards never use a nexthop object. Linux would delete such an
+        // IPv6 row whatever device the request names.
+        || msg.attributes.iter().any(|a| matches!(a, RouteAttribute::NhId(_)))
     {
         return false;
     }
@@ -4009,7 +4012,7 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn kernel_route_entry_skips_other_tables_and_flags_foreign_rows() {
-        use netlink_packet_route::route::{RouteProtocol, RouteType};
+        use netlink_packet_route::route::{RouteAttribute, RouteProtocol, RouteType};
 
         let host_v4 = v4(32);
         let mut other_table = build_blackhole_route(host_v4);
@@ -4025,6 +4028,14 @@ pub(super) mod tests {
         static_blackhole.header.protocol = RouteProtocol::Static;
         let entry = kernel_route_entry(&static_blackhole).expect("foreign row should still parse");
         assert!(!entry.marker);
+
+        // A blackhole nexthop object gives the row our type, too.
+        for prefix in [host_v4, v6(128)] {
+            let mut object = build_blackhole_route(prefix);
+            assert!(kernel_route_entry(&object).unwrap().marker);
+            object.attributes.push(RouteAttribute::NhId(7));
+            assert!(!kernel_route_entry(&object).unwrap().marker, "{prefix}");
+        }
     }
 
     /// Poll `future` once so its request is queued, then leave it pending.
@@ -8024,6 +8035,113 @@ pub(super) mod tests {
                 !rows.contains("blackhole") && rows.contains("dev bh0"),
                 "rows after the delete: {rows}"
             );
+        }
+    }
+
+    /// Privileged netns proof: another program replaced the discard with a
+    /// route that uses a nexthop object. The IPv6 delete would remove it
+    /// whatever device the request names, so neither a dump that leaves the
+    /// row out nor one that shows it may lead to a delete.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_blackhole_discard_replaced_by_a_nexthop_object_is_kept() {
+        /// Leaves every row out of the next dump. All writes reach Linux.
+        struct SkipFirst(LinuxBlackholeFib, bool);
+        impl BlackholeFib for SkipFirst {
+            fn dump(
+                &mut self,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<Vec<KernelRouteEntry>, BlackholeFibError>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async move {
+                    let rows = self.0.dump().await?;
+                    Ok(if std::mem::take(&mut self.1) {
+                        Vec::new()
+                    } else {
+                        rows
+                    })
+                })
+            }
+            fn install(
+                &mut self,
+                prefix: Prefix,
+            ) -> Pin<Box<dyn Future<Output = Result<(), BlackholeFibError>> + Send + '_>>
+            {
+                self.0.install(prefix)
+            }
+            fn remove(
+                &mut self,
+                prefix: Prefix,
+            ) -> Pin<Box<dyn Future<Output = Result<(), BlackholeFibError>> + Send + '_>>
+            {
+                self.0.remove(prefix)
+            }
+        }
+
+        if !enter_blackhole_netns("netns_blackhole_discard_replaced_by_a_nexthop_object_is_kept") {
+            return;
+        }
+        ip_cmd(&[
+            "nexthop",
+            "add",
+            "id",
+            "7",
+            "via",
+            "2001:db8:1::9",
+            "dev",
+            "bh0",
+        ]);
+        ip_cmd(&["-6", "nexthop", "add", "id", "8", "blackhole"]);
+        ip_cmd(&["nexthop", "add", "id", "9", "blackhole"]);
+        let (v4_text, v6_text) = ("203.0.113.66/32", "2001:db8::66/128");
+        for (prefix, row) in [
+            (
+                v6(128),
+                format!("-6 route replace {v6_text} nhid 7 proto bgp metric 1024"),
+            ),
+            (
+                v6(128),
+                format!("-6 route replace {v6_text} nhid 8 proto bgp metric 1024"),
+            ),
+            (
+                v4(32),
+                format!("route replace blackhole {v4_text} nhid 9 proto bgp"),
+            ),
+        ] {
+            let args: Vec<_> = row.split(' ').collect();
+            let (family, text) = match prefix {
+                Prefix::V4(_) => ("-4", v4_text),
+                Prefix::V6(_) => ("-6", v6_text),
+            };
+            let show = || ip_cmd(&[family, "route", "show", text]);
+            for skip in [true, false] {
+                let fib = LinuxBlackholeFib::connect(BgpMetrics::with_registry(Registry::new()))
+                    .expect("netlink connect");
+                let mut fib = SkipFirst(fib, false);
+                let mut state = state_with_receipt([]);
+                pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+                assert!(state.owned.contains_key(&prefix) && !show().contains("nhid"));
+                ip_cmd(&args);
+                let before = show();
+                assert!(before.contains("nhid") && before.lines().count() == 1);
+
+                fib.1 = skip;
+                pass(&mut state, &mut fib, Vec::new()).await;
+                assert_eq!(show(), before, "withdrawal, skipped {skip}: {row}");
+                fib.1 = skip;
+                drain_owned(
+                    &mut fib,
+                    &BgpMetrics::with_registry(Registry::new()),
+                    &mut state,
+                )
+                .await;
+                assert_eq!(show(), before, "stop, skipped {skip}: {row}");
+                ip_cmd(&[family, "route", "del", text]);
+            }
         }
     }
 

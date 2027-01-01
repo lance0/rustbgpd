@@ -498,7 +498,8 @@ routes for the same prefix are treated as install failures rather than
 overwritten, so operator/static or other-daemon routes are preserved. A
 foreign route added later at another metric beside an owned discard route
 does not release it: the discard stays owned, and withdrawal removes only
-the daemon's row.
+the daemon's row. The daemon never claims a route that uses a nexthop
+object (`nhid`).
 
 The optional guardrails are startup-only and must be positive.
 Omit the active cap for no configured limit. It counts unique owned and
