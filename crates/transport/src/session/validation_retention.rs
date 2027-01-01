@@ -386,6 +386,8 @@ pub(super) struct ValidationRetention {
     routes: [Routes; 2],
     /// [`RetentionRule::All`] bound on `routes`, refreshed by each UPDATE.
     ceilings: [usize; 2],
+    /// Prefixes the accepted limits have room for, refreshed with `ceilings`.
+    free: [usize; 2],
     /// [`RetentionRule::ValidationDependent`] bound on live rejects across families.
     reject_limit: usize,
     attrs: AttrInternTable,
@@ -438,6 +440,7 @@ impl ValidationRetention {
             coverage: [coverage; 2],
             routes: Default::default(),
             ceilings: [PRE_POLICY_CEILING; 2],
+            free: [0; 2],
             reject_limit: VALIDATION_REJECT_LIMIT,
             attrs: AttrInternTable::new(),
             sweeps: Default::default(),
@@ -564,7 +567,8 @@ impl ValidationRetention {
         RetentionOverflow { owed }
     }
 
-    /// Drop one family's input and queued work. A path that still waits over the
+    /// Drop one family's input and queued work. A withheld route counts as queued
+    /// once the accepted limit has room for it. A path that still waits over the
     /// path limit with none of that work left has no room, so the peer owes
     /// nothing for it.
     fn overflow_family(&mut self, afi: Afi) -> RetentionOverflow {
@@ -575,6 +579,7 @@ impl ValidationRetention {
         let routes = std::mem::take(&mut self.routes[family]);
         let withheld = std::mem::take(&mut self.withheld[family]);
         let capped = std::mem::take(&mut self.capped[family]);
+        let fits = self.free[family] > 0 && !withheld.is_empty();
         // The intern table goes too, or the family's attribute sets would
         // outlive it. The other family's routes keep the sets they hold.
         free_off_task(
@@ -587,7 +592,7 @@ impl ValidationRetention {
         let queued = self.pending.len();
         self.drop_queued(afi);
         RetentionOverflow {
-            owed: (walk.is_some() || looked_up || offered || self.pending.len() < queued)
+            owed: (walk.is_some() || looked_up || offered || fits || self.pending.len() < queued)
                 .then_some(afi)
                 .into_iter()
                 .collect(),
@@ -2146,11 +2151,14 @@ impl PeerSession {
         let first = [Afi::Ipv4, Afi::Ipv6].map(|afi| {
             store.held(afi) == 0 && evaluated.iter().any(|(key, _)| prefix_afi(key.0) == afi)
         });
-        let ceilings = (store.rule == RetentionRule::All).then(|| self.insert_ceilings());
+        let bounds = (store.rule == RetentionRule::All)
+            .then(|| (self.insert_ceilings(), self.free_accepted_slots()));
         let Some(store) = self.validation_retention.as_mut() else {
             return;
         };
-        store.ceilings = ceilings.unwrap_or(store.ceilings);
+        if let Some(bounds) = bounds {
+            (store.ceilings, store.free) = bounds;
+        }
         for (judged, first) in store.judged.iter_mut().zip(first) {
             if first && let Some(inputs) = inputs {
                 *judged = Some(inputs.clone());

@@ -87,6 +87,12 @@ Shape == CASE Focus = "local" ->
                 [Default EXCEPT !.fams = <<1, 1, 1>>, !.acts = Block, !.caps = <<1, 1>>,
                    !.rcap = 2, !.swaps = {"warning", "block"},
                    !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.cap = 2]]
+           \* It becomes "warning", and a route past the ceiling drops the
+           \* withheld ones, maybe before they had their turn.
+           [] Focus = "block-overflow" ->
+                [Default EXCEPT !.fams = <<1, 1, 1>>, !.refresh = "plain", !.acts = Block,
+                   !.caps = <<1, 1>>, !.ceiling = 2, !.swaps = {"warning"},
+                   !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.cap = 2]]
            \* It becomes "shutdown" while a path waits for room.
            [] Focus = "block-stop" ->
                 [Default EXCEPT !.fams = <<1, 1, 1>>, !.pfx = <<1, 1, 2>>, !.acts = Block,
@@ -334,10 +340,13 @@ Owe(x, fams) ==
     IN IF Refresh # None THEN Ask(y, fams)
        ELSE IF All(x) THEN [y EXCEPT !.lost = Fault # "lost-replay"]
        ELSE [y EXCEPT !.told = @ \cup fams]
-\* overflow_family. Only work that could still reach the family is owed.
+\* overflow_family. Only work that could still reach the family is owed, and
+\* withheld routes that have room are such work.
 OverflowOne(x, f) ==
     LET owed == \/ x.walk[f].at # 0 \/ f \in x.scan.fams
                 \/ Len(Without(x, f)) < Len(x.pend) \/ OffOf(f) \cap x.off # {}
+                \/ /\ \E k \in Out(x, "with") : Fams[k] = f
+                   /\ Free(x) > 0 /\ Fault # "lost-withheld"
         y == [x EXCEPT !.cov[f] = "over", !.swin = @ \ {f}, !.walk[f] = NoWalk,
                 !.pend = Without(x, f), !.off = @ \ OffOf(f),
                 !.kept = [k \in Keys |-> IF Fams[k] = f THEN Empty ELSE @[k]]]

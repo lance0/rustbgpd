@@ -30,6 +30,7 @@ the kept routes and the accepted routes, each with the policy that made it.
 | `block-paths`, `siblings`, `siblings-marked` | `"block"` with Add-Path: paths of one prefix, a limit on paths, and room that a refresh makes |
 | `block-warning` | `"block"` with a limit on paths becomes `"warning"`, which lifts it |
 | `block-return` | `"block"` becomes `"warning"` and `"block"` again, maybe before the withheld routes had their turn. There is a received-prefix limit as well |
+| `block-overflow` | `"block"` becomes `"warning"`, and one more route drops the kept ones, maybe before the withheld routes had their turn |
 | `block-stop` | `"block"` becomes `"shutdown"` alone, with a limit on paths |
 | `block-queue` | More withheld routes than a page |
 | `received` | `"block"` with a received-prefix limit as well |
@@ -184,6 +185,7 @@ limits were being built, and expects each to fail:
 | `forget-table` | The same, but only for a request that follows a change of policy |
 | `keep-dataset` | A request for a changed dataset did not count for it, so a later route leak got an allowance |
 | `no-room` | Paths over the limit stayed out when `"warning"` lifted it |
+| `lost-withheld` | `"warning"` gave withheld routes room, and an overflow dropped them before their turn without asking the peer |
 | `dropped` | A policy came in the middle of a replay, and the session stopped before the peer had answered |
 | `still-reads` | The same, but only for a policy that left the kept routes in place |
 | `empty-last` | A family without routes was the last to be replayed, nothing settled the limits, and routes above the aggregate limit stayed until the deadline |
