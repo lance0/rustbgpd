@@ -2494,6 +2494,7 @@ mod control_turn;
 mod denied_replacements;
 mod exact_export;
 mod export_policy;
+mod export_wire_histories;
 mod family_max_prefix;
 mod fleet_ingest;
 mod forwarding_state;

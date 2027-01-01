@@ -1308,7 +1308,7 @@ async fn outbound_pacing_closed_writer_retires_admission_deadline() {
 /// Replace the writer with one the test drains and completes by hand: a
 /// frame queue far deeper than any test fills, so only the byte budget can
 /// hold admission, and a completion watermark the test advances.
-fn hand_writer(
+pub(super) fn hand_writer(
     session: &mut PeerSession,
 ) -> (mpsc::Receiver<Bytes>, tokio::sync::watch::Sender<u64>) {
     hand_writer_with(session, 1 << 16)
