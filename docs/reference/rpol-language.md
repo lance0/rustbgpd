@@ -2767,6 +2767,9 @@ $ rbgp policy stats --neighbor 10.0.0.2 --direction both
   customer-in(200)                 customer-routes          889
 ```
 
+- Without `--neighbor`, the text leaves out chains that evaluated no route and
+  terms with no hits, and counts them in one line; `--all` shows them. JSON
+  always has every row.
 - Counters read as **since chain install**: replacing a peer's chain
   (policy reload / hot-apply / gNMI Set) installs a fresh instance and
   resets its counters to zero. A reload that re-resolves a peer to a

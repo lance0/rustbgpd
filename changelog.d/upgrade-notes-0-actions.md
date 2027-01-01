@@ -647,6 +647,33 @@
   doctor warns instead of probing loopback unless it verifies a shared
   network namespace. On single-stack hosts it skips a missing loopback
   address if the other family works.
+- In `rbgp summary --wide`, read the last column as `PfxRcd` (a count, or `-`
+  when not Established) and do not expect the state to repeat there; State is
+  the earlier column. Descriptions in the table are cut to 32 columns; JSON
+  keeps the full text. New `--state` and `--peer-group` filters narrow the
+  list before either output form.
+- Without `--neighbor`, `rbgp policy stats` text now omits chains with no route
+  evaluations and term rows with no hits, followed by one `Not shown:` line;
+  pass `--all` for the previous full listing. JSON stays full. `rbgp config history` marks
+  eligible rows `(can roll back)` instead of `(preview)`.
+- `rbgp neighbor <addr>` text shows the configured max-prefix action with the
+  separate restart time; JSON detail keeps the API effective disposition.
+  `rbgp rib received PEER --rejected` with an empty list appends
+  `(peer state: ...)` in text; the rejected-route table widens its Detail
+  column for long reasons instead of shifting later columns.
+- The `next:` hints of `rbgp neighbor add`, `neighbor disable` and `gshut` now
+  include `-s` and TLS/token-file paths (file names, never values), and add
+  warns on stderr, also with `--json`, when RFC 8212 policy is missing. In
+  `rbgp doctor`, `rpki.invalid_route_policy` and `aspa.invalid_route_policy`
+  are `ok` instead of `warn` when the effective config has no eBGP neighbor
+  and no route-server client.
+- `rbgp config import` no longer lists a BIRD `define` of one AS number or IP
+  address under `not translated`, in text and in the JSON report. A source
+  whose only skipped lines were such defines now exits 0 instead of 2.
+- Address-family names and aliases now use one parser on every command, so
+  accepted aliases such as `vpnv4`/`vpnv6` work in `neighbor refresh-in` and
+  snapshot commands too; an unknown name lists the accepted spellings for
+  that command.
 
 ##### Output parsers
 
@@ -672,6 +699,9 @@
   In `prepare-restart` expect dynamic and kernel-route notes. The JSON
   and RPC add `is_dynamic` and `kernel_routes` per peer. An older daemon
   gives JSON `null` (absent in the RPC), not `false`.
+- `rbgp prepare-restart` text now names `systemctl restart rustbgpd` or
+  SIGTERM/SIGINT and says that `rbgp shutdown` ends every session without
+  the preparation. The JSON and RPC are unchanged.
 - Best-path explanations can show ASPA state and `rank_by_validation`
   (absent on old daemons, which always rank). With `--explain-peer` expect
   `Adv-PathID` only for a positive send maximum. Export explains one path.

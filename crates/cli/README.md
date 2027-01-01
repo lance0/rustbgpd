@@ -281,12 +281,14 @@ rbgp config import <source> [--format bird|frr|gobgp] [--out <path>]
 
 ### Peers and BFD
 
-The `neighbor add` line shows common options; `rbgp neighbor <addr> add --help` lists them all. The `--local-asn-mode` values are defined in [Local ASN override](../../docs/reference/configuration.md#local-asn-override-local_asn-and-local_asn_mode).
+The `neighbor add` line shows common options; `rbgp neighbor <addr> add --help` lists them all. The `--local-asn-mode` values are defined in [Local ASN override](../../docs/reference/configuration.md#local-asn-override-local_asn-and-local_asn_mode). `neighbor add` and `neighbor delete` persist by rewriting the config canonically (comments and layout are lost; mode becomes `0600`), and their `next:` hint repeats connection options by file path only (never a token or key value). Adding an eBGP neighbor whose effective policy is missing prints a warning when RFC 8212 is enforced.
 
 ```bash
 rbgp neighbor
-rbgp neighbor --wide                        # add Source/MsgRcvd/MsgSent/Flaps/RRC/Slow/State/PfxRcd columns
+rbgp neighbor --wide                        # add Source/MsgRcvd/MsgSent/Flaps/RRC/Slow/PfxRcd columns
 rbgp summary                                # alias for neighbor list
+rbgp summary --state not-established        # also established, idle, connect, active, open-sent, open-confirm
+rbgp summary --peer-group <name>            # only members of this peer group
 rbgp neighbor <addr>
 rbgp neighbor <addr> --compare <NEIGHBOR>   # compare live update-group membership
 rbgp neighbor <addr> add --remote-asn <asn> [--peer-group <name>] [--families <list>] [--route-server-client|--no-route-server-client] [--per-client-best|--no-per-client-best] [--role <role>] [--strict-role|--no-strict-role] [--no-add-path] [--local-address <ip>] [--local-asn <asn> [--local-asn-mode replace|keep-global|prepend-both]]
@@ -535,7 +537,7 @@ rbgp policy check <file.rpol> --fail-on-empty --deny-lints=unreachable-term # CI
 rbgp policy fmt <file.rpol>... [--check]               # canonical .rpol formatter (in-place; --check for CI; - = stdin)
 rbgp policy test <file.rpol> --policy <name> --direction import|export [--neighbor <addr>]   # dry-run over the live RIB
 rbgp policy compare <file.rpol> --neighbor <addr> --policy <name> [--replace <member>] [--direction import]   # changes vs the installed chain
-rbgp policy stats --direction import|export|both [--neighbor <addr> | --allow-partial]  # live per-term hit counters
+rbgp policy stats --direction import|export|both [--neighbor <addr> | --allow-partial] [--all]  # live per-term hit counters
 rbgp policy counters --direction both                     # alias
 rbgp policy conditional-advertisements                  # conditional advertisement state (alias: conditional)
 
@@ -736,7 +738,10 @@ compatibility evidence from an older or otherwise unreporting daemon, not the
 normal output from a current server.
 
 `policy explain` and `policy stats` require `--direction`; neither has a
-default. `policy stats --allow-partial` applies only to fleet `import`/`both`
+default. Without `--neighbor`, `policy stats` text output omits chains with no
+route evaluations and term rows with no hits, then prints one `Not shown:` line
+with the counts; `--all` shows them. JSON always carries the full response.
+`policy stats --allow-partial` applies only to fleet `import`/`both`
 reads (it conflicts with `--neighbor`, and the daemon rejects it with
 `--direction export`): rows from sessions that exit during the read are
 dropped and their addresses listed in `incomplete_peer_addresses`, scoped
@@ -1312,6 +1317,8 @@ Version 1.9 adds these fields:
   when an older daemon does not report the lifetime).
 - `next_hop_unreachable` on received and best routes and best-path
   explanations, when `[global.next_hop_tracking]` is enabled.
+- `failure_detail` on `reload` and `config last-reload`: why the config file
+  did not load, `null` otherwise.
 - `rank_by_validation` on the best-path explanations of `rib --explain` and
   `rib lookup`. `false` means selection ignores RPKI and ASPA state. Older
   daemons always ranked by validation and omit the key.

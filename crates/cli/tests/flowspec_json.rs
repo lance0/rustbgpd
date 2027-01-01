@@ -464,6 +464,14 @@ async fn flowspec_mutations_preserve_family_scope_and_global_defaults() {
     }
 }
 
+fn vpn_scope_refusal(family: &str) -> &'static str {
+    if family == "ipv4_unicast" {
+        "unsupported address family: ipv4_unicast; expected one of: ipv4_flowspec"
+    } else {
+        "require l3vpn_ipv4_flowspec"
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flowspec_add_rejects_vpn_scope_on_non_vpn_families_before_rpc() {
     let server = test_support::spawn_mock_server(None).await;
@@ -487,9 +495,8 @@ async fn flowspec_add_rejects_vpn_scope_on_non_vpn_families_before_rpc() {
                 "invalid scope reached AddFlowSpec: {args:?}"
             );
             assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("require l3vpn_ipv4_flowspec")
-            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(vpn_scope_refusal(family)), "{stderr}");
         }
     }
 }
@@ -513,7 +520,8 @@ async fn flowspec_delete_rejects_vpn_scope_on_non_vpn_families_before_rpc() {
             "invalid scope reached DeleteFlowSpec: {args:?}"
         );
         assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("require l3vpn_ipv4_flowspec"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(vpn_scope_refusal(family)), "{stderr}");
     }
 }
 

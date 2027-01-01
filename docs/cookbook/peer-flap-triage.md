@@ -15,8 +15,8 @@ rbgp neighbor --wide
 ```
 
 `Flaps`, `MsgRcvd` and `MsgSent` survive session reconfiguration but
-reset on neighbor deletion and re-add or daemon restart. `State/PfxRcd`
-shows a prefix count only when Established. An Established peer whose
+reset on neighbor deletion and re-add or daemon restart. `PfxRcd` shows the
+received prefix count when Established and `-` otherwise. An Established peer whose
 message counters stay still for longer than its keepalive interval is
 stuck, not flapping. Check its negotiated timers first: with a hold time
 of 0, neither side sends keepalives. The shipped alert pack
@@ -74,7 +74,9 @@ points at the transport or the peer.
   `max_prefixes_received_ipv4_unicast` or
   `max_prefixes_received_ipv6_unicast`. Inspect `rbgp neighbor 10.0.0.2`
   before enabling it: an armed opt-in restart shows
-  `Max-Prefix Action: restart` and a live `Max-Prefix Hold-Down` countdown. Without
+  `Max-Prefix Action: shutdown`, `Max-Prefix Restart: ...s configured` and a live
+  `Max-Prefix Hold-Down` countdown (JSON reports the effective disposition as
+  `max_prefix_action: "restart"` while that attempt is armed). Without
   `max_prefix_restart_seconds` the default is an indefinite, fail-closed
   latch. Failure to deliver the timed session `Start` command consumes its one
   chance, returns the effective action to `shutdown`, and puts the manual

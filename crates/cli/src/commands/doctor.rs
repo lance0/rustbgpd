@@ -612,6 +612,52 @@ fn dimension_disposition(
         .and_then(|dimension| ValidationPolicyDisposition::try_from(dimension.disposition).ok())
 }
 
+/// The RPKI/ASPA import-policy advisories target sessions that can carry
+/// validation state: eBGP peers and route-server clients. A reflector-only or
+/// iBGP-only configuration gets neither advisory.
+fn config_has_validation_audience(document: &toml::Value) -> bool {
+    let global_asn = document
+        .get("global")
+        .and_then(|global| global.get("asn"))
+        .and_then(toml::Value::as_integer);
+    let route_server_client = |row: &toml::Value| {
+        if row
+            .get("route_server_client")
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
+        row.get("peer_group")
+            .and_then(toml::Value::as_str)
+            .and_then(|group| {
+                document
+                    .get("peer_groups")
+                    .and_then(|groups| groups.get(group))
+                    .and_then(|group| group.get("route_server_client"))
+                    .and_then(toml::Value::as_bool)
+            })
+            == Some(true)
+    };
+    let external = |row: &toml::Value| match row.get("remote_asn") {
+        Some(toml::Value::String(value)) => value != "internal",
+        Some(toml::Value::Integer(asn)) => {
+            *asn == 0 || global_asn.is_none_or(|local| *asn != local)
+        }
+        // Not known to be iBGP: keep the advisories.
+        _ => true,
+    };
+    ["neighbors", "dynamic_neighbors"].iter().any(|table| {
+        document
+            .get(*table)
+            .and_then(toml::Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| route_server_client(row) || external(row))
+            })
+    })
+}
+
 fn validation_policy_posture_checks(
     result: Result<GetValidationPolicyPostureResponse, tonic::Status>,
 ) -> [Check; 2] {
@@ -6616,15 +6662,39 @@ async fn run_with_deadlines(
                 connection.interceptor(),
             );
 
-            let posture = rpc_with_timeout(
-                "GetValidationPolicyPosture",
-                read_budget,
-                policy.get_validation_policy_posture(GetValidationPolicyPostureRequest {}),
+            let mut config_client = connection.effective_config_client();
+            let effective_result = rpc_with_timeout(
+                "GetEffectiveConfig",
+                effective_config_budget,
+                config_client.get_effective_config(GetEffectiveConfigRequest {}),
             )
-            .await
-            .map(|response| response.into_inner());
-            for check in validation_policy_posture_checks(posture) {
-                reporter.record(check.name, check.status, check.detail)?;
+            .await;
+            let effective_document = effective_result
+                .as_ref()
+                .ok()
+                .and_then(|response| toml::from_str::<toml::Value>(&response.get_ref().toml).ok());
+            if effective_document
+                .as_ref()
+                .is_some_and(|document| !config_has_validation_audience(document))
+            {
+                for name in ["rpki.invalid_route_policy", "aspa.invalid_route_policy"] {
+                    reporter.record(
+                        name,
+                        CheckStatus::Ok,
+                        "not applicable: no eBGP neighbor or route-server client is configured",
+                    )?;
+                }
+            } else {
+                let posture = rpc_with_timeout(
+                    "GetValidationPolicyPosture",
+                    read_budget,
+                    policy.get_validation_policy_posture(GetValidationPolicyPostureRequest {}),
+                )
+                .await
+                .map(|response| response.into_inner());
+                for check in validation_policy_posture_checks(posture) {
+                    reporter.record(check.name, check.status, check.detail)?;
+                }
             }
 
             // system/health.json + the healthy check. The same probe outcome
@@ -6818,7 +6888,6 @@ async fn run_with_deadlines(
 
             // config/effective.toml: the daemon's own redacted, normalized
             // dump (same RPC as `rbgp config effective`). Never the raw file.
-            let mut config_client = connection.effective_config_client();
             match rpc_with_timeout(
                 "GetLastSighupReload",
                 read_budget,
@@ -6841,13 +6910,7 @@ async fn run_with_deadlines(
                     format!("last SIGHUP receipt unavailable: {}", redact_status(&error)),
                 )?,
             }
-            match rpc_with_timeout(
-                "GetEffectiveConfig",
-                effective_config_budget,
-                config_client.get_effective_config(GetEffectiveConfigRequest {}),
-            )
-            .await
-            {
+            match effective_result {
                 Ok(resp) => {
                     let toml_text = resp.into_inner().toml;
                     match toml::from_str::<toml::Value>(&toml_text) {
@@ -14278,6 +14341,29 @@ paths = ["x"]
     }
 
     #[test]
+    fn validation_audience_requires_ebgp_or_route_server_client() {
+        let doc = |s: &str| toml::from_str::<toml::Value>(s).unwrap();
+        assert!(!config_has_validation_audience(&doc(
+            "[global]\nasn = 65000\n[[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65000\n"
+        )));
+        assert!(config_has_validation_audience(&doc(
+            "[global]\nasn = 65000\n[[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65001\n"
+        )));
+        assert!(config_has_validation_audience(&doc(
+            "[global]\nasn = 65000\n[[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = \"external\"\n"
+        )));
+        assert!(config_has_validation_audience(&doc(
+            "[global]\nasn = 65000\n[[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65000\nroute_server_client = true\n"
+        )));
+        assert!(config_has_validation_audience(&doc(
+            "[global]\nasn = 65000\n[peer_groups.members]\nroute_server_client = true\n[[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65000\npeer_group = \"members\"\n"
+        )));
+        assert!(config_has_validation_audience(&doc(
+            "[global]\nasn = 65000\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\nremote_asn = 0\npeer_group = \"members\"\n"
+        )));
+    }
+
+    #[test]
     fn validation_posture_doctor_requires_axis_complete_enforced_proof() {
         let enforced = ValidationPolicyDisposition::Enforced as i32;
         let unknown = ValidationPolicyDisposition::Unknown as i32;
@@ -15119,11 +15205,56 @@ paths = ["x"]
     }
 
     #[tokio::test]
+    async fn doctor_keeps_the_validation_checks_and_passes_them_without_ebgp() {
+        for (config, status) in [
+            (
+                Some(
+                    "[global]\nasn = 65000\n[[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65000\n",
+                ),
+                "ok",
+            ),
+            // No readable config proves nothing about the neighbors.
+            (Some("not toml"), "warn"),
+        ] {
+            let server = spawn_mock_server(None).await;
+            *server.state.config_effective_toml.lock().await = config.map(str::to_owned);
+            let dir = private_tempdir();
+            let bundle_path = dir.path().join("bundle.tar.gz");
+            run(
+                connect(&server.addr, None).await,
+                &DoctorOptions {
+                    output: Some(&bundle_path),
+                    log_file: None,
+                    daemon_address: &server.addr,
+                    token_file_configured: false,
+                    json: true,
+                    pre_upgrade: None,
+                },
+            )
+            .await
+            .unwrap();
+            let files = extract_bundle(&bundle_path);
+            let manifest: serde_json::Value =
+                serde_json::from_str(find(&files, "manifest.json")).unwrap();
+            for name in ["rpki.invalid_route_policy", "aspa.invalid_route_policy"] {
+                let check = manifest["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|check| check["name"] == name)
+                    .unwrap();
+                assert_eq!(check["status"], status, "{check}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn doctor_validation_posture_warnings_are_advisory_and_use_one_rpc() {
         let server = spawn_mock_server(None).await;
         let state_dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
-            "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
+            "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n\n\
+             [[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65002\n",
             state_dir.path().display()
         ));
         let output_dir = private_tempdir();

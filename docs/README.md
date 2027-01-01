@@ -37,6 +37,7 @@ Learn by running a small example.
 | [Operator labs](tutorials/operator-labs.md) | Introduce a local policy fault, explain the rejected routes, and recover. |
 | [Docker Compose demo](../examples/docker-compose/README.md) | Run rustbgpd and an FRR peer together. |
 | [EVPN leaf example](../examples/evpn-vtep-leaf/README.md) | Follow a leaf-mode configuration walkthrough. |
+| [Linux edge FIB example](../examples/linux-edge-fib/README.md) | Install selected BGP best routes into a Linux table with `[[fib_tables]]`. |
 
 ## How-to
 

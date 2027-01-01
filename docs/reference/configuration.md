@@ -1450,10 +1450,10 @@ commit-confirm transaction had canceled it, the abort or expiry starts a new one
 [`admin_down`](#administrative-down-admin_down) does not release the latch.
 Before an
 explicit enable, inspect `rbgp neighbor <addr>`:
-`Max-Prefix Action: restart` plus
-`Max-Prefix Hold-Down: ... remaining` means the countdown is active. JSON
-exposes the same distinction through `max_prefix_action` and
-`max_prefix_restart_remaining_millis`. Failure to deliver the automatic
+`Max-Prefix Action: shutdown`, `Max-Prefix Restart: ...s configured` and
+`Max-Prefix Hold-Down: ... remaining` mean the countdown is active. JSON
+reports the effective disposition as `max_prefix_action: "restart"` and the
+remaining time in `max_prefix_restart_remaining_millis`. Failure to deliver the automatic
 session `Start` command reports `shutdown`, no remaining countdown, and an
 actionable `last_error`. Successful delivery clears the latch and returns the
 session to ordinary TCP/OPEN retry; it does not assert that establishment
@@ -2622,6 +2622,31 @@ the peer via MP-BGP capabilities. Supported values:
   [VPN controller example](../../examples/vpn-flowspec-controller/config.toml)
   enables both families with an explicit export policy for TRANSIT's scope RT.
   Peer receipt does not establish VRF installation or traffic enforcement.
+
+**Family names across products.** Every `rbgp` command that takes an address
+family accepts the config labels and the CLI aliases below. A name that the
+command does not support is an error that lists the names it does. The config
+file accepts only the config label. JSON values and metrics use that label;
+some log lines print the AFI and SAFI instead, as in `Ipv4/MplsVpn`. The last
+two columns name the same family in FRR 10.7 and GoBGP 3.34 (a dash: no such
+family there):
+
+| rustbgpd config | rustbgpd CLI aliases | FRR `address-family` | GoBGP family |
+|---|---|---|---|
+| `ipv4_unicast` | `ipv4` | `ipv4 unicast` | `ipv4-unicast` |
+| `ipv6_unicast` | `ipv6` | `ipv6 unicast` | `ipv6-unicast` |
+| `ipv4_flowspec` | — | `ipv4 flowspec` | `ipv4-flowspec` |
+| `ipv6_flowspec` | — | `ipv6 flowspec` | `ipv6-flowspec` |
+| `l3vpn_ipv4_unicast` | `vpnv4`, `vpn_ipv4` | `ipv4 vpn` | `l3vpn-ipv4-unicast` |
+| `l3vpn_ipv6_unicast` | `vpnv6`, `vpn_ipv6` | `ipv6 vpn` | `l3vpn-ipv6-unicast` |
+| `l3vpn_ipv4_flowspec` | — | — | `l3vpn-ipv4-flowspec` |
+| `l3vpn_ipv6_flowspec` | — | — | `l3vpn-ipv6-flowspec` |
+| `ipv4_labeled_unicast` | `labeled-v4`, `labeled-ipv4` | `ipv4 labeled-unicast` | `ipv4-labelled-unicast` |
+| `ipv6_labeled_unicast` | `labeled-v6`, `labeled-ipv6` | `ipv6 labeled-unicast` | `ipv6-labelled-unicast` |
+| `l2vpn_evpn` | `evpn` | `l2vpn evpn` | `l2vpn-evpn` |
+| `linkstate` | `bgpls`, `bgp_ls` | `link-state` | `ls` |
+| `linkstate_vpn` | `bgpls_vpn`, `bgp_ls_vpn` | — | — |
+| `rtc` | — | — | `rtc` |
 
 **Defaults:** If `families` is omitted or empty, a non-empty peer-group list is
 inherited. If the group sets none either, the default depends on the neighbor

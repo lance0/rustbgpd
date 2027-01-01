@@ -136,13 +136,9 @@ fn reject_case_variant(value: &str, accepted: impl Fn(&str) -> bool) -> Result<S
     Ok(value.to_owned())
 }
 
-/// `--family`: every spelling a family parser accepts, case variants refused.
+/// `--family`: every spelling the shared family parser accepts, case variants refused.
 fn family_value(value: &str) -> Result<String, String> {
-    reject_case_variant(value, |family| {
-        parse_family(family).is_some()
-            || commands::rib::parse_vpn_family(Some(family)).is_ok()
-            || commands::rib::parse_labeled_family(Some(family)).is_ok()
-    })
+    reject_case_variant(value, |family| output::canonical_family(family).is_some())
 }
 
 fn ignore_attribute_value(value: &str) -> Result<String, String> {
@@ -442,11 +438,20 @@ enum Command {
 
         /// Append summary columns to the list: Source (static or dynamic),
         /// MsgRcvd, MsgSent, Flaps, RRC (route-reflector client), Slow (`!`
-        /// marks a slow peer), and State/PfxRcd (prefix count when
-        /// Established). Display-only; JSON
+        /// marks a slow peer), and PfxRcd (received prefix count, or `-` when
+        /// not Established). Display-only; JSON
         /// is unaffected by --wide and may omit optional false healthy-state fields
         #[arg(long, conflicts_with = "address")]
         wide: bool,
+
+        /// Show only neighbors in this session state: established,
+        /// not-established, idle, connect, active, open-sent, or open-confirm
+        #[arg(long, value_enum, conflicts_with = "address")]
+        state: Option<commands::neighbor::NeighborStateFilter>,
+
+        /// Show only neighbors in this peer group
+        #[arg(long = "peer-group", value_name = "NAME", conflicts_with = "address")]
+        peer_group: Option<String>,
 
         /// Compare this peer's live update-group membership with another
         /// configured peer without exposing internal group identifiers
@@ -685,6 +690,8 @@ enum Command {
     ///
     /// Stops the daemon and drops every BGP session. When stdin and stdout
     /// are both terminals, asks for confirmation first; `--yes` skips it.
+    /// This command does not use a prepared restart (`rbgp prepare-restart`):
+    /// it ends every session with a Cease.
     Shutdown {
         /// Shutdown reason
         #[arg(long)]
@@ -1279,6 +1286,9 @@ enum PolicyAction {
         /// Return usable fleet import rows when selected sessions exit
         #[arg(long, conflicts_with = "neighbor")]
         allow_partial: bool,
+        /// Also show chains and term rows with no evaluations or hits
+        #[arg(long)]
+        all: bool,
     },
     /// Explain the policy decision for a prefix on a neighbor
     ///
@@ -1541,6 +1551,13 @@ enum FibTableAction {
 )]
 enum NeighborAction {
     /// Add a new neighbor
+    ///
+    /// The neighbor address comes before the subcommand:
+    /// `rbgp neighbor ADDRESS add --remote-asn ASN`.
+    ///
+    /// Persists by writing the config file canonically: comments and layout
+    /// are lost and its mode becomes 0600.
+    #[command(override_usage = "rbgp neighbor <ADDRESS> add [OPTIONS] --remote-asn <ASN>")]
     Add {
         /// Remote AS of the peer: a number, `external` (any AS but the local
         /// one) or `internal` (the local AS, shown by `rbgp global`)
@@ -1636,43 +1653,71 @@ enum NeighborAction {
         no_add_path: bool,
     },
     /// Delete this neighbor
+    ///
+    /// The neighbor address comes before the subcommand:
+    /// `rbgp neighbor ADDRESS delete`.
+    ///
+    /// Persists by writing the config file canonically: comments and layout
+    /// are lost and its mode becomes 0600.
+    #[command(override_usage = "rbgp neighbor <ADDRESS> delete")]
     Delete,
     /// Enable this neighbor
+    #[command(override_usage = "rbgp neighbor <ADDRESS> enable")]
     Enable,
     /// Disable this neighbor
+    #[command(override_usage = "rbgp neighbor <ADDRESS> disable [OPTIONS]")]
     Disable {
         /// Disable reason
         #[arg(long)]
         reason: Option<String>,
     },
     /// Reset this neighbor's session (static peers retry; dynamic peers reconnect inbound)
+    #[command(override_usage = "rbgp neighbor <ADDRESS> reset [OPTIONS]")]
     Reset {
         /// Shutdown communication sent with the reset (RFC 9003)
         #[arg(long)]
         reason: Option<String>,
     },
     /// Re-apply import policy by requesting an inbound route refresh
+    #[command(override_usage = "rbgp neighbor <ADDRESS> refresh-in [OPTIONS]")]
     RefreshIn {
         /// Address family to refresh
         #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
     },
     /// Re-send this peer's current exportable outbound routes
+    #[command(override_usage = "rbgp neighbor <ADDRESS> refresh-out")]
     RefreshOut,
     /// Replay this peer's negotiated IPv4/IPv6 unicast routes with terminal UPDATE EoRs
     ///
     /// Reports scheduling only. Terminal BMP EoRs mark replay completion.
+    #[command(override_usage = "rbgp neighbor <ADDRESS> replay-out")]
     ReplayOut,
     /// Compare inbound prefix limits with current counts and suggest values
     ///
     /// Lists every neighbor, or only the selected one. Each limit is compared
     /// with the count it is enforced against, before or after import policy.
     /// Read-only: nothing changes a limit or the configuration.
+    #[command(override_usage = "rbgp neighbor [ADDRESS] prefix-limits [OPTIONS]")]
     PrefixLimits {
         /// Print the suggestions as arouteserver clients.yml entries
         #[arg(long)]
         clients_yml: bool,
     },
+}
+
+fn neighbor_action_name(action: &NeighborAction) -> &'static str {
+    match action {
+        NeighborAction::Add { .. } => "add",
+        NeighborAction::Delete => "delete",
+        NeighborAction::Enable => "enable",
+        NeighborAction::Disable { .. } => "disable",
+        NeighborAction::Reset { .. } => "reset",
+        NeighborAction::RefreshIn { .. } => "refresh-in",
+        NeighborAction::RefreshOut => "refresh-out",
+        NeighborAction::ReplayOut => "replay-out",
+        NeighborAction::PrefixLimits { .. } => "prefix-limits",
+    }
 }
 
 #[derive(Subcommand)]
@@ -2969,13 +3014,11 @@ enum EsAction {
     },
 }
 
-fn resolve_family(family: &Option<String>) -> Result<Option<i32>, CliError> {
-    match family {
-        Some(f) => parse_family(f)
-            .map(Some)
-            .ok_or_else(|| CliError::Argument(format!("unknown address family: {f}"))),
-        None => Ok(None),
-    }
+fn resolve_family(family: &Option<String>, accepted: &[&str]) -> Result<Option<i32>, CliError> {
+    family
+        .as_deref()
+        .map(|f| output::parse_family_in(f, accepted))
+        .transpose()
 }
 
 struct RibStatusFilterArgs<'a> {
@@ -3119,18 +3162,19 @@ fn validate_explain_family(family: Option<&str>, prefix: Option<&str>) -> Result
     let Some(family) = family else {
         return Ok(());
     };
-    let ipv4 = match parse_family(family) {
-        Some(value) if value == proto::AddressFamily::Ipv4Unicast as i32 => true,
-        Some(value) if value == proto::AddressFamily::Ipv6Unicast as i32 => false,
+    let ipv4 = match output::canonical_family(family) {
+        Some("ipv4_unicast") => true,
+        Some("ipv6_unicast") => false,
         Some(_) => {
             return Err(CliError::Argument(format!(
                 "--explain does not support address family: {family}"
             )));
         }
         None => {
-            return Err(CliError::Argument(format!(
-                "unknown address family: {family}"
-            )));
+            return Err(output::unknown_family_error(
+                family,
+                output::UNICAST_FAMILIES,
+            ));
         }
     };
     let (address, _) = output::parse_prefix_addr(prefix).map_err(CliError::Argument)?;
@@ -3914,13 +3958,55 @@ fn with_command_tip(mut error: clap::Error) -> clap::Error {
     let Some(ContextValue::String(argument)) = error.get(ContextKind::InvalidArg) else {
         return error;
     };
-    let neighbor_action = matches!(
-        error.get(ContextKind::Usage),
-        Some(ContextValue::StyledStr(usage)) if usage.to_string().contains("rbgp neighbor [")
-    );
+    let usage = match error.get(ContextKind::Usage) {
+        Some(ContextValue::StyledStr(usage)) => usage.to_string(),
+        _ => String::new(),
+    };
+    let neighbor_usage = usage.contains("rbgp neighbor");
+    let neighbor_action = usage
+        .split_whitespace()
+        .skip_while(|word| *word != "neighbor")
+        .skip(1)
+        .find(|word| {
+            !word.starts_with('[')
+                && !word.starts_with('<')
+                && !word.starts_with('-')
+                && !word.starts_with('(')
+        });
+    let neighbor_list = neighbor_action.is_none() && usage.contains("rbgp neighbor [");
+    // A scope such as `%eth0` is part of an address here.
+    let is_address = argument
+        .split('%')
+        .next()
+        .is_some_and(|address| address.parse::<std::net::IpAddr>().is_ok());
+    let flag = argument
+        .split_once('=')
+        .map_or(argument.as_str(), |(flag, _)| flag);
+    if flag == "--address" && neighbor_usage {
+        error.remove(ContextKind::SuggestedArg);
+        let tip = match neighbor_action {
+            Some(action) => format!(
+                "`--address` was removed; put the neighbor address before the subcommand, \
+                 as in `rbgp neighbor ADDRESS {action}`"
+            ),
+            None => "`--address` was removed; pass the neighbor address positionally: \
+                     `rbgp neighbor ADDRESS`"
+                .to_string(),
+        };
+        error.insert(
+            ContextKind::Suggested,
+            ContextValue::StyledStrs(vec![tip.into()]),
+        );
+        return error;
+    }
     let change = commands::neighbor::CHANGE_EXISTING;
     let tip = match argument.as_str() {
-        _ if !neighbor_action => None,
+        _ if neighbor_action.is_some() && is_address => Some(format!(
+            "the neighbor address comes before the subcommand, as in \
+             `rbgp neighbor {argument} {}`",
+            neighbor_action.unwrap_or_default()
+        )),
+        _ if !neighbor_list => None,
         "set" | "change" | "edit" | "modify" | "update" => Some(change.to_string()),
         // `rbgp neighbor set 192.0.2.1`: the command was read as the address.
         address if address.parse::<std::net::IpAddr>().is_ok() => Some(format!(
@@ -3935,9 +4021,6 @@ fn with_command_tip(mut error: clap::Error) -> clap::Error {
         );
         return error;
     }
-    let flag = argument
-        .split_once('=')
-        .map_or(argument.as_str(), |(flag, _)| flag);
     let Some((removed, replacement)) = REMOVED_SPELLINGS
         .iter()
         .find(|(removed, _)| *removed == flag)
@@ -4017,7 +4100,10 @@ fn parse_cli(binary_name: &'static str) -> Cli {
                 let neighbor = command.find_subcommand_mut("neighbor");
                 return Err(neighbor.expect("parsed as `neighbor`").error(
                     clap::error::ErrorKind::MissingRequiredArgument,
-                    "this action needs an address, as in `rbgp neighbor 192.0.2.1 ACTION`",
+                    format!(
+                        "this action needs an address, as in `rbgp neighbor 192.0.2.1 {}`",
+                        neighbor_action_name(action)
+                    ),
                 ));
             }
             Ok(cli)
@@ -4664,79 +4750,105 @@ fn validate_local_command(command: &Command) -> Result<(), CliError> {
         } if view_family.is_some() => {
             reject_duplicate_route_view_option("--family", parent_family, view_family)
         }
-        // Every `--family` the connected handlers resolve through
-        // `parse_family`, in resolution order, so a typo fails before the
-        // transport is dialed. Views that forward the family string to the
-        // daemon (bgpls, vpn, labeled) are deliberately not listed.
-        Command::Watch {
-            family: Some(family),
-            ..
+        _ => validate_family_arguments(command),
+    }
+}
+
+/// Validate every `--family` value before the transport is dialed, with the
+/// command's accepted families listed in the error.
+fn validate_family_arguments(command: &Command) -> Result<(), CliError> {
+    use output::{
+        BGPLS_FAMILIES, FLOWSPEC_FAMILIES, LABELED_FAMILIES, UNICAST_FAMILIES, VPN_FAMILIES,
+    };
+    fn check(family: Option<&String>, accepted: &[&str]) -> Result<(), CliError> {
+        match family {
+            Some(family) => output::parse_family_in(family, accepted).map(|_| ()),
+            None => Ok(()),
         }
-        | Command::Events {
-            action: None,
-            family: Some(family),
-            ..
+    }
+    match command {
+        Command::Watch { family, .. } => check(family.as_ref(), UNICAST_FAMILIES),
+        Command::Events { action, family, .. } => match action {
+            None => check(family.as_ref(), UNICAST_FAMILIES),
+            Some(EventsAction::Watch { family, .. }) => check(family.as_ref(), UNICAST_FAMILIES),
+            Some(_) => Ok(()),
+        },
+        Command::Flowspec { action, family } => {
+            check(family.as_ref(), FLOWSPEC_FAMILIES)?;
+            match action {
+                Some(
+                    FlowspecAction::Received { family, .. }
+                    | FlowspecAction::Advertised { family, .. },
+                ) => check(family.as_ref(), FLOWSPEC_FAMILIES),
+                Some(
+                    FlowspecAction::Add { family, .. } | FlowspecAction::Delete { family, .. },
+                ) => check(Some(family), FLOWSPEC_FAMILIES),
+                None => Ok(()),
+            }
         }
-        | Command::Events {
-            action:
-                Some(EventsAction::Watch {
-                    family: Some(family),
+        Command::Rib { action, family, .. } => match action {
+            Some(RibAction::Vpn {
+                family: view_family,
+                ..
+            }) => {
+                check(family.as_ref(), VPN_FAMILIES)?;
+                check(view_family.as_ref(), VPN_FAMILIES)
+            }
+            Some(RibAction::Labeled {
+                family: view_family,
+                ..
+            }) => {
+                check(family.as_ref(), LABELED_FAMILIES)?;
+                check(view_family.as_ref(), LABELED_FAMILIES)
+            }
+            Some(RibAction::BgpLs {
+                family: view_family,
+                ..
+            }) => {
+                check(family.as_ref(), BGPLS_FAMILIES)?;
+                check(view_family.as_ref(), BGPLS_FAMILIES)
+            }
+            Some(
+                RibAction::Received {
+                    family: view_family,
                     ..
-                }),
+                }
+                | RibAction::Advertised {
+                    family: view_family,
+                    ..
+                },
+            ) => {
+                check(family.as_ref(), UNICAST_FAMILIES)?;
+                check(view_family.as_ref(), UNICAST_FAMILIES)
+            }
+            None => check(family.as_ref(), UNICAST_FAMILIES),
+            // The handlers refuse list filters for the other actions.
+            Some(_) => check(family.as_ref(), &[]),
+        },
+        Command::Policy {
+            action: PolicyAction::Test { family, .. } | PolicyAction::Compare { family, .. },
+        } => check(family.as_ref(), UNICAST_FAMILIES),
+        Command::Neighbor {
+            action: Some(NeighborAction::RefreshIn { family }),
             ..
+        } => check(family.as_ref(), &[]),
+        Command::Diff {
+            action: DiffAction::Advertised { family, .. },
+            ..
+        } => {
+            for family in family {
+                check(Some(family), UNICAST_FAMILIES)?;
+            }
+            Ok(())
         }
-        | Command::Flowspec {
-            family: Some(family),
-            ..
+        Command::FibTable {
+            action: FibTableAction::Set { families, .. },
+        } => {
+            for family in families {
+                check(Some(family), UNICAST_FAMILIES)?;
+            }
+            Ok(())
         }
-        | Command::Rib {
-            action:
-                None
-                | Some(
-                    RibAction::Received { family: None, .. }
-                    | RibAction::Advertised { family: None, .. },
-                ),
-            family: Some(family),
-            ..
-        }
-        | Command::Rib {
-            action:
-                Some(
-                    RibAction::Received {
-                        family: Some(family),
-                        ..
-                    }
-                    | RibAction::Advertised {
-                        family: Some(family),
-                        ..
-                    },
-                ),
-            ..
-        } if parse_family(family).is_none() => Err(CliError::Argument(format!(
-            "unknown address family: {family}"
-        ))),
-        Command::Flowspec {
-            action:
-                Some(
-                    FlowspecAction::Received {
-                        family: Some(family),
-                        ..
-                    }
-                    | FlowspecAction::Advertised {
-                        family: Some(family),
-                        ..
-                    },
-                ),
-            ..
-        } if parse_family(family).is_none() => Err(CliError::Argument(format!(
-            "unknown address family: {family}"
-        ))),
-        Command::Flowspec {
-            action: Some(FlowspecAction::Add { family, .. } | FlowspecAction::Delete { family, .. }),
-            ..
-        } if parse_family(family).is_none() => Err(CliError::Argument(format!(
-            "unknown address family: {family}"
-        ))),
         _ => Ok(()),
     }
 }
@@ -5181,32 +5293,27 @@ async fn run_control(
     }
 }
 
+/// The connection options that a command printed for the operator repeats.
+fn printed_connection_options(cli: &Cli) -> String {
+    // An explicit default can stand against `RUSTBGPD_ADDR`.
+    let addr = (cli.addr != DEFAULT_ADDR || std::env::var_os("RUSTBGPD_ADDR").is_some())
+        .then_some(cli.addr.as_str());
+    commands::config::connection_options(addr, cli.token_file.as_deref(), &cli.tls)
+}
+
 async fn run_config(
     cli: Cli,
     connection: connection::Connection,
     first_rewrite: Option<commands::config::FirstRewrite>,
 ) -> Result<(), CliError> {
     let json = cli.json;
-    let connection_options = || {
-        if json {
-            return String::new();
-        }
-        // An explicit default can stand against `RUSTBGPD_ADDR`.
-        let addr = (cli.addr != DEFAULT_ADDR || std::env::var_os("RUSTBGPD_ADDR").is_some())
-            .then_some(cli.addr.as_str());
-        commands::config::connection_options(addr, cli.token_file.as_deref(), &cli.tls)
-    };
+    let connection_options = printed_connection_options(&cli);
     match cli.command {
         Command::Config { action } => match action {
             ConfigAction::Diff { candidate, history } => {
                 let code = if let Some(index) = history {
-                    commands::config::preview_rollback(
-                        connection,
-                        index,
-                        json,
-                        &connection_options(),
-                    )
-                    .await?
+                    commands::config::preview_rollback(connection, index, json, &connection_options)
+                        .await?
                 } else {
                     let candidate = candidate.ok_or_else(|| {
                         CliError::Argument("config diff requires a candidate or --history".into())
@@ -5222,7 +5329,7 @@ async fn run_config(
             } => {
                 let result = commands::config::plan(
                     connection,
-                    &connection_options(),
+                    &connection_options,
                     &candidate,
                     expected_runtime_snapshot_token.as_deref(),
                     json,
@@ -5241,7 +5348,7 @@ async fn run_config(
             } => {
                 let result = commands::config::apply(
                     connection,
-                    &connection_options(),
+                    &connection_options,
                     commands::config::ApplyOptions {
                         from_file: &candidate,
                         expected_runtime_snapshot_token: &expected_runtime_snapshot_token,
@@ -5266,11 +5373,11 @@ async fn run_config(
                 commands::config::abort(connection, &confirm_id, json).await
             }
             ConfigAction::Status => {
-                commands::config::status(connection, json, &connection_options()).await
+                commands::config::status(connection, json, &connection_options).await
             }
             ConfigAction::LastReload => commands::config::last_reload(connection, json).await,
             ConfigAction::History => {
-                commands::config::history(connection, json, &connection_options()).await
+                commands::config::history(connection, json, &connection_options).await
             }
             ConfigAction::Rollback {
                 index,
@@ -5282,7 +5389,7 @@ async fn run_config(
             } => {
                 let result = commands::config::rollback(
                     connection,
-                    &connection_options(),
+                    &connection_options,
                     commands::config::RollbackOptions {
                         index,
                         expected_runtime_snapshot_token: expected_runtime_snapshot_token.as_deref(),
@@ -5310,14 +5417,19 @@ async fn run_config(
 
 async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<(), CliError> {
     let json = cli.json;
+    let connection_options = printed_connection_options(&cli);
     match cli.command {
         Command::Neighbor {
             address,
             action,
             wide,
             compare,
+            state,
+            peer_group,
         } => match (address, action) {
-            (None, None) => commands::neighbor::list(connection, json, wide).await,
+            (None, None) => {
+                commands::neighbor::list(connection, json, wide, state, peer_group.as_deref()).await
+            }
             (Some(addr), None) => {
                 commands::neighbor::show(connection, &addr, compare.as_deref(), json).await
             }
@@ -5399,6 +5511,7 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
                         add_path,
                     },
                     json,
+                    &connection_options,
                 )
                 .await
             }
@@ -5409,7 +5522,8 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
                 commands::neighbor::enable(connection, &addr, json).await
             }
             (Some(addr), Some(NeighborAction::Disable { reason })) => {
-                commands::neighbor::disable(connection, &addr, reason, json).await
+                commands::neighbor::disable(connection, &addr, reason, json, &connection_options)
+                    .await
             }
             (Some(addr), Some(NeighborAction::Reset { reason })) => {
                 commands::neighbor::reset(connection, &addr, reason, json).await
@@ -5762,7 +5876,7 @@ async fn run_rib(
                 _ => {}
             }
 
-            let family_val = resolve_family(&family)?;
+            let family_val = resolve_family(&family, &[])?;
             let parsed_filter_communities: Vec<u32> = community
                 .iter()
                 .map(|s| parse_community_str(s))
@@ -5869,7 +5983,7 @@ async fn run_rib(
                             "--count cannot be combined with --limit".into(),
                         ));
                     }
-                    let f = resolve_family(&fam.or(family))?;
+                    let f = resolve_family(&fam.or(family), &[])?;
                     if pre_policy {
                         return commands::rib::pre_policy(
                             connection,
@@ -5919,7 +6033,7 @@ async fn run_rib(
                             "--explain is only valid for the default best-routes view (rib --prefix X --explain)".into(),
                         ));
                     }
-                    let f = resolve_family(&fam.or(family))?;
+                    let f = resolve_family(&fam.or(family), &[])?;
                     if explain_advertised {
                         if filters.limit.is_some() {
                             return Err(CliError::Argument(
@@ -6079,7 +6193,7 @@ async fn run_events(cli: Cli, connection: connection::Connection) -> Result<(), 
                 event_types,
                 backfill,
             }) => {
-                let family_val = resolve_family(&watch_family)?;
+                let family_val = resolve_family(&watch_family, &[])?;
                 commands::watch::events_watch(
                     connection,
                     commands::watch::EventsWatchOptions {
@@ -6147,7 +6261,7 @@ async fn run_events(cli: Cli, connection: connection::Connection) -> Result<(), 
                 .await
             }
             None => {
-                let family_val = resolve_family(&family)?;
+                let family_val = resolve_family(&family, &[])?;
                 let limit = events_limit(limit, all);
                 commands::watch::history(connection, address, family_val, prefix, limit, json).await
             }
@@ -6338,14 +6452,14 @@ async fn run_flowspec(
     let json = cli.json;
     match cli.command {
         Command::Flowspec { action, family } => {
-            let family_val = resolve_family(&family)?;
+            let family_val = resolve_family(&family, &[])?;
             match action {
                 None => {
                     commands::flowspec::list(connection, family_val, None, None, json, !flowspec_v2)
                         .await
                 }
                 Some(FlowspecAction::Received { peer, family }) => {
-                    let family = resolve_family(&family)?.or(family_val);
+                    let family = resolve_family(&family, &[])?.or(family_val);
                     commands::flowspec::list(
                         connection,
                         family,
@@ -6357,7 +6471,7 @@ async fn run_flowspec(
                     .await
                 }
                 Some(FlowspecAction::Advertised { peer, family }) => {
-                    let family = resolve_family(&family)?.or(family_val);
+                    let family = resolve_family(&family, &[])?.or(family_val);
                     commands::flowspec::list(
                         connection,
                         family,
@@ -6375,9 +6489,7 @@ async fn run_flowspec(
                     components,
                     action: actions,
                 }) => {
-                    let f = parse_family(&fam).ok_or_else(|| {
-                        CliError::Argument(format!("unknown address family: {fam}"))
-                    })?;
+                    let f = output::parse_family_in(&fam, &[])?;
                     commands::flowspec::add(
                         connection,
                         f,
@@ -6397,9 +6509,7 @@ async fn run_flowspec(
                     owner,
                     override_owner,
                 }) => {
-                    let f = parse_family(&fam).ok_or_else(|| {
-                        CliError::Argument(format!("unknown address family: {fam}"))
-                    })?;
+                    let f = output::parse_family_in(&fam, &[])?;
                     commands::flowspec::delete(
                         connection,
                         f,
@@ -6499,12 +6609,14 @@ async fn run_policy(cli: Cli, connection: connection::Connection) -> Result<(), 
                 neighbor,
                 direction,
                 allow_partial,
+                all,
             } => {
                 commands::policy::stats(
                     connection,
                     neighbor.as_deref(),
                     &direction,
                     allow_partial,
+                    all,
                     json,
                 )
                 .await
@@ -7055,7 +7167,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             commands::watch::events_watch_filter(
                 categories,
                 event_types,
-                resolve_family(family)?,
+                resolve_family(family, &[])?,
                 prefix.clone(),
                 *backfill,
             )?;
@@ -7083,6 +7195,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         .then(|| commands::config::FirstRewrite::before(&connection))
         .flatten();
 
+    let connection_options = printed_connection_options(&cli);
     let result = match cli.command {
         Command::Global => commands::global::run(connection, json).await,
 
@@ -7127,7 +7240,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         },
         Command::Orr => commands::orr::status(connection, json).await,
         Command::Watch { address, family } => {
-            let family_val = resolve_family(&family)?;
+            let family_val = resolve_family(&family, &[])?;
             commands::watch::run(connection, address, family_val, json).await
         }
 
@@ -7153,7 +7266,16 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         }
         Command::Gshut {
             neighbor, clear, ..
-        } => commands::neighbor::set_graceful_shutdown(connection, neighbor, !clear, json).await,
+        } => {
+            commands::neighbor::set_graceful_shutdown(
+                connection,
+                neighbor,
+                !clear,
+                json,
+                &connection_options,
+            )
+            .await
+        }
         Command::Top { interval } => tui::run(connection, interval, cli.no_color).await,
         Command::Policy { .. } => Box::pin(run_policy(cli, connection)).await,
         Command::NeighborSet { .. } => Box::pin(run_neighbor_set(cli, connection)).await,
@@ -7496,7 +7618,7 @@ mod tests {
             ("docs/cookbook/route-server.md", 4),
             ("docs/how-to/explain.md", 7),
             ("docs/how-to/migrate-gobgp-grpc-clients.md", 9),
-            ("docs/reference/operations.md", 4),
+            ("docs/reference/operations.md", 5),
         ];
 
         let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -8141,6 +8263,21 @@ mod tests {
         ] {
             assert!(text.contains(warning), "{help}");
         }
+    }
+
+    #[test]
+    fn shutdown_help_says_it_does_not_use_prepare_restart() {
+        let help = cli_command(BINARY_NAME)
+            .find_subcommand_mut("shutdown")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains("does not use a prepared restart (`rbgp prepare-restart`)"),
+            "{help}"
+        );
+        assert!(text.contains("ends every session with a Cease"), "{help}");
     }
 
     #[test]
@@ -9227,6 +9364,8 @@ printf '%s\n' "${COMPREPLY[@]}"
                 action: None,
                 wide: false,
                 compare: None,
+                state: None,
+                peer_group: None,
             }
         ));
     }
@@ -9342,6 +9481,8 @@ printf '%s\n' "${COMPREPLY[@]}"
                 action: None,
                 wide: false,
                 compare: None,
+                state: None,
+                peer_group: None,
             }
         ));
     }
@@ -9356,6 +9497,8 @@ printf '%s\n' "${COMPREPLY[@]}"
                 action: None,
                 wide: true,
                 compare: None,
+                state: None,
+                peer_group: None,
             }
         ));
         // Display-only list flag: rejected on the per-neighbor detail view.
@@ -9417,6 +9560,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             action,
             wide,
             compare,
+            ..
         } = cli.command
         {
             assert_eq!(address.unwrap(), "10.0.0.1");
@@ -12878,15 +13022,11 @@ printf '%s\n' "${COMPREPLY[@]}"
                 "rib advertised 192.0.2.1 --family bgpls --prefix 203.0.113.0/24 --explain",
                 "--explain does not support address family: bgpls",
             ),
-            ("watch --family bogus", "unknown address family: bogus"),
-            (
-                "flowspec add --family bogus",
-                "unknown address family: bogus",
-            ),
-            (
-                "flowspec delete --family bogus",
-                "unknown address family: bogus",
-            ),
+            ("watch --family bogus", "<unicast>"),
+            ("flowspec add --family bogus", "<flowspec>"),
+            ("flowspec delete --family bogus", "<flowspec>"),
+            ("flowspec --family evpn", "<flowspec>"),
+            ("rib --family evpn", "<unicast>"),
             (
                 "rib --family ipv4_unicast add 203.0.113.0/24 --next-hop 192.0.2.1",
                 "rib add does not support route filters; use `rbgp rib add`",
@@ -12911,20 +13051,24 @@ printf '%s\n' "${COMPREPLY[@]}"
                 "evpn --neighbor 192.0.2.1 runtime",
                 "EVPN list filters do not apply to `evpn runtime`; put its own options after the subcommand",
             ),
-            (
-                "rib --family bogus advertised 192.0.2.1",
-                "unknown address family: bogus",
-            ),
-            (
-                "rib received 192.0.2.1 --family bogus",
-                "unknown address family: bogus",
-            ),
-            ("events --family bogus", "unknown address family: bogus"),
-            (
-                "events watch --family bogus",
-                "unknown address family: bogus",
-            ),
+            ("rib --family bogus advertised 192.0.2.1", "<unicast>"),
+            ("rib received 192.0.2.1 --family bogus", "<unicast>"),
+            ("events --family bogus", "<unicast>"),
+            ("events watch --family bogus", "<unicast>"),
         ] {
+            let accepted = match expected {
+                "<unicast>" => Some(output::UNICAST_FAMILIES),
+                "<flowspec>" => Some(output::FLOWSPEC_FAMILIES),
+                _ => None,
+            };
+            let family = args
+                .split("--family ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next());
+            let listed = accepted.map(|accepted| {
+                output::unknown_family_error(family.unwrap(), accepted).to_string()
+            });
+            let expected = listed.as_deref().unwrap_or(expected);
             let command = format!("rbgp --addr http://127.0.0.1:1 {args}");
             let cli = Cli::try_parse_from(command.split_whitespace()).unwrap();
             assert_eq!(
@@ -14119,10 +14263,13 @@ printf '%s\n' "${COMPREPLY[@]}"
             "peer views use a positional neighbor, not --neighbor"
         );
         assert_eq!(
-            resolve_family(&Some("bogus".to_string()))
+            resolve_family(&Some("bogus".to_string()), &[])
                 .unwrap_err()
                 .to_string(),
-            "unknown address family: bogus"
+            format!(
+                "unknown address family: bogus; expected one of: {}",
+                output::accepted_family_names(&[])
+            )
         );
         assert!(
             merge_scoped_option("--prefix", Some("a"), Some("b"))
@@ -14136,7 +14283,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             validate_explain_family(Some("bogus"), Some("203.0.113.0/24"))
                 .unwrap_err()
                 .to_string(),
-            "unknown address family: bogus"
+            "unknown address family: bogus; expected one of: ipv4_unicast (ipv4), ipv6_unicast (ipv6)"
         );
 
         for (args, expected) in [
@@ -14225,8 +14372,34 @@ printf '%s\n' "${COMPREPLY[@]}"
                 validate_local_command(&cli.command)
                     .unwrap_err()
                     .to_string(),
-                "unknown address family: bogus",
+                format!(
+                    "unknown address family: bogus; expected one of: {}",
+                    output::accepted_family_names(output::FLOWSPEC_FAMILIES)
+                ),
                 "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn neighbor_add_and_delete_help_explain_position_and_canonical_rewrite() {
+        use clap::CommandFactory as _;
+        let mut command = Cli::command();
+        let neighbor = command.find_subcommand_mut("neighbor").unwrap();
+        for (action, syntax) in [
+            ("add", "rbgp neighbor ADDRESS add --remote-asn ASN"),
+            ("delete", "rbgp neighbor ADDRESS delete"),
+        ] {
+            let mut sub = neighbor.find_subcommand_mut(action).unwrap().clone();
+            let help = sub.render_long_help().to_string();
+            assert!(help.contains(syntax), "{action} help was: {help}");
+            assert!(
+                help.contains("Persists by writing the config file canonically"),
+                "{action} help was: {help}"
+            );
+            assert!(
+                help.contains("comes before the subcommand"),
+                "{action} help was: {help}"
             );
         }
     }

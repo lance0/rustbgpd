@@ -636,20 +636,9 @@ fn include_fib_page_meta(filters: &FibRouteFilterOpts) -> bool {
 }
 
 fn parse_bgpls_family(family: Option<&str>) -> Result<i32, CliError> {
-    let Some(family) = family else {
-        return Ok(AddressFamily::Unspecified as i32);
-    };
-    match output::parse_family(family) {
-        Some(value)
-            if value == AddressFamily::BgpLs as i32 || value == AddressFamily::BgpLsVpn as i32 =>
-        {
-            Ok(value)
-        }
-        Some(_) | None => Err(CliError::Argument(format!(
-            "unsupported BGP-LS family {family:?}; expected linkstate \
-             (aliases: bgpls, bgp_ls) or linkstate_vpn \
-             (aliases: bgpls_vpn, bgp_ls_vpn)"
-        ))),
+    match family {
+        None => Ok(AddressFamily::Unspecified as i32),
+        Some(family) => output::parse_family_in(family, output::BGPLS_FAMILIES),
     }
 }
 
@@ -671,12 +660,7 @@ fn make_bgpls_request(
 pub(crate) fn parse_vpn_family(family: Option<&str>) -> Result<String, CliError> {
     match family {
         None => Ok(String::new()),
-        Some("l3vpn_ipv4_unicast" | "vpnv4" | "vpn_ipv4") => Ok("l3vpn_ipv4_unicast".to_string()),
-        Some("l3vpn_ipv6_unicast" | "vpnv6" | "vpn_ipv6") => Ok("l3vpn_ipv6_unicast".to_string()),
-        Some(other) => Err(CliError::Argument(format!(
-            "unsupported VPN family {other:?}; expected l3vpn_ipv4_unicast \
-             (alias: vpnv4) or l3vpn_ipv6_unicast (alias: vpnv6)"
-        ))),
+        Some(family) => Ok(output::family_filter(family, output::VPN_FAMILIES)?.to_string()),
     }
 }
 
@@ -704,16 +688,7 @@ fn make_vpn_request(
 pub(crate) fn parse_labeled_family(family: Option<&str>) -> Result<String, CliError> {
     match family {
         None => Ok(String::new()),
-        Some("ipv4_labeled_unicast" | "labeled-v4" | "labeled-ipv4") => {
-            Ok("ipv4_labeled_unicast".to_string())
-        }
-        Some("ipv6_labeled_unicast" | "labeled-v6" | "labeled-ipv6") => {
-            Ok("ipv6_labeled_unicast".to_string())
-        }
-        Some(other) => Err(CliError::Argument(format!(
-            "unsupported labeled family {other:?}; expected ipv4_labeled_unicast \
-             (alias: labeled-v4) or ipv6_labeled_unicast (alias: labeled-v6)"
-        ))),
+        Some(family) => Ok(output::family_filter(family, output::LABELED_FAMILIES)?.to_string()),
     }
 }
 
@@ -3047,6 +3022,34 @@ pub async fn count_received(
 /// reject reasons — `rbgp rib received <peer> --rejected`. Served by
 /// `PolicyService.ListRejectedRoutes` (the retention store lives on the
 /// peer's session, not in the RIB).
+/// Peer state for the human empty-rejected message; an unavailable state is
+/// omitted rather than failing the listing.
+async fn rejected_peer_state(connection: &Connection, address: &str) -> Option<String> {
+    let (address_only, interface) = crate::commands::neighbor::split_scoped_address(address);
+    let mut client = connection.neighbor_listing_client();
+    let state = read_rpc(
+        "GetNeighborState",
+        client.get_neighbor_state(GetNeighborStateRequest {
+            address: address_only,
+            interface,
+            ..Default::default()
+        }),
+    )
+    .await
+    .ok()?
+    .into_inner();
+    Some(output::neighbor_state_label(&state))
+}
+
+fn rejected_empty_message(peer_address: &str, peer_state: Option<&str>) -> String {
+    match peer_state {
+        Some(state) => {
+            format!("No rejected routes retained for {peer_address} (peer state: {state})")
+        }
+        None => format!("No rejected routes retained for {peer_address}"),
+    }
+}
+
 pub async fn rejected(connection: Connection, address: &str, json: bool) -> Result<(), CliError> {
     let mut client = connection.policy_listing_client();
     let mut combined: Option<ListRejectedRoutesResponse> = None;
@@ -3077,7 +3080,12 @@ pub async fn rejected(connection: Connection, address: &str, json: bool) -> Resu
     let mut resp = combined.unwrap_or_default();
     resp.next_page_token.clear();
     scope_address(&mut resp.peer_address, &resp.peer_interface);
-    print_rejected_routes(&resp, json)
+    let peer_state = if !json && resp.retention_enabled && resp.routes.is_empty() {
+        rejected_peer_state(&connection, address).await
+    } else {
+        None
+    };
+    print_rejected_routes(&resp, json, peer_state.as_deref())
 }
 
 #[derive(Serialize)]
@@ -3130,16 +3138,23 @@ fn write_rejected_routes_table(
     writer: &mut dyn Write,
     resp: &ListRejectedRoutesResponse,
 ) -> std::io::Result<()> {
-    writeln!(
-        writer,
-        "{:<22} {:<8} {:<18} {:<28} {:<18} {:<10} {:<10} AS Path",
+    let detail_width = resp
+        .routes
+        .iter()
+        .map(|r| rejected_route_cell(&r.reason_detail).chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(28);
+    let header = format!(
+        "{:<22} {:<8} {:<18} {:<detail_width$} {:<18} {:<10} {:<10} AS Path",
         "Prefix", "PathId", "Reason", "Detail", "Next Hop", "RPKI", "ASPA"
-    )?;
-    writeln!(writer, "{}", "-".repeat(131))?;
+    );
+    writeln!(writer, "{header}")?;
+    writeln!(writer, "{}", "-".repeat(header.chars().count()))?;
     for r in &resp.routes {
         writeln!(
             writer,
-            "{:<22} {:<8} {:<18} {:<28} {:<18} {:<10} {:<10} {}",
+            "{:<22} {:<8} {:<18} {:<detail_width$} {:<18} {:<10} {:<10} {}",
             format!("{}/{}", r.prefix, r.prefix_length),
             r.path_id,
             r.reason,
@@ -3195,7 +3210,11 @@ fn rejected_routes_to_json(resp: &ListRejectedRoutesResponse) -> JsonRejectedRou
     }
 }
 
-fn print_rejected_routes(resp: &ListRejectedRoutesResponse, json: bool) -> Result<(), CliError> {
+fn print_rejected_routes(
+    resp: &ListRejectedRoutesResponse,
+    json: bool,
+    peer_state: Option<&str>,
+) -> Result<(), CliError> {
     if json {
         return output::print_json_pretty(&rejected_routes_to_json(resp));
     }
@@ -3207,7 +3226,7 @@ fn print_rejected_routes(resp: &ListRejectedRoutesResponse, json: bool) -> Resul
         return Ok(());
     }
     if resp.routes.is_empty() {
-        outln!("No rejected routes retained for {}", resp.peer_address)?;
+        outln!("{}", rejected_empty_message(&resp.peer_address, peer_state))?;
     } else {
         write_rejected_routes_table(&mut std::io::stdout().lock(), resp)?;
     }
@@ -4304,6 +4323,56 @@ mod tests {
         let unavailable = lines.next().unwrap();
         assert_eq!(unavailable[99..109].trim(), "-");
         assert_eq!(unavailable[110..120].trim(), "-");
+    }
+
+    #[test]
+    fn rejected_route_table_widens_detail_instead_of_shifting_later_columns() {
+        let response = ListRejectedRoutesResponse {
+            routes: vec![crate::proto::RejectedRoute {
+                prefix: "203.0.113.0".into(),
+                prefix_length: 24,
+                reason: "policy_reject".into(),
+                reason_detail: "reject-special-purpose:reject-non-global".into(),
+                next_hop: "172.31.50.13".into(),
+                rpki_validation: "not_found".into(),
+                aspa_validation: "valid".into(),
+                as_path: "64503".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut rendered = Vec::new();
+        write_rejected_routes_table(&mut rendered, &response).unwrap();
+        let rendered = String::from_utf8(rendered).unwrap();
+        let lines: Vec<&str> = rendered.lines().collect();
+        let header = lines[0];
+        let row = lines[2];
+        assert!(!header.contains("reject-special-purpose"));
+        let next_hop_column = header.find("Next Hop").unwrap();
+        assert_eq!(
+            row[next_hop_column..next_hop_column + "172.31.50.13".len()].trim(),
+            "172.31.50.13",
+            "{rendered}"
+        );
+        let rpki_column = header.find("RPKI").unwrap();
+        assert_eq!(
+            row[rpki_column..rpki_column + "not_found".len()].trim(),
+            "not_found",
+            "{rendered}"
+        );
+        assert_eq!(lines[1].chars().count(), header.chars().count());
+    }
+
+    #[test]
+    fn rejected_empty_message_shows_peer_state_only_when_known() {
+        assert_eq!(
+            rejected_empty_message("192.0.2.1", None),
+            "No rejected routes retained for 192.0.2.1"
+        );
+        assert_eq!(
+            rejected_empty_message("192.0.2.1", Some("Idle (Admin)")),
+            "No rejected routes retained for 192.0.2.1 (peer state: Idle (Admin))"
+        );
     }
 
     #[test]
