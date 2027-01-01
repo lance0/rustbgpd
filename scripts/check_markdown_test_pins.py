@@ -179,10 +179,10 @@ def select(root: Path, changed: list[str]) -> list[str]:
     """Return one `cargo test` argument line per package for the changed paths.
 
     A change with any other file selects nothing: the main CI lane runs then,
-    and these tests are part of it. GitHub reads only the first 300 files for
-    `paths-ignore`, so a larger change may skip that lane and selects as usual.
+    and these tests are part of it. GitHub reads only the first 300 files, in
+    path order, for `paths-ignore`, so only those decide if that lane runs.
     """
-    if len(changed) <= 300 and not all(path.endswith(".md") for path in changed):
+    if not all(path.endswith(".md") for path in sorted(changed)[:300]):
         return []
     data = load_list(root)
     pinned = data.get("pinned", {})
