@@ -191,6 +191,18 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incomplete documented limits"):
                 candidate.lab(self.root, "documented-limits", self.root, {})
 
+    def test_write_recovery_requires_each_declared_case_once(self):
+        cases = [f"case_{i}" for i in range(20)] + ["mixed_new_neighbor"]
+        inventory = "recovery cases: " + " ".join(cases) + "\n"
+        rows = [f"{name} points 1 trials 5 failures 0\n" for name in cases]
+        with mock.patch.object(candidate, "image"), mock.patch.object(candidate, "run") as run:
+            run.return_value = inventory + "".join(rows)
+            self.assertEqual(candidate.lab(self.root, "write-recovery", self.root, {}), "completed")
+            for receipt in (rows[:-1], rows[:-1] + [rows[0]], rows + [rows[0]]):
+                run.return_value = inventory + "".join(receipt)
+                with self.assertRaisesRegex(ValueError, "incomplete write recovery"):
+                    candidate.lab(self.root, "write-recovery", self.root, {})
+
     def test_flowspec_histories_without_capacity_probe_do_not_qualify(self):
         partial = "PREFLIGHT invalid=111 token=ok\nPASS histories=3 elapsed=30.0s\n"
         with mock.patch.object(candidate, "run", return_value=partial):

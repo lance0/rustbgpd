@@ -355,7 +355,7 @@ OBSERVER_QUIET_FLOOR = 4 * 41 + 2 + 4 * 4 + 4 * 5 + 27
 # invalid_cases() in tests/interop/flowspec-histories/run.py has 111 entries.
 FLOW_SPEC_INVALID_FLOOR = 111
 LABS = {
-    "write-recovery": (["bash", HERE / "write-recovery.sh"], r"^\w+ points [1-9]\d* trials [1-9]\d* failures 0$"),
+    "write-recovery": (["bash", HERE / "write-recovery.sh"], r"^(\w+) points [1-9]\d* trials [1-9]\d* failures 0$"),
     "rrtransport": (["cargo", "run", "--locked", "-p", "rrtransport", "--", "smoke"],
                     r"rrtransport smoke: sessions=2 groups=1 injected=100 "),
     "clear-f": ([*PY, COMPARE.with_name("check_clear_f.py")],
@@ -448,8 +448,10 @@ def lab(root, name, folder, images):
                  for case in re.findall(r"^def (case_\w+)\(", path.read_text(), re.M)}
         if set(re.findall(marker, text, re.M)) != cases:
             raise ValueError("incomplete documented limits")
-    if name == "write-recovery" and len(set(re.findall(marker, text, re.M))) != 20:
-        raise ValueError("incomplete write recovery scenarios")
+    if name == "write-recovery":
+        inventory = re.findall(r"^recovery cases: (.+)$", text, re.M)
+        if len(inventory) != 1 or sorted(inventory[0].split()) != sorted(re.findall(marker, text, re.M)):
+            raise ValueError("incomplete write recovery scenarios")
     if name == "library-crates" and len(re.findall(r"^Testing:", text, re.M)) != 8:
         raise ValueError("incomplete feature matrix")
     return "completed"

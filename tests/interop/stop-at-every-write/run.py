@@ -234,6 +234,7 @@ def main(out):
     from control import Lab
     import credentials, leases, stops, stores, transactions
     cases = {n: c for c in (transactions, stops, stores, leases, credentials) for n in c.CASES}
+    print('recovery cases:', *cases, flush=True)
     failures = 0
     for name in args.cases or cases:
         try:
