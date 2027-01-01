@@ -1339,6 +1339,27 @@ targets without changing the binding does not trigger this restriction.
 | `[evpn_core_isolation]` | coordinator-gated | ADR-0140 core-isolation hold. Commits with the EVPN runtime config (the row plan is a no-op for the EVPN model, like an `interface`-only edit, and the apply reports `COMMITTED` with `bindings_changed`), then republishes to the hold controller: `enabled`, `uplinks` and both timers apply live, and a changed timer keeps the hold's running clocks. Disabling the table or removing a binding releases the affected links at once; enabling it after startup arms no startup hold. `rustbgpd --diff` lists it with the EVPN runtime coordinator. See [`[evpn_core_isolation]`](configuration.md#evpn_core_isolation). |
 | `[managed_netdevs]` | restart-required | ADR-0091 bridge, fixed-VNI VXLAN, SVD / collect-metadata VXLAN, VLAN upper, VRF, and L3VXLAN lifecycle is resolved at startup and reconciled by the dataplane actor (create, stamp, restart adoption, same-owner orphan reap). Managed netdevs are not live-mutable in this tranche. |
 
+## SRv6 VPN edge
+
+On Linux, `[srv6]`, `[[srv6_locators]]` and `[[vrfs]]` form one transaction
+family. SIGHUP can also combine live and restart-only edits. The running
+configuration keeps the old values for the latter; reloading the same file
+still reports the pending restart. A restart reads the whole file.
+A new VRF that names a locator with a pending edit uses the running
+prefix until restart. The complete file must validate both before and
+after the daemon pins the running values.
+
+| Change | When it takes effect |
+|---|---|
+| First or last VRF, add or remove a table, rename a VRF, change an RD or RT, full or reduced encapsulation | Live, without resetting BGP sessions. The Linux device must already exist for forwarding. |
+| Add, remove or change a locator no retained table uses | Live. |
+| Device, SID behavior or locator assignment on a retained table; definition of a locator still in use | Restart. These identify the existing SID or its kernel binding. |
+| Source address or underlay device while retaining a table | Restart. These are shared by the running bindings. |
+| Transfer a running table between SRv6 and either FIB or EVPN in one reload | Refused. Release it first and verify cleanup before reuse. |
+
+See [Change a running VRF](../how-to/srv6-vpn-edge.md#change-a-running-vrf)
+for withdrawal order and how to check convergence.
+
 ## `[[fib_tables]]` and FIB runtime
 
 | Section | Class | Notes |

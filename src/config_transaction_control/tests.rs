@@ -15466,6 +15466,43 @@ fn interface_only_sections_join_the_snapshot_staging_families() {
     );
 }
 
+#[test]
+fn srv6_sections_use_the_full_snapshot_executor_as_one_family() {
+    let vrf = crate::config::TRANSACTION_VRF_SECTION.to_string();
+    let srv6 = crate::config::TRANSACTION_SRV6_SECTION.to_string();
+    let locator = crate::config::TRANSACTION_SRV6_LOCATOR_SECTION.to_string();
+    for sections in [
+        vec![vrf.clone()],
+        vec![srv6.clone()],
+        vec![locator.clone()],
+        vec![vrf.clone(), srv6.clone(), locator.clone()],
+        vec![
+            vrf.clone(),
+            srv6.clone(),
+            locator.clone(),
+            "[policy.explain]".to_string(),
+        ],
+    ] {
+        assert_eq!(
+            apply_family(&sections),
+            Some(ApplyFamily::Srv6),
+            "{sections:?}"
+        );
+    }
+    assert_eq!(
+        apply_family(&[vrf, TRANSACTION_POLICY_DEFINITIONS_SECTION.to_string()]),
+        None
+    );
+    assert_eq!(
+        apply_family(&[srv6, TRANSACTION_NEIGHBOR_ADD_SECTION.to_string()]),
+        None
+    );
+    assert_eq!(
+        apply_family(&[locator, TRANSACTION_FIB_SECTION.to_string()]),
+        None
+    );
+}
+
 /// ADR-0142: a policy-only edit of an interface-only neighbor yields a
 /// live-policy target that names its interface (the peer manager applies it
 /// to the bound peer), not an internal error or a dropped target.

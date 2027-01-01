@@ -7466,8 +7466,9 @@ $ rbgp fib-table delete edge
 ## `[srv6]`, `[[srv6_locators]]` and `[[vrfs]]` (Linux, alpha)
 
 These optional sections enable [SRv6 VPN import and export](../how-to/srv6-vpn-edge.md).
-All three require a restart to change. With no `[[vrfs]]`, there is no
-SRv6 owner or kernel observation. A configured VRF needs all of the following:
+See the [reload matrix](reload-matrix.md#srv6-vpn-edge) for live edits.
+With no VRFs, kernel observation stops after owned leftovers are cleaned up.
+A configured VRF needs all of the following:
 
 | Section | Key | Meaning |
 |---|---|---|

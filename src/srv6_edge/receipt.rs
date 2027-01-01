@@ -17,12 +17,38 @@ use super::SID_METRIC;
 use crate::PinnedRuntimeStateDirectory;
 use crate::evpn_core_isolation::receipt::HostIdentity;
 
+mod orphans;
+pub(super) use orphans::{EncapCleanup, drain_unbound};
+// The OPEN must be conservative before cleanup reads or validates a single
+// receipt. Names alone count, even for stale boots or unreadable records.
+pub(super) fn may_have_records(directory: &PinnedRuntimeStateDirectory) -> bool {
+    let Ok(mut entries) = open_entries(directory) else {
+        return true;
+    };
+    entries.iter().any(|entry| {
+        let Ok(entry) = entry else { return true };
+        let name = entry.file_name().to_bytes();
+        name.starts_with(b"srv6-v1-") || name.starts_with(b"srv6-encap-v1-")
+    })
+}
+
+fn open_entries(directory: &PinnedRuntimeStateDirectory) -> Result<nix::dir::Dir, String> {
+    nix::dir::Dir::openat(
+        &directory.file,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("open SRv6 receipt directory: {error}"))
+}
+
 pub(super) struct Receipts {
     directory: Arc<PinnedRuntimeStateDirectory>,
     host: HostIdentity,
 }
 
 pub(super) struct Claim {
+    pub guard: crate::kernel_route_notify::absence::Retry,
     pub route: Route,
     pub vrf_index: u32,
     name: String,
@@ -37,11 +63,34 @@ impl Receipts {
         })
     }
 
+    pub(super) fn host_identity(&self) -> &HostIdentity {
+        &self.host
+    }
+
+    pub(super) fn directory(&self) -> &Arc<PinnedRuntimeStateDirectory> {
+        &self.directory
+    }
+
     pub(super) fn sid_name(&self, sid: Ipv6Addr, behavior: Behavior, table: u32) -> String {
         format!(
             "srv6-v1-{}-{}-{}-{sid}-{behavior:?}-{table}-{SID_METRIC}",
             self.host.boot_id, self.host.netns.dev, self.host.netns.ino
         )
+    }
+
+    pub(super) fn encap_name(&self, table: u32) -> String {
+        format!(
+            "srv6-encap-v1-{}-{}-{}-{table}",
+            self.host.boot_id, self.host.netns.dev, self.host.netns.ino
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_host(&self, host: HostIdentity) -> Self {
+        Self {
+            directory: self.directory.clone(),
+            host,
+        }
     }
 
     pub fn open(
@@ -107,6 +156,7 @@ impl Receipts {
         };
         let route = Route::local(sid, behavior, table, index, SID_METRIC);
         let claim = Claim {
+            guard: crate::kernel_route_notify::absence::Retry::default(),
             route,
             vrf_index,
             name,
@@ -129,6 +179,20 @@ impl Receipts {
             .sync_all()
             .map_err(|e| format!("sync SID receipt removal: {e}"))
     }
+}
+
+pub(super) fn has_orphans(
+    receipts: &Receipts,
+    plan: &crate::config::ResolvedSrv6,
+) -> Result<bool, String> {
+    orphans::has_orphans(receipts, plan)
+}
+
+pub(super) async fn cleanup_orphans(
+    kernel: &mut super::Linux,
+    plan: &crate::config::ResolvedSrv6,
+) -> Result<(), String> {
+    orphans::cleanup_orphans(kernel, plan).await
 }
 
 fn indices(index: u32, vrf_index: u32) -> [u8; 8] {
@@ -172,6 +236,7 @@ impl Claim {
 // follows the delete ACK. A short/torn slot can never authorize a different
 // row: recovery only recognizes the digest of an actual, canonical kernel row.
 pub(super) struct EncapBook {
+    table: u32,
     name: String,
     file: Flock<File>,
     end: u64,
@@ -211,27 +276,32 @@ fn stamp(route: Route, vrf_index: u32) -> Stamp {
 }
 
 impl EncapBook {
-    pub fn open(receipts: &Receipts, table: u32, vrf_index: u32) -> Result<Self, String> {
-        let host = &receipts.host;
-        let name = format!(
-            "srv6-encap-v1-{}-{}-{}-{table}",
-            host.boot_id, host.netns.dev, host.netns.ino
-        );
-        let fd = openat(
+    fn open_with(
+        receipts: &Receipts,
+        table: u32,
+        vrf_index: u32,
+        create: bool,
+    ) -> Result<Option<Self>, String> {
+        let name = receipts.encap_name(table);
+        let mut flags = OFlag::O_RDWR | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+        if create {
+            flags |= OFlag::O_CREAT;
+        }
+        let fd = match openat(
             &receipts.directory.file,
             name.as_str(),
-            OFlag::O_RDWR
-                | OFlag::O_CREAT
-                | OFlag::O_CLOEXEC
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_NONBLOCK,
+            flags,
             Mode::S_IRUSR | Mode::S_IWUSR,
-        )
-        .map_err(|e| e.to_string())?;
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) if !create => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
         let file = Flock::lock(File::from(fd), FlockArg::LockExclusiveNonblock)
             .map_err(|(_, e)| e.to_string())?;
         let length = file.metadata().map_err(|e| e.to_string())?.len();
         let book = Self {
+            table,
             name,
             file,
             end: length / SLOT,
@@ -249,7 +319,20 @@ impl EncapBook {
             .file
             .sync_all()
             .map_err(|e| e.to_string())?;
-        Ok(book)
+        Ok(Some(book))
+    }
+
+    pub fn open(receipts: &Receipts, table: u32, vrf_index: u32) -> Result<Self, String> {
+        Self::open_with(receipts, table, vrf_index, true)?
+            .ok_or_else(|| "SRv6 encap receipt was not created".to_string())
+    }
+
+    pub fn open_existing(
+        receipts: &Receipts,
+        table: u32,
+        vrf_index: u32,
+    ) -> Result<Option<Self>, String> {
+        Self::open_with(receipts, table, vrf_index, false)
     }
 
     pub fn verify(&self, receipts: &Receipts) -> Result<(), String> {
@@ -273,6 +356,21 @@ impl EncapBook {
         Ok(())
     }
 
+    pub fn forget(&self, receipts: &Receipts) -> Result<(), String> {
+        self.verify(receipts)?;
+        unlinkat(
+            &receipts.directory.file,
+            self.name.as_str(),
+            UnlinkatFlags::NoRemoveDir,
+        )
+        .map_err(|e| format!("remove SRv6 encap receipt: {e}"))?;
+        receipts
+            .directory
+            .file
+            .sync_all()
+            .map_err(|e| format!("sync SRv6 encap receipt removal: {e}"))
+    }
+
     pub fn has_slots(&self) -> bool {
         self.end != 0
     }
@@ -281,12 +379,10 @@ impl EncapBook {
         &mut self,
         rows: impl IntoIterator<Item = Route>,
         ambiguous: bool,
+        kernel: &mut impl EncapCleanup,
     ) -> Result<Vec<(Route, u64)>, String> {
-        let mut observed = std::collections::HashMap::new();
-        for row in rows {
-            observed.insert(stamp(row, self.vrf_index), row);
-        }
-        let mut owned = Vec::new();
+        let mut pending = std::collections::HashMap::new();
+        let mut guard = crate::kernel_route_notify::absence::Retry::default();
         let mut page = [0; 8192];
         let mut i = 0;
         while i < self.end {
@@ -295,23 +391,78 @@ impl EncapBook {
                 .read_exact_at(&mut page[..len], i * SLOT)
                 .map_err(|e| e.to_string())?;
             for slot in page[..len].as_chunks::<32>().0 {
-                if let Some(row) = observed.remove(slot) {
-                    owned.push((row, i));
-                } else if !ambiguous || *slot == [0; 32] {
-                    // Stamps do not encode a readable key. If the dump contains
-                    // a duplicate at our metric, an unmatched reservation can
-                    // still describe that row. Keep it until a clean recovery.
-                    if *slot != [0; 32] {
-                        self.write(i, &[0; 32])?;
-                    }
+                if *slot == [0; 32] {
                     self.free.push(i);
+                } else if let Some(duplicate) = pending.insert(*slot, i)
+                    && !ambiguous
+                {
+                    // One live reservation still backs this exact shape.
+                    self.release(duplicate)?;
                 }
                 i += 1;
             }
             tokio::task::yield_now().await;
         }
+        let mut owned = Vec::new();
+        let index = self.vrf_index;
+        let mut observe = |row| {
+            if let Some(slot) = pending.remove(&stamp(row, index)) {
+                owned.push((row, slot));
+            }
+        };
+        for row in rows {
+            observe(row);
+        }
+        if !ambiguous {
+            // Linux can omit live rows from a successful dump during churn.
+            // Keep every match, and share the next read across all misses.
+            for _ in 1..crate::fib::MAX_MISSED_READS {
+                if pending.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(crate::fib::MISSED_READ_PAUSE).await;
+                for row in guard
+                    .read(|id| id == self.table, kernel.encap_snapshot(self.table))
+                    .await?
+                {
+                    if let Some(slot) = pending.remove(&stamp(row, index)) {
+                        owned.push((row, slot));
+                    }
+                }
+            }
+            for slot in pending.into_values() {
+                self.release(slot)?;
+            }
+        }
         self.sync()?;
         Ok(owned)
+    }
+
+    pub fn matches_any(&self, rows: &[Route]) -> Result<bool, String> {
+        let observed: std::collections::HashSet<Stamp> =
+            rows.iter().map(|&row| stamp(row, self.vrf_index)).collect();
+        if observed.is_empty() || self.end == 0 {
+            return Ok(false);
+        }
+        let mut page = [0; 8192];
+        let mut i = 0;
+        while i < self.end {
+            let chunk = (self.end - i).min(256);
+            let len = usize::try_from(chunk * SLOT).expect("receipt page");
+            self.file
+                .read_exact_at(&mut page[..len], i * SLOT)
+                .map_err(|e| e.to_string())?;
+            if page[..len]
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .any(|slot| observed.contains(slot))
+            {
+                return Ok(true);
+            }
+            i += chunk;
+        }
+        Ok(false)
     }
 
     fn write(&self, slot: u64, value: &Stamp) -> Result<(), String> {

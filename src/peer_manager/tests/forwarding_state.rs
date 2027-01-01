@@ -370,3 +370,45 @@ async fn forwarding_state_poisoned_writer_fails_closed_through_settlement_fence(
         "the fenced owner must fail-stop the process"
     );
 }
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[tokio::test]
+async fn vpn_open_keeps_forwarding_clear_after_first_live_vrf_and_last_removal() {
+    let mut mgr = dynamic_test_manager();
+    let group = mgr
+        .current_config
+        .peer_groups
+        .get_mut("ix-members")
+        .unwrap();
+    group.families = vec!["l3vpn_ipv4_unicast".into(), "l3vpn_ipv6_unicast".into()];
+    group.graceful_restart = Some(true);
+    group.llgr_stale_time = Some(120);
+    let empty = mgr.current_config.resolve_srv6().unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(Arc::new(empty));
+    let mut mgr = mgr.with_srv6_plan(tx);
+    let expected = |f| vec![(Afi::Ipv4, Safi::MplsVpn, f), (Afi::Ipv6, Safi::MplsVpn, f)];
+    assert_eq!(
+        dynamic_open_forwarding(&mut mgr, Ipv4Addr::new(127, 0, 0, 2)).await,
+        expected(true)
+    );
+    let edge: Config = toml::from_str(include_str!(
+        "../../../tests/interop/configs/rustbgpd-srv6-vpn-edge.toml"
+    ))
+    .unwrap();
+    mgr.current_config.srv6 = edge.srv6;
+    mgr.current_config.srv6_locators = edge.srv6_locators;
+    mgr.current_config.vrfs = edge.vrfs;
+    mgr.publish_srv6_plan();
+    assert_eq!(rx.borrow().vrfs.len(), 2);
+    assert_eq!(
+        dynamic_open_forwarding(&mut mgr, Ipv4Addr::new(127, 0, 0, 3)).await,
+        expected(false)
+    );
+    mgr.current_config.vrfs.clear();
+    mgr.publish_srv6_plan();
+    assert_eq!(rx.borrow().vrfs, []);
+    assert_eq!(
+        dynamic_open_forwarding(&mut mgr, Ipv4Addr::new(127, 0, 0, 4)).await,
+        expected(false)
+    );
+}

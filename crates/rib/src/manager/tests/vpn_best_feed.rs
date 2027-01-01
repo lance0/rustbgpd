@@ -366,3 +366,27 @@ fn vpn_best_feed_costs_nothing_without_subscribers_and_disables_on_drop() {
     announce_vpn(&mut manager, source, vec![fourth.clone()], vec![]);
     assert_eq!(drain_keys(&mut changes), (0, vec![fourth.nlri.key()]));
 }
+
+#[tokio::test]
+async fn last_importer_releases_idle_vpn_feed_without_another_publication() {
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let first = subscribe_vpn(&mut manager);
+    let last = first.resubscribe();
+    let ring = manager.vpn_best_changes_tx.as_ref().unwrap().downgrade();
+    let task = tokio::spawn(manager.run_actor());
+    drop(first);
+    tokio::task::yield_now().await;
+    assert!(ring.upgrade().is_some());
+    drop(last);
+    // No messages or shutdown to wake the idle actor.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while ring.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("idle VPN feed retained its ring");
+    drop(tx);
+    assert!(task.await.unwrap().vpn_best_changes_tx.is_none());
+}

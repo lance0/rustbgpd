@@ -110,11 +110,36 @@ impl From<watch::Receiver<()>> for RouteWake {
     }
 }
 
+// Keep the no-subscriber path a single OnceLock check. The sole SRv6
+// owner can replace its filters on a committed roster change without
+// disturbing the multicast socket or per-VRF prefix observers.
+pub(super) struct Registration<T>(std::sync::OnceLock<std::sync::Mutex<T>>);
+
+impl<T> Default for Registration<T> {
+    fn default() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+}
+
+impl<T> Registration<T> {
+    pub(super) fn replace(&self, value: T) {
+        if let Err(value) = self.0.set(std::sync::Mutex::new(value)) {
+            *self.get().expect("initialized") = value.into_inner().expect("new registration");
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<std::sync::MutexGuard<'_, T>> {
+        self.0
+            .get()
+            .map(|slot| slot.lock().expect("route subscription"))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RouteEvents {
     tables: std::sync::Mutex<std::collections::BTreeMap<u32, Vec<Subscription>>>,
-    pub(super) sid: std::sync::OnceLock<super::srv6::SidWatch>,
-    pub(super) encap: std::sync::OnceLock<super::srv6::EncapWatch>,
+    pub(super) sid: Registration<super::srv6::SidWatch>,
+    pub(super) encap: Registration<super::srv6::EncapWatch>,
 }
 
 pub(super) fn initial_state() -> Arc<watch::Sender<VrfPrefixes>> {

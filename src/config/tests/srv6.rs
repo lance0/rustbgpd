@@ -1,8 +1,8 @@
 use super::*;
 use crate::config::{
     ResolvedSrv6, VrfSidBehavior, VrfSidRequest, assign_sid_functions,
-    classify_config_transaction_v1, config_diff_json_value, diff_config, format_config_diff,
-    pin_unreconciled_daemon_runtime_fields, srv6_restart_sections, validate_srv6_supported_on,
+    classify_config_transaction_v1, config_diff_json_value, diff_config, fib_table_handoff_error,
+    format_config_diff, pin_srv6_runtime_fields, validate_srv6_supported_on,
 };
 
 fn raw(toml: &str) -> Config {
@@ -53,6 +53,42 @@ fn supported_srv6_config(extra_vrfs: &str) -> String {
         "{}\n[srv6]\nsource_address = \"fd00:111::1\"\nunderlay_device = \"lo\"\n\
          encapsulation = \"reduced\"\n\n[[srv6_locators]]\nname = \"loc1\"\n\
          prefix = \"fd00:1:1::/48\"\nblock_len = 32\nusid = false\n\n{extra_vrfs}",
+        valid_toml()
+    )
+}
+
+fn locator(name: &str, prefix: &str) -> String {
+    format!(
+        "[[srv6_locators]]\nname = \"{name}\"\nprefix = \"{prefix}\"\nblock_len = 32\nusid = false\n"
+    )
+}
+
+fn vrf_row(
+    name: &str,
+    device: &str,
+    table_id: u32,
+    rd: &str,
+    export: &str,
+    locator: &str,
+    behavior: &str,
+) -> String {
+    format!(
+        "[[vrfs]]\nname = \"{name}\"\ndevice = \"{device}\"\ntable_id = {table_id}\n\
+         rd = \"{rd}\"\nimport_route_targets = []\nexport_route_targets = [\"{export}\"]\n\
+         locator = \"{locator}\"\nsid_behavior = \"{behavior}\"\n"
+    )
+}
+
+fn srv6_config(
+    rows: &str,
+    locators: &str,
+    source: &str,
+    underlay: &str,
+    encapsulation: &str,
+) -> String {
+    format!(
+        "{}\n[srv6]\nsource_address = \"{source}\"\nunderlay_device = \"{underlay}\"\n\
+         encapsulation = \"{encapsulation}\"\n\n{locators}\n{rows}",
         valid_toml()
     )
 }
@@ -248,63 +284,824 @@ fn nonlinux_srv6_configuration_is_refused() {
 }
 
 #[test]
-fn srv6_sections_are_restart_required_for_sighup_and_transactions() {
+fn srv6_enable_and_disable_hot_apply() {
     let old = parse(valid_toml()).unwrap();
-    let new = parse(&supported_srv6_config(&supported_vrf_toml(
-        "red", "vrf-red", 4200, "",
-    )))
+    let new = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
     .unwrap();
-    for (before, after, label) in [(&old, &new, "add"), (&new, &old, "remove")] {
+    for (before, after, label) in [(&old, &new, "enable"), (&new, &old, "disable")] {
         let diff = diff_config(before, after);
         assert!(diff.vrfs_changed, "{label}");
         assert!(diff.srv6_changed, "{label}");
         assert!(diff.srv6_locators_changed, "{label}");
-        assert!(diff.has_restart_required_changes(), "{label}");
-        assert!(!diff.has_reload_applied_changes(), "{label}");
+        assert!(diff.has_reload_applied_changes(), "{label}");
+        assert!(!diff.has_restart_required_changes(), "{label}");
         assert!(
             diff.reload_validation_error.is_none(),
             "{label}: {:?}",
             diff.reload_validation_error
         );
-        let json = config_diff_json_value(&diff);
-        assert_eq!(json["restart_required"]["vrfs_changed"], true, "{label}");
-        assert_eq!(json["restart_required"]["srv6_changed"], true, "{label}");
-        assert_eq!(
-            json["restart_required"]["srv6_locators_changed"], true,
+        let change = diff.srv6_runtime_change;
+        assert!(
+            change.vrfs.is_live() && change.srv6.is_live() && change.srv6_locators.is_live(),
             "{label}"
         );
-        let text = format_config_diff(&diff);
-        for section in ["[[vrfs]]", "[srv6]", "[[srv6_locators]]"] {
-            assert!(text.contains(section), "{label}: {text}");
+        assert!(
+            !change.vrfs.is_restart_required()
+                && !change.srv6.is_restart_required()
+                && !change.srv6_locators.is_restart_required(),
+            "{label}"
+        );
+        let json = config_diff_json_value(&diff);
+        for section in ["vrfs_changed", "srv6_changed", "srv6_locators_changed"] {
+            assert_eq!(json["reload_applied"][section], true, "{label}: {section}");
+            assert_eq!(
+                json["restart_required"][section], false,
+                "{label}: {section}"
+            );
         }
+        assert!(json.get("srv6_runtime_change").is_none(), "{label}");
+        let text = format_config_diff(&diff);
+        assert!(
+            text.contains("SRv6 VPN-edge changes hot-applied"),
+            "{label}: {text}"
+        );
+        assert!(
+            !text.contains("Restart-required changes"),
+            "{label}: {text}"
+        );
         let class = classify_config_transaction_v1(&diff);
-        assert!(!class.is_committable(), "{label}");
-        assert!(class.supported_sections.is_empty(), "{label}");
+        assert!(class.is_committable(), "{label}: {class:?}");
         assert_eq!(
-            class.restart_required_sections,
+            class.supported_sections,
             ["[[vrfs]]", "[srv6]", "[[srv6_locators]]"],
             "{label}"
         );
+        assert!(class.unsupported_sections.is_empty(), "{label}");
+        assert!(class.restart_required_sections.is_empty(), "{label}");
+        assert!(change.restart_sections().is_empty(), "{label}");
     }
-    let changed_vrf = parse(
-        &supported_srv6_config(&supported_vrf_toml("red", "vrf-red", 4200, ""))
-            .replace("65001:4200", "65001:4201"),
-    )
-    .unwrap();
-    let vrf_only = diff_config(&new, &changed_vrf);
-    assert!(vrf_only.vrfs_changed);
-    assert!(!vrf_only.srv6_changed);
-    assert!(!vrf_only.srv6_locators_changed);
-    assert!(!diff_config(&new, &new).has_any_changes());
+}
 
+#[test]
+fn srv6_vrf_metadata_and_encapsulation_hot_apply() {
+    let old_toml = srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    )
+    .replace(
+        "import_route_targets = []",
+        "import_route_targets = [\"65001:4200\"]",
+    );
+    let old = parse(&old_toml).unwrap();
+    let new_toml = srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4300",
+            "65001:4300",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "full",
+    )
+    .replace(
+        "import_route_targets = []",
+        "import_route_targets = [\"65001:4201\"]",
+    );
+    let new = parse(&new_toml).unwrap();
+    let diff = diff_config(&old, &new);
+    assert!(diff.vrfs_changed && diff.srv6_changed && !diff.srv6_locators_changed);
+    assert!(diff.has_reload_applied_changes());
+    assert!(!diff.has_restart_required_changes());
+    let change = diff.srv6_runtime_change;
+    assert!(change.vrfs.is_live() && change.srv6.is_live());
+    assert!(!change.vrfs.is_restart_required() && !change.srv6.is_restart_required());
+    let class = classify_config_transaction_v1(&diff);
+    assert!(class.is_committable());
+    assert_eq!(class.supported_sections, ["[[vrfs]]", "[srv6]"]);
     let mut pinned = new.clone();
-    pin_unreconciled_daemon_runtime_fields(&mut pinned, &old);
-    assert_eq!(pinned.vrfs, []);
-    assert!(pinned.srv6.is_none());
-    assert_eq!(pinned.srv6_locators, []);
+    let change = pin_srv6_runtime_fields(&mut pinned, &old);
+    assert!(change.vrfs.is_live() && change.srv6.is_live());
+    assert!(!change.is_restart_required());
+    assert_eq!(pinned.vrfs, new.vrfs);
+    assert_eq!(pinned.srv6, new.srv6);
+}
+
+#[test]
+fn srv6_retained_vrf_device_is_pinned_and_second_reload_reports_it() {
+    let old = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let raw_new = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-blue",
+            4200,
+            "65001:4300",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let mut pinned = raw_new.clone();
+    let change = pin_srv6_runtime_fields(&mut pinned, &old);
+    assert!(change.vrfs.is_live() && change.vrfs.is_restart_required());
+    assert_eq!(pinned.vrfs[0].device, "vrf-red");
+    assert_eq!(pinned.vrfs[0].rd.as_deref(), Some("65001:4300"));
+    assert_eq!(pinned.vrfs[0].name, "red");
+    assert_eq!(change.restart_sections(), ["[[vrfs]]"]);
+    assert!(pinned.validate_structure().is_ok());
+
+    let first = diff_config(&old, &raw_new);
+    assert!(first.has_reload_applied_changes());
+    assert!(first.has_restart_required_changes());
+    let json = config_diff_json_value(&first);
+    assert_eq!(json["reload_applied"]["vrfs_changed"], true);
+    assert_eq!(json["restart_required"]["vrfs_changed"], true);
+    let class = classify_config_transaction_v1(&first);
+    assert!(!class.is_committable());
+    assert_eq!(class.supported_sections, ["[[vrfs]]"]);
+    assert_eq!(class.restart_required_sections, ["[[vrfs]]"]);
+    assert_eq!(class.unsupported_sections, Vec::<String>::new());
+
+    let second = diff_config(&pinned, &raw_new);
+    assert!(second.vrfs_changed);
+    assert!(!second.has_reload_applied_changes());
+    assert!(second.has_restart_required_changes());
+    assert!(!second.srv6_runtime_change.is_live());
+    assert!(second.srv6_runtime_change.vrfs.is_restart_required());
+    let json = config_diff_json_value(&second);
+    assert_eq!(json["reload_applied"]["vrfs_changed"], false);
+    assert_eq!(json["restart_required"]["vrfs_changed"], true);
+    let text = format_config_diff(&second);
+    assert!(text.contains("[[vrfs]] changed"), "{text}");
+    assert!(!text.contains("Reload-applied changes"), "{text}");
+    let class = classify_config_transaction_v1(&second);
+    assert_eq!(class.supported_sections, Vec::<String>::new());
+    assert_eq!(class.restart_required_sections, ["[[vrfs]]"]);
+    assert!(!diff_config(&raw_new, &raw_new).has_any_changes());
+}
+
+#[test]
+fn srv6_used_locator_layout_change_is_pinned_and_new_vrf_uses_running_prefix() {
+    let old = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let raw_new = parse(&srv6_config(
+        &format!(
+            "{}{}",
+            vrf_row(
+                "red",
+                "vrf-red",
+                4200,
+                "65001:4200",
+                "65001:4200",
+                "loc1",
+                "dt46"
+            ),
+            vrf_row(
+                "blue",
+                "vrf-blue",
+                4201,
+                "65001:4201",
+                "65001:4201",
+                "loc1",
+                "dt46"
+            )
+        ),
+        &locator("loc1", "fd00:2:2::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let mut pinned = raw_new.clone();
+    let change = pin_srv6_runtime_fields(&mut pinned, &old);
+    assert!(change.vrfs.is_live());
+    assert!(!change.vrfs.is_restart_required());
+    assert!(!change.srv6_locators.is_live());
+    assert!(change.srv6_locators.is_restart_required());
+    assert_eq!(pinned.srv6_locators[0].prefix, "fd00:1:1::/48");
+    let resolved = pinned.resolve_srv6().unwrap();
+    let blue = resolved.vrfs.iter().find(|vrf| vrf.name == "blue").unwrap();
+    assert_eq!(blue.sids.dt46, Some("fd00:1:1:1069::".parse().unwrap()));
+    assert!(pinned.validate_structure().is_ok());
+    let diff = diff_config(&old, &raw_new);
+    let json = config_diff_json_value(&diff);
+    assert_eq!(json["reload_applied"]["vrfs_changed"], true);
+    assert_eq!(json["reload_applied"]["srv6_locators_changed"], false);
+    assert_eq!(json["restart_required"]["srv6_locators_changed"], true);
+    let class = classify_config_transaction_v1(&diff);
+    assert!(!class.is_committable());
+    assert_eq!(class.supported_sections, ["[[vrfs]]"]);
+    assert_eq!(class.restart_required_sections, ["[[srv6_locators]]"]);
+    let second = diff_config(&pinned, &raw_new);
+    assert!(!second.srv6_runtime_change.is_live());
+    assert!(
+        second
+            .srv6_runtime_change
+            .srv6_locators
+            .is_restart_required()
+    );
+}
+
+#[test]
+fn srv6_removed_locator_keeps_running_definition_for_a_retained_vrf() {
+    let old = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let raw_new = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc2",
+            "dt46",
+        ),
+        &locator("loc2", "fd00:2:2::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let mut pinned = raw_new.clone();
+    let change = pin_srv6_runtime_fields(&mut pinned, &old);
+    assert!(!change.vrfs.is_live());
+    assert!(change.vrfs.is_restart_required());
+    assert!(change.srv6_locators.is_live());
+    assert!(change.srv6_locators.is_restart_required());
+    assert_eq!(pinned.vrfs[0].locator.as_deref(), Some("loc1"));
     assert_eq!(
-        srv6_restart_sections(&old, &new),
+        pinned
+            .srv6_locators
+            .iter()
+            .map(|locator| locator.name.as_str())
+            .collect::<Vec<_>>(),
+        ["loc1", "loc2"]
+    );
+    let resolved = pinned.resolve_srv6().unwrap();
+    assert_eq!(resolved.locators.len(), 2);
+    assert!(pinned.validate_structure().is_ok());
+    let second = diff_config(&pinned, &raw_new);
+    assert!(!second.srv6_runtime_change.is_live());
+    assert!(second.srv6_runtime_change.vrfs.is_restart_required());
+    assert!(
+        second
+            .srv6_runtime_change
+            .srv6_locators
+            .is_restart_required()
+    );
+    let class = classify_config_transaction_v1(&second);
+    assert_eq!(class.supported_sections, Vec::<String>::new());
+    assert_eq!(
+        class.restart_required_sections,
+        ["[[vrfs]]", "[[srv6_locators]]"]
+    );
+}
+
+#[test]
+fn srv6_source_and_underlay_are_pinned_while_encapsulation_hot_applies() {
+    let old = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let raw_new = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:222::2",
+        "uplink0",
+        "full",
+    ))
+    .unwrap();
+    let mut pinned = raw_new.clone();
+    let change = pin_srv6_runtime_fields(&mut pinned, &old);
+    assert!(change.srv6.is_live());
+    assert!(change.srv6.is_restart_required());
+    let srv6 = pinned.srv6.as_ref().unwrap();
+    assert_eq!(srv6.source_address, "fd00:111::1");
+    assert_eq!(srv6.underlay_device, "lo");
+    assert_eq!(
+        srv6.encapsulation,
+        crate::config::Srv6EncapsulationConfig::Full
+    );
+    assert_eq!(change.restart_sections(), ["[srv6]"]);
+    let first = diff_config(&old, &raw_new);
+    let json = config_diff_json_value(&first);
+    assert_eq!(json["reload_applied"]["srv6_changed"], true);
+    assert_eq!(json["restart_required"]["srv6_changed"], true);
+    let class = classify_config_transaction_v1(&first);
+    assert!(!class.is_committable());
+    assert_eq!(class.supported_sections, ["[srv6]"]);
+    assert_eq!(class.restart_required_sections, ["[srv6]"]);
+    let second = diff_config(&pinned, &raw_new);
+    assert!(!second.srv6_runtime_change.is_live());
+    assert!(second.srv6_runtime_change.srv6.is_restart_required());
+
+    let replacement = parse(&srv6_config(
+        &vrf_row(
+            "blue",
+            "vrf-blue",
+            4300,
+            "65001:4300",
+            "65001:4300",
+            "loc2",
+            "dt46",
+        ),
+        &locator("loc2", "fd00:3:3::/48"),
+        "fd00:222::2",
+        "uplink0",
+        "full",
+    ))
+    .unwrap();
+    let diff = diff_config(&old, &replacement);
+    assert!(!diff.srv6_runtime_change.is_restart_required());
+    assert!(diff.srv6_runtime_change.is_live());
+    assert!(classify_config_transaction_v1(&diff).is_committable());
+}
+
+#[test]
+fn srv6_vrf_changes_use_table_identity_only() {
+    let old = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let added = parse(&srv6_config(
+        &format!(
+            "{}{}",
+            vrf_row(
+                "red",
+                "vrf-red",
+                4200,
+                "65001:4200",
+                "65001:4200",
+                "loc1",
+                "dt46"
+            ),
+            vrf_row(
+                "blue",
+                "vrf-blue",
+                4201,
+                "65001:4201",
+                "65001:4201",
+                "loc1",
+                "dt46"
+            )
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let diff = diff_config(&old, &added);
+    assert!(diff.srv6_runtime_change.vrfs.is_live());
+    assert!(!diff.srv6_runtime_change.vrfs.is_restart_required());
+    assert!(classify_config_transaction_v1(&diff).is_committable());
+
+    // Same name, another table: identity by table makes this a removal and an
+    // addition, not a pinned old table.
+    let moved = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4300,
+            "65001:4300",
+            "65001:4300",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let diff = diff_config(&old, &moved);
+    assert!(diff.srv6_runtime_change.vrfs.is_live());
+    assert!(!diff.srv6_runtime_change.vrfs.is_restart_required());
+    assert_eq!(diff.srv6_runtime_change.restart_sections(), [] as [&str; 0]);
+    let mut pinned = moved.clone();
+    assert!(!pin_srv6_runtime_fields(&mut pinned, &old).is_restart_required());
+    assert_eq!(pinned.vrfs, moved.vrfs);
+}
+
+#[test]
+fn srv6_table_identity_renames_by_table_and_refuses_pinned_device_collision() {
+    // Running A on table 10; file A on 20 and B on 10. Table 10 stays with
+    // the renamed row B, while A is a new table-20 addition.
+    let old_a = parse(&srv6_config(
+        &vrf_row("A", "vrf-a", 10, "65001:10", "65001:10", "loc1", "dt46"),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let file = parse(&srv6_config(
+        &format!(
+            "{}{}",
+            vrf_row("A", "vrf-b", 20, "65001:20", "65001:20", "loc1", "dt46"),
+            vrf_row("B", "vrf-c", 10, "65001:10", "65001:10", "loc1", "dt46")
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let mut pinned = file.clone();
+    let change = pin_srv6_runtime_fields(&mut pinned, &old_a);
+    assert!(change.vrfs.is_live());
+    assert!(change.vrfs.is_restart_required());
+    let table_10 = pinned.vrfs.iter().find(|vrf| vrf.table_id == 10).unwrap();
+    assert_eq!(table_10.name, "B");
+    assert_eq!(table_10.device, "vrf-a");
+    let table_20 = pinned.vrfs.iter().find(|vrf| vrf.table_id == 20).unwrap();
+    assert_eq!(table_20.name, "A");
+    assert_eq!(table_20.device, "vrf-b");
+    assert!(pinned.validate_structure().is_ok());
+
+    // An addition that reuses the running table's device while the retained
+    // row's own device change waits for restart is refused, not overwritten.
+    let collision = parse(&srv6_config(
+        &format!(
+            "{}{}",
+            vrf_row("A", "vrf-a", 20, "65001:20", "65001:20", "loc1", "dt46"),
+            vrf_row("B", "vrf-c", 10, "65001:10", "65001:10", "loc1", "dt46")
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let diff = diff_config(&old_a, &collision);
+    let error = diff
+        .reload_validation_error
+        .expect("pinned devices collide");
+    assert!(error.contains("duplicate device"), "{error}");
+    assert!(error.contains("change both with a restart"), "{error}");
+}
+
+fn srv6_vrf(table: u32) -> String {
+    srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            table,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    )
+}
+
+#[test]
+fn srv6_table_handoff_guard_covers_fib_evpn_and_srv6() {
+    let fib = "[[fib_tables]]\nname = \"edge\"\ntable_id = 5000\nmetric = 200\n";
+    let evpn = r#"
+[[evpn_ip_vrfs]]
+name = "tenant-blue"
+vni = 5000
+rd = "65000:5000"
+route_targets = ["65000:5000"]
+local_vtep_ip = "10.0.0.100"
+router_mac = "02:00:00:00:00:01"
+vrf_device = "vrf-blue"
+l3vxlan_device = "vni5000"
+table_id = 5000
+"#;
+    let with_fib = parse(&format!("{}\n{fib}", valid_toml())).unwrap();
+    let with_evpn = parse(&format!("{}{evpn}", valid_toml())).unwrap();
+    let with_srv6 = parse(&srv6_vrf(5000)).unwrap();
+
+    for (old, new, owner) in [
+        (&with_fib, parse(&srv6_vrf(5000)).unwrap(), "[[fib_tables]]"),
+        (
+            &with_evpn,
+            parse(&srv6_vrf(5000)).unwrap(),
+            "[[evpn_ip_vrfs]]",
+        ),
+    ] {
+        let diff = diff_config(old, &new);
+        let error = diff
+            .reload_validation_error
+            .expect("running owner blocks handoff");
+        assert!(error.contains(owner), "{owner}: {error}");
+        assert!(error.contains("in one reload"), "{error}");
+    }
+    let fib_only = parse(&format!("{}\n{fib}", valid_toml())).unwrap();
+    let evpn_only = parse(&format!("{}{evpn}", valid_toml())).unwrap();
+    for (new, owner) in [(&fib_only, "[[vrfs]]"), (&evpn_only, "[[vrfs]]")] {
+        let diff = crate::config::diff_config_running(
+            &with_srv6,
+            new,
+            crate::config::EvpnActors::of(new),
+            |_, _| false,
+        );
+        let error = diff
+            .reload_validation_error
+            .expect("running SRv6 owner blocks handoff");
+        assert!(error.contains(owner), "{owner}: {error}");
+        assert!(error.contains("in one reload"), "{error}");
+    }
+    let diff = diff_config(&with_srv6, &fib_only);
+    let error = diff
+        .reload_validation_error
+        .expect("running SRv6 owner blocks FIB");
+    assert!(error.contains("[[vrfs]]"), "{error}");
+    assert!(error.contains("in one reload"), "{error}");
+
+    let diff = crate::config::diff_config_running(
+        &with_fib,
+        &evpn_only,
+        crate::config::EvpnActors::of(&evpn_only),
+        |_, _| false,
+    );
+    let error = diff
+        .reload_validation_error
+        .expect("running FIB owner blocks EVPN");
+    assert!(error.contains("[[fib_tables]]"), "{error}");
+    assert!(error.contains("in one reload"), "{error}");
+}
+
+#[test]
+fn srv6_removed_locator_used_by_a_kept_vrf_stays_in_runtime_projection() {
+    let old = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let without_locator = raw(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        "",
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ));
+    let mut pinned = without_locator.clone();
+    let change = pin_srv6_runtime_fields(&mut pinned, &old);
+    assert!(!change.vrfs.is_live());
+    assert!(change.srv6_locators.is_restart_required());
+    assert_eq!(pinned.srv6_locators, old.srv6_locators);
+    assert!(pinned.validate_structure().is_ok());
+
+    let with_new_vrf = raw(&srv6_config(
+        &format!(
+            "{}{}",
+            vrf_row(
+                "red",
+                "vrf-red",
+                4200,
+                "65001:4200",
+                "65001:4200",
+                "loc1",
+                "dt46"
+            ),
+            vrf_row(
+                "blue",
+                "vrf-blue",
+                4201,
+                "65001:4201",
+                "65001:4201",
+                "loc1",
+                "dt46"
+            )
+        ),
+        "",
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ));
+    let mut pinned = with_new_vrf;
+    let change = pin_srv6_runtime_fields(&mut pinned, &old);
+    assert!(change.vrfs.is_live());
+    assert!(change.srv6_locators.is_restart_required());
+    assert!(pinned.validate_structure().is_ok());
+    let resolved = pinned.resolve_srv6().unwrap();
+    let blue = resolved.vrfs.iter().find(|vrf| vrf.name == "blue").unwrap();
+    assert_eq!(blue.sids.dt46, Some("fd00:1:1:1069::".parse().unwrap()));
+}
+
+#[test]
+fn srv6_table_guard_sees_a_running_owner_that_waits_for_restart() {
+    let evpn = r#"
+[[evpn_ip_vrfs]]
+name = "tenant-blue"
+vni = 5000
+rd = "65000:5000"
+route_targets = ["65000:5000"]
+local_vtep_ip = "10.0.0.100"
+router_mac = "02:00:00:00:00:01"
+vrf_device = "vrf-blue"
+l3vxlan_device = "vni5000"
+table_id = 5000
+"#;
+    let old = parse(&format!("{}{evpn}", valid_toml())).unwrap();
+    let changed = evpn.replace("table_id = 5000", "table_id = 5002");
+    let new = parse(&format!("{}{changed}", srv6_vrf(5000))).unwrap();
+    let error = fib_table_handoff_error(&new, &old).expect("old owner still blocks the table");
+    assert!(error.contains("[[evpn_ip_vrfs]]"), "{error}");
+    assert!(error.contains("in one reload"), "{error}");
+}
+#[test]
+fn srv6_transactions_are_one_family_and_reject_mixed_edits() {
+    let old = parse(&srv6_config(
+        &vrf_row(
+            "red",
+            "vrf-red",
+            4200,
+            "65001:4200",
+            "65001:4200",
+            "loc1",
+            "dt46",
+        ),
+        &locator("loc1", "fd00:1:1::/48"),
+        "fd00:111::1",
+        "lo",
+        "reduced",
+    ))
+    .unwrap();
+    let mut live_toml = srv6_config(
+        &format!(
+            "{}{}",
+            vrf_row(
+                "red",
+                "vrf-red",
+                4200,
+                "65001:4900",
+                "65001:4900",
+                "loc1",
+                "dt46"
+            ),
+            vrf_row(
+                "blue",
+                "vrf-blue",
+                4201,
+                "65001:4201",
+                "65001:4201",
+                "loc1",
+                "dt46"
+            )
+        ),
+        &format!(
+            "{}{}",
+            locator("loc1", "fd00:1:1::/48"),
+            locator("loc2", "fd00:2:2::/48")
+        ),
+        "fd00:111::1",
+        "lo",
+        "full",
+    );
+    let live = parse(&live_toml).unwrap();
+    let diff = diff_config(&old, &live);
+    let class = classify_config_transaction_v1(&diff);
+    assert!(class.is_committable());
+    assert_eq!(
+        class.supported_sections,
         ["[[vrfs]]", "[srv6]", "[[srv6_locators]]"]
+    );
+
+    live_toml = live_toml.replace("description = \"peer-1\"", "description = \"peer-2\"");
+    let mixed = parse(&live_toml).unwrap();
+    let diff = diff_config(&old, &mixed);
+    let class = classify_config_transaction_v1(&diff);
+    assert!(!class.is_committable());
+    assert!(
+        class
+            .unsupported_sections
+            .contains(&"mixed transaction families".to_string())
     );
 }
 
@@ -695,6 +1492,44 @@ fn unusable_derived_sids_fail_before_kernel_or_rib_admission() {
         assert!(
             error.contains("SID") && error.contains("unicast"),
             "{error}"
+        );
+    }
+}
+
+#[test]
+fn srv6_refuses_a_new_neighbor_even_with_its_own_catalog() {
+    let base = supported_srv6_config(&supported_vrf_toml("red", "vrf-red", 4200, ""));
+    let old = parse(&base).unwrap();
+    for extra in [
+        "",
+        r#"peer_group = "customers"
+[peer_groups.customers]
+import_policy_chain = ["customers-in"]
+[policy.definitions.customers-in]
+default_action = "permit""#,
+    ] {
+        let candidate =
+            format!("{base}\n[[neighbors]]\naddress = \"10.0.0.3\"\nremote_asn = 65003\n{extra}");
+        let neighbor = parse(&candidate).unwrap();
+        let diff = diff_config(&old, &neighbor);
+        let class = classify_config_transaction_v1(&diff);
+        assert!(class.is_committable() || class.new_neighbor_catalog(&diff, &neighbor));
+        let mixed = parse(&candidate.replace(
+            "export_route_targets = [\"65001:4200\"]",
+            "export_route_targets = [\"65001:4900\"]",
+        ))
+        .unwrap();
+        let diff = diff_config(&old, &mixed);
+        assert!(diff.srv6_runtime_change.vrfs.is_live());
+        let class = classify_config_transaction_v1(&diff);
+        assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
+        assert!(!class.new_neighbor_catalog(&diff, &mixed));
+        let note = crate::config::mixed_transaction_note(&diff, &class.unsupported_sections);
+        assert!(
+            note.contains("10.0.0.3 (added)")
+                && note.contains("[[vrfs]]")
+                && note.contains("separately"),
+            "{note}"
         );
     }
 }

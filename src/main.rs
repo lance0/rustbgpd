@@ -6181,6 +6181,15 @@ async fn run<T>(
         fib_restart,
     );
 
+    #[cfg(target_os = "linux")]
+    let srv6_recover = !srv6_plan.vrfs.is_empty()
+        || srv6_edge::check_startup_receipts(
+            &local_forwarding_state,
+            runtime_state_directory
+                .as_deref()
+                .expect("pinned runtime state"),
+        );
+
     // Spawn PeerManager (keep JoinHandle for coordinated shutdown)
     // ADR-0067 step 4 — BFD/BGP coupling channels. Created here so PeerManager
     // (the desired-set owner) can take the sender + state-change receiver; the
@@ -6236,6 +6245,10 @@ async fn run<T>(
         )
     }))
     .with_planned_restart_peers(&peer_configs);
+    #[cfg(target_os = "linux")]
+    let (srv6_tx, srv6_rx) = watch::channel(Arc::new(srv6_plan));
+    #[cfg(target_os = "linux")]
+    let peer_mgr = peer_mgr.with_srv6_plan(srv6_tx);
     let peer_mgr = if let Some((_, accepted_identity_rx)) = &accepted_watch {
         peer_mgr.with_accepted_identity(accepted_identity_rx.clone())
     } else {
@@ -7105,13 +7118,14 @@ async fn run<T>(
     let waiting_edits_removed = Arc::clone(&config_transaction_controller.waiting_edits_removed);
     let accepted_for_last_reload = accepted_rx.clone();
     #[cfg(target_os = "linux")]
-    let mut srv6_owner = srv6_edge::spawn(
-        srv6_plan,
+    let mut srv6_owner = Some(srv6_edge::spawn(
+        srv6_rx,
+        srv6_recover,
         &rib_tx,
         runtime_state_directory
             .as_ref()
             .expect("pinned runtime state"),
-    );
+    ));
     let mut serve_config = ServeConfig {
         #[cfg(target_os = "linux")]
         vrf_status: {
@@ -8748,11 +8762,6 @@ async fn run<T>(
     #[cfg(target_os = "linux")]
     if let Some(owner) = srv6_owner.take() {
         let sessions_closed = matches!(&peer_manager_closed, ShutdownWait::Completed(true));
-        if !sessions_closed {
-            warn!(
-                "SRv6 VPN stop did not see the peer sessions close cleanly; SIDs and receipts kept for recovery"
-            );
-        }
         if !owner.cleanup(sessions_closed).await {
             component_failed = true;
         }

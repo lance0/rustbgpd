@@ -31,8 +31,10 @@ pub(crate) use srv6::validate_srv6_supported_on;
     reason = "public config resolution surface used by tests and the next SRv6 slice"
 )]
 pub use srv6::{
-    ResolvedSrv6, Srv6Encapsulation, VrfSidBehavior, VrfSidRequest, assign_sid_functions,
+    ResolvedSrv6, ResolvedVrf, Srv6Encapsulation, Srv6RuntimeChange, Srv6RuntimeChangeClass,
+    VrfSidBehavior, VrfSidRequest, assign_sid_functions,
 };
+pub(crate) use srv6::{pin_srv6_runtime_fields, srv6_sections_changed};
 #[cfg(test)]
 pub(crate) use validation::credential_read_probe;
 
@@ -2797,6 +2799,9 @@ pub enum GrpcMaxTier {
 }
 
 pub(crate) const TRANSACTION_FIB_SECTION: &str = "[[fib_tables]]";
+pub(crate) const TRANSACTION_VRF_SECTION: &str = "[[vrfs]]";
+pub(crate) const TRANSACTION_SRV6_SECTION: &str = "[srv6]";
+pub(crate) const TRANSACTION_SRV6_LOCATOR_SECTION: &str = "[[srv6_locators]]";
 const TRANSACTION_MIXED_FAMILIES: &str = "mixed transaction families";
 pub(crate) const TRANSACTION_DYNAMIC_SECTION: &str = "[[dynamic_neighbors]]";
 pub(crate) const TRANSACTION_NEIGHBOR_ADD_SECTION: &str = "[[neighbors]] add";
@@ -2812,6 +2817,13 @@ pub(crate) const TRANSACTION_SESSION_RESHAPE_SECTION: &str = "effective neighbor
 /// Interface-only `[[neighbors]]`: staged with the full candidate snapshot and
 /// reconciled by the peer manager once the commit clears the stage.
 pub(crate) const TRANSACTION_INTERFACE_ONLY_SECTION: &str = "[[neighbors]] interface-only";
+/// The three `SRv6` VPN-edge sections share one transaction family; its
+/// executor stages the full candidate snapshot.
+pub(crate) const TRANSACTION_SRV6_SECTIONS: [&str; 3] = [
+    TRANSACTION_SRV6_SECTION,
+    TRANSACTION_VRF_SECTION,
+    TRANSACTION_SRV6_LOCATOR_SECTION,
+];
 /// Sections of one family: its executors stage the full candidate snapshot. The
 /// live-impact section stems from a policy, peer-group or chain edit.
 const TRANSACTION_CATALOG_SECTIONS: [&str; 6] = [
@@ -3796,13 +3808,21 @@ pub struct ConfigDiff {
     /// startup and reconciles it through the Linux dataplane actor; live
     /// lifecycle changes are restart-required.
     pub managed_netdevs_changed: bool,
-    /// `[[vrfs]]` changed. `SRv6` VPN-edge VRF settings are resolved once at
-    /// startup; SIGHUP keeps the running set and a transaction refuses it.
+    /// `[[vrfs]]` changed. Classified by [`Self::srv6_runtime_change`]: metadata
+    /// and VRF add/remove hot-apply; a retained VRF's forwarding identity
+    /// stays pinned until restart.
     pub vrfs_changed: bool,
-    /// `[srv6]` changed. Startup-owned `SRv6` VPN-edge settings; restart-required.
+    /// `[srv6]` changed. Classified by [`Self::srv6_runtime_change`]:
+    /// encapsulation hot-applies; source and underlay stay pinned while a VRF
+    /// is retained.
     pub srv6_changed: bool,
-    /// `[[srv6_locators]]` changed. Startup-owned locator settings; restart-required.
+    /// `[[srv6_locators]]` changed. Classified by [`Self::srv6_runtime_change`]:
+    /// unused locators hot-apply; a retained VRF's locator stays pinned.
     pub srv6_locators_changed: bool,
+    /// Per-section live and restart-required classification of the three
+    /// `SRv6` VPN-edge sections.
+    #[serde(skip)]
+    pub srv6_runtime_change: Srv6RuntimeChangeClass,
     /// `[security.grpc]` (enforcement mode / principal roles) changed.
     /// The authorization context is built once per listener at startup,
     /// so edits are restart-required and must remain visible in `--diff`.
@@ -4395,6 +4415,7 @@ impl ConfigDiff {
             || (self.fib_tables_changed && !self.fib_tables_requires_restart)
             || self.evpn_runtime_change_class.is_reload_applied()
             || self.interface_only_neighbors_changed
+            || self.srv6_runtime_change.is_live()
             || self.policy_explain_changed
             || self.policy_reject_retention_changed
     }
@@ -4447,9 +4468,7 @@ impl ConfigDiff {
             || !self.bfd_pending.is_empty()
             || self.fib_tables_requires_restart
             || self.managed_netdevs_changed
-            || self.vrfs_changed
-            || self.srv6_changed
-            || self.srv6_locators_changed
+            || self.srv6_runtime_change.is_restart_required()
             || self.security_grpc_changed
             || self.inbound_admission_changed
             || self.flowspec_changed
@@ -5958,6 +5977,24 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             class.supported_sections.push(section.to_string());
         }
     }
+    for (section, changed) in [
+        (
+            TRANSACTION_VRF_SECTION,
+            diff.srv6_runtime_change.vrfs.is_live(),
+        ),
+        (
+            TRANSACTION_SRV6_SECTION,
+            diff.srv6_runtime_change.srv6.is_live(),
+        ),
+        (
+            TRANSACTION_SRV6_LOCATOR_SECTION,
+            diff.srv6_runtime_change.srv6_locators.is_live(),
+        ),
+    ] {
+        if changed {
+            class.supported_sections.push(section.to_string());
+        }
+    }
     // Every catalog executor stages the full snapshot, so neighbors that only
     // spell out their settings need no second executor next to it.
     if (class.supported_sections.iter()).any(|s| TRANSACTION_CATALOG_SECTIONS.contains(&s.as_str()))
@@ -6071,16 +6108,20 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             .restart_required_sections
             .push("[managed_netdevs]".to_string());
     }
-    if diff.vrfs_changed {
-        class.restart_required_sections.push("[[vrfs]]".to_string());
-    }
-    if diff.srv6_changed {
-        class.restart_required_sections.push("[srv6]".to_string());
-    }
-    if diff.srv6_locators_changed {
+    if diff.srv6_runtime_change.vrfs.is_restart_required() {
         class
             .restart_required_sections
-            .push("[[srv6_locators]]".to_string());
+            .push(TRANSACTION_VRF_SECTION.to_string());
+    }
+    if diff.srv6_runtime_change.srv6.is_restart_required() {
+        class
+            .restart_required_sections
+            .push(TRANSACTION_SRV6_SECTION.to_string());
+    }
+    if diff.srv6_runtime_change.srv6_locators.is_restart_required() {
+        class
+            .restart_required_sections
+            .push(TRANSACTION_SRV6_LOCATOR_SECTION.to_string());
     }
     if diff.security_grpc_changed {
         class
@@ -6207,7 +6248,12 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
         .chain(removed)
         .collect();
     let mut note = String::new();
-    if !diff.neighbors.added.is_empty()
+    if diff.srv6_runtime_change.is_live() {
+        note.push_str(
+            "Apply the SRv6 VPN-edge sections ([[vrfs]], [srv6], [[srv6_locators]]) \
+             separately from other runtime changes.\n",
+        );
+    } else if !diff.neighbors.added.is_empty()
         && (!diff.peer_groups.added.is_empty()
             || !diff.policy.definitions_added.is_empty()
             || !diff.policy.neighbor_sets_added.is_empty())
@@ -6495,6 +6541,7 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
     let mut has_dynamic = false;
     let mut has_static_neighbor = false;
     let mut has_catalog = false;
+    let mut has_srv6 = false;
     let mut has_next_session = false;
     for section in sections {
         match section.as_str() {
@@ -6506,6 +6553,7 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
                 has_static_neighbor = true;
             }
             section if TRANSACTION_CATALOG_SECTIONS.contains(&section) => has_catalog = true,
+            section if TRANSACTION_SRV6_SECTIONS.contains(&section) => has_srv6 = true,
             // The FIB executor adopts only the tables; every other one adopts
             // the full candidate, which carries these settings.
             section if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&section) => {
@@ -6526,6 +6574,7 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
             + u8::from(has_dynamic)
             + u8::from(has_static_neighbor)
             + u8::from(has_catalog)
+            + u8::from(has_srv6)
             <= 1
 }
 
@@ -6585,11 +6634,7 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
     // A refused candidate applies nothing: keep the rejection reason but
     // report no applied neighbors/policy or their counts.
     let suppressed = diff.reload_refused();
-    let ([added, changed, removed], (sessions, ranges)) = if suppressed {
-        ([0; 3], (0, 0))
-    } else {
-        (diff.neighbor_counts(), diff.reset_counts())
-    };
+    let ([added, changed, removed], (sessions, ranges)) = applied_counts(diff, suppressed);
     let rotation = diff.live_tcp_ao_rotation();
     let reload_applied = if suppressed {
         serde_json::json!({})
@@ -6629,6 +6674,9 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "evpn_ip_vrfs_changed": diff.evpn_runtime_change_class.is_reload_applied() && diff.evpn_ip_vrfs_changed,
             "ethernet_segments_changed": diff.evpn_runtime_change_class.is_reload_applied() && diff.ethernet_segments_changed,
             "evpn_core_isolation_changed": diff.evpn_runtime_change_class.is_reload_applied() && diff.evpn_core_isolation_changed,
+            "vrfs_changed": diff.srv6_runtime_change.vrfs.is_live() && diff.vrfs_changed,
+            "srv6_changed": diff.srv6_runtime_change.srv6.is_live() && diff.srv6_changed,
+            "srv6_locators_changed": diff.srv6_runtime_change.srv6_locators.is_live() && diff.srv6_locators_changed,
             "effective_neighbor_impact": &diff.effective_neighbor_impact,
         })
     };
@@ -6662,9 +6710,9 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "ethernet_segments_changed": diff.evpn_runtime_change_class.is_restart_required() && diff.ethernet_segments_changed,
             "evpn_core_isolation_changed": diff.evpn_runtime_change_class.is_restart_required() && diff.evpn_core_isolation_changed,
             "managed_netdevs_changed": diff.managed_netdevs_changed,
-            "vrfs_changed": diff.vrfs_changed,
-            "srv6_changed": diff.srv6_changed,
-            "srv6_locators_changed": diff.srv6_locators_changed,
+            "vrfs_changed": diff.srv6_runtime_change.vrfs.is_restart_required() && diff.vrfs_changed,
+            "srv6_changed": diff.srv6_runtime_change.srv6.is_restart_required() && diff.srv6_changed,
+            "srv6_locators_changed": diff.srv6_runtime_change.srv6_locators.is_restart_required() && diff.srv6_locators_changed,
             "security_grpc_changed": diff.security_grpc_changed,
             "inbound_admission_changed": diff.inbound_admission_changed,
             "flowspec_changed": diff.flowspec_changed,
@@ -6683,6 +6731,14 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
     });
     add_diff_details(&mut document, diff);
     document
+}
+
+fn applied_counts(diff: &ConfigDiff, suppressed: bool) -> ([usize; 3], (usize, usize)) {
+    if suppressed {
+        ([0; 3], (0, 0))
+    } else {
+        (diff.neighbor_counts(), diff.reset_counts())
+    }
 }
 
 fn add_diff_details(document: &mut serde_json::Value, diff: &ConfigDiff) {
@@ -7002,6 +7058,14 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
                 style.change_marker
             );
         }
+        if diff.srv6_runtime_change.is_live() {
+            let _ = writeln!(
+                out,
+                "  {} SRv6 VPN-edge changes hot-applied ({})",
+                style.change_marker,
+                diff.srv6_runtime_change.reload_sections().join(", ")
+            );
+        }
     }
 
     let mut restart_sections = Vec::new();
@@ -7039,13 +7103,13 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
     if diff.managed_netdevs_changed {
         restart_sections.push("[managed_netdevs]");
     }
-    if diff.vrfs_changed {
+    if diff.srv6_runtime_change.vrfs.is_restart_required() {
         restart_sections.push("[[vrfs]]");
     }
-    if diff.srv6_changed {
+    if diff.srv6_runtime_change.srv6.is_restart_required() {
         restart_sections.push("[srv6]");
     }
-    if diff.srv6_locators_changed {
+    if diff.srv6_runtime_change.srv6_locators.is_restart_required() {
         restart_sections.push("[[srv6_locators]]");
     }
     if diff.security_grpc_changed {
@@ -7316,6 +7380,7 @@ pub fn diff_config_running(
     // neighbor that they keep is no longer added or removed.
     let mut reload_new = new.clone();
     pin_unreconciled_daemon_runtime_fields(&mut reload_new, old);
+    let srv6_runtime_change = pin_srv6_runtime_fields(&mut reload_new, old);
     // `tcp_mss_changed` keeps the raw difference.
     pin_reload_tcp_mss(&mut reload_new, old);
     let tcp_ao_live_rotation = live_rotation(old, &reload_new);
@@ -7496,6 +7561,7 @@ pub fn diff_config_running(
     {
         global_changes.push(derived_cluster_id_change());
     }
+    let srv6_changed = srv6_sections_changed(old, new);
     let rpki_changes = rpki_restart_required_changes(old.rpki.as_ref(), new.rpki.as_ref());
     let bmp_changes = bmp_restart_required_changes(old.bmp.as_ref(), new.bmp.as_ref());
     let mrt_changes = mrt_restart_required_changes(old.mrt.as_ref(), new.mrt.as_ref());
@@ -7533,9 +7599,10 @@ pub fn diff_config_running(
         evpn_core_isolation_changed: old.evpn_core_isolation != new.evpn_core_isolation,
         evpn_actor_missing,
         managed_netdevs_changed: old.managed_netdevs != new.managed_netdevs,
-        vrfs_changed: old.vrfs != new.vrfs,
-        srv6_changed: old.srv6 != new.srv6,
-        srv6_locators_changed: old.srv6_locators != new.srv6_locators,
+        vrfs_changed: srv6_changed[0],
+        srv6_changed: srv6_changed[1],
+        srv6_locators_changed: srv6_changed[2],
+        srv6_runtime_change,
         security_grpc_changed: old.security != new.security,
         inbound_admission_changed: old.inbound_admission != new.inbound_admission,
         flowspec_changed: old.flowspec != new.flowspec,
@@ -7666,19 +7733,13 @@ pub(crate) fn copy_evpn_runtime_fields(target: &mut Config, source: &Config) {
         .clone_from(&source.evpn_core_isolation);
 }
 
-/// Changed startup-owned `SRv6` VPN-edge sections, in schema order.
-pub(crate) fn srv6_restart_sections(old: &Config, new: &Config) -> Vec<&'static str> {
-    let mut sections = Vec::new();
-    if old.vrfs != new.vrfs {
-        sections.push("[[vrfs]]");
-    }
-    if old.srv6 != new.srv6 {
-        sections.push("[srv6]");
-    }
-    if old.srv6_locators != new.srv6_locators {
-        sections.push("[[srv6_locators]]");
-    }
-    sections
+/// Adopt the post-pin `SRv6` runtime projection. `source` must already have had
+/// [`pin_srv6_runtime_fields`] applied so retained restart fields stay at the
+/// running values.
+pub(crate) fn copy_srv6_runtime_fields(target: &mut Config, source: &Config) {
+    target.vrfs.clone_from(&source.vrfs);
+    target.srv6.clone_from(&source.srv6);
+    target.srv6_locators.clone_from(&source.srv6_locators);
 }
 
 /// Managed devices remain owned by the startup inventory across reloads.
@@ -8100,9 +8161,6 @@ pub(crate) fn pin_unreconciled_daemon_runtime_fields(new_config: &mut Config, cu
     telemetry.grpc_tcp.clone_from(&live.grpc_tcp);
     telemetry.grpc_uds.clone_from(&live.grpc_uds);
     new_config.security.clone_from(&current.security);
-    new_config.vrfs.clone_from(&current.vrfs);
-    new_config.srv6.clone_from(&current.srv6);
-    new_config.srv6_locators.clone_from(&current.srv6_locators);
     new_config
         .inbound_admission
         .clone_from(&current.inbound_admission);
@@ -8137,16 +8195,60 @@ pub(crate) fn pinned_config_error(error: &ConfigError) -> String {
 /// write to the table, and they would stay so if a step in between fails. An
 /// IP-VRF that already runs on the table does not wait for the FIB.
 pub(crate) fn fib_table_handoff_error(new: &Config, running: &Config) -> Option<String> {
-    new.evpn_ip_vrfs.iter().find_map(|vrf| {
-        let table = (running.fib_tables.iter()).find(|table| table.table_id == vrf.table_id)?;
-        let runs = |row: &EvpnIpVrfConfig| row.name == vrf.name && row.table_id == vrf.table_id;
-        if running.evpn_ip_vrfs.iter().any(runs) {
+    new.evpn_ip_vrfs
+        .iter()
+        .find_map(|vrf| {
+            let table = (running.fib_tables.iter()).find(|table| table.table_id == vrf.table_id)?;
+            let runs = |row: &EvpnIpVrfConfig| row.name == vrf.name && row.table_id == vrf.table_id;
+            if running.evpn_ip_vrfs.iter().any(runs) {
+                return None;
+            }
+            Some(format!(
+                "evpn_ip_vrfs[{}]: the running [[fib_tables]] entry {:?} still uses table_id {}. \
+             Move or remove that entry in one reload and add the IP-VRF in the next one",
+                vrf.name, table.name, vrf.table_id
+            ))
+        })
+        .or_else(|| srv6_table_handoff_error(new, running))
+}
+
+/// `SRv6` releases its rows asynchronously. Do not reuse a table in either
+/// direction until the old owner has drained.
+fn srv6_table_handoff_error(new: &Config, running: &Config) -> Option<String> {
+    fn owners(c: &Config) -> impl Iterator<Item = (u32, (&'static str, &str))> {
+        c.fib_tables
+            .iter()
+            .map(|v| (v.table_id, ("fib_tables", v.name.as_str())))
+            .chain(
+                c.evpn_ip_vrfs
+                    .iter()
+                    .map(|v| (v.table_id, ("evpn_ip_vrfs", v.name.as_str()))),
+            )
+            .chain(
+                c.vrfs
+                    .iter()
+                    .map(|v| (v.table_id, ("vrfs", v.name.as_str()))),
+            )
+    }
+    if new.vrfs.is_empty() && running.vrfs.is_empty() {
+        return None;
+    }
+    // An independent EVPN RPC can leave both a running FIB and a different
+    // IP-VRF on one table. Do not overwrite either entry in the inventory.
+    let held: HashMap<_, _> = owners(running)
+        .map(|(id, (section, name))| ((id, section), name))
+        .collect();
+    owners(new).find_map(|(id, (section, name))| {
+        if held.get(&(id, section)) == Some(&name) {
             return None;
         }
+        let (owner, prior) = ["fib_tables", "evpn_ip_vrfs", "vrfs"]
+            .into_iter()
+            .filter(|o| *o != section && (*o == "vrfs" || section == "vrfs"))
+            .find_map(|o| held.get(&(id, o)).map(|prior| (o, prior)))?;
         Some(format!(
-            "evpn_ip_vrfs[{}]: the running [[fib_tables]] entry {:?} still uses table_id {}. \
-             Move or remove that entry in one reload and add the IP-VRF in the next one",
-            vrf.name, table.name, vrf.table_id
+            "{section}[{name}]: the running [[{owner}]] entry {prior:?} still uses table_id {id}. \
+             Move or remove that entry in one reload and add the new owner after cleanup"
         ))
     })
 }
@@ -10117,6 +10219,7 @@ pub fn reject_unappliable_sequential_reload(
     let mut pinned = new.clone();
     pin_reload_tcp_mss(&mut pinned, old);
     pin_unreconciled_daemon_runtime_fields(&mut pinned, old);
+    pin_srv6_runtime_fields(&mut pinned, old);
     let mut blocked = peer_group_file_only_changes(&old.peer_groups, &pinned.peer_groups);
     if interface_only_neighbors_changed(old, &pinned) {
         blocked.push("interface-only [[neighbors]]".to_string());

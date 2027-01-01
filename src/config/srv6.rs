@@ -1,14 +1,14 @@
 //! Parsing and validation for the alpha `[[vrfs]]`, `[srv6]` and
 //! `[[srv6_locators]]` settings, plus the pure SID function assignment.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 
 use rustbgpd_evpn::RouteTarget;
 use rustbgpd_wire::{Ipv6Prefix, RouteDistinguisher};
 
 use super::{
-    Config, ConfigError, Srv6Config, Srv6EncapsulationConfig, Srv6LocatorConfig,
+    Config, ConfigError, Srv6Config, Srv6EncapsulationConfig, Srv6LocatorConfig, VrfConfig,
     VrfSidBehaviorConfig,
 };
 
@@ -657,4 +657,293 @@ fn resolve_srv6_locator(
         node_len: len - block_len,
         usid: cfg.usid,
     })
+}
+
+/// What one `SRv6` VPN-edge section does between the running config and a
+/// candidate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Srv6RuntimeChange {
+    /// The section did not change.
+    #[default]
+    Unchanged,
+    /// Some part of the section hot-applies.
+    Live,
+    /// Some part of the section stays pinned until restart.
+    Restart,
+    /// Live and restart-pinned parts are both present.
+    Mixed,
+}
+
+impl Srv6RuntimeChange {
+    /// True when any part hot-applies.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        matches!(self, Self::Live | Self::Mixed)
+    }
+
+    /// True when any part needs a restart.
+    #[must_use]
+    pub const fn is_restart_required(self) -> bool {
+        matches!(self, Self::Restart | Self::Mixed)
+    }
+}
+
+/// Per-section live and restart-required classification of the three `SRv6`
+/// VPN-edge sections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Srv6RuntimeChangeClass {
+    /// `[[vrfs]]` class.
+    pub vrfs: Srv6RuntimeChange,
+    /// `[srv6]` class.
+    pub srv6: Srv6RuntimeChange,
+    /// `[[srv6_locators]]` class.
+    pub srv6_locators: Srv6RuntimeChange,
+}
+
+impl Srv6RuntimeChangeClass {
+    /// True when any part of the three sections hot-applies.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        self.vrfs.is_live() || self.srv6.is_live() || self.srv6_locators.is_live()
+    }
+
+    /// True when any part of the three sections needs a restart.
+    #[must_use]
+    pub const fn is_restart_required(self) -> bool {
+        self.vrfs.is_restart_required()
+            || self.srv6.is_restart_required()
+            || self.srv6_locators.is_restart_required()
+    }
+
+    /// Sections with a restart-pinned part, in schema order.
+    #[must_use]
+    pub fn restart_sections(self) -> Vec<&'static str> {
+        let mut sections = Vec::new();
+        if self.vrfs.is_restart_required() {
+            sections.push("[[vrfs]]");
+        }
+        if self.srv6.is_restart_required() {
+            sections.push("[srv6]");
+        }
+        if self.srv6_locators.is_restart_required() {
+            sections.push("[[srv6_locators]]");
+        }
+        sections
+    }
+
+    /// Sections with a hot-applied part, in schema order.
+    #[must_use]
+    pub fn reload_sections(self) -> Vec<&'static str> {
+        let mut sections = Vec::new();
+        if self.vrfs.is_live() {
+            sections.push("[[vrfs]]");
+        }
+        if self.srv6.is_live() {
+            sections.push("[srv6]");
+        }
+        if self.srv6_locators.is_live() {
+            sections.push("[[srv6_locators]]");
+        }
+        sections
+    }
+}
+
+fn change_class(live: bool, restart: bool) -> Srv6RuntimeChange {
+    match (live, restart) {
+        (false, false) => Srv6RuntimeChange::Unchanged,
+        (true, false) => Srv6RuntimeChange::Live,
+        (false, true) => Srv6RuntimeChange::Restart,
+        (true, true) => Srv6RuntimeChange::Mixed,
+    }
+}
+
+fn vrfs_semantically_equal(left: &[VrfConfig], right: &[VrfConfig]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut left: Vec<&VrfConfig> = left.iter().collect();
+    let mut right: Vec<&VrfConfig> = right.iter().collect();
+    left.sort_by_key(|vrf| vrf.table_id);
+    right.sort_by_key(|vrf| vrf.table_id);
+    left == right
+}
+
+fn locators_semantically_equal(left: &[Srv6LocatorConfig], right: &[Srv6LocatorConfig]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut left: Vec<&Srv6LocatorConfig> = left.iter().collect();
+    let mut right: Vec<&Srv6LocatorConfig> = right.iter().collect();
+    left.sort_by(|a, b| a.name.cmp(&b.name));
+    right.sort_by(|a, b| a.name.cmp(&b.name));
+    left == right
+}
+
+struct Srv6Projection {
+    vrfs: Vec<VrfConfig>,
+    srv6: Option<Srv6Config>,
+    srv6_locators: Vec<Srv6LocatorConfig>,
+    change: Srv6RuntimeChangeClass,
+}
+
+fn pin_retained_vrfs(
+    current_vrfs: &[VrfConfig],
+    candidate_vrfs: &[VrfConfig],
+) -> (Vec<VrfConfig>, HashSet<usize>) {
+    let old_by_table: HashMap<u32, usize> = current_vrfs
+        .iter()
+        .enumerate()
+        .map(|(index, vrf)| (vrf.table_id, index))
+        .collect();
+    let mut pinned = candidate_vrfs.to_vec();
+    let mut retained_old = HashSet::new();
+
+    for candidate in &mut pinned {
+        let Some(&old_index) = old_by_table.get(&candidate.table_id) else {
+            continue;
+        };
+        let old = &current_vrfs[old_index];
+        if candidate.device != old.device {
+            candidate.device.clone_from(&old.device);
+        }
+        if candidate.locator != old.locator {
+            candidate.locator.clone_from(&old.locator);
+        }
+        if candidate.sid_behavior != old.sid_behavior {
+            candidate.sid_behavior = old.sid_behavior;
+        }
+        retained_old.insert(old_index);
+    }
+    (pinned, retained_old)
+}
+
+fn pin_retained_locators(
+    current_vrfs: &[VrfConfig],
+    retained_old: &HashSet<usize>,
+    current_locators: &[Srv6LocatorConfig],
+    candidate_locators: &[Srv6LocatorConfig],
+) -> Vec<Srv6LocatorConfig> {
+    let retained_locators: HashSet<&str> = retained_old
+        .iter()
+        .filter_map(|&index| current_vrfs[index].locator.as_deref())
+        .collect();
+    let old_locators: HashMap<&str, &Srv6LocatorConfig> = current_locators
+        .iter()
+        .map(|locator| (locator.name.as_str(), locator))
+        .collect();
+    let candidate_by_name: HashMap<&str, &Srv6LocatorConfig> = candidate_locators
+        .iter()
+        .map(|locator| (locator.name.as_str(), locator))
+        .collect();
+    let mut pinned = Vec::new();
+    for old_locator in current_locators {
+        let name = old_locator.name.as_str();
+        if let Some(candidate) = candidate_by_name.get(name) {
+            if retained_locators.contains(name) {
+                pinned.push(old_locator.clone());
+            } else {
+                pinned.push((*candidate).clone());
+            }
+        } else if retained_locators.contains(name) {
+            pinned.push(old_locator.clone());
+        }
+    }
+    for candidate in candidate_locators {
+        if !old_locators.contains_key(candidate.name.as_str()) {
+            pinned.push(candidate.clone());
+        }
+    }
+    pinned
+}
+
+fn pin_global_srv6(
+    current_srv6: Option<&Srv6Config>,
+    candidate_srv6: Option<&Srv6Config>,
+    has_retained_vrf: bool,
+) -> (Option<Srv6Config>, bool, bool) {
+    if !has_retained_vrf {
+        return (
+            candidate_srv6.cloned(),
+            candidate_srv6 != current_srv6,
+            false,
+        );
+    }
+    match (current_srv6, candidate_srv6) {
+        (Some(old), Some(candidate)) => {
+            let mut pinned = candidate.clone();
+            pinned.source_address.clone_from(&old.source_address);
+            pinned.underlay_device.clone_from(&old.underlay_device);
+            let live = old.encapsulation != pinned.encapsulation;
+            let restart = pinned != *candidate;
+            (Some(pinned), live, restart)
+        }
+        (Some(old), None) => (Some(old.clone()), false, true),
+        (None, candidate) => (candidate.cloned(), candidate != current_srv6, false),
+    }
+}
+
+fn project_srv6_runtime(
+    current_vrfs: &[VrfConfig],
+    current_srv6: Option<&Srv6Config>,
+    current_locators: &[Srv6LocatorConfig],
+    candidate_vrfs: &[VrfConfig],
+    candidate_srv6: Option<&Srv6Config>,
+    candidate_locators: &[Srv6LocatorConfig],
+) -> Srv6Projection {
+    let (pinned_vrfs, retained_old) = pin_retained_vrfs(current_vrfs, candidate_vrfs);
+    let pinned_locators = pin_retained_locators(
+        current_vrfs,
+        &retained_old,
+        current_locators,
+        candidate_locators,
+    );
+    let (pinned_srv6, srv6_live, srv6_restart) =
+        pin_global_srv6(current_srv6, candidate_srv6, !retained_old.is_empty());
+    let vrfs_live = !vrfs_semantically_equal(&pinned_vrfs, current_vrfs);
+    let vrfs_restart = !vrfs_semantically_equal(&pinned_vrfs, candidate_vrfs);
+    let locators_live = !locators_semantically_equal(&pinned_locators, current_locators);
+    let locators_restart = !locators_semantically_equal(&pinned_locators, candidate_locators);
+    Srv6Projection {
+        vrfs: pinned_vrfs,
+        srv6: pinned_srv6,
+        srv6_locators: pinned_locators,
+        change: Srv6RuntimeChangeClass {
+            vrfs: change_class(vrfs_live, vrfs_restart),
+            srv6: change_class(srv6_live, srv6_restart),
+            srv6_locators: change_class(locators_live, locators_restart),
+        },
+    }
+}
+pub(crate) fn pin_srv6_runtime_fields(
+    new_config: &mut Config,
+    current: &Config,
+) -> Srv6RuntimeChangeClass {
+    if current.vrfs == new_config.vrfs
+        && current.srv6 == new_config.srv6
+        && current.srv6_locators == new_config.srv6_locators
+    {
+        return Srv6RuntimeChangeClass::default();
+    }
+    let projection = project_srv6_runtime(
+        &current.vrfs,
+        current.srv6.as_ref(),
+        &current.srv6_locators,
+        &new_config.vrfs,
+        new_config.srv6.as_ref(),
+        &new_config.srv6_locators,
+    );
+    new_config.vrfs = projection.vrfs;
+    new_config.srv6 = projection.srv6;
+    new_config.srv6_locators = projection.srv6_locators;
+    projection.change
+}
+
+/// Whether the three sections differ semantically (row order has no effect).
+pub(crate) fn srv6_sections_changed(old: &Config, new: &Config) -> [bool; 3] {
+    [
+        !vrfs_semantically_equal(&old.vrfs, &new.vrfs),
+        old.srv6 != new.srv6,
+        !locators_semantically_equal(&old.srv6_locators, &new.srv6_locators),
+    ]
 }

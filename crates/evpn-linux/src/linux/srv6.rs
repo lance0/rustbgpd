@@ -1849,7 +1849,7 @@ impl SidWatch {
 }
 
 impl super::LinuxDataplane {
-    /// Register the owner's fixed SID set before its first read. A closed
+    /// Replace the owner's SID filter before reading the new roster. A closed
     /// receiver means the multicast listener is unavailable: poll instead.
     pub fn local_sid_events(
         &self,
@@ -1861,9 +1861,7 @@ impl super::LinuxDataplane {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            // One owner per dataplane. A second registration must not take
-            // invalidations away from the first; it falls back to polling.
-            let _ = events.sid.set(SidWatch {
+            events.sid.replace(SidWatch {
                 sids: sids.collect(),
                 wake,
             });
@@ -2021,7 +2019,7 @@ impl EncapWatch {
     }
 }
 impl super::LinuxDataplane {
-    /// Watch the reserved metric in import tables. `None` or lag requires
+    /// Replace the filter on the reserved metric in import tables. `None` or lag requires
     /// reconciliation; subscribers must never use an echo to authorize a write.
     pub fn encap_events(
         &self,
@@ -2034,7 +2032,7 @@ impl super::LinuxDataplane {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            let _ = events.encap.set(EncapWatch {
+            events.encap.replace(EncapWatch {
                 metric,
                 tables: tables.collect(),
                 tx,
@@ -2735,6 +2733,60 @@ mod tests {
         assert_eq!(Route::read(msg), Some(route));
     }
 
+    #[test]
+    fn replacement_filters_watch_the_new_table_and_sid_without_reopening_the_listener() {
+        let events = super::super::vrf_routes::RouteEvents::default();
+        let (wake, prior) = tokio::sync::watch::channel(());
+        let old = "2001:db8:1::1".parse().unwrap();
+        events.sid.replace(SidWatch {
+            sids: [old].into(),
+            wake,
+        });
+        let (wake, current) = tokio::sync::watch::channel(());
+        events.sid.replace(SidWatch {
+            sids: [sid()].into(),
+            wake,
+        });
+        assert!(prior.has_changed().is_err());
+        events.notify_route(
+            &Route::local(old, Behavior::Dt4, 10, 2, 100)
+                .message()
+                .unwrap(),
+        );
+        assert!(!current.has_changed().unwrap());
+        events.notify_route(
+            &Route::local(sid(), Behavior::Dt4, 11, 2, 100)
+                .message()
+                .unwrap(),
+        );
+        assert!(current.has_changed().unwrap());
+
+        let (tx, mut previous) = tokio::sync::broadcast::channel(4);
+        events.encap.replace(EncapWatch {
+            tables: [1000].into(),
+            metric: 71,
+            tx,
+        });
+        let (tx, mut changes) = tokio::sync::broadcast::channel(4);
+        events.encap.replace(EncapWatch {
+            tables: [1001].into(),
+            metric: 71,
+            tx,
+        });
+        assert!(matches!(
+            previous.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ));
+        let route = vpn(Mode::EncapRed);
+        events
+            .encap
+            .get()
+            .unwrap()
+            .route(&route.message().unwrap(), true);
+        let removed = changes.try_recv().unwrap().unwrap();
+        assert_eq!(removed.table, 1001);
+        assert_eq!(removed.current, None);
+    }
     #[test]
     fn sid_notifications_ignore_unrelated_main_rows_but_include_shadow_and_link_loss() {
         let (wake, mut rx) = tokio::sync::watch::channel(());

@@ -992,6 +992,7 @@ The live API returns redacted text / JSON diff buckets and never exports the
 daemon's full config snapshot. Transaction apply is intentionally narrower than
 SIGHUP. You can commit one runtime family at a time (`[[fib_tables]]`,
 `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify,
+the [SRv6 VPN edge](reload-matrix.md#srv6-vpn-edge),
 [adding profiles or editing or removing unused BFD profiles](reload-matrix.md#bfd_profiles), or
 catalog-only policy/neighbor-set/peer-group/global-chain edits). It can also
 commit policy/neighbor-set/peer-group/global-chain edits that only move existing

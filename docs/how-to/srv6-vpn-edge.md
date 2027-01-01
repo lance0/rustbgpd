@@ -108,7 +108,6 @@ sid_behavior = "per_family"
 immediately after the locator. Its value is the table ID for DT46 or
 DT4 and the table ID plus one for DT6. Leave room for both when planning
 tables. Reordering VRFs does not change their SIDs.
-
 ## Check readiness and recovery
 
 ```sh
@@ -134,7 +133,8 @@ before cleanup. A check that gets no answer, for example because links
 change while Linux lists them, proves nothing: announcements, SIDs and
 tunnels stay, `ready` is false, and the reason starts with `check pending`
 until a later check succeeds. There is no time limit. The daemon retries
-after the problem clears.
+activation errors every second except when an uncertain IPv6 reread
+requires the 30-second wait described below.
 
 Reserve the main-table SID `/128` routes (protocol `197`, metric `42760`)
 for rustbgpd. Do not run another writer for those keys. Linux cannot tell
@@ -142,13 +142,62 @@ two identical replacements apart. After a crash, the daemon requires both
 an exact route match and a matching ownership record in `runtime_state_dir`
 from the same boot and network namespace. An unrecognized route blocks
 readiness; inspect it rather than deleting it blindly. A clean stop removes
-the owned routes after withdrawal. After a crash, restart with the same
-configuration and state directory before changing or removing a VRF:
-unconfigured leftovers are not collected.
+the owned routes after withdrawal. After a crash, keep the same private
+state directory. On the next start, the daemon also checks records for
+VRFs no longer in the file, even if the file contains no VRFs. It removes
+owned imports before the corresponding SIDs. It does not adopt a different
+kernel row just because the prefix or protocol matches. If the VRF or the
+underlay interface was created again in the meantime, the daemon removes the
+imports and SIDs that its records prove, then sets the VRF up again.
 
-Changes to any of the three [configuration sections](../reference/configuration.md)
-require a restart. Compressed locators and BGP sessions inside a VRF are
-not supported.
+FRR through 10.7 can keep imported VPN routes in a VRF after Graceful
+Restart even when it has removed the corresponding VPN paths.
+
+After this process has managed a VRF or found an SRv6 ownership record,
+it keeps the forwarding-state bit clear for both VPN families in Graceful
+Restart and Long-Lived Graceful Restart, even after the last VRF is removed.
+A new process with no VRFs or records can advertise preserved forwarding again.
+A reboot clears the kernel routes but not the records, and the daemon never
+deletes records of an earlier boot. After a power loss they keep the bit clear
+until you remove the `srv6-v1-*` and `srv6-encap-v1-*` files whose names do
+not contain the current `/proc/sys/kernel/random/boot_id`.
+
+Before going back to 0.90.4 or older, remove the three sections, reload, and
+wait until `rbgp vrf` lists no VRF. Those versions do not know the sections
+and do not clean up SIDs, imports or records. After a crash the routes stay in
+the kernel until a reboot, or until this version starts again in the same boot.
+
+## Change a running VRF
+
+Provision the Linux device and table first. Add the locator and VRF to the
+file, then send SIGHUP. Alternatively, use [plan and apply](../reference/operations.md#config-diff-dry-run-reload)
+with only these three sections changed. You can request a confirmation
+timer, confirm after checking traffic, or abort to restore the old plan.
+A successful commit accepts the configuration. Check `rbgp vrf` for kernel
+readback, pending cleanup and import counts. The owner retries failed work.
+
+The table ID identifies a VRF. Renaming it keeps its SID. Moving a name to
+another table removes one binding and adds another. To change the prefixes
+advertised, change the connected or static routes in that Linux table.
+The daemon does not move BGP sessions into the VRF.
+
+- A new VRF advertises only after its SIDs pass readback. A new RD gets
+  new announcements before the old keys are withdrawn. If another VRF
+  takes the same RD, the previous owner withdraws first. An export RT
+  change replaces the attributes on the same key, without a withdrawal.
+- An import RT change selects again from the current VPN routes. Removing
+  the last import RT removes owned imports, not local SIDs or exports.
+- To remove a VRF, remove its entry and reload before deleting the Linux
+  device. The daemon waits for the local RIB to accept withdrawals, then
+  removes imports and SIDs before allowing a new binding to claim them.
+  If a removal cannot finish, the daemon retries it. Meanwhile only a VRF
+  that needs the same table or SID waits; other edits take effect.
+  A full peer queue can delay the withdrawal past SID removal. BGP has no
+  withdrawal acknowledgement. A neighbor still using an old
+  SID can lose packets until it processes the withdrawal.
+
+For settings that wait for a restart, see the [reload matrix](../reference/reload-matrix.md#srv6-vpn-edge).
+Compressed locators and BGP sessions inside a VRF are not supported.
 
 ## Send traffic to the remote PE
 
@@ -179,7 +228,8 @@ back toward this PE. For complete runnable examples, see the
 
 Omit `import_route_targets` to export only. A match on any listed target
 is enough. Each VRF selects one remote route per prefix across matching
-RDs. A connected or static route for that prefix takes precedence. Imported
+RDs. If the winning SID is unreachable, the route waits rather than falling
+back to another RD. A connected or static route takes precedence. Imported
 routes use protocol 197, metric 42760, and are never exported as local
 routes. Matching two VRFs' targets on one router does not leak routes
 between them: the daemon skips its own paths and its own next hop.
@@ -199,6 +249,10 @@ Limit what each peer can send with
 `max_prefixes_l3vpn_ipv6_unicast`. A route counts once per Route
 Distinguisher, and every change of a prefix compares all of them.
 
+Budget memory per matching VRF: 100,000 prefixes matching all 50 VRFs
+require about 730 MB for the import entries alone, before container and
+allocator overhead.
+
 `imported_routes` counts selected remote prefixes. `installed_routes`
 counts owned encapsulation routes. Check `waiting_reasons` for a local
 route (`local_route`), missing underlay path (`sid_unreachable`), a path
@@ -215,17 +269,22 @@ too. The daemon does not adopt an identical row installed before its first
 add: the exclusive add fails and the prefix reports `kernel_error` until
 that row is gone. It saves a page of ownership receipts before the first
 add, so a crash between saving a receipt and the add leaves a reservation
-with no kernel row. Recovery clears that reservation when the table read
-has no ambiguous key at metric 42760; otherwise it keeps the reservation
-until a clean recovery. A crash after an add is adopted only with both the
+with no kernel row. Linux can skip a live row while routes are changing.
+Before clearing missing imports or SID receipts, rustbgpd reads up to two
+more times, half a second apart. Missing imports share the table reads.
+A failed read or ambiguous import key keeps the unproven receipts. A row
+missed on all three reads can remain in Linux without a receipt. An IPv6 add
+or replacement in the same table during a reread, or a gap in notifications,
+keeps the receipt and delays verification for 30 seconds. A crash after an add is adopted only with both the
 exact row and its receipt. Because rows carry no owner, an identical row
 that exists with a matching receipt cannot be told apart from the daemon's
 own row.
 
 After a crash, the daemon keeps matching receipted routes while neighbors
-replay their tables. If the receipt file has slots, recovery scans once,
+replay their tables. If the receipt file has slots, recovery scans the table,
 reuses unchanged rows and arms a 30-second replay deadline from that scan;
-later VPN pages do not extend it. During the window, a survivor with no
+later VPN pages do not extend it. A matching route without a Prefix-SID
+ends grace for that prefix immediately. During the window, a survivor with no
 refreshed SID gets grace only for reachability: a missing VRF binding or
 confirmed source mismatch removes the row. An unanswered first source check
 keeps matching rows but cannot authorize new ones. A survivor whose VRF or

@@ -61,8 +61,8 @@ use crate::config::{
     TRANSACTION_NEXT_SESSION_SECTIONS, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
     TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
     TRANSACTION_POLICY_LIVE_IMPACT_SECTION, TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
-    TRANSACTION_SESSION_RESHAPE_SECTION, describe_neighbor_changes, diff_config_running,
-    diff_config_with, diff_neighbors, normalized_discard_path_attributes,
+    TRANSACTION_SESSION_RESHAPE_SECTION, TRANSACTION_SRV6_SECTIONS, describe_neighbor_changes,
+    diff_config_running, diff_config_with, diff_neighbors, normalized_discard_path_attributes,
     transaction_keeps_session,
 };
 use crate::fib_table_control::{
@@ -3552,6 +3552,28 @@ async fn commit_apply_family_inner(
                 Some(update_group_impact),
             ))
         }
+        ApplyFamily::Srv6 => {
+            sessions.dynamic_bounce = commit_candidate_snapshot_locked(
+                &deps.peer_mgr_tx,
+                peer_mgr_internal_tx,
+                config_tx,
+                candidate_toml,
+                &candidate,
+                scope,
+                progress,
+            )
+            .await?;
+            Ok(committable_response(
+                post_commit_runtime_snapshot_token,
+                supported_sections,
+                format!(
+                    "Committed SRv6 VPN-edge runtime config transaction.\n{} VRF(s), {} locator(s) configured. Check convergence with rbgp vrf.\n",
+                    candidate.vrfs.len(),
+                    candidate.srv6_locators.len()
+                ),
+                Some(update_group_impact),
+            ))
+        }
         ApplyFamily::CatalogSnapshot => {
             sessions.dynamic_bounce = commit_candidate_snapshot_locked(
                 &deps.peer_mgr_tx,
@@ -3890,6 +3912,7 @@ enum ApplyFamily {
     LivePolicyImpact,
     PeerSessionReshape,
     StaticNeighbors,
+    Srv6,
 }
 
 fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
@@ -3911,6 +3934,14 @@ fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
         }
         [section] if section == TRANSACTION_FIB_SECTION => Some(ApplyFamily::FibTables),
         [section] if section == TRANSACTION_DYNAMIC_SECTION => Some(ApplyFamily::DynamicNeighbors),
+        sections
+            if !sections.is_empty()
+                && sections
+                    .iter()
+                    .all(|s| TRANSACTION_SRV6_SECTIONS.contains(&s.as_str())) =>
+        {
+            Some(ApplyFamily::Srv6)
+        }
         // A live-impact transaction carries the `[policy] live impact` marker
         // alongside the catalog record section(s) it stems from. It supersedes
         // the catalog executor: catalog-only stages a snapshot, but a live
