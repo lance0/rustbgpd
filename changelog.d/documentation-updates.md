@@ -14,8 +14,9 @@
   restart. Advertised does not mean captured on wire. Minor releases may
   correct documented RFC deviations. Never reuse a deleted FlowSpec key's
   revision: a late delete can remove its replacement.
-- `rustbgpd(8)` requires `[global].listen_port` (no default). The security
-  reference lists native gRPC mTLS clients supporting ML-DSA certificates.
+- `rustbgpd(8)` now documents that `[global].listen_port` has no default.
+  The security reference lists native gRPC mTLS clients that support
+  ML-DSA certificates.
   Prefer AES-CMAC or HMAC-SHA-256 for new TCP-AO keys. Existing certificates
   and keys still work.
 - [CLI exits](../crates/cli/README.md#exit-codes) cover general errors for

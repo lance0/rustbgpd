@@ -11,8 +11,9 @@
   and rejects actions. Withdrawals omit empty `from`. EVPN route types outside
   1–6 and BGP-LS `--nlri-type` outside 1–65535 exit 64.
 - `rbgp diff advertised` skips eBGP LOCAL_PREF and needs `GetGlobal` (same
-  access as `ListNeighbors`). `neighbor` shows drains before discovery.
-  `policy get` shows AS path length, LOCAL_PREF and MED bounds.
+  access as `ListNeighbors`). `rbgp neighbor` shows `GShut Advertise Intent`
+  for an interface-only neighbor before discovery. `policy get` shows AS
+  path length, LOCAL_PREF and MED bounds.
 - `GetValidationPolicyPosture` returns `ENFORCED` and doctor stops warning for
   invalid-route rejection after loops, `prepend` or `remove`. Best-path and
   export explanations keep Add-Path ranks, IDs and client traces consistent

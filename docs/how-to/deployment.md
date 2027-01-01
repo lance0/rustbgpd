@@ -1291,9 +1291,14 @@ For your own deployment:
   `rejected_no_effect` at `parse.preflight`; keep the file owned by 999 with
   mode `0600`, or readable by group 999.
 
-  To upgrade, stop the container and repeat this `docker run` command with the
-  new image tag; the config and state stay in the two host directories. Follow
-  [Upgrade](#upgrade) for the checks before and after.
+  Before stopping, follow [Upgrade](#upgrade) with the candidate binaries
+  and the mounted directories. Use the running container's `rbgp` for
+  preparation (`docker exec rustbgpd rbgp prepare-restart`), then
+  `docker stop rustbgpd`, not `rbgp shutdown`. Repeat the offline checks
+  before repeating `docker run` with the new tag and the same mounts.
+  For a downgrade, choose the [rollback procedure](#rollback) first:
+  a kernel route installer going back to 0.90.4 must stop **without**
+  preparation.
 
   Docker sets
   `net.ipv4.ip_unprivileged_port_start=0` inside its default bridge network
@@ -2721,10 +2726,12 @@ once on VPN, labeled and BGP-LS route listings.
    A pending transaction turns the check red. Wait while it applies or an
    automatic rollback is due. With a live confirmation deadline, verify
    the change and run `rbgp config confirm <id>` or `rbgp config abort <id>`.
-   If rollback failed, retry abort, confirm, or restart for a boot revert.
-   For an ambiguous outcome, restart for a boot revert.
+   After a failed rollback, read `rbgp config status` before trying again.
+   If the outcome is ambiguous or the daemon requires recovery, restart
+   the **running release** for a boot revert. Do not switch versions yet.
    [Check the outcome](../reference/operations.md#config-diff-dry-run-reload)
-   before proceeding.
+   before proceeding. Reconcile any staged config with the result and
+   repeat both `--check --strict` and `doctor --pre-upgrade`.
 
    The check is also red while a runtime-config change is settling, if the
    file and live daemon differ on RFC 8212 epoch or posture, or if evidence
@@ -3001,7 +3008,9 @@ Version 0.90.4 can read the history entry but reject the config inside
 it. Preview with `rbgp config diff --history N` even if `rbgp config history`
 lists the entry as eligible. An error about a missing or changed external
 source can also mean that the entry uses a newer setting such as
-`[[fib_tables]].protocol`. Use the saved, checked config instead.
+`[[fib_tables]].protocol` or `[[fib_tables]].policy`. In that case
+0.90.4 exits 2 even if no external file changed. Use the saved, checked
+config instead.
 
 For a rollback to v0.64.0 that needs an epoch-aware config converted, v0.83.0
 was the last release with the Linux `downgrade-v0.64` action. Extract both
@@ -3103,6 +3112,13 @@ with `unsupported_version` and move an empty v6 receipt to
 See [which receipt
 version the daemon writes](../reference/configuration.md#changing-the-route-protocol).
 
+When preparing the **rollback file**, leave out `protocol` (even 186)
+and `policy` on every `[[fib_tables]]` entry. Version 0.90.4 rejects both
+and may report only the first one. Removing `policy` can install routes
+the filter rejected. Restore the old restrictions if they still admit
+only the intended routes. Otherwise omit that table. Do not remove the
+filter from the running table as an intermediate step.
+
 1. Write down every combination of `table_id`, `metric` and `protocol` used
    since the upgrade, also for tables you removed (protocol 186 if you never
    set one). Keep the configuration, the state directory and the installed
@@ -3145,9 +3161,7 @@ version the daemon writes](../reference/configuration.md#changing-the-route-prot
    [ownership](#remove-leftover-kernel-routes) before deleting anything.
 5. Do the offline checks described under [Rollback](#rollback). Then install
    the older package and the preflighted rollback config, and start the daemon.
-   Leave `protocol` out of every `[[fib_tables]]` entry: version 0.90.4 rejects
-   the key even when set to 186. If systemd refuses the start, run
-   `reset-failed` as in step 2.
+   If systemd refuses the start, run `reset-failed` as in step 2.
 
 ##### Remove leftover kernel routes
 

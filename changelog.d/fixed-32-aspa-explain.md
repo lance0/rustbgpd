@@ -7,5 +7,6 @@
   unchanged.
 - Import explain reports `withdrawn`, not `permit`, for plain or Add-Path
   unicast omitted at enhanced refresh end or timeout. `CACHE_DISABLED` and
-  nonzero CLI exit apply even with a path ID. Canceling an RT or RO in another
-  encoding no longer duplicates statement changes.
+  nonzero CLI exit apply even with a path ID. Canceling a Route Target or Route
+  Origin staged in another extended-community encoding no longer prints
+  duplicate statement changes.
