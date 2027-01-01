@@ -119,7 +119,11 @@ impl ResolvedGeneration {
     fn policy_target(&self, peer: &PeerKey) -> Option<&ResolvedPeerPolicy> {
         self.policy_targets
             .binary_search_by(|target| {
-                (target.address, &target.interface).cmp(&(peer.address, &peer.interface))
+                (target.address, &target.interface, &target.vrf).cmp(&(
+                    peer.address,
+                    &peer.interface,
+                    &peer.vrf,
+                ))
             })
             .ok()
             .map(|index| &self.policy_targets[index])
@@ -362,7 +366,7 @@ impl PeerManager {
                         .policy_targets
                         .append(&mut resolved.retirement_pins);
                     resolved.policy_targets.sort_unstable_by(|a, b| {
-                        (a.address, &a.interface).cmp(&(b.address, &b.interface))
+                        (a.address, &a.interface, &a.vrf).cmp(&(b.address, &b.interface, &b.vrf))
                     });
                 }
                 dependents
@@ -383,11 +387,10 @@ impl PeerManager {
             let replaced_members = resolved.add.iter().filter(|next| {
                 resolved
                     .retiring
-                    .contains(&PeerKey::new(next.address, None))
+                    .contains(&PeerKey::new(next.address, None, next.vrf.clone()))
             });
-            holds.extend(resolved.replace.iter().chain(replaced_members).map(|next| {
-                rustbgpd_rib::PeerEndpoint::new(next.address, next.interface.as_deref())
-            }));
+            let replaced = resolved.replace.iter().chain(replaced_members);
+            holds.extend(replaced.map(|next| next.key().rib_endpoint()));
         }
         let held = !holds.is_empty();
         if held {
@@ -744,11 +747,11 @@ impl PeerManager {
             .policy_priors
             .iter()
             .flatten()
-            .map(|prior| PeerKey::new(prior.address, prior.interface.clone()))
+            .map(ResolvedPeerPolicy::key)
             .collect();
         let mut retention_off = Vec::new();
         for (mut next, mut prior) in resolved.hot {
-            let peer = PeerKey::new(next.address, next.interface.clone());
+            let peer = next.key();
             // An unwind evaluates the kept routes again, and a session that
             // dropped them has only Route Refresh to replace them. So
             // `retain_pre_policy` goes off after the last step that can fail.
@@ -893,7 +896,7 @@ impl PeerManager {
         // not recoverable from either static neighbor catalog.
         let mut displaced = BTreeMap::new();
         for config in resolved.add {
-            let peer = PeerKey::new(config.address, config.interface.clone());
+            let peer = config.key();
             if let Some(member) = self.peers.get(&peer) {
                 displaced.insert(peer.clone(), member.peer_group.clone());
             }
@@ -1015,7 +1018,7 @@ impl PeerManager {
             })
         }));
         for config in applied.reshape_priors.iter().flatten() {
-            let key = PeerKey::new(config.address, config.interface.clone());
+            let key = config.key();
             sessions.insert(key.clone());
             after_policy_step.insert(key);
         }
@@ -1025,7 +1028,7 @@ impl PeerManager {
             applied
                 .hot_priors
                 .into_iter()
-                .map(|(config, _)| PeerKey::new(config.address, config.interface)),
+                .map(|(config, _)| PeerKey::new(config.address, config.interface, config.vrf)),
         );
         self.publish_reload_generation_events(
             &prior_config,
@@ -1155,9 +1158,11 @@ impl PeerManager {
                 .peer_group_hot_cohort(candidate, name, &[])
                 .map_err(|error| error.to_string())?;
             // Not a member that an added neighbor is about to replace.
-            resolved.hot.extend(cohort.into_iter().filter(|(next, _)| {
-                !kinds.contains_key(&PeerKey::new(next.address, next.interface.clone()))
-            }));
+            resolved.hot.extend(
+                cohort
+                    .into_iter()
+                    .filter(|(next, _)| !kinds.contains_key(&next.key())),
+            );
         }
 
         // Skipping a policy install alone would leave the old session reading
@@ -1216,6 +1221,7 @@ impl PeerManager {
                 needs_pin.then(|| ResolvedPeerPolicy {
                     address: peer.address,
                     interface: peer.interface.clone(),
+                    vrf: peer.vrf.clone(),
                     import_policy: managed.import_policy.as_ref().map(&mut pin),
                     export_policy: managed.export_policy.as_ref().map(&mut pin),
                 })
@@ -1293,6 +1299,7 @@ impl PeerManager {
                 resolved.policy_targets.push(ResolvedPeerPolicy {
                     address: peer.address,
                     interface: peer.interface.clone(),
+                    vrf: peer.vrf.clone(),
                     import_policy: chains.import,
                     export_policy: chains.export,
                 });
@@ -1380,9 +1387,7 @@ impl PeerManager {
         }
         let ended = &applied.ended_members;
         if let Some(priors) = &mut applied.policy_priors {
-            priors.retain(|prior| {
-                !ended.contains(&PeerKey::new(prior.address, prior.interface.clone()))
-            });
+            priors.retain(|prior| !ended.contains(&prior.key()));
         }
         if let Some(dependents) = &mut applied.dataset_dependents {
             dependents.retain(|dependent| !ended.contains(&dependent.peer));
@@ -1394,7 +1399,7 @@ impl PeerManager {
             }
         }
         for removed in applied.removed.into_iter().rev() {
-            let peer = PeerKey::new(removed.config.address, removed.config.interface.clone());
+            let peer = removed.config.key();
             if let Err(error) = self
                 .add_peer_with_admin_state(removed.config, removed.enabled)
                 .await
@@ -1437,7 +1442,7 @@ impl PeerManager {
         }
         let mut stops_pending = Vec::new();
         for (prior, latch) in applied.hot_priors.into_iter().rev() {
-            let peer = PeerKey::new(prior.address, prior.interface.clone());
+            let peer = prior.key();
             let disabled = prior.restore_admin_enabled == Some(false);
             let step_reads = Self::unwind_read_admission(
                 &failures,

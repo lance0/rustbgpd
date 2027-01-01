@@ -282,6 +282,7 @@ async fn a_newer_staged_context_survives_an_old_end_after_it() {
     let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
         "127.0.0.1".parse().unwrap(),
         None,
+        None,
     ));
     for session_id in [1, 2] {
         rib_tx

@@ -1223,6 +1223,7 @@ async fn check_unanswered_prepare(timeout: bool) {
         .map(|resolved| ResolvedPeerPolicy {
             address: resolved.transport_config.remote_addr.ip(),
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: resolved.export_policy,
         })
@@ -1591,6 +1592,7 @@ async fn restore_after_rejection(leftover: bool) -> Vec<Vec<IpAddr>> {
             target.then_some(ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: resolved.import_policy,
                 export_policy: resolved.export_policy,
             })

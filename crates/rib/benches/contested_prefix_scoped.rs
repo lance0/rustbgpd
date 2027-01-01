@@ -65,6 +65,7 @@ fn handle(address: &str, interface: Option<&str>) -> PeerId {
     PeerId::allocate(PeerEndpoint::new(
         address.parse().expect("fixture address"),
         interface,
+        None,
     ))
 }
 

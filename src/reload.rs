@@ -258,6 +258,7 @@ pub(crate) fn build_peer_mgr_config(
     PeerManagerNeighborConfig {
         address: tc.remote_addr.ip(),
         interface: tc.peer_interface.clone(),
+        vrf: tc.vrf.clone(),
         scope_id: tc.peer_scope_id,
         remote_asn: tc.peer.remote_asn,
         remote_asn_external: tc.peer.remote_asn_external,
@@ -499,6 +500,7 @@ fn neighbor_peer_key(neighbor: &config::Neighbor) -> rustbgpd_api::peer_types::P
             .parse()
             .expect("validated neighbor address"),
         neighbor.interface.clone(),
+        neighbor.vrf(),
     )
 }
 
@@ -1136,6 +1138,7 @@ fn prepare_tcp_ao_rotation_plan(
                                 rustbgpd_api::peer_types::PeerKey::new(
                                     address,
                                     neighbor.interface.clone(),
+                                    neighbor.vrf(),
                                 ),
                                 keyring,
                             )
@@ -1677,7 +1680,7 @@ async fn hot_peer_step(
     progress: &mut SighupMutationProgress<'_>,
     config: PeerManagerNeighborConfig,
 ) -> Result<(), OwnedStepFailure> {
-    let peer = rustbgpd_api::peer_types::PeerKey::new(config.address, config.interface.clone());
+    let peer = config.key();
     match dispatch_actor_mutation_step(peer_mgr_tx, progress, |reply| {
         PeerManagerCommand::HotUpdatePeer { config, reply }
     })
@@ -8913,8 +8916,8 @@ hold_time = 90
                 &baseline_toml().replace("asn = 65001", &format!("asn = 65001\n{knob} = true")),
             );
             let failed = [
-                rustbgpd_api::peer_types::PeerKey::new("10.0.0.2".parse().unwrap(), None),
-                rustbgpd_api::peer_types::PeerKey::new("10.0.0.9".parse().unwrap(), None),
+                rustbgpd_api::peer_types::PeerKey::new("10.0.0.2".parse().unwrap(), None, None),
+                rustbgpd_api::peer_types::PeerKey::new("10.0.0.9".parse().unwrap(), None, None),
             ];
             let partial = HonorKnobPartial {
                 targeted: 3,
@@ -9031,7 +9034,11 @@ hold_time = 90
                 .send(Err(HonorKnobPartial {
                     targeted: 1,
                     failed: vec![(
-                        rustbgpd_api::peer_types::PeerKey::new("10.0.0.2".parse().unwrap(), None),
+                        rustbgpd_api::peer_types::PeerKey::new(
+                            "10.0.0.2".parse().unwrap(),
+                            None,
+                            None,
+                        ),
                         "route refresh owed".to_string(),
                     )],
                 }))
@@ -9160,6 +9167,7 @@ hold_time = 90
                             failed: vec![(
                                 rustbgpd_api::peer_types::PeerKey::new(
                                     "10.0.0.2".parse().unwrap(),
+                                    None,
                                     None,
                                 ),
                                 "hot-apply: session timed out".to_string(),
@@ -10292,6 +10300,7 @@ hold_time = 90
                                 PeerReconcileEffect::Added(rustbgpd_api::peer_types::PeerKey::new(
                                     peer.address,
                                     peer.interface,
+                                    None,
                                 ))
                             }))
                             .chain(changed.into_iter().map(|peer| {
@@ -10299,6 +10308,7 @@ hold_time = 90
                                     rustbgpd_api::peer_types::PeerKey::new(
                                         peer.address,
                                         peer.interface,
+                                        None,
                                     ),
                                 )
                             }))
@@ -10374,6 +10384,7 @@ hold_time = 90
                                     rustbgpd_api::peer_types::PeerKey::new(
                                         config.address,
                                         config.interface,
+                                        None,
                                     ),
                                 )
                             })
@@ -10724,6 +10735,7 @@ hold_time = 90
             let key = |row| {
                 rustbgpd_api::peer_types::PeerKey::new(
                     format!("10.0.1.{row}").parse().unwrap(),
+                    None,
                     None,
                 )
             };
@@ -11895,6 +11907,7 @@ remote_asn = 65030
                                     rustbgpd_api::peer_types::PeerKey::new(
                                         peer.address,
                                         peer.interface,
+                                        None,
                                     ),
                                 )
                             });
@@ -12294,6 +12307,7 @@ remote_asn = 65030
         let bound = PeerId::allocate_interface_only(PeerEndpoint::new(
             "fe80::2".parse().unwrap(),
             Some("swp1"),
+            None,
         ));
         // The source is eBGP so its routes reach an iBGP peer; that peer
         // needs no export policy (RFC 8212).
@@ -12925,6 +12939,7 @@ remote_asn = 65030
                                 PeerReconcileEffect::Added(rustbgpd_api::peer_types::PeerKey::new(
                                     peer.address,
                                     peer.interface,
+                                    None,
                                 ))
                             }))
                             .chain(changed.into_iter().map(|peer| {
@@ -12932,6 +12947,7 @@ remote_asn = 65030
                                     rustbgpd_api::peer_types::PeerKey::new(
                                         peer.address,
                                         peer.interface,
+                                        None,
                                     ),
                                 )
                             }))
@@ -14295,6 +14311,7 @@ tcp_ao = [
                                     rustbgpd_api::peer_types::PeerKey::new(
                                         config.address,
                                         config.interface,
+                                        None,
                                     ),
                                 )
                             })
@@ -14642,10 +14659,11 @@ tcp_ao = [
                     effects: vec![PeerReconcileEffect::Replaced(PeerKey::new(
                         changed[0].address,
                         None,
+                        None,
                     ))],
                     failures: vec![ReconcileFailure {
                         kind: ReconcileFailureKind::Add,
-                        peer: PeerKey::new(added[0].address, None),
+                        peer: PeerKey::new(added[0].address, None, None),
                         error: "a dynamic peer that an operator disabled".to_string(),
                     }],
                     ..Default::default()
@@ -14773,7 +14791,7 @@ tcp_ao = [
             else {
                 panic!("expected the replacement");
             };
-            let peer = PeerKey::new(changed[0].address, None);
+            let peer = PeerKey::new(changed[0].address, None, None);
             let _ = reply.send(PeerReconcileOutcome {
                 effects: vec![PeerReconcileEffect::RemovedForFailedReplacement(
                     peer.clone(),
@@ -14884,7 +14902,7 @@ tcp_ao = [
                         forgotten.push(owner);
                     }
                     let endpoint =
-                        rustbgpd_rib::PeerEndpoint::new("10.0.0.9".parse().unwrap(), None);
+                        rustbgpd_rib::PeerEndpoint::new("10.0.0.9".parse().unwrap(), None, None);
                     assert_eq!(
                         forgotten,
                         [
@@ -15102,6 +15120,7 @@ tcp_ao = [
                                 peer: rustbgpd_api::peer_types::PeerKey::new(
                                     config.address,
                                     config.interface,
+                                    None,
                                 ),
                                 error: "injected".to_string(),
                             })
@@ -20018,6 +20037,7 @@ remote_asn = 65002
                 peer: rustbgpd_api::peer_types::PeerKey {
                     address: "10.0.0.2".parse().unwrap(),
                     interface: None,
+                    vrf: None,
                 },
                 ack: Some(ConfigPersistAck::immediate(second_ack_tx)),
             })
@@ -21721,6 +21741,7 @@ hold_time = 90
                     reply
                         .send(vec![rustbgpd_api::peer_types::PeerKey::new(
                             "10.0.0.2".parse::<std::net::IpAddr>().unwrap(),
+                            None,
                             None,
                         )])
                         .unwrap();

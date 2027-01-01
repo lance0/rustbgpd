@@ -1467,6 +1467,7 @@ fn labeled_pages_walk_same_address_neighbors_once_each() {
         PeerId::allocate(crate::PeerEndpoint::new(
             "fe80::1".parse().unwrap(),
             Some(name),
+            None,
         ))
     };
     let (eth0, eth1) = (scoped("eth0"), scoped("eth1"));

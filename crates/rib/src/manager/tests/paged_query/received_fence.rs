@@ -529,7 +529,7 @@ fn clear(manager: &mut RibManager, peer: PeerId, how: Clear) {
         }
         Clear::Rebind => manager.handle_update(RibUpdate::RebindPeer {
             peer,
-            endpoint: crate::PeerEndpoint::new("fe80::9".parse().unwrap(), Some("swp1")),
+            endpoint: crate::PeerEndpoint::new("fe80::9".parse().unwrap(), Some("swp1"), None),
         }),
         Clear::Replacement => {
             let _rx = peer_up_direct_with_options(manager, peer, session_id + 1, vec![]);
@@ -567,6 +567,7 @@ fn clearing_a_source_refuses_its_walk_before_and_after_repopulation() {
             PeerId::allocate(crate::PeerEndpoint::new(
                 "fe80::1".parse().unwrap(),
                 Some(interface),
+                None,
             ))
         });
         let rows = |peer: PeerId, from: Ipv4Addr| -> Vec<Route> {

@@ -1575,6 +1575,7 @@ impl PeerManager {
                 .then(|| rustbgpd_api::peer_types::ResolvedPeerPolicy {
                     address: bound.address,
                     interface: Some(interface.to_owned()),
+                    vrf: None,
                     import_policy: chains.0,
                     export_policy: chains.1,
                 })
@@ -1641,7 +1642,11 @@ impl PeerManager {
             let Ok(IpAddr::V6(address)) = neighbor.address.parse::<IpAddr>() else {
                 continue;
             };
-            let key = PeerKey::new(IpAddr::V6(address), neighbor.interface.clone());
+            let key = PeerKey::new(
+                IpAddr::V6(address),
+                neighbor.interface.clone(),
+                neighbor.vrf(),
+            );
             // A static neighbor replacing an interface-only stanza at its
             // learned address on the same interface would meet the
             // still-bound peer, whose key it shares, after the effects.
@@ -2511,7 +2516,7 @@ impl PeerManager {
         if let Some(holder) = self.bmp_identity_holder(address) {
             return Some(("bmp_identity_conflict", format!("held by {holder}")));
         }
-        let key = PeerKey::new(IpAddr::V6(address), Some(name.to_owned()));
+        let key = PeerKey::new(IpAddr::V6(address), Some(name.to_owned()), None);
         self.shared_address_feature_conflict(&key, &self.current_config)
             .map(|reason| ("shared_address_feature", reason))
             .or_else(|| {
@@ -3479,7 +3484,7 @@ impl PeerManager {
             ));
         }
         let (neighbor, mut config) = self.bound_peer_config(name, endpoint)?;
-        let key = PeerKey::new(IpAddr::V6(endpoint.address), Some(name.to_owned()));
+        let key = PeerKey::new(IpAddr::V6(endpoint.address), Some(name.to_owned()), None);
         let mut bfd = crate::bfd_runtime::bound_session_params(
             &self.current_config,
             &neighbor,
@@ -3507,7 +3512,8 @@ impl PeerManager {
         // or the next binding's, settles it.
         let rib_peer = self.port_mut(name).rib_peer;
         if let Some(rib_peer) = rib_peer {
-            let next = rustbgpd_rib::PeerEndpoint::new(IpAddr::V6(endpoint.address), Some(name));
+            let next =
+                rustbgpd_rib::PeerEndpoint::new(IpAddr::V6(endpoint.address), Some(name), None);
             let sent = self.rib_tx.try_send(rustbgpd_rib::RibUpdate::RebindPeer {
                 peer: rib_peer,
                 endpoint: next,

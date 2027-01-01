@@ -245,10 +245,10 @@ async fn a_retained_identitys_bfd_session_ends_with_its_session() {
     assert!(lab.member(MEMBER).is_some(), "registered");
     // Validate the OPEN so the identity can be retained.
     let managed = &lab.mgr.peers[&key(MEMBER)];
-    managed
-        .transport_config
-        .rib_peer
-        .resolve(|| rustbgpd_rib::PeerEndpoint::new(MEMBER, None), 65002);
+    managed.transport_config.rib_peer.resolve(
+        || rustbgpd_rib::PeerEndpoint::new(MEMBER, None, None),
+        65002,
+    );
     lab.idle(
         MEMBER,
         SessionEndRetention {

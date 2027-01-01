@@ -104,7 +104,7 @@ pub(crate) fn scoped_link_local(value: &str, interface: &str) -> Option<PeerKey>
     };
     let address: IpAddr = literal.parse().ok()?;
     (is_scoped_address(address) && valid_interface_name(scope))
-        .then(|| PeerKey::new(address, Some(scope.to_owned())))
+        .then(|| PeerKey::new(address, Some(scope.to_owned()), None))
 }
 
 /// [`parse_neighbor`] against a roster snapshot the caller already holds,
@@ -156,7 +156,7 @@ pub(crate) fn parse_neighbor_in(
             format!("{field} {value:?}: {scope:?} is not a valid interface name"),
         )),
         (_, scope) => {
-            let key = PeerKey::new(address, scope.map(str::to_string));
+            let key = PeerKey::new(address, scope.map(str::to_string), None);
             if key.interface.is_some() {
                 let candidates = scoped_candidates(roster, address);
                 if !candidates.is_empty() && !candidates.contains(&key.label()) {
@@ -272,7 +272,11 @@ mod tests {
         let peers = keys
             .iter()
             .map(|(address, interface)| ImportRosterPeer {
-                key: PeerKey::new(address.parse().unwrap(), interface.map(str::to_string)),
+                key: PeerKey::new(
+                    address.parse().unwrap(),
+                    interface.map(str::to_string),
+                    None,
+                ),
                 session_id: 1,
                 publication: tokio::sync::watch::channel(None).1,
                 rib_peer: rustbgpd_transport::RibPeerSlot::default(),
@@ -324,7 +328,7 @@ mod tests {
     #[test]
     fn scoped_and_structured_link_local_are_accepted() {
         let (_publisher, reader) = roster(&[("fe80::1", Some("eth0"))]);
-        let expected = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
+        let expected = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()), None);
         for (value, interface) in [
             ("fe80::1%eth0", ""),
             ("fe80::1", "eth0"),
@@ -388,7 +392,11 @@ mod tests {
             ("uplink%1", "fe80::1%uplink%1"),
         ] {
             let (_publisher, reader) = roster(&[("fe80::1", Some(interface))]);
-            let expected = PeerKey::new("fe80::1".parse().unwrap(), Some(interface.to_string()));
+            let expected = PeerKey::new(
+                "fe80::1".parse().unwrap(),
+                Some(interface.to_string()),
+                None,
+            );
             for (value, scope) in [(scoped, ""), ("fe80::1", interface)] {
                 assert_eq!(
                     parse_neighbor("neighbor_address", value, scope, Some(&reader)).unwrap(),
@@ -428,16 +436,17 @@ mod tests {
             scoped_link_local("fe80::1%eth0", ""),
             Some(PeerKey::new(
                 "fe80::1".parse().unwrap(),
-                Some("eth0".into())
+                Some("eth0".into()),
+                None
             ))
         );
     }
 
     #[test]
     fn scope_is_part_of_the_page_identity() {
-        let eth0 = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
-        let eth1 = PeerKey::new("fe80::1".parse().unwrap(), Some("eth1".to_string()));
-        let numbered = PeerKey::new("192.0.2.1".parse().unwrap(), None);
+        let eth0 = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()), None);
+        let eth1 = PeerKey::new("fe80::1".parse().unwrap(), Some("eth1".to_string()), None);
+        let numbered = PeerKey::new("192.0.2.1".parse().unwrap(), None, None);
         let base = || "rp:abc".to_string();
         assert_eq!(scoped_identity(base(), Some(&numbered)), base());
         assert_eq!(scoped_identity(base(), None), base());

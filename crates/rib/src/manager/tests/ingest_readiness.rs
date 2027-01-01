@@ -570,6 +570,7 @@ fn orr_rebuild_is_owed_only_across_consecutive_bgpls_updates() {
     let deleted = PeerId::allocate(crate::PeerEndpoint::new(
         "fe80::9".parse().unwrap(),
         Some("eth0"),
+        None,
     ));
     burst.manager.handle_update(RibUpdate::PeerDeleted {
         peer: deleted,

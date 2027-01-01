@@ -1690,6 +1690,7 @@ impl NeighborService {
         Ok(PeerKey::new(
             IpAddr::V6(learned),
             Some(interface.to_owned()),
+            None,
         ))
     }
 }
@@ -3941,7 +3942,7 @@ mod tests {
         let looked_up = responder.await.unwrap();
         assert_eq!(
             looked_up,
-            PeerKey::new("fe80::2".parse().unwrap(), Some("swp1".into()))
+            PeerKey::new("fe80::2".parse().unwrap(), Some("swp1".into()), None)
         );
     }
 
@@ -3995,6 +3996,7 @@ mod tests {
                 crate::peer_types::SetGshutError::PeerNotFound(PeerKey::new(
                     "10.0.0.2".parse().unwrap(),
                     None,
+                    None,
                 )),
                 tonic::Code::NotFound,
                 "peer 10.0.0.2 not found",
@@ -4019,7 +4021,10 @@ mod tests {
                 else {
                     panic!("expected SetGracefulShutdown");
                 };
-                assert_eq!(peer, Some(PeerKey::new("10.0.0.2".parse().unwrap(), None)));
+                assert_eq!(
+                    peer,
+                    Some(PeerKey::new("10.0.0.2".parse().unwrap(), None, None))
+                );
                 assert!(enabled);
                 let _ = reply.send(Err(reply_error));
             });
@@ -4096,7 +4101,11 @@ mod tests {
             keys.iter()
                 .map(
                     |(address, interface)| crate::import_roster::ImportRosterPeer {
-                        key: PeerKey::new(address.parse().unwrap(), Some((*interface).into())),
+                        key: PeerKey::new(
+                            address.parse().unwrap(),
+                            Some((*interface).into()),
+                            None,
+                        ),
                         session_id: 1,
                         publication: tokio::sync::watch::channel(None).1,
                         rib_peer: rustbgpd_transport::RibPeerSlot::default(),
@@ -4155,7 +4164,7 @@ mod tests {
     /// neighbor has exactly never consults the interface-only inventory.
     #[tokio::test]
     async fn a_scoped_selector_selects_the_interface_only_neighbor_for_any_address() {
-        let bound = PeerKey::new("fe80::2".parse().unwrap(), Some("swp1".into()));
+        let bound = PeerKey::new("fe80::2".parse().unwrap(), Some("swp1".into()), None);
         let (svc, _roster, responder) =
             scoped_selector_service(&[("fe80::2", "swp1")], vec![bound_swp1("fe80::2")]);
         // Mutation-red: building the key exactly targets fe80::3%swp1.
@@ -4211,9 +4220,9 @@ mod tests {
     /// and a bare link-local selector is still refused.
     #[tokio::test]
     async fn a_scoped_selector_prefers_an_exact_static_neighbor() {
-        let exact = PeerKey::new("fe80::7".parse().unwrap(), Some("swp1".into()));
-        let other = PeerKey::new("fe80::5".parse().unwrap(), Some("eth9".into()));
-        let missing = PeerKey::new("fe80::6".parse().unwrap(), Some("eth9".into()));
+        let exact = PeerKey::new("fe80::7".parse().unwrap(), Some("swp1".into()), None);
+        let other = PeerKey::new("fe80::5".parse().unwrap(), Some("eth9".into()), None);
+        let missing = PeerKey::new("fe80::6".parse().unwrap(), Some("eth9".into()), None);
         let (svc, _roster, responder) = scoped_selector_service(
             &[("fe80::7", "swp1"), ("fe80::5", "eth9")],
             vec![bound_swp1("fe80::2")],
@@ -4734,7 +4743,7 @@ mod tests {
 
     #[test]
     fn peer_lifecycle_errors_map_by_variant() {
-        let peer = PeerKey::new("10.0.0.2".parse().unwrap(), None);
+        let peer = PeerKey::new("10.0.0.2".parse().unwrap(), None, None);
         let cases = [
             (
                 PeerLifecycleError::AlreadyExists(peer.clone()),
@@ -5783,7 +5792,7 @@ mod tests {
 
     #[test]
     fn outbound_refresh_errors_have_stable_status_codes() {
-        let peer = PeerKey::new("192.0.2.1".parse().unwrap(), None);
+        let peer = PeerKey::new("192.0.2.1".parse().unwrap(), None, None);
         assert_eq!(
             outbound_refresh_error_status(OutboundRefreshError::PeerNotFound(peer.clone())).code(),
             tonic::Code::NotFound
@@ -7765,7 +7774,7 @@ mod tests {
 
     fn roster_peer(address: IpAddr, peer: PeerId) -> crate::import_roster::ImportRosterPeer {
         crate::import_roster::ImportRosterPeer {
-            key: PeerKey::new(address, None),
+            key: PeerKey::new(address, None, None),
             session_id: 1,
             publication: tokio::sync::watch::channel(None).1,
             rib_peer: rustbgpd_transport::RibPeerSlot::assigned(peer),
@@ -7779,7 +7788,8 @@ mod tests {
     #[tokio::test]
     async fn snapshots_are_checked_against_the_handles_the_request_sent() {
         let address: IpAddr = "10.0.0.1".parse().unwrap();
-        let allocate = move || PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(address, None));
+        let allocate =
+            move || PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(address, None, None));
         let before = allocate();
         let mut publisher = crate::import_roster::test_support::publisher(
             vec![roster_peer(address, before)],
@@ -8025,8 +8035,8 @@ mod tests {
         let (peer_tx, mut peer_rx) = mpsc::channel(16);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
         let addr: IpAddr = "fe80::1".parse().unwrap();
-        let peer_swp1 = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, Some("swp1")));
-        let peer_swp2 = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, Some("swp2")));
+        let peer_swp1 = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, Some("swp1"), None));
+        let peer_swp2 = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, Some("swp2"), None));
         let retained = [(peer_swp2, 65002_u32), (peer_swp1, 65001_u32)];
 
         tokio::spawn(async move {
@@ -8110,7 +8120,11 @@ mod tests {
         let (rib_tx, mut rib_rx) = mpsc::channel(1);
         let old_addr: IpAddr = "fe80::1".parse().unwrap();
         let new_addr: IpAddr = "fe80::2".parse().unwrap();
-        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(old_addr, Some("swp1")));
+        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+            old_addr,
+            Some("swp1"),
+            None,
+        ));
         tokio::spawn(async move {
             while let Some(cmd) = peer_rx.recv().await {
                 if let PeerManagerCommand::ListPeers { reply } = cmd {
@@ -8124,7 +8138,11 @@ mod tests {
                 panic!("expected RIB snapshots");
             };
             let peer_scope = PeerScope::capture();
-            assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(new_addr, Some("swp1"))));
+            assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(
+                new_addr,
+                Some("swp1"),
+                None
+            )));
             let mut row = crate::test_support::neighbor_rib_snapshot(peer);
             row.remote_asn = Some(65001);
             row.gr_retention = vec![rustbgpd_rib::GrRetentionFamilyState {
@@ -8168,7 +8186,7 @@ mod tests {
         let (rib_tx, mut rib_rx) = mpsc::channel(1);
         let old_addr: IpAddr = "192.0.2.50".parse().unwrap();
         let new_addr: IpAddr = "192.0.2.51".parse().unwrap();
-        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(old_addr, None));
+        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(old_addr, None, None));
         let peer_actor = tokio::spawn(async move {
             let PeerManagerCommand::GetPeerState { peer, reply } =
                 peer_rx.recv().await.expect("peer lookup")
@@ -8189,7 +8207,7 @@ mod tests {
             };
             assert_eq!(include_retained, RetainedRows::At(old_addr));
             let peer_scope = PeerScope::capture();
-            assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(new_addr, None)));
+            assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(new_addr, None, None)));
             let _ = reply.send(NeighborRibSnapshotResponse {
                 snapshots: Vec::new(),
                 retained: vec![crate::test_support::neighbor_rib_snapshot(peer)],
@@ -8222,9 +8240,17 @@ mod tests {
     fn fold_retained_into_listed_keeps_capture_time_endpoint_after_rebind() {
         let old_addr: IpAddr = "fe80::1".parse().unwrap();
         let new_addr: IpAddr = "fe80::2".parse().unwrap();
-        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(old_addr, Some("swp1")));
+        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+            old_addr,
+            Some("swp1"),
+            None,
+        ));
         let peer_scope = PeerScope::capture();
-        assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(new_addr, Some("swp1"))));
+        assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(
+            new_addr,
+            Some("swp1"),
+            None
+        )));
         let retained_row = crate::test_support::neighbor_rib_snapshot(peer);
         let mut infos = vec![peer_info(new_addr)];
         infos[0].interface = Some("swp1".into());
@@ -8261,7 +8287,7 @@ mod tests {
             (rustbgpd_wire::Afi::Ipv4, rustbgpd_wire::Safi::Unicast);
         let addr: IpAddr = "192.0.2.10".parse().unwrap();
         let other: IpAddr = "192.0.2.20".parse().unwrap();
-        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, None));
+        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, None, None));
         let (rib_tx, rib_rx) = mpsc::channel(64);
         let rib = rustbgpd_rib::RibManager::new(
             rib_rx,
@@ -8328,7 +8354,7 @@ mod tests {
             // an identity until its OPEN is validated.
             let mut publisher = crate::import_roster::ImportRosterPublisher::new();
             let row = |address, rib_peer| crate::import_roster::ImportRosterPeer {
-                key: PeerKey::new(address, None),
+                key: PeerKey::new(address, None, None),
                 session_id: 2,
                 publication: tokio::sync::watch::channel(None).1,
                 rib_peer,
@@ -8375,7 +8401,7 @@ mod tests {
                 roster: Some(publisher.reader()),
             };
             known
-                .require_known(&PeerKey::new(addr, None))
+                .require_known(&PeerKey::new(addr, None, None))
                 .await
                 .unwrap();
             let routes =
@@ -8508,7 +8534,7 @@ mod tests {
             "fe80::1",
             tokio::sync::watch::channel(None).1,
         );
-        peer.key = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
+        peer.key = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()), None);
         let roster = crate::import_roster::test_support::publisher(vec![peer], vec![]);
         let (peer_tx, mut peer_rx) = mpsc::channel(4);
         let (rib_tx, _rib_rx) = mpsc::channel(1);

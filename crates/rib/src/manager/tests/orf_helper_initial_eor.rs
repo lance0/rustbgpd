@@ -477,7 +477,7 @@ async fn session_end_and_delete_drop_the_held_eor() {
 /// peer drops the host route.
 #[test]
 fn retired_binding_rebound_to_its_endpoint_keeps_the_held_eor() {
-    let endpoint = || crate::PeerEndpoint::new(IpAddr::V4(OBSERVER), None);
+    let endpoint = || crate::PeerEndpoint::new(IpAddr::V4(OBSERVER), None, None);
     let peer = PeerId::allocate(endpoint());
     let on = |mut update: RibUpdate| {
         match &mut update {

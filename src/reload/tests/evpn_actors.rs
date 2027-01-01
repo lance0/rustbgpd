@@ -65,12 +65,17 @@ async fn reload_generation_with_evpn(
                         .into_iter()
                         .map(PeerReconcileEffect::Removed)
                         .chain(added.into_iter().map(|peer| {
-                            PeerReconcileEffect::Added(PeerKey::new(peer.address, peer.interface))
+                            PeerReconcileEffect::Added(PeerKey::new(
+                                peer.address,
+                                peer.interface,
+                                None,
+                            ))
                         }))
                         .chain(changed.into_iter().map(|peer| {
                             PeerReconcileEffect::Replaced(PeerKey::new(
                                 peer.address,
                                 peer.interface,
+                                None,
                             ))
                         }))
                         .collect();

@@ -926,6 +926,8 @@ pub struct TransportConfig {
     pub local_address: Option<IpAddr>,
     /// Configured interface for IPv6 link-local / unnumbered peers.
     pub peer_interface: Option<String>,
+    /// VRF the neighbor belongs to, `None` for the global table.
+    pub vrf: Option<Arc<str>>,
     /// An interface-only neighbor's learned endpoint (ADR-0142): the
     /// `peer` metric and log label names `peer_interface`, not the address.
     pub interface_only: bool,
@@ -1223,9 +1225,11 @@ impl TransportConfig {
     pub fn peer_label(&self) -> String {
         match (&self.peer_interface, self.interface_only) {
             (Some(interface), true) => rustbgpd_telemetry::interface_peer_label(interface),
-            (interface, _) => {
-                rustbgpd_telemetry::scoped_peer_label(self.remote_addr.ip(), interface.as_deref())
-            }
+            (interface, _) => rustbgpd_telemetry::scoped_peer_label(
+                self.remote_addr.ip(),
+                interface.as_deref(),
+                self.vrf.as_deref(),
+            ),
         }
     }
 
@@ -1240,6 +1244,7 @@ impl TransportConfig {
             remote_addr,
             local_address: None,
             peer_interface: None,
+            vrf: None,
             interface_only: false,
             accepted_dynamic_range: None,
             dampening_admission: None,
@@ -1310,7 +1315,7 @@ mod tests {
     /// AS has a new one, and a session after the first has its own past.
     #[test]
     fn a_resumed_slot_reports_stale_routes_once_and_only_to_the_same_as() {
-        let endpoint = || rustbgpd_rib::PeerEndpoint::new("192.0.2.1".parse().unwrap(), None);
+        let endpoint = || rustbgpd_rib::PeerEndpoint::new("192.0.2.1".parse().unwrap(), None, None);
         let retained = rustbgpd_rib::PeerId::allocate(endpoint());
         for (asn, stale_routes, expected) in [
             (65002, true, true),

@@ -335,8 +335,8 @@ mod tests {
     fn same_address_neighbors_on_different_interfaces_are_different_originators() {
         let (mut flow, mut cover) = fixture();
         let link_local: IpAddr = "fe80::1".parse().unwrap();
-        let eth0 = PeerId::allocate(PeerEndpoint::new(link_local, Some("eth0")));
-        let eth1 = PeerId::allocate(PeerEndpoint::new(link_local, Some("eth1")));
+        let eth0 = PeerId::allocate(PeerEndpoint::new(link_local, Some("eth0"), None));
+        let eth1 = PeerId::allocate(PeerEndpoint::new(link_local, Some("eth1"), None));
         cover.peer = eth0;
         flow.peer = eth0;
         assert_eq!(evaluate(&flow, Some(&cover), &[]), Feasibility::Feasible);

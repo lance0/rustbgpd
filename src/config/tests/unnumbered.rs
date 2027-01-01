@@ -343,13 +343,13 @@ fn neighbor_record_maps_a_bound_peer_to_its_interface_only_neighbor() {
         "{SWP1}export_policy_chain = []\n\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\n"
     )))
     .unwrap();
-    let numbered = PeerKey::new("10.0.0.2".parse().unwrap(), None);
+    let numbered = PeerKey::new("10.0.0.2".parse().unwrap(), None, None);
     assert_eq!(
         config.neighbor_record(&numbered).unwrap().address,
         "10.0.0.2"
     );
 
-    let bound = PeerKey::new("fe80::2".parse().unwrap(), Some("swp1".into()));
+    let bound = PeerKey::new("fe80::2".parse().unwrap(), Some("swp1".into()), None);
     let record = config
         .neighbor_record(&bound)
         .expect("bound peer has a record");
@@ -362,7 +362,8 @@ fn neighbor_record_maps_a_bound_peer_to_its_interface_only_neighbor() {
         config
             .neighbor_record(&PeerKey::new(
                 "fe80::2".parse().unwrap(),
-                Some("swp2".into())
+                Some("swp2".into()),
+                None
             ))
             .is_none()
     );
@@ -370,7 +371,8 @@ fn neighbor_record_maps_a_bound_peer_to_its_interface_only_neighbor() {
         config
             .neighbor_record(&PeerKey::new(
                 "2001:db8::2".parse().unwrap(),
-                Some("swp1".into())
+                Some("swp1".into()),
+                None
             ))
             .is_none()
     );
@@ -481,7 +483,11 @@ fn interface_only_conditional_advertisements_attach_at_the_binding() {
             .unwrap();
         assert_eq!(
             set.attachments
-                .get(&rustbgpd_rib::PeerEndpoint::new(learned, Some("swp1")))
+                .get(&rustbgpd_rib::PeerEndpoint::new(
+                    learned,
+                    Some("swp1"),
+                    None
+                ))
                 .map(Vec::len),
             Some(1)
         );

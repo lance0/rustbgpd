@@ -143,7 +143,11 @@ async fn warm_checkpoint_session_query_returns_current_negotiated_identity() {
     // Scoped peers are not checkpoint candidates, and their temporarily
     // absent interface must not exclude the eligible numbered peer.
     assert!(nix::net::if_::if_nametoindex("rbgp-missing").is_err());
-    let scoped = PeerKey::new("fe80::5".parse().unwrap(), Some("rbgp-missing".to_string()));
+    let scoped = PeerKey::new(
+        "fe80::5".parse().unwrap(),
+        Some("rbgp-missing".to_string()),
+        None,
+    );
     insert_test_managed_peer_for_key(
         &mut mgr,
         &scoped,
@@ -193,7 +197,11 @@ async fn warm_checkpoint_capture_admits_no_same_address_neighbors() {
         false,
     );
     for interface in ["eth0", "eth1"] {
-        let scoped = PeerKey::new("fe80::1".parse().unwrap(), Some(interface.to_string()));
+        let scoped = PeerKey::new(
+            "fe80::1".parse().unwrap(),
+            Some(interface.to_string()),
+            None,
+        );
         insert_test_managed_peer_for_key(
             &mut mgr,
             &scoped,

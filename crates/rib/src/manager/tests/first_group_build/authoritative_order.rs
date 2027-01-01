@@ -528,7 +528,7 @@ async fn mutable_dataset_destination_uses_current_denials_on_the_paged_path() {
 async fn reload_summaries_leave_out_a_replaced_kept_neighbor() {
     let mut reload = Reload::new();
     let [kept, replaced] = [3, 4].map(|n| {
-        let endpoint = crate::PeerEndpoint::new(receiver(n).addr(), None);
+        let endpoint = crate::PeerEndpoint::new(receiver(n).addr(), None, None);
         let peer = PeerId::allocate(endpoint);
         let (up, _rx) = registration(peer, 1, PRIOR);
         reload.manager.handle_update(up);

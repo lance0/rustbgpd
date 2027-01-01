@@ -1869,6 +1869,7 @@ async fn policy_route_series_retire_only_when_a_staged_snapshot_commits() {
         static_targets: vec![ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(named_deny_policy_chain(&[Some("staged-new")])),
             export_policy: None,
         }],
@@ -1904,6 +1905,7 @@ async fn policy_route_series_retire_only_when_a_staged_snapshot_commits() {
         static_targets: vec![ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(named_deny_policy_chain(&[Some("staged-old")])),
             export_policy: None,
         }],
@@ -1929,6 +1931,7 @@ async fn policy_route_series_retire_only_when_a_staged_snapshot_commits() {
         static_targets: vec![ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(named_deny_policy_chain(&[Some("staged-new")])),
             export_policy: None,
         }],
@@ -2810,7 +2813,7 @@ async fn unrelated_full_transaction_rollback_preserves_enabled_and_releases_idle
         .transport_config
         .rib_peer
         .resolve(
-            || rustbgpd_rib::PeerEndpoint::new(retained_addr, None),
+            || rustbgpd_rib::PeerEndpoint::new(retained_addr, None, None),
             65045,
         );
     let notify_tx = manager.session_notify_tx.clone();

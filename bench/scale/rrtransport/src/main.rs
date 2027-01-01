@@ -156,6 +156,7 @@ fn transport_config(remote: SocketAddr) -> TransportConfig {
         remote_addr: remote,
         local_address: None,
         peer_interface: None,
+        vrf: None,
         interface_only: false,
         accepted_dynamic_range: None,
         dampening_admission: None,

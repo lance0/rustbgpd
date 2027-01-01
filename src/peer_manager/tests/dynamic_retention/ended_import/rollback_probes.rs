@@ -7,6 +7,7 @@ fn targets(addresses: &[IpAddr]) -> Vec<ResolvedPeerPolicy> {
         .map(|&address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: None,
         })

@@ -141,6 +141,7 @@ fn interface_peer(address: &str, interface: &str) -> PeerId {
     PeerId::allocate_interface_only(crate::PeerEndpoint::new(
         address.parse().unwrap(),
         Some(interface),
+        None,
     ))
 }
 
@@ -230,7 +231,7 @@ fn interface_only_waiter_survives_binding_retirement_but_not_neighbor_removal() 
     });
     manager.handle_update(RibUpdate::RebindPeer {
         peer: leaf1,
-        endpoint: crate::PeerEndpoint::new("fe80::9".parse().unwrap(), Some("swp1")),
+        endpoint: crate::PeerEndpoint::new("fe80::9".parse().unwrap(), Some("swp1"), None),
     });
     let mut leaf1_rx = connect_unicast(&mut manager, leaf1, 12, true, false);
     let _leaf3_rx = connect_unicast(&mut manager, leaf3, 33, true, false);

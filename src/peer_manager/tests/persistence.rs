@@ -1131,6 +1131,7 @@ async fn rollback_arms_retry_when_a_partially_delivered_refresh_cannot_be_undone
         .apply_resolved_policy_snapshot(vec![rustbgpd_api::peer_types::ResolvedPeerPolicy {
             address: addr,
             interface: None,
+            vrf: None,
             import_policy: Some(distinct_deny_policy_chain(5)),
             export_policy: Some(distinct_deny_policy_chain(3)),
         }])

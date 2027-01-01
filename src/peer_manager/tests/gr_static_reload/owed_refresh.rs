@@ -13,6 +13,7 @@ fn target(mgr: &PeerManager, address: IpAddr, import: Option<PolicyChain>) -> Re
     ResolvedPeerPolicy {
         address,
         interface: None,
+        vrf: None,
         import_policy: import.or_else(|| peer.import_policy.clone()),
         export_policy: peer.export_policy.clone(),
     }

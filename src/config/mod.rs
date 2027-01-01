@@ -3487,7 +3487,11 @@ pub fn diff_neighbors(old: &[Neighbor], new: &[Neighbor]) -> NeighborDiff {
         .filter(|neighbor| !new_keys.contains(&key(neighbor)))
         .filter_map(|neighbor| {
             neighbor.address.parse::<IpAddr>().ok().map(|address| {
-                rustbgpd_api::peer_types::PeerKey::new(address, neighbor.interface.clone())
+                rustbgpd_api::peer_types::PeerKey::new(
+                    address,
+                    neighbor.interface.clone(),
+                    neighbor.vrf(),
+                )
             })
         })
         .collect();
@@ -5808,6 +5812,7 @@ pub(crate) fn plan_reload_peer_actions(
                 .parse()
                 .expect("validated neighbor address"),
             neighbor.interface.clone(),
+            neighbor.vrf(),
         )
     };
     let prior_by_key: BTreeMap<PeerKey, &Neighbor> =

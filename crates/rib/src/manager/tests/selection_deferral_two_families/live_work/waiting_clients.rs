@@ -70,7 +70,7 @@ async fn paused_clients_go_on_together() {
         match pause {
             Pause::Reload => hold(
                 (0..PAUSED)
-                    .map(|n| crate::PeerEndpoint::new(IpAddr::V4(client(n)), None))
+                    .map(|n| crate::PeerEndpoint::new(IpAddr::V4(client(n)), None, None))
                     .collect(),
             ),
             Pause::FullWriter => room.extend(

@@ -36,6 +36,7 @@ async fn operator_requests_during_gr_and_llgr() {
                 .apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
                     address: SOURCE,
                     interface: None,
+                    vrf: None,
                     import_policy: None,
                     export_policy: Some(deny_policy_chain()),
                 }])

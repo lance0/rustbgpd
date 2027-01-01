@@ -81,15 +81,19 @@ pub struct PeerEndpoint {
     pub addr: IpAddr,
     /// Interface name for a scoped neighbor, `None` for a numbered one.
     pub interface: Option<Arc<str>>,
+    /// VRF the neighbor belongs to, `None` for the global table.
+    pub vrf: Option<Arc<str>>,
 }
 
 impl PeerEndpoint {
-    /// A neighbor at `addr`, scoped to `interface` when one is given.
+    /// A neighbor at `addr`, scoped to `interface` when one is given, in
+    /// `vrf` or the global table.
     #[must_use]
-    pub fn new(addr: IpAddr, interface: Option<&str>) -> Self {
+    pub fn new(addr: IpAddr, interface: Option<&str>, vrf: Option<&str>) -> Self {
         Self {
             addr,
             interface: interface.map(Arc::from),
+            vrf: vrf.map(Arc::from),
         }
     }
 
@@ -102,6 +106,7 @@ impl PeerEndpoint {
         self.addr.cmp(&other.addr).then_with(|| {
             let a = self.interface.as_deref().map(str::as_bytes);
             a.cmp(&other.interface.as_deref().map(str::as_bytes))
+                .then_with(|| self.vrf.cmp(&other.vrf))
         })
     }
 }
@@ -112,12 +117,16 @@ impl From<IpAddr> for PeerEndpoint {
         Self {
             addr,
             interface: None,
+            vrf: None,
         }
     }
 }
 
 impl fmt::Display for PeerEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(vrf) = &self.vrf {
+            write!(f, "{}{vrf}/", rustbgpd_telemetry::VRF_LABEL_PREFIX)?;
+        }
         match &self.interface {
             Some(interface) => write!(f, "{}%{interface}", self.addr),
             None => fmt::Display::fmt(&self.addr, f),
@@ -249,7 +258,7 @@ impl Slots {
             };
         }
         let peer = self.allocate(
-            PeerEndpoint::new(IpAddr::V6(addr), None),
+            PeerEndpoint::new(IpAddr::V6(addr), None, None),
             SlotState::Pinned,
             false,
         );
@@ -470,6 +479,7 @@ impl PeerId {
             Some(addr) => f(Some(&PeerEndpoint {
                 addr: IpAddr::V4(addr),
                 interface: None,
+                vrf: None,
             })),
             None => read(|table| f(slot_of(&table.entries, self).map(|slot| &slot.endpoint))),
         }
@@ -531,6 +541,7 @@ impl PeerId {
             Some(slot) => rustbgpd_telemetry::scoped_peer_label(
                 slot.endpoint.addr,
                 slot.endpoint.interface.as_deref(),
+                slot.endpoint.vrf.as_deref(),
             ),
             None => format!("peer#{}.{}", self.index, self.generation),
         })
@@ -581,6 +592,7 @@ impl PeerId {
             peer.pinned_v4().map(|addr| PeerEndpoint {
                 addr: IpAddr::V4(addr),
                 interface: None,
+                vrf: None,
             })
         };
         let (pinned_a, pinned_b) = (pinned(self), pinned(other));
@@ -656,6 +668,7 @@ impl PeerScope {
             Some(addr) => f(Some(&PeerEndpoint {
                 addr: IpAddr::V4(addr),
                 interface: None,
+                vrf: None,
             })),
             None => f(slot_of(&self.0.entries, peer).map(|slot| &slot.endpoint)),
         }
@@ -760,7 +773,28 @@ mod tests {
     use super::*;
 
     fn endpoint(addr: &str, interface: Option<&str>) -> PeerEndpoint {
-        PeerEndpoint::new(addr.parse().unwrap(), interface)
+        PeerEndpoint::new(addr.parse().unwrap(), interface, None)
+    }
+
+    /// One address in two VRFs and in the global table is three neighbors,
+    /// with a stable order and a label each.
+    #[test]
+    fn neighbors_in_different_vrfs_share_an_address_but_nothing_else() {
+        let addr: IpAddr = "192.0.2.1".parse().unwrap();
+        let endpoints =
+            [None, Some("blue"), Some("red")].map(|vrf| PeerEndpoint::new(addr, None, vrf));
+        assert!(endpoints.is_sorted());
+        assert!(endpoints.is_sorted_by(|a, b| a.cmp_selection(b).is_lt()));
+        let peers = endpoints.clone().map(PeerId::allocate);
+        for (index, peer) in peers.iter().enumerate() {
+            assert_eq!(peer.endpoint().as_ref(), Some(&endpoints[index]));
+            assert!(peers[..index].iter().all(|other| other != peer));
+        }
+        assert_eq!(
+            peers.map(PeerId::label),
+            ["192.0.2.1", "vrf=blue/192.0.2.1", "vrf=red/192.0.2.1"]
+        );
+        assert_eq!(endpoints[1].to_string(), "vrf=blue/192.0.2.1");
     }
 
     /// A scope resolves every handle as it was when captured: a later
@@ -921,7 +955,7 @@ mod tests {
             assert!(peer.is_live());
             assert_eq!(peer.addr(), addr);
             assert_eq!(peer.to_string(), addr.to_string());
-            assert_ne!(peer, PeerId::allocate(PeerEndpoint::new(addr, None)));
+            assert_ne!(peer, PeerId::allocate(PeerEndpoint::new(addr, None, None)));
         }
         assert_eq!(
             PeerId::from_addr(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),

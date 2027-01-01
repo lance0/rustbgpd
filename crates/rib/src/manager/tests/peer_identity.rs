@@ -5,7 +5,11 @@ use super::*;
 use crate::{PeerEndpoint, PeerId};
 
 fn scoped(address: &str, interface: &str) -> PeerId {
-    PeerId::allocate(PeerEndpoint::new(address.parse().unwrap(), Some(interface)))
+    PeerId::allocate(PeerEndpoint::new(
+        address.parse().unwrap(),
+        Some(interface),
+        None,
+    ))
 }
 
 /// A route from `peer`, equal on every attribute to any other this module
@@ -186,7 +190,7 @@ async fn a_rebind_purges_routes_retained_from_the_previous_endpoint() {
         "fe80::1".parse::<IpAddr>().unwrap()
     );
 
-    let next = PeerEndpoint::new("fe80::2".parse().unwrap(), Some("swp1"));
+    let next = PeerEndpoint::new("fe80::2".parse().unwrap(), Some("swp1"), None);
     tx.send(RibUpdate::RebindPeer {
         peer,
         endpoint: next.clone(),
@@ -220,7 +224,7 @@ async fn route_event_history_keeps_the_endpoint_each_event_recorded() {
     let (tx, actor) = spawn_manager();
     let old = Ipv4Addr::new(192, 0, 2, 1);
     let new: IpAddr = "192.0.2.9".parse().unwrap();
-    let peer = PeerId::allocate(PeerEndpoint::new(IpAddr::V4(old), None));
+    let peer = PeerId::allocate(PeerEndpoint::new(IpAddr::V4(old), None, None));
     let mut imet = make_evpn_imet(old, 7);
     imet.peer = peer;
     tx.send(registering_peer_up(peer, 1)).await.unwrap();
@@ -239,7 +243,7 @@ async fn route_event_history_keeps_the_endpoint_each_event_recorded() {
     .unwrap();
     tx.send(RibUpdate::RebindPeer {
         peer,
-        endpoint: PeerEndpoint::new(new, None),
+        endpoint: PeerEndpoint::new(new, None, None),
     })
     .await
     .unwrap();

@@ -953,6 +953,7 @@ async fn equal_resolved_policy_reload_sends_no_session_change_and_keeps_retentio
         .apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
             address: SOURCE,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: None,
         }])
@@ -972,6 +973,7 @@ async fn tightened_import_reload_withdraws_gr_retained_routes() {
         .apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
             address: SOURCE,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: None,
         }])
@@ -1008,12 +1010,14 @@ async fn failed_multi_peer_import_apply_keeps_gr_retained_routes() {
                 ResolvedPeerPolicy {
                     address: SOURCE,
                     interface: None,
+                    vrf: None,
                     import_policy: Some(deny_policy_chain()),
                     export_policy: None,
                 },
                 ResolvedPeerPolicy {
                     address: REFUSING,
                     interface: None,
+                    vrf: None,
                     import_policy: Some(deny_policy_chain()),
                     export_policy: None,
                 },
@@ -1040,6 +1044,7 @@ async fn conflicting_import_targets_cannot_spend_the_same_down_proof_twice() {
     let target = |address, policy| ResolvedPeerPolicy {
         address,
         interface: None,
+        vrf: None,
         import_policy: Some(policy),
         export_policy: None,
     };
@@ -1195,6 +1200,7 @@ async fn llgr_phase_import_change_purges_retained_routes() {
         .apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
             address: SOURCE,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: None,
         }])

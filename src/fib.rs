@@ -2920,8 +2920,16 @@ mod tests {
         let mut table = table("edge", 1000, 200, &["ipv4_unicast"]);
         table.allowed_peer_groups = vec!["edge".to_string()];
         let link_local = ip("fe80::1");
-        let eth0 = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(link_local, Some("eth0")));
-        let eth1 = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(link_local, Some("eth1")));
+        let eth0 = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+            link_local,
+            Some("eth0"),
+            None,
+        ));
+        let eth1 = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+            link_local,
+            Some("eth1"),
+            None,
+        ));
         let routes = [(eth0, 2), (eth1, 3)]
             .into_iter()
             .map(|(peer, octet)| {

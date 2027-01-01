@@ -1099,7 +1099,7 @@ async fn assert_disabled_member_released(remove_first: bool) {
     let peers = request!(ListPeers {});
     assert_eq!(peers.len(), 1);
     assert!(peers[0].is_dynamic);
-    let peer = PeerKey::new(remote_addr.ip(), None);
+    let peer = PeerKey::new(remote_addr.ip(), None, None);
     assert_eq!(
         process_global_metric(&metrics, "bgp_dynamic_neighbor_slots_used"),
         Some(1.0)

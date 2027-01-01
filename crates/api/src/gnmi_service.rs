@@ -2933,6 +2933,7 @@ fn build_session_state_on_change(
     let peer = PeerKey::new(
         event.peer,
         Some(PeerKey::label_interface(event.peer_label.as_deref()).to_string()),
+        None,
     );
     let targets_peer = plan.paths.iter().any(|query| match query {
         SupportedPath::Neighbor { peer: key, .. } => *key == peer,
@@ -2961,7 +2962,7 @@ fn global_leaf_path(leaf: &str) -> gnmi::Path {
 
 /// The configured identity of a peer snapshot row.
 fn peer_info_key(peer: &PeerInfo) -> PeerKey {
-    PeerKey::new(peer.address, peer.interface.clone())
+    peer.key()
 }
 
 /// A neighbor leaf path keyed by the neighbor's address, scoped as
@@ -5202,7 +5203,7 @@ mod tests {
     fn two_interval_neighbor_sample_list() -> (gnmi::SubscriptionList, gnmi::Path, gnmi::Path) {
         let fast_path = neighbor_session_state_path("10.0.0.2");
         let slow_path = neighbor_leaf_path(
-            &PeerKey::new("10.0.0.3".parse().unwrap(), None),
+            &PeerKey::new("10.0.0.3".parse().unwrap(), None, None),
             NeighborLeaf::PeerAs,
         );
         let mut list = stream_sample_list(1_000_000_000);
@@ -5887,7 +5888,7 @@ mod tests {
             notification.update,
             vec![leaf_update(
                 neighbor_leaf_path(
-                    &PeerKey::new("10.0.0.2".parse().unwrap(), None),
+                    &PeerKey::new("10.0.0.2".parse().unwrap(), None, None),
                     NeighborLeaf::SessionState
                 ),
                 &LeafValue::Str("ESTABLISHED".to_string()),
@@ -6219,7 +6220,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn sampled_peer_as_is_deleted_when_the_session_goes_down() {
         let path = neighbor_leaf_path(
-            &PeerKey::new("10.0.0.2".parse().unwrap(), None),
+            &PeerKey::new("10.0.0.2".parse().unwrap(), None, None),
             NeighborLeaf::PeerAs,
         );
         for suppress_redundant in [false, true] {
@@ -6277,7 +6278,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_peer_as_delete_evicts_every_overlapping_sample_cache() {
         let path = neighbor_leaf_path(
-            &PeerKey::new("10.0.0.2".parse().unwrap(), None),
+            &PeerKey::new("10.0.0.2".parse().unwrap(), None, None),
             NeighborLeaf::PeerAs,
         );
         let peers = Arc::new(Mutex::new(vec![external_peer(Some(65009))]));
@@ -8426,7 +8427,7 @@ mod tests {
         healthy.negotiated_remote_asn = Some(65009);
 
         let service = test_service(vec![stale_peer, healthy]);
-        let stale_key = PeerKey::new("10.0.0.2".parse().unwrap(), None);
+        let stale_key = PeerKey::new("10.0.0.2".parse().unwrap(), None, None);
 
         let unknown_state = service
             .get(get_request(neighbor_session_state_path("10.0.0.2")))
@@ -8544,7 +8545,7 @@ mod tests {
         stale_numeric.stale = true;
         let numeric_peer_as = test_service(vec![stale_numeric])
             .get(get_request(neighbor_leaf_path(
-                &PeerKey::new("10.0.0.4".parse().unwrap(), None),
+                &PeerKey::new("10.0.0.4".parse().unwrap(), None, None),
                 NeighborLeaf::PeerAs,
             )))
             .await
@@ -8588,7 +8589,7 @@ mod tests {
         // Dial-out uses this same producer as dial-in STREAM.
         let mut rx = service.spawn_stream_subscription(&list).unwrap().responses;
         tokio::task::yield_now().await;
-        let key = PeerKey::new("10.0.0.2".parse().unwrap(), None);
+        let key = PeerKey::new("10.0.0.2".parse().unwrap(), None, None);
         let mut expected = NeighborSelect::AllState.leaves();
         expected.retain(|leaf| {
             !matches!(
@@ -8602,7 +8603,7 @@ mod tests {
             .into_iter()
             .map(|leaf| neighbor_leaf_path(&key, leaf))
             .collect();
-        let healthy_key = PeerKey::new("10.0.0.3".parse().unwrap(), None);
+        let healthy_key = PeerKey::new("10.0.0.3".parse().unwrap(), None, None);
         paths.extend(
             NeighborSelect::AllState
                 .leaves()
@@ -8665,7 +8666,7 @@ mod tests {
 
     async fn check_stale_peer_as(suppress: bool, heartbeat: u64) {
         let path = neighbor_leaf_path(
-            &PeerKey::new("10.0.0.2".parse().unwrap(), None),
+            &PeerKey::new("10.0.0.2".parse().unwrap(), None, None),
             NeighborLeaf::PeerAs,
         );
         let (service, peers) = changing_peers(vec![external_peer(Some(65009))]);
@@ -8973,7 +8974,7 @@ mod tests {
         peer.flap_count = 1;
         let response = test_service(vec![peer])
             .get(get_request(neighbor_leaf_path(
-                &PeerKey::new("10.0.0.2".parse().unwrap(), None),
+                &PeerKey::new("10.0.0.2".parse().unwrap(), None, None),
                 NeighborLeaf::EstablishedTransitions,
             )))
             .await

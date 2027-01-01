@@ -250,6 +250,7 @@ fn build_transport_config_reflects_every_transport_field() {
         min_hold_time: Some(30),
         address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
         interface: Some("test-if".to_string()),
+        vrf: Some("blue".into()),
         scope_id: Some(7),
         remote_asn: 65002,
         remote_asn_external: true,
@@ -340,6 +341,7 @@ fn build_transport_config_reflects_every_transport_field() {
         restore_deleted_incidents: _restore_deleted_incidents, // NON-TRANSPORT: rollback-only deleted incident carry.
         address,
         interface,
+        vrf,
         scope_id,
         remote_asn,
         remote_asn_external,
@@ -407,6 +409,7 @@ fn build_transport_config_reflects_every_transport_field() {
 
     assert_eq!(t.remote_addr.ip(), *address, "address");
     assert_eq!(t.peer_interface, *interface, "interface");
+    assert_eq!(t.vrf, *vrf, "vrf");
     assert_eq!(t.peer_scope_id, *scope_id, "scope_id");
     assert_eq!(t.peer.local_asn, local_asn.unwrap(), "local_asn");
     assert_eq!(t.peer.global_asn, 65001, "global_asn");
@@ -585,7 +588,7 @@ fn build_transport_config_sets_restart_window_for_eligible_static_peer() {
     // Static eligibility is roster membership, not the binding flag.
     let cfg = make_config(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 65002);
     mgr.planned_restart_peers
-        .insert(PeerKey::new(cfg.address, cfg.interface.clone()));
+        .insert(PeerKey::new(cfg.address, cfg.interface.clone(), None));
 
     let transport = mgr.build_transport_config(&cfg);
     assert!(transport.gr_restart_until.is_some());

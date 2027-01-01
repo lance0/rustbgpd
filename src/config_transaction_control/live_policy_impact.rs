@@ -197,6 +197,7 @@ pub(super) fn resolve_live_policy_targets(
             targets.static_targets.push(ResolvedPeerPolicy {
                 address: std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
                 interface: Some(interface.clone()),
+                vrf: None,
                 import_policy,
                 export_policy,
             });
@@ -224,6 +225,7 @@ pub(super) fn resolve_live_policy_targets(
         targets.static_targets.push(ResolvedPeerPolicy {
             address,
             interface: neighbor.interface.clone(),
+            vrf: neighbor.vrf(),
             import_policy: resolved.import,
             export_policy: resolved.export,
         });

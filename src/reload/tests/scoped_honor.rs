@@ -418,7 +418,7 @@ async fn rejected_peer_effect_exits_before_honor_and_retry_uses_the_applied_mix(
     let (accepted, rejected) = (first.1[0], first.1[1]);
     let description = |config: &Config, address: IpAddr| {
         config
-            .neighbor_record(&rustbgpd_api::peer_types::PeerKey::new(address, None))
+            .neighbor_record(&rustbgpd_api::peer_types::PeerKey::new(address, None, None))
             .unwrap()
             .description
             .clone()
@@ -483,8 +483,11 @@ async fn partial_round(
                     assert!(added.is_empty() && removed.is_empty());
                     assert_eq!(changed.len(), 1);
                     let row = &changed[0];
-                    let key =
-                        rustbgpd_api::peer_types::PeerKey::new(row.address, row.interface.clone());
+                    let key = rustbgpd_api::peer_types::PeerKey::new(
+                        row.address,
+                        row.interface.clone(),
+                        None,
+                    );
                     reply
                         .send(rustbgpd_api::peer_types::PeerReconcileOutcome {
                             effects: vec![PeerReconcileEffect::Replaced(key)],

@@ -50,6 +50,7 @@ impl ManagedPeerState {
         self.retain_dynamic_identity(&mut fresh);
         // The manager supplies these independently of group resolution.
         fresh.peer_interface.clone_from(&running.peer_interface);
+        fresh.vrf.clone_from(&running.vrf);
         fresh.peer_group.clone_from(&running.peer_group);
         fresh.cluster_id = running.cluster_id;
         fresh.bmp_rib_out = running.bmp_rib_out;
@@ -629,7 +630,7 @@ impl PeerManager {
                 })
                 .map(|(key, _)| key.clone());
         }
-        let key = PeerKey::new(ip, None);
+        let key = PeerKey::new(ip, None, None);
         self.peers.contains_key(&key).then_some(key)
     }
 
@@ -653,7 +654,7 @@ impl PeerManager {
         ) {
             let source = peer_key
                 .clone()
-                .unwrap_or_else(|| PeerKey::new(peer_ip, None));
+                .unwrap_or_else(|| PeerKey::new(peer_ip, None, None));
             self.connection_log.accept(&source);
             if tcp_ao_info.is_some() {
                 connection_log!(
@@ -776,7 +777,7 @@ impl PeerManager {
             // unconfigured-source classification but before any
             // session-spawn work. Static neighbors never reach this
             // arm, so a flapping configured peer is exempt by path.
-            let dynamic_peer_key = PeerKey::new(peer_ip, None);
+            let dynamic_peer_key = PeerKey::new(peer_ip, None, None);
             if self.match_dynamic_range(peer_ip).is_some() {
                 if !self.admit_dynamic_accept(peer_ip) {
                     return;
@@ -1229,7 +1230,7 @@ impl PeerManager {
         // normally; the hold's eventual release starts the session via the
         // normal up→start path.
         let Some(peer_key) = peer_key else {
-            let source = PeerKey::new(peer_ip, None);
+            let source = PeerKey::new(peer_ip, None, None);
             self.connection_log.accept(&source);
             connection_log!(
                 self,
@@ -2618,7 +2619,7 @@ mod generation_tests {
     fn desired_generation_accept_projects_retained_deletion_inventory_before_peer_apply() {
         let one = TcpAoRotationGeneration::STARTUP;
         let two = TcpAoRotationGeneration::new(2).unwrap();
-        let peer = PeerKey::new("192.0.2.9".parse().unwrap(), None);
+        let peer = PeerKey::new("192.0.2.9".parse().unwrap(), None, None);
         let survivor = ao_key("successor", 2, 12, true, false);
         let desired = rustbgpd_transport::TcpAoKeyring(vec![survivor]);
         let dynamic_owner = rustbgpd_transport::TcpAoListenerKey {
@@ -2659,7 +2660,7 @@ mod generation_tests {
     #[test]
     fn post_apply_dynamic_accept_prunes_only_absent_deprecated_key_from_old_config() {
         let two = TcpAoRotationGeneration::new(2).unwrap();
-        let peer = PeerKey::new("192.0.2.9".parse().unwrap(), None);
+        let peer = PeerKey::new("192.0.2.9".parse().unwrap(), None, None);
         let owner = rustbgpd_transport::listener::TcpAoSelectedOwner {
             owner: rustbgpd_transport::TcpAoListenerOwnerKind::Dynamic,
             peer: "192.0.2.0".parse().unwrap(),

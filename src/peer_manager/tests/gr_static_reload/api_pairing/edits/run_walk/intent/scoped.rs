@@ -44,7 +44,7 @@ async fn a_scoped_neighbor_keeps_its_own_requests_on_undo() {
             candidate,
         )
     };
-    let peer = PeerKey::new(old.parse().unwrap(), Some("lo".into()));
+    let peer = PeerKey::new(old.parse().unwrap(), Some("lo".into()), None);
     walk.ask(|reply| PeerManagerCommand::DisablePeer {
         peer: peer.clone(),
         reason: None,

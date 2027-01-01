@@ -1461,6 +1461,7 @@ fn spawn_conditional_status_rib(
                 attached_neighbors: vec![rustbgpd_rib::PeerEndpoint::new(
                     "192.0.2.1".parse().unwrap(),
                     None,
+                    None,
                 )],
             }]);
         }

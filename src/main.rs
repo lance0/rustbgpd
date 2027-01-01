@@ -5449,6 +5449,7 @@ async fn run<T>(
             rustbgpd_rib::PeerEndpoint::new(
                 transport.remote_addr.ip(),
                 transport.peer_interface.as_deref(),
+                transport.vrf.as_deref(),
             ),
         ));
     }
@@ -6272,6 +6273,7 @@ async fn run<T>(
             rustbgpd_api::peer_types::PeerKey::new(
                 transport.remote_addr.ip(),
                 transport.peer_interface.clone(),
+                transport.vrf.clone(),
             ),
             transport.rib_peer.clone(),
         )
@@ -7463,6 +7465,7 @@ async fn run<T>(
         let mut peer_config = PeerManagerNeighborConfig {
             address: transport_config.remote_addr.ip(),
             interface: transport_config.peer_interface.clone(),
+            vrf: transport_config.vrf.clone(),
             scope_id: transport_config.peer_scope_id,
             remote_asn: transport_config.peer.remote_asn,
             remote_asn_external: transport_config.peer.remote_asn_external,
@@ -15775,7 +15778,7 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
 
     fn checkpoint_plan_session() -> WarmCheckpointSession {
         WarmCheckpointSession {
-            peer: rustbgpd_api::peer_types::PeerKey::new("10.0.0.2".parse().unwrap(), None),
+            peer: rustbgpd_api::peer_types::PeerKey::new("10.0.0.2".parse().unwrap(), None, None),
             rib_peer: PeerId::from_addr("10.0.0.2".parse().unwrap()),
             session_id: 41,
             peer_asn: 65002,
@@ -15836,6 +15839,7 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
         scoped.peer = rustbgpd_api::peer_types::PeerKey::new(
             "fe80::2".parse().unwrap(),
             Some("eth0".to_string()),
+            None,
         );
         for (sessions, expected) in [
             (vec![scoped], "scoped peer"),

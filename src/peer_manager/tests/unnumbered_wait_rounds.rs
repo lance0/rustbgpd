@@ -23,7 +23,7 @@ async fn parked_reconcile_fixture() -> (
     for (index, name) in ["swp1", "swp2"].into_iter().enumerate() {
         let scope = u32::try_from(index + 7).unwrap();
         h.bind(name, Some(endpoint(2, scope))).await;
-        let key = PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()));
+        let key = PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()), None);
         let config = h.mgr.peers[&key].transport_config.clone();
         let id = h.mgr.allocate_session_id();
         let (handle, client) = established_round_session(
@@ -45,7 +45,7 @@ async fn parked_reconcile_fixture() -> (
         clients.push((key, id, client));
     }
     h.bind("swp3", Some(endpoint(2, 9))).await;
-    let healthy = PeerKey::new(IpAddr::V6(ll(2)), Some("swp3".into()));
+    let healthy = PeerKey::new(IpAddr::V6(ll(2)), Some("swp3".into()), None);
     h.replace_session(
         &healthy,
         fake_peer_handle(
@@ -88,16 +88,16 @@ async fn check_held_bindings_and_withdrawn_commands(
     commands: Vec<mpsc::Sender<PeerCommand>>,
 ) {
     for name in ["swp1", "swp2", "swp3"] {
-        let key = PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()));
+        let key = PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()), None);
         assert!(
             h.mgr.peers.contains_key(&key),
             "the existing binding remains on {name}"
         );
-        assert!(
-            !h.mgr
-                .peers
-                .contains_key(&PeerKey::new(IpAddr::V6(ll(3)), Some(name.into())))
-        );
+        assert!(!h.mgr.peers.contains_key(&PeerKey::new(
+            IpAddr::V6(ll(3)),
+            Some(name.into()),
+            None
+        )));
     }
     assert!(
         h.mgr.unnumbered_retry_at().is_some(),
@@ -217,7 +217,7 @@ async fn held_reconcile_fixture() -> (
     let mut held = Vec::new();
     for (name, scope) in [("swp1", 7), ("swp2", 8), ("swp3", 9)] {
         h.bind(name, Some(endpoint(2, scope))).await;
-        let key = PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()));
+        let key = PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()), None);
         if name == "swp3" {
             h.replace_session(
                 &key,
@@ -249,7 +249,7 @@ async fn check_held_ports_kept_and_withdrawn(h: &Harness, held: Vec<HeldConditio
         assert!(
             h.mgr
                 .peers
-                .contains_key(&PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()))),
+                .contains_key(&PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()), None)),
             "the existing binding remains on {name}"
         );
     }
@@ -349,7 +349,7 @@ async fn slow_preparation_spares_the_other_port(lost: usize) {
     let mut counters = Vec::new();
     for (name, scope) in ports {
         h.bind(name, Some(endpoint(2, scope))).await;
-        let key = PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()));
+        let key = PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()), None);
         let counted = Arc::new(FakePeerCounters::default());
         let session = fake_peer_handle(key.address, SessionState::Active, None, counted.clone());
         own_session(&mut h, &key, session).await;
@@ -399,9 +399,11 @@ async fn slow_preparation_spares_the_other_port(lost: usize) {
         "the other port's state query is sent, not timed out unsent"
     );
     assert!(
-        h.mgr
-            .peers
-            .contains_key(&PeerKey::new(IpAddr::V6(ll(3)), Some(ports[kept].0.into()))),
+        h.mgr.peers.contains_key(&PeerKey::new(
+            IpAddr::V6(ll(3)),
+            Some(ports[kept].0.into()),
+            None
+        )),
         "the other port went on to its new binding in the same round"
     );
 }
@@ -428,7 +430,7 @@ async fn a_slow_delete_settlement_does_not_spend_another_ports_next_phase() {
     let mut h = harness(&["swp1", "swp2"], &[("swp1", 7, true), ("swp2", 8, true)]);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(2, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     h.links_changed(snapshot(true, &[("swp1", 7, true), ("swp2", 8, false)]));
     let (commands, mut receiver) = mpsc::channel(8);
     let (asked_tx, asked) = oneshot::channel();
@@ -530,7 +532,7 @@ async fn a_state_answer_older_than_a_handled_idle_notice_is_dropped() {
     let mut h = harness(&["swp1", "swp2"], &[("swp1", 7, true), ("swp2", 8, true)]);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(2, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     let answering = Arc::new(FakePeerCounters::default());
     let session = fake_peer_handle(
         IpAddr::V6(ll(2)),
@@ -601,7 +603,7 @@ async fn a_successful_retirement_survives_a_notice_handled_meanwhile() {
     let mut h = harness(&["swp1", "swp2"], &[("swp1", 7, true), ("swp2", 8, true)]);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(2, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     h.links_changed(snapshot(true, &[("swp1", 7, true), ("swp2", 8, false)]));
     let (commands, mut receiver) = mpsc::channel(8);
     let (asked_tx, asked) = oneshot::channel();
@@ -704,7 +706,7 @@ async fn a_state_answer_from_a_session_replaced_mid_round_is_dropped() {
     let mut h = harness(&["swp1", "swp2"], &[("swp1", 7, true), ("swp2", 8, true)]);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     h.bind("swp2", Some(endpoint(2, 8))).await;
-    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let swp2 = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     // Reported first: the link checks it dispatches go to the sessions the
     // bindings started, not to the scripted ones installed below.
     h.links_changed(snapshot(true, &[("swp1", 7, true), ("swp2", 8, false)]));
@@ -941,7 +943,7 @@ async fn admitted_retention_reply_does_not_hold_healthy_or_conditional_ports() {
     h.mgr = h.mgr.with_readiness_queries(receiver);
     for (name, scope) in [("swp1", 7), ("swp2", 8), ("swp3", 9)] {
         h.bind(name, Some(endpoint(2, scope))).await;
-        let key = PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()));
+        let key = PeerKey::new(IpAddr::V6(ll(2)), Some(name.into()), None);
         h.replace_session(
             &key,
             fake_peer_handle(
@@ -989,7 +991,7 @@ async fn admitted_retention_reply_does_not_hold_healthy_or_conditional_ports() {
         }
         Ok(())
     });
-    let held_key = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()));
+    let held_key = PeerKey::new(IpAddr::V6(ll(2)), Some("swp2".into()), None);
     h.replace_session(&held_key, PeerHandle::from_parts(commands, actor));
     let (_, placeholder) = mpsc::channel(1);
     let mut rib = std::mem::replace(&mut h.rib_rx, placeholder);
@@ -1049,11 +1051,11 @@ async fn admitted_retention_reply_does_not_hold_healthy_or_conditional_ports() {
     assert_eq!(started.elapsed(), ROUND_WINDOW);
     let h = round.await.unwrap();
     for name in ["swp1", "swp2", "swp3"] {
-        assert!(
-            h.mgr
-                .peers
-                .contains_key(&PeerKey::new(IpAddr::V6(ll(2)), Some(name.into())))
-        );
+        assert!(h.mgr.peers.contains_key(&PeerKey::new(
+            IpAddr::V6(ll(2)),
+            Some(name.into()),
+            None
+        )));
     }
     release.send(()).unwrap();
     assert!(
@@ -1108,16 +1110,16 @@ async fn lost_links_retire_real_held_sessions_in_one_round_without_holding_a_hea
         "joined before the held RIB ends are admitted"
     );
     for name in ["swp1", "swp2"] {
-        assert!(
-            !h.mgr
-                .peers
-                .contains_key(&PeerKey::new(IpAddr::V6(ll(2)), Some(name.into())))
-        );
+        assert!(!h.mgr.peers.contains_key(&PeerKey::new(
+            IpAddr::V6(ll(2)),
+            Some(name.into()),
+            None
+        )));
     }
     assert!(
         h.mgr
             .peers
-            .contains_key(&PeerKey::new(IpAddr::V6(ll(2)), Some("swp3".into())))
+            .contains_key(&PeerKey::new(IpAddr::V6(ll(2)), Some("swp3".into()), None))
     );
     assert!(h.mgr.retiring_sessions.is_empty());
 }

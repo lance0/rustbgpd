@@ -1,6 +1,6 @@
-reviewed: 40f570a17f9aba14
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_deletion b830dc5f36f8aab5
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::with_trial_deletion 7e5e0ba8a58f2947
+reviewed: f71d9596a65069db
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_deletion 09c547c32a3c529a
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::with_trial_deletion 755405053c3c3872
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_graceful_shutdown 164e99217c600e67
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::undoing_trial 7d627b80e88967ac
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::finish_limit_trial e9b22f910c4ce063
@@ -21,7 +21,7 @@ src/peer_manager/bfd.rs PeerManager::bfd_down_served_in_generation 45bfe3e356f98
 src/peer_manager/bfd.rs PeerManager::handle_bfd_state_change f91ef5a0bef9a36f
 src/peer_manager/bfd.rs BfdCoupling::releasable_holds b9933e33246ea8ac
 src/peer_manager/lifecycle.rs PeerManager::install_max_prefix_latch 1507df901009f7f2
-src/peer_manager/lifecycle.rs PeerManager::reconfigure_peer_classified 915e0c4103252030
+src/peer_manager/lifecycle.rs PeerManager::reconfigure_peer_classified 4aef41a3be1d1209
 src/peer_manager/lifecycle.rs PeerManager::replace_max_prefix_restart e314c1537be46eb5
 src/peer_manager/lifecycle.rs PeerManager::rearm_max_prefix_restart 9f808e7f7ae24b19
 src/peer_manager/lifecycle.rs PeerManager::restore_max_prefix_latch fe657816a0f3b57b
@@ -29,7 +29,7 @@ src/peer_manager/lifecycle.rs PeerManager::install_deleted_incidents 2555f7a25ed
 src/peer_manager/lifecycle.rs PeerManager::enabled_before_change b98c5ed719b8fcba
 src/peer_manager/lifecycle.rs PeerManager::finish_limit_rollback 8536a435a9cfbbcf
 src/peer_manager/lifecycle.rs PeerManager::explicit_enable_hold 44281c0598923686
-src/peer_manager/lifecycle.rs PeerManager::config_admin_enable 3edaba942e89c6f2
+src/peer_manager/lifecycle.rs PeerManager::config_admin_enable 94e7417c46128097
 src/peer_manager/lifecycle/transaction_limits.rs Breach::covered_by fdcbf95fda0ff9a4
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::begin_limit_trial 07aca93a1fdc6d27
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_admin 3139fa0de18c69bd

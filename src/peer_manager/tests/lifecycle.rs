@@ -854,7 +854,7 @@ fn update_group_plan_keeps_same_address_neighbors_apart() {
     let mut mgr = test_peer_manager();
     mgr.current_config = pair("");
     let link_local: IpAddr = "fe80::1".parse().unwrap();
-    let endpoint = |interface| rustbgpd_rib::PeerEndpoint::new(link_local, Some(interface));
+    let endpoint = |interface| rustbgpd_rib::PeerEndpoint::new(link_local, Some(interface), None);
     let handles = [
         rustbgpd_rib::PeerId::allocate(endpoint("eth0")),
         rustbgpd_rib::PeerId::allocate(endpoint("eth1")),
@@ -1790,10 +1790,10 @@ async fn a_peer_leaving_for_good_is_stopped_before_its_shutdown() {
 
     // The deleted peer's last session ended gracefully: its route is
     // retained as stale.
-    let peer = mgr.peers[&key(deleted)]
-        .transport_config
-        .rib_peer
-        .resolve(|| rustbgpd_rib::PeerEndpoint::new(deleted, None), 65002);
+    let peer = mgr.peers[&key(deleted)].transport_config.rib_peer.resolve(
+        || rustbgpd_rib::PeerEndpoint::new(deleted, None, None),
+        65002,
+    );
     for update in graceful_session_with_one_route(peer, deleted) {
         rib_tx.send(update).await.unwrap();
     }

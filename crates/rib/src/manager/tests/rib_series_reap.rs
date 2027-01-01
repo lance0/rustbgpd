@@ -439,7 +439,7 @@ fn the_rib_reap_list_is_the_families_the_rib_writes() {
 const SHARED: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 77);
 
 fn shared_handle() -> PeerId {
-    PeerId::allocate(crate::PeerEndpoint::new(IpAddr::V4(SHARED), None))
+    PeerId::allocate(crate::PeerEndpoint::new(IpAddr::V4(SHARED), None, None))
 }
 
 /// How a session in [`session_with_routes`] ends.

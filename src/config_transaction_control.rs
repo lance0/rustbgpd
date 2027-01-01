@@ -4242,7 +4242,7 @@ async fn commit_static_neighbors_locked(
         match hot_update_static_peer(peer_mgr_tx, config, undo).await {
             Ok(rebuilt) => {
                 if rebuilt {
-                    rebuilt_peers.push(PeerKey::new(prior.address, prior.interface.clone()));
+                    rebuilt_peers.push(prior.key());
                 }
                 applied.push(AppliedStaticOp::HotUpdated {
                     prior: Box::new(prior),
@@ -4285,10 +4285,7 @@ async fn commit_static_neighbors_locked(
             )
             .await);
         }
-        applied.push(AppliedStaticOp::Added(PeerKey::new(
-            config.address,
-            config.interface.clone(),
-        )));
+        applied.push(AppliedStaticOp::Added(config.key()));
     }
     for config in changed {
         match reconfigure_static_peer(peer_mgr_tx, config, false).await {

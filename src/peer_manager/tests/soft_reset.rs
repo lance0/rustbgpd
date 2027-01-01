@@ -18,7 +18,7 @@ enum Reply {
 fn manager_with_session(replies: Vec<Reply>) -> (PeerManager, PeerKey) {
     let mut mgr = test_peer_manager();
     let addr: IpAddr = "10.0.0.2".parse().unwrap();
-    let peer = PeerKey::new(addr, None);
+    let peer = PeerKey::new(addr, None, None);
     let replies = Arc::new(Mutex::new(replies));
     let (commands, mut rx) = mpsc::channel(8);
     let task = tokio::spawn(async move {
@@ -72,7 +72,7 @@ async fn unknown_peer_stays_not_found() {
     let (mut mgr, _) = manager_with_session(vec![]);
     let status = reset_status(
         &mut mgr,
-        PeerKey::new("10.0.0.9".parse().unwrap(), None),
+        PeerKey::new("10.0.0.9".parse().unwrap(), None, None),
         family(),
     )
     .await;

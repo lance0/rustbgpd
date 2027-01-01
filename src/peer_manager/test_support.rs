@@ -286,7 +286,7 @@ impl PeerManager {
         lose_route_refresh: bool,
     ) -> EstablishedPolicyPeerAcks {
         let peer = resolved.transport_config.remote_addr.ip();
-        let key = rustbgpd_api::peer_types::PeerKey::new(peer, None);
+        let key = rustbgpd_api::peer_types::PeerKey::new(peer, None, None);
         let acks = EstablishedPolicyPeerAcks {
             lose_route_refresh,
             ..EstablishedPolicyPeerAcks::default()

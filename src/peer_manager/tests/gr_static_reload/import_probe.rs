@@ -22,6 +22,7 @@ fn target(addr: [u8; 4]) -> ResolvedPeerPolicy {
     ResolvedPeerPolicy {
         address: SOURCE,
         interface: None,
+        vrf: None,
         import_policy: Some(deny(addr)),
         export_policy: None,
     }

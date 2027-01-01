@@ -451,6 +451,7 @@ fn fuzz_peer_info(
     crate::peer_types::PeerInfo {
         address,
         interface: None,
+        vrf: None,
         remote_asn: asn,
         description: "fuzz-peer".to_string(),
         peer_group: Some("transit".to_string()),

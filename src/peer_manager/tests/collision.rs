@@ -4255,7 +4255,7 @@ async fn reconfigure_restore_after_a_failed_add_names_the_detached_session() {
     );
     let addr = IpAddr::V6(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
     let interface = "rustbgpd-test-missing0";
-    let peer = PeerKey::new(addr, Some(interface.to_string()));
+    let peer = PeerKey::new(addr, Some(interface.to_string()), None);
     let mut original = make_config(addr, 65002);
     original.interface = Some(interface.to_string());
     original.scope_id = Some(42);
@@ -4658,6 +4658,7 @@ async fn promote_candidate_after_pending_edit(
     mgr.apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
         address: peer_addr,
         interface: None,
+        vrf: None,
         import_policy,
         export_policy,
     }])

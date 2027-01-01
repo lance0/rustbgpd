@@ -1741,6 +1741,7 @@ impl ImportProbeWalk {
             targets.push(rustbgpd_api::peer_types::ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: Some(deny_policy_chain()),
                 export_policy: match step {
                     Inline => None,

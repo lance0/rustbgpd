@@ -787,6 +787,7 @@ policy member { term rest { set local-pref 200; accept } }
         let moving = rustbgpd_rib::PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
             "fe80::1".parse().unwrap(),
             Some("eth0"),
+            None,
         ));
         let mut route = row(v4(1), true, vec![]);
         route.route.peer = moving;
@@ -802,6 +803,7 @@ policy member { term rest { set local-pref 200; accept } }
         assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
             "fe80::99".parse().unwrap(),
             Some("eth1"),
+            None,
         )));
         let mut request = import_request(
             "policy new { term t { if peer.asn == 65002 { reject } } \

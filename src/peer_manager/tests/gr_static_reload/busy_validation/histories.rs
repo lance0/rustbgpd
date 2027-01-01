@@ -382,6 +382,7 @@ impl Side {
                 .apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
                     address: SOURCE,
                     interface: None,
+                    vrf: None,
                     import_policy,
                     export_policy,
                 }]),

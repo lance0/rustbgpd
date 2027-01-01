@@ -3937,6 +3937,7 @@ mod tests {
                 key: crate::peer_types::PeerKey::new(
                     IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet)),
                     None,
+                    None,
                 ),
                 session_id: u64::from(octet),
                 publication: tokio::sync::watch::channel(None).1,

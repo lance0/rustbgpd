@@ -2485,6 +2485,7 @@ fn typed_route_pages_match_full_scan_with_scoped_add_path_and_family_boundaries(
         PeerId::allocate(crate::PeerEndpoint::new(
             "fe80::1".parse().unwrap(),
             Some(interface),
+            None,
         ))
     });
     let target = peer_v4(Ipv4Addr::new(192, 0, 2, 99));

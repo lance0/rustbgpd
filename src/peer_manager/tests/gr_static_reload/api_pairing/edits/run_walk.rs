@@ -1030,7 +1030,7 @@ impl Walk {
 
     fn key(&self, name: &str) -> PeerKey {
         let interface = (name == PORT).then(|| INTERFACE.0.to_owned());
-        PeerKey::new(address(name, self.found).ip(), interface)
+        PeerKey::new(address(name, self.found).ip(), interface, None)
     }
 
     /// What the daemon reports, or what is still on its way while a session

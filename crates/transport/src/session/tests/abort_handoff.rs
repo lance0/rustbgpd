@@ -1040,7 +1040,8 @@ async fn late_teardown_after_the_replacement_registered_leaves_it_untouched() {
 /// hand-off only at "the held tail was delivered".
 #[tokio::test(start_paused = true)]
 async fn late_teardown_after_the_neighbor_was_deleted_is_dropped() {
-    let endpoint = || rustbgpd_rib::PeerEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), None);
+    let endpoint =
+        || rustbgpd_rib::PeerEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), None, None);
     let mut rib = GatedRib::spawn();
     let deleted = PeerId::allocate(endpoint());
     let (mut s1, s1_commands, _s1_peer) =

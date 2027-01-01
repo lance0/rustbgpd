@@ -74,7 +74,7 @@ impl ConfiguredOwners {
             .filter_map(|neighbor| {
                 let address = neighbor.address.parse().ok()?;
                 Some(OwnerIdentity::Static(
-                    PeerKey::new(address, neighbor.interface.clone()),
+                    PeerKey::new(address, neighbor.interface.clone(), neighbor.vrf()),
                     neighbor.remote_asn.resolve(config.global.asn),
                 ))
             })

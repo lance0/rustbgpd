@@ -1111,7 +1111,7 @@ impl PeerManager {
     }
 
     pub(super) fn capture_limit_rollback(&mut self, next: &PeerManagerNeighborConfig) -> PeerKey {
-        let peer = PeerKey::new(next.address, next.interface.clone());
+        let peer = next.key();
         let Some(managed) = self.peers.get(&peer) else {
             return peer;
         };
@@ -1571,6 +1571,7 @@ impl PeerManager {
         PeerManagerNeighborConfig {
             address: peer.address,
             interface: peer.interface.clone(),
+            vrf: peer.vrf.clone(),
             scope_id: tc.peer_scope_id,
             remote_asn: managed.remote_asn,
             remote_asn_external: managed.transport_config.peer.remote_asn_external,
@@ -1839,7 +1840,7 @@ impl PeerManager {
             self.refuse_interface_only_derived_rr_enable(&spec)?;
             return self.add_interface_only_neighbor(spec);
         };
-        let peer = PeerKey::new(address, spec.interface.clone());
+        let peer = PeerKey::new(address, spec.interface.clone(), None);
         if self.peers.contains_key(&peer) {
             return Err(PeerLifecycleError::AlreadyExists(peer));
         }
@@ -1971,7 +1972,7 @@ impl PeerManager {
         mut enabled: bool,
         emit_presence: bool,
     ) -> Result<(), PeerLifecycleError> {
-        let peer_key = PeerKey::new(config.address, config.interface.clone());
+        let peer_key = config.key();
         // Undoing this add could not bring a disabled member back, and its
         // router would connect again. Only an undo itself replaces one.
         if config.restore_admin_enabled.is_none() {
@@ -2031,7 +2032,7 @@ impl PeerManager {
         emit_presence: bool,
         scope_admission: LinkLocalScopeAdmission,
     ) -> Result<(), PeerLifecycleError> {
-        let peer_key = PeerKey::new(config.address, config.interface.clone());
+        let peer_key = config.key();
         // A reconfigure replaces the peer; no latch is lifted by it. The
         // replaced peer is already gone, so a dampening block is checked
         // below on the replacement's own admission. A forward change (not a
@@ -2466,7 +2467,7 @@ impl PeerManager {
         &mut self,
         config: PeerManagerNeighborConfig,
     ) -> Result<PeerManagerNeighborConfig, PeerReconfigureError> {
-        let peer = PeerKey::new(config.address, config.interface.clone());
+        let peer = config.key();
         if let Some(managed) = self.peers.get(&peer)
             && (managed.transport_config.md5_password != config.md5_password
                 || managed.transport_config.ttl_security_hops != config.ttl_security_hops
@@ -2539,7 +2540,7 @@ impl PeerManager {
         effect: &mut ReconfigurePeerFailureEffect,
         rollback_config: Option<&crate::config::Config>,
     ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
-        let peer = PeerKey::new(config.address, config.interface.clone());
+        let peer = config.key();
         #[cfg(any(test, debug_assertions))]
         if (cfg!(test) || rollback_config.is_some())
             && let Some(remaining) = self.inject_reconfigure_failures.get_mut(&peer)
@@ -2668,7 +2669,7 @@ impl PeerManager {
     ) -> Result<(), PeerLifecycleError> {
         use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
 
-        let peer = PeerKey::new(config.address, config.interface.clone());
+        let peer = PeerKey::new(config.address, config.interface.clone(), None);
         if self
             .peers
             .get(&peer)
@@ -2692,7 +2693,7 @@ impl PeerManager {
     ) -> rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome {
         use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
 
-        let peer = PeerKey::new(config.address, config.interface.clone());
+        let peer = config.key();
         let Some(managed) = self.peers.get(&peer) else {
             return OwnedHotUpdatePeerOutcome::RejectedNoEffect(PeerLifecycleError::NotFound(peer));
         };
@@ -2745,7 +2746,7 @@ impl PeerManager {
     ) -> rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome {
         use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
 
-        let peer = PeerKey::new(config.address, config.interface.clone());
+        let peer = config.key();
         if !self.peers.contains_key(&peer) {
             return OwnedHotUpdatePeerOutcome::RejectedNoEffect(PeerLifecycleError::NotFound(peer));
         }
@@ -2801,7 +2802,7 @@ impl PeerManager {
     /// Whether applying `config` in place sends the RIB an export-policy
     /// command.
     pub(super) fn hot_update_needs_rib_room(&self, config: &PeerManagerNeighborConfig) -> bool {
-        let peer = PeerKey::new(config.address, config.interface.clone());
+        let peer = config.key();
         self.peers
             .get(&peer)
             .is_some_and(|managed| hot_update_changes_policies(managed, config))
@@ -2817,7 +2818,7 @@ impl PeerManager {
     ) -> BTreeSet<rustbgpd_rib::PeerEndpoint> {
         targets
             .filter_map(|next| {
-                let key = PeerKey::new(next.address, next.interface.clone());
+                let key = next.key();
                 let running = &self.peers.get(&key)?.transport_config;
                 let changes_profile = running.local_ipv6_nexthop != next.local_ipv6_nexthop
                     || running.remove_private_as != next.remove_private_as;
@@ -2901,7 +2902,7 @@ impl PeerManager {
         window: &mut super::policy::CleanStateQueryWindow,
         operator_reads: OperatorReadAdmission,
     ) -> Result<bool, PeerLifecycleError> {
-        let peer = PeerKey::new(config.address, config.interface.clone());
+        let peer = config.key();
         #[cfg(test)]
         if self.inject_hot_update_refusals.remove(&peer) {
             return Err(PeerLifecycleError::Precondition(format!(
@@ -3218,7 +3219,7 @@ impl PeerManager {
     ) -> PeerReshapeSnapshotOutcome {
         let mut seen = BTreeSet::new();
         for target in &targets {
-            let peer = PeerKey::new(target.address, target.interface.clone());
+            let peer = target.key();
             if !seen.insert(peer.clone()) {
                 return PeerReshapeSnapshotOutcome::RejectedNoEffect(PeerLifecycleError::Invalid(
                     format!("peer reshape target {peer} appears more than once"),
@@ -3274,7 +3275,7 @@ impl PeerManager {
 
         let mut priors = Vec::with_capacity(targets.len());
         for target in targets {
-            let peer = PeerKey::new(target.address, target.interface.clone());
+            let peer = target.key();
             let mut effect = ReconfigurePeerFailureEffect::NoEffect;
             match self
                 .reconfigure_peer_classified(target, &mut effect, rollback_config)
@@ -3371,7 +3372,7 @@ impl PeerManager {
         let total = priors.len();
         let mut failures = Vec::new();
         for prior in priors.into_iter().rev() {
-            let peer = PeerKey::new(prior.address, prior.interface.clone());
+            let peer = prior.key();
             if let Err(error) = self.reconfigure_peer(prior).await {
                 failures.push(format!("{peer}: {error}"));
             } else if failures.is_empty() {
@@ -4386,7 +4387,11 @@ impl PeerManager {
         self.planned_restart_peers
             .extend(
                 crate::planned_restart_neighbors(neighbors).map(|transport| {
-                    PeerKey::new(transport.remote_addr.ip(), transport.peer_interface.clone())
+                    PeerKey::new(
+                        transport.remote_addr.ip(),
+                        transport.peer_interface.clone(),
+                        transport.vrf.clone(),
+                    )
                 }),
             );
         self
@@ -4405,7 +4410,11 @@ impl PeerManager {
         if let Some(slot) = self.rib_peers.get(peer).filter(|_| !replaces_retained) {
             return (slot.clone(), false);
         }
-        let endpoint = rustbgpd_rib::PeerEndpoint::new(peer.address, peer.interface.as_deref());
+        let endpoint = rustbgpd_rib::PeerEndpoint::new(
+            peer.address,
+            peer.interface.as_deref(),
+            peer.vrf.as_deref(),
+        );
         let handle = if interface_only {
             PeerId::allocate_interface_only(endpoint)
         } else {
@@ -4605,7 +4614,7 @@ impl PeerManager {
         }
         let next_down = next.admin_down.is_some();
         (managed.admin_down.is_some() != next_down).then(|| {
-            let peer = PeerKey::new(next.address, next.interface.clone());
+            let peer = next.key();
             !next_down && !self.undo_keeps_disabled(&peer)
         })
     }
@@ -5670,6 +5679,7 @@ mod soft_reset_status_tests {
             soft_reset_in_status_error(SoftResetFailure {
                 error: PeerLifecycleError::NotFound(PeerKey::new(
                     "10.0.0.2".parse().unwrap(),
+                    None,
                     None
                 )),
                 delivery_began: false,

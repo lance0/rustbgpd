@@ -23,7 +23,7 @@ pub(in crate::manager::tests) fn cleanup(peer: PeerId) -> [RibUpdate; 2] {
 }
 
 pub(in crate::manager::tests) fn handle(at: Ipv4Addr) -> PeerId {
-    PeerId::allocate(PeerEndpoint::new(at.into(), None))
+    PeerId::allocate(PeerEndpoint::new(at.into(), None, None))
 }
 
 /// [`rows`] from the neighbor with handle `peer` at `source(0)`.

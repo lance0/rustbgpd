@@ -16,6 +16,7 @@ fn targets(mgr: &PeerManager, addresses: &[IpAddr], med: u32) -> Vec<ResolvedPee
         .map(|&address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: mgr.peers[&key(address)].import_policy.clone(),
             export_policy: Some(export.clone()),
         })
@@ -57,6 +58,7 @@ async fn down_import_cannot_settle_against_an_unassigned_reconnect() {
     let mut work = vec![ResolvedPeerPolicy {
         address: MEMBER,
         interface: None,
+        vrf: None,
         import_policy: peer.import_policy.clone(),
         export_policy: peer.export_policy.clone(),
     }];
@@ -73,6 +75,10 @@ async fn down_import_cannot_settle_against_an_unassigned_reconnect() {
 /// NEW denies the route. Once the down source opens, a distinct TCP client
 /// must receive its UPDATE under OLD, not merely see the old manager flags.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario is asserted step by step"
+)]
 async fn continuously_down_import_rollback_preserves_routes_and_incoming_refresh() {
     use super::super::collision::{peer_update, send_bgp_message};
     use crate::peer_manager::policy::PolicySnapshotFailureKind;
@@ -100,6 +106,7 @@ async fn continuously_down_import_rollback_preserves_routes_and_incoming_refresh
         let source_target = |import_policy| ResolvedPeerPolicy {
             address: MEMBER,
             interface: None,
+            vrf: None,
             import_policy,
             export_policy: source_export.clone(),
         };
@@ -127,6 +134,7 @@ async fn continuously_down_import_rollback_preserves_routes_and_incoming_refresh
                     ResolvedPeerPolicy {
                         address: refusing,
                         interface: None,
+                        vrf: None,
                         import_policy: candidate,
                         export_policy: None,
                     },

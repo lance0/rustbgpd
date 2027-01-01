@@ -27,7 +27,7 @@ fn diff_neighbors_detects_removed() {
     assert_eq!(diff.removed.len(), 1);
     assert_eq!(
         diff.removed[0],
-        PeerKey::new("10.0.0.2".parse::<IpAddr>().unwrap(), None)
+        PeerKey::new("10.0.0.2".parse::<IpAddr>().unwrap(), None, None)
     );
 }
 
@@ -150,7 +150,7 @@ fn genuine_ipv6_address_change_still_diffs_removed_and_added() {
     assert_eq!(diff.removed.len(), 1);
     assert_eq!(
         diff.removed[0],
-        PeerKey::new("2001:db8::1".parse::<IpAddr>().unwrap(), None)
+        PeerKey::new("2001:db8::1".parse::<IpAddr>().unwrap(), None, None)
     );
     assert_eq!(diff.added.len(), 1);
     assert_eq!(diff.added[0].address, "2001:db8::2");

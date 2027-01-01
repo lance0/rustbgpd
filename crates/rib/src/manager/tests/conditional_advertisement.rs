@@ -1690,7 +1690,7 @@ async fn status_query_is_served_by_the_running_actor() {
     assert_eq!(&*statuses[0].name, NAME);
     assert_eq!(
         statuses[0].attached_neighbors,
-        [crate::PeerEndpoint::new(peer(1).addr(), None)]
+        [crate::PeerEndpoint::new(peer(1).addr(), None, None)]
     );
     drop(tx);
     actor.await.unwrap();
@@ -2123,7 +2123,8 @@ async fn route_churn_reobserves_only_the_affected_condition_prefix() {
 #[tokio::test(start_paused = true)]
 async fn status_names_same_address_attachments_by_interface() {
     let mut manager = manager();
-    let scoped = |name: &str| crate::PeerEndpoint::new("fe80::1".parse().unwrap(), Some(name));
+    let scoped =
+        |name: &str| crate::PeerEndpoint::new("fe80::1".parse().unwrap(), Some(name), None);
     let _ = manager.handle_install_conditional_advertisements(
         crate::ConditionalAdvertisementSet {
             definitions: vec![absent_if(SETTLE)],

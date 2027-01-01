@@ -80,6 +80,7 @@ fn export_targets(peers: &[IpAddr], next: &PolicyChain) -> Vec<ResolvedPeerPolic
         .map(|&address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(next.clone()),
         })
@@ -342,6 +343,7 @@ async fn rejected_preflight_read_is_labelled_prestage() {
             static_targets: vec![ResolvedPeerPolicy {
                 address: peer,
                 interface: None,
+                vrf: None,
                 import_policy: Some(deny_policy_chain()),
                 export_policy: None,
             }],
@@ -1326,6 +1328,7 @@ async fn policy_rollback_read_wait(operator_reads: OperatorReadAdmission) -> Dur
         targets.push(ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: Some(deny_policy_chain()),
         });

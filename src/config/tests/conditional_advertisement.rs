@@ -772,7 +772,7 @@ max_prefixes_out_ipv4_unicast = 5
 "
     ))
     .unwrap();
-    let scoped = rustbgpd_rib::PeerEndpoint::new("fe80::1".parse().unwrap(), Some("eth0"));
+    let scoped = rustbgpd_rib::PeerEndpoint::new("fe80::1".parse().unwrap(), Some("eth0"), None);
     let set = config.conditional_advertisement_set().unwrap();
     assert!(
         set.attachments.contains_key(&scoped),

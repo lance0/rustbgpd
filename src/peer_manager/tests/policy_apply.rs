@@ -551,6 +551,7 @@ async fn assert_non_established_rollback_rib_outcome(
                 .map(|(index, address)| ResolvedPeerPolicy {
                     address: address.addr(),
                     interface: None,
+                    vrf: None,
                     import_policy: Some(next.clone()),
                     export_policy: Some(if index == 0 {
                         next.clone()
@@ -706,6 +707,7 @@ async fn forward_apply_accepts_typed_rib_absence_for_established_peer() {
         .apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
             address: peer.addr(),
             interface: None,
+            vrf: None,
             import_policy,
             export_policy: Some(next.clone()),
         }])
@@ -764,6 +766,7 @@ async fn forward_absence_does_not_retire_old_retry_on_rollback() {
         .map(|(i, address)| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(distinct_deny_policy_chain(i + 1)),
         })
@@ -833,6 +836,7 @@ async fn forward_batch_of_one_commits_for_a_peer_the_rib_has_not_registered() {
     mgr.apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
         address: peer.addr(),
         interface: None,
+        vrf: None,
         import_policy: None,
         export_policy: Some(next.clone()),
     }])
@@ -1038,12 +1042,14 @@ async fn apply_resolved_policy_snapshot_captures_priors_and_applies() {
         ResolvedPeerPolicy {
             address: a1,
             interface: None,
+            vrf: None,
             import_policy: Some(new_chain.clone()),
             export_policy: None,
         },
         ResolvedPeerPolicy {
             address: a2,
             interface: None,
+            vrf: None,
             import_policy: Some(new_chain.clone()),
             export_policy: None,
         },
@@ -1110,6 +1116,7 @@ async fn apply_resolved_policy_snapshot_mid_fanout_failure_self_heals() {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(new_chain.clone()),
             export_policy: None,
         })
@@ -1168,6 +1175,7 @@ async fn apply_resolved_policy_snapshot_restores_partially_mutated_failing_peer(
     let apply = mgr.apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
         address: address.addr(),
         interface: None,
+        vrf: None,
         import_policy: Some(new_chain.clone()),
         export_policy: Some(new_chain),
     }]);
@@ -1228,12 +1236,14 @@ async fn apply_resolved_policy_snapshot_skips_non_live_targets() {
         ResolvedPeerPolicy {
             address: missing,
             interface: None,
+            vrf: None,
             import_policy: Some(new_chain.clone()),
             export_policy: None,
         },
         ResolvedPeerPolicy {
             address: live,
             interface: None,
+            vrf: None,
             import_policy: Some(new_chain.clone()),
             export_policy: None,
         },
@@ -1563,6 +1573,7 @@ async fn apply_resolved_policy_snapshot_rejects_non_route_refresh_peer_cleanly()
         .apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
             address: addr,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: None,
         }])
@@ -1614,6 +1625,7 @@ async fn import_edit_preflight_rejects_the_whole_snapshot_before_any_session_mut
     let target = |address| ResolvedPeerPolicy {
         address,
         interface: None,
+        vrf: None,
         import_policy: Some(deny_policy_chain()),
         export_policy: None,
     };
@@ -1857,6 +1869,7 @@ async fn compound_refresh_failure(
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: Some(new_chain.clone()),
             export_policy: None,
         })
@@ -2226,6 +2239,7 @@ async fn cohort_commits_when_a_member_session_ends_after_accepting() {
                 .map(|&address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: None,
                     export_policy: Some(next.clone()),
                 })
@@ -2593,6 +2607,7 @@ impl WindowRollback {
             .map(|(address, depth)| ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: Some(candidate_import.clone()),
                 export_policy: Some(distinct_deny_policy_chain(if cohort { 2 } else { depth })),
             })
@@ -2822,6 +2837,7 @@ async fn import_edit_refused_by_a_session_that_came_up_after_the_preflight() {
             vec![ResolvedPeerPolicy {
                 address: addr,
                 interface: None,
+                vrf: None,
                 import_policy: Some(deny_policy_chain()),
                 export_policy: None,
             }],
@@ -2876,7 +2892,7 @@ async fn import_refusal_remedy_names_a_scoped_neighbor() {
     let (mut mgr, rib_rx) = rfc8212_status_manager();
     let rib = spawn_rfc8212_rib_stub(rib_rx, 0);
     let addr: IpAddr = "fe80::1".parse().unwrap();
-    let peer_key = PeerKey::new(addr, Some("eth0".to_string()));
+    let peer_key = PeerKey::new(addr, Some("eth0".to_string()), None);
     let (installed, _refreshes) = install_import_recording_peer_at(
         &mut mgr,
         &peer_key,
@@ -2889,6 +2905,7 @@ async fn import_refusal_remedy_names_a_scoped_neighbor() {
         .apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
             address: addr,
             interface: Some("eth0".to_string()),
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: None,
         }])
@@ -2931,6 +2948,7 @@ async fn restore_replay_resets_a_peer_without_route_refresh() {
             vec![ResolvedPeerPolicy {
                 address: addr,
                 interface: None,
+                vrf: None,
                 import_policy: Some(prior.clone()),
                 export_policy: None,
             }],
@@ -3008,6 +3026,7 @@ async fn config_rollback_resets_the_peer_that_lost_route_refresh() {
             static_targets: vec![ResolvedPeerPolicy {
                 address: addr,
                 interface: None,
+                vrf: None,
                 import_policy: Some(candidate.clone()),
                 export_policy: None,
             }],
@@ -3078,6 +3097,7 @@ async fn export_only_restore_resets_no_session() {
             vec![ResolvedPeerPolicy {
                 address: addr,
                 interface: None,
+                vrf: None,
                 import_policy: Some(import),
                 export_policy: Some(deny_policy_chain()),
             }],
@@ -3130,6 +3150,7 @@ async fn restore_resets_only_the_peer_without_route_refresh() {
                 .map(|address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: Some(prior.clone()),
                     export_policy: None,
                 })
@@ -3179,6 +3200,7 @@ async fn forward_import_edit_without_route_refresh_is_refused_not_reset() {
         .apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
             address: addr,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: None,
         }])
@@ -3247,6 +3269,7 @@ async fn restore_whose_reset_is_not_admitted_stays_ambiguous() {
             vec![ResolvedPeerPolicy {
                 address: addr,
                 interface: None,
+                vrf: None,
                 import_policy: Some(prior),
                 export_policy: None,
             }],
@@ -3304,6 +3327,7 @@ async fn forward_compensation_resets_a_peer_that_came_up_without_route_refresh()
                 .map(|address| ResolvedPeerPolicy {
                     address,
                     interface: None,
+                    vrf: None,
                     import_policy: Some(candidate.clone()),
                     export_policy: None,
                 })
@@ -3460,6 +3484,7 @@ async fn import_edit_refused_after_an_applied_target_still_compensates() {
     let target = |address| ResolvedPeerPolicy {
         address,
         interface: None,
+        vrf: None,
         import_policy: Some(deny_policy_chain()),
         export_policy: None,
     };
@@ -3491,6 +3516,10 @@ async fn import_edit_refused_after_an_applied_target_still_compensates() {
 /// chains, but the RIB refused its replacement before any import refresh.
 /// In the next snapshot the two directions independently stay OLD or change.
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario is asserted step by step"
+)]
 async fn compensated_snapshot_settles_prior_work_under_the_restored_chains() {
     use super::super::policy::PolicySnapshotFailureKind;
     use rustbgpd_api::peer_types::ResolvedPeerPolicy;
@@ -3554,12 +3583,14 @@ async fn compensated_snapshot_settles_prior_work_under_the_restored_chains() {
         let p_target = ResolvedPeerPolicy {
             address: p,
             interface: None,
+            vrf: None,
             import_policy: candidate(change_import, &old_import),
             export_policy: candidate(change_export, &old_export),
         };
         let q_target = ResolvedPeerPolicy {
             address: q,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: None,
         };
@@ -3640,7 +3671,7 @@ async fn assert_prior_export_serves_client(
 async fn catalog_targets_apply_in_neighbor_order() {
     let mut mgr = dynamic_test_manager();
     let peers: Vec<PeerKey> = (1..=16)
-        .map(|n| PeerKey::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)), None))
+        .map(|n| PeerKey::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)), None, None))
         .collect();
     for (session_id, peer) in (1..).zip(&peers) {
         let handle = fake_peer_handle(
@@ -3666,7 +3697,7 @@ async fn catalog_targets_apply_in_neighbor_order() {
         .unwrap();
     let applied: Vec<_> = targets
         .iter()
-        .map(|target| PeerKey::new(target.address, target.interface.clone()))
+        .map(|target| PeerKey::new(target.address, target.interface.clone(), None))
         .collect();
     assert_eq!(applied, peers);
 }
@@ -3807,6 +3838,7 @@ async fn the_rollback_of_a_reload_does_not_wait_for_events() {
         let target = |&address| rustbgpd_api::peer_types::ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(policy.clone()),
         };

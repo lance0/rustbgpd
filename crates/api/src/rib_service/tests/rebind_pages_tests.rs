@@ -8,6 +8,7 @@ fn neighbor(addr: &str, interface: &str) -> PeerId {
     PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
         addr.parse().unwrap(),
         Some(interface),
+        None,
     ))
 }
 
@@ -77,7 +78,7 @@ async fn a_route_page_held_across_a_rebind_keeps_its_endpoint_and_cursor() {
 
     tx.send(RibUpdate::RebindPeer {
         peer: moving,
-        endpoint: rustbgpd_rib::PeerEndpoint::new("fe80::9".parse().unwrap(), Some("swp1")),
+        endpoint: rustbgpd_rib::PeerEndpoint::new("fe80::9".parse().unwrap(), Some("swp1"), None),
     })
     .await
     .unwrap();
@@ -127,7 +128,8 @@ fn family_page_rows_and_cursors_keep_the_endpoint_of_their_page() {
     let peers = PeerScope::capture();
     assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
         "fe80::9".parse().unwrap(),
-        Some("swp1")
+        Some("swp1"),
+        None
     )));
     assert_eq!(moving.to_string(), "fe80::9");
 
@@ -236,7 +238,8 @@ fn an_explanation_held_across_a_rebind_keeps_its_endpoints() {
     };
     assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
         "fe80::9".parse().unwrap(),
-        Some("swp1")
+        Some("swp1"),
+        None
     )));
 
     let response = explain_best_path_to_proto(explanation);
@@ -327,7 +330,8 @@ async fn evpn_replies_name_the_interface_of_link_local_neighbors() {
     // The reply keeps its own turn's endpoints when a neighbor moves.
     assert!(peers[1].rebind(rustbgpd_rib::PeerEndpoint::new(
         "fe80::9".parse().unwrap(),
-        Some("eth9")
+        Some("eth9"),
+        None
     )));
     let response = explain_evpn_to_proto(held, proto::EvpnRouteSelector::default(), None);
     assert_eq!(
@@ -580,6 +584,7 @@ async fn default_flowspec_pages_use_the_reply_peer_snapshot() {
     assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
         "fe80::9".parse().unwrap(),
         Some("swp1"),
+        None,
     )));
 
     let (tx, mut rx) = mpsc::channel(1);
@@ -601,7 +606,7 @@ async fn default_flowspec_pages_use_the_reply_peer_snapshot() {
     let publication = tokio::sync::watch::channel(None).1;
     let roster = crate::import_roster::test_support::publisher(
         vec![crate::import_roster::ImportRosterPeer {
-            key: PeerKey::new("fe80::1".parse().unwrap(), Some("swp1".to_string())),
+            key: PeerKey::new("fe80::1".parse().unwrap(), Some("swp1".to_string()), None),
             session_id: 1,
             publication,
             rib_peer: rustbgpd_transport::RibPeerSlot::assigned(moving),

@@ -212,7 +212,7 @@ fn register(managers: &mut [RibManager; 2], version: &str, addr: &str, interface
         return LOCAL_PEER;
     }
     let interface = (interface != "-").then_some(interface);
-    let peer = PeerId::allocate(PeerEndpoint::new(addr, interface));
+    let peer = PeerId::allocate(PeerEndpoint::new(addr, interface, None));
     for manager in managers {
         register_test_peer(manager, peer, 0);
     }

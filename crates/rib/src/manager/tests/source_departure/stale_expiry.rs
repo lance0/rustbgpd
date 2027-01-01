@@ -209,7 +209,7 @@ async fn deferred_collision_successor_waits_for_predecessor_withdrawals_and_keep
 async fn deleted_retained_source_keeps_handle_until_withdrawals_before_release_and_new_ingress() {
     let (tx, rx) = mpsc::channel(16);
     let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let endpoint = crate::PeerEndpoint::new(IpAddr::V4(SOURCE), None);
+    let endpoint = crate::PeerEndpoint::new(IpAddr::V4(SOURCE), None, None);
     let old = PeerId::allocate(endpoint.clone());
     let mut observer = join(&mut m, 0, Shape::Grouped);
     register_test_peer(&mut m, old, 0);
@@ -885,9 +885,9 @@ async fn llgr_expiry_during_a_second_restart_pages_before_session_events() {
 async fn paged_rebind_names_the_old_endpoint_until_the_last_withdrawal() {
     let (_tx, rx) = mpsc::channel(8);
     let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let old = crate::PeerEndpoint::new(IpAddr::V4(SOURCE), None);
+    let old = crate::PeerEndpoint::new(IpAddr::V4(SOURCE), None, None);
     let new_ip: IpAddr = "192.0.2.9".parse().unwrap();
-    let new = crate::PeerEndpoint::new(new_ip, None);
+    let new = crate::PeerEndpoint::new(new_ip, None, None);
     let p = PeerId::allocate(old.clone());
     let mut observer = join(&mut m, 0, Shape::Grouped);
     m.handle_update(registering_peer_up(p, 1));

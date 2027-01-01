@@ -2323,6 +2323,7 @@ fn evpn_export_single_route_updates_share_across_scoped_receivers() {
         PeerId::allocate(crate::PeerEndpoint::new(
             "fe80::1".parse().unwrap(),
             Some(interface),
+            None,
         ))
     });
     assert_eq!(receivers[0].addr(), receivers[1].addr());

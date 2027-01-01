@@ -373,12 +373,14 @@ async fn a_restore_ends_the_exposed_retention_before_a_later_commit() {
                 ResolvedPeerPolicy {
                     address: SOURCE,
                     interface: None,
+                    vrf: None,
                     import_policy: Some(permit_chain()),
                     export_policy: None,
                 },
                 ResolvedPeerPolicy {
                     address: REFUSING,
                     interface: None,
+                    vrf: None,
                     import_policy: Some(permit_chain()),
                     export_policy: None,
                 },
@@ -434,12 +436,14 @@ fn cohort_targets() -> Vec<ResolvedPeerPolicy> {
         ResolvedPeerPolicy {
             address: SOURCE,
             interface: None,
+            vrf: None,
             import_policy: Some(permit_chain()),
             export_policy: Some(permit_chain()),
         },
         ResolvedPeerPolicy {
             address: MEMBER,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(permit_chain()),
         },

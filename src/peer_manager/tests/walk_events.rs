@@ -191,6 +191,7 @@ fn distinct_targets(peers: &[IpAddr]) -> Vec<ResolvedPeerPolicy> {
         .map(|(index, address)| ResolvedPeerPolicy {
             address: *address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(distinct_deny_policy_chain(index)),
         })
@@ -267,6 +268,7 @@ pub(super) fn cohort_targets(peers: &[IpAddr]) -> Vec<ResolvedPeerPolicy> {
         .map(|&address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: chain.clone(),
         })
@@ -1679,6 +1681,7 @@ async fn events_between_cohort_setup_members_keep_every_member() {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: chain.clone(),
         })
@@ -1773,6 +1776,7 @@ async fn dynamic_cohort_member_task_exit_owes_no_session_step() {
             .map(|address| ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: import.clone(),
                 export_policy: chain.clone(),
             })
@@ -2596,6 +2600,7 @@ async fn first_promoted_member_exits_during_prepare() {
         .map(|(i, address)| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: None,
             export_policy: Some(distinct_deny_policy_chain(i / 3)),
         })
@@ -2662,6 +2667,7 @@ async fn only_a_prepare_timeout_skips_later_promotions() {
             .map(|(i, &address)| ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: None,
                 export_policy: Some(distinct_deny_policy_chain(i / 2)),
             })
@@ -2730,6 +2736,7 @@ async fn first_cohort_member_task_exit_during_the_transition_owes_no_refresh() {
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: chain.clone(),
             export_policy: chain.clone(),
         })
@@ -3294,6 +3301,7 @@ async fn static_task_exit_in_import_rollback(at: ExitAt, panics: bool) {
         .map(|&address| ResolvedPeerPolicy {
             address,
             interface: None,
+            vrf: None,
             import_policy: if address == member {
                 Some(deny_policy_chain())
             } else {

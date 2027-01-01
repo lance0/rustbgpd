@@ -325,6 +325,7 @@ async fn rfc8212_gauges_track_a_policy_edit_of_several_neighbors() {
             .map(|address| rustbgpd_api::peer_types::ResolvedPeerPolicy {
                 address,
                 interface: None,
+                vrf: None,
                 import_policy: Some(import.clone()),
                 export_policy: Some(export.clone()),
             })
@@ -475,6 +476,7 @@ fn rfc8212_target(
     rustbgpd_api::peer_types::ResolvedPeerPolicy {
         address: addr,
         interface: None,
+        vrf: None,
         import_policy: import,
         export_policy: Some(rfc8212_missing_export()),
     }
@@ -934,12 +936,14 @@ async fn rfc8212_import_presence_transition_is_excluded_from_the_export_cohort()
         rustbgpd_api::peer_types::ResolvedPeerPolicy {
             address: plain,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: Some(distinct_deny_policy_chain(3)),
         },
         rustbgpd_api::peer_types::ResolvedPeerPolicy {
             address: transitioning,
             interface: None,
+            vrf: None,
             import_policy: Some(deny_policy_chain()),
             export_policy: Some(distinct_deny_policy_chain(3)),
         },

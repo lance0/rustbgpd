@@ -5481,6 +5481,7 @@ mod tests {
             PeerId::allocate(crate::PeerEndpoint::new(
                 "fe80::1".parse().unwrap(),
                 Some(name),
+                None,
             ))
         };
         // Allocated in reverse, so handle order disagrees with the winner.
@@ -5577,7 +5578,7 @@ mod tests {
     #[test]
     fn evpn_handles_order_by_handle_and_keep_mac_mobility_above_it() {
         use crate::best_path::BestPathReason as R;
-        let endpoint = crate::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
+        let endpoint = crate::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None, None);
         let old = PeerId::allocate(endpoint.clone());
         let new = PeerId::allocate(endpoint);
         let (lower, higher) = if old < new { (old, new) } else { (new, old) };
@@ -5631,6 +5632,7 @@ mod tests {
             route.peer = PeerId::allocate(crate::PeerEndpoint::new(
                 "fe80::1".parse().unwrap(),
                 Some(name),
+                None,
             ));
             route
         };
