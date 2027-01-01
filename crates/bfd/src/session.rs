@@ -46,12 +46,18 @@ pub struct SessionConfig {
     pub detect_mult: u8,
 }
 
-/// A Final for the previous interval cannot acknowledge an unsent Poll.
+/// Only scheduled transmissions start a sequence. If a second change comes
+/// before the first Final, finish the old sequence but still owe a new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Poll {
     Idle,
     Pending,
     Sent,
+    Superseded,
+    // RFC 5880 §6.8.3 option 3: wait for a packet without Final, with
+    // or without a new interval already waiting to be polled.
+    Deferred,
+    Answered,
 }
 
 /// A BFD session. Construct with [`Session::new`]; drive with [`Session::handle`];
@@ -257,10 +263,15 @@ impl Session {
 
         let mut actions = Vec::new();
 
-        // Poll/Final bookkeeping (RFC 5880 §6.8.6).
-        if pkt.final_bit && self.poll == Poll::Sent {
-            self.poll = Poll::Idle;
-        }
+        // A Final can also move us to Up, changing our rate on this same
+        // packet. It cannot supply the F-clear separator for the next Poll.
+        self.poll = match (self.poll, pkt.final_bit) {
+            (Poll::Sent, true) => Poll::Answered,
+            (Poll::Superseded, true) => Poll::Deferred,
+            (Poll::Answered, false) => Poll::Idle,
+            (Poll::Deferred, false) => Poll::Pending,
+            (poll, _) => poll,
+        };
 
         let old = self.state;
         let was_remote_admin_down = self.remote_admin_down;
@@ -297,14 +308,22 @@ impl Session {
         // interval masks the change in our advertised Desired Min TX.
         let fast = self.cfg.desired_min_tx_interval_us;
         if slow_or_fast(old, fast) != slow_or_fast(self.state, fast) {
-            self.poll = Poll::Pending;
+            self.poll = match self.poll {
+                Poll::Idle | Poll::Pending => Poll::Pending,
+                Poll::Sent | Poll::Superseded => Poll::Superseded,
+                Poll::Answered | Poll::Deferred => Poll::Deferred,
+            };
         }
 
         // §6.8.7: send changed contents between periodic packets. A Final
         // carries the change itself. Our own Poll belongs only on scheduled
         // transmissions (§6.5), never on an extra packet or a Final.
         let changed = old != self.state || old_discriminator != self.remote_discriminator;
-        if reply || (changed && self.remote_min_rx_us != 0 && self.poll == Poll::Idle) {
+        if reply
+            || (changed
+                && self.remote_min_rx_us != 0
+                && matches!(self.poll, Poll::Idle | Poll::Answered))
+        {
             actions.push(Action::SendPacket(self.build_packet(false, reply)));
         }
         self.sync_tx_timer(actions);
@@ -316,7 +335,10 @@ impl Session {
         }
         let interval = self.tx_interval_us();
         vec![
-            Action::SendPacket(self.build_packet(self.poll != Poll::Idle, false)),
+            Action::SendPacket(self.build_packet(
+                matches!(self.poll, Poll::Pending | Poll::Sent | Poll::Superseded),
+                false,
+            )),
             Action::StartTimer {
                 kind: TimerKind::Tx,
                 interval_us: u64::from(interval),
@@ -333,6 +355,11 @@ impl Session {
         let old_discriminator = self.remote_discriminator;
         self.remote_discriminator = 0;
         self.remote_min_rx_us = 1;
+        // Discovery starts over after a full detection time of silence.
+        self.poll = match self.poll {
+            Poll::Idle | Poll::Answered => Poll::Idle,
+            _ => Poll::Pending,
+        };
         let old = self.state;
         let mut actions = Vec::new();
         if old != SessionState::Down {
@@ -754,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn final_cannot_acknowledge_an_unsent_slow_poll() {
+    fn superseded_poll_needs_a_final_then_a_clear_packet_before_the_next_poll() {
         let (mut s, _) = bring_up();
         let _ = transmit(&mut s);
         let mut down = peer(SessionState::Down, cfg().local_discriminator);
@@ -764,7 +791,17 @@ mod tests {
         let mut late = peer(SessionState::Up, cfg().local_discriminator);
         late.final_bit = true;
         let _ = s.handle(Event::PacketReceived(late.clone()));
-        // The first Poll is not sent: a Final still answers the old sequence.
+        assert!(!sent(&transmit(&mut s))[0].poll);
+        let _ = s.handle(Event::PacketReceived(late.clone()));
+        assert!(!sent(&transmit(&mut s))[0].poll);
+        let mut clear = late.clone();
+        clear.final_bit = false;
+        clear.auth_present = true;
+        let _ = s.handle(Event::PacketReceived(clear.clone()));
+        assert!(!sent(&transmit(&mut s))[0].poll, "discarded packet");
+        clear.auth_present = false;
+        let _ = s.handle(Event::PacketReceived(clear));
+        // A failed send still leaves the new Poll pending.
         assert!(sent(&s.handle(Event::TxTimerExpires))[0].poll);
         let _ = s.handle(Event::PacketReceived(late.clone()));
         assert!(sent(&transmit(&mut s))[0].poll);
@@ -1271,5 +1308,38 @@ mod tests {
             assert_eq!(detect, Some(u64::from(mult) * 1_800_000_000));
             packet.state = SessionState::Up;
         }
+    }
+
+    #[test]
+    fn profile_transition_second_slow_final_cannot_ack_a_lost_fast_poll() {
+        let (mut s, _) = bring_up();
+        let _ = s.handle(Event::DetectTimerExpires);
+        // RTT exceeds one slow interval. The peer receives two Down Polls,
+        // first while Down, then in Init. Its Init Finals arrive in order.
+        for _ in 0..2 {
+            let actions = transmit(&mut s);
+            let slow = sent(&actions)[0];
+            assert_eq!(slow.state, SessionState::Down);
+            assert!(slow.poll);
+        }
+        let mut reply = peer(SessionState::Init, cfg().local_discriminator);
+        reply.desired_min_tx_interval = SLOW_TX_INTERVAL_US;
+        reply.required_min_rx_interval = SLOW_TX_INTERVAL_US;
+        reply.final_bit = true;
+        let _ = s.handle(Event::PacketReceived(reply.clone()));
+        assert_eq!(s.state(), SessionState::Up);
+        // Lose the first periodic packet after recovery. No reply to the
+        // new interval is possible yet (RFC 5880 section 6.8.3).
+        assert!(!sent(&transmit(&mut s))[0].poll);
+        let _ = s.handle(Event::PacketReceived(reply.clone()));
+        reply.final_bit = false;
+        let _ = s.handle(Event::PacketReceived(reply));
+        let actions = transmit(&mut s);
+        let next = sent(&actions)[0];
+        assert_eq!(
+            next.desired_min_tx_interval,
+            cfg().desired_min_tx_interval_us
+        );
+        assert!(next.poll, "the peer has not acknowledged the fast interval");
     }
 }

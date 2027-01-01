@@ -76,6 +76,7 @@ start accept settles-held "$held;$settles"
 # Shipped bugs.
 start reject silent-after-timeout Settles '"forget-interval"' "$held;$settles"
 start reject missing-slow-poll PollOnRateChange '"poll-slow"'
+start reject overlapping-polls PollSeparated '"separate-polls"'
 start reject handshake-timeout FailureOfUp '"report-previous"'
 start reject one-admin-down ShutdownIsNotFailure '"repeat-admin-down"'
 start reject forged-down NoFalseDown '"known-sender"' "$(only '"forge"')"
