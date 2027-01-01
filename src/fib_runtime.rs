@@ -1373,6 +1373,7 @@ async fn reconcile_once_inner<F>(
 where
     F: UnicastFib,
 {
+    let started = tokio::time::Instant::now();
     fib.worker_progress().checkpoint();
     // Marks are scratch for one pass; clear any left by an earlier completed
     // or failed pass before the table block (or its no-table early return).
@@ -1717,6 +1718,7 @@ where
                 )
                 .await;
                 outcome.owned_changed |= tail.owned_changed;
+                outcome.changes.append(tail.changes);
                 outcome.failures.append(&mut tail.failures);
                 outcome.failed_keys.append(&mut tail.failed_keys);
                 plan.drops.append(&mut withdrawals.drops);
@@ -1728,6 +1730,9 @@ where
             }
         }
     }
+    outcome
+        .changes
+        .log(started, matches!(retry_held, HeldRetry::Keys(_)));
     // A new key is recorded verbatim before Add. Only if every op was
     // acknowledged AND grew the map is that publication already final.
     // A repair Add can instead carry an alternate, and an unconfirmed
@@ -2045,8 +2050,89 @@ impl HeldRetry {
     }
 }
 
+/// A small update or a pass that a route event started can run several times a
+/// second for ever. It writes its line at INFO only from this many changes on.
+const INFO_ROUTE_CHANGES: u64 = 1_000;
+
+/// What one pass or small update changed, per table and address family.
+#[derive(Default)]
+struct RouteChanges(BTreeMap<(FibTableKey, bool), RouteChangeCounts>);
+
+#[derive(Default)]
+struct RouteChangeCounts {
+    table: String,
+    installed: u64,
+    replaced: u64,
+    removed: u64,
+    released: u64,
+    refreshed: u64,
+}
+
+impl RouteChanges {
+    fn of(&mut self, route: &FibRoute) -> &mut RouteChangeCounts {
+        let family = matches!(route.key.prefix, Prefix::V6(_));
+        let counts = self.0.entry((route.key.table_key(), family)).or_default();
+        if counts.table.is_empty() {
+            counts.table.clone_from(&route.table_name);
+        }
+        counts
+    }
+
+    fn append(&mut self, other: Self) {
+        for (key, more) in other.0 {
+            let counts = self.0.entry(key).or_default();
+            if counts.table.is_empty() {
+                counts.table = more.table;
+            }
+            counts.installed += more.installed;
+            counts.replaced += more.replaced;
+            counts.removed += more.removed;
+            counts.released += more.released;
+            counts.refreshed += more.refreshed;
+        }
+    }
+
+    /// `frequent`: a route event started this work, not a start, a table
+    /// change or the periodic pass.
+    fn log(self, started: tokio::time::Instant, frequent: bool) {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let changes: u64 = self.0.values().map(RouteChangeCounts::total).sum();
+        for ((key, ipv6), counts) in self.0 {
+            macro_rules! line {
+                ($level:ident) => {
+                    $level!(
+                        table = %counts.table,
+                        table_id = key.table_id,
+                        metric = key.metric,
+                        family = if ipv6 { "ipv6" } else { "ipv4" },
+                        installed = counts.installed,
+                        replaced = counts.replaced,
+                        removed = counts.removed,
+                        released = counts.released,
+                        refreshed = counts.refreshed,
+                        elapsed_ms,
+                        "changed general FIB routes"
+                    )
+                };
+            }
+            if frequent && changes < INFO_ROUTE_CHANGES {
+                line!(debug);
+            } else {
+                line!(info);
+            }
+        }
+    }
+}
+
+impl RouteChangeCounts {
+    fn total(&self) -> u64 {
+        self.installed + self.replaced + self.removed + self.released + self.refreshed
+    }
+}
+
 #[derive(Default)]
 struct ApplyPlanOutcome {
+    changes: RouteChanges,
     limit_drops: Vec<FibDrop>,
     interrupted: bool,
     failures: Vec<FibRuntimeStatus>,
@@ -2137,7 +2223,8 @@ where
         let op = &pending.expand(intent, owned);
         if let FibOp::Adopt(route) = op {
             outcome.owned_changed |= record_fib_success(owned, op);
-            info!(
+            outcome.changes.of(route).refreshed += 1;
+            debug!(
                 table = %route.table_name,
                 table_id = route.key.table_id,
                 metric = route.key.metric,
@@ -2148,8 +2235,11 @@ where
             continue;
         }
         if let FibOp::Forget(key) = op {
+            if let Some(route) = owned.routes.get(key) {
+                outcome.changes.of(route).released += 1;
+            }
             outcome.owned_changed |= record_fib_success(owned, op);
-            info!(
+            debug!(
                 table_id = key.table_id,
                 metric = key.metric,
                 prefix = %key.prefix,
@@ -2235,7 +2325,8 @@ where
                             route,
                             "installed",
                         );
-                        info!(
+                        outcome.changes.of(route).installed += 1;
+                        debug!(
                             table = %route.table_name,
                             table_id = route.key.table_id,
                             metric = route.key.metric,
@@ -2254,7 +2345,8 @@ where
                             desired,
                             "replaced",
                         );
-                        info!(
+                        outcome.changes.of(desired).replaced += 1;
+                        debug!(
                             table = %desired.table_name,
                             table_id = desired.key.table_id,
                             metric = desired.key.metric,
@@ -2271,7 +2363,8 @@ where
                             route,
                             "withdrawn",
                         );
-                        info!(
+                        outcome.changes.of(route).removed += 1;
+                        debug!(
                             table = %route.table_name,
                             table_id = route.key.table_id,
                             metric = route.key.metric,
@@ -2771,6 +2864,9 @@ where
     // Only shown rows may be drained. Walk the immutable dump in key order;
     // carry one owned value across the await, not another table of clones.
     let mut dependency_unresponsive = false;
+    // One cause can hold every route: count, with the first one as an example.
+    let mut ambiguous = None;
+    let mut failed = None;
     for (key, first) in &snapshot.routes {
         let Some(route) = owned.routes.get(key) else {
             continue;
@@ -2779,7 +2875,7 @@ where
             continue;
         }
         if snapshot.delete_conflict(first, route) {
-            warn!(table_id = route.key.table_id, metric = route.key.metric, prefix = %route.key.prefix, "preserving ambiguous general FIB aliases during shutdown drain");
+            ambiguous.get_or_insert((*key, 0_u64)).1 += 1;
             continue;
         }
         let op = FibOp::Remove(route.clone());
@@ -2796,27 +2892,33 @@ where
                 owned_changed |= record_fib_success(owned, &op);
                 remaining.0[&key.table_key()].fetch_sub(1, Ordering::Relaxed);
             }
-            Err(e) => {
-                if matches!(&e, FibApplyError::Unknown(_)) {
-                    // An unconfirmed delete ends the drain's kernel work; the
-                    // row stays owned for the next boot.
-                    dependency_unresponsive = true;
-                    fib.reset_after_timeout();
-                }
+            Err(error @ FibApplyError::Unknown(_)) => {
+                // An unconfirmed delete ends the drain's kernel work; the
+                // row stays owned for the next boot.
+                dependency_unresponsive = true;
+                fib.reset_after_timeout();
                 metrics.record_fib_kernel_failure("remove");
-                warn!(
-                    table = %route.table_name,
-                    table_id = route.key.table_id,
-                    metric = route.key.metric,
-                    prefix = %route.key.prefix,
-                    error = %e,
-                    "failed to drain general FIB route"
-                );
-                if dependency_unresponsive {
-                    break;
-                }
+                warn!(table_id = key.table_id, metric = key.metric, prefix = %key.prefix, %error, "general FIB route removal was not confirmed; stopping the shutdown drain");
+                break;
+            }
+            Err(error) => {
+                metrics.record_fib_kernel_failure("remove");
+                failed.get_or_insert((*key, error, 0_u64)).2 += 1;
             }
         }
+    }
+    if let Some((key, routes)) = ambiguous {
+        warn!(routes, table_id = key.table_id, metric = key.metric, prefix = %key.prefix, "preserving ambiguous general FIB aliases during shutdown drain");
+    }
+    if let Some((key, error, routes)) = failed {
+        warn!(
+            routes,
+            table_id = key.table_id,
+            metric = key.metric,
+            prefix = %key.prefix,
+            %error,
+            "failed to drain general FIB route"
+        );
     }
     if owned_changed || owned.receipt_pending {
         owned.receipt_pending = persist_owned_state(config, owned, metrics).is_err();
@@ -3398,9 +3500,11 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
         quarantine_owned_state_file(config, "generation_shape_mismatch");
         return FibOwnedState::default();
     }
-    for _ in 0..route_sink.invalid_rows + in_flight_sink.invalid_rows {
+    let routes = route_sink.invalid_rows + in_flight_sink.invalid_rows;
+    if routes != 0 {
         warn!(
             path = %path.display(),
+            routes,
             "skipping invalid general FIB owned-state route"
         );
     }
@@ -3485,6 +3589,7 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
         preserve_stale_owned_state_copy(config, &mut file, "config_mismatch");
     }
 
+    let mut skipped = None;
     for sink in [&mut route_sink, &mut in_flight_sink] {
         let mut values = crate::fib::FibRouteValueSharer::default();
         for (key, name) in std::mem::take(&mut sink.interfaces) {
@@ -3495,20 +3600,25 @@ pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
             route.restore_peer_scope(crate::fib::interface_scope(&name));
             *route = values.reuse(route.clone());
         }
-        sink.rows.retain(|_, route| {
-            let table = route.key.table_key();
+        sink.rows.retain(|key, _| {
+            let table = key.table_key();
             if valid_tables.contains(&table) || withdraw_tables.contains_key(&table) {
                 return true;
             }
-            warn!(
-                path = %path.display(),
-                table_id = route.key.table_id,
-                metric = route.key.metric,
-                "skipping general FIB owned-state route outside the \
-                 signature-matched table set"
-            );
+            skipped.get_or_insert((*key, 0_u64)).1 += 1;
             false
         });
+    }
+    if let Some((key, routes)) = skipped {
+        warn!(
+            path = %path.display(),
+            routes,
+            table_id = key.table_id,
+            metric = key.metric,
+            prefix = %key.prefix,
+            "skipping general FIB owned-state routes outside the \
+             signature-matched table set"
+        );
     }
     let mut owned = FibOwnedState {
         // The mark is for one start. Replace it even if nothing else changes.
@@ -17109,6 +17219,143 @@ metric = 200
             .map(|row| row["fields"]["routes"].as_u64())
             .collect();
         assert_eq!(warned, [Some(5)]);
+    }
+
+    /// A full table must not write a line per route: the journal drops what
+    /// comes after its limit, also from other parts of the daemon.
+    #[tokio::test]
+    async fn a_pass_writes_one_info_line_for_thousands_of_routes() {
+        let routes = |count: u32, next_hop: &str| {
+            let prefix = |n| {
+                Prefix::V4(Ipv4Prefix::new(
+                    std::net::Ipv4Addr::from(0x0a00_0000_u32 + (n << 8)),
+                    24,
+                ))
+            };
+            (0..count)
+                .map(|n| route(prefix(n), ip(next_hop)))
+                .collect::<Vec<_>>()
+        };
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        let event = || HeldRetry::Keys(BTreeSet::new());
+        for (bests, retry, name, changed) in [
+            (
+                routes(3_000, "192.0.2.1"),
+                HeldRetry::None,
+                "installed",
+                3_000,
+            ),
+            (routes(3_000, "192.0.2.2"), event(), "replaced", 3_000),
+            (routes(2_990, "192.0.2.2"), event(), "", 0),
+            (routes(2_980, "192.0.2.2"), HeldRetry::All, "removed", 10),
+            (routes(2_980, "192.0.2.2"), HeldRetry::All, "", 0),
+            (Vec::new(), HeldRetry::All, "removed", 2_980),
+        ] {
+            let (log, _guard) = crate::test_support::capture_json_log();
+            reconcile_for_test_with_holds(
+                bests,
+                &mut fib,
+                &mut owned,
+                &mut UnresolvedHolds::default(),
+                retry,
+                &metrics(),
+            )
+            .await;
+            let rows = crate::test_support::json_log_rows(&log);
+            assert_eq!(rows.len(), usize::from(changed != 0), "{:?}", rows.first());
+            for row in rows {
+                let fields = &row["fields"];
+                assert_eq!(row["level"], "INFO");
+                assert_eq!(fields["message"], "changed general FIB routes");
+                assert_eq!(
+                    (&fields["table_id"], &fields["family"]),
+                    (&1000.into(), &"ipv4".into())
+                );
+                for kind in ["installed", "replaced", "removed", "released", "refreshed"] {
+                    let expected = if kind == name { changed } else { 0 };
+                    assert_eq!(fields[kind], expected, "{kind}");
+                }
+            }
+        }
+    }
+
+    /// One cause can keep every route at a stop or exclude every saved one.
+    #[tokio::test]
+    async fn drain_and_load_warn_once_for_all_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let mut cfg = config();
+        cfg.owned_state_path = Some(path.clone());
+        let mut owned = one_owned_route();
+        for len in 25..29 {
+            let row = fib_route(v4(len), ip("192.0.2.1"));
+            owned.routes.insert(row.key, row);
+        }
+        write_owned_state(&path, &cfg.tables, &owned).unwrap();
+        let mut fib = installed_fib(&owned);
+        fib.fail_apply = vec![FibApplyError::Other("permission denied".into()); 5];
+        let (log, _guard) = crate::test_support::capture_json_log();
+        let (status_tx, _status) = watch::channel(Arc::new(FibStatusRows::default()));
+        let mut draining = owned.clone();
+        let unsaved = config();
+        drain_owned(&unsaved, &mut fib, &metrics(), &status_tx, &mut draining).await;
+        assert_eq!(draining.routes.len(), 5);
+        cfg.tables[0].table_id += 1;
+        assert!(load_owned_state(&cfg).routes.is_empty());
+        let rows = crate::test_support::json_log_rows(&log);
+        for message in [
+            "failed to drain general FIB route",
+            "skipping general FIB owned-state routes outside the signature-matched table set",
+        ] {
+            let counts: Vec<_> = rows
+                .iter()
+                .filter(|row| row["fields"]["message"] == message)
+                .map(|row| row["fields"]["routes"].as_u64())
+                .collect();
+            assert_eq!(counts, [Some(5)], "{message}");
+        }
+    }
+
+    /// The delete without an answer ends the drain. Its cause must not hide
+    /// behind the first refusal.
+    #[tokio::test]
+    async fn drain_reports_the_unconfirmed_removal_on_its_own() {
+        let mut owned = one_owned_route();
+        for len in 25..27 {
+            let row = fib_route(v4(len), ip("192.0.2.1"));
+            owned.routes.insert(row.key, row);
+        }
+        let mut fib = installed_fib(&owned);
+        // Taken from the end.
+        fib.fail_apply = vec![
+            FibApplyError::Unknown("lost reply".into()),
+            FibApplyError::Other("refused".into()),
+        ];
+        let (log, _guard) = crate::test_support::capture_json_log();
+        let (status_tx, _status) = watch::channel(Arc::new(FibStatusRows::default()));
+        drain_owned(&config(), &mut fib, &metrics(), &status_tx, &mut owned).await;
+        assert_eq!((owned.routes.len(), fib.applied.len()), (3, 2));
+        let rows = crate::test_support::json_log_rows(&log);
+        for (message, len, routes, cause) in [
+            ("failed to drain general FIB route", 24, Some(1), "refused"),
+            (
+                "general FIB route removal was not confirmed; stopping the shutdown drain",
+                25,
+                None,
+                "lost reply",
+            ),
+        ] {
+            let lines: Vec<_> = rows
+                .iter()
+                .map(|row| &row["fields"])
+                .filter(|fields| fields["message"] == message)
+                .collect();
+            assert_eq!(lines.len(), 1, "{message}");
+            assert_eq!(lines[0]["prefix"], v4(len).to_string());
+            assert_eq!(lines[0]["routes"].as_u64(), routes);
+            assert!(lines[0]["error"].as_str().unwrap().contains(cause));
+        }
     }
 
     #[tokio::test]
