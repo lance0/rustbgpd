@@ -230,7 +230,10 @@ ip route show table 10
 ip -6 route show table 10
 ```
 
-`rbgp doctor` does not check VRFs; use `rbgp vrf`.
+`rbgp doctor` does not check VRFs; use `rbgp vrf`. A passing
+`rustbgpd --check --strict` does not verify kernel settings. If a VRF
+reports `SRv6 VPN requires net.vrf.strict_mode=1`, check
+`sysctl net.vrf.strict_mode` in the daemon's network namespace.
 `VrfService.ListVrfs` is a sensitive read. `ready` means the daemon has
 verified the Linux devices, table binding and SID routes and reconciled
 a known prefix snapshot. `announced_routes` counts local routes submitted to the RIB, including
@@ -277,10 +280,27 @@ deletes records of an earlier boot. After a power loss they keep the bit clear
 until you remove the `srv6-v1-*` and `srv6-encap-v1-*` files whose names do
 not contain the current `/proc/sys/kernel/random/boot_id`.
 
-Before going back to 0.90.4 or older, remove the three sections, reload, and
-wait until `rbgp vrf` lists no VRF. Those versions do not know the sections
-and do not clean up SIDs, imports or records. After a crash the routes stay in
-the kernel until a reboot, or until this version starts again in the same boot.
+Before going back to 0.90.4 or older, move traffic off the VRFs. Record
+their table IDs and SIDs. Remove `[srv6]`, `[[srv6_locators]]` and
+`[[vrfs]]` from the running daemon's file. Send SIGHUP on the daemon
+host (`rbgp reload` requires the local Unix socket, not the TCP endpoint
+above). `rbgp config last-reload` can report `complete` without listing
+the VRF change. Wait until `rbgp vrf` lists no VRFs. Before stopping,
+check the main table
+for the former SIDs and each VRF table for imports (here, table 10):
+
+```sh
+ip -6 -details route show table main proto 197
+ip -4 route show table 10 proto 197
+ip -6 route show table 10 proto 197
+```
+
+An empty `srv6-encap-v1-*` file can remain after the routes are gone.
+If any of those routes remain, resolve cleanup with the current daemon.
+The older versions cannot clean up SIDs, imports or records. Leave the
+Linux VRF devices and routing rules in place until cleanup finishes.
+After a crash the routes stay in the kernel until a reboot or until this
+version starts again in the same boot and network namespace.
 
 ## Change a running VRF
 

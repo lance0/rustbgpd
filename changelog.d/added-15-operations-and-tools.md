@@ -9,9 +9,10 @@
   format 2 bundles add pending confirmations, restart delays, reload times,
   the first `.rpol` error and Linux TCP MD5 and minimum TTL drops. Check
   policy, communities and peer identities before sharing.
-- Prometheus adds alerts for lost logs, gRPC certificate expiry, repeated RPC
-  failures and rollbacks. The empty inbound alert now matches `job` too. On
-  `BgpEventStreamLagged`, reopen the watch before taking a fresh snapshot.
+- The example Prometheus rules add alerts for lost logs, gRPC certificate
+  expiry, repeated RPC failures and rollbacks. The empty inbound alert now
+  matches `job` too. On `BgpEventStreamLagged`, reopen the watch before
+  taking a fresh snapshot.
 - `rbgp policy explain`, `rbgp rib --prefix PREFIX advertised PEER --explain`
   and MCP `rbgp_explain_import`/`rbgp_explain_export` explain up to 32
   unmatched TOML statements per policy and count omissions. MCP
@@ -20,8 +21,8 @@
   Adj-RIB-In.
 - [Export explain](../docs/how-to/explain.md) without `--source-peer` flags
   other possible Add-Path exports even at a limit of one, unless missing
-  policy or a prefix limit blocks all paths, or OTC or an exact rejection
-  takes the only slot. gRPC, CLI and MCP expose `add_path_send_max` (zero
+  policy or a prefix limit blocks all paths, or OTC or a wire encoding
+  rejection takes the only slot. gRPC, CLI and MCP expose `add_path_send_max` (zero
   omitted in JSON) and a separate `prefix_admission` gate for prefix-wide
   stops.
 - `rbgp neighbor PEER` shows sent routes by family
@@ -37,13 +38,15 @@
 - `rbgp rpki caches` (`Expire(s)`) and `ListCaches`
   (`effective_expire_seconds`) report retention, not time left. MCP adds
   `rbgp_list_rpki_caches`.
-- On `RESOURCE_EXHAUSTED`,
+- For lease, mutation window and event stream limits (`RESOURCE_EXHAUSTED`),
   [ErrorInfo](../docs/reference/api.md#error-taxonomy) gives the limit and
   reason: `LEASE_OWNER_LIMIT`, `LEASE_KEY_LIMIT`, `OWNER_WINDOW_LIMIT`,
   `GLOBAL_WINDOW_LIMIT` or `WATCH_EVENTS_STREAM_LIMIT`.
 - [Go](../examples/api-go/README.md) (1.26+) and
   [TypeScript](../examples/api-ts/README.md) clients watch before reading
-  state. The Go controller leases a blackhole and guarded FlowSpec rule,
+  state. The Go, Python and TypeScript examples restart a paged listing
+  when a restarted daemon rejects a continuation token with `INVALID_ARGUMENT`.
+  The Go controller leases a blackhole and guarded FlowSpec rule,
   renews from `lease_remaining_ms`, reads back lost replies, replays one pass
   at a time after restart and cleans up on Ctrl-C.
   [Ansible](../docs/how-to/manage-with-ansible.md) checks confirmation ID and

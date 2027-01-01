@@ -10,3 +10,5 @@
   prepends. FRR import maps `local-as X` to `prepend-both` (including storage
   and import policy), `no-prepend` alone to `keep-global` and `no-prepend
   replace-as` to `replace`.
+  BIRD import maps a different local AS on an eBGP protocol to `local_asn`
+  and warns about a different local AS on iBGP.

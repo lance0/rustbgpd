@@ -12,6 +12,8 @@
   pipes during config discovery. If a daemon on a Unix socket has no free file
   descriptors and does not answer, doctor saves local evidence without
   waiting for each RPC.
+- Doctor no longer dates a new max-prefix hold from a loss before the
+  neighbor came back up.
 - Doctor probes scoped IPv6 and uses the IPv6 port for `listen_port = 0`.
   After a successful bind, check firewall and kernel limits. It flags
   incomplete session history, names caches with record refusals since startup
