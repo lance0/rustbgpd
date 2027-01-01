@@ -3038,6 +3038,28 @@ or finite.
   carry Poll. A Final received before the first such packet cannot end
   the sequence. Local administrative removal sends `AdminDown` and retires
   the session rather than negotiating another interval.
+- After a Poll is answered by a Final, rustbgpd starts another Poll sequence
+  only after it accepts a later Control packet with F clear (RFC 5880 §6.8.3,
+  third option). A packet discarded on receipt does not clear the wait, and a
+  repeated Final cannot end the next sequence. A detection-time expiration
+  resets the wait. This spacing does not change the local intervals carried on
+  the wire.
+- Demand mode is not implemented. rustbgpd sends D clear and ignores a peer's D
+  bit, so it answers Polls but a peer's Demand mode alone does not stop periodic
+  Control packets while Up as RFC 5880 §6.8.6 requires. Echo RX is advertised
+  as zero and no Echo packets are sent.
+- The `strict` BFD attachment is local pre-connect gating, not
+  `draft-ietf-idr-bgp-bfd-strict-mode-19`. That draft negotiates BGP Capability
+  74 in OPEN (§6) and requires that BFD hold-down not prevent BGP from
+  establishing a connection (§10). rustbgpd advertises no Capability 74, has no
+  strict-mode negotiation, and withholds or closes BGP locally when BFD does not
+  permit it.
+- Multihop BFD does not adapt its transmit rate to local send failures.
+  Leaving Up raises Desired Min TX to at least one second, so a session
+  failure slows fast profiles but does not slow profiles already at or
+  above one second. Do not rely on this for congestion control (RFC 5880
+  §7). Provision capacity for the configured packet rates in both directions
+  to avoid congestion and false failure detection (RFC 5883 §2).
 - When the peer lowers Required Min RX, the new transmit interval counts
   from the last successful send, including a Final. If the next packet is
   already due, rustbgpd sends it promptly (RFC 5880 §6.8.3).
@@ -3058,9 +3080,18 @@ or finite.
   previously reused for this cause. The data field is empty: RFC 9384
   defines no reason string for the subcode, so the RFC 9003 shutdown
   communication is neither attached on send nor extracted on receipt.
-- **When the daemon sends it.** An Up→Down failure tears down BGP. A
-  repeated Down report for an unchanged session is not a new failure, and
-  neither is an Up packet that arrives after the peer's AdminDown.
+- **Level-triggered coupling.** `PeerManager` reads the latest coalesced state
+  for a neighbor, not every transition. If Down→Init→Up completes before the
+  manager dequeues the Down, the live event stream still records the Down and
+  Init transitions and `bfd_session_flaps_total` still increments, but BGP is
+  not reset and retained routes are not purged. A same-revision level re-report
+  (ack) or a transition to Init alone cannot erase an unhandled loss; Up or
+  remote `AdminDown` resolves it.
+- **When the daemon sends it.** An Up→Down failure tears down BGP unless the
+  loss is superseded by Up before the manager dequeues it (see **Level-triggered
+  coupling** above). A repeated Down report for an unchanged session is not a
+  new failure, and neither is an Up packet that arrives after the peer's
+  AdminDown.
   In strict mode, a timeout from Init also tears down BGP, even if BFD
   never reached Up. Switching a live strict neighbor to another configured
   BFD profile can send the same Cease: the replacement BFD session starts
@@ -3084,8 +3115,9 @@ or finite.
   declared dead must not leave the peer holding our routes as stale. The
   encapsulated tuple is not an administrative one, so no shutdown
   communication is read out of it either.
-- **A BFD failure ends route retention.** An Established session withdraws the
-  peer's routes without GR or LLGR retention. For a static neighbor, rustbgpd also
+- **A BFD failure ends route retention.** A BFD failure that tears down BGP
+  makes an Established session withdraw the peer's routes without GR or LLGR
+  retention. For a static neighbor, rustbgpd also
   removes routes that Graceful Restart or LLGR already keeps from its previous
   session. RFC 5882 §4.3.2 says that "it would be best to avoid aborting any
   Graceful Restart taking place, if possible" when BFD shares fate with the

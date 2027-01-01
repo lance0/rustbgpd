@@ -382,7 +382,7 @@
   After `abort_failed` or `auto_revert_failed`, read `rbgp config status`.
   The daemon may have restored the old config but failed to record removal
   of the journal locator on disk. If status says recovery is required,
-  do not retry abort or confirm, even if `doctor` suggests it. Follow the
+  do not retry abort or confirm. Follow the
   [exit 70 runbook](../docs/how-to/settlement-watchdog.md#runbook-the-daemon-exited-70--what-now).
   When startup restores the old file it can save the candidate beside it
   as `<config>.unconfirmed-<16 hex digits>`. Protect both files.

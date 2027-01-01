@@ -991,15 +991,16 @@ and rolls back if apply or publication fails.
 The live API returns redacted text / JSON diff buckets and never exports the
 daemon's full config snapshot. Transaction apply is intentionally narrower than
 SIGHUP. You can commit one runtime family at a time (`[[fib_tables]]`,
-`[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify, or
+`[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify,
+[adding profiles or editing or removing unused BFD profiles](reload-matrix.md#bfd_profiles), or
 catalog-only policy/neighbor-set/peer-group/global-chain edits). It can also
 commit policy/neighbor-set/peer-group/global-chain edits that only move existing
 static neighbors' or accepted dynamic peers' resolved import/export policy
 chains; the executor re-applies those chains to live sessions and rolls them
 back if apply or persistence fails. `[policy.explain]` and
-`[policy.reject_retention]` can go with any family except `[[fib_tables]]`, or
-alone; each neighbor uses them from its next session, so reset a neighbor to use
-them now.
+`[policy.reject_retention]` can go alone or with any family except
+`[[fib_tables]]` and `[[bfd_profiles]]`. Each neighbor uses them from its
+next session, so reset a neighbor to use them now.
 
 You can also [add static neighbors with their new group and policy](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
 Check the plan for the whole change. One confirmation covers all the
@@ -1529,9 +1530,10 @@ a second for a peer with its own export policy. Served at each boundary
   replaced and restarted on the policy the walk holds for that neighbor at
   that moment (the new one once its step has run, the prior one before, and
   the restored one during a rollback). A neighbor held down by BFD has its
-  session replaced but not started until BFD is Up. The third crash in ten
-  minutes latches the neighbor. A max-prefix breach stops the session and
-  latches the neighbor. An OPEN collision is resolved. The exception is a
+  session replaced but not started until BFD is Up or the peer reports remote
+  `AdminDown`. The third crash in ten minutes latches the neighbor. A
+  max-prefix breach stops the session and latches the neighbor. An OPEN
+  collision is resolved. The exception is a
   crash during the rollback of a change to that neighbor's import policy,
   listed below.
 
@@ -2826,7 +2828,8 @@ an immediate start (subject to strict BFD withholding).
 From Prometheus, `bgp_max_prefix_latched{peer,interface}` (see the
 [Health metrics](#health)) is 1 for exactly this latch. It returns to 0 on
 explicit enable, or when the timed hold-down expires into a successful restart
-or, under strict BFD, into the BFD withhold (BGP then starts on BFD Up).
+or, under strict BFD, into the BFD withhold (BGP then starts on BFD Up or
+remote `AdminDown`).
 The latched peer also reads `bgp_peer_admin_enabled` = 0, so the shipped
 `BgpSessionNotEstablished` alert stays silent for it. The shipped
 `BgpMaxPrefixLimitExceeded` alert pages on the breach, naming its `family` and

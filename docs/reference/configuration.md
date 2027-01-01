@@ -1936,8 +1936,9 @@ See the [wire formats and limits](rfc-notes.md#link-local-next-hop-capability--d
   on the learned endpoint: binding an address creates the session to it on
   the interface, a new address or a recreated interface replaces it, and
   losing the binding removes it. There is no session before a binding. With
-  `strict = true` the BGP session is held until BFD is Up on the current
-  binding; a BFD down tears it down as for any neighbor.
+  `strict = true` the BGP session is held until BFD is Up or the peer reports
+  remote `AdminDown` on the current binding; a BFD down tears it down as for
+  any neighbor.
 - **Outbound maxima.** `max_prefixes_out_ipv4_unicast` and
   `max_prefixes_out_ipv6_unicast`, on the neighbor or its peer group, apply to
   every address learned on the interface: the limit belongs to the
@@ -2278,7 +2279,13 @@ bfd = { profile = "fast" }
 In **non-strict** mode (default) BGP establishes normally and a later BFD-down
 tears it down faster than the hold timer; recovery re-establishes. In **strict**
 mode both incoming and outgoing BGP connections wait for BFD to reach `Up`,
-except during a remote administrative shutdown.
+except during a remote administrative shutdown. This setting is local
+pre-connect gating, not the BGP BFD Strict-Mode draft
+(`draft-ietf-idr-bgp-bfd-strict-mode-19`). The draft negotiates BGP Capability
+74 in OPEN and requires BFD hold-down not to prevent BGP from establishing a
+connection; rustbgpd advertises no Capability 74 and withholds or closes the
+BGP connection locally when BFD does not permit it. Strict mode is not
+negotiated with the peer.
 
 A **remote `AdminDown`** — the peer *administratively disabling* BFD — is treated
 per RFC 5882 §4.1 as administrative, not a liveness failure: the BGP adjacency is
@@ -2381,6 +2388,12 @@ and our `min_rx_interval` times the peer's multiplier. A peer that really
 transmits more slowly than that ceiling allows keeps the session up while its
 packets arrive inside the window, but tolerates fewer missed packets than its
 multiplier promises, and is declared down once a gap exceeds the window.
+
+After a Poll has been answered by a Final, rustbgpd waits for a later accepted
+Control packet with the Final bit clear before starting another Poll sequence;
+a detection-time expiration resets that wait. This does not change the local
+intervals carried in Control packets. See the
+[RFC notes](rfc-notes.md#rfc-58805883--bfd-for-bgp-sessions).
 
 Static neighbors attach BFD through their own or their peer group's `bfd`. A
 `[[dynamic_neighbors]]` range attaches it on the range instead (see
@@ -3012,9 +3025,9 @@ bfd = { profile = "fast" }
   session down with Cease/10 (RFC 9384) before the hold timer, exactly as for a
   non-strict static neighbor, including the purge of routes retained for
   graceful restart. Because the BFD session ends with the BGP session, the
-  hold that keeps a static neighbor down until BFD is Up again does not carry
-  over: the peer's next connection is accepted as a new session and registers
-  a new BFD session.
+  hold that keeps a static neighbor down until BFD is Up again or the peer
+  reports remote `AdminDown` does not carry over: the peer's next connection is
+  accepted as a new session and registers a new BFD session.
 - **Reload.** Adding or removing a range that runs BFD is an ordinary
   range edit, applied in one SIGHUP. A new range has no session yet: the
   reload opens its BFD socket family before its first effect, so the first
@@ -3417,8 +3430,9 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   only `invalid` loses no routes, but lets invalid ones through until then. A
   policy that requires `valid` or rejects `not_found` leaves nothing to send,
   so helpers delete the routes at End-of-RIB. They come back once the table is
-  loaded; with an import policy, only after the neighbors have also sent their
-  routes again or `[rpki] local_revalidation` has checked the kept ones.
+  loaded; with an import policy, the neighbors must send their routes again
+  or the daemon must recheck the input it kept with `[rpki] local_revalidation`
+  or `retain_pre_policy`.
 - **Optimal Route Reflection does not wait for BGP-LS.** Until the topology is
   back, clients with `orr_vantage` get the standard best path. A client whose
   own route is that best path can miss its backup path for that time.
@@ -4057,11 +4071,15 @@ route given to import policy, whether policy accepted it or not. It is off by
 default and inherits from the peer group. While a family's kept routes are
 complete:
 
-- A change of the import policy, or of a dataset or RPKI or ASPA data it
-  matches on, runs over the kept routes, and no ROUTE-REFRESH is sent for the
-  family. The peer sends nothing again. The import policy of a peer without the
-  Route Refresh capability can then change while it stays connected, as long as
-  every negotiated family is IPv4 or IPv6 unicast.
+- A change of import policy or of a dataset it matches on runs over the kept
+  routes without a ROUTE-REFRESH for that family. You can change import policy
+  on a connected peer without Route Refresh if every negotiated family is
+  IPv4 or IPv6 unicast and the daemon can replay each one.
+- For RPKI or ASPA changes the daemon checks both unicast families together.
+  If it lacks input needed for validation in either negotiated family, it asks
+  a peer with Route Refresh to resend all receive families, even a complete
+  one. Otherwise it rechecks unicast locally, even with `local_revalidation`
+  off. The exceptions below explain which partial stores still suffice.
 - `rbgp rib received PEER --pre-policy` lists what the peer sends.
 - `rbgp policy compare --direction import` compares a candidate import policy
   with the installed one before it is applied.
@@ -4082,9 +4100,6 @@ are three exceptions:
   The withheld routes stay missing, whatever the new policy says about them,
   and the family stays incomplete. Raise the limit; each route comes back when
   the peer announces it again, all of them at the latest after a session reset.
-  If the session's other unicast family is incomplete for another reason, a
-  change of RPKI or ASPA data asks a peer with Route Refresh for this family
-  too.
 - The setting turned on for a connected peer that
   [`[rpki] local_revalidation`](#local-re-evaluation-rfc-9324) already covers.
   Changes of RPKI or ASPA data still run over what that setting kept. Policy

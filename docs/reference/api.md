@@ -1287,13 +1287,16 @@ state-changing apply future or restores the token.
   authorization credential; re-plan after a daemon restart.
 - `supported_sections`: sections the v1 transaction model can commit
   (`[[fib_tables]]`, `[[dynamic_neighbors]]`, static neighbor add/delete/modify,
+  [`[[bfd_profiles]]`](reload-matrix.md#bfd_profiles) alone (add profiles or
+  edit or remove unused ones),
   static additions with their new peer groups, policies and neighbor sets,
   catalog-only `[policy]` / `[peer_groups]` changes with no effective impact on
   static neighbors or dynamic ranges, pure live policy-chain impact for
   static neighbors or accepted dynamic peers, and peer-group/session
   reshape impact — static members and live dynamic sessions, and
   `[policy.explain]` / `[policy.reject_retention]`, which apply at each
-  neighbor's next session and combine with every family but `[[fib_tables]]`).
+  neighbor's next session and combine with every family except `[[fib_tables]]`
+  and `[[bfd_profiles]]`).
   If the candidate equals the running config but the config file does not, for
   example because an edit there waits for a restart, each difference is listed
   as `config file only: drop <section>`; the commit writes the file and changes
@@ -4531,6 +4534,10 @@ fields are removed, and their numbers and names are reserved.
 | `SessionEvent.session_role`, `NotificationEvent.session_role` | `primary` for the managed session (including a candidate after promotion commits), `inbound_candidate` for a candidate before promotion. Lifecycle state changes and max-prefix warnings carry the role; peer added, removed, enabled and disabled events leave it empty. NOTIFICATION events always carry the source session's role. |
 | `PolicyEvent.event_type`, `PolicyEvent.target_type` | Always `BGP_EVENT_TYPE_POLICY_CHANGED`. `target_type` identifies the edited object: `policy`, `neighbor_set`, `peer_group`, `global_import_chain`, `global_export_chain`, `neighbor_import_chain`, `neighbor_export_chain`, or `neighbor_peer_group`. A neighbor-scoped target can be `interface NAME` without a peer address. |
 | `PolicyEvent.affected_peer_count` | Distinct managed neighbors whose policy or session the named edit updated, not routes or update steps. Zero means none. The wire count saturates at 4,294,967,295. |
+| `BfdSessionEvent.event_type` | Same type as the envelope: `BGP_EVENT_TYPE_BFD_SESSION_UP` when `new_state` is `UP`, `BGP_EVENT_TYPE_BFD_SESSION_DOWN` when it is `DOWN` or `ADMIN_DOWN`, and `BGP_EVENT_TYPE_BFD_SESSION_STATE_CHANGED` when it is `INIT`. Removing BFD reports `BFD_SESSION_DOWN` with `new_state` `ADMIN_DOWN`, not `DOWN`. |
+| `BfdSessionEvent.old_state`, `BfdSessionEvent.new_state` | `BfdSessionState` values (`BFD_SESSION_STATE_{ADMIN_DOWN,DOWN,INIT,UP}`) for the local session transition. |
+| `BfdSessionEvent.diagnostic` | Local diagnostic for the transition as a stable snake_case name (RFC 5880 section 4.1). BFD events carry no strict flag and no remote-AdminDown field; those are current-session properties, not transition payloads. |
+| `BfdSessionEvent.reason` | Empty. Use the envelope's `BgpEvent.summary` for display and `diagnostic` for the local cause. `GetBfdSessions` reports the current strict setting, not its value at event time. |
 
 On a [generation-route](reload-matrix.md#sighup-reload-routes) reload, a
 policy or neighbor-set event counts each updated, added, or removed neighbor
@@ -4886,9 +4893,9 @@ Unified event types:
 | `BGP_EVENT_TYPE_PEER_DISABLED` | Peer reported as administratively disabled, including at startup or after repeated session crashes |
 | `BGP_EVENT_TYPE_NOTIFICATION_SENT` | The local writer accepted a BGP NOTIFICATION, not necessarily delivered to the peer; payload carries direction, code, subcode, description, session role, and optional RFC 9003 shutdown reason |
 | `BGP_EVENT_TYPE_NOTIFICATION_RECEIVED` | rustbgpd received a BGP NOTIFICATION from the peer; payload carries the same metadata |
-| `BGP_EVENT_TYPE_BFD_SESSION_UP` | BFD session transitioned to Up |
-| `BGP_EVENT_TYPE_BFD_SESSION_DOWN` | BFD session transitioned to Down |
-| `BGP_EVENT_TYPE_BFD_SESSION_STATE_CHANGED` | BFD session changed state; payload carries peer, state, diagnostic, and strict flag |
+| `BGP_EVENT_TYPE_BFD_SESSION_UP` | BFD session transitioned to `UP` |
+| `BGP_EVENT_TYPE_BFD_SESSION_DOWN` | BFD session transitioned to `DOWN` or `ADMIN_DOWN`; removing BFD reports `ADMIN_DOWN`, not `DOWN` |
+| `BGP_EVENT_TYPE_BFD_SESSION_STATE_CHANGED` | BFD session transitioned to `INIT`; the payload carries `old_state`, `new_state`, diagnostic, peer address and interface, with no strict flag and an empty `reason` |
 
 Adding a configured peer publishes its initial administrative state. Repeating
 `EnableNeighbor` or `DisableNeighbor` also publishes the state again. Neither
@@ -7111,10 +7118,12 @@ local BFD `state` remains `DOWN`; `false` means a current daemon observed no
 such cause. An absent field means the serving daemon predates this visibility
 and the cause is unknown—clients must not default absence to `false`.
 Live state-change events are available on `EventService.WatchEvents` with
-`EVENT_CATEGORY_BFD` (opt-in). RFC 5882 BGP coupling — strict (withhold BGP
-until BFD Up) and non-strict (tear BGP down on BFD-down before the hold timer) —
-is driven by `PeerManager` from these sessions; it is not exposed as a separate
-RPC.
+`EVENT_CATEGORY_BFD` (opt-in). Those events carry no strict flag; read the current
+strict setting and current state from `GetBfdSessions` when handling an event.
+RFC 5882 BGP coupling — strict (withhold BGP until BFD is Up or the peer reports
+remote `AdminDown`) and non-strict (tear BGP down on BFD-down before the hold
+timer) — is driven by `PeerManager` from these sessions; it is not exposed as a
+separate RPC.
 
 ---
 
