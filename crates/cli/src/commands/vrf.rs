@@ -33,6 +33,12 @@ fn vrf_to_json(vrf: &VrfState) -> serde_json::Value {
         "name": vrf.name,
         "table_id": vrf.table_id,
         "rd": vrf.rd,
+        "device": vrf.device,
+        "export_route_targets": vrf.export_route_targets,
+        "import_route_targets": vrf.import_route_targets,
+        "locator": vrf.locator,
+        "functions": vrf.functions,
+        "sid_behavior": vrf.sid_behavior,
         "sids": vrf.sids,
         "ready": vrf.ready,
         "reason": vrf.reason,
@@ -59,9 +65,40 @@ fn format_vrf_human(vrf: &VrfState) -> String {
         format!("name={}", vrf.name),
         format!("table-id={}", vrf.table_id),
         format!("rd={}", vrf.rd),
+        format!("device={}", vrf.device),
+    ];
+    if !vrf.locator.is_empty() {
+        parts.push(format!("locator={}", vrf.locator));
+    }
+    if !vrf.functions.is_empty() {
+        parts.push(format!(
+            "functions=[{}]",
+            vrf.functions
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    if !vrf.sid_behavior.is_empty() {
+        parts.push(format!("sid-behavior={}", vrf.sid_behavior));
+    }
+    if !vrf.export_route_targets.is_empty() {
+        parts.push(format!(
+            "export-route-targets=[{}]",
+            vrf.export_route_targets.join(",")
+        ));
+    }
+    if !vrf.import_route_targets.is_empty() {
+        parts.push(format!(
+            "import-route-targets=[{}]",
+            vrf.import_route_targets.join(",")
+        ));
+    }
+    parts.extend([
         format!("sids=[{}]", vrf.sids.join(",")),
         format!("ready={}", vrf.ready),
-    ];
+    ]);
     if !vrf.reason.is_empty() {
         parts.push(format!("reason={}", vrf.reason));
     }
@@ -96,6 +133,12 @@ mod tests {
             name: "red".to_string(),
             table_id: 1001,
             rd: "65000:100".to_string(),
+            device: "red".to_string(),
+            export_route_targets: vec!["65000:100".to_string()],
+            import_route_targets: vec!["65000:100".to_string()],
+            locator: "loc1".to_string(),
+            functions: vec![1001],
+            sid_behavior: "dt46".to_string(),
             sids: vec!["fd00:1::1001".to_string()],
             ready: true,
             reason: String::new(),
@@ -118,6 +161,12 @@ mod tests {
                 "name": "red",
                 "table_id": 1001,
                 "rd": "65000:100",
+                "device": "red",
+                "export_route_targets": ["65000:100"],
+                "import_route_targets": ["65000:100"],
+                "locator": "loc1",
+                "functions": [1001],
+                "sid_behavior": "dt46",
                 "sids": ["fd00:1::1001"],
                 "ready": true,
                 "reason": "",
@@ -154,6 +203,12 @@ mod tests {
         assert!(ready.contains("name=red"));
         assert!(ready.contains("table-id=1001"));
         assert!(ready.contains("rd=65000:100"));
+        assert!(ready.contains("device=red"));
+        assert!(ready.contains("locator=loc1"));
+        assert!(ready.contains("functions=[1001]"));
+        assert!(ready.contains("sid-behavior=dt46"));
+        assert!(ready.contains("export-route-targets=[65000:100]"));
+        assert!(ready.contains("import-route-targets=[65000:100]"));
         assert!(ready.contains("sids=[fd00:1::1001]"));
         assert!(ready.contains("ready=true"));
         assert!(ready.contains("announced-routes=3"));

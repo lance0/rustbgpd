@@ -1420,8 +1420,9 @@ Do not omit the host state bind. A mounted state directory not owned by uid
 999 is unsafe: the runtime-state owner guard treats that mismatch as unsafe
 and refuses to start with `refusing to start: runtime_state_dir must be a
 directory owned by the daemon user and not group- or world-writable`. A
-root-owned `0700` state directory is not traversable by uid 999 and can
-instead report the retired commit-confirm authority error. The v0.69.0 and
+root-owned `0700` state directory is not traversable by uid 999 and instead
+reports `refusing to start: runtime_state_dir ... cannot be used: Permission
+denied`. The v0.69.0 and
 later images also reject the default gRPC UDS listener at startup. A
 uid-999-owned, non-group/world-writable bind mount makes the authority match
 the running uid. The socket parent must allow the daemon read/write/search
@@ -2212,8 +2213,8 @@ Use bare IPv6 addresses for neighbors and `listen_addresses`; add brackets
 when you include a port, as in `[::1]:9179`.
 
 For local scrapes, change `prometheus_addr = "127.0.0.1:9179"` to
-`prometheus_addr = "[::1]:9179"` in the package starter, the `lab` and
-`route-server` profiles from `rustbgpd --init-config`, or any
+`prometheus_addr = "[::1]:9179"` in the package starter, the `lab`,
+`route-server` and `route-reflector` profiles from `rustbgpd --init-config`, or any
 `examples/*/config.toml` that sets it.
 Without IPv4 loopback the original bind fails and the daemon exits.
 `rustbgpd --check --strict config.toml` validates the address syntax but
@@ -2254,7 +2255,7 @@ These cover the config lifecycle, from bootstrap to reload:
 
 | Command | What it does |
 |---|---|
-| `rustbgpd --init-config <lab\|edge\|route-server>` | Print a curated, commented starter TOML to stdout and exit (file output is not yet supported). `lab` is a minimal single-box profile; `edge` is an eBGP edge skeleton; `route-server` is a self-contained IPv4 two-member skeleton with fail-closed import policy and transparent export. Every profile uses a mode-`0600` local UDS whose filesystem permissions authenticate access as the implicit `local-operator`, sets `[global] ebgp_requires_policy = true`, and passes `--check --strict` as emitted. Cannot be combined with `--check` / `--diff`. |
+| `rustbgpd --init-config <lab\|edge\|route-server\|route-reflector>` | Print a curated, commented starter TOML to stdout and exit (file output is not yet supported). `lab` is a minimal single-box profile; `edge` is an eBGP edge skeleton; `route-server` is a self-contained IPv4 two-member skeleton with fail-closed import policy and transparent export; `route-reflector` is the [unicast reflector example](../../examples/route-reflector/config.toml). Every profile uses a mode-`0600` local UDS whose filesystem permissions authenticate access as the implicit `local-operator`, sets `[global] ebgp_requires_policy = true`, and passes `--check --strict` as emitted. Cannot be combined with `--check` / `--diff`. |
 | `rustbgpd --check <file>` | Parse + validate; print `config OK: <file>`, `config VALID, <n> WARNING(S) — NOT a clean check: <file>` (warnings framed on stderr; still exit 0), or a validation diagnostic naming the file to fix — with line and carets when a source span is known — and exit 1. Does not start the daemon. The running daemon logs the same config advisories as WARN lines: all of them at startup, and after a SIGHUP reload or API config change is adopted, each advisory that the previous config did not raise. |
 | `rustbgpd --check --strict <file>` | The same check, but any warning exits 1 instead of 0 — for CI and deployment gates that must not accept a valid-but-risky config. A clean check still exits 0. `--strict` without `--check` is an error (exit 2). |
 | `rbgp policy check [--fail-on-empty] [--deny-lints[=LINT,...]] [-j] <file.rpol>` | Compile a `.rpol` file and run its `test` blocks offline, without a daemon — a CI or editor gate for policy files. Exit 0 = clean, 1 = compile error, 2 = failing test (or no tests under `--fail-on-empty`), 3 = coverage below a requested threshold, 4 = a lint denied by `--deny-lints`. `-j` prints one `rbgp-policy-check/2.0` document with located findings. See [policy check as a CI and editor gate](../../crates/cli/README.md#policy-check-as-a-ci-and-editor-gate). |
@@ -3342,6 +3343,7 @@ Copy the closest match from [`examples/`](../../examples) and adapt it to your n
 | MANRS IXP Action 1 | [`examples/manrs-action1/config.toml`](../../examples/manrs-action1/config.toml) | Route server with RPKI-invalid rejection and IRR-derived member filtering; walkthrough in [`cookbook/manrs-ixp-action1.md`](../cookbook/manrs-ixp-action1.md). |
 | Fabric edge / Linux FIB | [`examples/linux-edge-fib/config.toml`](../../examples/linux-edge-fib/config.toml) | FIB integration on configured unicast tables; ECMP, weighted multipath. |
 | EVPN VTEP leaf | [`examples/evpn-vtep-leaf/config.toml`](../../examples/evpn-vtep-leaf/config.toml) | Bidirectional VTEP: kernel FDB → Type 2 origination. |
+| Route reflector, all families | [`examples/rr-all-families/config.toml`](../../examples/rr-all-families/config.toml) | IPv4, IPv6, VPN, EVPN and route target constraint in one client peer group. |
 | EVPN RR fabric | [`examples/rr-evpn-fabric/config.toml`](../../examples/rr-evpn-fabric/config.toml) | Route Reflector mode, stateless EVI (no `[[evpn_instances]]`). |
 | Route collector | [`examples/route-collector/config.toml`](../../examples/route-collector/config.toml) | Passive listener, MRT dumps, BMP export. |
 | FlowSpec controller | [`examples/flowspec-controller/config.toml`](../../examples/flowspec-controller/config.toml) | gRPC-driven IPv4/IPv6 FlowSpec origination to border routers over FlowSpec-only iBGP sessions. |

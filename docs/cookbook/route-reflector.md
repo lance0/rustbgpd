@@ -35,6 +35,11 @@ in an extracted release archive and at
 `/usr/share/rustbgpd/examples/route-reflector/config.toml` after a `.deb`
 or `.rpm` install.
 
+`rustbgpd --init-config route-reflector` prints that file. If the same clients
+also carry VPN and EVPN routes, start from
+[`examples/rr-all-families/config.toml`](../../examples/rr-all-families/config.toml),
+which has IPv4, IPv6, VPN, EVPN and route target constraint in one peer group.
+
 For loopback peering, assign the reflector's loopback and check IGP
 reachability in both directions before starting BGP. Set `listen_addresses`
 to the local address the other routers expect. This binds the listener

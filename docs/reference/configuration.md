@@ -89,15 +89,16 @@ closest valid key(s):
 error: failed to parse config
    --> /etc/rustbgpd/config.toml:13:1
    |
-13 | <line redacted, possibly sensitive>
-   | ^ unknown field `route_server_clint` in [[neighbors]]; did you mean `route_server_client`?
+13 | route_server_clint = <redacted>
+   | ^^^^^^^^^^^^^^^^^^ unknown field `route_server_clint` in [[neighbors]]; did you mean `route_server_client`?
 ```
 
-If no valid key is close enough, the error lists the full set of keys
-accepted at that position instead. These excerpts show a source line only
-if it is one `key = value` setting that the config has and that holds no
-secret. Any other line can hold one, for example a misspelled
-`md5_password` or a comment, so only its position and the reason are shown.
+If no valid key is close enough, the error says so, and lists the accepted
+keys only for a table with few of them. These excerpts show a value only if
+the line is one `key = value` setting that the config has and that holds no
+secret. Any other value can be one, for example that of a misspelled
+`md5_password`, or a comment: the excerpt shows `key = <redacted>`, or no part
+of the line if it does not start a setting.
 
 To see what a **running** daemon is actually using — the post-defaults
 config, with peer-group inheritance and computed defaults (`hold_time`,
@@ -277,8 +278,10 @@ rustbgpd process if you use runtime mutation; write access to the file alone
 is not enough. For the packaged service, that is
 `sudo chown rustbgpd:rustbgpd /etc/rustbgpd`. A confirmed apply
 (`--confirm-id`) also needs a directory that belongs to the daemon's user and
-is not group- or world-writable (`0755`, not `0775`). `rbgp doctor` reports
-both as `config_dir.writable`. A directory that is mounted read-only for the
+is not group- or world-writable (`0755`, not `0775`). Direct changes are saved
+without that, with a warning at startup: the
+[rule is meant for every saved change](security.md#config-directory).
+`rbgp doctor` reports both as `config_dir.writable`. A directory that is mounted read-only for the
 daemon is fine: then only editing the file and `rbgp reload` change the config. Every accepted `rbgp neighbor
 add` / `delete`, policy or peer-group edit, dynamic-range change, gNMI `Set`,
 and `rbgp config apply` is written back to the config file with a temp-file +
@@ -7982,7 +7985,7 @@ A configured VRF needs all of the following:
 | `[[srv6_locators]]` | `name`, `prefix` | Unique name and distinct IPv6 prefix, at most `/112`. |
 | | `block_len` | Block length in bits, from 1 through the prefix length (default 32 for classic locators). Remaining prefix bits form the node. |
 | | `usid` | Default `false`. With `true`, use a `/48` with a 32-bit block or a `/64` with a 48-bit block. Omit `block_len` to infer it. The 16-bit node must be nonzero. The [terminal service](../how-to/srv6-vpn-edge.md#use-a-usid-domain) remains a plain DT endpoint. |
-| `[[vrfs]]` | `name`, `device` | Unique name and unique existing Linux VRF device. The daemon does not create it. |
+| `[[vrfs]]` | `name`, `device` | Unique name and unique Linux VRF device name. The daemon does not create it; `rustbgpd --check` and `rbgp config plan` do not inspect Linux devices, so provision it before apply and verify with `rbgp vrf`. |
 | | `table_id` | 1–65535 except 252–255. Unique across VRFs, FIB tables and EVPN IP-VRFs. |
 | | `rd`, `export_route_targets` | Unique Route Distinguisher and nonempty array of export Route Targets. |
 | | `import_route_targets` | Import selected remote VPN routes matching any listed target. Omit or leave empty to export only. |

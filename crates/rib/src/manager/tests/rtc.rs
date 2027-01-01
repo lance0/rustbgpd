@@ -1561,9 +1561,20 @@ async fn vpn_advertised_after_matching_rtc_nlri_arrives_without_reset() {
     let target = Ipv4Addr::new(10, 0, 0, 2);
     let mut out_rx = vpn_rtc_peer_up(&tx, peer_v4(target)).await;
     drain_strict_vpn_rtc_initial_dump(&mut out_rx).await;
+    let memberships = async |peer| {
+        let (reply, rx) = oneshot::channel();
+        tx.send(RibUpdate::QueryPeerOutboundState { peer, reply })
+            .await
+            .unwrap();
+        rx.await.unwrap().rtc_memberships
+    };
+    // Negotiated without interest is not the same as not negotiated.
+    assert_eq!(memberships(peer_v4(target)).await, Some(0));
+    assert_eq!(memberships(source).await, None);
 
     send_rtc_interest(&tx, target, &[100]).await;
     let first = fixture_update(out_rx.recv()).await;
+    assert_eq!(memberships(peer_v4(target)).await, Some(1));
     assert_eq!(first.vpn_announce.len(), 1);
     assert_eq!(first.vpn_announce[0].key(), key_a);
     assert_eq!(first.vpn_withdraw.len(), 0);

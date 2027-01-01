@@ -35,6 +35,8 @@ pub struct CacheEndpoint {
     pub address: String,
     /// Last failed connection attempt reason, cleared on a successful connection.
     pub last_error: Mutex<Option<String>>,
+    /// Peer address of the latest successful connection, when dialed by name.
+    pub connected_address: Mutex<Option<SocketAddr>>,
 }
 
 /// RTR cache inventory handle plus endpoint identity and dial failure state.
@@ -1059,6 +1061,7 @@ mod tests {
             CacheEndpoint {
                 address: "rtr.example.net:3323".to_string(),
                 last_error: Mutex::new(Some("DNS lookup failed: no such host".to_string())),
+                connected_address: Mutex::new(None),
             },
         );
         let service = RpkiService::new(Arc::new(ValidationSnapshot::default)).with_cache_queries(

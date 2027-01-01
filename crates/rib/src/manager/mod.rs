@@ -805,9 +805,9 @@ impl RtcMembership {
         !self.0.has_default && self.0.exact.is_empty() && self.0.short.is_empty()
     }
 
-    #[cfg(test)]
+    /// The peer's memberships, with its default one.
     fn entry_count(&self) -> usize {
-        self.0.exact.len() + self.0.short.len()
+        usize::from(self.0.has_default) + self.0.exact.len() + self.0.short.len()
     }
 
     #[cfg(test)]

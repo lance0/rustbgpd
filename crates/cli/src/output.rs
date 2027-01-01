@@ -588,6 +588,10 @@ pub struct JsonNeighborDetail {
     /// Omitted when there are none and by an older daemon.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prefixes_sent_by_family: Vec<JsonFamilyRouteCount>,
+    /// Route target memberships received. Omitted unless the session
+    /// negotiated `rtc`, and by an older daemon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtc_memberships_received: Option<u64>,
     /// The peer missed outbound delivery and waits for a full export resync.
     /// `None` means an older daemon.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2552,6 +2556,7 @@ mod tests {
                 family: "ipv4_unicast".into(),
                 count: 1,
             }],
+            rtc_memberships_received: None,
             outbound_resync_pending: None,
             outbound_dirty_seconds: None,
             update_group_recovery_fallback: String::new(),

@@ -13,6 +13,7 @@
       "count": 172
     }
   ],
+  "rtc_memberships_received": 173,
   "outbound_resync_pending": true,
   "outbound_dirty_seconds": 163,
   "update_group_recovery_fallback": "update_group_recovery_fallback-value",

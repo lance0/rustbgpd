@@ -1570,6 +1570,29 @@ fn transaction_v1_takes_a_chain_edit_only_with_a_rebuild() {
     assert!(class.is_committable(), "{class:?}");
 }
 
+#[test]
+fn mixed_existing_neighbor_and_catalog_note_names_parts_and_order() {
+    let old = parse(valid_toml()).unwrap();
+    let mut new = old.clone();
+    new.neighbors[0].description = Some("changed description".to_string());
+    new.policy.definitions.insert(
+        "deny-all".to_string(),
+        toml::from_str("default_action = \"deny\"").unwrap(),
+    );
+    let diff = diff_config(&old, &new);
+    let class = classify_config_transaction_v1(&diff);
+    assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
+    let note = mixed_transaction_note(&diff, &class.unsupported_sections);
+    assert!(
+        note.contains(
+            "A change of an existing neighbor and a change of policies, neighbor sets, peer \
+             groups or global chains need one transaction each. Add a group or policy before \
+             a neighbor uses it, and delete one after no neighbor uses it."
+        ),
+        "{note}"
+    );
+}
+
 /// The diagnostic settings need no daemon restart, so a transaction commits
 /// them, alone or with any edit whose executor adopts the full candidate.
 #[test]

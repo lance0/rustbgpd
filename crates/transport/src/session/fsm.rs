@@ -1476,14 +1476,17 @@ impl PeerSession {
                     // channel intentionally emit no lifecycle notification.
                     // The cause is captured by this transition, never re-read
                     // later from `last_error`: retries overwrite that slot and
-                    // a clean close leaves an older cause in it.
+                    // a local stop leaves an older cause in it.
                     let teardown_cause = self.teardown_cause.take();
                     let teardown_cause = (old == SessionState::Established
                         && new != SessionState::Established)
                         .then(|| {
                             teardown_cause
-                                .unwrap_or_else(|| "closed without NOTIFICATION".to_owned())
+                                .unwrap_or_else(|| super::CLOSED_WITHOUT_NOTIFICATION.to_owned())
                         });
+                    if let Some(cause) = &teardown_cause {
+                        info!(peer = %self.peer_label, cause = cause.as_str(), "session down");
+                    }
                     self.primary_state_reported =
                         self.try_send_lifecycle_state_changed(Some(old), new, teardown_cause);
 
@@ -1967,7 +1970,12 @@ impl PeerSession {
                     );
                 }
                 Action::SessionDown => {
-                    info!(peer = %self.peer_label, "session down");
+                    // An Established exit logs at its state change below, where
+                    // the cause is known: some batches order this action
+                    // before the NOTIFICATION that explains it.
+                    if self.negotiated.is_none() {
+                        info!(peer = %self.peer_label, "session down");
+                    }
                     self.session_telemetry_metric_lease.record_down();
                     // A BFD admission hold stopping an unestablished redial is
                     // not the predecessor's failure: leave its retained routes

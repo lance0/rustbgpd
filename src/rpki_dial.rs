@@ -33,6 +33,7 @@ pub(super) fn endpoint(address: &str, ordinal: usize) -> (SocketAddr, CacheEndpo
         CacheEndpoint {
             address,
             last_error,
+            connected_address: std::sync::Mutex::new(None),
         },
     )
 }
@@ -138,6 +139,14 @@ pub(super) async fn dial<
             };
             Err(io::Error::new(io::ErrorKind::TimedOut, reason))
         });
+    if let Ok(stream) = &result
+        && let Ok(peer) = stream.peer_addr()
+    {
+        *endpoint
+            .connected_address
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(peer);
+    }
     if let Err(error) = &result {
         tracing::warn!(cache = %endpoint.address, %error, "named RTR cache dial failed");
     }

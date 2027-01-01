@@ -7077,6 +7077,10 @@ impl RibManager {
                     selection.peer_snapshot_with_counts(peer, counts)
                 }),
             outbound_prefix_limits,
+            rtc_memberships: self
+                .peer_rt_membership
+                .get(&peer)
+                .map(super::RtcMembership::entry_count),
         }
     }
 }

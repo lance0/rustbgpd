@@ -525,6 +525,10 @@ fn apply_rib_snapshot(state: &mut proto::NeighborState, snapshot: &NeighborRibSn
             count,
         })
         .collect();
+    state.rtc_memberships_received = snapshot
+        .outbound
+        .rtc_memberships
+        .map(|count| u64::try_from(count).unwrap_or(u64::MAX));
     state
         .update_group
         .clone_from(&snapshot.outbound.update_group);
@@ -1486,6 +1490,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
         update_group_recovery_fallback: String::new(),
         prefixes_sent_pending: None,
         prefixes_sent_by_family: Vec::new(),
+        rtc_memberships_received: None,
         effective_posture: Some(proto::EffectiveNeighborPosture {
             next_hop_ownership: if info.next_hop_ownership_strict_peer {
                 proto::NextHopOwnershipMode::StrictPeer
@@ -2634,6 +2639,7 @@ mod tests {
 
     fn empty_outbound_state() -> rustbgpd_rib::PeerOutboundState {
         rustbgpd_rib::PeerOutboundState {
+            rtc_memberships: None,
             update_group: String::new(),
             effective_distribution_mode: EffectiveDistributionMode::Unknown,
             selection_deferral: Vec::new(),
@@ -2875,6 +2881,7 @@ mod tests {
                             advertised_families: Vec::new(),
                             policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                             outbound: rustbgpd_rib::PeerOutboundState {
+                                rtc_memberships: None,
                                 update_group: String::new(),
                                 effective_distribution_mode: EffectiveDistributionMode::SingleBest,
                                 selection_deferral: Vec::new(),
@@ -3875,6 +3882,7 @@ mod tests {
                         advertised_families: Vec::new(),
                         policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                         outbound: rustbgpd_rib::PeerOutboundState {
+                            rtc_memberships: None,
                             update_group: String::new(),
                             effective_distribution_mode: EffectiveDistributionMode::AddPath,
                             selection_deferral: vec![],
@@ -5878,6 +5886,7 @@ mod tests {
                                     ..Default::default()
                                 },
                                 outbound: rustbgpd_rib::PeerOutboundState {
+                                    rtc_memberships: None,
                                     update_group: "group:0".to_string(),
                                     effective_distribution_mode: EffectiveDistributionMode::AddPath,
                                     selection_deferral: vec![
@@ -6020,6 +6029,7 @@ mod tests {
                 advertised_families: Vec::new(),
                 policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                 outbound: rustbgpd_rib::PeerOutboundState {
+                    rtc_memberships: None,
                     update_group: "group:link-local".into(),
                     effective_distribution_mode: EffectiveDistributionMode::AddPath,
                     selection_deferral: vec![],
@@ -6042,6 +6052,7 @@ mod tests {
                                 ..Default::default()
                             },
                             outbound: rustbgpd_rib::PeerOutboundState {
+                                rtc_memberships: None,
                                 update_group: "group:7".into(),
                                 effective_distribution_mode: EffectiveDistributionMode::AddPath,
                                 selection_deferral: vec![],
@@ -6061,6 +6072,7 @@ mod tests {
                                 ..Default::default()
                             },
                             outbound: rustbgpd_rib::PeerOutboundState {
+                                rtc_memberships: None,
                                 update_group: "private:policy_peer_context".into(),
                                 effective_distribution_mode:
                                     EffectiveDistributionMode::PerClientBest,
@@ -6560,6 +6572,7 @@ mod tests {
                         ..Default::default()
                     },
                     outbound: rustbgpd_rib::PeerOutboundState {
+                        rtc_memberships: None,
                         update_group: "group:7".into(),
                         effective_distribution_mode: EffectiveDistributionMode::AddPath,
                         selection_deferral: vec![rustbgpd_rib::SelectionDeferralPeerFamilyState {
@@ -6629,6 +6642,7 @@ mod tests {
             ],
             policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
             outbound: rustbgpd_rib::PeerOutboundState {
+                rtc_memberships: Some(0),
                 update_group: "group:1".into(),
                 effective_distribution_mode: EffectiveDistributionMode::Unknown,
                 selection_deferral: Vec::new(),
@@ -6657,6 +6671,7 @@ mod tests {
                 ("l2vpn_evpn", 5)
             ]
         );
+        assert_eq!(state.rtc_memberships_received, Some(0));
         assert_eq!(state.outbound_resync_pending, Some(true));
         assert_eq!(state.outbound_dirty_seconds, Some(42));
         assert_eq!(state.update_group_recovery_fallback, "daemon_limit");
@@ -6700,6 +6715,7 @@ mod tests {
                 ..Default::default()
             },
             outbound: rustbgpd_rib::PeerOutboundState {
+                rtc_memberships: None,
                 update_group: "group:7".into(),
                 effective_distribution_mode: EffectiveDistributionMode::AddPath,
                 selection_deferral: vec![rustbgpd_rib::SelectionDeferralPeerFamilyState {
@@ -7854,6 +7870,7 @@ mod tests {
                         advertised_families: Vec::new(),
                         policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                         outbound: rustbgpd_rib::PeerOutboundState {
+                            rtc_memberships: None,
                             update_group: String::new(),
                             effective_distribution_mode: EffectiveDistributionMode::AddPath,
                             selection_deferral: vec![],
@@ -7945,6 +7962,7 @@ mod tests {
                             advertised_families: Vec::new(),
                             policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                             outbound: rustbgpd_rib::PeerOutboundState {
+                                rtc_memberships: None,
                                 update_group: String::new(),
                                 effective_distribution_mode: EffectiveDistributionMode::SingleBest,
                                 selection_deferral: vec![],
@@ -8081,6 +8099,7 @@ mod tests {
                             advertised_families: Vec::new(),
                             policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                             outbound: rustbgpd_rib::PeerOutboundState {
+                                rtc_memberships: None,
                                 update_group: String::new(),
                                 effective_distribution_mode: EffectiveDistributionMode::SingleBest,
                                 selection_deferral: vec![],

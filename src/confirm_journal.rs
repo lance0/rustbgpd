@@ -87,8 +87,16 @@ pub fn journal_path(runtime_state_dir: &Path) -> PathBuf {
 pub fn refuse_retired_journal(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Ok(_) | Err(_) => Err(format!(
-            "refusing to boot: retired commit-confirm authority exists or is inaccessible at {}; recover it with rustbgpd v0.64.0, or delete it only after proving the transaction is terminal and the current config is intended; the artifact was left untouched",
+        // The state directory itself is unusable: a file, or a directory this
+        // user cannot search. Whether it holds a journal is unknown, so this
+        // refuses too, before anything is read or written there.
+        Err(error) => Err(format!(
+            "refusing to start: runtime_state_dir {} cannot be used: {error}; it must be a directory that the daemon user (uid {}) owns and can read and search, and every directory above it must be open to that user",
+            path.parent().unwrap_or(path).display(),
+            nix::unistd::geteuid()
+        )),
+        Ok(_) => Err(format!(
+            "refusing to boot: retired commit-confirm authority exists at {}; recover it with rustbgpd v0.64.0, or delete it only after proving the transaction is terminal and the current config is intended; the artifact was left untouched",
             path.display()
         )),
     }
@@ -654,6 +662,23 @@ mod tests {
 
         assert!(refuse_retired_journal(&dir.path().join("missing")).is_ok());
         assert!(refuse_retired_journal(Path::new(OsStr::from_bytes(b"bad\0path"))).is_err());
+    }
+
+    #[test]
+    fn a_state_directory_that_is_a_file_is_not_reported_as_a_retired_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("statefile");
+        fs::write(&state, b"kept").unwrap();
+
+        let error = refuse_retired_journal(&journal_path(&state)).unwrap_err();
+
+        assert!(
+            error.contains(&format!("runtime_state_dir {} ", state.display())),
+            "{error}"
+        );
+        assert!(error.contains("Not a directory"), "{error}");
+        assert!(!error.contains("v0.64.0"), "{error}");
+        assert_eq!(fs::read(&state).unwrap(), b"kept");
     }
 
     /// `/proc` stands in for a file that is mounted by itself: a test cannot

@@ -34,7 +34,7 @@ use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::pem::PemObject as _;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::rustls::version::TLS13;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::{ClientConfig, Error, RootCertStore};
 use tower::ServiceExt as _;
 
 /// How long [`connect`] waits for a server that stays silent after the
@@ -101,12 +101,33 @@ pub fn client_config(ca: &[u8], identity: Option<(&[u8], &[u8])>) -> Result<Clie
                 .map_err(|error| format!("client private key: {error}"))?;
             builder
                 .with_client_auth_cert(chain, key)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| own_certificate_error("client certificate", &error))?
         }
         None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = vec![b"h2".to_vec()];
     Ok(config)
+}
+
+/// Why rustls refuses `whose` certificate at its own end. It words that as an
+/// `invalid peer certificate`, and a version 1 certificate as an internal name.
+#[must_use]
+pub fn own_certificate_error(whose: &str, error: &Error) -> String {
+    match error {
+        Error::InvalidCertificate(reason) => {
+            let reason = reason.to_string();
+            if reason.contains("UnsupportedCertVersion") {
+                format!(
+                    "{whose} is not X.509 version 3: issue it again with extensions, \
+                     such as subjectAltName"
+                )
+            } else {
+                format!("{whose} is not usable: {reason}")
+            }
+        }
+        Error::InconsistentKeys(_) => format!("{whose}/private-key mismatch: {error}"),
+        error => format!("{whose}/private-key pair is not usable: {error}"),
+    }
 }
 
 /// The name to verify the server certificate against: `explicit`, or the
@@ -167,7 +188,7 @@ async fn handshake<IO: AsyncRead + AsyncWrite + Unpin>(
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            tokio_rustls::rustls::Error::NoApplicationProtocol,
+            Error::NoApplicationProtocol,
         ));
     }
     let verdict = poll_fn(|cx| {
@@ -214,6 +235,57 @@ mod tests {
                 .cipher_suites
                 .iter()
                 .all(|suite| suite.tls13().is_some())
+        );
+    }
+
+    /// `openssl x509 -req` without extensions, as OpenSSL 3.0 writes it.
+    const VERSION_1: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBHjCBxQIUBIImAfWE5t4N0z7Mg/OFX7bD5/MwCgYIKoZIzj0EAwIwETEPMA0G
+A1UEAwwGY2xpZW50MCAXDTI3MDEwMTE4NTMzNloYDzIxMjYxMjA4MTg1MzM2WjAR
+MQ8wDQYDVQQDDAZjbGllbnQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATu/i4J
+/wwLi7kF4cPeSwrYHGsvOn3mFcLnMIBsl+Avs2hDi6DF/qFU3u3kcQNSodH76IHJ
+IFcWn0++0P3qFy7PMAoGCCqGSM49BAMCA0gAMEUCIB6FNFfzsFYo7tgwVLpQZPF1
+ivMJSbKsnAsY4VzlVSb4AiEA5D8UM6ACIQ+KuZUk3R5vIvLZVq8v/jJ7FURkwCgv
+0eQ=
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn an_unusable_client_certificate_is_named() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let ca = rcgen::CertificateParams::default()
+            .self_signed(&key)
+            .unwrap()
+            .pem();
+        let key = key.serialize_pem();
+        let error = |certificate: &str| {
+            let identity = (certificate.as_bytes(), key.as_bytes());
+            client_config(ca.as_bytes(), Some(identity)).unwrap_err()
+        };
+        assert_eq!(
+            error(VERSION_1),
+            "client certificate is not X.509 version 3: issue it again with extensions, \
+             such as subjectAltName"
+        );
+        let other = rcgen::KeyPair::generate().unwrap();
+        let other = rcgen::CertificateParams::default()
+            .self_signed(&other)
+            .unwrap();
+        let mismatch = error(&other.pem());
+        assert!(
+            mismatch.starts_with("client certificate/private-key mismatch: "),
+            "{mismatch}"
+        );
+        // A key that cannot be read says nothing about the certificate.
+        let identity = (
+            ca.as_bytes(),
+            b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n".as_slice(),
+        );
+        let unusable = client_config(ca.as_bytes(), Some(identity)).unwrap_err();
+        assert!(
+            unusable.starts_with("client certificate/private-key pair is not usable: "),
+            "{unusable}"
         );
     }
 
@@ -303,7 +375,7 @@ mod tests {
     /// Paused time moves only when both ends wait for each other.
     #[tokio::test(start_paused = true)]
     async fn the_client_waits_for_the_verdict_on_its_certificate() {
-        use tokio_rustls::rustls::{AlertDescription, Error};
+        use tokio_rustls::rustls::AlertDescription;
 
         let (_, refused) = dial(0, Some(b"data"), false).await;
         let error = refused.unwrap_err();

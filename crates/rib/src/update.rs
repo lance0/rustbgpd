@@ -3014,6 +3014,9 @@ pub struct PeerOutboundState {
     pub selection_deferral: Vec<SelectionDeferralPeerFamilyState>,
     /// ADR-0113 outbound unicast capacity, one row per limited family.
     pub outbound_prefix_limits: Vec<OutboundPrefixLimitFamilyState>,
+    /// Accepted route target memberships, which select the VPN and EVPN routes sent to
+    /// this peer; `None` unless the session negotiated RT-Constrain.
+    pub rtc_memberships: Option<usize>,
 }
 
 /// One neighbor's RIB-owned fields returned by the aggregate operator

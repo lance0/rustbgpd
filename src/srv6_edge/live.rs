@@ -289,12 +289,14 @@ impl Active {
         }
         for v in &plan.vrfs {
             if !rows.iter().any(|r| r.table_id == v.table_id) {
-                rows.push(VrfState {
+                let mut row = VrfState {
                     name: v.name.clone(),
                     table_id: v.table_id,
                     reason: format!("waiting for removal: {reason}"),
                     ..VrfState::default()
-                });
+                };
+                super::fill_vrf_metadata(&mut row, v);
+                rows.push(row);
             }
         }
         self.orphans.append_status(&mut rows, reason);

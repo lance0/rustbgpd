@@ -204,6 +204,26 @@ window — the pre-commit config is re-applied; SIGHUP and other mutators stay
 fenced until settled. Full rules and failure states:
 [`operations.md`](../reference/operations.md#the-transactional-quartet-check-compare-commit-confirmed-rollback).
 
+## Policy changes work once both reflectors have them
+
+An import policy for clients on one reflector does not keep a route out of the
+network: clients still get it from the other reflector. If the two have
+different cluster IDs, the changed reflector has the route again as well,
+because the other one reflects it over the session between them, which the
+client policy does not cover. In a test, a default route rejected on the first
+reflector stayed there, now learned from the second.
+
+So check the decision on the first reflector, not the presence of the route:
+
+```bash
+rbgp rib received 10.0.0.11 --rejected   # lists the client's route and the reason
+```
+
+Then make the same change on the second reflector and check with
+`rbgp rib --prefix 0.0.0.0/0` that the route is gone on both. The same holds
+for an export policy: the client has the route from the other reflector until
+both have the change.
+
 ## Draining an RR for maintenance
 
 Before stopping either RR, check that clients have usable paths from the

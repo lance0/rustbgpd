@@ -821,7 +821,7 @@ fn check_tls_rejects_invalid_certificate_der() {
         INVALID_CERT_DER,
         CHECK_KEY,
         CHECK_CERT,
-        Some("certificate/private-key"),
+        Some("server certificate is not usable"),
     );
 }
 

@@ -1560,6 +1560,7 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
                 .into(),
             prefixes_sent_pending: Some(false),
             prefixes_sent_by_family: Vec::new(),
+            rtc_memberships_received: None,
             outbound_resync_pending: Some(false),
             outbound_dirty_seconds: None,
             update_group_recovery_fallback: String::new(),

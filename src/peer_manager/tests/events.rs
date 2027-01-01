@@ -1112,8 +1112,8 @@ async fn lost_row_keeps_notification_cause_after_failed_reconnects() {
     managed.into_parts().0.shutdown().await.unwrap().unwrap();
 }
 
-/// Load-bearing: a clean remote close leaves the previous flap's NOTIFICATION
-/// in `last_error`; the second loss row must not inherit it.
+/// Load-bearing: after a clean remote close neither `last_error` nor the
+/// second loss row may still name the previous flap's NOTIFICATION.
 #[tokio::test]
 async fn lost_row_reports_clean_close_after_notification_flap() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -1134,10 +1134,7 @@ async fn lost_row_reports_clean_close_after_notification_flap() {
     stream.read_to_end(&mut rest).await.unwrap();
     let state =
         session_state_where(&mgr, |state| state.fsm_state != SessionState::Established).await;
-    assert_eq!(
-        state.last_error, "received NOTIFICATION 6/2 (Administrative Shutdown)",
-        "precondition: the clean close leaves the earlier cause in last_error"
-    );
+    assert_eq!(state.last_error, "closed without NOTIFICATION");
 
     assert_eq!(
         lost_row_summaries(&mut mgr).await,

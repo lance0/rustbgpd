@@ -3614,11 +3614,7 @@ async fn commit_apply_family_inner(
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
                 supported_sections,
-                format!(
-                    "Committed SRv6 VPN-edge runtime config transaction.\n{} VRF(s), {} locator(s) configured. Check convergence with rbgp vrf.\n",
-                    candidate.vrfs.len(),
-                    candidate.srv6_locators.len()
-                ),
+                srv6_apply_summary(candidate.vrfs.len(), candidate.srv6_locators.len()),
                 Some(update_group_impact),
             ))
         }
@@ -5593,6 +5589,12 @@ fn confirm_abort_rollback_error(
             confirm_abort_rollback_error(confirm_id, inner).fully_compensated()
         }
     }
+}
+
+fn srv6_apply_summary(vrfs: usize, locators: usize) -> String {
+    format!(
+        "Committed SRv6 VPN-edge runtime config transaction.\n{vrfs} VRF(s), {locators} locator(s) configured. The Linux devices were not checked; `rbgp vrf` shows if each VRF is ready.\n"
+    )
 }
 
 fn rejected_response(runtime_snapshot_token: String) -> proto::ConfigTransactionApplyResponse {

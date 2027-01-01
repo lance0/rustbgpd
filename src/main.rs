@@ -5271,6 +5271,13 @@ async fn run<T>(
     // point on the daemon path with a subscriber installed — `Config::load`
     // runs before `init_logging`.
     log_config_advisories(&config, None);
+    if let Some(reason) = launch_identity.confirmed_change_refusal() {
+        warn!(
+            %reason,
+            "the config directory is open to other users: direct changes are saved, but \
+             'rbgp config apply --confirm-id' will be refused; 'rbgp doctor' has the details"
+        );
+    }
     if config.validation_state_is_unused() {
         warn!("{VALIDATION_STATE_UNUSED}");
     }
@@ -5840,8 +5847,21 @@ async fn run<T>(
         });
 
         // Spawn VRP + ASPA manager
+        let label_endpoints = Arc::clone(&endpoints);
         let vrp_mgr = observe_rpki_cache_metrics(
-            rustbgpd_rpki::VrpManager::new(cache_inventory, validation_table_tx),
+            rustbgpd_rpki::VrpManager::new(cache_inventory, validation_table_tx)
+                .with_cache_labeler(move |server| {
+                    let endpoint = &label_endpoints[&server];
+                    let address = if server.port() == 0 {
+                        *endpoint
+                            .connected_address
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    } else {
+                        Some(server)
+                    };
+                    (endpoint.address.clone(), address)
+                }),
             &metrics,
             &endpoints,
             test_rpki_task_exit == Some(TestRpkiTaskExit::VrpManagerUpdate),
@@ -5896,7 +5916,9 @@ async fn run<T>(
         // Spawn one RTR client per configured cache server
         for (cache_ordinal, server) in rpki_config.cache_servers.iter().enumerate() {
             let addr = rpki_dial::key(&server.address, cache_ordinal);
-            let mut client_config = rustbgpd_rpki::RtrClientConfig::new(addr);
+            let cache_label = endpoints[&addr].address.clone();
+            let mut client_config =
+                rustbgpd_rpki::RtrClientConfig::new(addr).with_cache_label(cache_label.clone());
             client_config.refresh_interval = server.refresh_interval;
             client_config.retry_interval = server.retry_interval;
             client_config.expire_interval = server.expire_interval;
@@ -5904,7 +5926,6 @@ async fn run<T>(
             let expire_metrics = metrics.clone();
             let restart_metrics = metrics.clone();
             let record_limit_metrics = metrics.clone();
-            let cache_label = endpoints[&addr].address.clone();
             let restart_label = cache_label.clone();
             let record_limit_label = cache_label.clone();
             let client = rustbgpd_rpki::RtrClient::new(client_config, cache_update_handle.clone())
@@ -5982,18 +6003,9 @@ async fn run<T>(
             } else {
                 client
             };
-            // The RTR client and the VRP manager log `server = <key>`. For a
-            // named cache the span adds the name to the client's lines, at
-            // error level so that no log filter hides it; this line maps
-            // the key for the manager's.
-            let span = if addr.port() == 0 {
-                info!(server = %addr, cache = %server.address, "spawning RTR client for RPKI cache");
-                tracing::error_span!("rtr", cache = %server.address)
-            } else {
-                info!(server = %addr, "spawning RTR client for RPKI cache");
-                tracing::Span::none()
-            };
-            let handle = rpki_tasks.spawn(tracing::Instrument::instrument(client.run(), span));
+            let label = &endpoints[&addr].address;
+            info!(cache = %label, server = %label, "spawning RTR client for RPKI cache");
+            let handle = rpki_tasks.spawn(client.run());
             register_rpki_task_kind(
                 &mut rpki_task_registry,
                 handle.id(),
@@ -8755,7 +8767,13 @@ fn take_shutdown_preparation(gate: &DaemonGate, stopped_by_signal: bool) -> bool
     if stopped_by_signal && gate.prepared_restart_expired() {
         warn!("the prepared restart had run out, so every neighbor is sent the ordinary Cease");
     }
-    gate.take_prepared_restart() && stopped_by_signal
+    let was_prepared = gate.take_prepared_restart();
+    if was_prepared && !stopped_by_signal {
+        warn!(
+            "the prepared restart is not used because no signal stopped the daemon, so every neighbor is sent the ordinary Cease"
+        );
+    }
+    was_prepared && stopped_by_signal
 }
 
 /// Result of quiescing runtime-config work at coordinated shutdown.
@@ -11594,6 +11612,7 @@ mod tests {
                 CacheEndpoint {
                     address: cache.clone(),
                     last_error: std::sync::Mutex::new(None),
+                    connected_address: std::sync::Mutex::new(None),
                 },
             )])),
             false,
@@ -11670,6 +11689,7 @@ mod tests {
             CacheEndpoint {
                 address: cache.into(),
                 last_error: std::sync::Mutex::new(None),
+                connected_address: std::sync::Mutex::new(None),
             },
         )]));
         let metrics = BgpMetrics::new();
@@ -14243,6 +14263,20 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
             assert_eq!(take_shutdown_preparation(&gate, signal), signal);
             assert!(!gate.take_prepared_restart());
         }
+    }
+
+    #[test]
+    fn a_shutdown_warns_when_it_discards_a_live_preparation() {
+        let (log, _guard) = capture_json_log();
+        let gate = DaemonGate::new();
+        assert!(gate.prepare_restart(gate.begin_prepare_restart(), Duration::from_secs(60)));
+        gate.begin_shutdown();
+        assert!(!take_shutdown_preparation(&gate, false));
+        shutdown_log(
+            &log,
+            "WARN",
+            "the prepared restart is not used because no signal stopped the daemon, so every neighbor is sent the ordinary Cease",
+        );
     }
 
     #[test]

@@ -544,11 +544,13 @@ impl PeerSession {
 
         let config = self.config.clone();
         let peer_label = self.peer_label.clone();
+        // A session that has been up had a source address the peer accepts.
+        let advise_source = self.flap_count == 0;
         debug!(peer = %peer_label, addr = %config.remote_addr, "connecting");
         let connect = async move {
             match tokio::time::timeout(
                 config.connect_timeout,
-                create_and_connect(config.clone(), peer_label.clone()),
+                create_and_connect(config.clone(), peer_label.clone(), advise_source),
             )
             .await
             {
@@ -1656,6 +1658,7 @@ pub async fn connect_authenticated(
 async fn create_and_connect(
     config: TransportConfig,
     peer_label: String,
+    advise_source: bool,
 ) -> std::io::Result<(TcpStream, Option<crate::TcpAoInfoSnapshot>)> {
     use socket2::{Domain, Protocol, Type};
 
@@ -1680,9 +1683,18 @@ async fn create_and_connect(
 
     let std_stream: std::net::TcpStream = socket.into();
     let stream = TcpStream::from_std(std_stream)?;
+    // Read before the answer: a refused socket may no longer have an address.
+    let source = stream.local_addr();
     stream.writable().await?;
 
     if let Some(err) = stream.take_error()? {
+        if advise_source
+            && err.kind() == std::io::ErrorKind::ConnectionRefused
+            && let Ok(source) = source
+            && let Some(hint) = config.source_hint(source.ip())
+        {
+            return Err(std::io::Error::new(err.kind(), format!("{err}{hint}")));
+        }
         return Err(err);
     }
 

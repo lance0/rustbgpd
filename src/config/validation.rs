@@ -4554,12 +4554,14 @@ fn validate_fib_table_guardrails(
     check_max_paths("maximum_paths_ebgp", table.maximum_paths_ebgp)?;
     check_max_paths("maximum_paths_ibgp", table.maximum_paths_ibgp)?;
     if let Some(policy) = &table.policy {
-        config.fib_policy(policy).map_err(|error| match error {
-            ConfigError::InvalidPolicyEntry { reason } => ConfigError::InvalidFibTable {
-                reason: format!("name {:?}: {reason}", table.name),
-            },
-            other => other,
-        })?;
+        config
+            .fib_policy(&table.name, policy)
+            .map_err(|error| match error {
+                ConfigError::InvalidPolicyEntry { reason } => ConfigError::InvalidFibTable {
+                    reason: format!("name {:?}: {reason}", table.name),
+                },
+                other => other,
+            })?;
     }
     let mut seen_groups = std::collections::HashSet::new();
     for group in &table.allowed_peer_groups {
@@ -5745,9 +5747,17 @@ impl Config {
             if name.trim().is_empty() {
                 return Err(invalid("name must not be empty".to_string()));
             }
-            for (policy, direction) in [
-                (Some(&definition.advertise_policy), ChainDirection::Export),
-                (definition.condition_policy.as_ref(), ChainDirection::Import),
+            for (field, policy, direction) in [
+                (
+                    "advertise_policy",
+                    Some(&definition.advertise_policy),
+                    ChainDirection::Export,
+                ),
+                (
+                    "condition_policy",
+                    definition.condition_policy.as_ref(),
+                    ChainDirection::Import,
+                ),
             ] {
                 let Some(policy) = policy else { continue };
                 resolve_chain_with_store(
@@ -5760,7 +5770,16 @@ impl Config {
                     direction,
                     self.global.asn,
                     store,
-                )?;
+                )
+                .map_err(|error| match error {
+                    ConfigError::UndefinedPolicy { name: policy, .. } => {
+                        ConfigError::UndefinedPolicy {
+                            name: policy,
+                            context: format!("policy.conditional_advertisements.{name}.{field}"),
+                        }
+                    }
+                    other => other,
+                })?;
             }
             if definition.condition_prefixes.is_empty() {
                 return Err(invalid("condition_prefixes must not be empty".to_string()));

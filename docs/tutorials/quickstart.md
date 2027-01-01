@@ -133,6 +133,14 @@ transparent, and has no external policy, dataset, RTR, or snapshot dependency.
 Replace both member placeholders and their prefix limits, then install your
 IRR/origin/RPKI import hygiene before accepting routes.
 
+For an iBGP route reflector, `rustbgpd --init-config route-reflector` prints the
+[reflector example](../../examples/route-reflector/config.toml). Between
+loopbacks, both sides must use them as the source of the session: set
+`local_address` on the neighbor or group, or `listen_addresses` for the whole
+daemon. Otherwise the system picks the address of the outgoing interface, which
+the other router refuses. `rbgp neighbor PEER` then shows that address in
+`Last Error`. See [the reflector recipe](../cookbook/route-reflector.md#config).
+
 From a source checkout, prefer a checked-in starter file?
 
 <!-- release-install-contract:source-checkout:start -->

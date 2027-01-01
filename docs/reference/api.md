@@ -142,7 +142,7 @@ code 1. Set the channel's default authority to a host name:
 | `InjectionService` | `AddPath`, `DeletePath`, `ListPathExportDispositions`, `BatchListPathExportDispositions`, `ListFlowSpecExportDispositions`, `BatchListFlowSpecExportDispositions`, `AddFlowSpec`, `DeleteFlowSpec`, `AddLeasedPath`, `AddLeasedFlowSpec`, `RenewLease`, `ListInjectionLeases`, `ListLeasedKeys`, `IssueMutationWindow`, `AddGuardedFlowSpec`, `DeleteGuardedFlowSpec`, `RenewGuardedLease`, `MarkReplayComplete`, `AddEvpnRoute`, `DeleteEvpnRoute` | Programmatic route, FlowSpec, and EVPN injection, with optional owner leases, guarded FlowSpec mutations and a controller replay-complete signal |
 | `ControlService` | `CheckLiveness`, `GetHealth`, `GetMetrics`, `Shutdown`, `PrepareRestart`, `TriggerMrtDump` | Health, metrics, lifecycle, MRT dumps |
 | `EvpnService` | `GetEvpnRuntime`, `ListEvpnInstances`, `ListEvpnNexthops`, `ListEthernetSegments`, `ListIpVrfs`, `ListManagedNetdevs`, `GetIpVrf`, `ListDuplicateMacQuarantines`, `ClearDuplicateMacQuarantine`, `SetEthernetSegmentDrain`, `ApplyEvpnRuntime` | Local EVPN VTEP instance state, ADR-0059 FDB-nexthop ownership, ADR-0083/0085 Ethernet Segment multi-homing diagnose state, symmetric IRB (Type-5 / L3VNI) IP-VRF readiness / route counters, ADR-0091 managed-netdev lifecycle/status, duplicate-MAC quarantine status and clear, ADR-0084 Ethernet Segment drain for access-circuit maintenance, and ADR-0063 runtime model status / apply |
-| `VrfService` | `ListVrfs` | Alpha read-only status for configured `[[vrfs]]`: name, table id, RD, assigned SRv6 SIDs, readiness and reason, announced route count, imported/installed/waiting/rejected route counts, and waiting/rejected reason count maps |
+| `VrfService` | `ListVrfs` | Alpha read-only status for configured `[[vrfs]]`: name, table id, RD, device, export/import Route Targets, locator, assigned SID functions and behavior, assigned SRv6 SIDs, readiness and reason, announced route count, imported/installed/waiting/rejected route counts, and waiting/rejected reason count maps |
 | `gnmi.gNMI` | `Capabilities`, `Get`, `Set`, `Subscribe` | OpenConfig BGP telemetry subset (`Get` / `Subscribe`) plus a transaction-backed `Set` subset (static numbered-neighbor create/update/delete, peer-group config, and dynamic-neighbor-prefix entries, with commit-confirmed via ADR-0076; unsupported paths `UNIMPLEMENTED`; see [gNMI](gnmi.md)); served on UDS and mTLS TCP listeners |
 
 ### Access tiers
@@ -301,8 +301,8 @@ logs; `DiffRuntimeConfigRequest.candidate_toml`,
 `ApplyConfigTransactionRequest.candidate_toml` are always summarized as
 redacted metadata. `StreamPlanConfigTransaction` logs only framing version,
 bounded counts, token presence, and outcome; `StreamApplyConfigTransaction`
-adds only expected-token and confirm-handle presence — never candidate bytes, digest,
-plan token, path, or spool name. Transaction apply comments are not logged verbatim, and
+adds expected-token, confirm-handle, client request ID, and comment presence — never
+candidate bytes, digest, plan token, path, or spool name. Transaction apply comments are not logged verbatim, and
 `SetPeerGroup` logs MD5 state without the MD5 value.
 Operators declare `[security.grpc.roles]` and set explicit listener
 `principal` labels for bearer-token TCP and explicitly named UDS listeners;
@@ -1018,6 +1018,10 @@ whole seconds that this has been pending and is present only while it is.
 `update_group_recovery_fallback` names the update-group recovery fallback cause
 recorded for the current session (`peer_limit`, `daemon_limit`,
 `allocation_failure` or `missing_proof`) and is empty otherwise.
+`rtc_memberships_received` is set while the session has negotiated `rtc`
+(RFC 4684). Zero means that the neighbor asked for no route target, or that
+import policy denied its memberships: it is sent no VPN or EVPN route although
+the session is Established.
 `prefixes_sent` counts only advertised IPv4 and IPv6 unicast paths, while
 `prefixes_received` counts every family. `prefixes_sent_by_family`
 has the sent count of each family with a route, in AFI/SAFI order, including the

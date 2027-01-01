@@ -15,7 +15,7 @@ the `rbgp` command line tool and the rustbgp libraries.
 |---|---|
 | Session stays in Connect or Active | [Check reachability, MD5 and GTSM](reference/operations.md#debugging-a-session-that-wont-establish) with `rbgp neighbor PEER` and `rbgp doctor`. |
 | Session flaps | [Find the last reset reason and recent transitions](cookbook/peer-flap-triage.md#2-read-the-session-event-history) with `rbgp events sessions --neighbor PEER`. |
-| Memory keeps rising | [Check for a slow peer and queued updates](reference/operations.md#slow-peers-detection-and-isolation). |
+| Memory is high or rising | [Compare it with the route counts, then look for a slow peer](reference/operations.md#memory-is-high). |
 | Disk full during a config write | [Compare the running config with the saved file before retrying](how-to/deployment.md#full-or-read-only-disk). |
 | Session up, zero routes | Check [negotiated families](reference/operations.md#check-session-status) with `rbgp neighbor PEER`, then [rejections](how-to/explain.md#filtered-routes) with `rbgp rib received PEER --rejected`. |
 | Missing prefix | [Why did this path win?](how-to/explain.md#best-path-explain) · [Did we advertise it to this member or client?](how-to/explain.md#export-explain) · [Which import rule matched?](how-to/explain.md#import-explain) · [Rule hit counters](reference/rpol-language.md#live-per-term-policy-counters) |

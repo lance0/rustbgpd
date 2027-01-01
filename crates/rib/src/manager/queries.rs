@@ -6770,6 +6770,7 @@ mod cancellation_tests {
                         advertised_families: Vec::new(),
                         policy_stats: crate::update::NeighborPolicyStats::default(),
                         outbound: crate::update::PeerOutboundState {
+                            rtc_memberships: None,
                             update_group: String::new(),
                             effective_distribution_mode:
                                 crate::update::EffectiveDistributionMode::Unknown,
@@ -6812,6 +6813,7 @@ mod cancellation_tests {
                     advertised_families: Vec::new(),
                     policy_stats: crate::update::NeighborPolicyStats::default(),
                     outbound: crate::update::PeerOutboundState {
+                        rtc_memberships: None,
                         update_group: String::new(),
                         effective_distribution_mode:
                             crate::update::EffectiveDistributionMode::Unknown,

@@ -17,7 +17,10 @@ impl Policies {
         accepted: Option<&AcceptedConfigSnapshot>,
     ) -> Result<Self, String> {
         let mut policies = Self::default();
-        for name in tables.iter().filter_map(|table| table.policy.as_ref()) {
+        for table in tables {
+            let Some(name) = table.policy.as_ref() else {
+                continue;
+            };
             if policies.chains.contains_key(name) {
                 continue;
             }
@@ -25,7 +28,7 @@ impl Policies {
                 accepted.ok_or_else(|| format!("no accepted catalog for FIB policy {name}"))?;
             let chain = snapshot
                 .config_ref()
-                .fib_policy(name)
+                .fib_policy(&table.name, name)
                 .map_err(|error| error.to_string())?;
             policies.chains.insert(name.clone(), Arc::new(chain));
         }

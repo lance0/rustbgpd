@@ -581,7 +581,8 @@ fn build_tls(
         .map_err(|e| format!("listener {index}: invalid TLS provider: {e}"))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
-        .map_err(|e| format!("listener {index}: certificate/private-key mismatch: {e}"))?;
+        .map_err(|e| rustbgpd_tls::own_certificate_error("server certificate", &e))
+        .map_err(|e| format!("listener {index}: {e}"))?;
     if checks_crl {
         // A resumed session skips client-certificate verification, so a
         // client authenticated before the CRL's nextUpdate could keep

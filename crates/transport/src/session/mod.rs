@@ -1318,6 +1318,10 @@ const SEND_HOLD_TIMER_EXPIRES_FSM_EVENT: u16 = 29;
 /// `AutomaticStop` (the local system stops the connection on its own).
 const AUTOMATIC_STOP_FSM_EVENT: u16 = 8;
 
+/// How a connection ended that the peer closed with no NOTIFICATION: the words
+/// of the session event, the `session down` log line and `last_error`.
+const CLOSED_WITHOUT_NOTIFICATION: &str = "closed without NOTIFICATION";
+
 /// Endpoints of the session's current TCP connection, captured when it is
 /// installed so fast external failover can still judge it after the socket
 /// is gone, plus the interface last proven to carry it.
@@ -4122,7 +4126,8 @@ impl PeerSession {
                 let cause = crate::handle::SessionFailureCause::WriterIo(e.kind());
                 debug!(peer = %self.peer_label, cause = %cause, "writer task TCP error");
                 if pending_outbound_cause.is_none() {
-                    self.record_transport_cause(cause.to_string());
+                    let cause = self.with_source_hint(cause.to_string());
+                    self.record_transport_cause(cause);
                 }
                 self.session_telemetry_metric_lease
                     .latch_down_reason(SessionDownReason::TransportError);
@@ -4152,12 +4157,40 @@ impl PeerSession {
         self.drive_fsm(Event::TcpConnectionFails).await;
     }
 
+    /// `cause`, with the source-address advice when the neighbor ended a
+    /// connection this side opened and the session was never established.
+    fn with_source_hint(&self, mut cause: String) -> String {
+        if self.fsm.state() != SessionState::Established
+            && self.flap_count == 0
+            && let Some(connection) = self.connection
+            && connection.remote == self.config.remote_addr
+            && let Some(hint) = self.config.source_hint(connection.local.ip())
+        {
+            cause.push_str(&hint);
+        }
+        cause
+    }
+
     async fn handle_tcp_read_result(&mut self, result: std::io::Result<usize>) {
         match result {
             Ok(0) => {
                 self.peer_tcp_loss = true;
                 self.session_telemetry_metric_lease
                     .latch_down_reason(SessionDownReason::RemoteNoNotification);
+                // A neighbor that refused this session with a NOTIFICATION, such
+                // as Bad Peer AS, often just closes the next connections. The
+                // NOTIFICATION still says why.
+                let refusal_known = self.fsm.state() != SessionState::Established
+                    && ["sent NOTIFICATION ", "received NOTIFICATION "]
+                        .iter()
+                        .any(|cause| self.last_error.starts_with(cause));
+                if self.pending_outbound_teardown_cause.is_none()
+                    && self.teardown_cause.is_none()
+                    && !refusal_known
+                {
+                    let cause = self.with_source_hint(CLOSED_WITHOUT_NOTIFICATION.to_owned());
+                    self.record_transport_cause(cause);
+                }
                 self.handle_tcp_disconnect();
                 self.drive_fsm(Event::TcpConnectionFails).await;
             }
@@ -4167,7 +4200,8 @@ impl PeerSession {
                 let cause = crate::handle::SessionFailureCause::ReaderIo(e.kind());
                 debug!(peer = %self.peer_label, cause = %cause, "TCP read error");
                 if self.pending_outbound_teardown_cause.is_none() {
-                    self.record_transport_cause(cause.to_string());
+                    let cause = self.with_source_hint(cause.to_string());
+                    self.record_transport_cause(cause);
                 }
                 self.session_telemetry_metric_lease
                     .latch_down_reason(SessionDownReason::TransportError);

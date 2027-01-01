@@ -70,6 +70,19 @@ fn fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
 }
 
 #[test]
+fn srv6_apply_summary_names_machine_check_and_vrf_command() {
+    let summary = super::srv6_apply_summary(2, 1);
+    assert!(
+        summary.contains("2 VRF(s), 1 locator(s) configured."),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("`rbgp vrf` shows if each VRF is ready."),
+        "{summary}"
+    );
+}
+
+#[test]
 fn fn_body_ends_at_the_matching_brace_and_excludes_the_next_item() {
     let first = "fn first() {\n    if a { b(); }\n    first_tail();\n}\n";
     let second = "fn second() {\n    second_marker();\n}\n";

@@ -230,10 +230,13 @@ ip route show table 10
 ip -6 route show table 10
 ```
 
-`rbgp doctor` does not check VRFs; use `rbgp vrf`. A passing
-`rustbgpd --check --strict` does not verify kernel settings. If a VRF
-reports `SRv6 VPN requires net.vrf.strict_mode=1`, check
-`sysctl net.vrf.strict_mode` in the daemon's network namespace.
+`rustbgpd --check`, also with `--strict`, and `rbgp config plan` do not look at
+the Linux devices or kernel settings. A configuration with a missing VRF device
+passes both, and the apply succeeds too; then `rbgp vrf` shows the VRF as not
+ready with the reason. If the reason is `SRv6 VPN requires net.vrf.strict_mode=1`,
+check `sysctl net.vrf.strict_mode` in the daemon's network namespace.
+`rbgp doctor` does not check VRFs either.
+
 `VrfService.ListVrfs` is a sensitive read. `ready` means the daemon has
 verified the Linux devices, table binding and SID routes and reconciled
 a known prefix snapshot. `announced_routes` counts local routes submitted to the RIB, including

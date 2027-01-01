@@ -1,0 +1,81 @@
+# iBGP route reflector for IPv4, IPv6, VPN and EVPN on the same sessions
+#
+# One peer group carries every family, so a client needs one session per
+# reflector. rustbgpd reflects the routes and forwards no traffic: it
+# originates no VPN or EVPN route and needs no VRF or VXLAN configuration.
+# For unicast alone, start from examples/route-reflector; for a VTEP fabric
+# alone, from examples/rr-evpn-fabric.
+#
+# A client negotiates the families it has configured itself: a router without
+# EVPN still comes up, and carries the others.
+
+[global]
+asn = 64512
+router_id = "192.0.2.1"
+listen_port = 179
+# The loopback that the clients peer with. Install it and advertise it in the
+# IGP first. It is the source of outgoing sessions too; router_id is not.
+listen_addresses = ["192.0.2.1"]
+cluster_id = "192.0.2.1"
+# RFC 8212 posture, stated rather than inherited. It governs eBGP sessions
+# only, so the iBGP sessions here are unaffected.
+ebgp_requires_policy = true
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+
+# Local gRPC uses the implicit owner-only socket at
+# <runtime_state_dir>/grpc.sock and the local-operator identity.
+
+[peer_groups.rr-clients]
+hold_time = 90
+families = [
+  "ipv4_unicast",
+  "ipv6_unicast",
+  "l3vpn_ipv4_unicast",
+  "l3vpn_ipv6_unicast",
+  "l2vpn_evpn",
+  # Route target constraint (RFC 4684): a client is sent only the VPN and EVPN
+  # routes whose route targets it asked for. A client that negotiates it and
+  # asks for none gets none of them; `rbgp neighbor ADDRESS` says so. Remove
+  # this line for clients that should get every VPN and EVPN route.
+  "rtc",
+]
+route_reflector_client = true
+# How long routes stay while a session is down. Before a planned restart,
+# `rbgp prepare-restart` lists what each client keeps.
+graceful_restart = true
+gr_stale_routes_time = 120
+llgr_stale_time = 300
+# All families of one client together.
+max_prefixes = 1000000
+
+[[neighbors]]
+address = "192.0.2.11"
+remote_asn = 64512
+description = "pe-01"
+peer_group = "rr-clients"
+
+[[neighbors]]
+address = "192.0.2.12"
+remote_asn = 64512
+description = "pe-02"
+peer_group = "rr-clients"
+
+# The second reflector of the pair, not a client. It carries the same families
+# and the routes of all its clients, so its limit is higher.
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 64512
+description = "rr-02"
+hold_time = 90
+families = [
+  "ipv4_unicast",
+  "ipv6_unicast",
+  "l3vpn_ipv4_unicast",
+  "l3vpn_ipv6_unicast",
+  "l2vpn_evpn",
+  "rtc",
+]
+max_prefixes = 4000000

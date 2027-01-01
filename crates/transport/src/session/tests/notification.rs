@@ -113,6 +113,10 @@ fn session_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
                 .all(|field| metadata.fields().field(field).is_some()))
         || (*metadata.level() == tracing::Level::INFO
             && metadata.fields().field("suppressed").is_some())
+        || (*metadata.level() == tracing::Level::INFO
+            && ["peer", "cause"]
+                .iter()
+                .all(|field| metadata.fields().field(field).is_some()))
         || notification_log_metadata(metadata)
         || connect_failure_log_metadata(metadata)
         || writer_failure_log_metadata(metadata)
@@ -264,6 +268,57 @@ fn notification_logs_are_structured_once_per_direction() {
             events[0].get("reason").map(String::as_str),
             Some("maintenance")
         );
+    }
+}
+
+/// The hold expiry batch orders `SessionDown` before its NOTIFICATION, so a
+/// line logged at that action knows no cause.
+#[test]
+fn session_down_log_carries_the_cause_of_the_session_event() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (teardown, expected) in [
+        (None, "closed without NOTIFICATION"),
+        (
+            Some(Event::HoldTimerExpires),
+            "sent NOTIFICATION 4/0 (Hold Timer Expired)",
+        ),
+        (
+            Some(Event::AdministrativeReset { reason: None }),
+            "sent NOTIFICATION 6/4 (Administrative Reset)",
+        ),
+    ] {
+        let (lifecycle_tx, mut lifecycle_rx) = mpsc::channel(16);
+        let (_server, mut session) = runtime.block_on(async {
+            let mut session = make_test_session(65001, 65002);
+            let (client, server) = connected_stream_pair().await;
+            session.test_install_stream(client);
+            establish_test_session(&mut session, 65002).await;
+            session.session_lifecycle_tx = Some(lifecycle_tx);
+            (server, session)
+        });
+        let events = capture_session_logs(|| {
+            runtime.block_on(async {
+                match teardown {
+                    Some(event) => session.drive_fsm(event).await,
+                    None => session.handle_tcp_read_result(Ok(0)).await,
+                }
+            });
+        });
+        let down: Vec<_> = events
+            .iter()
+            .filter(|event| event.get("message").map(String::as_str) == Some("session down"))
+            .collect();
+        assert_eq!(down.len(), 1, "{expected}: {events:?}");
+        assert_eq!(down[0].get("cause").map(String::as_str), Some(expected));
+        let Ok(SessionLifecycleNotification::StateChanged { teardown_cause, .. }) =
+            lifecycle_rx.try_recv()
+        else {
+            panic!("{expected}: no state change");
+        };
+        assert_eq!(teardown_cause.as_deref(), Some(expected));
     }
 }
 
