@@ -406,6 +406,8 @@ impl RibManager {
             .remove(&(peer, session_id));
         self.pending_peer_gr_context.remove(&(peer, session_id));
         self.pending_peer_source_context.remove(&(peer, session_id));
+        self.pending_peer_bmp_in_post_context
+            .remove(&(peer, session_id));
         self.pending_peer_policy_context.remove(&(peer, session_id));
         self.drop_evpn_feed_receipts(peer, Some(session_id));
     }
@@ -459,6 +461,7 @@ impl RibManager {
         // The active session went down. Prune it; if another live session
         // remains the registration fails over to it.
         self.carry_helper_stale_exempt(peer, session_id);
+        self.bmp_in_post_peers.remove(&peer);
         if let Some(selection) = self.selection_deferral.as_mut() {
             selection.session_down(peer, session_id, &self.metrics);
         }
@@ -1341,6 +1344,8 @@ impl RibManager {
         self.pending_peer_export_counters.remove_peer(peer);
         self.pending_peer_gr_context.remove_peer(peer);
         self.pending_peer_source_context.remove_peer(peer);
+        self.pending_peer_bmp_in_post_context.remove_peer(peer);
+        self.bmp_in_post_peers.remove(&peer);
         self.pending_peer_policy_context.remove_peer(peer);
         // Deletion also removes the peer from the startup selection-deferral
         // roster: no future session can satisfy its waiters, and leaving them
@@ -2780,6 +2785,7 @@ impl RibManager {
             self.drop_staged_session_context(peer, session_id);
             return;
         }
+        self.bmp_in_post_peers.remove(&peer);
         self.bind_peer_series(peer);
         let supersedes = supersedes
             .map(std::num::NonZeroU64::get)
@@ -3080,6 +3086,9 @@ impl RibManager {
             registration_policy_fallback: false,
             registration_overflows: 0,
             source_context,
+            bmp_in_post_context: self
+                .pending_peer_bmp_in_post_context
+                .remove(&(peer, session_id)),
             peer_scope,
             peer_group: self
                 .pending_peer_policy_context
@@ -3336,6 +3345,7 @@ impl RibManager {
         let suspended_orf = record.suspended_orf.take();
         let session_id = record.session_id;
         let peer_asn = record.peer_asn;
+        let bmp_in_post = record.bmp_in_post_context.clone();
         let peer_router_id = record.peer_router_id;
         let peer_group = record.peer_group.clone();
         let sendable_families = record.sendable_families.clone();
@@ -3718,6 +3728,15 @@ impl RibManager {
             );
         }
         self.publish_fib_restart();
+
+        // Routes that this registration removed are not in the table that BMP
+        // asks for next, so only later changes are reported.
+        if let Some(context) = bmp_in_post {
+            // A superseded peer can still reap this label between staging
+            // and PeerUp. Seed once this session owns the live registration.
+            self.metrics.seed_bmp_rib_source_drops(&peer.label());
+            self.bmp_in_post_peers.insert(peer, context);
+        }
 
         // LAN-475: the initial table dump is a full O(table) staged pass on
         // the single-threaded RIB actor. A mass reconnect (e.g. tens of

@@ -35,19 +35,23 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
   RPKI Invalid, Valid, and NotFound path counts per negotiated
   IPv4/IPv6-unicast family, including Add-Path identities; they are omitted
   until a VRP table is authoritative.
+- RFC 7854 post-policy Adj-RIB-In route monitoring (L=1/O=0) for
+  IPv4/IPv6 unicast and VPNv4/VPNv6, with per-neighbor table dump on
+  connect and Peer Up
 - RFC 8671 post-policy Adj-RIB-Out route monitoring (O=1/L=1)
 - RFC 9069 Loc-RIB route monitoring + Loc-RIB Stats Report (peer type 3),
   with a resumable cursor-based Loc-RIB dump
 - BMPv4 per-collector TLV framing (draft-ietf-grow-bmp-tlv-21). Path Marking
   is temporarily unavailable until its draft receives a non-colliding type.
-- Per-collector monitoring-scope selection (Adj-RIB-In / Adj-RIB-Out / Loc-RIB)
+- Per-collector monitoring-scope selection (pre/post-policy Adj-RIB-In /
+  Adj-RIB-Out / Loc-RIB)
 - Coordinated Termination on daemon shutdown
 
 ## Architecture
 
 `BmpManager` receives every `BmpEvent` variant through an `mpsc` channel:
 `PeerUp`, `PeerDown`, `RouteMonitoring`, `StatsReport`,
-`LocRibRouteMonitoring`, `LocRibStats`, `OutboundReplayBegin`,
+`LocRibRouteMonitoring`, `LocRibStats`, `RibInPostRouteMonitoring`, `OutboundReplayBegin`,
 `OutboundReplayReset`, and `OutboundReplayComplete`.
 
 `BmpManager` encodes events and distributes to per-collector `BmpClient`

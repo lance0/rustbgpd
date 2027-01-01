@@ -1326,10 +1326,10 @@ fn an_end_of_rib_page_ends_once_no_stale_route_is_owed() {
     let stale = Prefix::V4(prefix(0));
     let long_lived = Prefix::V4(prefix(1));
     let rib = manager.ribs.get_mut(&source).unwrap();
-    rib.mark_prefix_stale(&stale, true, None, &mut || {});
-    rib.mark_prefix_stale(&long_lived, true, None, &mut || {});
+    rib.mark_prefix_stale(&stale, true, None, &mut |_| {}, &mut || {});
+    rib.mark_prefix_stale(&long_lived, true, None, &mut |_| {}, &mut || {});
     let mut intern = crate::attr_intern::AttrInternTable::new();
-    assert!(rib.promote_prefix_to_llgr_stale(&long_lived, &mut intern, &mut || {}));
+    assert!(rib.promote_prefix_to_llgr_stale(&long_lived, &mut intern, &mut |_| {}, &mut || {}));
     manager.retention_page_rows = 1;
     let sweep = EndOfRibSweep {
         family: FAMILY,

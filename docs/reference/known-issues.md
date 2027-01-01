@@ -1561,16 +1561,18 @@ resolved.
   anything after a possibly partial frame, even with `send_hold_time = 0`.
   See [RFC 9687 implementation notes](rfc-notes.md#rfc-9687--send-hold-timer).
 
-- **BMP Adj-RIB-In/Adj-RIB-Out streams have no automatic table dump on
-  collector (re)connect.** A collector that connects mid-life receives
+- **BMP Adj-RIB-Out and pre-policy Adj-RIB-In streams have no automatic table
+  dump on collector (re)connect.** A collector that connects mid-life receives
   the cached Peer Up replay but no synthesized Route Monitoring dump of
   those views: the RFC 8671 post-policy Adj-RIB-Out stream
   (`monitor = ["rib_out_post"]`) starts at the next outbound UPDATE,
   exactly as the pre-policy Adj-RIB-In stream has always started at the
-  next inbound UPDATE. The RFC 9069 Loc-RIB view
-  (`monitor = ["loc_rib"]`) does NOT share this gap — it performs a
-  dump of IPv4 and IPv6 unicast, VPNv4 and VPNv6 on each connection, with
-  End-of-RIB per family. A best route too large to encode becomes a
+  next inbound UPDATE. The post-policy Adj-RIB-In view
+  (`monitor = ["rib_in_post"]`) performs a per-neighbor dump of accepted
+  IPv4/IPv6 unicast and VPNv4/VPNv6 routes on collector connect and Peer Up,
+  with End-of-RIB per neighbor and family. The RFC 9069 Loc-RIB view
+  (`monitor = ["loc_rib"]`) performs a dump of IPv4 and IPv6 unicast, VPNv4
+  and VPNv6 on each connection, with End-of-RIB per family. A best route too large to encode becomes a
   withdrawal, even during the dump. Watch
   `bmp_loc_rib_source_drops_total{reason="encode_error"}`. A backward
   clock step can also omit a route, as described below.

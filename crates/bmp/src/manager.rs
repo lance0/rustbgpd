@@ -20,7 +20,7 @@ use tracing::{debug, info, warn};
 use crate::codec;
 use crate::types::{
     BmpCollectorBootstrap, BmpControlEvent, BmpDumpRequest, BmpEvent, BmpLocRibConfig,
-    BmpMonitorFilter, BmpRpkiValidationCounts, BmpVersion,
+    BmpMonitorFilter, BmpPostDumpCursor, BmpPostDumpRequest, BmpRpkiValidationCounts, BmpVersion,
 };
 
 /// Append one row per `(AFI, SAFI)` for each of `stat_types`, in family
@@ -70,6 +70,10 @@ fn append_rpki_validation_counters(
 /// RIB-manager request channel.
 const LOC_RIB_DUMP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Short wait before retrying a post-policy dump whose expected session
+/// the RIB has not registered yet.
+const POST_DUMP_SESSION_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// Maximum time the RIB manager may hold one admitted chunk request
 /// before replying. This is deliberately separate from admission:
 /// saturation and a wedged request handler are different failures.
@@ -80,6 +84,7 @@ const LOC_RIB_DUMP_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// a collector that stalls longer than this aborts the dump (the next
 /// reconnect triggers a fresh one).
 const LOC_RIB_DUMP_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const TABLE_ROOM_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Maximum live Loc-RIB rows held behind bootstrap or an in-flight dump.
 /// Exceeding the cap fails that collector generation closed rather than
@@ -109,6 +114,46 @@ struct DumpDone {
     collector_id: usize,
     generation: u64,
     outcome: DumpOutcome,
+}
+
+/// Post-policy messages that wait for table rows, each with its neighbor.
+type HeldPost = std::collections::VecDeque<(u64, Bytes)>;
+
+/// What a table or flush task shares with the manager. The task holds the
+/// lock while it queues a row, so none can follow the Peer Down.
+#[derive(Default)]
+struct PostRows {
+    /// Live messages behind the rows that the RIB has read already.
+    live: HeldPost,
+    /// Neighbors whose Peer Down, or next Peer Up, came after the task
+    /// started. It sends no more table rows of their old sessions.
+    ended: std::collections::HashSet<u64>,
+}
+
+type SharedPostRows = Arc<std::sync::Mutex<PostRows>>;
+
+fn shared_rows(live: HeldPost) -> SharedPostRows {
+    Arc::new(std::sync::Mutex::new(PostRows {
+        live,
+        ..PostRows::default()
+    }))
+}
+
+fn lock_rows(rows: &SharedPostRows) -> std::sync::MutexGuard<'_, PostRows> {
+    rows.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// In-flight post-policy Adj-RIB-In table dump and held-back live
+/// messages for one collector. The initial neighbors are frozen at
+/// dump start; Peer Ups arriving mid-dump queue behind them.
+struct ActivePostDump {
+    /// Sorted frozen roster, shared with the forwarder. Empty for a flush.
+    neighbors: Arc<[u64]>,
+    generation: u64,
+    task: tokio::task::JoinHandle<()>,
+    pending: Vec<u64>,
+    rows: SharedPostRows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +218,9 @@ enum CollectorPhase {
         /// before the client confirms it reached TCP. They must follow the
         /// initial dump's terminal End-of-RIB, never precede it.
         loc_rib_buffer: Vec<Bytes>,
+        /// Post-policy Adj-RIB-In deltas accepted after the finite bootstrap
+        /// snapshot but before bootstrap completion. Flushed after the table.
+        rib_in_post_buffer: HeldPost,
         /// When this generation began holding live deltas back. Carried
         /// on every dump chunk request so the RIB walk excludes routes
         /// installed after it — those must arrive only via the post-EoR
@@ -229,6 +277,7 @@ struct Collector {
 
 struct CachedPeerUp {
     peer_info: crate::BmpPeerInfo,
+    connection_id: u64,
     encoded: [Bytes; 2],
     epoch: Arc<crate::types::BmpPeerEpoch>,
 }
@@ -250,6 +299,7 @@ pub struct BmpManager {
     /// Coalesce lost Peer Downs without queuing another task per abort.
     abandoned: Arc<tokio::sync::Notify>,
     loc_rib_loss: Arc<tokio::sync::Notify>,
+    rib_in_post_loss: Arc<tokio::sync::Notify>,
     /// One metadata-only explicit replay per neighbor; generation enrollment is fixed.
     outbound_replays: std::collections::HashMap<u64, OutboundReplayEnrollment>,
     /// RFC 9069 Loc-RIB instance-peer identity. `None` = no collector
@@ -272,6 +322,12 @@ pub struct BmpManager {
     /// on `dump_done_rx` in the manager loop.
     dump_done_tx: mpsc::Sender<DumpDone>,
     dump_done_rx: mpsc::Receiver<DumpDone>,
+    /// Post-policy Adj-RIB-In dump channel toward the RIB manager and
+    /// in-flight per-collector dump state.
+    post_dump_tx: Option<mpsc::Sender<BmpPostDumpRequest>>,
+    active_post_dumps: std::collections::HashMap<usize, ActivePostDump>,
+    post_dump_done_tx: mpsc::Sender<DumpDone>,
+    post_dump_done_rx: mpsc::Receiver<DumpDone>,
     metrics: BgpMetrics,
 }
 
@@ -353,6 +409,7 @@ impl BmpManager {
         // At most one in-flight dump (and thus one pending completion)
         // per collector.
         let (dump_done_tx, dump_done_rx) = mpsc::channel(collectors.len().max(1));
+        let (post_dump_done_tx, post_dump_done_rx) = mpsc::channel(collectors.len().max(1));
         Self {
             event_rx,
             control_rx,
@@ -360,6 +417,7 @@ impl BmpManager {
             peer_up_cache: std::collections::HashMap::new(),
             abandoned: Arc::default(),
             loc_rib_loss: Arc::default(),
+            rib_in_post_loss: Arc::default(),
             outbound_replays: std::collections::HashMap::new(),
             loc_rib: None,
             dump_tx: None,
@@ -367,6 +425,10 @@ impl BmpManager {
             active_dumps: std::collections::HashMap::new(),
             dump_done_tx,
             dump_done_rx,
+            post_dump_tx: None,
+            active_post_dumps: std::collections::HashMap::new(),
+            post_dump_done_tx,
+            post_dump_done_rx,
             metrics,
         }
     }
@@ -390,6 +452,42 @@ impl BmpManager {
     #[must_use]
     pub fn loc_rib_loss_signal(&self) -> Arc<tokio::sync::Notify> {
         self.loc_rib_loss.clone()
+    }
+
+    /// Enable post-policy Adj-RIB-In table dumps for collector connect and
+    /// Peer Up via the RIB manager query channel.
+    #[must_use]
+    pub fn with_rib_in_post(mut self, dump_tx: mpsc::Sender<BmpPostDumpRequest>) -> Self {
+        self.post_dump_tx = Some(dump_tx);
+        self
+    }
+
+    /// Notify this manager of a lost post-policy Adj-RIB-In change even
+    /// when its event channel has no space.
+    #[must_use]
+    pub fn rib_in_post_loss_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.rib_in_post_loss.clone()
+    }
+
+    async fn reset_rib_in_post_collectors(&mut self) {
+        for id in 0..self.collectors.len() {
+            let collector = &self.collectors[id];
+            if collector.filter.rib_in_post
+                && let Some(generation) = collector.phase.generation()
+            {
+                self.disconnect_current(id, generation);
+            }
+        }
+        // Do not replay an old announcement after a reconnect table which
+        // omits its lost withdrawal. Process only the queued FIFO prefix.
+        for _ in 0..self.event_rx.len() {
+            let Ok(event) = self.event_rx.try_recv() else {
+                break;
+            };
+            if !matches!(event, BmpEvent::RibInPostRouteMonitoring { .. }) {
+                self.handle_event(&event).await;
+            }
+        }
     }
 
     async fn reset_loc_rib_collectors(&mut self) {
@@ -425,6 +523,7 @@ impl BmpManager {
             tokio::select! {
                 () = self.abandoned.notified() => self.evict_abandoned().await,
                 () = self.loc_rib_loss.notified() => self.reset_loc_rib_collectors().await,
+                () = self.rib_in_post_loss.notified() => self.reset_rib_in_post_collectors().await,
                 maybe_event = self.event_rx.recv(), if events_open => {
                     if let Some(event) = maybe_event {
                         self.handle_event(&event).await;
@@ -449,6 +548,12 @@ impl BmpManager {
                         self.handle_dump_done(&done);
                     }
                 }
+                maybe_post_done = self.post_dump_done_rx.recv() => {
+                    // Never `None`: the manager holds a `post_dump_done_tx`.
+                    if let Some(done) = maybe_post_done {
+                        self.handle_post_dump_done(&done);
+                    }
+                }
             }
         }
         self.fence_and_abort_dumps().await;
@@ -463,6 +568,7 @@ impl BmpManager {
             BmpEvent::OutboundReplayBegin { .. }
             | BmpEvent::OutboundReplayReset { .. }
             | BmpEvent::OutboundReplayComplete { .. }
+            | BmpEvent::RibInPostRouteMonitoring { .. }
             | BmpEvent::LocRibRouteMonitoring { .. }
             | BmpEvent::LocRibStats { .. } => {
                 unreachable!("special events are handled separately")
@@ -691,6 +797,9 @@ impl BmpManager {
                 }
                 CollectorPhase::Disconnected => unreachable!("validated connected phase"),
             };
+            if let Some(dump) = self.active_post_dumps.remove(&idx) {
+                tasks.push(dump.task);
+            }
             self.metrics.record_bmp_collector_drop(
                 &self.collectors[idx].addr.to_string(),
                 "loc_rib_dump",
@@ -722,6 +831,7 @@ impl BmpManager {
             .filter_map(|(idx, collector)| {
                 if collector.filter.rib_out_post
                     && !collector.filter.rib_in_pre
+                    && !collector.filter.rib_in_post
                     && let CollectorPhase::Active { generation, .. } = collector.phase
                 {
                     Some((idx, generation))
@@ -737,6 +847,133 @@ impl BmpManager {
                 .insert(peer, (Arc::clone(replay), collectors));
         }
         replay.acknowledge(accepted);
+    }
+
+    /// Encode and fan out one RFC 7854 post-policy Adj-RIB-In Route
+    /// Monitoring event. The session must have a live Peer Up in the cache;
+    /// a route for an unknown, down or replaced session is dropped.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "encoding, fan-out, buffering, and fail-closed fencing form one actor transaction"
+    )]
+    async fn handle_rib_in_post_event(&mut self, event: &BmpEvent) {
+        let BmpEvent::RibInPostRouteMonitoring {
+            neighbor,
+            connection_id,
+            update_pdu,
+            timestamp,
+        } = event
+        else {
+            return;
+        };
+        if !self.has_live_peer(*neighbor) {
+            return;
+        }
+        // The RIB can report changes of an ended session after the Peer Up of
+        // its successor, whose table starts later and has every route.
+        let Some(up) = self
+            .peer_up_cache
+            .get(neighbor)
+            .filter(|up| up.connection_id == *connection_id)
+        else {
+            return;
+        };
+        let mut peer_info = up.peer_info.clone();
+        peer_info.is_post_policy = true;
+        peer_info.is_rib_out = false;
+        peer_info.timestamp = *timestamp;
+        let encode = |version: BmpVersion| {
+            codec::encode_route_monitoring(&peer_info, update_pdu, None, version)
+        };
+        let mut memo: [Option<Bytes>; 2] = [None, None];
+        let mut overflowed = Vec::new();
+        let mut failed = Vec::new();
+        let mut tasks = Vec::new();
+        for idx in 0..self.collectors.len() {
+            if !self.collectors[idx].filter.rib_in_post {
+                continue;
+            }
+            let version = self.collectors[idx].version;
+            let current_generation = self.collectors[idx].phase.generation();
+            if self
+                .active_post_dumps
+                .get(&idx)
+                .is_some_and(|dump| Some(dump.generation) != current_generation)
+                && let Some(stale) = self.active_post_dumps.remove(&idx)
+            {
+                tasks.push(stale.task);
+            }
+            let msg = memo[version.idx()]
+                .get_or_insert_with(|| encode(version))
+                .clone();
+            let collector = &mut self.collectors[idx];
+            let addr = collector.addr;
+            let addr_label = collector.addr_label.as_str();
+            match &mut collector.phase {
+                CollectorPhase::Disconnected => {}
+                CollectorPhase::BootstrapPending {
+                    rib_in_post_buffer, ..
+                } => {
+                    if buffer_post_message(rib_in_post_buffer, *neighbor, msg) {
+                        overflowed.push(idx);
+                    }
+                }
+                CollectorPhase::Active {
+                    generation, sender, ..
+                } => {
+                    if self
+                        .active_post_dumps
+                        .get(&idx)
+                        .is_some_and(|dump| *generation == dump.generation)
+                    {
+                        if let Some(dump) = self.active_post_dumps.get(&idx)
+                            && buffer_post_message(&mut lock_rows(&dump.rows).live, *neighbor, msg)
+                        {
+                            overflowed.push(idx);
+                        }
+                    } else if let Err(e) = sender.try_send(msg) {
+                        let reason = trysend_reason(&e);
+                        self.metrics
+                            .record_bmp_collector_drop(addr_label, "fan_out", reason, 1);
+                        failed.push((idx, *generation));
+                        warn!(collector = %addr, error = %e, "BMP collector channel full or closed, resetting generation");
+                    }
+                }
+            }
+        }
+        // Fence every affected generation before awaiting any forwarder.
+        for idx in overflowed {
+            let collector = &self.collectors[idx];
+            let (generation, discarded) = match &collector.phase {
+                CollectorPhase::Disconnected => continue,
+                CollectorPhase::BootstrapPending {
+                    generation,
+                    rib_in_post_buffer,
+                    ..
+                } => (*generation, rib_in_post_buffer.len()),
+                CollectorPhase::Active { generation, .. } => (
+                    *generation,
+                    self.active_post_dumps
+                        .get(&idx)
+                        .map_or(0, |dump| lock_rows(&dump.rows).live.len()),
+                ),
+            };
+            self.metrics.record_bmp_collector_drop(
+                &collector.addr_label,
+                "rib_in_post_dump",
+                "live_buffer_full",
+                u64::try_from(discarded).unwrap_or(u64::MAX),
+            );
+            warn!(collector = %collector.addr, discarded, "live post-policy buffer exceeded its bound; closing incomplete BMP generation");
+            failed.push((idx, generation));
+        }
+        tasks.extend(self.fence_collector_generations_now(failed));
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
     }
 
     fn retain_active_collectors(&self, collectors: &mut Vec<(usize, u64)>) {
@@ -875,6 +1112,7 @@ impl BmpManager {
                 },
                 reason: crate::PeerDownReason::LocalNoNotification(0),
             };
+            self.end_post_rows(peer);
             self.fan_out(|version| Self::encode_event(&down, version))
                 .await;
         }
@@ -887,11 +1125,17 @@ impl BmpManager {
             | BmpEvent::OutboundReplayComplete { .. } => {
                 self.handle_outbound_replay_event(event).await;
             }
+            BmpEvent::RibInPostRouteMonitoring { .. } => {
+                self.handle_rib_in_post_event(event).await;
+            }
             BmpEvent::LocRibRouteMonitoring { .. } | BmpEvent::LocRibStats { .. } => {
                 self.handle_loc_rib_event(event).await;
             }
             BmpEvent::PeerUp {
-                peer_info, epoch, ..
+                peer_info,
+                epoch,
+                connection_id,
+                ..
             } => {
                 // A successor can beat the abandonment wake. Do not overwrite
                 // the only record that collectors still need a Peer Down.
@@ -918,15 +1162,18 @@ impl BmpManager {
                     Self::encode_event(event, BmpVersion::V3),
                     Self::encode_event(event, BmpVersion::V4),
                 ];
+                self.end_post_rows(peer_info.neighbor);
                 self.fan_out(|version| encoded[version.idx()].clone()).await;
                 self.peer_up_cache.insert(
                     peer_info.neighbor,
                     CachedPeerUp {
                         peer_info: peer_info.clone(),
+                        connection_id: *connection_id,
                         encoded,
                         epoch: Arc::clone(epoch),
                     },
                 );
+                self.start_post_table_for_peer(peer_info.neighbor);
             }
             BmpEvent::PeerDown { peer_info, .. } => {
                 if let Some((replay, _)) = self.outbound_replays.remove(&peer_info.neighbor) {
@@ -934,6 +1181,7 @@ impl BmpManager {
                 }
 
                 self.peer_up_cache.remove(&peer_info.neighbor);
+                self.end_post_rows(peer_info.neighbor);
                 self.fan_out(|version| Self::encode_event(event, version))
                     .await;
             }
@@ -1073,6 +1321,8 @@ impl BmpManager {
             .drain()
             .map(|(_, dump)| dump.task)
             .collect();
+        let mut tasks = tasks;
+        tasks.extend(self.active_post_dumps.drain().map(|(_, dump)| dump.task));
         for task in &tasks {
             task.abort();
         }
@@ -1082,6 +1332,7 @@ impl BmpManager {
     }
 
     fn cancel_dump(&mut self, collector_id: usize) {
+        self.cancel_post_dump(collector_id);
         if let Some(dump) = self.active_dumps.remove(&collector_id) {
             dump.task.abort();
             debug!(
@@ -1144,6 +1395,7 @@ impl BmpManager {
             sender,
             loc_rib_peer_up,
             loc_rib_buffer: Vec::new(),
+            rib_in_post_buffer: HeldPost::new(),
             started_at: std::time::SystemTime::now(),
         };
         self.loc_rib_suppressed.remove(&collector_id);
@@ -1176,12 +1428,13 @@ impl BmpManager {
             return;
         };
         let old_phase = std::mem::replace(&mut collector.phase, CollectorPhase::Disconnected);
-        let (loc_rib_buffer, started_at) = match old_phase {
+        let (loc_rib_buffer, rib_in_post_buffer, started_at) = match old_phase {
             CollectorPhase::BootstrapPending {
                 generation: current,
                 sender,
                 loc_rib_peer_up,
                 loc_rib_buffer,
+                rib_in_post_buffer,
                 started_at,
             } if current == generation => {
                 collector.phase = CollectorPhase::Active {
@@ -1189,7 +1442,7 @@ impl BmpManager {
                     sender,
                     loc_rib_peer_up,
                 };
-                (loc_rib_buffer, started_at)
+                (loc_rib_buffer, rib_in_post_buffer, started_at)
             }
             other => {
                 collector.phase = other;
@@ -1202,6 +1455,7 @@ impl BmpManager {
             generation, "BMP collector bootstrap completed"
         );
         self.start_loc_rib_dump(collector_id, generation, loc_rib_buffer, started_at);
+        self.start_post_dump_for_connect(collector_id, generation, rib_in_post_buffer);
     }
 
     fn handle_collector_disconnected(
@@ -1233,6 +1487,263 @@ impl BmpManager {
             collector.generation.fetch_add(1, Ordering::SeqCst);
             collector.phase = CollectorPhase::Disconnected;
         }
+    }
+
+    fn cancel_post_dump(&mut self, collector_id: usize) {
+        if let Some(dump) = self.active_post_dumps.remove(&collector_id) {
+            dump.task.abort();
+            debug!(
+                collector_id,
+                "cancelled stale post-policy dump from superseded collector connection"
+            );
+        }
+    }
+
+    fn start_post_dump_task(
+        &mut self,
+        collector_id: usize,
+        generation: u64,
+        neighbors: Arc<[u64]>,
+        buffered: HeldPost,
+        pending: Vec<u64>,
+    ) {
+        let Some(dump_tx) = self.post_dump_tx.clone() else {
+            return;
+        };
+        let Some(collector) = self.collectors.get(collector_id) else {
+            return;
+        };
+        if !collector.filter.rib_in_post || collector.phase.generation() != Some(generation) {
+            return;
+        }
+        let Some(collector_tx) = collector.phase.sender().cloned() else {
+            return;
+        };
+        let version = collector.version;
+        let addr_label = collector.addr_label.clone();
+        let generation_arc = Arc::clone(&collector.generation);
+        let mut peer_infos = std::collections::HashMap::new();
+        for &neighbor in neighbors.iter() {
+            if let Some(up) = self.peer_up_cache.get(&neighbor) {
+                peer_infos.insert(neighbor, up.peer_info.clone());
+            }
+        }
+        let connections: Vec<u64> = neighbors
+            .iter()
+            .map(|neighbor| {
+                self.peer_up_cache
+                    .get(neighbor)
+                    .map_or(0, |up| up.connection_id)
+            })
+            .collect();
+        let rows = shared_rows(buffered);
+        let forwarder = PostDumpForwarder {
+            dump_tx,
+            collector_tx,
+            neighbors: Arc::clone(&neighbors),
+            rows: Arc::clone(&rows),
+            connections: Arc::from(connections),
+            peer_infos,
+            version,
+            addr_label,
+            generation: generation_arc,
+            dump_generation: generation,
+        };
+        let task = tokio::spawn(forward_post_dump(
+            forwarder,
+            self.post_dump_done_tx.clone(),
+            collector_id,
+        ));
+        self.active_post_dumps.insert(
+            collector_id,
+            ActivePostDump {
+                neighbors,
+                generation,
+                task,
+                pending,
+                rows,
+            },
+        );
+    }
+
+    fn spawn_post_flush(&mut self, collector_id: usize, generation: u64, buffered: HeldPost) {
+        let Some(collector) = self.collectors.get(collector_id) else {
+            return;
+        };
+        if collector.phase.generation() != Some(generation) {
+            return;
+        }
+        let Some(tx) = collector.phase.sender().cloned() else {
+            return;
+        };
+        let flush = FlushForwarder {
+            collector_tx: tx,
+            addr_label: collector.addr_label.clone(),
+            generation: Arc::clone(&collector.generation),
+            dump_generation: generation,
+        };
+        let rows = shared_rows(buffered);
+        let task = tokio::spawn(flush_held_post(
+            flush,
+            Arc::clone(&rows),
+            self.post_dump_done_tx.clone(),
+            collector_id,
+        ));
+        self.active_post_dumps.insert(
+            collector_id,
+            ActivePostDump {
+                neighbors: Arc::default(),
+                generation,
+                task,
+                pending: Vec::new(),
+                rows,
+            },
+        );
+    }
+
+    fn start_post_dump_for_connect(
+        &mut self,
+        collector_id: usize,
+        generation: u64,
+        buffered: HeldPost,
+    ) {
+        let Some(collector) = self.collectors.get(collector_id) else {
+            return;
+        };
+        if !collector.filter.rib_in_post || self.post_dump_tx.is_none() {
+            return;
+        }
+        let mut neighbors: Vec<u64> = self.peer_up_cache.keys().copied().collect();
+        neighbors.sort_unstable();
+        if neighbors.is_empty() {
+            if !buffered.is_empty() {
+                self.spawn_post_flush(collector_id, generation, buffered);
+            }
+            return;
+        }
+        self.start_post_dump_task(
+            collector_id,
+            generation,
+            Arc::from(neighbors),
+            buffered,
+            Vec::new(),
+        );
+    }
+
+    fn start_post_table_for_peer(&mut self, neighbor: u64) {
+        if self.post_dump_tx.is_none() || !self.has_live_peer(neighbor) {
+            return;
+        }
+        for idx in 0..self.collectors.len() {
+            if !self.collectors[idx].filter.rib_in_post {
+                continue;
+            }
+            let generation = match &self.collectors[idx].phase {
+                CollectorPhase::Active { generation, .. } => Some(*generation),
+                _ => None,
+            };
+            let Some(generation) = generation else {
+                continue;
+            };
+            if self
+                .active_post_dumps
+                .get(&idx)
+                .is_some_and(|dump| dump.generation == generation)
+            {
+                if let Some(active) = self.active_post_dumps.get_mut(&idx)
+                    && !active.pending.contains(&neighbor)
+                {
+                    active.pending.push(neighbor);
+                }
+                continue;
+            }
+            if let Some(stale) = self.active_post_dumps.remove(&idx) {
+                stale.task.abort();
+            }
+            self.start_post_dump_task(
+                idx,
+                generation,
+                Arc::from([neighbor]),
+                HeldPost::new(),
+                Vec::new(),
+            );
+        }
+    }
+
+    /// Before a Peer Down or Peer Up: nothing held, queued or still coming
+    /// from a table for the neighbor's old session may follow it. The tables
+    /// of the other neighbors go on.
+    fn end_post_rows(&mut self, neighbor: u64) {
+        for collector in &mut self.collectors {
+            if let CollectorPhase::BootstrapPending {
+                rib_in_post_buffer, ..
+            } = &mut collector.phase
+            {
+                rib_in_post_buffer.retain(|&(held, _)| held != neighbor);
+            }
+        }
+        for dump in self.active_post_dumps.values_mut() {
+            dump.pending.retain(|&queued| queued != neighbor);
+            let mut rows = lock_rows(&dump.rows);
+            rows.live.retain(|&(held, _)| held != neighbor);
+            if dump.neighbors.binary_search(&neighbor).is_ok() {
+                rows.ended.insert(neighbor);
+            }
+        }
+    }
+
+    fn handle_post_dump_done(&mut self, done: &DumpDone) {
+        let Some(dump) = self.active_post_dumps.get(&done.collector_id) else {
+            return;
+        };
+        if dump.generation != done.generation {
+            return;
+        }
+        let Some(mut dump) = self.active_post_dumps.remove(&done.collector_id) else {
+            return;
+        };
+        let Some(collector) = self.collectors.get(done.collector_id) else {
+            return;
+        };
+        if collector.phase.generation() != Some(done.generation) {
+            return;
+        }
+        let buffered = std::mem::take(&mut lock_rows(&dump.rows).live);
+        if let DumpOutcome::Failed(failure) = done.outcome {
+            let buffered_dropped = u64::try_from(buffered.len()).unwrap_or(u64::MAX);
+            self.metrics.record_bmp_collector_drop(
+                &collector.addr_label,
+                "rib_in_post_dump",
+                failure.reason(),
+                failure.dropped().saturating_add(buffered_dropped),
+            );
+            warn!(
+                collector = %collector.addr,
+                generation = done.generation,
+                reason = failure.reason(),
+                buffered_dropped = buffered.len(),
+                "post-policy dump or flush failed; closing collector generation"
+            );
+            self.disconnect_current(done.collector_id, done.generation);
+            return;
+        }
+        while let Some(peer) = dump.pending.first().copied() {
+            dump.pending.remove(0);
+            if self.has_live_peer(peer) && self.post_dump_tx.is_some() {
+                self.start_post_dump_task(
+                    done.collector_id,
+                    done.generation,
+                    Arc::from([peer]),
+                    buffered,
+                    dump.pending,
+                );
+                return;
+            }
+        }
+        if buffered.is_empty() {
+            return;
+        }
+        self.spawn_post_flush(done.collector_id, done.generation, buffered);
     }
 
     /// Apply a generation-current dump outcome. Only a complete terminal
@@ -1468,6 +1979,9 @@ impl BmpManager {
             {
                 tasks.push(dump.task);
             }
+            if let Some(dump) = self.active_post_dumps.remove(&collector_id) {
+                tasks.push(dump.task);
+            }
         }
         tasks
     }
@@ -1594,17 +2108,13 @@ async fn stream_loc_rib_dump(f: DumpForwarder) -> Option<DumpOutcome> {
                 path_status,
                 f.version,
             );
-            match tokio::time::timeout(LOC_RIB_DUMP_SEND_TIMEOUT, f.collector_tx.send(msg)).await {
-                Ok(Ok(())) => sent += 1,
-                Ok(Err(_)) => {
-                    return (!f.superseded())
-                        .then_some(DumpOutcome::Failed(DumpFailure::ChannelClosed));
-                }
-                Err(_) => {
-                    return (!f.superseded())
-                        .then_some(DumpOutcome::Failed(DumpFailure::ChannelTimeout));
+            match table_permit(&f.collector_tx).await {
+                Ok(permit) => permit.send(msg),
+                Err(failure) => {
+                    return (!f.superseded()).then_some(DumpOutcome::Failed(failure));
                 }
             }
+            sent += 1;
         }
         if let Some(next) = chunk.next {
             cursor = Some(next);
@@ -1613,6 +2123,249 @@ async fn stream_loc_rib_dump(f: DumpForwarder) -> Option<DumpOutcome> {
             return Some(DumpOutcome::Complete);
         }
     }
+}
+
+/// Everything one post-policy Adj-RIB-In dump forwarder task needs.
+struct PostDumpForwarder {
+    dump_tx: mpsc::Sender<BmpPostDumpRequest>,
+    collector_tx: mpsc::Sender<Bytes>,
+    neighbors: Arc<[u64]>,
+    rows: SharedPostRows,
+    connections: Arc<[u64]>,
+    peer_infos: std::collections::HashMap<u64, crate::BmpPeerInfo>,
+    version: BmpVersion,
+    addr_label: String,
+    generation: Arc<AtomicU64>,
+    dump_generation: u64,
+}
+
+impl PostDumpForwarder {
+    fn superseded(&self) -> bool {
+        self.generation.load(Ordering::SeqCst) != self.dump_generation
+    }
+
+    /// `cursor`, or the start of the next neighbor that has not ended.
+    fn skip_ended(&self, cursor: BmpPostDumpCursor) -> Option<BmpPostDumpCursor> {
+        let rows = lock_rows(&self.rows);
+        if !rows.ended.contains(&cursor.neighbor) {
+            return Some(cursor);
+        }
+        let mut rest = self.neighbors.iter().copied();
+        rest.find(|&neighbor| neighbor == cursor.neighbor);
+        rest.find(|neighbor| !rows.ended.contains(neighbor))
+            .map(|neighbor| BmpPostDumpCursor {
+                neighbor,
+                family: 0,
+                after: None,
+                emit_eor: false,
+                vpn_page: None,
+            })
+    }
+}
+
+/// Wait for room for one row of a table, or of the changes held behind it.
+/// These rows use at most half of the channel. The manager sends live messages
+/// without waiting, and a full channel closes the connection.
+async fn table_permit(
+    collector_tx: &mpsc::Sender<Bytes>,
+) -> Result<mpsc::Permit<'_, Bytes>, DumpFailure> {
+    tokio::time::timeout(LOC_RIB_DUMP_SEND_TIMEOUT, async {
+        // A waiting `reserve_many` would take the free places from `try_send`.
+        while !collector_tx.is_closed()
+            && collector_tx.capacity() <= collector_tx.max_capacity() / 2
+        {
+            tokio::time::sleep(TABLE_ROOM_RETRY).await;
+        }
+        collector_tx.reserve().await
+    })
+    .await
+    .map_err(|_| DumpFailure::ChannelTimeout)?
+    .map_err(|_| DumpFailure::ChannelClosed)
+}
+
+/// Queue one table row, unless its neighbor has ended by the time the channel
+/// has room.
+async fn send_post_row(
+    f: &PostDumpForwarder,
+    info: &crate::BmpPeerInfo,
+    message: &crate::BmpPostDumpMessage,
+) -> Result<(), DumpFailure> {
+    let permit = table_permit(&f.collector_tx).await?;
+    let mut peer_info = info.clone();
+    peer_info.is_post_policy = true;
+    peer_info.is_rib_out = false;
+    peer_info.timestamp = message.timestamp;
+    let row = codec::encode_route_monitoring(&peer_info, &message.update_pdu, None, f.version);
+    let rows = lock_rows(&f.rows);
+    if !rows.ended.contains(&message.neighbor) {
+        permit.send(row);
+    }
+    Ok(())
+}
+
+/// Queue the live messages held so far. Later ones wait for the next call, so
+/// steady changes cannot stop a table.
+async fn send_held_post(
+    collector_tx: &mpsc::Sender<Bytes>,
+    rows: &SharedPostRows,
+) -> Result<(), DumpFailure> {
+    let held = lock_rows(rows).live.len();
+    for _ in 0..held {
+        let permit = table_permit(collector_tx).await?;
+        let mut rows = lock_rows(rows);
+        let Some((_, row)) = rows.live.pop_front() else {
+            break;
+        };
+        permit.send(row);
+    }
+    Ok(())
+}
+
+async fn forward_post_dump(
+    forwarder: PostDumpForwarder,
+    done_tx: mpsc::Sender<DumpDone>,
+    collector_id: usize,
+) {
+    let generation = forwarder.dump_generation;
+    if let Some(outcome) = stream_post_dump(&forwarder).await {
+        let _ = done_tx
+            .send(DumpDone {
+                collector_id,
+                generation,
+                outcome,
+            })
+            .await;
+    }
+}
+
+async fn stream_post_dump(f: &PostDumpForwarder) -> Option<DumpOutcome> {
+    let mut cursor = None;
+    let mut sent: u64 = 0;
+    // A neighbor whose session the RIB does not know yet, and when the
+    // requests, retries and replies for it must end.
+    let mut refused: Option<(u64, tokio::time::Instant)> = None;
+    loop {
+        if f.superseded() {
+            debug!(collector = %f.addr_label, "collector connection superseded, aborting stale post-policy dump");
+            return None;
+        }
+        let (reply, chunk_rx) = tokio::sync::oneshot::channel();
+        let within = |limit| {
+            let end = tokio::time::Instant::now() + limit;
+            refused.map_or(end, |(_, deadline)| end.min(deadline))
+        };
+        match tokio::time::timeout_at(
+            within(LOC_RIB_DUMP_REQUEST_TIMEOUT),
+            f.dump_tx.send(BmpPostDumpRequest {
+                neighbors: Arc::clone(&f.neighbors),
+                connections: Arc::clone(&f.connections),
+                cursor,
+                reply,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return (!f.superseded())
+                    .then_some(DumpOutcome::Failed(DumpFailure::RequestClosed));
+            }
+            Err(_) => {
+                return (!f.superseded())
+                    .then_some(DumpOutcome::Failed(DumpFailure::RequestTimeout));
+            }
+        }
+        let chunk = match tokio::time::timeout_at(within(LOC_RIB_DUMP_REPLY_TIMEOUT), chunk_rx)
+            .await
+        {
+            Ok(Ok(chunk)) => chunk,
+            Ok(Err(_)) => {
+                return (!f.superseded()).then_some(DumpOutcome::Failed(DumpFailure::ReplyClosed));
+            }
+            Err(_) => {
+                return (!f.superseded()).then_some(DumpOutcome::Failed(DumpFailure::ReplyTimeout));
+            }
+        };
+        // A chunk can end several peers and start another. Send all its
+        // route rows before draining live changes, or a later peer's older
+        // table row could overwrite its live update. All family markers
+        // wait for the drain. Sample once so steady input cannot stall them.
+        for markers in [false, true] {
+            if markers {
+                let started = tokio::time::Instant::now();
+                if let Err(failure) = send_held_post(&f.collector_tx, &f.rows).await {
+                    return (!f.superseded()).then_some(DumpOutcome::Failed(failure));
+                }
+                if let Some((_, deadline)) = &mut refused {
+                    // The collector, not the RIB, took this time.
+                    *deadline += started.elapsed();
+                }
+            }
+            for message in chunk
+                .messages
+                .iter()
+                .filter(|row| row.end_of_rib == markers)
+            {
+                if f.superseded() {
+                    debug!(collector = %f.addr_label, "collector connection superseded, aborting stale post-policy dump");
+                    return None;
+                }
+                let Some(info) = f.peer_infos.get(&message.neighbor) else {
+                    continue;
+                };
+                if let Err(failure) = send_post_row(f, info, message).await {
+                    return (!f.superseded()).then_some(DumpOutcome::Failed(failure));
+                }
+                sent += 1;
+            }
+        }
+        let Some(next) = chunk.next.and_then(|next| f.skip_ended(next)) else {
+            debug!(collector = %f.addr_label, messages = sent, "post-policy Adj-RIB-In dump forwarded through EoR closure");
+            return Some(DumpOutcome::Complete);
+        };
+        if chunk.retry {
+            // The tables of the other neighbors wait too, so one session that
+            // the RIB never registers must not hold them for ever.
+            let deadline = match refused {
+                Some((neighbor, deadline)) if neighbor == next.neighbor => deadline,
+                _ => tokio::time::Instant::now() + LOC_RIB_DUMP_REPLY_TIMEOUT,
+            };
+            refused = Some((next.neighbor, deadline));
+            tokio::time::sleep(POST_DUMP_SESSION_RETRY).await;
+        } else {
+            refused = None;
+        }
+        cursor = Some(next);
+    }
+}
+
+fn buffer_post_message(buffer: &mut HeldPost, neighbor: u64, message: Bytes) -> bool {
+    buffer.push_back((neighbor, message));
+    buffer.len() > LOC_RIB_DUMP_LIVE_BUFFER_CAP
+}
+
+async fn flush_held_post(
+    f: FlushForwarder,
+    rows: SharedPostRows,
+    done_tx: mpsc::Sender<DumpDone>,
+    collector_id: usize,
+) {
+    // The manager counts the messages that stay behind.
+    let outcome = match send_held_post(&f.collector_tx, &rows).await {
+        Ok(()) => DumpOutcome::Complete,
+        Err(DumpFailure::ChannelClosed) => DumpOutcome::Failed(DumpFailure::FlushClosed(0)),
+        Err(_) => DumpOutcome::Failed(DumpFailure::FlushTimeout(0)),
+    };
+    if f.superseded() {
+        return;
+    }
+    let _ = done_tx
+        .send(DumpDone {
+            collector_id,
+            generation: f.dump_generation,
+            outcome,
+        })
+        .await;
 }
 
 /// Everything one post-dump flush task needs, mirroring
@@ -1657,12 +2410,14 @@ async fn flush_held_loc_rib(
             return;
         }
         let remaining = u64::try_from(total - idx).unwrap_or(u64::MAX);
-        let failure =
-            match tokio::time::timeout(LOC_RIB_DUMP_SEND_TIMEOUT, f.collector_tx.send(msg)).await {
-                Ok(Ok(())) => continue,
-                Ok(Err(_)) => DumpFailure::FlushClosed(remaining),
-                Err(_) => DumpFailure::FlushTimeout(remaining),
-            };
+        let failure = match table_permit(&f.collector_tx).await {
+            Ok(permit) => {
+                permit.send(msg);
+                continue;
+            }
+            Err(DumpFailure::ChannelClosed) => DumpFailure::FlushClosed(remaining),
+            Err(_) => DumpFailure::FlushTimeout(remaining),
+        };
         if f.superseded() {
             return;
         }
@@ -1896,6 +2651,7 @@ mod tests {
         event_tx
             .send(BmpEvent::PeerUp {
                 epoch: Arc::default(),
+                connection_id: 1,
                 peer_info: sample_peer_info(),
                 local_open: Bytes::from_static(&[0xFF; 29]),
                 remote_open: Bytes::from_static(&[0xFE; 29]),
@@ -1991,6 +2747,7 @@ mod tests {
                     b_tx,
                     BmpMonitorFilter {
                         rib_in_pre: true,
+                        rib_in_post: false,
                         rib_out_post: true,
                         loc_rib: false,
                     },
@@ -2048,6 +2805,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rib_in_post_route_monitoring_reaches_only_post_collectors_with_l_flag() {
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (pre_tx, mut pre_rx) = mpsc::channel(16);
+        let (post_tx, mut post_rx) = mpsc::channel(16);
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        let mgr = BmpManager::new_connected_for_test(
+            event_rx,
+            control_rx,
+            vec![
+                (
+                    collector_addr(0),
+                    pre_tx,
+                    BmpMonitorFilter::default(),
+                    BmpVersion::V3,
+                ),
+                (
+                    collector_addr(1),
+                    post_tx,
+                    BmpMonitorFilter {
+                        rib_in_pre: false,
+                        rib_in_post: true,
+                        rib_out_post: false,
+                        loc_rib: false,
+                    },
+                    BmpVersion::V4,
+                ),
+                (
+                    collector_addr(2),
+                    out_tx,
+                    BmpMonitorFilter {
+                        rib_in_pre: false,
+                        rib_in_post: false,
+                        rib_out_post: true,
+                        loc_rib: false,
+                    },
+                    BmpVersion::V3,
+                ),
+            ],
+            BgpMetrics::new(),
+        );
+        let handle = tokio::spawn(mgr.run());
+        establish_peer(&event_tx, &mut [&mut pre_rx, &mut post_rx, &mut out_rx]).await;
+        let timestamp = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        event_tx
+            .send(BmpEvent::RibInPostRouteMonitoring {
+                neighbor: sample_peer_info().neighbor,
+                connection_id: 1,
+                update_pdu: Bytes::from_static(&[0xAA; 23]),
+                timestamp,
+            })
+            .await
+            .unwrap();
+        let msg = post_rx.recv().await.unwrap();
+        assert_eq!(msg[0], 4, "v4 framing");
+        assert_eq!(msg[5], 0, "route monitoring type");
+        assert_eq!(
+            msg[6 + 1] & 0x40,
+            0x40,
+            "L flag set on post-policy Adj-RIB-In"
+        );
+        assert_eq!(msg[6 + 1] & 0x10, 0, "O flag clear on Adj-RIB-In");
+        assert!(
+            pre_rx.try_recv().is_err(),
+            "pre collector must not get post RM"
+        );
+        assert!(
+            out_rx.try_recv().is_err(),
+            "rib-out collector must not get post RM"
+        );
+        drop(event_tx);
+        drop(control_tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn manager_handles_peer_up() {
         let (event_tx, event_rx) = mpsc::channel(16);
         let (control_tx, control_rx) = mpsc::channel(16);
@@ -2069,6 +2902,7 @@ mod tests {
         event_tx
             .send(BmpEvent::PeerUp {
                 epoch: Arc::default(),
+                connection_id: 1,
                 peer_info: sample_peer_info(),
                 local_open: Bytes::from_static(&[0xFF; 29]),
                 remote_open: Bytes::from_static(&[0xFE; 29]),
@@ -2515,6 +3349,7 @@ mod tests {
         event_tx
             .send(BmpEvent::PeerUp {
                 epoch: Arc::default(),
+                connection_id: 1,
                 peer_info: sample_peer_info(),
                 local_open: Bytes::from_static(&[0xFF; 29]),
                 remote_open: Bytes::from_static(&[0xFE; 29]),
@@ -2995,6 +3830,7 @@ mod tests {
         );
         let peer_up = BmpEvent::PeerUp {
             epoch: Arc::default(),
+            connection_id: 1,
             peer_info: sample_peer_info(),
             local_open: Bytes::from_static(&[0x11; 29]),
             remote_open: Bytes::from_static(&[0x22; 29]),
@@ -3108,6 +3944,7 @@ mod tests {
             event_tx
                 .send(BmpEvent::PeerUp {
                     epoch: Arc::default(),
+                    connection_id: 1,
                     peer_info: info,
                     local_open: Bytes::from_static(&[0xFF; 29]),
                     remote_open: Bytes::from_static(&[0xFE; 29]),
@@ -3352,6 +4189,7 @@ mod tests {
     fn loc_rib_filter() -> BmpMonitorFilter {
         BmpMonitorFilter {
             rib_in_pre: false,
+            rib_in_post: false,
             rib_out_post: false,
             loc_rib: true,
         }
@@ -4225,6 +5063,7 @@ mod tests {
             sender,
             loc_rib_peer_up: true,
             loc_rib_buffer: vec![Bytes::new(); LOC_RIB_DUMP_LIVE_BUFFER_CAP],
+            rib_in_post_buffer: HeldPost::new(),
             started_at: std::time::SystemTime::now(),
         };
         assert_eq!(manager.collectors[0].phase.generation(), Some(7));
@@ -4588,6 +5427,7 @@ mod tests {
         };
         BmpEvent::PeerUp {
             epoch: Arc::default(),
+            connection_id: 1,
             peer_info,
             local_open: Bytes::from_static(&[0xFF; 29]),
             remote_open: Bytes::from_static(&[0xFE; 29]),
@@ -4742,6 +5582,7 @@ mod tests {
                 sender,
                 loc_rib_peer_up: true,
                 loc_rib_buffer: Vec::new(),
+                rib_in_post_buffer: HeldPost::new(),
                 started_at: std::time::SystemTime::now(),
             }
             .loc_rib_peer_up()
@@ -5102,5 +5943,870 @@ mod tests {
         task.await.unwrap();
         assert!(collector_rx.try_recv().is_err());
         assert!(done_rx.try_recv().is_err());
+    }
+
+    fn post_filter() -> BmpMonitorFilter {
+        BmpMonitorFilter {
+            rib_in_pre: false,
+            rib_in_post: true,
+            rib_out_post: false,
+            loc_rib: false,
+        }
+    }
+
+    fn post_request_neighbor(request: &BmpPostDumpRequest) -> u64 {
+        request.neighbors[0]
+    }
+
+    #[tokio::test]
+    async fn post_collector_connect_dump_sends_table_rows_before_live_changes() {
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (post_dump_tx, mut post_dump_rx) = mpsc::channel(4);
+        let mgr = BmpManager::new(
+            event_rx,
+            control_rx,
+            vec![(collector_addr(0), post_filter(), BmpVersion::V3)],
+            BgpMetrics::new(),
+        )
+        .with_rib_in_post(post_dump_tx);
+        let handle = tokio::spawn(mgr.run());
+        send_peer_up(&event_tx, sample_peer_info()).await;
+        wait_until_received(&event_tx, 16).await;
+
+        let (bootstrap, mut c_rx) = connect_collector(&control_tx, 0, collector_addr(0), 32).await;
+        assert_eq!(bootstrap.messages.len(), 1);
+        assert_eq!(bootstrap.messages[0][5], 3, "cached Peer Up in bootstrap");
+        assert_eq!(bootstrap.messages[0][6 + 1] & 0x40, 0, "Peer Up keeps L=0");
+        complete_bootstrap(&control_tx, 0, bootstrap.generation).await;
+        let request = post_dump_rx.recv().await.unwrap();
+        assert_eq!(request.neighbors.as_ref(), &[sample_peer_info().neighbor]);
+
+        let timestamp = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001);
+        event_tx
+            .send(BmpEvent::RibInPostRouteMonitoring {
+                neighbor: sample_peer_info().neighbor,
+                connection_id: 1,
+                update_pdu: Bytes::from_static(&[0xCC; 23]),
+                timestamp,
+            })
+            .await
+            .unwrap();
+        wait_until_received(&event_tx, 16).await;
+        assert!(
+            c_rx.try_recv().is_err(),
+            "live post-policy RM must be held behind the table dump"
+        );
+        request
+            .reply
+            .send(crate::types::BmpPostDumpChunk {
+                messages: vec![crate::types::BmpPostDumpMessage {
+                    end_of_rib: false,
+                    neighbor: sample_peer_info().neighbor,
+                    update_pdu: Bytes::from_static(&[0xBB; 23]),
+                    timestamp,
+                }],
+                next: None,
+                retry: false,
+            })
+            .unwrap();
+        let dump_row = tokio::time::timeout(std::time::Duration::from_secs(2), c_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dump_row[5], 0);
+        assert_eq!(dump_row[6 + 1] & 0x40, 0x40, "L flag on table row");
+        assert_eq!(dump_row[6 + 1] & 0x10, 0, "O flag clear on Adj-RIB-In");
+        assert_eq!(&dump_row[dump_row.len() - 23..], &[0xBB; 23]);
+        let live_row = tokio::time::timeout(std::time::Duration::from_secs(2), c_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&live_row[live_row.len() - 23..], &[0xCC; 23]);
+        assert_eq!(live_row[6 + 1] & 0x40, 0x40);
+
+        // Once the dump is complete, live output is immediate again.
+        event_tx
+            .send(BmpEvent::RibInPostRouteMonitoring {
+                neighbor: sample_peer_info().neighbor,
+                connection_id: 1,
+                update_pdu: Bytes::from_static(&[0xDD; 23]),
+                timestamp,
+            })
+            .await
+            .unwrap();
+        let live = tokio::time::timeout(std::time::Duration::from_secs(2), c_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&live[live.len() - 23..], &[0xDD; 23]);
+        drop((event_tx, control_tx));
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_peer_up_dumps_single_neighbor_and_peer_down_ends_view() {
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (post_dump_tx, mut post_dump_rx) = mpsc::channel(4);
+        let mgr = BmpManager::new(
+            event_rx,
+            control_rx,
+            vec![(collector_addr(0), post_filter(), BmpVersion::V3)],
+            BgpMetrics::new(),
+        )
+        .with_rib_in_post(post_dump_tx);
+        let handle = tokio::spawn(mgr.run());
+        let (bootstrap, mut c_rx) = connect_collector(&control_tx, 0, collector_addr(0), 32).await;
+        complete_bootstrap(&control_tx, 0, bootstrap.generation).await;
+        assert!(
+            post_dump_rx.try_recv().is_err(),
+            "no table for a collector connected before any Peer Up"
+        );
+
+        let peer = sample_peer_info();
+        send_peer_up(&event_tx, peer.clone()).await;
+        let request = tokio::time::timeout(std::time::Duration::from_secs(2), post_dump_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            request.neighbors.as_ref(),
+            &[post_request_neighbor(&request)]
+        );
+        assert_eq!(post_request_neighbor(&request), peer.neighbor);
+        let timestamp = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_002);
+        request
+            .reply
+            .send(crate::types::BmpPostDumpChunk {
+                messages: vec![crate::types::BmpPostDumpMessage {
+                    end_of_rib: false,
+                    neighbor: peer.neighbor,
+                    update_pdu: Bytes::from_static(&[0xAA; 23]),
+                    timestamp,
+                }],
+                next: None,
+                retry: false,
+            })
+            .unwrap();
+        let peer_up = c_rx.recv().await.unwrap();
+        assert_eq!(peer_up[5], 3, "Peer Up precedes the table");
+        let row = c_rx.recv().await.unwrap();
+        assert_eq!(row[5], 0);
+        assert_eq!(&row[row.len() - 23..], &[0xAA; 23]);
+
+        event_tx
+            .send(BmpEvent::PeerDown {
+                peer_info: peer.clone(),
+                reason: crate::PeerDownReason::LocalNoNotification(0),
+            })
+            .await
+            .unwrap();
+        let down = c_rx.recv().await.unwrap();
+        assert_eq!(down[5], 2, "Peer Down once");
+        assert_eq!(down[6 + 1] & 0x40, 0, "Peer Down keeps L=0");
+        event_tx
+            .send(BmpEvent::RibInPostRouteMonitoring {
+                neighbor: peer.neighbor,
+                connection_id: 1,
+                update_pdu: Bytes::from_static(&[0xEE; 23]),
+                timestamp,
+            })
+            .await
+            .unwrap();
+        wait_until_received(&event_tx, 16).await;
+        assert!(
+            c_rx.try_recv().is_err(),
+            "post-policy RM after Peer Down must not be sent"
+        );
+        drop((event_tx, control_tx));
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_dump_failure_closes_collector_generation() {
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (post_dump_tx, mut post_dump_rx) = mpsc::channel(4);
+        let mgr = BmpManager::new(
+            event_rx,
+            control_rx,
+            vec![(collector_addr(0), post_filter(), BmpVersion::V3)],
+            BgpMetrics::new(),
+        )
+        .with_rib_in_post(post_dump_tx);
+        let handle = tokio::spawn(mgr.run());
+        send_peer_up(&event_tx, sample_peer_info()).await;
+        wait_until_received(&event_tx, 16).await;
+        let (bootstrap, mut c_rx) = connect_collector(&control_tx, 0, collector_addr(0), 16).await;
+        complete_bootstrap(&control_tx, 0, bootstrap.generation).await;
+        let request = post_dump_rx.recv().await.unwrap();
+        drop(request.reply);
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), c_rx.recv())
+            .await
+            .unwrap();
+        assert!(
+            closed.is_none(),
+            "failed table dump closes the collector channel"
+        );
+        drop((event_tx, control_tx));
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_dump_retries_after_rib_session_refusal() {
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (post_dump_tx, mut post_dump_rx) = mpsc::channel(4);
+        let mgr = BmpManager::new(
+            event_rx,
+            control_rx,
+            vec![(collector_addr(0), post_filter(), BmpVersion::V3)],
+            BgpMetrics::new(),
+        )
+        .with_rib_in_post(post_dump_tx);
+        let handle = tokio::spawn(mgr.run());
+        send_peer_up(&event_tx, sample_peer_info()).await;
+        wait_until_received(&event_tx, 16).await;
+        let (bootstrap, _c_rx) = connect_collector(&control_tx, 0, collector_addr(0), 16).await;
+        complete_bootstrap(&control_tx, 0, bootstrap.generation).await;
+        let first = post_dump_rx.recv().await.unwrap();
+        assert_eq!(first.connections.as_ref(), &[1]);
+        let cursor = crate::types::BmpPostDumpCursor {
+            neighbor: sample_peer_info().neighbor,
+            family: 0,
+            after: None,
+            emit_eor: false,
+            vpn_page: None,
+        };
+        first
+            .reply
+            .send(crate::types::BmpPostDumpChunk {
+                messages: Vec::new(),
+                next: Some(cursor.clone()),
+                retry: true,
+            })
+            .unwrap();
+        let retry = tokio::time::timeout(std::time::Duration::from_secs(2), post_dump_rx.recv())
+            .await
+            .expect("retry request arrives")
+            .unwrap();
+        assert_eq!(retry.cursor, Some(cursor));
+        assert_eq!(retry.connections.as_ref(), &[1]);
+        retry
+            .reply
+            .send(crate::types::BmpPostDumpChunk {
+                messages: Vec::new(),
+                next: None,
+                retry: false,
+            })
+            .unwrap();
+        drop((event_tx, control_tx));
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_live_buffer_overflow_closes_only_that_collector_generation() {
+        let (event_tx, event_rx) = mpsc::channel(LOC_RIB_DUMP_LIVE_BUFFER_CAP + 16);
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (post_dump_tx, mut post_dump_rx) = mpsc::channel(4);
+        let metrics = BgpMetrics::new();
+        let mgr = BmpManager::new(
+            event_rx,
+            control_rx,
+            vec![(collector_addr(0), post_filter(), BmpVersion::V3)],
+            metrics.clone(),
+        )
+        .with_rib_in_post(post_dump_tx);
+        let handle = tokio::spawn(mgr.run());
+        send_peer_up(&event_tx, sample_peer_info()).await;
+        wait_until_received(&event_tx, LOC_RIB_DUMP_LIVE_BUFFER_CAP + 16).await;
+        let (bootstrap, mut c_rx) = connect_collector(&control_tx, 0, collector_addr(0), 16).await;
+        complete_bootstrap(&control_tx, 0, bootstrap.generation).await;
+        let _request = post_dump_rx.recv().await.unwrap();
+        let timestamp = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_003);
+        for _ in 0..=LOC_RIB_DUMP_LIVE_BUFFER_CAP {
+            event_tx
+                .send(BmpEvent::RibInPostRouteMonitoring {
+                    neighbor: sample_peer_info().neighbor,
+                    connection_id: 1,
+                    update_pdu: Bytes::from_static(&[0xAB; 23]),
+                    timestamp,
+                })
+                .await
+                .unwrap();
+        }
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), c_rx.recv())
+            .await
+            .unwrap();
+        assert!(
+            closed.is_none(),
+            "overflow closes the incomplete collector generation"
+        );
+        let drops = metric_value_with_labels(
+            &metrics,
+            "bmp_collector_drops_total",
+            &[
+                ("collector", &collector_addr(0).to_string()),
+                ("phase", "rib_in_post_dump"),
+                ("reason", "live_buffer_full"),
+            ],
+        );
+        assert_eq!(
+            drops,
+            u64::try_from(LOC_RIB_DUMP_LIVE_BUFFER_CAP + 1).unwrap()
+        );
+        drop((event_tx, control_tx));
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rib_in_post_loss_keeps_queued_loc_rib_events() {
+        let (event_tx, event_rx) = mpsc::channel(8);
+        let (_control_tx, control_rx) = mpsc::channel(8);
+        let (loc_tx, mut loc_rx) = mpsc::channel(8);
+        let (post_tx, mut post_rx) = mpsc::channel(8);
+        let (loc_dump_tx, _loc_dump_rx) = mpsc::channel(1);
+        let (post_dump_tx, _post_dump_rx) = mpsc::channel(1);
+        let mut manager = BmpManager::new_connected_for_test(
+            event_rx,
+            control_rx,
+            vec![
+                (collector_addr(0), loc_tx, loc_rib_filter(), BmpVersion::V3),
+                (collector_addr(1), post_tx, post_filter(), BmpVersion::V3),
+            ],
+            BgpMetrics::new(),
+        )
+        .with_loc_rib(loc_rib_config(), loc_dump_tx)
+        .with_rib_in_post(post_dump_tx);
+        event_tx
+            .send(BmpEvent::LocRibRouteMonitoring {
+                update_pdu: Bytes::from_static(&[0xAA; 23]),
+                timestamp: UNIX_EPOCH,
+                path_status: None,
+            })
+            .await
+            .unwrap();
+        event_tx
+            .send(BmpEvent::RibInPostRouteMonitoring {
+                neighbor: sample_peer_info().neighbor,
+                connection_id: 1,
+                update_pdu: Bytes::from_static(&[0xBB; 23]),
+                timestamp: UNIX_EPOCH,
+            })
+            .await
+            .unwrap();
+
+        manager.reset_rib_in_post_collectors().await;
+
+        let loc = loc_rx
+            .try_recv()
+            .expect("queued Loc-RIB event survives post-policy loss");
+        assert_eq!(loc[5], 0, "Loc-RIB route monitoring message type");
+        assert!(matches!(
+            manager.collectors[1].phase,
+            CollectorPhase::Disconnected
+        ));
+        assert!(
+            post_rx.try_recv().is_err(),
+            "queued post-policy event is dropped"
+        );
+        drop(manager);
+        assert!(
+            post_rx.recv().await.is_none(),
+            "post collector was disconnected"
+        );
+    }
+
+    async fn post_manager(
+        peers: u64,
+        capacity: usize,
+    ) -> (
+        mpsc::Sender<BmpEvent>,
+        mpsc::Sender<BmpControlEvent>,
+        mpsc::Receiver<BmpPostDumpRequest>,
+        mpsc::Receiver<Bytes>,
+    ) {
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (dump_tx, dump_rx) = mpsc::channel(4);
+        let mgr = BmpManager::new(
+            event_rx,
+            control_rx,
+            vec![(collector_addr(0), post_filter(), BmpVersion::V3)],
+            BgpMetrics::new(),
+        )
+        .with_rib_in_post(dump_tx);
+        tokio::spawn(mgr.run());
+        for neighbor in 1..=peers {
+            event_tx.send(post_peer_up(neighbor, 1)).await.unwrap();
+        }
+        wait_until_received(&event_tx, 16).await;
+        let (bootstrap, rows) =
+            connect_collector(&control_tx, 0, collector_addr(0), capacity).await;
+        complete_bootstrap(&control_tx, 0, bootstrap.generation).await;
+        (event_tx, control_tx, dump_rx, rows)
+    }
+
+    fn post_peer(neighbor: u64) -> BmpPeerInfo {
+        BmpPeerInfo {
+            neighbor,
+            ..sample_peer_info()
+        }
+    }
+
+    fn post_peer_up(neighbor: u64, session: u64) -> BmpEvent {
+        let mut up = peer_up_event(post_peer(neighbor));
+        if let BmpEvent::PeerUp { connection_id, .. } = &mut up {
+            *connection_id = session;
+        }
+        up
+    }
+
+    fn post_peer_down(neighbor: u64) -> BmpEvent {
+        BmpEvent::PeerDown {
+            peer_info: post_peer(neighbor),
+            reason: crate::PeerDownReason::LocalNoNotification(0),
+        }
+    }
+
+    fn post_change(neighbor: u64, connection_id: u64, mark: u8) -> BmpEvent {
+        BmpEvent::RibInPostRouteMonitoring {
+            neighbor,
+            connection_id,
+            update_pdu: Bytes::from(vec![mark; 23]),
+            timestamp: UNIX_EPOCH,
+        }
+    }
+
+    fn post_cursor(neighbor: u64) -> crate::types::BmpPostDumpCursor {
+        crate::types::BmpPostDumpCursor {
+            neighbor,
+            family: 0,
+            after: None,
+            emit_eor: false,
+            vpn_page: None,
+        }
+    }
+
+    fn post_reply(request: BmpPostDumpRequest, rows: &[(u64, u8)], next: Option<u64>, retry: bool) {
+        let messages = rows
+            .iter()
+            .map(|&(neighbor, mark)| crate::types::BmpPostDumpMessage {
+                end_of_rib: false,
+                neighbor,
+                update_pdu: Bytes::from(vec![mark; 23]),
+                timestamp: UNIX_EPOCH,
+            })
+            .collect();
+        let _ = request.reply.send(crate::types::BmpPostDumpChunk {
+            messages,
+            next: next.map(post_cursor),
+            retry,
+        });
+    }
+
+    async fn soon<T>(wait: impl Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(2), wait)
+            .await
+            .expect("nothing within two seconds")
+    }
+
+    /// The message type of a Peer Up or Down, or the mark of a route.
+    async fn next_post(rows: &mut mpsc::Receiver<Bytes>) -> u8 {
+        let row = soon(rows.recv()).await.expect("collector stays connected");
+        if row[5] == 0 {
+            row[row.len() - 1]
+        } else {
+            row[5]
+        }
+    }
+
+    /// The RIB can still work through a session's updates after its Peer
+    /// Down and its successor's Peer Up. It reports no withdrawal when that
+    /// session ends, so such a route would stay at the collector for ever.
+    #[tokio::test]
+    async fn post_change_of_an_ended_session_stays_out_of_its_successors_view() {
+        let (events, _control, mut requests, mut rows) = post_manager(1, 32).await;
+        post_reply(soon(requests.recv()).await.unwrap(), &[], None, false);
+        for event in [
+            post_peer_down(1),
+            post_peer_up(1, 2),
+            post_change(1, 1, 0xA1),
+            post_change(1, 2, 0xA2),
+        ] {
+            events.send(event).await.unwrap();
+        }
+        wait_until_received(&events, 16).await;
+        let table = soon(requests.recv()).await.unwrap();
+        assert_eq!(table.connections.as_ref(), &[2]);
+        post_reply(table, &[(1, 0xB2)], None, false);
+        for expected in [2, 3, 0xB2, 0xA2] {
+            assert_eq!(next_post(&mut rows).await, expected);
+        }
+    }
+
+    /// One neighbor that keeps going up and down must not keep a collector
+    /// from getting the table of the others.
+    #[tokio::test]
+    async fn post_peer_down_during_a_table_ends_only_that_neighbors_rows() {
+        let (events, _control, mut requests, mut rows) = post_manager(3, 32).await;
+        let table = soon(requests.recv()).await.unwrap();
+        assert_eq!(table.neighbors.as_ref(), &[1, 2, 3]);
+        for event in [
+            post_change(1, 1, 0xA1),
+            post_change(3, 1, 0xA3),
+            post_peer_down(1),
+            post_peer_down(2),
+            post_peer_up(1, 2),
+            post_change(1, 2, 0xA4),
+        ] {
+            events.send(event).await.unwrap();
+        }
+        wait_until_received(&events, 16).await;
+        post_reply(table, &[(1, 0xB1)], Some(1), false);
+        let rest = soon(requests.recv()).await.unwrap();
+        assert_eq!(rest.cursor, Some(post_cursor(3)), "1 and 2 are skipped");
+        post_reply(rest, &[(3, 0xB3)], None, false);
+        let again = soon(requests.recv()).await.unwrap();
+        assert_eq!(again.neighbors.as_ref(), &[1]);
+        assert_eq!(again.connections.as_ref(), &[2]);
+        post_reply(again, &[(1, 0xB4)], None, false);
+        for expected in [2, 2, 3, 0xA3, 0xA4, 0xB3, 0xB4] {
+            assert_eq!(next_post(&mut rows).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn post_peer_down_before_the_table_drops_only_that_neighbors_held_changes() {
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let (_control_tx, control_rx) = mpsc::channel(16);
+        let (dump_tx, mut dump_rx) = mpsc::channel(4);
+        let mut mgr = BmpManager::new(
+            event_rx,
+            control_rx,
+            vec![(collector_addr(0), post_filter(), BmpVersion::V3)],
+            BgpMetrics::new(),
+        )
+        .with_rib_in_post(dump_tx);
+        for neighbor in [1, 2] {
+            mgr.handle_event(&post_peer_up(neighbor, 1)).await;
+        }
+        let (sender, mut rows) = mpsc::channel(16);
+        let (bootstrap, _bootstrap) = tokio::sync::oneshot::channel();
+        mgr.handle_collector_connected(0, collector_addr(0), sender, bootstrap)
+            .await;
+        let generation = mgr.collectors[0].phase.generation().unwrap();
+        mgr.handle_event(&post_change(1, 1, 0xA1)).await;
+        mgr.handle_event(&post_change(2, 1, 0xA2)).await;
+        mgr.handle_event(&post_peer_down(1)).await;
+        mgr.handle_bootstrap_complete(0, generation);
+        let run = tokio::spawn(mgr.run());
+        let table = soon(dump_rx.recv()).await.unwrap();
+        assert_eq!(table.neighbors.as_ref(), &[2]);
+        post_reply(table, &[], None, false);
+        for expected in [2, 0xA2] {
+            assert_eq!(next_post(&mut rows).await, expected);
+        }
+        drop(event_tx);
+        run.abort();
+    }
+
+    /// A neighbor can go down while the held changes wait for room.
+    #[tokio::test]
+    async fn post_flush_skips_a_neighbor_that_ends_while_it_waits_for_room() {
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let (collector_tx, mut rows) = mpsc::channel(1);
+        let mut mgr = BmpManager::new_connected_for_test(
+            event_rx,
+            control_rx,
+            vec![(
+                collector_addr(0),
+                collector_tx,
+                post_filter(),
+                BmpVersion::V3,
+            )],
+            BgpMetrics::new(),
+        );
+        let held = [(1, b"a"), (1, b"b"), (2, b"c")]
+            .map(|(neighbor, row)| (neighbor, Bytes::from_static(row)))
+            .into();
+        let generation = mgr.collectors[0].phase.generation().unwrap();
+        mgr.spawn_post_flush(0, generation, held);
+        while rows.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        mgr.end_post_rows(1);
+        assert_eq!(soon(rows.recv()).await.unwrap(), Bytes::from_static(b"a"));
+        assert_eq!(soon(rows.recv()).await.unwrap(), Bytes::from_static(b"c"));
+    }
+
+    /// A lost Peer Down cannot leave a table waiting for a session that has
+    /// a successor.
+    #[tokio::test]
+    async fn post_table_of_a_replaced_session_makes_room_for_its_successor() {
+        let (events, _control, mut requests, mut rows) = post_manager(1, 32).await;
+        let old = soon(requests.recv()).await.unwrap();
+        events.send(post_peer_up(1, 2)).await.unwrap();
+        wait_until_received(&events, 16).await;
+        post_reply(old, &[], Some(1), true);
+        let new = soon(requests.recv()).await.unwrap();
+        assert_eq!((new.connections.as_ref(), &new.cursor), (&[2][..], &None));
+        post_reply(new, &[(1, 0xB2)], None, false);
+        for expected in [3, 0xB2] {
+            assert_eq!(next_post(&mut rows).await, expected);
+        }
+    }
+
+    /// The changes of every neighbor wait behind a table, so one session
+    /// that the RIB never registers must not hold them without an end.
+    #[tokio::test(start_paused = true)]
+    async fn post_table_gives_up_on_a_session_the_rib_does_not_register() {
+        let (_events, _control, mut requests, mut rows) = post_manager(1, 32).await;
+        let started = tokio::time::Instant::now();
+        loop {
+            tokio::select! {
+                request = requests.recv() => {
+                    post_reply(request.unwrap(), &[], Some(1), true);
+                }
+                row = rows.recv() => {
+                    assert!(row.is_none(), "no row, only the end of the connection");
+                    break;
+                }
+            }
+            assert!(started.elapsed() < LOC_RIB_DUMP_REPLY_TIMEOUT * 2);
+        }
+        assert!(started.elapsed() >= LOC_RIB_DUMP_REPLY_TIMEOUT);
+    }
+
+    /// The client sees the end of a connection when the last sender is gone.
+    /// A table that waits for the RIB must not keep one.
+    #[tokio::test]
+    async fn post_table_does_not_keep_a_failed_connection_open() {
+        let (events, _control, mut requests, mut rows) = post_manager(1, 1).await;
+        let _unanswered = soon(requests.recv()).await.unwrap();
+        for neighbor in [2, 3] {
+            events.send(post_peer_up(neighbor, 1)).await.unwrap();
+        }
+        wait_until_received(&events, 16).await;
+        assert_eq!(next_post(&mut rows).await, 3);
+        assert!(soon(rows.recv()).await.is_none());
+    }
+
+    /// A table can go out faster than its collector reads. The manager does
+    /// not wait for room, so a Peer Down must still find some.
+    #[tokio::test]
+    async fn post_table_leaves_room_for_a_peer_down() {
+        let (events, _control, mut requests, mut rows) = post_manager(2, 8).await;
+        let table = soon(requests.recv()).await.unwrap();
+        post_reply(table, &[(1, 0xB1); 20], None, false);
+        while rows.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        events.send(post_peer_down(2)).await.unwrap();
+        wait_until_received(&events, 16).await;
+        let mut seen = Vec::new();
+        for _ in 0..21 {
+            seen.push(next_post(&mut rows).await);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [vec![2], vec![0xB1; 20]].concat());
+    }
+
+    #[tokio::test]
+    async fn loc_rib_table_and_held_changes_leave_half_the_channel() {
+        for held in [false, true] {
+            let (dump_tx, mut dump_rx) = mpsc::channel(1);
+            let (collector_tx, rows) = mpsc::channel(8);
+            let row = Bytes::from_static(&[0xAA; 23]);
+            let task = if held {
+                let flush = FlushForwarder {
+                    collector_tx,
+                    addr_label: "test".to_string(),
+                    generation: Arc::new(AtomicU64::new(1)),
+                    dump_generation: 1,
+                };
+                let (done_tx, _done_rx) = mpsc::channel(1);
+                tokio::spawn(flush_held_loc_rib(flush, vec![row; 20], done_tx, 0))
+            } else {
+                let forwarder = dump_forwarder(dump_tx, collector_tx);
+                let task = tokio::spawn(async move {
+                    let _ = stream_loc_rib_dump(forwarder).await;
+                });
+                let _ = dump_rx
+                    .recv()
+                    .await
+                    .unwrap()
+                    .reply
+                    .send(crate::types::BmpDumpChunk {
+                        messages: vec![(row, UNIX_EPOCH, None); 20],
+                        next: None,
+                    });
+                task
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(rows.len(), 4, "held {held}");
+            task.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn post_policy_registration_deadline_includes_an_unanswered_retry() {
+        let (_events, _control, mut requests, mut rows) = post_manager(1, 32).await;
+        post_reply(soon(requests.recv()).await.unwrap(), &[], Some(1), true);
+        let retry = soon(requests.recv()).await.unwrap();
+        tokio::time::advance(LOC_RIB_DUMP_REPLY_TIMEOUT / 2).await;
+        post_reply(retry, &[], Some(1), true);
+        let _unanswered = soon(requests.recv()).await.unwrap();
+        tokio::time::advance(LOC_RIB_DUMP_REPLY_TIMEOUT / 2).await;
+        assert!(soon(rows.recv()).await.is_none());
+    }
+
+    /// More changes than the live buffer holds can arrive during a table.
+    /// They wait only for the rows that the RIB has read already.
+    #[tokio::test]
+    async fn post_changes_go_out_between_two_chunks_of_a_table() {
+        let (events, _control, mut requests, mut rows) = post_manager(1, 4096).await;
+        let mut request = soon(requests.recv()).await.unwrap();
+        for _ in 0..3 {
+            for _ in 0..LOC_RIB_DUMP_LIVE_BUFFER_CAP / 2 {
+                events.send(post_change(1, 1, 0xA1)).await.unwrap();
+            }
+            wait_until_received(&events, 16).await;
+            post_reply(request, &[(1, 0xB1)], Some(1), false);
+            assert_eq!(next_post(&mut rows).await, 0xB1);
+            for _ in 0..LOC_RIB_DUMP_LIVE_BUFFER_CAP / 2 {
+                assert_eq!(next_post(&mut rows).await, 0xA1);
+            }
+            request = soon(requests.recv()).await.unwrap();
+        }
+    }
+
+    /// Tables that start one after another must not hold back the changes of
+    /// a neighbor whose own table is complete.
+    #[tokio::test]
+    async fn post_changes_do_not_wait_for_the_tables_of_later_neighbors() {
+        let (events, _control, mut requests, mut rows) = post_manager(1, 64).await;
+        post_reply(soon(requests.recv()).await.unwrap(), &[], None, false);
+        wait_until_received(&events, 16).await;
+        events.send(post_peer_up(2, 1)).await.unwrap();
+        assert_eq!(next_post(&mut rows).await, 3);
+        let second = soon(requests.recv()).await.unwrap();
+        events.send(post_change(1, 1, 0xA1)).await.unwrap();
+        events.send(post_peer_up(3, 1)).await.unwrap();
+        assert_eq!(next_post(&mut rows).await, 3);
+        post_reply(second, &[], None, false);
+        let _third = soon(requests.recv()).await.unwrap();
+        assert_eq!(next_post(&mut rows).await, 0xA1);
+    }
+
+    #[tokio::test]
+    async fn post_table_remembers_only_ended_members_of_its_frozen_roster() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let (dump_tx, mut requests) = mpsc::channel(1);
+        let mut mgr = BmpManager::new_connected_for_test(
+            mpsc::channel(1).1,
+            mpsc::channel(1).1,
+            vec![(collector_addr(0), tx, post_filter(), BmpVersion::V3)],
+            BgpMetrics::new(),
+        )
+        .with_rib_in_post(dump_tx);
+        mgr.handle_event(&post_peer_up(1, 1)).await;
+        assert_eq!(next_post(&mut rx).await, 3);
+        let table = soon(requests.recv()).await.unwrap();
+        for peer in 2..=65 {
+            mgr.handle_event(&post_peer_up(peer, peer)).await;
+            mgr.handle_event(&post_peer_down(peer)).await;
+            assert_eq!(next_post(&mut rx).await, 3);
+            assert_eq!(next_post(&mut rx).await, 2);
+        }
+        mgr.handle_event(&post_peer_down(1)).await;
+        let dump = &mgr.active_post_dumps[&0];
+        assert_eq!(dump.pending, [] as [u64; 0]);
+        assert_eq!(
+            lock_rows(&dump.rows).ended,
+            table.neighbors.iter().copied().collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn post_markers_follow_held_changes_without_reordering_later_routes() {
+        let (events, _control, mut requests, mut rows) = post_manager(2, 32).await;
+        let request = soon(requests.recv()).await.unwrap();
+        for peer in [2, 1] {
+            events
+                .send(post_change(peer, 1, if peer == 1 { 0xA1 } else { 0xA2 }))
+                .await
+                .unwrap();
+        }
+        wait_until_received(&events, 16).await;
+        let row = |neighbor, mark: u8, end_of_rib| crate::types::BmpPostDumpMessage {
+            neighbor,
+            end_of_rib,
+            update_pdu: Bytes::from(vec![mark; 23]),
+            timestamp: UNIX_EPOCH,
+        };
+        request
+            .reply
+            .send(crate::types::BmpPostDumpChunk {
+                messages: vec![
+                    row(1, 0xB1, false),
+                    row(1, 0xE1, true),
+                    row(2, 0xB2, false),
+                    row(2, 0xE2, true),
+                ],
+                next: None,
+                retry: false,
+            })
+            .unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            seen.push(next_post(&mut rows).await);
+        }
+        for peer in [1, 2] {
+            let own: Vec<_> = seen
+                .iter()
+                .copied()
+                .filter(|mark| mark & 0x0f == peer)
+                .collect();
+            assert_eq!(own, [0xB0 | peer, 0xA0 | peer, 0xE0 | peer]);
+        }
+    }
+
+    #[tokio::test]
+    async fn post_ipv4_marker_follows_held_ipv4_change() {
+        let (events, _control, mut requests, mut rows) = post_manager(1, 32).await;
+        let request = soon(requests.recv()).await.unwrap();
+        events.send(post_change(1, 1, 0xA1)).await.unwrap();
+        wait_until_received(&events, 16).await;
+        let row = |mark: u8, end_of_rib| crate::types::BmpPostDumpMessage {
+            neighbor: 1,
+            end_of_rib,
+            update_pdu: Bytes::from(vec![mark; 23]),
+            timestamp: UNIX_EPOCH,
+        };
+        request
+            .reply
+            .send(crate::types::BmpPostDumpChunk {
+                messages: vec![
+                    row(0xB1, false),
+                    row(0xE1, true),
+                    row(0xE2, true),
+                    row(0xE3, true),
+                    row(0xE4, true),
+                ],
+                next: None,
+                retry: false,
+            })
+            .unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            seen.push(next_post(&mut rows).await);
+        }
+        assert_eq!(seen, [0xB1, 0xA1, 0xE1, 0xE2, 0xE3, 0xE4], "{seen:02X?}");
     }
 }

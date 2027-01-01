@@ -2204,8 +2204,8 @@ are refused. These prerequisites are checked before monitoring reset or replay
 traffic, because the reset clears the entire cached peer inventory.
 
 Eligible collectors have a `monitor` list that includes `rib_out_post` and
-omits `rib_in_pre` (for example `monitor = ["rib_out_post"]`; the default
-`["rib_in_pre"]` is not eligible).
+omits `rib_in_pre` and `rib_in_post` (for example `monitor = ["rib_out_post"]`;
+the default `["rib_in_pre"]` is not eligible).
 Enrollment selects connected collectors without clearing their inventory.
 Once the RIB accepts the replay, each still-connected enrolled collector
 receives a monitoring-only Peer Down (reason 5) followed by the current Peer

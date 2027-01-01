@@ -495,6 +495,14 @@ pub struct FibInstallCandidate {
 }
 
 impl Route {
+    /// When the route was received, for a BMP header written at `now`, or the
+    /// Unix epoch (zero in that header) if it cannot be told.
+    pub(crate) fn receive_time(&self, now: SystemTime) -> SystemTime {
+        self.received_at
+            .approx_wall_time(now)
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    }
+
     /// Interface of the scoped (IPv6 link-local) neighbor this route was
     /// learned from, as recorded by its receiving session. `None` for
     /// numbered neighbors and local routes. `peer` plus this interface
@@ -1023,6 +1031,13 @@ pub struct VpnRibRoute {
 }
 
 impl VpnRibRoute {
+    /// When the route was received, for a BMP header written at `now`, or the
+    /// Unix epoch (zero in that header) if it cannot be told.
+    pub(crate) fn receive_time(&self, now: SystemTime) -> SystemTime {
+        now.checked_sub(self.received_at.elapsed())
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    }
+
     /// The VPN address family (V4/V6), derived from the NLRI prefix.
     #[must_use]
     pub fn family(&self) -> VpnAddressFamily {

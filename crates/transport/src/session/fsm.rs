@@ -153,6 +153,12 @@ pub(super) fn fit_notification(
     }
 }
 
+/// A number that no other BGP connection of this process has in BMP.
+fn next_bmp_connection() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl PeerSession {
     pub(super) fn collision_verdict_pending(&self) -> bool {
         matches!(
@@ -1746,6 +1752,7 @@ impl PeerSession {
                     // candidates remain suppressed until manager promotion.
                     self.sync_max_prefix_capacity_metrics();
 
+                    self.bmp_connection = next_bmp_connection();
                     // Defer monitoring, never RIB registration, on BMP backpressure.
                     self.start_bmp_stream();
 
@@ -1842,6 +1849,22 @@ impl PeerSession {
                             exact_export_families: self.config.peer.effective_families(),
                         }),
                     });
+
+                    // Stage post-policy Adj-RIB-In BMP framing before `PeerUp`
+                    // so the first table and live events use this session's
+                    // negotiated AS4 and Add-Path receive capabilities.
+                    if self.config.bmp_rib_in_post && self.bmp_tx.is_some() {
+                        let _ = self.send_to_rib(RibUpdate::SetPeerBmpRibInPostContext {
+                            peer: self.rib_peer(),
+                            session_id: self.session_identity.id,
+                            connection_id: self.bmp_connection,
+                            four_octet_as: self
+                                .negotiated
+                                .as_ref()
+                                .is_some_and(|n| n.four_octet_as),
+                            add_path_receive_families: self.add_path_receive_families.clone(),
+                        });
+                    }
 
                     // Negotiated families this session will not export
                     // still get an empty EoR with the initial dump (RFC 4724

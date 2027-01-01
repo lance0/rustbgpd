@@ -78,6 +78,7 @@ fn architecture_lists_every_manager_event_input() {
         StatsReport,
         LocRibRouteMonitoring,
         LocRibStats,
+        RibInPostRouteMonitoring,
         OutboundReplayBegin,
         OutboundReplayReset,
         OutboundReplayComplete,

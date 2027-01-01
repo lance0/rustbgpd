@@ -202,6 +202,8 @@ fn transport_config(remote: SocketAddr) -> TransportConfig {
         local_revalidation: false,
         retain_pre_policy: false,
         bmp_rib_out: false,
+        bmp_rib_in_pre: true,
+        bmp_rib_in_post: false,
         slow_peer_threshold_pct: DEFAULT_SLOW_PEER_THRESHOLD_PCT,
         slow_peer_duration: DEFAULT_SLOW_PEER_DURATION_SECS,
         slow_peer_isolation: false,

@@ -3922,6 +3922,20 @@ pub enum RibUpdate {
         /// Immutable accepted provenance; does not authorize dampening.
         context: Arc<PeerSourceContext>,
     },
+    /// Stage the peer's BMP post-policy Adj-RIB-In framing immediately
+    /// before `PeerUp`. Only the matching session consumes it.
+    SetPeerBmpRibInPostContext {
+        /// Peer whose session negotiated the framing.
+        peer: PeerId,
+        /// Transport session that will register with `PeerUp`.
+        session_id: u64,
+        /// The BGP connection, as in its BMP Peer Up. A session can redial.
+        connection_id: u64,
+        /// Negotiated RFC 6793 4-octet ASN capability.
+        four_octet_as: bool,
+        /// Families for which the peer may send Add-Path paths.
+        add_path_receive_families: Vec<(Afi, Safi)>,
+    },
     /// Stage policy identity before the matching `PeerUp`, or update an
     /// existing live session's retained identity. Only the current session
     /// publishes it; a displaced session keeps its value for collision failback.
@@ -5440,6 +5454,18 @@ pub enum RibUpdate {
         /// `BmpDumpRequest`).
         reply: oneshot::Sender<rustbgpd_bmp::BmpDumpChunk>,
     },
+    /// One bounded chunk of a per-neighbor post-policy Adj-RIB-In table
+    /// dump for a BMP collector connect or Peer Up.
+    QueryBmpInPostDump {
+        /// Frozen neighbor identities covered by this dump.
+        neighbors: Arc<[u64]>,
+        /// Expected BGP connections aligned with `neighbors`.
+        connections: Arc<[u64]>,
+        /// Resume position from the previous chunk; `None` starts fresh.
+        cursor: Option<rustbgpd_bmp::BmpPostDumpCursor>,
+        /// Reply channel for this chunk.
+        reply: oneshot::Sender<rustbgpd_bmp::BmpPostDumpChunk>,
+    },
     /// Query per-AFI/SAFI Loc-RIB route counts for the RFC 9069 BMP
     /// statistics report (stat type 10 entries; type 8 is their sum).
     /// Scope matches the streamed Loc-RIB families (unicast + VPN).
@@ -5681,6 +5707,7 @@ impl RibUpdate {
             | Self::PeerSlowState { peer, .. }
             | Self::SetPeerSessionExportPolicy { peer, .. }
             | Self::SetPeerSourceContext { peer, .. }
+            | Self::SetPeerBmpRibInPostContext { peer, .. }
             | Self::SetPeerPolicyContext { peer, .. }
             | Self::SetPeerExportPolicyCounters { peer, .. }
             | Self::SetPeerExportContext { peer, .. }
@@ -5739,6 +5766,7 @@ impl RibUpdate {
             | Self::PeerSlowState { .. }
             | Self::SetPeerSessionExportPolicy { .. }
             | Self::SetPeerSourceContext { .. }
+            | Self::SetPeerBmpRibInPostContext { .. }
             | Self::SetPeerPolicyContext { .. }
             | Self::SetPeerExportPolicyCounters { .. }
             | Self::SetPeerExportContext { .. }
@@ -5851,6 +5879,7 @@ impl RibUpdate {
             | Self::QueryMrtSnapshotChunk { .. }
             | Self::QueryWarmMrtSnapshot { .. }
             | Self::QueryBmpLocRibDump { .. }
+            | Self::QueryBmpInPostDump { .. }
             | Self::QueryBmpLocRibStats { .. } => RibActorTurnKind::Query,
             #[cfg(test)]
             Self::TestQueryVpnAdvertised { .. } => RibActorTurnKind::Query,
@@ -6104,6 +6133,28 @@ pub struct AcceptedDynamicRange {
     pub prefix_len: u8,
     /// Peer group that accepted this connection.
     pub peer_group: String,
+}
+
+/// Connection and negotiated framing of one peer's post-policy Adj-RIB-In
+/// BMP stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerBmpRibInPostContext {
+    /// The BGP connection, as in its BMP Peer Up.
+    pub connection_id: u64,
+    /// Negotiated RFC 6793 4-octet ASN capability.
+    pub four_octet_as: bool,
+    /// Families for which the peer may send Add-Path paths.
+    pub add_path_receive_families: Vec<(Afi, Safi)>,
+}
+
+impl PeerBmpRibInPostContext {
+    /// Whether the peer negotiated Add-Path receive for this family.
+    #[must_use]
+    pub fn add_path_for(&self, afi: Afi, safi: Safi) -> bool {
+        self.add_path_receive_families
+            .iter()
+            .any(|&(family_afi, family_safi)| family_afi == afi && family_safi == safi)
+    }
 }
 
 /// Immutable accepted configuration provenance, independent of policy updates.

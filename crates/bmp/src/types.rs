@@ -202,6 +202,9 @@ pub enum BmpEvent {
     PeerUp {
         /// Local cache lifetime, never encoded.
         epoch: std::sync::Arc<BmpPeerEpoch>,
+        /// The BGP connection that this Peer Up reports. A session task can
+        /// redial, so its identity is not enough. A synthetic Peer Up keeps it.
+        connection_id: u64,
         /// Per-peer header data.
         peer_info: BmpPeerInfo,
         /// Raw local OPEN PDU bytes (including 19-byte BGP header).
@@ -230,6 +233,18 @@ pub enum BmpEvent {
         peer_info: BmpPeerInfo,
         /// Raw UPDATE PDU bytes (including 19-byte BGP header).
         update_pdu: Bytes,
+    },
+    /// RFC 7854 post-policy Adj-RIB-In route monitoring: a synthesized
+    /// UPDATE PDU for accepted routes after import policy.
+    RibInPostRouteMonitoring {
+        /// Process-local neighbor identity matching [`BmpPeerInfo::neighbor`].
+        neighbor: u64,
+        /// The BGP connection whose Peer Up this change belongs to.
+        connection_id: u64,
+        /// Synthesized UPDATE PDU bytes (including 19-byte BGP header).
+        update_pdu: Bytes,
+        /// Timestamp of the event.
+        timestamp: SystemTime,
     },
     /// Periodic per-peer statistics report.
     StatsReport {
@@ -330,6 +345,18 @@ impl BmpLocRibConfig {
     }
 }
 
+/// Sorted VPN dump keys from one bounded pass, carried in the request cursor
+/// so the RIB keeps no per-dump state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BmpVpnKeyPage<K> {
+    /// Keys from the last pass not yet emitted, ascending.
+    pub keys: Vec<K>,
+    /// Last key selected by the last pass; the next pass resumes after it.
+    pub after: Option<K>,
+    /// The last pass filled its page, so more keys may follow `after`.
+    pub more: bool,
+}
+
 /// Resume position within a resumable Loc-RIB table dump.
 ///
 /// Produced by the RIB manager (the last key it emitted per family
@@ -344,13 +371,13 @@ impl BmpLocRibConfig {
 /// until the dump's End-of-RIB, so on the wire the deltas always
 /// follow the snapshot rows they supersede (dump → `EoR` → live; no
 /// dump-vs-live reordering).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum BmpDumpCursor {
     /// Resuming the unicast Loc-RIB walk after this prefix.
     Unicast(rustbgpd_wire::Prefix),
-    /// Unicast walk done; resuming the VPN walk after this key
+    /// Unicast walk done; resuming the VPN walk with this key page
     /// (`None` = VPN walk not yet started).
-    Vpn(Option<rustbgpd_wire::VpnRouteKey>),
+    Vpn(Option<BmpVpnKeyPage<rustbgpd_wire::VpnRouteKey>>),
 }
 
 /// One bounded Loc-RIB table-dump chunk request from the BMP manager to
@@ -387,6 +414,67 @@ pub struct BmpDumpChunk {
     /// Where the next request should resume; `None` = dump complete
     /// (this chunk carries the End-of-RIB markers).
     pub next: Option<BmpDumpCursor>,
+}
+
+/// Cursor key within one post-policy Adj-RIB-In table dump family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BmpPostDumpKey {
+    /// Unicast `(prefix, path-id)` key.
+    Unicast(rustbgpd_wire::Prefix, u32),
+    /// VPN family slot (2 `VPNv4`, 3 `VPNv6`) and `(RD+prefix key, path-id)`.
+    Vpn(u8, rustbgpd_wire::VpnRouteKey, u32),
+}
+
+/// Resume position within a per-neighbor post-policy Adj-RIB-In dump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BmpPostDumpCursor {
+    /// Neighbor identity matching [`BmpPeerInfo::neighbor`].
+    pub neighbor: u64,
+    /// Family slot: 0 IPv4 unicast, 1 IPv6 unicast, 2 `VPNv4`, 3 `VPNv6`.
+    pub family: u8,
+    /// Last unicast key emitted in the current family, or `None` at family start.
+    pub after: Option<BmpPostDumpKey>,
+    /// Next response emits the family End-of-RIB before advancing.
+    pub emit_eor: bool,
+    /// Collected VPN key page not yet emitted; `None` before the first VPN pass.
+    pub vpn_page: Option<BmpVpnKeyPage<BmpPostDumpKey>>,
+}
+
+/// One bounded per-neighbor post-policy Adj-RIB-In dump chunk request.
+#[derive(Debug)]
+pub struct BmpPostDumpRequest {
+    /// Frozen neighbor identities covered by this dump, in order.
+    pub neighbors: std::sync::Arc<[u64]>,
+    /// Expected BGP connections aligned with `neighbors`.
+    pub connections: std::sync::Arc<[u64]>,
+    /// Resume position; `None` starts at the first neighbor/family.
+    pub cursor: Option<BmpPostDumpCursor>,
+    /// Reply channel for this chunk.
+    pub reply: oneshot::Sender<BmpPostDumpChunk>,
+}
+
+/// One synthesized post-policy route or End-of-RIB marker in a dump chunk.
+#[derive(Debug)]
+pub struct BmpPostDumpMessage {
+    /// A family End-of-RIB marker, sent after held changes in this chunk.
+    pub end_of_rib: bool,
+    /// Neighbor whose Peer Up frames this message.
+    pub neighbor: u64,
+    /// Synthesized UPDATE PDU bytes (including 19-byte BGP header).
+    pub update_pdu: Bytes,
+    /// When the route was received, or the Unix epoch if that is unknown.
+    pub timestamp: SystemTime,
+}
+
+/// One bounded chunk of a post-policy Adj-RIB-In table dump.
+#[derive(Debug)]
+pub struct BmpPostDumpChunk {
+    /// Synthesized route monitoring rows or End-of-RIB markers.
+    pub messages: Vec<BmpPostDumpMessage>,
+    /// Resume position; `None` = dump complete.
+    pub next: Option<BmpPostDumpCursor>,
+    /// The RIB has not registered the requested session yet; retry `next` shortly.
+    pub retry: bool,
 }
 
 /// Path Marking candidate payload. Retained internally while emission
@@ -547,9 +635,15 @@ impl BmpVersion {
 /// Non-monitoring messages (Peer Up/Down, Stats, Initiation,
 /// Termination) always go to every collector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent monitor view flags mirror the configured monitor selection"
+)]
 pub struct BmpMonitorFilter {
     /// Pre-policy Adj-RIB-In route monitoring (RFC 7854, O=0).
     pub rib_in_pre: bool,
+    /// Post-policy Adj-RIB-In route monitoring (RFC 7854, O=0, L=1).
+    pub rib_in_post: bool,
     /// Post-policy Adj-RIB-Out route monitoring (RFC 8671, O=1, L=1).
     pub rib_out_post: bool,
     /// Loc-RIB instance monitoring (RFC 9069, peer type 3). Unlike the
@@ -564,6 +658,7 @@ impl Default for BmpMonitorFilter {
     fn default() -> Self {
         Self {
             rib_in_pre: true,
+            rib_in_post: false,
             rib_out_post: false,
             loc_rib: false,
         }

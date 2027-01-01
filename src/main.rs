@@ -5675,6 +5675,7 @@ async fn run<T>(
     // collector-connect table-dump forwarder can be wired into both.
     let mut bmp_runtime: Option<BmpRuntime> = None;
     let mut bmp_loc_rib_tx = None;
+    let mut bmp_in_post_tx = None;
     let bmp_tx = if let Some(ref bmp_config) = config.bmp
         && !bmp_config.collectors.is_empty()
     {
@@ -5706,6 +5707,9 @@ async fn run<T>(
                 rib_in_pre: collector
                     .monitor
                     .contains(&config::BmpMonitorView::RibInPre),
+                rib_in_post: collector
+                    .monitor
+                    .contains(&config::BmpMonitorView::RibInPost),
                 rib_out_post: collector
                     .monitor
                     .contains(&config::BmpMonitorView::RibOutPost),
@@ -5736,6 +5740,7 @@ async fn run<T>(
         }
 
         let loc_rib_enabled = collectors.iter().any(|(_, filter, _)| filter.loc_rib);
+        let rib_in_post_enabled = collectors.iter().any(|(_, filter, _)| filter.rib_in_post);
         let mut mgr = rustbgpd_bmp::BmpManager::new(
             bmp_event_rx,
             bmp_control_rx,
@@ -5774,6 +5779,28 @@ async fn run<T>(
                 dump_tx,
             );
             bmp_loc_rib_tx = Some((bmp_event_tx.clone(), mgr.loc_rib_loss_signal()));
+        }
+        if rib_in_post_enabled {
+            let (dump_tx, mut dump_rx) = mpsc::channel::<rustbgpd_bmp::BmpPostDumpRequest>(8);
+            let dump_rib_tx = rib_query_tx.clone();
+            tokio::spawn(async move {
+                while let Some(request) = dump_rx.recv().await {
+                    if dump_rib_tx
+                        .send(RibUpdate::QueryBmpInPostDump {
+                            neighbors: request.neighbors,
+                            connections: request.connections,
+                            cursor: request.cursor,
+                            reply: request.reply,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            mgr = mgr.with_rib_in_post(dump_tx);
+            bmp_in_post_tx = Some((bmp_event_tx.clone(), mgr.rib_in_post_loss_signal()));
         }
         let manager_handle = tokio::spawn(mgr.run());
         bmp_runtime = Some(BmpRuntime {
@@ -5914,6 +5941,11 @@ async fn run<T>(
     }
     if let Some((tx, loss)) = bmp_loc_rib_tx {
         rib_manager = rib_manager.with_bmp_tx(tx).with_bmp_loc_rib_loss(loss);
+    }
+    if let Some((tx, loss)) = bmp_in_post_tx {
+        rib_manager = rib_manager
+            .with_bmp_in_post_tx(tx)
+            .with_bmp_in_post_loss(loss);
     }
     let mut rib_handle = match start_rib(rib_manager, &rib_tx, &config).await {
         Ok(task) => task,

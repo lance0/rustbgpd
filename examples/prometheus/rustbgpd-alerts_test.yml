@@ -2893,9 +2893,12 @@ tests:
                 event or report was lost;
                 a state_query_timeout or no_stats_available increment means one
                 periodic report was omitted and will be retried on the next
-                tick. Check bmp_stream_diverged for authoritative per-peer
-                divergence, then inspect source-channel pressure and session
-                responsiveness.
+                tick. After batch_over_limit or rib_in_post_channel_full, post-policy
+                collectors reconnect for a fresh table. For rib_in_post_channel_closed,
+                the BMP manager has stopped. Check the daemon logs and restart
+                rustbgpd to restore collection.
+                For session drops, check bmp_stream_diverged and inspect source-channel
+                pressure and session responsiveness.
           - exp_labels:
               severity: warning
               peer: 192.0.2.61
@@ -2910,9 +2913,12 @@ tests:
                 event or report was lost;
                 a state_query_timeout or no_stats_available increment means one
                 periodic report was omitted and will be retried on the next
-                tick. Check bmp_stream_diverged for authoritative per-peer
-                divergence, then inspect source-channel pressure and session
-                responsiveness.
+                tick. After batch_over_limit or rib_in_post_channel_full, post-policy
+                collectors reconnect for a fresh table. For rib_in_post_channel_closed,
+                the BMP manager has stopped. Check the daemon logs and restart
+                rustbgpd to restore collection.
+                For session drops, check bmp_stream_diverged and inspect source-channel
+                pressure and session responsiveness.
           - exp_labels:
               severity: warning
               peer: 192.0.2.64
@@ -2927,9 +2933,12 @@ tests:
                 increment means a source-channel
                 event or report was lost; a state_query_timeout or
                 no_stats_available increment means one periodic report was
-                omitted and will be retried on the next tick. Check
-                bmp_stream_diverged for authoritative per-peer divergence, then
-                inspect source-channel pressure and session responsiveness.
+                omitted and will be retried on the next tick. After batch_over_limit
+                or rib_in_post_channel_full, post-policy collectors reconnect for a
+                fresh table. For rib_in_post_channel_closed, the BMP manager has
+                stopped. Check the daemon logs and restart rustbgpd to restore collection.
+                For session drops, check bmp_stream_diverged and inspect source-channel
+                pressure and session responsiveness.
           - exp_labels:
               severity: warning
               peer: 192.0.2.65
@@ -2944,9 +2953,12 @@ tests:
                 increment means a source-channel
                 event or report was lost; a state_query_timeout or
                 no_stats_available increment means one periodic report was
-                omitted and will be retried on the next tick. Check
-                bmp_stream_diverged for authoritative per-peer divergence, then
-                inspect source-channel pressure and session responsiveness.
+                omitted and will be retried on the next tick. After batch_over_limit
+                or rib_in_post_channel_full, post-policy collectors reconnect for a
+                fresh table. For rib_in_post_channel_closed, the BMP manager has
+                stopped. Check the daemon logs and restart rustbgpd to restore collection.
+                For session drops, check bmp_stream_diverged and inspect source-channel
+                pressure and session responsiveness.
       - eval_time: 21m
         alertname: BmpSourceDrops
         exp_alerts: []

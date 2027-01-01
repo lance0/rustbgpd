@@ -412,6 +412,44 @@ async fn session_established_emits_bmp_peer_up() {
 }
 
 #[tokio::test]
+async fn post_policy_bmp_staging_precedes_peer_up_with_session_framing() {
+    let (mut session, mut rib_rx, _bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    session.config.bmp_rib_in_post = true;
+    let negotiated = negotiated_session(65002, false);
+    let expected_four_octet_as = negotiated.four_octet_as;
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session
+        .execute_actions(vec![Action::SessionEstablished(Box::new(negotiated))])
+        .await;
+    let mut staged = None;
+    let mut saw_peer_up = false;
+    while let Ok(update) = rib_rx.try_recv() {
+        match update {
+            RibUpdate::SetPeerBmpRibInPostContext {
+                session_id,
+                four_octet_as,
+                add_path_receive_families,
+                ..
+            } => {
+                assert!(!saw_peer_up, "framing must be staged before PeerUp");
+                staged = Some((session_id, four_octet_as, add_path_receive_families));
+            }
+            RibUpdate::PeerUp { session_id, .. } => {
+                saw_peer_up = true;
+                assert_eq!(staged.as_ref().map(|s| s.0), Some(session_id));
+            }
+            _ => {}
+        }
+    }
+    let (session_id, four_octet_as, families) = staged.expect("post-policy framing staged");
+    assert_eq!(session_id, session.session_identity.id);
+    assert_eq!(four_octet_as, expected_four_octet_as);
+    assert_eq!(families, session.add_path_receive_families);
+    assert!(saw_peer_up, "PeerUp follows the staged framing");
+}
+
+#[tokio::test]
 async fn accept_any_session_established_uses_learned_asn_for_bmp_and_rib() {
     let (mut session, mut rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 0);
     let (client, _server) = connected_stream_pair().await;
@@ -551,6 +589,43 @@ async fn inbound_update_emits_bmp_route_monitoring() {
         }
         other => panic!("expected BMP RouteMonitoring, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn rib_in_post_only_does_not_mirror_raw_pre_policy_updates() {
+    let (mut session, mut rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    session.config.bmp_rib_in_pre = false;
+    let negotiated = negotiated_session(65002, false);
+    install_test_negotiated_session(&mut session, negotiated);
+    enter_test_fsm_established(&mut session);
+    let update = rustbgpd_wire::UpdateMessage::build(
+        &[Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+        }],
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        ],
+        true,
+        false,
+        rustbgpd_wire::Ipv4UnicastMode::Body,
+    );
+    let encoded = rustbgpd_wire::encode_message(&Message::Update(update)).unwrap();
+    session.read_buf.buf.extend_from_slice(&encoded);
+    session.process_read_buffer().await;
+    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected RoutesReceived");
+    };
+    assert_eq!(announced.len(), 1);
+    assert!(
+        bmp_rx.try_recv().is_err(),
+        "post-only collectors must not mirror raw UPDATEs"
+    );
 }
 
 /// Load-bearing RFC 6793 ingress proof: deleting legacy `AS4_PATH`
@@ -1905,4 +1980,101 @@ async fn bmp_peer_up_sent_open_carries_session_local_asn() {
             .contains(&rustbgpd_wire::Capability::FourOctetAs { asn: 65100 }),
         "BMP Peer Up sent OPEN must advertise session local_asn"
     );
+}
+
+/// A transport task can redial while the RIB is processing the first
+/// connection. Queue its last announcement behind the second Peer Up.
+#[tokio::test]
+async fn post_policy_redial_rejects_the_previous_connections_last_route() {
+    use super::pre_established::{plain_open, to_open_confirm};
+    use rustbgpd_bmp::{BmpControlEvent, BmpManager, BmpMonitorFilter, BmpVersion};
+
+    let (mut session, _rib, mut events) = make_test_session_with_rib_and_bmp(65001, 65002);
+    session.session_identity = crate::SessionIdentity::primary(17);
+    session.config.bmp_rib_in_post = true;
+    let _first = to_open_confirm(&mut session, plain_open()).await;
+    session.drive_fsm(Event::KeepaliveReceived).await;
+    let BmpEvent::PeerUp {
+        connection_id: old,
+        peer_info,
+        ..
+    } = events.try_recv().unwrap()
+    else {
+        panic!("expected first Peer Up");
+    };
+    session.drive_fsm(Event::TcpConnectionFails).await;
+    assert!(matches!(events.try_recv(), Ok(BmpEvent::PeerDown { .. })));
+    let _second = to_open_confirm(&mut session, plain_open()).await;
+    session.drive_fsm(Event::KeepaliveReceived).await;
+    let tx = session.bmp_tx.clone().unwrap();
+    let (control, controls) = mpsc::channel(2);
+    let address = "127.0.0.1:11019".parse().unwrap();
+    let filter = BmpMonitorFilter {
+        rib_in_post: true,
+        ..BmpMonitorFilter::default()
+    };
+    let (dump_tx, mut dumps) = mpsc::channel(1);
+    let manager = BmpManager::new(
+        events,
+        controls,
+        vec![(address, filter, BmpVersion::V3)],
+        session.metrics.clone(),
+    );
+    let task = tokio::spawn(manager.with_rib_in_post(dump_tx).run());
+    drop(tx.reserve_many(tx.max_capacity()).await.unwrap());
+    let (sender, mut rows) = mpsc::channel(8);
+    let (bootstrap, reply) = oneshot::channel();
+    control
+        .send(BmpControlEvent::CollectorConnected {
+            collector_id: 0,
+            collector_addr: address,
+            sender,
+            bootstrap,
+        })
+        .await
+        .unwrap();
+    let up = reply.await.unwrap();
+    assert_eq!(up.messages.len(), 1);
+    control
+        .send(BmpControlEvent::CollectorBootstrapComplete {
+            collector_id: 0,
+            generation: up.generation,
+        })
+        .await
+        .unwrap();
+    let table = tokio::time::timeout(Duration::from_secs(2), dumps.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    tx.send(BmpEvent::RibInPostRouteMonitoring {
+        neighbor: peer_info.neighbor,
+        connection_id: old,
+        update_pdu: sample_update_message().freeze(),
+        timestamp: std::time::SystemTime::now(),
+    })
+    .await
+    .unwrap();
+    drop(tx.reserve_many(tx.max_capacity()).await.unwrap());
+    table
+        .reply
+        .send(rustbgpd_bmp::BmpPostDumpChunk {
+            messages: Vec::new(),
+            next: None,
+            retry: false,
+        })
+        .unwrap();
+    tx.send(BmpEvent::RibInPostRouteMonitoring {
+        neighbor: peer_info.neighbor,
+        connection_id: table.connections[0],
+        update_pdu: Bytes::from_static(&[0x42; 23]),
+        timestamp: std::time::SystemTime::now(),
+    })
+    .await
+    .unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(2), rows.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert_eq!(&next[48..], &[0x42; 23], "old route leaked across redial");
 }

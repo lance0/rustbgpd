@@ -1127,7 +1127,7 @@ impl PeerSession {
                             self.metrics
                                 .record_message_received(&self.peer_label, "update");
                             // Emit BMP RouteMonitoring with raw UPDATE PDU
-                            if self.bmp_tx.is_some() {
+                            if self.bmp_tx.is_some() && self.config.bmp_rib_in_pre {
                                 self.emit_bmp_event(BmpEvent::RouteMonitoring {
                                     peer_info: self.build_bmp_peer_info(),
                                     update_pdu: raw_pdu,

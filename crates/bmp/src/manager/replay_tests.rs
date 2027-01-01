@@ -7,6 +7,7 @@ use crate::{BmpPeerInfo, BmpReplay};
 fn outbound_filter() -> BmpMonitorFilter {
     BmpMonitorFilter {
         rib_in_pre: false,
+        rib_in_post: false,
         rib_out_post: true,
         loc_rib: false,
     }
@@ -622,6 +623,7 @@ async fn same_address_neighbors_keep_their_own_peer_up_and_replay() {
     };
     let second_up = BmpEvent::PeerUp {
         epoch: Arc::default(),
+        connection_id: 1,
         peer_info: second_info.clone(),
         local_open,
         remote_open,
@@ -717,4 +719,28 @@ async fn evicting_abandoned_peer_cancels_its_outbound_replay() {
     assert!(!replay.is_valid());
     assert_eq!(receivers[0].try_recv().unwrap()[5], 2);
     assert!(manager.outbound_replays.is_empty());
+}
+
+/// The synthetic Peer Down clears both directions, but replay rebuilds only one.
+#[tokio::test]
+async fn post_policy_inbound_inventory_survives_outbound_replay() {
+    let mixed = BmpMonitorFilter {
+        rib_in_post: true,
+        ..outbound_filter()
+    };
+    let (mut manager, mut receivers) =
+        manager(&[(outbound_filter(), BmpVersion::V3), (mixed, BmpVersion::V3)]);
+    manager.handle_event(&peer_up()).await;
+    for rx in &mut receivers {
+        assert_eq!(rx.try_recv().unwrap()[5], 3);
+    }
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    begin(&mut manager, &replay).await;
+    assert!(enrolled.await.unwrap());
+    assert!(reset(&mut manager, &replay).await);
+    assert_eq!(receivers[0].try_recv().unwrap()[5], 2);
+    assert!(
+        receivers[1].is_empty(),
+        "outbound replay discarded the post-policy inbound table"
+    );
 }

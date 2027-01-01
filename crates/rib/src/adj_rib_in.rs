@@ -685,6 +685,23 @@ pub(crate) mod path_index_lookups {
     }
 }
 
+/// Unicast prefix groups yielded by the ordered prefix walk, for work tests.
+#[cfg(test)]
+pub(crate) mod prefix_group_visits {
+    thread_local! {
+        static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        VISITS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The visits since the last call.
+    pub(crate) fn take() -> usize {
+        VISITS.with(|count| count.replace(0))
+    }
+}
+
 /// Add-Path route bodies of one keyed family, stored densely behind `u32`
 /// handles like the unicast `routes` slab, with an index from route identity
 /// to its `(path_id, handle)` pairs and maintained stale counts.
@@ -1591,6 +1608,26 @@ impl AdjRibIn {
             .iter_from(after)
             .skip_while(move |(prefix, _)| Some(*prefix) == after)
             .map(move |(prefix, ids)| {
+                #[cfg(test)]
+                prefix_group_visits::record();
+                let paths = ids.iter().filter_map(move |(_, handle)| routes.get(handle));
+                (prefix, ids.len(), paths)
+            })
+    }
+
+    /// Unicast routes grouped by prefix, in [`Prefix`] order, beginning at
+    /// `start` (inclusive). Used by the post-policy BMP dump cursor so a
+    /// chunk starts at the cursor instead of rescanning the whole table.
+    pub(crate) fn iter_prefix_groups_from(
+        &self,
+        start: Option<Prefix>,
+    ) -> impl Iterator<Item = (Prefix, usize, impl Iterator<Item = &Route>)> {
+        let routes = &self.routes;
+        self.prefix_index
+            .iter_from(start)
+            .map(move |(prefix, ids)| {
+                #[cfg(test)]
+                prefix_group_visits::record();
                 let paths = ids.iter().filter_map(move |(_, handle)| routes.get(handle));
                 (prefix, ids.len(), paths)
             })
@@ -1939,6 +1976,17 @@ impl AdjRibIn {
         self.iter_prefix_after(prefix, None)
     }
 
+    /// The path that stands for `prefix` where paths have no ID: 0, which a
+    /// neighbor without Add-Path uses, or else the lowest.
+    pub(crate) fn first_path_id(&self, prefix: &Prefix) -> Option<u32> {
+        self.iter_prefix(prefix).map(|route| route.path_id).min()
+    }
+
+    /// [`Self::first_path_id`] for a VPN route.
+    pub(crate) fn first_vpn_path_id(&self, key: &rustbgpd_wire::VpnRouteKey) -> Option<u32> {
+        self.iter_vpn_for_nlri(key).map(|route| route.path_id).min()
+    }
+
     /// Resume selection at the path after `after`, seeking within this exact prefix.
     pub(crate) fn iter_prefix_after(
         &self,
@@ -1981,6 +2029,30 @@ impl AdjRibIn {
         inherit: Option<u32>,
         checkpoint: &mut impl FnMut(),
     ) -> Vec<Prefix> {
+        self.mark_stale_keys_with_checkpoint(family, retain_gr_stale, inherit, checkpoint)
+            .into_iter()
+            .map(|(prefix, _)| prefix)
+            .collect()
+    }
+
+    /// [`Self::mark_stale_with_checkpoint`], returning the deleted path keys.
+    pub(crate) fn mark_stale_keys_with_checkpoint(
+        &mut self,
+        family: (Afi, Safi),
+        retain_gr_stale: bool,
+        inherit: Option<u32>,
+        checkpoint: &mut impl FnMut(),
+    ) -> Vec<(Prefix, u32)> {
+        self.mark_stale_keys_inner(family, retain_gr_stale, inherit, checkpoint)
+    }
+
+    fn mark_stale_keys_inner(
+        &mut self,
+        family: (Afi, Safi),
+        retain_gr_stale: bool,
+        inherit: Option<u32>,
+        checkpoint: &mut impl FnMut(),
+    ) -> Vec<(Prefix, u32)> {
         // Only unicast routes live in the slab (`route_matches_family`).
         if family.1 != Safi::Unicast {
             return Vec::new();
@@ -1988,7 +2060,7 @@ impl AdjRibIn {
         let deleted = if retain_gr_stale {
             Vec::new()
         } else {
-            self.sweep_stale_family_with_checkpoint(family, false, checkpoint)
+            self.sweep_stale_family_keys_with_checkpoint(family, false, checkpoint)
         };
         for route in self.routes.iter_slots_mut() {
             checkpoint();
@@ -2003,13 +2075,14 @@ impl AdjRibIn {
         deleted
     }
 
-    /// [`Self::mark_stale_with_checkpoint`] for one unicast prefix. Returns
-    /// whether it deleted a path.
+    /// [`Self::mark_stale_with_checkpoint`] for one unicast prefix. Passes
+    /// each deleted path to `changed` and returns whether there was one.
     pub(crate) fn mark_prefix_stale(
         &mut self,
         prefix: &Prefix,
         retain_gr_stale: bool,
         inherit: Option<u32>,
+        changed: &mut impl FnMut((Prefix, u32)),
         checkpoint: &mut impl FnMut(),
     ) -> bool {
         let Some(paths) = self.prefix_index.get(prefix) else {
@@ -2028,6 +2101,7 @@ impl AdjRibIn {
             }
         }
         for &path_id in &deleted {
+            changed((*prefix, path_id));
             self.llgr_stale_local_tags.remove(&(*prefix, path_id));
             self.remove_route_entry_with_checkpoint(prefix, path_id, checkpoint);
         }
@@ -2097,6 +2171,19 @@ impl AdjRibIn {
         llgr_only: bool,
         checkpoint: &mut impl FnMut(),
     ) -> Vec<Prefix> {
+        self.clear_stale_keys_with_checkpoint(family, llgr_only, checkpoint)
+            .into_iter()
+            .map(|(prefix, _)| prefix)
+            .collect()
+    }
+
+    /// [`Self::clear_stale_with_checkpoint`], returning changed path keys.
+    pub(crate) fn clear_stale_keys_with_checkpoint(
+        &mut self,
+        family: (Afi, Safi),
+        llgr_only: bool,
+        checkpoint: &mut impl FnMut(),
+    ) -> Vec<(Prefix, u32)> {
         // Only unicast routes live in the slab (`route_matches_family`).
         if family.1 != Safi::Unicast {
             return Vec::new();
@@ -2117,7 +2204,7 @@ impl AdjRibIn {
                 let key = (route.prefix, route.path_id);
                 let tagged = self.llgr_stale_local_tags.contains_key(&key);
                 if (route.is_stale && !llgr_only) || route.is_llgr_stale || tagged {
-                    changed.push(route.prefix);
+                    changed.push(key);
                 }
                 let before = route.retention();
                 if !llgr_only {
@@ -2149,6 +2236,18 @@ impl AdjRibIn {
         keep: &[(Afi, Safi)],
         checkpoint: &mut impl FnMut(),
     ) -> Vec<Prefix> {
+        self.withdraw_families_except_keys_with_checkpoint(keep, checkpoint)
+            .into_iter()
+            .map(|(prefix, _)| prefix)
+            .collect()
+    }
+
+    /// [`Self::withdraw_families_except_with_checkpoint`], returning withdrawn path keys.
+    pub(crate) fn withdraw_families_except_keys_with_checkpoint(
+        &mut self,
+        keep: &[(Afi, Safi)],
+        checkpoint: &mut impl FnMut(),
+    ) -> Vec<(Prefix, u32)> {
         let mut to_remove: Vec<(Prefix, u32)> = Vec::new();
         checkpoint();
         let routes = self.routes.len();
@@ -2166,17 +2265,15 @@ impl AdjRibIn {
                 to_remove.push((route.prefix, route.path_id));
             }
         }
-        let mut prefixes = Vec::with_capacity(to_remove.len());
         checkpoint();
         for key in &to_remove {
             checkpoint();
-            prefixes.push(key.0);
             self.llgr_stale_local_tags.remove(key);
             self.remove_route_entry_with_checkpoint(&key.0, key.1, checkpoint);
             checkpoint();
         }
-        retire_llgr_keys(to_remove, checkpoint);
-        prefixes
+        checkpoint();
+        to_remove
     }
 
     /// Remove all stale routes, returning their prefixes.
@@ -2207,12 +2304,26 @@ impl AdjRibIn {
     /// Remove one family's GR-stale routes, or with `llgr` its LLGR-stale
     /// routes, checkpointing every slot visited (vacancies included),
     /// removal and scratch retirement.
+    #[cfg(test)]
     pub(crate) fn sweep_stale_family_with_checkpoint(
         &mut self,
         family: (Afi, Safi),
         llgr: bool,
         checkpoint: &mut impl FnMut(),
     ) -> Vec<Prefix> {
+        self.sweep_stale_family_keys_with_checkpoint(family, llgr, checkpoint)
+            .into_iter()
+            .map(|(prefix, _)| prefix)
+            .collect()
+    }
+
+    /// `sweep_stale_family_with_checkpoint`, returning removed path keys.
+    pub(crate) fn sweep_stale_family_keys_with_checkpoint(
+        &mut self,
+        family: (Afi, Safi),
+        llgr: bool,
+        checkpoint: &mut impl FnMut(),
+    ) -> Vec<(Prefix, u32)> {
         if family.1 != Safi::Unicast {
             return Vec::new();
         }
@@ -2231,17 +2342,15 @@ impl AdjRibIn {
                 })
                 .map(|r| (r.prefix, r.path_id)),
         );
-        let mut prefixes = Vec::with_capacity(stale.len());
         checkpoint();
         for key in &stale {
             checkpoint();
-            prefixes.push(key.0);
             self.llgr_stale_local_tags.remove(key);
             self.remove_route_entry_with_checkpoint(&key.0, key.1, checkpoint);
             checkpoint();
         }
-        retire_llgr_keys(stale, checkpoint);
-        prefixes
+        checkpoint();
+        stale
     }
 
     /// Resolve unicast GR End-of-RIB in one classification pass: remove
@@ -2255,11 +2364,24 @@ impl AdjRibIn {
     /// Checkpoints every slot visited (vacancies included), removal, local
     /// community cleanup and scratch retirement; scratch is reserved from
     /// the maintained stale counts and the local-tag count.
+    #[cfg(test)]
     pub(crate) fn finish_gr_family_with_checkpoint(
         &mut self,
         family: (Afi, Safi),
         checkpoint: &mut impl FnMut(),
     ) -> Vec<Prefix> {
+        self.finish_gr_family_keys_with_checkpoint(family, checkpoint)
+            .into_iter()
+            .map(|(prefix, _)| prefix)
+            .collect()
+    }
+
+    /// `finish_gr_family_with_checkpoint`, returning changed path keys.
+    pub(crate) fn finish_gr_family_keys_with_checkpoint(
+        &mut self,
+        family: (Afi, Safi),
+        checkpoint: &mut impl FnMut(),
+    ) -> Vec<(Prefix, u32)> {
         // Only unicast routes live in the slab (`route_matches_family`).
         if family.1 != Safi::Unicast {
             return Vec::new();
@@ -2285,7 +2407,7 @@ impl AdjRibIn {
         checkpoint();
         for key in &stale {
             checkpoint();
-            changed.push(key.0);
+            changed.push(*key);
             self.llgr_stale_local_tags.remove(key);
             self.remove_route_entry_with_checkpoint(&key.0, key.1, checkpoint);
             checkpoint();
@@ -2294,7 +2416,7 @@ impl AdjRibIn {
         self.clear_local_llgr_stale_community(&clear_local_llgr, checkpoint);
         for key in &clear_local_llgr {
             checkpoint();
-            changed.push(key.0);
+            changed.push(*key);
         }
         retire_llgr_keys(clear_local_llgr, checkpoint);
         changed
@@ -2310,12 +2432,14 @@ impl AdjRibIn {
 
     /// End-of-RIB for one unicast prefix: with `gr` remove its GR-stale paths,
     /// with `llgr` its LLGR-stale ones, and clear the local LLGR tag of the
-    /// others. Returns whether any path changed.
+    /// others. Passes each changed path to `changed` and returns whether there
+    /// was one.
     pub(crate) fn finish_prefix_stale(
         &mut self,
         prefix: &Prefix,
         gr: bool,
         llgr: bool,
+        changed: &mut impl FnMut((Prefix, u32)),
         checkpoint: &mut impl FnMut(),
     ) -> bool {
         let Some(paths) = self.prefix_index.get(prefix) else {
@@ -2339,6 +2463,7 @@ impl AdjRibIn {
             self.remove_route_entry_with_checkpoint(&key.0, key.1, checkpoint);
         }
         self.clear_local_llgr_stale_community(&tagged, checkpoint);
+        stale.iter().chain(&tagged).copied().for_each(changed);
         !stale.is_empty() || !tagged.is_empty()
     }
 
@@ -2363,6 +2488,19 @@ impl AdjRibIn {
         attr_intern: &mut crate::attr_intern::AttrInternTable,
         checkpoint: &mut impl FnMut(),
     ) -> Vec<Prefix> {
+        self.promote_to_llgr_stale_keys_with_checkpoint(family, attr_intern, checkpoint)
+            .into_iter()
+            .map(|(prefix, _)| prefix)
+            .collect()
+    }
+
+    /// [`Self::promote_to_llgr_stale_with_checkpoint`], returning changed path keys.
+    pub(crate) fn promote_to_llgr_stale_keys_with_checkpoint(
+        &mut self,
+        family: (Afi, Safi),
+        attr_intern: &mut crate::attr_intern::AttrInternTable,
+        checkpoint: &mut impl FnMut(),
+    ) -> Vec<(Prefix, u32)> {
         use rustbgpd_wire::COMMUNITY_NO_LLGR;
 
         if family.1 != Safi::Unicast {
@@ -2392,7 +2530,7 @@ impl AdjRibIn {
         checkpoint();
         for key in &no_llgr_keys {
             checkpoint();
-            affected.push(key.0);
+            affected.push(*key);
             self.llgr_stale_local_tags.remove(key);
             self.remove_route_entry_with_checkpoint(&key.0, key.1, checkpoint);
             checkpoint();
@@ -2404,6 +2542,7 @@ impl AdjRibIn {
                 continue;
             };
             if route.is_stale && route_matches_family(route, family) {
+                let key = (route.prefix, route.path_id);
                 promote_unicast_route(
                     route,
                     &mut self.unicast_stale,
@@ -2411,31 +2550,33 @@ impl AdjRibIn {
                     attr_intern,
                     checkpoint,
                 );
-                affected.push(route.prefix);
+                affected.push(key);
             }
         }
         retire_llgr_keys(no_llgr_keys, checkpoint);
         affected
     }
 
-    /// [`Self::promote_to_llgr_stale`] for one prefix. Returns whether any
-    /// path was promoted or removed.
+    /// [`Self::promote_to_llgr_stale`] for one prefix. Passes each promoted or
+    /// removed path to `changed` and returns whether there was one.
     pub(crate) fn promote_prefix_to_llgr_stale(
         &mut self,
         prefix: &Prefix,
         attr_intern: &mut crate::attr_intern::AttrInternTable,
+        changed: &mut impl FnMut((Prefix, u32)),
         checkpoint: &mut impl FnMut(),
     ) -> bool {
         let Some(paths) = self.prefix_index.get(prefix) else {
             return false;
         };
-        let mut changed = false;
+        let mut any = false;
         let mut no_llgr = Vec::new();
         for (path_id, handle) in paths.iter() {
             let Some(route) = self.routes.get_mut(handle).filter(|route| route.is_stale) else {
                 continue;
             };
-            changed = true;
+            any = true;
+            changed((*prefix, path_id));
             if route
                 .communities()
                 .contains(&rustbgpd_wire::COMMUNITY_NO_LLGR)
@@ -2455,7 +2596,7 @@ impl AdjRibIn {
             self.llgr_stale_local_tags.remove(&(*prefix, path_id));
             self.remove_route_entry_with_checkpoint(prefix, path_id, checkpoint);
         }
-        changed
+        any
     }
 
     /// Remove all LLGR-stale routes, returning their prefixes.
@@ -3287,7 +3428,10 @@ impl AdjRibIn {
 
     /// Iterate over all VPN routes in this Adj-RIB-In.
     pub fn iter_vpn(&self) -> impl Iterator<Item = &VpnRibRoute> {
-        self.vpn_routes.iter()
+        self.vpn_routes.iter().inspect(|_| {
+            #[cfg(test)]
+            crate::manager::grouped_move_work::count("vpn route iter visits", 1);
+        })
     }
 
     /// Every allocated VPN slot, vacancies included, so a checkpointed walk
@@ -3365,9 +3509,9 @@ impl AdjRibIn {
         family: (Afi, Safi),
         llgr_only: bool,
         checkpoint: &mut impl FnMut(),
-    ) {
+    ) -> Vec<VpnRibRouteKey> {
         if family.1 != Safi::MplsVpn {
-            return;
+            return Vec::new();
         }
         let tags = &self.vpn_llgr_stale_local_tags;
         let mut clear_local_llgr = Vec::with_capacity(tags.len());
@@ -3388,7 +3532,9 @@ impl AdjRibIn {
                 }
             });
         self.clear_local_llgr_stale_vpn_community(&clear_local_llgr, checkpoint);
+        let cleared = clear_local_llgr.clone();
         retire_llgr_keys(clear_local_llgr, checkpoint);
+        cleared
     }
 
     /// Remove all stale VPN routes (both tuples), returning their keys.
@@ -6527,8 +6673,9 @@ mod tests {
             .collect();
         prefixes.sort_unstable();
         prefixes.dedup();
-        let mut finish =
-            |prefix: &Prefix| paged.finish_prefix_stale(prefix, true, true, &mut || {});
+        let mut finish = |prefix: &Prefix| {
+            paged.finish_prefix_stale(prefix, true, true, &mut |_| {}, &mut || {})
+        };
         let mut first = prefixes.clone();
         first.retain(&mut finish);
         assert_eq!(first, changed, "{family:?}");
@@ -9690,7 +9837,7 @@ mod tests {
         rib.insert(no_llgr);
         rib.mark_stale((Afi::Ipv4, Safi::Unicast));
         let mut intern = crate::attr_intern::AttrInternTable::new();
-        assert!(rib.promote_prefix_to_llgr_stale(&key, &mut intern, &mut || {}));
+        assert!(rib.promote_prefix_to_llgr_stale(&key, &mut intern, &mut |_| {}, &mut || {}));
         let ordinary = rib.get(&key, 0).expect("ordinary route must be promoted");
         assert!(ordinary.is_llgr_stale);
         assert!(!ordinary.is_stale);

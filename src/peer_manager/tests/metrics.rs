@@ -2183,6 +2183,11 @@ async fn bmp_peer_source_drops_seeded_only_when_bmp_configured() {
         "state_query_timeout",
         "no_stats_available",
     ];
+    let rib_reasons = [
+        "batch_over_limit",
+        "rib_in_post_channel_full",
+        "rib_in_post_channel_closed",
+    ];
 
     // Without BMP configured: neighbor gets non-BMP alert counters, not bmp_source_drops_total.
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
@@ -2207,8 +2212,9 @@ async fn bmp_peer_source_drops_seeded_only_when_bmp_configured() {
         );
     }
 
-    // With BMP configured: neighbor gets all four bmp_source_drops_total series at 0,
-    // and deleting the neighbor reaps them.
+    // With BMP configured: neighbor gets the four session/peer-manager
+    // bmp_source_drops_total series at 0; RIB reasons wait for their post-policy
+    // context registration, and deleting the neighbor reaps the seeded series.
     let (_cmd_tx2, cmd_rx2) = mpsc::channel(16);
     let (rib_tx2, _rib_rx2) = mpsc::channel(64);
     let (bmp_tx, _bmp_rx) = mpsc::channel(16);
@@ -2229,6 +2235,13 @@ async fn bmp_peer_source_drops_seeded_only_when_bmp_configured() {
             bmp_source_drop_metric(&metrics_bmp, label, reason),
             Some(0.0),
             "with BMP, bmp_source_drops_total ({reason}) must seed at 0"
+        );
+    }
+    for reason in rib_reasons {
+        assert_eq!(
+            bmp_source_drop_metric(&metrics_bmp, label, reason),
+            None,
+            "RIB bmp_source_drops_total ({reason}) must wait for post context"
         );
     }
     mgr_bmp.delete_peer(key(addr), false).await.unwrap();

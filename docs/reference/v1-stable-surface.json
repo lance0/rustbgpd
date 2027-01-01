@@ -126,7 +126,7 @@
     "stable_types": [
       {"definition": "BgpRoleConfig", "schema_sha256": "405d48a461a859ace9cc394323b19985311b1e1c8ad6df52470d0f91e3edf45d"},
       {"definition": "BmpIdentityConflict", "schema_sha256": "8234d2cc20387c80e272d661131676b47380b992f641370783f306c8667fa5f2"},
-      {"definition": "BmpMonitorView", "schema_sha256": "dec0dcdce7c5514ca4be543940f036bbe33e9223f12404ca66fc5d82b552ba16"},
+      {"definition": "BmpMonitorView", "schema_sha256": "2fd0e79412e1fa72cf32e45e071626f6e3d53509e9dfc8d1094540be946f3449"},
       {"definition": "ConfigEpoch", "schema_sha256": "f7c7a4659ddb1441631d1f093429a36aca8dc11bf21d508aa6cd2bb9934bcd90"},
       {"definition": "GrpcEnforcementConfig", "schema_sha256": "191a2c9e85eefb3a60509df99e81edc496c422170b0bbd24961d9030de42f588"},
       {"definition": "GrpcMaxTierConfig", "schema_sha256": "244b9b776ca119f3c7af0e3fcfafac568318e3d830a9086e5de9646b923b83c8"},

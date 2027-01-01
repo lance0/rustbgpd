@@ -1,4 +1,4 @@
-reviewed: a50fc7676756c5f2
+reviewed: eff91266005f0c67
 src/peer_manager/inbound.rs PeerManager::dynamic_takeover_in_range fdede172047fae97
 src/peer_manager/inbound.rs PeerManager::spawn_pending_inbound b566a3e82c37c39b
 src/peer_manager/inbound.rs PeerManager::close_silent_candidate eebf675b673efff3
@@ -29,5 +29,5 @@ crates/transport/src/session/inbound.rs PeerSession::hand_off_rib_backlog e5e4e9
 crates/transport/src/session/inbound.rs PeerSession::queue_session_end ddf4fa7e20b5d2ad
 crates/transport/src/session/inbound.rs late_session_end fc10f5a540ff3e96
 crates/rib/src/manager/peer_lifecycle.rs RibManager::late_session_end_is_stale b084dc6bae5f6898
-crates/rib/src/manager/peer_lifecycle.rs RibManager::classify_session_teardown 2aa05673cafc92f2
+crates/rib/src/manager/peer_lifecycle.rs RibManager::classify_session_teardown 10a060c1f4cf45d7
 crates/rib/src/manager/peer_lifecycle.rs RibManager::fail_over_registration 994862bb3422da85

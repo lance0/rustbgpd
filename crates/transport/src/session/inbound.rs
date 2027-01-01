@@ -5659,6 +5659,7 @@ fn is_registration_context(update: &RibUpdate) -> bool {
             | RibUpdate::SetPeerEnhancedRouteRefresh { .. }
             | RibUpdate::SetPeerPolicyContext { .. }
             | RibUpdate::SetPeerSourceContext { .. }
+            | RibUpdate::SetPeerBmpRibInPostContext { .. }
             | RibUpdate::SetPeerWithheldFamilies { .. }
     )
 }

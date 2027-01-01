@@ -204,6 +204,7 @@ impl RibManager {
             || super::replacement_readiness_checkpoint_at(&readiness, "retained_end_purge", false);
         let mut cleanup =
             || super::replacement_readiness_checkpoint_at(&readiness, "gr_intern_cleanup", false);
+        let bmp_in_post = self.bmp_in_post_wanted();
         let Some(rib) = self.ribs.get_mut(&peer) else {
             return RetainedEnd::Nothing;
         };
@@ -234,6 +235,11 @@ impl RibManager {
         if keys.is_empty() {
             return RetainedEnd::Nothing;
         }
+        let bmp_in_post_keys = if bmp_in_post {
+            keys.clone()
+        } else {
+            Vec::new()
+        };
         info!(%peer, routes = keys.len(), "ending the retained routes of a retired session");
         let routes = keys.len();
         let mut affected = HashSet::with_capacity(routes);
@@ -244,6 +250,7 @@ impl RibManager {
             }
         }
         let lens = rib.unicast_lens();
+        self.emit_bmp_in_post_changes(peer, &bmp_in_post_keys, &[]);
         self.stamp_received_write(peer);
         if let Some(label) = Self::owned_label(peer) {
             super::helpers::set_rib_prefixes(

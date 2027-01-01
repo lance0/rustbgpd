@@ -1197,11 +1197,13 @@ groups:
             sweep; inspect table scale and retained-key pressure.
 
       - alert: BmpSourceDrops
-        # The per-peer PeerSession→BmpManager channel is lossy by design
-        # (it never backpressures the session). channel_full/channel_closed
-        # mean a source event or report was lost. state_query_timeout and
-        # no_stats_available mean one periodic report was omitted and will be
-        # retried next tick.
+        # The per-peer BMP source taps are lossy by design (they never
+        # backpressure the session or RIB). channel_full/channel_closed mean
+        # a PeerSession/PeerManager source event or report was lost;
+        # state_query_timeout and no_stats_available mean one periodic report
+        # was omitted and will be retried next tick. batch_over_limit and
+        # rib_in_post_channel_full trigger a fresh table on reconnect.
+        # rib_in_post_channel_closed means the BMP manager stopped.
         expr: increase(bmp_source_drops_total[10m]) > 0
         for: 0m
         labels:
@@ -1217,8 +1219,12 @@ groups:
             increment means a source-channel event or report was lost; a
             state_query_timeout or no_stats_available increment means one
             periodic report was omitted and will be retried on the next tick.
-            Check bmp_stream_diverged for authoritative per-peer divergence,
-            then inspect source-channel pressure and session responsiveness.
+            After batch_over_limit or rib_in_post_channel_full, post-policy
+            collectors reconnect for a fresh table. For rib_in_post_channel_closed,
+            the BMP manager has stopped. Check the daemon logs and restart
+            rustbgpd to restore collection.
+            For session drops, check bmp_stream_diverged and inspect source-channel
+            pressure and session responsiveness.
 
       - alert: BmpStreamDiverged
         expr: bmp_stream_diverged == 1

@@ -74,6 +74,17 @@ fn bmp_monitor_rib_out_post_accepted() {
 }
 
 #[test]
+fn bmp_monitor_rib_in_post_accepted() {
+    let config = parse(&bmp_toml(r#"monitor = ["rib_in_post"]"#)).unwrap();
+    let bmp = config.bmp.as_ref().unwrap();
+    assert_eq!(
+        bmp.collectors[0].monitor,
+        vec![BmpMonitorView::RibInPost],
+        "RFC 7854 post-policy Adj-RIB-In is selectable on its own"
+    );
+}
+
+#[test]
 fn bmp_monitor_loc_rib_accepted() {
     let config = parse(&bmp_toml(r#"monitor = ["loc_rib"]"#)).unwrap();
     let bmp = config.bmp.as_ref().unwrap();
@@ -88,7 +99,7 @@ fn bmp_monitor_loc_rib_accepted() {
 fn bmp_empty_monitor_rejected() {
     let err = parse(&bmp_toml("monitor = []")).unwrap_err();
     assert!(matches!(err, ConfigError::InvalidBmpCollector { .. }));
-    for view in ["rib_in_pre", "rib_out_post", "loc_rib"] {
+    for view in ["rib_in_pre", "rib_in_post", "rib_out_post", "loc_rib"] {
         assert!(err.to_string().contains(view), "{view}: {err}");
     }
 }

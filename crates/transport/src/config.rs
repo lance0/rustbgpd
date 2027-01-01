@@ -1102,6 +1102,13 @@ pub struct TransportConfig {
     /// event channel is not doubled for collectors that never see the
     /// rib-out stream.
     pub bmp_rib_out: bool,
+    /// Mirror inbound raw UPDATEs for pre-policy BMP. Set from the
+    /// configured collectors so a collector monitoring only post-policy
+    /// Adj-RIB-In does not cause raw UPDATE mirroring.
+    pub bmp_rib_in_pre: bool,
+    /// Send the per-peer post-policy table-dump context (AS4 and
+    /// Add-Path receive framing) and enable the RIB post-policy BMP feed.
+    pub bmp_rib_in_post: bool,
     /// Slow-peer detection backlog threshold, as a percentage of the
     /// writer's outbound bulk-buffer capacity (1–100). The peer is a
     /// slow-peer candidate while its buffered outbound frames stay at
@@ -1280,6 +1287,8 @@ impl TransportConfig {
             local_revalidation: false,
             retain_pre_policy: false,
             bmp_rib_out: false,
+            bmp_rib_in_pre: true,
+            bmp_rib_in_post: false,
             slow_peer_threshold_pct: DEFAULT_SLOW_PEER_THRESHOLD_PCT,
             slow_peer_duration: DEFAULT_SLOW_PEER_DURATION_SECS,
             slow_peer_isolation: false,
