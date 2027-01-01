@@ -12,3 +12,13 @@
   importer translates FRR `as-override` and GoBGP `replace-peer-as`. It
   warns about FRR settings that differ: an `allowas-in` number per family, and
   `as-override` together with `local-as`.
+- Dial a neighbor on another TCP port with
+  [`remote_port`](../docs/reference/configuration.md#connecting-to-the-neighbor).
+  The importer translates it from FRR, BIRD and GoBGP.
+- Let a neighbor open the connection and never dial it with
+  [`passive`](../docs/reference/configuration.md#connecting-to-the-neighbor).
+  The importer translates it from FRR, BIRD and GoBGP.
+- Set how soon rustbgpd dials a neighbor again with
+  [`connect_retry_time`](../docs/reference/configuration.md#connecting-to-the-neighbor),
+  1 to 300 seconds. The importer translates it from FRR, BIRD and GoBGP and
+  reports that rustbgpd doubles the wait on repeated failures.

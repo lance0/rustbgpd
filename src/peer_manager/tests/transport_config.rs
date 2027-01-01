@@ -262,6 +262,9 @@ fn build_transport_config_reflects_every_transport_field() {
         session_options: rustbgpd_transport::SessionOptions {
             allow_own_as: Some(2),
             as_override: Some(true),
+            remote_port: Some(1179),
+            passive: Some(true),
+            connect_retry_time: Some(20),
         },
         hold_time: Some(240),
         send_hold_time: Some(600),
@@ -413,6 +416,9 @@ fn build_transport_config_reflects_every_transport_field() {
     let t = mgr.build_transport_config(&config);
 
     assert_eq!(t.remote_addr.ip(), *address, "address");
+    assert_eq!(t.remote_addr.port(), 1179, "remote_port");
+    assert!(t.peer.passive, "passive");
+    assert_eq!(t.peer.connect_retry_secs, 20, "connect_retry_time");
     assert_eq!(t.peer_interface, *interface, "interface");
     assert_eq!(t.vrf, *vrf, "vrf");
     assert_eq!(t.peer_scope_id, *scope_id, "scope_id");

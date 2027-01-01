@@ -969,7 +969,13 @@ pub(crate) fn parse_presence_aware_create(
                 })
         })
         .transpose()?;
-    let session_options = session_options_from_proto(config.allow_own_as, config.as_override)?;
+    let session_options = session_options_from_proto(
+        config.allow_own_as,
+        config.as_override,
+        config.remote_port,
+        config.passive,
+        config.connect_retry_time,
+    )?;
     if config.hold_time > 0 && config.hold_time < 3 {
         return Err(Status::invalid_argument("hold_time must be 0 or >= 3"));
     }
@@ -1073,11 +1079,30 @@ pub(crate) fn parse_presence_aware_create(
     }))
 }
 
+fn u16_within(
+    field: &str,
+    value: Option<u32>,
+    range: std::ops::RangeInclusive<u16>,
+) -> Result<Option<u16>, Status> {
+    let Some(value) = value else { return Ok(None) };
+    match u16::try_from(value) {
+        Ok(value) if range.contains(&value) => Ok(Some(value)),
+        _ => Err(Status::invalid_argument(format!(
+            "{field} must be between {} and {}",
+            range.start(),
+            range.end()
+        ))),
+    }
+}
+
 /// Session options of a neighbor or peer-group request. The config layer
 /// checks the values; only ones its types cannot hold are refused here.
 pub(crate) fn session_options_from_proto(
     allow_own_as: Option<u32>,
     as_override: Option<bool>,
+    remote_port: Option<u32>,
+    passive: Option<bool>,
+    connect_retry_time: Option<u32>,
 ) -> Result<rustbgpd_transport::SessionOptions, Status> {
     Ok(rustbgpd_transport::SessionOptions {
         allow_own_as: allow_own_as
@@ -1085,6 +1110,9 @@ pub(crate) fn session_options_from_proto(
             .transpose()
             .map_err(|_| Status::invalid_argument("allow_own_as must be between 0 and 10"))?,
         as_override,
+        remote_port: u16_within("remote_port", remote_port, 1..=65535)?,
+        passive,
+        connect_retry_time: u16_within("connect_retry_time", connect_retry_time, 1..=300)?,
     })
 }
 
@@ -1177,6 +1205,9 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
         local_asn_mode: info.local_asn_mode.map(|mode| mode.as_str().to_string()),
         allow_own_as: info.session_options.allow_own_as.map(u32::from),
         as_override: info.session_options.as_override,
+        remote_port: info.session_options.remote_port.map(u32::from),
+        passive: info.session_options.passive,
+        connect_retry_time: info.session_options.connect_retry_time.map(u32::from),
         description: info.description.clone(),
         hold_time: info.hold_time.map_or(0, u32::from),
         min_hold_time: info.min_hold_time.map(u32::from),
@@ -6855,6 +6886,9 @@ mod tests {
         info.remove_private_as = RemovePrivateAs::All;
         info.session_options.allow_own_as = Some(3);
         info.session_options.as_override = Some(true);
+        info.session_options.remote_port = Some(1179);
+        info.session_options.passive = Some(true);
+        info.session_options.connect_retry_time = Some(20);
         info.local_role = Some(BgpRole::RouteServer);
         info.strict_role = true;
         info.remote_role = Some(BgpRole::RouteServerClient);
@@ -6872,6 +6906,9 @@ mod tests {
         assert_eq!(config.remove_private_as, "all");
         assert_eq!(config.allow_own_as, Some(3));
         assert_eq!(config.as_override, Some(true));
+        assert_eq!(config.remote_port, Some(1179));
+        assert_eq!(config.passive, Some(true));
+        assert_eq!(config.connect_retry_time, Some(20));
         assert_eq!(config.role, "route_server");
         assert!(config.strict_role);
         assert_eq!(state.local_role, "route_server");

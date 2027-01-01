@@ -545,6 +545,12 @@ pub struct JsonNeighborDetail {
     pub allow_own_as: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub as_override: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_retry_time: Option<u32>,
     pub remote_asn: u32,
     /// See [`JsonNeighbor::remote_asn_mode`].
     pub remote_asn_mode: &'static str,
@@ -2535,6 +2541,9 @@ mod tests {
             local_asn_mode: None,
             allow_own_as: None,
             as_override: None,
+            remote_port: None,
+            passive: None,
+            connect_retry_time: None,
             remote_asn: 65002,
             remote_asn_mode: "numeric",
             learned_peer_address: String::new(),

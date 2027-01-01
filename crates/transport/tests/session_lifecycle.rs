@@ -316,6 +316,53 @@ async fn wait_for_fsm_state(handle: &PeerHandle, expected: SessionState) {
     .unwrap_or_else(|_| panic!("FSM did not reach {expected:?} within 2s"));
 }
 
+/// A passive session dials nobody and waits in Active. The connection that the
+/// neighbor opens becomes the session at once.
+#[tokio::test]
+async fn a_passive_session_waits_for_the_neighbor() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = transport_config(listener.local_addr().unwrap());
+    config.peer.passive = true;
+    config.peer.connect_retry_secs = 1;
+    let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(64);
+    let metrics = BgpMetrics::new();
+    let waiting = PeerHandle::spawn(
+        config.clone(),
+        metrics.clone(),
+        rib_tx.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    waiting.start().await.unwrap();
+    wait_for_fsm_state(&waiting, SessionState::Active).await;
+    // Longer than two retry intervals.
+    let dialed = tokio::time::timeout(Duration::from_millis(2500), listener.accept()).await;
+    assert!(dialed.is_err(), "a passive session opened a connection");
+    wait_for_fsm_state(&waiting, SessionState::Active).await;
+    waiting.shutdown().await.unwrap().unwrap();
+
+    let mut neighbor = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    let session = PeerHandle::spawn_inbound(
+        config, metrics, rib_tx, None, None, accepted, None, None, None, false,
+    );
+    session.start().await.unwrap();
+    let open = tokio::time::timeout(
+        Duration::from_secs(3),
+        read_bgp_message(&mut neighbor, &mut BytesMut::new()),
+    )
+    .await
+    .expect("the accepted connection becomes the session");
+    assert!(matches!(open, Message::Open(_)), "{open:?}");
+    session.shutdown().await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn full_handshake_reaches_established() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

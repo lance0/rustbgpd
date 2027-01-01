@@ -3141,6 +3141,9 @@ fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)>
         | "route_server_client"
         | "allow_own_as"
         | "as_override"
+        | "remote_port"
+        | "passive"
+        | "connect_retry_time"
         | "send_non_transitive_extended_communities"
         | "per_client_best"
         | "next_hop_ownership"
@@ -3280,6 +3283,7 @@ fn render_json_config_value(value: &serde_json::Value) -> String {
 }
 
 /// Describe which fields changed between two `Neighbor` configurations.
+#[expect(clippy::too_many_lines, reason = "one comparison per field")]
 pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldChange> {
     let mut changes = Vec::new();
 
@@ -3343,6 +3347,9 @@ pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldCha
     cmp_field!(local_asn_mode);
     cmp_field!(allow_own_as);
     cmp_field!(as_override);
+    cmp_field!(remote_port);
+    cmp_field!(passive);
+    cmp_field!(connect_retry_time);
     cmp_field!(local_ipv6_nexthop);
     cmp_field!(route_reflector_client);
     cmp_field!(orr_vantage);
@@ -3563,6 +3570,9 @@ fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
         && old.local_asn_mode == new.local_asn_mode
         && old.allow_own_as == new.allow_own_as
         && old.as_override == new.as_override
+        && old.remote_port == new.remote_port
+        && old.passive == new.passive
+        && old.connect_retry_time == new.connect_retry_time
         && old.local_ipv6_nexthop == new.local_ipv6_nexthop
         && old.route_reflector_client == new.route_reflector_client
         && old.orr_vantage == new.orr_vantage
@@ -5140,6 +5150,15 @@ impl Config {
             neighbor.as_override = neighbor
                 .as_override
                 .or_else(|| group.and_then(|group| group.as_override));
+            neighbor.remote_port = neighbor
+                .remote_port
+                .or_else(|| group.and_then(|group| group.remote_port));
+            neighbor.passive = neighbor
+                .passive
+                .or_else(|| group.and_then(|group| group.passive));
+            neighbor.connect_retry_time = neighbor
+                .connect_retry_time
+                .or_else(|| group.and_then(|group| group.connect_retry_time));
             neighbor.route_reflector_client = Some(
                 neighbor
                     .route_reflector_client
@@ -9877,6 +9896,9 @@ pub fn describe_peer_group_changes(
     }
     cmp_field!(allow_own_as);
     cmp_field!(as_override);
+    cmp_field!(remote_port);
+    cmp_field!(passive);
+    cmp_field!(connect_retry_time);
     cmp_field!(local_ipv6_nexthop);
     cmp_field!(route_reflector_client);
     cmp_field!(orr_vantage);
@@ -9991,6 +10013,9 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
         local_asn_mode: _,
         allow_own_as: _,
         as_override: _,
+        remote_port: _,
+        passive: _,
+        connect_retry_time: _,
         local_ipv6_nexthop: _,
         route_reflector_client: _,
         orr_vantage: _,

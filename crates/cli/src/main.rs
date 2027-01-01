@@ -1602,6 +1602,18 @@ enum NeighborAction {
         /// Turn off as_override inherited from a peer group
         #[arg(long)]
         no_as_override: bool,
+        /// TCP port to dial the neighbor on (default 179)
+        #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u32).range(1..=65535))]
+        remote_port: Option<u32>,
+        /// Never dial the neighbor, only accept its connection
+        #[arg(long, conflicts_with = "no_passive")]
+        passive: bool,
+        /// Dial the neighbor even if its peer group is passive
+        #[arg(long)]
+        no_passive: bool,
+        /// Seconds to wait before dialing again (default 5), doubled on repeated failures
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(1..=300))]
+        connect_retry_time: Option<u32>,
         /// Restart delay after a max-prefix teardown (must be greater than zero)
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max_prefix_restart_seconds: Option<u32>,
@@ -5449,6 +5461,10 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
                     allow_own_as,
                     as_override,
                     no_as_override,
+                    remote_port,
+                    passive,
+                    no_passive,
+                    connect_retry_time,
                     max_prefix_restart_seconds,
                     families,
                     required_families,
@@ -5495,6 +5511,11 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
                         as_override: as_override
                             .then_some(true)
                             .or_else(|| no_as_override.then_some(false)),
+                        remote_port,
+                        passive: passive
+                            .then_some(true)
+                            .or_else(|| no_passive.then_some(false)),
+                        connect_retry_time,
                         max_prefix_restart_seconds,
                         families,
                         required_families,

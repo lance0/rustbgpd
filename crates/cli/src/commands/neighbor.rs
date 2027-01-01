@@ -686,6 +686,9 @@ fn json_neighbor_detail(n: &crate::proto::NeighborState) -> JsonNeighborDetail {
             .map(ToOwned::to_owned),
         allow_own_as: cfg.and_then(|c| c.allow_own_as),
         as_override: cfg.and_then(|c| c.as_override),
+        remote_port: cfg.and_then(|c| c.remote_port),
+        passive: cfg.and_then(|c| c.passive),
+        connect_retry_time: cfg.and_then(|c| c.connect_retry_time),
         remote_asn: cfg.map(|c| c.remote_asn).unwrap_or(0),
         remote_asn_mode: output::remote_asn_mode_label(cfg),
         learned_peer_address: n.learned_peer_address.clone(),
@@ -953,6 +956,15 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     }
     if !retained && let Some(on) = cfg.and_then(|c| c.as_override) {
         rows.field(0, "AS Override", on);
+    }
+    if !retained && let Some(value) = cfg.and_then(|c| c.remote_port) {
+        rows.field(0, "Remote Port", value);
+    }
+    if !retained && let Some(value) = cfg.and_then(|c| c.passive) {
+        rows.field(0, "Passive", value);
+    }
+    if !retained && let Some(value) = cfg.and_then(|c| c.connect_retry_time) {
+        rows.field(0, "Connect Retry Time", value);
     }
     if let Some(discovery) = output::discovery_state_label(n) {
         let learned = if n.learned_peer_address.is_empty() {
@@ -1844,6 +1856,9 @@ pub struct AddNeighborOpts {
     pub local_asn_mode: Option<String>,
     pub allow_own_as: Option<u32>,
     pub as_override: Option<bool>,
+    pub remote_port: Option<u32>,
+    pub passive: Option<bool>,
+    pub connect_retry_time: Option<u32>,
     pub max_prefix_restart_seconds: Option<u32>,
     pub families: Vec<String>,
     pub required_families: Vec<String>,
@@ -1909,6 +1924,9 @@ fn add_neighbor_request(address: &str, opts: AddNeighborOpts) -> AddNeighborRequ
                 local_asn_mode: opts.local_asn_mode,
                 allow_own_as: opts.allow_own_as,
                 as_override: opts.as_override,
+                remote_port: opts.remote_port,
+                passive: opts.passive,
+                connect_retry_time: opts.connect_retry_time,
                 description: opts.description.unwrap_or_default(),
                 hold_time: opts.hold_time.unwrap_or(0),
                 min_hold_time: opts.min_hold_time,
@@ -2757,6 +2775,9 @@ mod tests {
                 local_asn_mode: None,
                 allow_own_as: None,
                 as_override: None,
+                remote_port: None,
+                passive: None,
+                connect_retry_time: None,
             }),
             state: 6,
             uptime_seconds: u64::MAX,
@@ -4142,6 +4163,9 @@ Last Error:                  last_error-value
             local_asn_mode: None,
             allow_own_as: None,
             as_override: None,
+            remote_port: None,
+            passive: None,
+            connect_retry_time: None,
             max_prefix_restart_seconds: None,
             families: Vec::new(),
             required_families: Vec::new(),

@@ -920,6 +920,14 @@ pub struct SessionOptions {
     /// Put our AS in place of the neighbor's in the `AS_PATH` of exported
     /// routes. eBGP only, and not for a route-server client.
     pub as_override: Option<bool>,
+    /// TCP port to dial, when it is not 179. `remote_addr` holds it too.
+    pub remote_port: Option<u16>,
+    /// Wait for the neighbor's connection and never dial it. The session's
+    /// `PeerConfig::passive` holds it too.
+    pub passive: Option<bool>,
+    /// Seconds before another dial, when it is not 5. The session's
+    /// `PeerConfig::connect_retry_secs` holds it too.
+    pub connect_retry_time: Option<u16>,
 }
 
 /// Transport-layer configuration for a single BGP peer.

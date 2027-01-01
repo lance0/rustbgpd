@@ -1198,18 +1198,24 @@ fn neighbor_line(
             let family = af.copied().unwrap_or(Af::V4).family();
             state.family_option(&peer, ("as-override", family.expect("checked")), 1);
         }
+        ["passive"] => entry(model, state, &peer, line).options().passive = Some(true),
+        ["port", port] if port.parse::<u16>().is_ok_and(|port| port != 0) => {
+            entry(model, state, &peer, line).options().remote_port = port.parse().ok();
+        }
         ["description", ..] => {
             let description = attr[1..].join(" ");
             entry(model, state, &peer, line).description(description);
         }
         // FRR's `timers connect <N>` sets the TCP connect-retry timer, not
         // the keepalive/hold pair.
-        ["timers", "connect", ..] => skip(
-            model,
-            line,
-            text.to_owned(),
-            "rustbgpd has no setting for the TCP connect-retry timer; it uses its own backoff",
-        ),
+        ["timers", "connect", secs] => {
+            let mut options = *entry(model, state, &peer, line).options();
+            if options.set_connect_retry_time(secs.parse().ok(), &mut model.warnings) {
+                *entry(model, state, &peer, line).options() = options;
+            } else {
+                skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
+            }
+        }
         ["timers", "delayopen", ..] => skip(
             model,
             line,

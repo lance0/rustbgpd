@@ -703,13 +703,25 @@ message NeighborConfig {
   optional string local_asn_mode = 26;
   // Accept a received route whose AS_PATH holds our own AS, up to this many
   // times (0 to 10, default 0: refuse it as a loop). On AddNeighbor, omit to
-  // inherit any peer_group value. On reads, the effective value, absent when
-  // it is 0.
+  // inherit any peer_group value. On reads, the effective value; 0 only when
+  // the neighbor itself writes it.
   optional uint32 allow_own_as = 27;
   // Put our AS in place of the neighbor's in the AS_PATH of exported routes
   // (eBGP only). Omitted inherits the peer group's value, or false. Reads
-  // omit it when it is false.
+  // show false only when the neighbor itself writes it.
   optional bool as_override = 28;
+  // TCP port to dial the neighbor on (1-65535). Omitted inherits the peer
+  // group's value, or 179. Reads show 179 only when the neighbor itself
+  // writes it.
+  optional uint32 remote_port = 29;
+  // Never dial the neighbor, only accept its connection. Omitted inherits the
+  // peer group's value, or false. Reads show false only when the neighbor
+  // itself writes it.
+  optional bool passive = 30;
+  // Seconds to wait before dialing again (1-300), doubled on repeated failures.
+  // Omitted inherits the peer group's value, or 5. Reads show 5 only when the
+  // neighbor itself writes it.
+  optional uint32 connect_retry_time = 31;
 }
 
 // A neighbor's remote ASN matching mode (TOML remote_asn = a number,
@@ -1771,6 +1783,12 @@ message PeerGroupDefinition {
   // Put our AS in place of the neighbor's in the AS_PATH of exported routes
   // (eBGP only), inherited by neighbors in this group.
   optional bool as_override = 36;
+  // TCP port to dial neighbors in this group on (1-65535).
+  optional uint32 remote_port = 37;
+  // Never dial neighbors in this group, only accept their connections.
+  optional bool passive = 38;
+  // Seconds to wait before dialing neighbors in this group again (1-300).
+  optional uint32 connect_retry_time = 39;
 }
 
 message NamedPeerGroup {

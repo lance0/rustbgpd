@@ -2389,7 +2389,7 @@ fn frr_mixed_transports_and_interface_overrides_do_not_inherit_the_wrong_bind() 
 }
 
 #[test]
-fn gobgp_imports_only_the_local_address_from_transport() {
+fn gobgp_reports_the_transport_keys_it_does_not_translate() {
     let source = r#"[global.config]
 as = 64500
 router-id = "192.0.2.10"
@@ -2400,6 +2400,7 @@ peer-as = 64501
 [neighbors.transport.config]
 local-address = "192.0.2.10"
 passive-mode = true
+mtu-discovery = true
 "#;
     let imported = import_source(SourceFormat::Gobgp, "go.toml", source).unwrap();
     let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
@@ -2407,6 +2408,7 @@ passive-mode = true
         doc["neighbors"][0]["local_address"].as_str(),
         Some("192.0.2.10")
     );
+    assert_eq!(doc["neighbors"][0]["passive"].as_bool(), Some(true));
     assert!(
         imported
             .report
@@ -3114,20 +3116,23 @@ fn frr_timers_connect_does_not_replace_hold_time() {
     let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
     let n = &doc["neighbors"].as_array().expect("neighbors")[0];
     assert_eq!(n["hold_time"].as_integer(), Some(9));
-    assert!(
-        imported.report.warnings.is_empty(),
-        "timers connect is a skip, not a keepalive/hold warning: {:?}",
-        imported.report.warnings
-    );
+    let [warning] = imported.report.warnings.as_slice() else {
+        panic!(
+            "only the longer waits are reported: {:?}",
+            imported.report.warnings
+        );
+    };
+    assert!(warning.contains("doubles this wait"), "{warning}");
     assert!(
         imported
             .report
             .skipped
             .iter()
-            .any(|s| s.stanza.contains("timers connect")),
+            .all(|s| !s.stanza.contains("timers connect")),
         "{:?}",
         imported.report.skipped
     );
+    assert_eq!(n["connect_retry_time"].as_integer(), Some(1));
     assert!(
         imported
             .report
@@ -4041,7 +4046,7 @@ fn bird_single_quoted_template_names_resolve_inheritance() {
 }
 
 #[test]
-fn bird_neighbor_and_local_dropped_port_options_warn() {
+fn bird_neighbor_port_translates_and_local_port_warns() {
     let source = "router id 192.0.2.10;\n\
                   protocol bgp p_port {\n\
                     local 192.0.2.10 port 1179 as 65500;\n\
@@ -4058,15 +4063,7 @@ fn bird_neighbor_and_local_dropped_port_options_warn() {
         "{:?}",
         imported.report.warnings
     );
-    assert!(
-        imported
-            .report
-            .warnings
-            .iter()
-            .any(|w| w.contains("p_port") && w.contains("port 2179")),
-        "{:?}",
-        imported.report.warnings
-    );
+    assert!(imported.config_toml.contains("remote_port = 2179"));
     assert_eq!(imported.report.exit_code, 2);
 }
 
@@ -7210,4 +7207,153 @@ fn bird_literal_define_used_in_bgp_is_not_reported_as_untranslated() {
         "an expression define is still reported: {:?}",
         imported.report.skipped
     );
+}
+
+#[test]
+fn the_port_to_dial_translates_from_all_three_sources() {
+    let frr = "router bgp 65001\n bgp router-id 192.0.2.1\n neighbor 192.0.2.2 remote-as 65002\n \
+        neighbor 192.0.2.2 port 1179\n neighbor 192.0.2.3 remote-as 65003\n \
+        neighbor 192.0.2.3 port 0\n!\n";
+    let bird = "router id 192.0.2.1;\nprotocol bgp a {\n  local as 65001;\n  \
+        neighbor 192.0.2.2 port 1179 as 65002;\n  ipv4;\n}\nprotocol bgp b {\n  local as 65001;\n  \
+        neighbor 192.0.2.3 port 0 as 65003;\n  ipv4;\n}\n";
+    let gobgp = "[global.config]\nas = 65001\nrouter-id = \"192.0.2.1\"\n\
+        [[neighbors]]\n[neighbors.config]\nneighbor-address = \"192.0.2.2\"\npeer-as = 65002\n\
+        [neighbors.transport.config]\nremote-port = 1179\n\
+        [[neighbors]]\n[neighbors.config]\nneighbor-address = \"192.0.2.3\"\npeer-as = 65003\n\
+        [neighbors.transport.config]\nremote-port = 0\n";
+    for (format, source) in [
+        (SourceFormat::Frr, frr),
+        (SourceFormat::Bird, bird),
+        (SourceFormat::Gobgp, gobgp),
+    ] {
+        let imported = import_source(format, "source", source).expect("translates");
+        let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid TOML");
+        let port = |owner| emitted(&doc, owner, "remote_port").and_then(toml::Value::as_integer);
+        assert_eq!(
+            port("192.0.2.2"),
+            Some(1179),
+            "{format:?}\n{}",
+            imported.config_toml
+        );
+        assert_eq!(
+            port("192.0.2.3"),
+            None,
+            "{format:?}\n{}",
+            imported.config_toml
+        );
+        let report = &imported.report;
+        assert_eq!(
+            report.skipped.len() + report.warnings.len(),
+            1,
+            "only the unusable port is reported: {:?} {:?}",
+            report.skipped,
+            report.warnings
+        );
+    }
+}
+
+/// BIRD keeps a template's port until a protocol writes one, 179 included.
+#[test]
+fn a_bird_protocol_can_leave_the_port_of_its_template() {
+    let source = "router id 192.0.2.1;\ntemplate bgp T {\n  local as 65001;\n  \
+        neighbor 192.0.2.9 port 1179 as 65009;\n  ipv4;\n}\n\
+        protocol bgp a from T {\n  neighbor 192.0.2.2 port 179 as 65002;\n}\n\
+        protocol bgp b from T {\n  neighbor 192.0.2.3 as 65003;\n}\n";
+    let imported = import_source(SourceFormat::Bird, "source", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid TOML");
+    let port = |owner| {
+        emitted(&doc, owner, "remote_port")
+            .or_else(|| emitted(&doc, "T", "remote_port"))
+            .and_then(toml::Value::as_integer)
+    };
+    let config = &imported.config_toml;
+    assert_eq!(port("192.0.2.2"), Some(179), "{config}");
+    assert_eq!(port("192.0.2.3"), Some(1179), "{config}");
+}
+
+/// A group's setting reaches its members unless one turns it off.
+#[test]
+fn passive_translates_from_all_three_sources() {
+    let frr = "router bgp 65001\n bgp router-id 192.0.2.1\n neighbor G peer-group\n \
+        neighbor G remote-as 65002\n neighbor G passive\n neighbor 192.0.2.2 peer-group G\n!\n";
+    let bird = "router id 192.0.2.1;\ntemplate bgp G {\n  local as 65001;\n  passive;\n  ipv4;\n}\n\
+        protocol bgp a from G {\n  neighbor 192.0.2.2 as 65002;\n}\n\
+        protocol bgp b from G {\n  neighbor 192.0.2.3 as 65003;\n  passive off;\n}\n";
+    let gobgp = "[global.config]\nas = 65001\nrouter-id = \"192.0.2.1\"\n\
+        [[peer-groups]]\n[peer-groups.config]\npeer-group-name = \"G\"\n\
+        [peer-groups.transport.config]\npassive-mode = true\n\
+        [[neighbors]]\n[neighbors.config]\nneighbor-address = \"192.0.2.2\"\npeer-as = 65002\n\
+        peer-group = \"G\"\n\
+        [[neighbors]]\n[neighbors.config]\nneighbor-address = \"192.0.2.3\"\npeer-as = 65003\n\
+        peer-group = \"G\"\n[neighbors.transport.config]\npassive-mode = false\n";
+    for (format, source) in [
+        (SourceFormat::Frr, frr),
+        (SourceFormat::Bird, bird),
+        (SourceFormat::Gobgp, gobgp),
+    ] {
+        let imported = import_source(format, "source", source).expect("translates");
+        let report = &imported.report;
+        assert_eq!(
+            report.exit_code, 0,
+            "{:?} {:?}",
+            report.skipped, report.warnings
+        );
+        let config = &imported.config_toml;
+        let doc: toml::Value = toml::from_str(config).expect("valid TOML");
+        let passive = |owner| emitted(&doc, owner, "passive").and_then(toml::Value::as_bool);
+        assert_eq!(passive("G"), Some(true), "{format:?}\n{config}");
+        assert_eq!(passive("192.0.2.2"), None, "{format:?}\n{config}");
+        if format != SourceFormat::Frr {
+            assert_eq!(passive("192.0.2.3"), Some(false), "{format:?}\n{config}");
+        }
+    }
+}
+
+#[test]
+fn the_connect_retry_timer_translates_from_all_three_sources() {
+    let frr = |secs: &str| {
+        format!(
+            "router bgp 65001\n bgp router-id 192.0.2.1\n neighbor 192.0.2.2 remote-as 65002\n \
+             neighbor 192.0.2.2 timers connect {secs}\n!\n"
+        )
+    };
+    let bird = |secs: &str| {
+        format!(
+            "router id 192.0.2.1;\nprotocol bgp a {{\n  local as 65001;\n  \
+             neighbor 192.0.2.2 as 65002;\n  connect retry time {secs};\n  ipv4;\n}}\n"
+        )
+    };
+    let gobgp = |secs: &str| {
+        format!(
+            "[global.config]\nas = 65001\nrouter-id = \"192.0.2.1\"\n[[neighbors]]\n\
+             [neighbors.config]\nneighbor-address = \"192.0.2.2\"\npeer-as = 65002\n\
+             [neighbors.timers.config]\nconnect-retry = {secs}\n"
+        )
+    };
+    // The longest wait is 300 seconds. Zero is not an interval.
+    for (secs, expected) in [("20", Some(20)), ("65535", Some(300)), ("0", None)] {
+        for (format, source) in [
+            (SourceFormat::Frr, frr(secs)),
+            (SourceFormat::Bird, bird(secs)),
+            (SourceFormat::Gobgp, gobgp(secs)),
+        ] {
+            let imported = import_source(format, "source", &source).expect("translates");
+            let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid TOML");
+            let value = emitted(&doc, "192.0.2.2", "connect_retry_time");
+            assert_eq!(
+                value.and_then(toml::Value::as_integer),
+                expected,
+                "{format:?} {secs}"
+            );
+            let report = &imported.report;
+            assert_eq!(
+                report.skipped.len() + report.warnings.len(),
+                1,
+                "{format:?} {secs}: {:?} {:?}",
+                report.skipped,
+                report.warnings
+            );
+        }
+    }
 }

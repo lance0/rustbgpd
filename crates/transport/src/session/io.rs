@@ -496,6 +496,21 @@ impl PeerSession {
         }
     }
 
+    /// What a start leads to when there is nothing to dial: the connection
+    /// that the neighbor opened, or the end of a dynamic member without one.
+    pub(super) fn start_without_dialing(&mut self) -> Option<Event> {
+        if self.read_half.is_some() {
+            debug!(peer = %self.peer_label, "already connected (inbound)");
+            return Some(Event::TcpConnectionConfirmed);
+        }
+        // A neighbor accepted from a range is never dialed. Return to Idle in
+        // this turn: that cancels ConnectRetry and publishes the BackToIdle on
+        // which PeerManager removes the neighbor.
+        self.config.accepted_dynamic_range.as_ref()?;
+        self.stop_requested = true;
+        Some(Event::ManualStop { reason: None })
+    }
+
     /// Start an outbound TCP connection in the background so the main session
     /// loop can continue servicing commands while connect is in flight.
     pub(super) fn start_connect_attempt(&mut self) {

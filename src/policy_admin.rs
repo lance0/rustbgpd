@@ -232,6 +232,9 @@ pub(crate) fn apply_peer_group_definition(
         local_asn_mode,
         allow_own_as: session_options.allow_own_as,
         as_override: session_options.as_override,
+        remote_port: session_options.remote_port,
+        passive: session_options.passive,
+        connect_retry_time: session_options.connect_retry_time,
         local_ipv6_nexthop,
         route_reflector_client,
         orr_vantage,
@@ -284,6 +287,9 @@ pub(crate) fn config_peer_group_to_api(definition: &PeerGroupConfig) -> PeerGrou
         session_options: SessionOptions {
             allow_own_as: definition.allow_own_as,
             as_override: definition.as_override,
+            remote_port: definition.remote_port,
+            passive: definition.passive,
+            connect_retry_time: definition.connect_retry_time,
         },
         local_ipv6_nexthop: definition.local_ipv6_nexthop.clone(),
         route_reflector_client: definition.route_reflector_client,
@@ -632,6 +638,9 @@ fn raw_neighbor(raw: &PresenceAwareNeighborCreate) -> Result<Neighbor, ConfigErr
         local_asn_mode: raw.local_asn_mode.clone(),
         allow_own_as: raw.session_options.allow_own_as,
         as_override: raw.session_options.as_override,
+        remote_port: raw.session_options.remote_port,
+        passive: raw.session_options.passive,
+        connect_retry_time: raw.session_options.connect_retry_time,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -1183,14 +1192,24 @@ remote_asn = 65002
         let group = PeerGroupConfig {
             allow_own_as: Some(0),
             as_override: Some(true),
+            remote_port: Some(1179),
+            passive: Some(true),
+            connect_retry_time: Some(20),
             ..PeerGroupConfig::default()
         };
         let stored = apply_peer_group_definition(None, config_peer_group_to_api(&group));
         assert_eq!(stored.allow_own_as, Some(0));
         assert_eq!(stored.as_override, Some(true));
+        assert_eq!(stored.remote_port, Some(1179));
+        assert_eq!(stored.passive, Some(true));
+        assert_eq!(stored.connect_retry_time, Some(20));
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one create request names every field"
+    )]
     fn raw_neighbor_persists_canonical_family_labels() {
         let families = rustbgpd_wire::CONFIGURED_FAMILIES
             .iter()
@@ -1250,6 +1269,9 @@ remote_asn = 65002
                 session_options: SessionOptions {
                     allow_own_as: Some(0),
                     as_override: Some(false),
+                    remote_port: Some(179),
+                    passive: Some(false),
+                    connect_retry_time: Some(5),
                 },
                 ..raw.clone()
             };
@@ -1257,6 +1279,9 @@ remote_asn = 65002
             // A written default has to stay, it leaves the group's value.
             assert_eq!(neighbor.allow_own_as, Some(0));
             assert_eq!(neighbor.as_override, Some(false));
+            assert_eq!(neighbor.remote_port, Some(179));
+            assert_eq!(neighbor.passive, Some(false));
+            assert_eq!(neighbor.connect_retry_time, Some(5));
             assert_eq!(neighbor.role, Some(role));
             assert_eq!(neighbor.discard_path_attributes, Some([4, 8].into()));
         }
@@ -2306,6 +2331,9 @@ peer_group = "fabric"
                 local_asn_mode: None,
                 allow_own_as: None,
                 as_override: None,
+                remote_port: None,
+                passive: None,
+                connect_retry_time: None,
                 local_ipv6_nexthop: None,
                 route_reflector_client: None,
                 orr_vantage: None,

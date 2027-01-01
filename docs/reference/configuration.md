@@ -1392,6 +1392,9 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `local_asn_mode`       | string   | no       | `"replace"` | Inherits from `peer_group` and requires `local_asn`. See [local ASN modes](#local-asn-override-local_asn-and-local_asn_mode) for path handling. Route-server clients allow only `"replace"`. An effective mode change resets that static session. Dynamic members adopt the mode on reconnect |
 | `allow_own_as`         | u8       | no       | 0       | Accept a received route whose `AS_PATH` holds our own AS, up to this many times (1 to 10); 0 refuses it as a loop. Inherits from `peer_group`; the neighbor's value wins. See [own AS in a received path](#own-as-in-a-received-path-allow_own_as). A change resets that static session. Dynamic members adopt it on reconnect |
 | `as_override`          | bool     | no       | `false` | Put our AS in place of the neighbor's in the `AS_PATH` of exported routes, for sites that share an AS. eBGP only; refused with `route_server_client`. Inherits from `peer_group`; the neighbor's value wins. See [AS override on export](#as-override-on-export-as_override). A change resets that static session. Dynamic members adopt it on reconnect |
+| `remote_port`          | u16      | no       | 179 | TCP port to dial the neighbor on (1 to 65535). Inherits from `peer_group`; the neighbor's value wins. See [Connecting to the neighbor](#connecting-to-the-neighbor). A change resets that static session |
+| `passive`              | bool     | no       | false | Never dial the neighbor, only accept the connection that it opens. Inherits from `peer_group`; the neighbor's value wins. See [Connecting to the neighbor](#connecting-to-the-neighbor). A change resets that static session |
+| `connect_retry_time`   | u16      | no       | 5 | Seconds to wait before another attempt to connect (1 to 300), doubled on repeated failures up to 300. Inherits from `peer_group`; the neighbor's value wins. See [Connecting to the neighbor](#connecting-to-the-neighbor). A change resets that static session |
 | `local_ipv6_nexthop`   | string   | no       | --      | Override IPv6 next-hop for eBGP and next-hop-self exports (must not be a link-local, loopback, multicast, or unspecified address); also the import `next-hop self` address for IPv6 routes on a session over IPv4 transport |
 | `import_policy_chain`  | [string] | no       | --      | Named policy chain for import (mutually exclusive with inline import_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
 | `export_policy_chain`  | [string] | no       | --      | Named policy chain for export (mutually exclusive with inline export_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
@@ -2840,6 +2843,54 @@ has no equivalent. FRR differs in two points: it always puts in the AS of its
 `router bgp` line, also on a session with `local-as`, and its
 `remove-private-AS` leaves the neighbor's AS in the path.
 
+### Connecting to the neighbor
+
+rustbgpd dials every enabled neighbor and also accepts the connection that the
+neighbor opens, whichever comes first. These keys change that for one neighbor
+or a peer group:
+
+```toml
+[[neighbors]]
+address = "192.0.2.20"
+remote_asn = 64520
+remote_port = 1179
+```
+
+- `remote_port` is the TCP port to dial, 179 unless it is set. A connection
+  that the neighbor opens is matched by its address alone, so its source port
+  does not matter. Our own port is `[global].listen_port`.
+- `passive = true` never dials. The session waits in `Active` until the
+  neighbor connects. Use it behind a firewall that only lets the neighbor
+  connect, or when its address is not reachable from here. If both ends are
+  passive, the session never comes up. If the neighbor has a
+  `local_address`, `[global].listen_addresses` must contain it or be absent.
+
+  Graceful restart can keep a passive session down for longer. While FRR keeps
+  the routes of a restarting neighbor, it waits for that neighbor to connect.
+  After rustbgpd stops, FRR dials once at most. If rustbgpd is not back within
+  a second or two, or the connection broke without a NOTIFICATION, FRR dials
+  again only after our `gr_restart_time`, 120 seconds by default. That is also
+  how long it keeps the routes. For such a neighbor, set a short
+  `gr_restart_time` or `graceful_restart = false`.
+- `connect_retry_time` is the number of seconds before another attempt, 5
+  unless it is set. Repeated failures double the wait up to 300 seconds, and
+  each wait is shortened by up to 25% at random. After a refused connection
+  the first two attempts follow after one second each, whatever this is set
+  to. The same time and doubling apply before a session restarts after an
+  error; see [the retry rules](operations.md#debugging-a-session-that-wont-establish).
+
+Members of a dynamic range are never dialed, so these keys change nothing for
+them. A config transaction that edits their group still
+[resets them](reload-matrix.md#which-dynamic-members-are-reset).
+`rustbgpd --check` reports a `remote_port` that no session uses, as with
+`passive = true`. FRR and BIRD call these settings `port` and `passive`, GoBGP
+`remote-port` and `passive-mode`. `connect_retry_time` is `timers connect`
+(FRR), `connect retry time` (BIRD) and `connect-retry` (GoBGP), all without
+the doubling.
+
+There is no key for the keepalive interval. It is always a third of the hold
+time that both sides agree on, so set `hold_time`.
+
 ### Peer groups
 
 Peer groups are reusable neighbor templates defined at the top level under
@@ -2880,7 +2931,7 @@ prefix limits (`max_prefixes`, `max_prefixes_ipv4_unicast`, `max_prefixes_ipv6_u
 GR/LLGR, Add-Path, route-server / RR flags, BGP Role / strict-role defaults,
 receive-side Prefix ORF, `disable_ipv4_unicast`, `link_local_next_hop`,
 private-AS handling, MD5/GTSM, BFD, `tcp_mss`, `local_address`,
-`local_asn`, `local_asn_mode`, `allow_own_as`, `as_override`, `local_ipv6_nexthop`, `log_level`,
+`local_asn`, `local_asn_mode`, `allow_own_as`, `as_override`, `remote_port`, `passive`, `connect_retry_time`, `local_ipv6_nexthop`, `log_level`,
 `route_flap_dampening`, slow-peer
 detection (`slow_peer_threshold_pct`, `slow_peer_duration`, `slow_peer_isolation`),
 `fast_external_failover`, and import/export inline policy or named chains, and
@@ -9517,7 +9568,6 @@ only the warnings of the file it came from.
 | `hold_time` | 90 seconds |
 | `min_hold_time` | unset (RFC 4271 compatibility: accept 0 or >= 3) |
 | `send_hold_time` | `max(480, 2 × hold_time)` seconds (RFC 9687 §6) |
-| `connect_retry_secs` | 5 seconds (not configurable) |
 | gRPC listener | UDS at `<runtime_state_dir>/grpc.sock` with mode `0o600` |
 | `ttl_security` | `false` |
 | `ttl_security_hops` | `1` when `ttl_security = true`; otherwise unset |
@@ -9537,5 +9587,8 @@ only the warnings of the file it came from.
 | `remove_private_as` | disabled (absent) |
 | `allow_own_as` | 0 |
 | `as_override` | `false` |
+| `remote_port` | 179 |
+| `passive` | `false` |
+| `connect_retry_time` | 5 seconds |
 | `discard_path_attributes` | empty (disabled) |
 | Policy default action | permit (when no entry matches); a named policy can change it with `default_action` |

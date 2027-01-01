@@ -461,6 +461,60 @@ fn validate_allow_own_as(address: &str, value: Option<u8>) -> Result<(), ConfigE
     }
 }
 
+fn validate_remote_port(address: &str, value: Option<u16>) -> Result<(), ConfigError> {
+    match value {
+        Some(0) => Err(ConfigError::InvalidNeighborConfig {
+            address: address.to_string(),
+            field: "remote_port".to_string(),
+            reason: "remote_port 0 cannot be dialed; use 1 to 65535, or remove it for 179"
+                .to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// 300 seconds is also the longest wait after repeated failures.
+fn validate_connect_retry_time(address: &str, value: Option<u16>) -> Result<(), ConfigError> {
+    match value {
+        Some(secs) if !(1..=300).contains(&secs) => Err(ConfigError::InvalidNeighborConfig {
+            address: address.to_string(),
+            field: "connect_retry_time".to_string(),
+            reason: format!(
+                "connect_retry_time {secs} is out of range; use 1 to 300 seconds, or \
+                 passive = true to never dial"
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// A passive neighbor must be able to reach `local_address`. That its address
+/// family has a listener at all is checked for every neighbor.
+fn validate_passive(
+    neighbor: &Neighbor,
+    group: Option<&PeerGroupConfig>,
+    listen_addresses: Option<&[IpAddr]>,
+) -> Result<(), ConfigError> {
+    let passive = (neighbor.passive).or_else(|| group.and_then(|g| g.passive));
+    let local = (neighbor.local_address.as_deref())
+        .or_else(|| group.and_then(|g| g.local_address.as_deref()))
+        .and_then(|raw| raw.parse::<IpAddr>().ok());
+    match (local, listen_addresses) {
+        (Some(local), Some(bound)) if passive == Some(true) && !bound.contains(&local) => {
+            Err(ConfigError::InvalidNeighborConfig {
+                address: neighbor.label(),
+                field: "passive".to_string(),
+                reason: format!(
+                    "passive waits for the neighbor to connect to local_address {local}, but \
+                     global.listen_addresses does not listen there; list {local} as its address \
+                     of that family, omit it (wildcard), or remove passive"
+                ),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 fn parse_usable_unicast_local_address(value: &str) -> Result<IpAddr, String> {
     let addr = value.parse::<IpAddr>().map_err(|error| error.to_string())?;
     let usable = match addr {
@@ -689,6 +743,13 @@ impl PeerSession<'_> {
         !self.ibgp
     }
 
+    /// Whether we ever open the connection. A dynamic member is only accepted.
+    fn dials(&self) -> bool {
+        let passive =
+            (self.neighbor.and_then(|n| n.passive)).or_else(|| self.group.and_then(|g| g.passive));
+        self.neighbor.is_some() && passive != Some(true)
+    }
+
     fn plain_ebgp(&self) -> bool {
         let route_server_client = (self.neighbor.and_then(|n| n.route_server_client))
             .or_else(|| self.group.and_then(|g| g.route_server_client));
@@ -732,7 +793,13 @@ impl PeerSession<'_> {
 }
 
 /// Headline, reason, and keys of each per-peer inert-setting advisory.
-const INERT_PEER_KEYS: [(&str, &str, &[InertPeerKey]); 4] = [
+const INERT_PEER_KEYS: [(&str, &str, &[InertPeerKey]); 5] = [
+    (
+        "Settings for dialing have no effect on a session that is never dialed.",
+        "A passive neighbor and a member of a dynamic range only connect to us. Remove\n\
+         passive, or these keys.",
+        &[inert_peer_key!(remote_port, dials, default super::schema::BGP_PORT)],
+    ),
     (
         "Graceful Restart timer keys have no effect while graceful_restart is false.",
         "graceful_restart is false on every session that uses them, so no restart time is\n\
@@ -1694,6 +1761,9 @@ impl Config {
             )?;
 
             validate_allow_own_as(&neighbor.label(), neighbor.allow_own_as)?;
+            validate_remote_port(&neighbor.label(), neighbor.remote_port)?;
+            validate_connect_retry_time(&neighbor.label(), neighbor.connect_retry_time)?;
+            validate_passive(neighbor, group, self.global.listen_addresses.as_deref())?;
             if let Some(las) = neighbor.local_asn {
                 validate_neighbor_local_asn_value(&neighbor.label(), las, self.global.asn)?;
             }
@@ -5027,6 +5097,8 @@ fn validate_peer_group(
     }
 
     validate_allow_own_as(&format!("peer_group.{name}"), group.allow_own_as)?;
+    validate_remote_port(&format!("peer_group.{name}"), group.remote_port)?;
+    validate_connect_retry_time(&format!("peer_group.{name}"), group.connect_retry_time)?;
     if let Some(las) = group.local_asn {
         validate_neighbor_local_asn_value(&format!("peer_group.{name}"), las, local_asn)?;
         if group.route_reflector_client == Some(true) {

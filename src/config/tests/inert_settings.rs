@@ -133,6 +133,18 @@ fn a_neighbor_key_without_its_other_half_is_reported() {
 }
 
 #[test]
+fn a_port_that_nothing_dials_is_reported() {
+    check(&[
+        (
+            "never dialed",
+            neighbor(2, "65002", "passive = true\nremote_port = 1179"),
+            &["Neighbor 10.0.0.2 sets remote_port."],
+        ),
+        ("dialed", neighbor(2, "65002", "remote_port = 1179"), &[]),
+    ]);
+}
+
+#[test]
 fn a_value_equal_to_the_default_is_not_reported() {
     let defaults = "graceful_restart = false\ngr_restart_time = 120\ngr_peer_restart_time_max = 4095\ngr_stale_routes_time = 360\nllgr_stale_time = 0\nmax_prefix_action = \"shutdown\"\nadd_path = { send_max = 0, receive_max = 0 }\nsend_non_transitive_extended_communities = false\naccept_origin_validation_state = false\ninterpret_rfc1997 = true\nfast_external_failover = true";
     let written = config("", &neighbor(2, "65001", defaults));
@@ -176,6 +188,11 @@ fn a_group_key_is_reported_only_when_every_session_ignores_it() {
     let limit = &member(2, "65002", "max_prefixes = 9");
     check(&[
         ("limits: no member", restart.clone(), &[]),
+        (
+            "dialing: only a range",
+            format!("{}{}", group("remote_port = 1179"), range(65002)),
+            &["Peer group \"g\" sets remote_port."],
+        ),
         (
             "limits: one member without",
             format!("{restart}{limit}{}", member(3, "65003", "")),

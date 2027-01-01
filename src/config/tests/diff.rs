@@ -1255,6 +1255,9 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
             local_asn_mode: None,
             allow_own_as: None,
             as_override: None,
+            remote_port: None,
+            passive: None,
+            connect_retry_time: None,
             local_ipv6_nexthop: None,
             route_reflector_client: None,
             orr_vantage: None,
@@ -1347,6 +1350,9 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
         local_asn_mode: None,
         allow_own_as: None,
         as_override: None,
+        remote_port: None,
+        passive: None,
+        connect_retry_time: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -1428,6 +1434,9 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
         local_asn_mode: None,
         allow_own_as: None,
         as_override: None,
+        remote_port: None,
+        passive: None,
+        connect_retry_time: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,
@@ -1648,6 +1657,10 @@ fn tcp_ao_global_pin_census_has_a_decision_for_every_field() {
     } = &global.telemetry;
 }
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the neighbor literal names every field"
+)]
 fn diff_config_does_not_mark_tcp_ao_neighbor_add_as_reload_applied() {
     let old = parse(valid_toml()).unwrap();
     let mut new = old.clone();
@@ -1715,6 +1728,9 @@ fn diff_config_does_not_mark_tcp_ao_neighbor_add_as_reload_applied() {
         local_asn_mode: None,
         allow_own_as: None,
         as_override: None,
+        remote_port: None,
+        passive: None,
+        connect_retry_time: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,

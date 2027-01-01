@@ -17,11 +17,11 @@ use rustbgpd_wire::BgpRole;
 pub(super) const DEFAULT_HOLD_TIME: u16 = rustbgpd_fsm::DEFAULT_HOLD_TIME;
 /// Runtime cap used when `global.dynamic_neighbor_limit` is omitted.
 pub(super) const DEFAULT_DYNAMIC_NEIGHBOR_LIMIT: u32 = 100;
-/// Runtime default for `connect_retry_secs` when a neighbor stanza omits
+/// Runtime default for `connect_retry_time` when a neighbor stanza omits
 /// it. `pub(crate)`: config resolution and the peer manager's
 /// non-config peer construction both apply the same default, so peers
 /// built outside config resolution can never sit on a stale value.
-pub(crate) const DEFAULT_CONNECT_RETRY_SECS: u32 = 5;
+pub(crate) const DEFAULT_CONNECT_RETRY_TIME: u16 = 5;
 pub(crate) const BGP_PORT: u16 = 179;
 /// The port a neighbor is dialed on. Unit tests run real sessions against
 /// loopback addresses, where whatever serves the BGP port of the machine would
@@ -2027,6 +2027,44 @@ define_neighbor_and_peer_group_configs! {
                 /// neighbors) in this group. See neighbor `as_override`.
             }
         }
+        remote_port: Option<u16> {
+            neighbor {
+                /// TCP port to dial the neighbor on. It does not limit
+                /// connections that the neighbor opens, and our own port is
+                /// `[global].listen_port`. Overrides any value inherited from
+                /// `peer_group`. Default 179.
+                #[schemars(range(min = 1))]
+            }
+            peer_group {
+                /// TCP port to dial neighbors in this group on. See neighbor
+                /// `remote_port`.
+                #[schemars(range(min = 1))]
+            }
+        }
+        passive: Option<bool> {
+            neighbor {
+                /// Never dial the neighbor and only accept the connection that
+                /// it opens. Overrides any value inherited from `peer_group`.
+                /// Default false: dial, and accept as well.
+            }
+            peer_group {
+                /// Never dial neighbors in this group and only accept the
+                /// connections that they open. See neighbor `passive`.
+            }
+        }
+        connect_retry_time: Option<u16> {
+            neighbor {
+                /// Seconds to wait before another attempt to connect.
+                /// Repeated failures double the wait up to 300 seconds.
+                /// Overrides any value inherited from `peer_group`. Default 5.
+                #[schemars(range(min = 1, max = 300))]
+            }
+            peer_group {
+                /// Seconds to wait before another attempt to connect to
+                /// neighbors in this group. See neighbor `connect_retry_time`.
+                #[schemars(range(min = 1, max = 300))]
+            }
+        }
         local_ipv6_nexthop: Option<String> {
             neighbor {
                 /// Explicit IPv6 next-hop for eBGP advertisements when the TCP session
@@ -2467,6 +2505,9 @@ impl fmt::Debug for Neighbor {
             .field("local_asn_mode", &self.local_asn_mode)
             .field("allow_own_as", &self.allow_own_as)
             .field("as_override", &self.as_override)
+            .field("remote_port", &self.remote_port)
+            .field("passive", &self.passive)
+            .field("connect_retry_time", &self.connect_retry_time)
             .field("local_ipv6_nexthop", &self.local_ipv6_nexthop)
             .field("route_reflector_client", &self.route_reflector_client)
             .field("orr_vantage", &self.orr_vantage)
@@ -2760,6 +2801,9 @@ impl fmt::Debug for PeerGroupConfig {
             .field("local_asn_mode", &self.local_asn_mode)
             .field("allow_own_as", &self.allow_own_as)
             .field("as_override", &self.as_override)
+            .field("remote_port", &self.remote_port)
+            .field("passive", &self.passive)
+            .field("connect_retry_time", &self.connect_retry_time)
             .field("local_ipv6_nexthop", &self.local_ipv6_nexthop)
             .field("route_reflector_client", &self.route_reflector_client)
             .field("orr_vantage", &self.orr_vantage)

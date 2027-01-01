@@ -1334,16 +1334,8 @@ impl PeerSession {
                     }
                 }
                 Action::InitiateTcpConnection => {
-                    if self.read_half.is_some() {
-                        debug!(peer = %self.peer_label, "already connected (inbound)");
-                        follow_up.push(Event::TcpConnectionConfirmed);
-                    } else if self.config.accepted_dynamic_range.is_some() {
-                        // A neighbor accepted from a range is never dialed.
-                        // Return to Idle in this turn: that cancels
-                        // ConnectRetry and publishes the BackToIdle on which
-                        // PeerManager removes the neighbor.
-                        self.stop_requested = true;
-                        follow_up.push(Event::ManualStop { reason: None });
+                    if let Some(event) = self.start_without_dialing() {
+                        follow_up.push(event);
                     } else {
                         self.start_connect_attempt();
                     }
@@ -1352,6 +1344,10 @@ impl PeerSession {
                     self.close_tcp();
                 }
                 Action::StateChanged { old, new } => {
+                    // The start of a passive session, which asks for no dial.
+                    if old == SessionState::Idle && new == SessionState::Active {
+                        follow_up.extend(self.start_without_dialing());
+                    }
                     // Only Established input reaches the per-session route
                     // tables, and every FSM exit from Established emits
                     // SessionDown first, which clears them and withdraws the

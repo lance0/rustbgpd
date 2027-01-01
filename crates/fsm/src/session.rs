@@ -127,6 +127,11 @@ impl Session {
     )]
     fn handle_idle(&mut self, event: Event) -> Vec<Action> {
         match event {
+            // RFC 4271 §8.1.2 Event 4: wait in Active for the peer to connect.
+            Event::ManualStart if self.config.passive => {
+                self.connect_retry_counter = 0;
+                vec![self.transition_to(SessionState::Active)]
+            }
             Event::ManualStart => {
                 self.connect_retry_counter = 0;
                 let mut actions = vec![
@@ -192,13 +197,8 @@ impl Session {
 
             Event::TcpConnectionFails => {
                 self.increment_connect_retry_counter();
-                let mut actions = vec![
-                    Action::StopTimer(TimerType::ConnectRetry),
-                    Action::StartTimer(
-                        TimerType::ConnectRetry,
-                        self.tcp_connect_failure_retry_duration(),
-                    ),
-                ];
+                let mut actions = vec![Action::StopTimer(TimerType::ConnectRetry)];
+                actions.extend(self.redial_timer());
                 actions.push(self.transition_to(SessionState::Active));
                 actions
             }
@@ -251,13 +251,8 @@ impl Session {
 
             Event::TcpConnectionFails => {
                 self.increment_connect_retry_counter();
-                let mut actions = vec![
-                    Action::StopTimer(TimerType::ConnectRetry),
-                    Action::StartTimer(
-                        TimerType::ConnectRetry,
-                        self.tcp_connect_failure_retry_duration(),
-                    ),
-                ];
+                let mut actions = vec![Action::StopTimer(TimerType::ConnectRetry)];
+                actions.extend(self.redial_timer());
                 actions.push(self.transition_to(SessionState::Active));
                 actions
             }
@@ -295,11 +290,8 @@ impl Session {
                 let mut actions = vec![
                     Action::CloseTcpConnection,
                     Action::StopTimer(TimerType::Hold),
-                    Action::StartTimer(
-                        TimerType::ConnectRetry,
-                        self.tcp_connect_failure_retry_duration(),
-                    ),
                 ];
+                actions.extend(self.redial_timer());
                 actions.push(self.transition_to(SessionState::Active));
                 actions
             }
@@ -655,6 +647,17 @@ impl Session {
         let shift = counter.min(31);
         base.saturating_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX))
             .min(MAX_RETRY_SECS)
+    }
+
+    /// The timer for the next dial after a TCP failure. A passive session has
+    /// none and waits in Active.
+    fn redial_timer(&self) -> Option<Action> {
+        (!self.config.passive).then(|| {
+            Action::StartTimer(
+                TimerType::ConnectRetry,
+                self.tcp_connect_failure_retry_duration(),
+            )
+        })
     }
 
     /// Compute the retry wait after a TCP-level connection miss.
@@ -1563,6 +1566,36 @@ mod tests {
 
         assert_eq!(s.state(), SessionState::Idle);
         assert!(has_action(&actions, |a| matches!(a, Action::SessionDown)));
+    }
+
+    /// A passive session never asks for a dial or a retry timer, whatever
+    /// happens to its connections, and still completes a handshake.
+    #[test]
+    fn a_passive_session_waits_in_active_and_never_dials() {
+        let mut config = test_config();
+        config.passive = true;
+        let mut s = Session::new(config);
+        let mut seen = Vec::new();
+        for (event, state) in [
+            (Event::ManualStart, SessionState::Active),
+            (Event::TcpConnectionFails, SessionState::Active),
+            (Event::TcpConnectionConfirmed, SessionState::OpenSent),
+            // Lost before the OPEN: back to waiting.
+            (Event::TcpConnectionFails, SessionState::Active),
+            (Event::TcpConnectionConfirmed, SessionState::OpenSent),
+            (Event::OpenReceived(peer_open()), SessionState::OpenConfirm),
+            (Event::KeepaliveReceived, SessionState::Established),
+            (Event::TcpConnectionFails, SessionState::Idle),
+            (Event::ManualStart, SessionState::Active),
+            (Event::ManualStop { reason: None }, SessionState::Idle),
+        ] {
+            seen.extend(s.handle_event(event));
+            assert_eq!(s.state(), state);
+        }
+        assert!(!has_action(&seen, |a| matches!(
+            a,
+            Action::InitiateTcpConnection | Action::StartTimer(TimerType::ConnectRetry, _)
+        )));
     }
 
     /// RFC 4271 §8.2.2: a start event outside Idle is ignored. It must not

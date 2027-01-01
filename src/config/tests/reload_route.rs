@@ -703,11 +703,19 @@ fn sequential_export_pairing_checks_raw_edits_even_on_different_peers() {
         assert_eq!(conflict(&policy), None, "an export policy edit");
         assert_eq!(conflict(&import), Some("inbound route checks"));
     }
-    let timer = policy.replace("hold_time = 90", "hold_time = 60");
-    assert!(matches!(
-        route(&timer),
-        SighupReloadRoute::Sequential { .. }
-    ));
+    // These change neither the routes received nor the routes sent.
+    for edit in [
+        "hold_time = 60",
+        "hold_time = 90\nremote_port = 1179",
+        "hold_time = 90\npassive = true",
+        "hold_time = 90\nconnect_retry_time = 20",
+    ] {
+        let next = policy.replace("hold_time = 90", edit);
+        assert!(
+            matches!(route(&next), SighupReloadRoute::Sequential { .. }),
+            "{edit}"
+        );
+    }
 }
 
 /// Only a session that a catalog or group step gives a new import policy ahead

@@ -752,9 +752,9 @@ promise and does not extend migration compatibility into security support.
   local disk checks).
 - Environment variable names, client endpoint defaults, example ports and
   file names not listed in the inventory or migration promise are outside
-  v1. `[global].listen_port` is required. The daemon currently connects to
-  peers on TCP port 179, but that number is neither a listener default nor a
-  separate inventory entry.
+  v1. `[global].listen_port` is required. The daemon connects to peers on TCP
+  port 179 unless `remote_port` names another, but that number is neither a
+  listener default nor a separate inventory entry.
 
 ### Deprecation floors
 

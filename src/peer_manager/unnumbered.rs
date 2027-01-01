@@ -1329,6 +1329,10 @@ impl PeerManager {
                         learned_address: None,
                     },
                 );
+                super::snapshot::show_written_defaults(
+                    &mut info,
+                    neighbor.written_session_defaults(),
+                );
                 info.graceful_shutdown_advertise_intent = port.graceful_shutdown;
                 // A refused binding is where discovery stands: an address
                 // was learned and admission turned it away.

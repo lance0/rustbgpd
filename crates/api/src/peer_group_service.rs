@@ -145,6 +145,9 @@ fn proto_definition_to_input(
     let session_options = crate::neighbor_service::session_options_from_proto(
         definition.allow_own_as,
         definition.as_override,
+        definition.remote_port,
+        definition.passive,
+        definition.connect_retry_time,
     )?;
     let paths_limit_receive_max = definition
         .paths_limit_receive_max
@@ -265,6 +268,9 @@ fn input_definition_to_proto(definition: &PeerGroupDefinition) -> proto::PeerGro
         local_asn_mode: definition.local_asn_mode.clone(),
         allow_own_as: definition.session_options.allow_own_as.map(u32::from),
         as_override: definition.session_options.as_override,
+        remote_port: definition.session_options.remote_port.map(u32::from),
+        passive: definition.session_options.passive,
+        connect_retry_time: definition.session_options.connect_retry_time.map(u32::from),
         local_ipv6_nexthop: definition.local_ipv6_nexthop.clone(),
         route_reflector_client: definition.route_reflector_client,
         orr_vantage: definition.orr_vantage.clone(),
@@ -1221,12 +1227,40 @@ mod tests {
             let back = input_definition_to_proto(&input);
             assert_eq!((back.allow_own_as, back.as_override), (times, on));
         }
+        for value in [None, Some(179), Some(1179)] {
+            let mut definition = sample_definition();
+            definition.remote_port = value;
+            let input = proto_definition_to_input(definition).unwrap();
+            assert_eq!(input_definition_to_proto(&input).remote_port, value);
+        }
+        for value in [None, Some(false), Some(true)] {
+            let mut definition = sample_definition();
+            definition.passive = value;
+            let input = proto_definition_to_input(definition).unwrap();
+            assert_eq!(input_definition_to_proto(&input).passive, value);
+        }
+        for value in [None, Some(5), Some(20)] {
+            let mut definition = sample_definition();
+            definition.connect_retry_time = value;
+            let input = proto_definition_to_input(definition).unwrap();
+            assert_eq!(input_definition_to_proto(&input).connect_retry_time, value);
+        }
         // 257 must not wrap around to 1.
         let mut invalid = sample_definition();
         invalid.allow_own_as = Some(257);
         let err = proto_definition_to_input(invalid).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(err.message().contains("allow_own_as"));
+        // Nor 66715 to 1179.
+        let mut invalid = sample_definition();
+        invalid.remote_port = Some(66715);
+        let err = proto_definition_to_input(invalid).unwrap_err();
+        assert!(err.message().contains("remote_port"));
+        // Nor 65556 to 20.
+        let mut invalid = sample_definition();
+        invalid.connect_retry_time = Some(65556);
+        let err = proto_definition_to_input(invalid).unwrap_err();
+        assert!(err.message().contains("connect_retry_time"));
     }
 
     #[test]
