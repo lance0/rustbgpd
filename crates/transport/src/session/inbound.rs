@@ -2356,8 +2356,7 @@ impl PeerSession {
             && self.config.peer_interface.is_some()
             && self.config.peer_scope_id.is_some()
     }
-    /// The receiving interface for a link-local primary next hop or a
-    /// link-local companion; export forwards a companion only on that link.
+
     /// The next hop of routes in an UPDATE's body.
     pub(super) fn body_next_hop(attributes: &[PathAttribute]) -> IpAddr {
         attributes
@@ -2410,6 +2409,8 @@ impl PeerSession {
         }
     }
 
+    /// The receiving interface for a link-local primary next hop or a
+    /// link-local companion; export forwards a companion only on that link.
     pub(super) fn link_local_next_hop_scope(
         &self,
         next_hop: IpAddr,
