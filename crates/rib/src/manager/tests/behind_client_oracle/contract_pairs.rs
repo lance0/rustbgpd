@@ -182,6 +182,11 @@ fn count(h: &Harness, f: Fam) -> usize {
     held(h).keys().filter(|k| k.0 == f).count()
 }
 
+fn holds(h: &Harness, i: u8) -> bool {
+    let prefix = Prefix::V4(v4(i)).to_string();
+    held(h).keys().any(|k| k.0 == Fam::V4 && k.1 == prefix)
+}
+
 async fn quiet(h: &mut Harness) {
     h.settle().await.unwrap();
 }
@@ -443,7 +448,15 @@ async fn exercise(pair: Pair) {
         "TV" | "MV" | "BV" | "EV" | "SV" => {
             change_vrp(&h, 1, 5).await;
         }
-        "OV" | "GV" => change_aspa(&h).await,
+        "OV" => change_aspa(&h).await,
+        "GV" => {
+            assert!(holds(&h, 2), "GV needs the route the change refuses");
+            change_aspa(&h).await;
+            quiet(&mut h).await;
+            // The LLGR step stages the routes of this source again, which
+            // would hide a change that reached no client.
+            assert!(!holds(&h, 2), "GV after the ASPA change alone");
+        }
         "TB" => {
             h.receive(4, Fam::V4, (0, 0), (0, 0), (1, 1)).await;
         }
@@ -550,9 +563,7 @@ async fn exercise(pair: Pair) {
         _ => unreachable!(),
     }
     for (i, why) in [(1, x), (2, y), (3, z)] {
-        let have = held(&h)
-            .keys()
-            .any(|k| k.0 == Fam::V4 && k.1 == Prefix::V4(v4(i)).to_string());
+        let have = holds(&h, i);
         let name = pair.0;
         assert_eq!(
             why.decision == ExplainDecision::Advertise,

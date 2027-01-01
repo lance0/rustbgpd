@@ -1341,10 +1341,9 @@ impl ValidationRetention {
         }
     }
 
-    /// Close the window: identities the peer did not re-send are gone. A
-    /// rebuilt store is complete once every AFI in `unicast` (the negotiated
-    /// unicast families) has closed a window it opened. `timed_out`: the
-    /// deadline closed it, not the peer's `EoRR`.
+    /// Close the window: identities the peer did not re-send are gone, and
+    /// a rebuilt family is complete. `unicast`: the negotiated unicast
+    /// families. `timed_out`: the deadline closed it, not the peer's `EoRR`.
     ///
     /// A timeout sweeps the Adj-RIB-In exactly as an `EoRR` does, so a family
     /// that was complete when the window opened still holds what stands there
@@ -1359,6 +1358,13 @@ impl ValidationRetention {
         sweep.ended = sweep.window;
         sweep.dead = self.routes[family].len() - sweep.current;
         sweep.rejected = sweep.current_rejected;
+        // A family this session did not negotiate has no input to miss, even
+        // if this window leaves `afi` incomplete.
+        for other in [Afi::Ipv4, Afi::Ipv6] {
+            if other != afi && !unicast.contains(&other) {
+                self.coverage[family_index(other)] = Coverage::Complete;
+            }
+        }
         if timed_out
             && self.rule == RetentionRule::All
             && self.coverage[family] != Coverage::Complete
@@ -1370,14 +1376,6 @@ impl ValidationRetention {
             return;
         }
         self.coverage[family] = Coverage::Complete;
-        if !unicast.is_empty()
-            && unicast
-                .iter()
-                .all(|&afi| self.coverage[family_index(afi)] == Coverage::Complete)
-        {
-            // A family this session did not negotiate has no input to miss.
-            self.coverage = [Coverage::Complete; 2];
-        }
     }
 
     /// Rows one family occupies, dead ones included.

@@ -720,8 +720,10 @@ async fn a_second_change_or_the_end_of_the_session_before_end_of_rib() {
     }
 }
 
-/// A peer that can resend its routes is asked for a new policy, and for data
-/// that changes before its answer has ended, but not for new data alone.
+/// A peer that can resend its routes is asked for a new policy, and for a
+/// dataset that changes before its answer has ended, but not for new data
+/// alone. The data here stands for a dataset: it goes by the command that the
+/// manager sends for one.
 #[tokio::test]
 async fn before_end_of_rib_only_a_new_policy_asks_a_peer_with_route_refresh() {
     let mut f = restarting(false, data(65004, 65002)).await;
@@ -785,6 +787,30 @@ async fn revalidate_through_command(
         matches!(answer.await.unwrap(), ImportRevalidation::Local { .. }),
         "retained input covers a family that lacks only withheld routes"
     );
+}
+
+/// RPKI data that change while the peer owes its answer to a new policy run
+/// over the kept routes. The peer is not asked again and still owes the answer.
+#[tokio::test]
+async fn before_end_of_rib_rpki_data_do_not_repeat_the_request_for_a_new_policy() {
+    let mut f = restarting(false, data(65004, 65002)).await;
+    let negotiated = Arc::make_mut(f.session.negotiated.as_mut().unwrap());
+    negotiated.peer_route_refresh = true;
+    negotiated.peer_enhanced_route_refresh = true;
+    let mut sent = Delivered::new();
+    send(&mut f, 65004).await;
+    collect(&mut f, &mut sent);
+    f.install(deny_invalid(true)).await.unwrap();
+    f.replay(V4).await.unwrap();
+    assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
+    let end = data(65099, 65002);
+    revalidate_through_command(&mut f, end.clone(), ValidationDelta::Rpki(None)).await;
+    f.drain().await;
+    collect(&mut f, &mut sent);
+    assert_eq!(sent, fresh(end, deny_invalid(true), 65004).await);
+    assert!(sent.is_empty());
+    assert!(owed(&f.session));
+    f.assert_wire_silent().await;
 }
 
 /// A validation change withdraws the accepted route without waiting for
