@@ -4065,6 +4065,9 @@ are three exceptions:
   The withheld routes stay missing, whatever the new policy says about them,
   and the family stays incomplete. Raise the limit; each route comes back when
   the peer announces it again, all of them at the latest after a session reset.
+  If the session's other unicast family is incomplete for another reason, a
+  change of RPKI or ASPA data asks a peer with Route Refresh for this family
+  too.
 - The setting turned on for a connected peer that
   [`[rpki] local_revalidation`](#local-re-evaluation-rfc-9324) already covers.
   Changes of RPKI or ASPA data still run over what that setting kept. Policy
@@ -4073,8 +4076,9 @@ are three exceptions:
   End-of-RIB. The daemon also holds routes from before the restart, which a new
   import policy cannot run over. Changes of a dataset or of RPKI or ASPA data
   run at once over the routes the peer has sent since. If it was already asked
-  to send its routes again for a new policy, it is asked for the data change
-  too. The older routes stay as they are until End-of-RIB or the restart timer.
+  to send its routes again for a new policy, it is asked for a dataset change
+  too, but not for a change of RPKI or ASPA data. The older routes stay as they
+  are until End-of-RIB or the restart timer.
   A new import policy for a peer without Route Refresh is refused until that
   End-of-RIB. The message says to wait for it and try again. If the peer never
   sends one, disable the neighbor, apply the change and enable it.

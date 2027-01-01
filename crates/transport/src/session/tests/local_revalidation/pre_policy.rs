@@ -294,6 +294,37 @@ async fn enabling_mid_session_completes_an_ipv4_only_peer_at_end_of_refresh() {
     ));
 }
 
+/// The same when a received limit withholds a route in that refresh: the
+/// accepted routes are all kept, so a validation change replays locally.
+#[tokio::test]
+async fn enabling_mid_session_covers_an_ipv4_only_peer_over_its_received_limit() {
+    let mut f = retaining(|config| {
+        config.retain_pre_policy = false;
+        config.max_prefix_action = MaxPrefixAction::Block;
+        config.max_prefixes_received_ipv4 = Some(1);
+    })
+    .await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![V4];
+    negotiated.peer_route_refresh = true;
+    negotiated.peer_enhanced_route_refresh = true;
+    install_test_negotiated_session(&mut f.session, negotiated);
+    f.announce(VALID).await;
+    f.session.set_retain_pre_policy(true);
+    assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
+    f.refresh_v4(&[VALID, OTHER]).await;
+    assert_eq!(f.retained(VALID), Some(true));
+    assert_eq!(f.retained(OTHER), None);
+    assert_eq!(
+        coverage(&f.session, Afi::Ipv4),
+        Coverage::Partial(PrePolicyGap::LimitWithheld)
+    );
+    assert!(matches!(
+        f.session.revalidate_import(&ValidationDelta::Rpki(None)),
+        ImportRevalidation::Local { .. }
+    ));
+}
+
 /// RFC 7313 §4 ignores `BoRR` before End-of-RIB from a peer that advertised
 /// Graceful Restart, whatever we advertised. RFC 4724 §4 has that peer send
 /// End-of-RIB; a refresh after it completes the store and removes what the
