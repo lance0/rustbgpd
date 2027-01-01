@@ -3388,6 +3388,7 @@ mod tests {
     use rustbgpd_rib::PeerId;
     use rustbgpd_wire::flowspec::FlowSpecAction;
 
+    mod flowspec_histories;
     mod rfc_flowspec;
 
     fn make_service() -> InjectionService {
