@@ -420,11 +420,13 @@
   for narrower enums, ranges and explicit defaults. Preserve omitted
   `ebgp_requires_policy`: inserting `false` overrides epoch 2's `true`.
   Keep static `remote_asn` positive when numeric; dynamic ranges allow zero.
-- Check inherited `local_address`: it selects the outgoing source and
-  restricts the incoming destination. `local_asn` replaces the global ASN
-  by default. `keep-global` and `prepend-both` send both ASNs; only
-  `replace` works on route-server clients. Changes reset static sessions
-  and apply to dynamic peers on reconnect.
+- Set untranslated source addresses with `local_address` on a neighbor or
+  group. Check both the outgoing source and required inbound destination.
+  Review [session resets](../docs/reference/reload-matrix.md#neighbors).
+- Check [local ASN modes](../docs/reference/configuration.md#local-asn-override-local_asn-and-local_asn_mode).
+  Route-server clients require `replace` and skip the automatic prepend.
+  On ordinary eBGP, `keep-global` and `prepend-both` include the global ASN
+  unless private-AS removal excludes it.
 - Compare [imported](../docs/cookbook/route-server-migration.md#mechanical-import-bird-frr-and-gobgp)
   peers and skipped entries. New warnings can change exit 0 to 2 (file
   written with warnings or omissions). Newly supported settings can

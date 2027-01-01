@@ -419,7 +419,9 @@ and GR timers. The client can switch locally once its IGP loses the
 preferred next hop. Add-Path itself does not detect failure.
 
 **Detect a silent exit faster.** [BFD is alpha](../reference/stability.md#narrow-stable-daemon-surface).
-Define this profile once on each reflector. A new profile requires a restart.
+Define this profile once on each reflector. SIGHUP adds a profile and attaches
+it without a restart; changing a profile in use needs its users moved first or
+a restart. See [BFD profiles](../reference/reload-matrix.md#bfd_profiles).
 
 ```toml
 [[bfd_profiles]]

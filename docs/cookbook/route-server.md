@@ -537,6 +537,10 @@ rbgp neighbor 198.51.100.4 add --remote-asn 64503 \
     --max-prefixes 50000 --max-prefix-restart-seconds 30
 ```
 
+To add a member with a new peer group, policy or neighbor set, or with an
+import chain or per-family limits that `rbgp neighbor add` cannot set, use
+one config transaction ([rules](../reference/reload-matrix.md#adding-static-neighbors-with-their-group-and-policy)).
+
 ## Move or renumber a member
 
 For a port move on the same peering LAN, keep the neighbor entry. Check

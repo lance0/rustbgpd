@@ -169,11 +169,10 @@ Transaction and validation behavior:
 - IPv6 link-local / BGP unnumbered neighbor Set is deferred because OpenConfig's
   `neighbor-address` key does not carry the interface identity rustbgpd needs to
   identify those peers safely.
-- `peer-group` references must name an existing rustbgpd peer group.
-- Create a peer group in its own Set transaction before referencing it from a
-  new neighbor. ADR-0076 still rejects mixed-family candidates such as
-  "create peer group and add neighbor" in one Set when the combined diff cannot
-  be classified as one supported transaction family.
+- A static neighbor's `peer-group` must exist in the candidate. You can
+  create a group and add the static neighbors that use it in one Set
+  under the [one-step addition rules](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
+  Creating a group and a dynamic range together still fails.
 
 ### `Set` peer-group scope
 

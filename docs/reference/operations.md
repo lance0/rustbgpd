@@ -1003,10 +1003,9 @@ back if apply or persistence fails. `[policy.explain]` and
 next session, so reset a neighbor to use them now.
 
 You can also [add static neighbors with their new group and policy](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
-Check the plan for the whole change. One confirmation covers all the
-additions. A new peer can establish and exchange routes before you confirm.
-An abort or timeout closes the session but cannot silently take back routes
-already sent. Other routers may have selected or advertised them.
+One confirmation covers the additions. Peers can exchange routes before the
+daemon publishes the file or you confirm. Even if the daemon rolls back the
+change, other routers may already have selected or advertised those routes.
 
 Because import-chain changes are re-evaluated with Route Refresh, every impacted
 Established peer must have negotiated Route Refresh, or keep all its routes
@@ -1177,8 +1176,8 @@ What happens:
    `rustbgpd --diff` checks only their bindings. SIGHUP reads the files
    again and checks for load errors before applying changes.
 2. **Generation route** — a candidate whose reload-applied changes are
-   static or interface-only `[[neighbors]]`, `[peer_groups]`, BFD member
-   attachments, inline policy definitions,
+   static or interface-only `[[neighbors]]`, `[peer_groups]`, BFD profile
+   definitions or member attachments, inline policy definitions,
    neighbor sets, global chains, conditional-advertisement definitions and
    neighbor attachments, changed `.rpol` content (imports included),
    dataset contents, dataset bindings (added, removed, or re-mapped
@@ -1209,13 +1208,14 @@ What happens:
    `[policy.explain]` is carried with such a candidate; an explain-only change
    stays sequential.
 3. **Sequential route** — a candidate with no generation-class change
-   (`[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`, the honor
+   (`[[dynamic_neighbors]]` apart from an existing range's `bfd`, EVPN
+   runtime tables, `[[fib_tables]]`, the honor
    knobs, TCP-AO rotation, listener MD5/GTSM inventory, explain-only,
    `[gnmi_dialout]`) runs the existing
    per-subsystem steps. A generation-class change combined with a TCP-AO
    rotation or an in-place listener MD5/GTSM edit also stays on this path
-   when dataset contents, dataset bindings, and BFD attachments are unchanged
-   and no change in step 4 is present.
+   when dataset contents, dataset bindings, and BFD profiles and attachments
+   are unchanged and no change in step 4 is present.
    An in-place edit changes the password or GTSM setting of a neighbor that
    stays configured, or of a
    dynamic range. The daemon logs that the change runs without generation
@@ -1225,10 +1225,11 @@ What happens:
    `ttl_security` takes the generation route. Its listener entry is
    installed before the session is added, withdrawn after the session is
    removed, and restored with the prior generation if the reload fails.
-4. **Rejected changes** — dataset content/binding or BFD attachment changes
-   combined with TCP-AO rotation or an in-place listener MD5/GTSM edit reject before
-   any effect. A generation-class or dataset change combined with
-   `[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`, or
+4. **Rejected changes** — dataset content/binding or BFD profile or attachment
+   changes combined with TCP-AO rotation or an in-place listener MD5/GTSM edit
+   reject before any effect. A generation-class or dataset change combined with
+   `[[dynamic_neighbors]]` edits other than a range's `bfd` alone,
+   EVPN runtime tables, `[[fib_tables]]`, or
    `honor_graceful_shutdown` / `honor_blackhole` also rejects: those families
    do not retain and restore priors. A sequential-route candidate (for
    example a TCP-AO rotation or listener MD5/GTSM edit) is also rejected

@@ -227,9 +227,10 @@ Live-source limitations (also printed in every `diff advertised` report):
   differences are reported.
 - **Encode-time attributes**: the transport finalizes each UPDATE after the
   advertised view is computed. The eBGP local-ASN prepend and
-  remove-private-as, the eBGP next-hop rewrite to the local address (the
-  default for peers that are not route-server clients, or an export
-  `set next-hop self`), and the `GRACEFUL_SHUTDOWN` community added by
+  remove-private-as (both skipped for route-server clients), the eBGP
+  next-hop rewrite to the local address (the default for peers that are
+  not route-server clients, or an export `set next-hop self`), and the
+  `GRACEFUL_SHUTDOWN` community added by
   `rbgp gshut` are attached on the wire only. A BMP `rib_out_post` capture
   carries them; the live side does not. An export `set next-hop <ip>` is
   applied to the stored route and is visible. For ordinary eBGP, the live

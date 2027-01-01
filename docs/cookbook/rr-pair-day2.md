@@ -64,7 +64,11 @@ returns. The static neighbor inherits RR-client, family, and GR settings from
 Clients with the same policy can still negotiate different capabilities
 and [use different groups](route-reflector.md#failure-modes).
 
-Adding a neighbor whose address falls inside a range is refused with
+To create a group, policy or neighbor set with its new static clients,
+use [one config transaction](../reference/reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
+The addresses must be outside all dynamic ranges.
+
+With `rbgp neighbor add`, an address inside a range is refused with
 `FAILED_PRECONDITION` when the range's peer group sets `md5_password` or
 `ttl_security`; add it to the config file and SIGHUP instead.
 

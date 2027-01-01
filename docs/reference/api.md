@@ -1091,7 +1091,9 @@ secret material replaced with `<redacted>` before it leaves the daemon
 every resolved default on each neighbor, so the plan modifies neighbors you did
 not touch and they stop following their peer group. A `<redacted>` secret
 is refused. Edit a copy of the daemon's config file, or the source you render
-it from. To add one neighbor, `NeighborService.AddNeighbor` is enough. The two shipped
+it from. To add one neighbor using existing groups and policies,
+`NeighborService.AddNeighbor` is enough; with new groups, policies or neighbor
+sets, use a config transaction. The two shipped
 full-document consumers (`rbgp config effective` and `rbgp doctor`) accept
 at most 384 MiB of TOML plus its protobuf envelope. The CLI accepts up to
 64 MiB per diff, plan, rollback preview, apply or rollback receipt, status
@@ -1145,10 +1147,10 @@ applies or every past ID.
 - **Confirm or abort:** with nothing pending, both return `FAILED_PRECONDITION`.
   Use a fresh `confirm_id` per deployment so a delayed call cannot settle a
   later change.
-- **Rollback:** each successful rollback can move the history indexes.
-  If undoing it would delete static neighbors together with their groups,
-  policies or neighbor sets, delete only the neighbors first. Then look up
-  the target entry again, preview it and retry the rollback at its new index.
+- **Rollback:** a successful write can move the history indexes. To undo a
+  [one-step addition](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy)
+  after confirmation, delete only the neighbors first. Find the target
+  entry again before retrying the rollback.
 
 After a restart, `GetConfigTransactionStatus` starts at `NONE` with an empty
 `confirm_id` whether the daemon confirmed the change or reverted it at boot.
@@ -1604,10 +1606,8 @@ and rebuilds the session for any other, then rolls back on apply or persistence
 failure. A plan that rebuilds a session lists `effective neighbor session
 reshape` in `supported_sections`.
 
-You can [add static neighbors with their new groups, policies and neighbor sets](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
-To remove them after confirmation, delete the neighbors first. Then remove
-the unused groups, policies and neighbor sets together, or look up the
-target history entry again and retry the rollback at its new index.
+For the exception that combines new static neighbors and their catalog,
+see [one-step additions and rollback](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
 
 Policies and peer groups can share one catalog-only transaction, along with
 `neighbor_sets` and global named policy-chain assignments. These are full-snapshot commits:
@@ -7086,11 +7086,9 @@ fail-stop on a later primitive convergence failure as described above.
 
 Read-only inspection of single-hop and multihop BFD sessions (ADR-0067,
 RFC 5880/5881/5883).
-Sessions themselves are configured via `[[bfd_profiles]]` + `[neighbors.bfd]`
-(see [configuration.md](configuration.md)). Member attachments apply on SIGHUP;
-config transactions can add profiles and edit or remove unused ones, but cannot
-combine profile edits with other changes or change attachments. Changing a
-profile in use requires a restart. There is no mutating BFD RPC.
+Use SIGHUP to change BFD attachments on neighbors, groups or ranges.
+A config transaction can change [profile definitions](reload-matrix.md#bfd_profiles)
+alone, not attachments. There is no mutating BFD RPC.
 
 | RPC | Description |
 |-----|-------------|
