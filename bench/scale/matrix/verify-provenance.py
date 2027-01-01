@@ -36,10 +36,16 @@ COMPETITOR_GENERATIONS = {
     },
 }
 # Offline only: published v0.74.0 and v0.75.0 receipts used BIRD 3.3.2
-# with OpenBGPD 9.2 or 9.3. Live resumes require the runner's own reference.
-PRIOR_CURRENT = {
-    "bird": "bird:v3.3.2-m101",
-    "openbgpd": "openbgpd/openbgpd@sha256:b2e94bd1538102a89cff96867993eabb6dbb27720de4ab7b588860880e3e3bf9",
+# with OpenBGPD 9.2 or 9.3, and the rerun kit first built GoBGP 4.12.0. Live
+# runs and resumes require the runner's own reference.
+PRIOR = {
+    "current": {
+        "bird": "bird:v3.3.2-m101",
+        "openbgpd": "openbgpd/openbgpd@sha256:b2e94bd1538102a89cff96867993eabb6dbb27720de4ab7b588860880e3e3bf9",
+    },
+    "rerun": {
+        "gobgp": "localhost/rustbgpd-rerun/gobgp:4.12.0",
+    },
 }
 
 INPUT_KEYS = {
@@ -107,7 +113,7 @@ def verify(path, expected_cell, competitor_generation="historical", live=False):
     if cell == "rustbgpd":
         if set(workload) != {"binary", "sha256"} or workload["binary"] != "target/release/rustbgpd" or not HASH.fullmatch(workload["sha256"]):
             fail("malformed rustbgpd workload")
-    elif set(workload) != {"image_ref", "image_id"} or not workload["image_ref"] or workload["image_ref"] not in {COMPETITOR_GENERATIONS[competitor_generation].get(cell), PRIOR_CURRENT.get(cell) if competitor_generation == "current" else None} or not IMAGE.fullmatch(workload["image_id"]):
+    elif set(workload) != {"image_ref", "image_id"} or not workload["image_ref"] or workload["image_ref"] not in {COMPETITOR_GENERATIONS[competitor_generation].get(cell), None if live else PRIOR.get(competitor_generation, {}).get(cell)} or not IMAGE.fullmatch(workload["image_id"]):
         fail("malformed competitor workload")
 
 if __name__ == "__main__":

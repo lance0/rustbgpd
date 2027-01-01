@@ -75,9 +75,10 @@ refs = {
         "bird":"bird:v3.3.3-m101",
         "openbgpd":"openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412",
     },
+    "rerun": {"gobgp":"localhost/rustbgpd-rerun/gobgp:4.13.0"},
 }
 def value(cell="rustbgpd", generation="historical"):
-    generator = {"rustbgpd":"bench/scale/reloadstall/gen-scenario.py", "bird":"bench/scale/reloadstall/gen-bird-scenario.py", "openbgpd":"bench/scale/reloadstall/gen-obgpd-scenario.py"}[cell]
+    generator = {"rustbgpd":"bench/scale/reloadstall/gen-scenario.py", "bird":"bench/scale/reloadstall/gen-bird-scenario.py", "openbgpd":"bench/scale/reloadstall/gen-obgpd-scenario.py", "gobgp":"bench/scale/reloadstall/gen-gobgp-scenario.py"}[cell]
     workload = {"binary":"target/release/rustbgpd", "sha256":h} if cell == "rustbgpd" else {"image_ref":refs[generation][cell], "image_id":"sha256:"+h}
     return {"schema":1,"cell":cell,"git":{"commit":"b"*40,"tree":"c"*40,"dirty":False},"toolchain":"rustc","host":"host","sources":{"common":common,"generator":{generator:h},"reloadstall":{"path":"bench/scale/target/release/reloadstall","sha256":h}},"workload":workload}
 inputs = {
@@ -125,6 +126,11 @@ accepted("historical-bird-default", value("bird"), True)
 accepted("historical-open-explicit", value("openbgpd"), True, generation="historical")
 accepted("current-bird", value("bird", "current"), True, generation="current")
 accepted("current-open", value("openbgpd", "current"), True, generation="current")
+accepted("rerun-gobgp", value("gobgp", "rerun"), True, generation="rerun", live=True)
+for generation, cell, prior in (("rerun", "gobgp", "localhost/rustbgpd-rerun/gobgp:4.12.0"), ("current", "bird", "bird:v3.3.2-m101")):
+    v=value(cell, generation); v["workload"]["image_ref"]=prior
+    accepted(f"prior-{cell}-offline",v,True,generation=generation)
+    accepted(f"prior-{cell}-live",v,False,generation=generation,live=True)
 accepted("current-needs-selection", value("bird", "current"), False)
 accepted("historical-rejected-as-current", value("bird"), False, generation="current")
 v=value("bird", "current"); v["workload"]["image_ref"]=refs["current"]["openbgpd"]; accepted("mixed-current-tuple",v,False,generation="current")
