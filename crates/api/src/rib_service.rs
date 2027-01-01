@@ -13,9 +13,9 @@ use crate::actor_read::{KnownPeerQueries, neighbor_rib_peer, rib_manager_read};
 use crate::audit::set_request_target;
 use crate::authz::ResolvedPrincipal;
 use crate::fib_status::{
-    FibRuntimeStatus, cmp_next_hop_display, cmp_peer_display, cmp_peer_display_to_str,
-    cmp_peer_interface_display, cmp_peer_interface_display_to_str, cmp_prefix_display,
-    cmp_prefix_display_to_str, fib_status_to_proto,
+    FibRuntimeStatus, FibStatusRows, cmp_next_hop_display, cmp_peer_display,
+    cmp_peer_display_to_str, cmp_peer_interface_display, cmp_peer_interface_display_to_str,
+    cmp_prefix_display, cmp_prefix_display_to_str, fib_status_to_proto,
 };
 use crate::import_roster::ImportRosterReader;
 use crate::peer_types::PeerKey;
@@ -109,14 +109,16 @@ impl Default for FibRouteSnapshotReader {
     }
 }
 
-/// Immutable FIB rows with an eager base order and lazy equality indexes.
+/// Immutable shared FIB rows with lazily prepared equality indexes.
 ///
-/// Each requested varying filter combination gets a row-index permutation.
-/// Once prepared, matching rows form one contiguous range in canonical page
-/// order, so pages need only two binary searches and their returned rows.
+/// The canonical order and every requested varying filter combination are
+/// built on first use in the admitted blocking worker, so publication never
+/// allocates a row-index array. Once prepared, matching rows form one
+/// contiguous range in canonical page order, so pages need only two binary
+/// searches and their returned rows.
 #[derive(Debug)]
 pub struct FibRouteSnapshot {
-    rows: Arc<Vec<FibRuntimeStatus>>,
+    rows: Arc<FibStatusRows>,
     indexes: Arc<[OnceLock<Vec<usize>>; 64]>,
     varying: usize,
     summary: crate::event_service::dataplane::DataplaneSummary,
@@ -134,10 +136,10 @@ struct FibIndexBuildGate {
 impl Default for FibRouteSnapshot {
     fn default() -> Self {
         Self {
-            rows: Arc::new(Vec::new()),
+            rows: Arc::new(FibStatusRows::default()),
             indexes: Arc::new(std::array::from_fn(|_| OnceLock::new())),
             varying: 0,
-            summary: crate::event_service::dataplane::count_fib_statuses(&[]),
+            summary: crate::event_service::dataplane::count_fib_statuses(&FibStatusRows::default()),
             #[cfg(test)]
             build_gate: None,
         }
@@ -145,10 +147,10 @@ impl Default for FibRouteSnapshot {
 }
 
 impl FibRouteSnapshot {
-    /// Prepare only the unfiltered order before publication.
+    /// Publish shared immutable rows without building any row-index array.
     #[must_use]
-    pub fn new(rows: Arc<Vec<FibRuntimeStatus>>) -> Self {
-        let summary = crate::event_service::dataplane::count_fib_statuses(rows.as_slice());
+    pub fn new(rows: Arc<FibStatusRows>) -> Self {
+        let summary = crate::event_service::dataplane::count_fib_statuses(&rows);
         let mut snapshot = Self {
             rows,
             summary,
@@ -167,9 +169,6 @@ impl FibRouteSnapshot {
                 snapshot.varying |= mask;
             }
         }
-        let mut canonical: Vec<_> = (0..snapshot.rows.len()).collect();
-        canonical.sort_by(|&a, &b| compare_fib_routes(&snapshot.rows[a], &snapshot.rows[b]));
-        snapshot.indexes[0].get_or_init(|| canonical);
         snapshot
     }
 
@@ -202,21 +201,44 @@ impl FibRouteSnapshot {
             .is_none_or(|mask| self.indexes[mask].get().is_some())
     }
 
+    #[cfg(test)]
+    fn pause_for_build_gate(&self) {
+        if let Some(gate) = &self.build_gate {
+            gate.entered.notify_one();
+            gate.release.lock().unwrap().recv().unwrap();
+        }
+    }
+
+    fn build_canonical(&self) -> Vec<usize> {
+        let mut canonical: Vec<_> = (0..self.rows.len()).collect();
+        canonical.sort_by(|&a, &b| compare_fib_routes(&self.rows[a], &self.rows[b]));
+        canonical
+    }
+
+    fn canonical(&self) -> &[usize] {
+        self.indexes[0].get_or_init(|| self.build_canonical())
+    }
+
     fn matching(&self, filters: &FibRouteFilters) -> &[usize] {
         let Some(mask) = self.matching_mask(filters) else {
             return &[];
         };
-        let index = self.indexes[mask].get_or_init(|| {
-            #[cfg(test)]
-            if let Some(gate) = &self.build_gate {
-                gate.entered.notify_one();
-                gate.release.lock().unwrap().recv().unwrap();
-            }
-            let mut index = self.indexes[0].get().expect("nonempty base order").clone();
-            // Stable sorting preserves canonical order inside every match.
-            index.sort_by(|&a, &b| compare_fib_filters(&self.rows[a], &self.rows[b], mask));
-            index
-        });
+        let index = if mask == 0 {
+            self.indexes[0].get_or_init(|| {
+                #[cfg(test)]
+                self.pause_for_build_gate();
+                self.build_canonical()
+            })
+        } else {
+            self.indexes[mask].get_or_init(|| {
+                #[cfg(test)]
+                self.pause_for_build_gate();
+                let mut index = self.canonical().to_vec();
+                // Stable sorting preserves canonical order inside every match.
+                index.sort_by(|&a, &b| compare_fib_filters(&self.rows[a], &self.rows[b], mask));
+                index
+            })
+        };
         if mask == 0 {
             return index;
         }
@@ -277,7 +299,7 @@ impl FibRouteSnapshot {
 }
 
 impl std::ops::Deref for FibRouteSnapshot {
-    type Target = [FibRuntimeStatus];
+    type Target = FibStatusRows;
 
     fn deref(&self) -> &Self::Target {
         &self.rows
@@ -9274,7 +9296,8 @@ mod tests {
 
     fn fib_snapshot_provider(rows: Vec<FibRuntimeStatus>) -> FibRouteSnapshotReader {
         FibRouteSnapshotReader::new(
-            tokio::sync::watch::channel(FibRouteSnapshot::new(Arc::new(rows))).1,
+            tokio::sync::watch::channel(FibRouteSnapshot::new(Arc::new(FibStatusRows::from(rows))))
+                .1,
         )
     }
 
@@ -9284,7 +9307,7 @@ mod tests {
 
     #[test]
     fn fib_prepared_summary_keeps_the_legacy_three_state_counts() {
-        let rows = [
+        let rows: Vec<_> = [
             proto::FibRouteState::Installed,
             proto::FibRouteState::Installed,
             proto::FibRouteState::Rejected,
@@ -9294,7 +9317,7 @@ mod tests {
         .into_iter()
         .map(|state| fib_status("edge", "203.0.113.0", 24, "198.51.100.1", state, "owned"))
         .collect();
-        let snapshot = FibRouteSnapshot::new(Arc::new(rows));
+        let snapshot = FibRouteSnapshot::new(Arc::new(FibStatusRows::from(rows)));
         assert_eq!(
             snapshot.summary(),
             crate::event_service::dataplane::DataplaneSummary {
@@ -9337,8 +9360,8 @@ mod tests {
         };
         assert_eq!(
             prepared(),
-            1,
-            "unread publications build only the base order"
+            0,
+            "publication builds no row-index array before a read"
         );
         let (tx, _rx) = mpsc::channel(1);
         let service = RibService::with_status_snapshots(tx, Arc::new(Vec::new), reader.clone());
@@ -9384,6 +9407,25 @@ mod tests {
         }
     }
 
+    fn gated_fib_snapshot(gate: &Arc<FibIndexBuildGate>) -> FibRouteSnapshot {
+        let rows: Vec<_> = ["198.51.100.2", "198.51.100.1"]
+            .into_iter()
+            .map(|peer| {
+                fib_status(
+                    "edge",
+                    "203.0.113.0",
+                    24,
+                    peer,
+                    proto::FibRouteState::Installed,
+                    "owned",
+                )
+            })
+            .collect();
+        let mut snapshot = FibRouteSnapshot::new(Arc::new(FibStatusRows::from(rows)));
+        snapshot.build_gate = Some(gate.clone());
+        snapshot
+    }
+
     #[tokio::test]
     async fn fib_cold_index_cancellation_keeps_slot_without_pinning_publication() {
         let (release, released) = std::sync::mpsc::channel();
@@ -9391,22 +9433,7 @@ mod tests {
             entered: tokio::sync::Notify::new(),
             release: std::sync::Mutex::new(released),
         });
-        let mut snapshot = FibRouteSnapshot::new(Arc::new(
-            ["198.51.100.1", "198.51.100.2"]
-                .into_iter()
-                .map(|peer| {
-                    fib_status(
-                        "edge",
-                        "203.0.113.0",
-                        24,
-                        peer,
-                        proto::FibRouteState::Installed,
-                        "owned",
-                    )
-                })
-                .collect::<Vec<_>>(),
-        ));
-        snapshot.build_gate = Some(gate.clone());
+        let snapshot = gated_fib_snapshot(&gate);
         let retired_rows = Arc::downgrade(&snapshot.rows);
         let (publisher, receiver) = tokio::sync::watch::channel(snapshot);
         let reader = FibRouteSnapshotReader::new(receiver);
@@ -9441,7 +9468,9 @@ mod tests {
         );
         let (completed, completion) = tokio::sync::oneshot::channel();
         let publisher = tokio::task::spawn_blocking(move || {
-            publisher.send_replace(FibRouteSnapshot::new(Arc::new(vec![next])));
+            let ready = FibRouteSnapshot::new(Arc::new(FibStatusRows::from(vec![next])));
+            ready.canonical();
+            publisher.send_replace(ready);
             completed.send(()).unwrap();
             publisher
         });
@@ -9488,6 +9517,63 @@ mod tests {
         drop(publisher);
     }
 
+    #[tokio::test]
+    async fn fib_cold_base_index_builds_in_admitted_worker_and_warm_read_skips_it() {
+        let (release, released) = std::sync::mpsc::channel();
+        let gate = Arc::new(FibIndexBuildGate {
+            entered: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(released),
+        });
+        let snapshot = gated_fib_snapshot(&gate);
+        assert!(snapshot.indexes[0].get().is_none());
+        let (publisher, receiver) = tokio::sync::watch::channel(snapshot);
+        let reader = FibRouteSnapshotReader::new(receiver);
+        let (tx, _rx) = mpsc::channel(1);
+        let service = RibService::with_status_snapshots(tx, Arc::new(Vec::new), reader.clone());
+        let request = tokio::spawn(async move {
+            service
+                .list_fib_routes(Request::new(proto::ListFibRoutesRequest {
+                    page_size: 1,
+                    ..Default::default()
+                }))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), gate.entered.notified())
+            .await
+            .unwrap();
+        assert!(!request.is_finished());
+        assert_eq!(reader.build_slot.available_permits(), 0);
+        release.send(()).unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.total_count, 2);
+        assert_eq!(response.routes.len(), 1);
+        assert_eq!(response.routes[0].peer_address, "198.51.100.1");
+        assert!(reader.with_snapshot(|snapshot| snapshot.indexes[0].get().is_some()));
+        let held = reader.build_slot.clone().acquire_owned().await.unwrap();
+        let warm = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader.list(
+                FibRouteFilters::from_request(&proto::ListFibRoutesRequest::default(), None)
+                    .unwrap(),
+                Some(FibRoutePageParams {
+                    offset: 0,
+                    page_size: 1,
+                }),
+            ),
+        )
+        .await
+        .expect("warm read waited for the build slot")
+        .unwrap();
+        assert_eq!(warm.routes[0].peer_address, "198.51.100.1");
+        drop(held);
+        drop(publisher);
+    }
+
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -9516,7 +9602,7 @@ mod tests {
                 )
             })
             .collect();
-        let snapshot = FibRouteSnapshot::new(Arc::new(rows.clone()));
+        let snapshot = FibRouteSnapshot::new(Arc::new(FibStatusRows::from(rows.clone())));
         for mask in 0..16 {
             for selected in [&rows[0], &rows[37]] {
                 let selected_peer = selected.peer.expect("fixture peer");
@@ -9617,7 +9703,7 @@ mod tests {
             })
             .collect();
         let proto_rows = fib_proto_rows(&rows);
-        let snapshot = FibRouteSnapshot::new(Arc::new(rows));
+        let snapshot = FibRouteSnapshot::new(Arc::new(FibStatusRows::from(rows)));
         for (request, expected, reordered) in [
             (
                 proto::ListFibRoutesRequest::default(),
@@ -9708,7 +9794,7 @@ mod tests {
                 )
             })
             .collect();
-        let snapshot = FibRouteSnapshot::new(Arc::new(rows.clone()));
+        let snapshot = FibRouteSnapshot::new(Arc::new(FibStatusRows::from(rows.clone())));
         assert_eq!(snapshot.varying, 63);
         for mask in 0..32 {
             for selected in [&rows[0], &rows[37]] {
@@ -9818,7 +9904,7 @@ mod tests {
                 "owned",
             )],
         ] {
-            let snapshot = FibRouteSnapshot::new(Arc::new(rows));
+            let snapshot = FibRouteSnapshot::new(Arc::new(FibStatusRows::from(rows)));
             assert_eq!(snapshot.varying, 0);
             for req in [
                 proto::ListFibRoutesRequest::default(),
@@ -10924,6 +11010,13 @@ mod tests {
             .collect();
         let svc =
             RibService::with_status_snapshots(tx, Arc::new(Vec::new), fib_snapshot_provider(rows));
+        // The cold worker has its own thread-local projection counter.
+        svc.list_fib_routes(Request::new(proto::ListFibRoutesRequest {
+            page_size: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
         reset_projection_count();
         let response = svc
             .list_fib_routes(Request::new(proto::ListFibRoutesRequest {
@@ -10975,7 +11068,7 @@ mod tests {
             })
             .collect();
         let started = std::time::Instant::now();
-        let snapshot = FibRouteSnapshot::new(Arc::new(rows));
+        let snapshot = FibRouteSnapshot::new(Arc::new(FibStatusRows::from(rows)));
         let indexes = snapshot
             .indexes
             .iter()

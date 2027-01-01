@@ -4425,12 +4425,15 @@ A scoped peer selector such as `fe80::1%eth0` matches the row's retained
 address and interface. Rows with another interface or no recorded interface do
 not match that selector.
 
-Reads use the last complete status publication. Conversion, base ordering and
-summary counts run outside the FIB reconciler and API executor; while a newer
-publication is being prepared, reads can lag native reconciliation. Each
-publication prepares only its unfiltered order eagerly. The first request for
-a filter combination can sort the full publication on a blocking worker;
-later requests reuse that index for exact counts and clone only returned rows.
+Each request reads one complete status publication. While a new publication
+is being prepared, reads can lag reconciliation. Page tokens bind the filters
+and offset, not the publication. A change between pages can cause rows to
+repeat or be skipped.
+
+The first request for a publication, even without filters, can sort the full
+publication on a blocking worker. The first request for a new combination
+of filters can also sort it. Later requests reuse the index for exact counts
+and convert only the returned rows.
 Index preparations are serialized across listeners. Canceling a request leaves
 its started preparation running to completion without holding the publication
 lock, so newer status rows can still be published. Unpaged reads still allocate

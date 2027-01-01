@@ -1,10 +1,10 @@
-reviewed: 89c641d70303f9b8
+reviewed: 8479e048f6ae906f
 src/fib.rs resolve_in_flight cccd8b68a2a04932
 src/fib.rs FibKernelSnapshot::unsettled_keys dbd4513e73815ace
 src/fib.rs FibKernelSnapshot::update_key c6752e45a1d96170
 src/fib.rs FibKernelSnapshot::contains_owned 6ac9c2c35ba64dfd
 src/fib.rs FibKernelSnapshot::delete_conflict 6e42b1fc3ad126a2
-src/fib.rs compute_fib_diff f721232ddbeb2d92
+src/fib.rs compute_fib_diff 73a46c22cf91d305
 src/fib.rs record_fib_success cefb704e240e3c05
 src/fib_runtime.rs load_owned_state c3dbdb252ffd65eb
 src/fib_runtime.rs keep_churn_op f8b3d5545e428e69
@@ -13,10 +13,10 @@ src/fib_runtime.rs apply_with_deadline ef5227bc0e1db1ae
 src/fib_runtime.rs persist_write_ahead 527d0d424d6cfd73
 src/fib_runtime.rs record_write_ahead 556481398edabd1d
 src/fib_runtime.rs merge_pending_transition_tables 321e99e6207c9369
-src/fib_runtime.rs dump_until_settled e07d3222000eda1c
+src/fib_runtime.rs dump_until_settled 4c61baac8b29e46a
 src/fib_runtime.rs tables_to_dump a6c9854c7fd4b46d
-src/fib_runtime.rs drain_owned_with_events 3b794c3bd89e1193
-src/fib_runtime.rs drain_shown b3e5abbc0e95c3f5
+src/fib_runtime.rs drain_owned_with_events fa456eddc6fa22d2
+src/fib_runtime.rs drain_shown b416a2ebb232f14b
 src/blackhole.rs presence_by_prefix 7b762aa895f7919f
 src/blackhole.rs settle_unconfirmed 45c2f35afc0edeba
 src/blackhole.rs count_missed_rows 56743730c8c21345
