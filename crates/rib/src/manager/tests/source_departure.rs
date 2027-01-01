@@ -7,6 +7,7 @@ mod handoffs;
 mod hold_work;
 mod last_group;
 mod limited_pages;
+mod mixed_work;
 mod private_retirement;
 mod private_retirement_work;
 mod restart_entry;

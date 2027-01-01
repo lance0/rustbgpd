@@ -841,8 +841,25 @@ impl RibManager {
             .source_departure
             .as_ref()
             .is_some_and(|work| matches!(work.primary, PrimaryTurn::Fenced));
-        (fenced || self.primary_backlog() == 0)
-            && self.dirty_peers.is_empty()
+        (fenced || self.primary_backlog() == 0) && self.departure_receivers_ready()
+    }
+
+    pub(super) fn unicast_departure_open(&self) -> bool {
+        self.source_departure
+            .as_ref()
+            .is_some_and(|work| matches!(work.page, Some(Page::Unicast(_))))
+    }
+
+    pub(super) fn departure_loop_ready(&self) -> bool {
+        if self.unicast_departure_open() {
+            self.departure_receivers_ready()
+        } else {
+            self.source_departure_quiet()
+        }
+    }
+
+    fn departure_receivers_ready(&self) -> bool {
+        self.dirty_peers.is_empty()
             && self.force_outbound_peers.is_empty()
             && self.owing_peers.is_empty()
             && self.helper_stale_exempt.is_empty()
@@ -1222,7 +1239,19 @@ impl RibManager {
             return;
         };
         let done = match &mut page {
-            Page::Unicast(pass) => self.poll_unicast_release_distribution(pass, quiet),
+            Page::Unicast(pass) => {
+                // Corrections, restoration and delivery can each spend the
+                // entire pressured receiver budget. Do not stack two walks.
+                let stop = !quiet && pass.walks_members();
+                let done = self.poll_unicast_release_distribution(pass, quiet);
+                if stop {
+                    self.source_departure
+                        .as_mut()
+                        .expect("active departure")
+                        .quiet_run_limit = Some(std::time::Duration::ZERO);
+                }
+                done
+            }
             Page::FlowSpec { keys, next } => {
                 let members = if quiet {
                     quiet_delivery_members(keys.len()).max(MEMBERS_PER_PAGE)

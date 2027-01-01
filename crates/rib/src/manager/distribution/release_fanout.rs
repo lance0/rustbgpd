@@ -184,6 +184,16 @@ impl ReleaseDistribution {
         matches!(self.phase, Phase::DeliverAfterRsRestore { .. })
     }
 
+    pub(in crate::manager) fn walks_members(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::AdjustRejections { .. }
+                | Phase::RemoveRsCounts(_)
+                | Phase::Deliver
+                | Phase::DeliverAfterRsRestore { .. }
+        )
+    }
+
     fn member_limit(&self, maximum: usize) -> usize {
         let Some(keys) = &self.departure else {
             return maximum;
@@ -582,6 +592,10 @@ impl RibManager {
                 }
             }
             Phase::StageGroup(gid) => {
+                #[cfg(test)]
+                if pass.departure.is_some() {
+                    crate::manager::record_work("departure_stage", 1);
+                }
                 let pcb = if let Some(prepared) = pass.prepared.take() {
                     let prefix = *pass.pcb_scope.iter().next().expect("staged prefix");
                     Some(PreparedPcbs {
@@ -676,6 +690,10 @@ impl RibManager {
                     // every member of a pinned page.
                     let stoppable = pass.departure.is_some() && group.is_none();
                     let mut served = peers.len();
+                    #[cfg(test)]
+                    if pass.departure.is_some() {
+                        crate::manager::record_work("departure_delivery", 1);
+                    }
                     let best = pass.departure.as_ref().map_or(scope, |keys| &keys.best);
                     let narrowed = (pass.departure.is_some() && !pass.pcb_scope.is_empty())
                         .then(|| scope.intersection(best).copied().collect::<HashSet<_>>());
