@@ -6000,7 +6000,10 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 Component types 1 and 2 (destination and source prefix) take `prefix`. All other
 types, such as 3 (IP protocol or IPv6 Next Header), 4 (port) and 5 (destination
-port), take `value`.
+port), take `value`. Leave the other field empty: a `value` on type 1 or 2, or a
+`prefix` on any other type, returns `INVALID_ARGUMENT` in adds, deletes and
+export-disposition queries (`invalid_key` for that key in a batch query). To
+match a prefix and a port, send two components.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

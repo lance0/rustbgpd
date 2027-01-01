@@ -437,6 +437,29 @@ async fn flowspec_numeric_components_are_bounded_to_their_field_width() {
     }
 }
 
+/// A field that the component type does not use must not vanish: the rule
+/// would match more traffic than the request says. Empty fields are fine.
+#[tokio::test]
+async fn flowspec_components_refuse_a_field_their_type_does_not_use() {
+    let service = make_service();
+    for kind in 1..=13 {
+        let mut request = component_request(proto::AddressFamily::Ipv6Flowspec, kind, "2");
+        request.components[0].prefix = "2001:db8::/32".into();
+        reject_key_modes(&service, &request).await;
+        let unused = if kind <= 2 { "value" } else { "prefix" };
+        let expected = format!("component type {kind} does not use {unused}");
+        invalid(build_injected_flowspec(request.clone()), &expected);
+
+        let component = &mut request.components[0];
+        if kind <= 2 {
+            component.value.clear();
+        } else {
+            component.prefix.clear();
+        }
+        build_injected_flowspec(request).unwrap_or_else(|error| panic!("type {kind}: {error}"));
+    }
+}
+
 /// The complete UPDATE, NLRI included, is measured to the octet. For a
 /// unicast route: 23 octets of header and length fields, ORIGIN 4, empty
 /// `AS_PATH` 3, `NEXT_HOP` 7, a 4-octet community attribute header, 4 octets per

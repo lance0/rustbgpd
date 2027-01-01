@@ -2378,6 +2378,30 @@ fn reject_impossible_flowspec_rule(rule: &FlowSpecRule, afi: Afi) -> Result<(), 
     Ok(())
 }
 
+/// Refuse a field that the component's type does not use: without it, the
+/// rule would match more traffic than the request says.
+fn reject_unused_flowspec_fields(c: &proto::FlowSpecComponent) -> Result<(), Status> {
+    let is_prefix = matches!(c.r#type, 1 | 2);
+    if !is_prefix && c.offset != 0 {
+        return Err(Status::invalid_argument(format!(
+            "offset is only valid for destination/source prefix components (type 1/2), got type {}",
+            c.r#type
+        )));
+    }
+    let (unused, text, used) = if is_prefix {
+        ("value", &c.value, "prefix")
+    } else {
+        ("prefix", &c.prefix, "value")
+    };
+    if text.is_empty() {
+        return Ok(());
+    }
+    Err(Status::invalid_argument(format!(
+        "FlowSpec component type {} does not use {unused}, only {used}: leave {unused} empty",
+        c.r#type
+    )))
+}
+
 /// Convert proto `FlowSpecComponent` messages into wire types.
 fn parse_flowspec_components(
     components: &[proto::FlowSpecComponent],
@@ -2390,12 +2414,6 @@ fn parse_flowspec_components(
     }
     let mut result = Vec::with_capacity(components.len());
     for c in components {
-        if c.r#type != 1 && c.r#type != 2 && c.offset != 0 {
-            return Err(Status::invalid_argument(format!(
-                "offset is only valid for destination/source prefix components (type 1/2), got type {}",
-                c.r#type
-            )));
-        }
         let comp = match c.r#type {
             1 => {
                 // Destination prefix
@@ -2476,6 +2494,7 @@ fn parse_flowspec_components(
                 )));
             }
         };
+        reject_unused_flowspec_fields(c)?;
         result.push(comp);
     }
     Ok(result)
