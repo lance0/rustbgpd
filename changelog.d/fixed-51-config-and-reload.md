@@ -1,9 +1,8 @@
 ### Fixed
 
-- Keep an annotated config: the first rewrite drops comments and sets `0600`.
-  Local text commands warn if they can read it. Write errors name the
-  directory; history and BLACKHOLE receipt errors name the path. `--check`
-  identifies whose permissions it checks. Offline migration and dry run
+- Local text commands warn that the first rewrite drops comments and sets
+  `0600`, if they can read the file. Write errors name the directory; history
+  and BLACKHOLE receipt errors name the path. `--check` identifies whose permissions it checks. Offline migration and dry run
   enforce startup size limits before and after normalization without damaging
   the file.
 - `rbgp reload` and `config last-reload` show load errors with settings and

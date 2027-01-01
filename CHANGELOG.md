@@ -11,6 +11,39 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Three defaults change what your neighbors or tools receive. Decide on them
+before you stop the first router: RPKI and ASPA results no longer rank unicast
+routes, route servers pass on `NO_ADVERTISE` routes of other clients, and
+`ListFlowSpecRoutes` returns 100 rules unless you ask for more. Start with the
+table below and read the sections for your role.
+
+### Upgrade notes
+
+### Highlights
+
+- **Route servers:** Add members with their own group, policies and neighbor
+  sets in one transaction. A large policy or dataset reload takes less work.
+  Look up RPKI entries by prefix or origin with `rbgp rpki list`.
+- **Route reflectors:** Clients with both unicast and VPN routes get large
+  tables and export changes in pages, so other neighbors are served in between.
+  A client that lost its connection during OPEN can reconnect at once instead
+  of after four minutes. Import reflector configs from FRR, BIRD and GoBGP, and
+  compare the VPN and EVPN routes that a client gets before you switch.
+- **FlowSpec controllers:** A next hop in a received FlowSpec route no longer
+  resets the session. With `validation = "rfc9117"`, rules are checked again
+  when the covering route changes. The API refuses rules with headers that
+  exclude each other, such as ICMP with ports. A Go controller example shows
+  leases and replay.
+- **RPKI:** VRP and ASPA changes of one transfer take effect together. Long-lived
+  caches no longer use up the record limits while their data stays the same size.
+- **Sessions:** Set the source address and the local AS for each neighbor or
+  group. SIGHUP adds and attaches BFD profiles without a restart.
+- **Kernel routes (alpha):** After a prepared restart or a crash, installed
+  routes stay until neighbors send them again or the wait ends. Large tables
+  need less memory.
+- **Operations:** `rbgp doctor` reports more faults and keeps its bundles
+  private. Config errors after a reload name the file and line when known.
+
 ## [0.90.4] — 2026-12-27
 
 ### Highlights

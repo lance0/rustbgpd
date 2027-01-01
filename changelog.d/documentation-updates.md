@@ -24,9 +24,7 @@
   --from-file`](../crates/cli/README.md#peers-and-bfd) use the full
   definition, not `get --json`: `name` and inline policy counts fail
   validation, and stripping them clears inline policies.
-- BMP and MRT snapshots compare only the global hop in an IPv6 pair. BGP-LS
-  Attribute 29 with only a Partial flag error gets attribute discard (RFC 9552
-  §8.2.2).
+- BMP and MRT snapshots compare only the global hop in an IPv6 pair.
 - Copy commands without prompts from the policy, reflector, EVPN and
   route-server cookbooks. The [policy
   quickstart](../docs/cookbook/policy-quickstart.md#eight-filters-to-adapt)

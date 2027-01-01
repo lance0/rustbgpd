@@ -463,7 +463,6 @@
   usable peering addresses and member ASNs different from the server's.
   For ARouteServer, clear host bits in prefixes and check length bounds,
   even in unused IRR bundles. On refusal (exit 2), fix the input and render again.
-
 - Check `--min-prefixes` against distinct rendered IRR entries. Duplicate
   lines now count once in the receipt and can put the next render below
   the minimum.
