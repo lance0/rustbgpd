@@ -1565,6 +1565,16 @@ impl CompiledChain {
         self.reads().peer_context
     }
 
+    /// Whether some guard names a peer group. Unlike an address or ASN, the
+    /// group of a route's source can change while the route stays.
+    #[must_use]
+    pub fn requires_peer_group(&self) -> bool {
+        self.any_guard_node(&|expr| match expr {
+            MatchExpr::NeighborIn(set) | MatchExpr::NeighborNe(set) => !set.peer_groups.is_empty(),
+            _ => false,
+        })
+    }
+
     // Include eager `let` initializers even if nobody reads the binding.
     fn any_action_value(&self, reads: &impl Fn(&ValueExpr) -> bool) -> bool {
         self.any_term_node(&|term| match &term.action {

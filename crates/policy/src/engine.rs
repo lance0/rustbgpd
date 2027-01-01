@@ -2141,6 +2141,13 @@ impl PolicyChain {
         self.compiled().requires_peer_context()
     }
 
+    /// Whether this chain reads the peer's group (`peer.group`, or a neighbor
+    /// set with groups).
+    #[must_use]
+    pub fn requires_peer_group(&self) -> bool {
+        self.compiled().requires_peer_group()
+    }
+
     /// Whether this chain can change the standard or large communities
     /// consumed by RFC 7947 route-server control.
     ///

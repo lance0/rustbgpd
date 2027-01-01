@@ -511,6 +511,21 @@ impl FibStatusRows {
         builder.finish()
     }
 
+    /// The same rows after other leading rejections.
+    #[must_use]
+    pub fn with_rejections(&self, rejections: Vec<FibRuntimeStatus>) -> Self {
+        let old = self
+            .iter()
+            .take_while(|row| row.state == FibRuntimeState::Rejected)
+            .count();
+        let mut builder = FibStatusRowsBuilder::new();
+        for row in rejections {
+            builder.push_new(row);
+        }
+        builder.add_reuse_range(self, old, self.len - old);
+        builder.finish()
+    }
+
     /// Patch installed-only rows from a clean full publication.
     ///
     /// `changes` maps route identity `(table_id, metric, prefix address,
@@ -533,7 +548,8 @@ impl FibStatusRows {
             .iter()
             .take_while(|row| row.state == FibRuntimeState::Rejected)
         {
-            if changes.contains_key(&status_key(row)) {
+            // A row that leaves the table can be rejected in the same step.
+            if matches!(changes.get(&status_key(row)), Some(Some(_))) {
                 return None;
             }
             cursor += 1;
@@ -1473,6 +1489,34 @@ mod tests {
         changes.clear();
         changes.insert(status_key(&installed_row(base, &value)), None);
         assert!(non_installed.patch_installed(&changes).is_none());
+    }
+
+    #[test]
+    fn a_route_can_move_between_rejected_and_installed_in_one_step() {
+        let base = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        let value = installed_value(1);
+        let mut denied = (*value).clone();
+        denied.state = FibRuntimeState::Rejected;
+        let denied = Arc::new(denied);
+        let rejected = |index| installed_row(base + index, &denied);
+        let installed = |index| installed_row(base + index, &value);
+        let before = FibStatusRows::from(vec![rejected(2), installed(0), installed(4)]);
+
+        // 2 is permitted now and 4 is rejected.
+        let changes = BTreeMap::from([
+            (status_key(&installed(2)), Some(installed(2))),
+            (status_key(&installed(4)), None),
+        ]);
+        let after = before
+            .with_rejections(vec![rejected(4)])
+            .patch_installed(&changes)
+            .unwrap();
+        assert_eq!(
+            after,
+            FibStatusRows::from(vec![rejected(4), installed(0), installed(2)])
+        );
+        let none = before.with_rejections(vec![]);
+        assert_eq!(none, FibStatusRows::from(vec![installed(0), installed(4)]));
     }
 
     #[test]

@@ -5500,6 +5500,11 @@ impl RibManager {
             Self::advance_route_page_version(&mut self.peer_group_version);
             // ADR-0137: a `condition_policy` reads the source peer's group.
             let _ = self.reobserve_conditional_advertisement_source(peer);
+            // A kernel table can read it too. Routes that outlived their
+            // session need a new answer without a change of their own.
+            if (self.ribs.get(&peer)).is_some_and(|rib| rib.unicast_lens() != [0; 2]) {
+                self.wake_fib_candidates();
+            }
         }
     }
 

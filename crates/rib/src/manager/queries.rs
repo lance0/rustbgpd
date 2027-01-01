@@ -2974,6 +2974,7 @@ impl RibManager {
         }
         let _ = reply.send(Ok(ExactFibInstallCandidates {
             candidates,
+            best_routes: self.loc_rib.family_lens().unicast,
             observed_version,
         }));
     }

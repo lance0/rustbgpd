@@ -7332,10 +7332,16 @@ subscription to check that no kernel change intervened. A lost event, a busy
 or ambiguous key, an unconfirmed write or a configuration change requires a
 full pass. Route limits, peer-group filters and unresolved next hops also use
 full passes. So does a configured table that holds any route of another program
-with the same metric. If `allowed_neighbors` or `policy` rejects at most 128
-routes of each table, only a change to a rejected prefix needs a full pass.
-Above that, every best-route change does, including changes to permitted
-prefixes. Each pass reads all best routes. With a full Internet table, a
+with the same metric, and a table whose `policy` reads `peer.group`.
+
+Otherwise, routes that `policy` rejects need no full pass, however many there
+are.
+`allowed_neighbors` is different. If it rejects at most 128 routes of each
+table, only a change to a rejected prefix needs a full pass. Above that, every
+best-route change does, including changes to permitted prefixes. A `policy`
+that reads `peer.address` or `peer.asn` avoids this.
+
+Each full pass reads all best routes. With a full Internet table, a
 permitted change then reaches Linux after a second or so instead of a few
 hundredths of a second, and constant route changes can keep up to half of
 one CPU core busy.

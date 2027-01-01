@@ -5,7 +5,8 @@
   or `rbgp fib-table set --policy`. `rbgp rib fib --reason policy_denied`
   shows examples and the total when the table rejects more than 128 routes.
   The filter covers only the kernel: neighbors still learn rejected routes
-  that the export policy permits. On a running daemon, load the policy file
+  that the export policy permits. Rejected routes don't slow updates of the
+  permitted ones. On a running daemon, load the policy file
   and name it on the table in two separate reloads.
   `rbgp config check FILE` runs the local `rustbgpd --check` beside `rbgp`.
   Repeat `--policy` on each `rbgp fib-table set` to keep the filter. Upgrade
