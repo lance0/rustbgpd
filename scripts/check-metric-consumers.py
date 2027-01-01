@@ -98,13 +98,9 @@ PROCESS_FAMILIES = frozenset(
     }
 )
 
-# The restart alert and host sizing guide consume the other process families.
-# These remain raw diagnostics for ad hoc host/process correlation.
-ALLOWLIST = {
-    "process_cpu_seconds_total": "generic raw process CPU diagnostic",
-    "process_virtual_memory_bytes": "generic raw process virtual-memory diagnostic",
-    "process_threads": "generic raw process thread-count diagnostic",
-}
+# Emitted families without a dashboard, rule or documentation consumer, each
+# with its reason. Empty since the operations reference names every family.
+ALLOWLIST: dict[str, str] = {}
 
 # Vacuity guard for the extractors, not a census: adding a family needs no
 # edit here. Each sentinel comes from a different extractor (static

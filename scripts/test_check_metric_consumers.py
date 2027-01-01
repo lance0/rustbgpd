@@ -631,10 +631,11 @@ groups:
             for name in dashboard_raw
             if (normalized := CHECK.normalize_metric(name, self.inventory)) is not None
         }
+        # The reference names this family too; leave only the dashboard to consume it.
+        doc_refs = self.doc_refs - {"bgp_orr_spf_runs_total"}
+        CHECK.validate_coverage(self.inventory, self.dashboard_refs | self.rule_refs | doc_refs)
         with self.assertRaisesRegex(ValueError, "bgp_orr_spf_runs_total"):
-            CHECK.validate_coverage(
-                self.inventory, dashboard_refs | self.rule_refs | self.doc_refs
-            )
+            CHECK.validate_coverage(self.inventory, dashboard_refs | self.rule_refs | doc_refs)
 
         documents = dict(self.documents)
         for relative, text in documents.items():
