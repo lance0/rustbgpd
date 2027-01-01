@@ -657,13 +657,16 @@ async fn register_orr_source(tx: &mpsc::Sender<RibUpdate>, source: Ipv4Addr) {
 /// to clients) with the square topology already fed from `ORR_FEED`.
 async fn orr_rr_manager() -> (mpsc::Sender<RibUpdate>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(64);
-    let manager = RibManager::new(
+    let mut manager = RibManager::new(
         rx,
         dummy_query_rx(),
         None,
         Some(Ipv4Addr::new(10, 255, 0, 1)),
         BgpMetrics::new(),
     );
+    // Keep paired withdrawals in one window: a split can advertise the
+    // surviving path before the second withdrawal, even with Tokio paused.
+    super::distribution_window::untimed_window(&mut manager);
     let handle = tokio::spawn(manager.run());
     for source in [ORR_SRC_X, ORR_SRC_Y] {
         register_orr_source(&tx, source).await;
