@@ -2072,28 +2072,16 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         let hits = chain.zero_term_hits();
         let diagnostics = peer_key
             .as_ref()
-            .filter(|key| {
-                peer_context
-                    .get(*key)
-                    .is_some_and(|peer| peer.asn.is_none())
-            })
+            .filter(|key| peer_context.get(*key).is_none_or(|peer| peer.asn.is_none()))
             .map(unknown_peer_asn_note)
             .unwrap_or_default();
-        let reserved_diagnostics = if diagnostics.is_empty() && import && peer_key.is_none() {
-            let unknown_peers: Vec<_> = peer_context
-                .iter()
-                .filter(|(_, peer)| peer.asn.is_none())
-                .map(|(key, _)| key.to_string())
-                .collect();
-            if unknown_peers.is_empty() {
-                String::new()
-            } else {
-                let longest = unknown_peers
-                    .iter()
-                    .max_by_key(|label| label.len())
-                    .map_or("", String::as_str);
-                unknown_source_peers_asn_note(unknown_peers.len(), longest)
-            }
+        let reserved_diagnostics = if import && peer_key.is_none() {
+            // A retained source may no longer be in ListPeers. Budget for a
+            // full IPv6 address, scope separator and 15-byte interface.
+            unknown_source_peers_asn_note(
+                usize::MAX,
+                "fe80:ffff:ffff:ffff:ffff:ffff:ffff:ffff%abcdefghijklmno",
+            )
         } else {
             diagnostics.clone()
         };
@@ -3111,8 +3099,9 @@ fn run_test_policy_page(
         };
         if scope.import
             && scope.target_peer.is_none()
+            && route.peer != PeerId::LOCAL
             && let Some(key) = ctx_peer
-            && peer_context.get(key).is_some_and(|peer| peer.asn.is_none())
+            && peer_context.get(key).is_none_or(|peer| peer.asn.is_none())
         {
             unknown_sources.insert(key.clone());
         }
@@ -10181,6 +10170,12 @@ policy p3 { term t { prepend as 65002 106; accept } }
             resp.diagnostics
         );
 
+        // A retained source that left ListPeers still has no peer.asn.
+        let resp = run(vec![make_route("10.10.1.0", peer_a)], vec![]).await;
+        assert_eq!(resp.rejected, 1);
+        assert!(resp.diagnostics.contains("198.51.100.1"));
+        assert!(resp.diagnostics.contains("peer.asn is absent"));
+
         // Unknown-AS peer in ListPeers whose routes are not evaluated -> no note.
         let resp = run(
             vec![make_route("10.10.3.0", peer_known)],
@@ -10189,6 +10184,64 @@ policy p3 { term t { prepend as 65002 106; accept } }
         .await;
         assert!(resp.compiled && resp.accepted == 1);
         assert!(resp.diagnostics.is_empty(), "{:?}", resp.diagnostics);
+    }
+
+    /// An injected route has no neighbor, so an import dry run must not note one.
+    #[tokio::test]
+    async fn test_policy_local_route_is_no_unknown_source() {
+        let mut local = test_route("10.10.1.0", 24);
+        local.peer = PeerId::LOCAL;
+        local.origin_type = rustbgpd_rib::RouteOrigin::Local;
+        let (svc, _) = policy_dry_run_service_with_peers(vec![local], None, None, vec![]);
+        let resp = PolicyServiceRpc::test_policy(
+            &svc,
+            Request::new(proto::TestPolicyRequest {
+                rpol_source: "policy p { default-action accept; }".into(),
+                policy: "p".into(),
+                direction: "import".into(),
+                peer: String::new(),
+                ..test_policy_request()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(resp.compiled, "{}", resp.diagnostics);
+        assert_eq!(resp.routes_evaluated, 1);
+        assert_eq!(resp.diagnostics, "");
+    }
+
+    /// An export dry run naming a neighbor absent from `ListPeers` also has no
+    /// `peer.asn` and notes it.
+    #[tokio::test]
+    async fn test_policy_unknown_target_asn_noted_when_absent_from_list_peers() {
+        let rpol = "policy p { default-action reject; term t { if exists peer.asn { accept } } }";
+        let (svc, _) = policy_dry_run_service_with_peers(
+            vec![test_route("10.10.1.0", 24)],
+            None,
+            None,
+            vec![],
+        );
+        let resp = PolicyServiceRpc::test_policy(
+            &svc,
+            Request::new(proto::TestPolicyRequest {
+                rpol_source: rpol.into(),
+                policy: "p".into(),
+                direction: "export".into(),
+                peer: "198.51.100.1".into(),
+                ..test_policy_request()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(resp.compiled && resp.accepted == 0 && resp.rejected == 1);
+        assert!(
+            resp.diagnostics.contains("198.51.100.1")
+                && resp.diagnostics.contains("remote AS is not known yet"),
+            "{:?}",
+            resp.diagnostics
+        );
     }
 
     /// Peer-manager reads carry the whole key to the actor, which answers
