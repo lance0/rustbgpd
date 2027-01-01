@@ -90,7 +90,7 @@ fn detect_timer(actions: &[Action]) -> Option<u64> {
         Action::StartTimer {
             kind: TimerKind::Detect,
             interval_us,
-        } => Some((*interval_us).into()),
+        } => Some(*interval_us),
         _ => None,
     })
 }
@@ -139,11 +139,7 @@ fuzz_target!(|data: &[u8]| {
                 let local = u64::from(config.required_min_rx_interval_us.max(1));
                 let detect = mult * local.max(packet.desired_min_tx_interval.into());
                 let detect = detect.min(MAX_REMOTE_DETECT_US.max(mult * local));
-                assert_eq!(
-                    detect_timer(&actions),
-                    Some(detect.min(u32::MAX.into())),
-                    "detection time"
-                );
+                assert_eq!(detect_timer(&actions), Some(detect), "detection time");
                 actions
             }
             5 | 6 if event[1] & 1 == 0 => {
@@ -228,7 +224,11 @@ fuzz_target!(|data: &[u8]| {
                         SLOW_TX_INTERVAL_US
                     };
                     let desired = config.desired_min_tx_interval_us.max(floor);
-                    assert_eq!(*interval_us, desired.max(peer_min_rx), "transmit rate");
+                    assert_eq!(
+                        *interval_us,
+                        u64::from(desired.max(peer_min_rx)),
+                        "transmit rate"
+                    );
                 }
                 _ => {}
             }
