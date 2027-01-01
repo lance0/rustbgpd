@@ -5081,7 +5081,7 @@ batches run between messages.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `bgp_rpki_vrps{afi="ipv4"}` | IPv4 VRP entries loaded |
+| `bgp_rpki_vrps{afi="ipv4"}` | IPv4 VRP entries loaded. `rbgp rpki list` can show fewer rows: it merges entries that differ only in maximum length. |
 | `bgp_rpki_vrps{afi="ipv6"}` | IPv6 VRP entries loaded |
 | `bgp_rpki_cache_records{cache,kind}` | Distinct retained `ipv4` VRPs, `ipv6` VRPs or `aspa` customers per cache (`IP:port`), before merging. Absent without an accepted contribution. |
 | `bgp_rpki_cache_record_drop{cache}` | `1` during a [large record loss](#rpki-cache-loses-records), otherwise `0` while the cache has an accepted contribution. |

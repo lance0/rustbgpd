@@ -5127,7 +5127,8 @@ snapshot at ingress time. By default, a changed VRP or ASPA snapshot triggers
 inbound Route Refresh for each Established peer whose import policy matches
 that state. The peer replays every negotiated receive family, not just the
 affected prefixes. Enhanced Route Refresh brackets the replay with BoRR/EoRR
-but does not reduce it to a delta. Without Route Refresh or retained input,
+but does not reduce it to a delta. One cache update that changes both VRPs and
+ASPAs can request it twice. Without Route Refresh or retained input,
 a denied route can return only when the peer advertises it again, for example
 on reconnect.
 
