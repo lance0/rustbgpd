@@ -759,6 +759,7 @@ impl Link {
         }
         self.lower_allowance();
         let keys: Vec<Key> = if self.watch.on() {
+            self.watch.lower_allowance(&self.held);
             announced.iter().map(|row| row.0.clone()).collect()
         } else {
             Vec::new()
@@ -1402,7 +1403,7 @@ impl Harness {
             Op::RouteRefresh(client, fam) => {
                 let session = self.sessions[client].as_mut().expect("a live client");
                 if self.config.clients[client].families().contains(&fam) {
-                    session.watch.refreshed(fam);
+                    session.watch.refreshed(fam, session.rx.len());
                     let session_id = session.session_id;
                     let (afi, safi) = fam.afi_safi();
                     self.send(RibUpdate::RouteRefreshRequest {

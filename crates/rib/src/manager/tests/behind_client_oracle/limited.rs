@@ -109,6 +109,9 @@ pub(super) struct Watch {
     lists: [VecDeque<(usize, Filter)>; 2],
     /// The family waits for the client's first ROUTE-REFRESH.
     closed: [bool; 2],
+    /// The envelopes that were unread when that request went out. They are
+    /// older, so they may not have routes of the family either.
+    early: [usize; 2],
     /// A `DEFER` change that no refresh followed.
     deferred: [bool; 2],
     /// The IPv6 limit in use and those since, in the same way.
@@ -165,7 +168,7 @@ impl Watch {
             let Some(family) = UNICAST.iter().position(|fam| *fam == key.0) else {
                 continue;
             };
-            if self.closed[family] {
+            if self.closed[family] || self.early[family] > 0 {
                 return Err(format!("gate: {key:?} before the first ROUTE-REFRESH"));
             }
             // The RIB can send more between its answer and the count of unread
@@ -181,19 +184,27 @@ impl Watch {
         for lists in &mut self.lists {
             advance(lists);
         }
+        for early in &mut self.early {
+            *early = early.saturating_sub(1);
+        }
         let now = prefixes(held, Fam::V6).len();
         if now > self.allowance6 {
             let allowance = self.allowance6;
             return Err(format!("limit6: {now} IPv6 prefixes, {allowance} allowed"));
         }
-        let limit = self.limits6[0].1;
-        self.allowance6 = self.allowance6.min(now.max(limit));
+        self.lower_allowance(held);
         let waiting = self.limits6.len();
         advance(&mut self.limits6);
         if self.limits6.len() != waiting {
             self.allowance6 = self.limits6[0].1.max(now);
         }
         Ok(())
+    }
+
+    /// A withdrawal above the limit makes no room for another prefix.
+    pub(super) fn lower_allowance(&mut self, held: &Table) {
+        let least = prefixes(held, Fam::V6).len().max(self.limits6[0].1);
+        self.allowance6 = self.allowance6.min(least);
     }
 
     fn set_limit6(&mut self, unread: usize, limit: u8, held: &Table) {
@@ -204,9 +215,12 @@ impl Watch {
         }
     }
 
-    pub(super) fn refreshed(&mut self, fam: Fam) {
+    /// The client asked for `fam`, with `unread` envelopes still to read.
+    pub(super) fn refreshed(&mut self, fam: Fam, unread: usize) {
         if let Some(family) = UNICAST.iter().position(|unicast| *unicast == fam) {
-            self.closed[family] = false;
+            if std::mem::take(&mut self.closed[family]) {
+                self.early[family] = unread;
+            }
             self.deferred[family] = false;
         }
     }
@@ -508,6 +522,7 @@ impl Harness {
                 continue;
             }
             let list = self.filters[client][family].clone();
+            let unread = self.sessions[client].as_ref().unwrap().rx.len();
             self.push(
                 client,
                 six,
@@ -518,7 +533,7 @@ impl Harness {
             .await
             .expect("the list fits");
             let watch = &mut self.sessions[client].as_mut().unwrap().watch;
-            watch.refreshed(UNICAST[family]);
+            watch.refreshed(UNICAST[family], unread);
         }
     }
 
@@ -574,6 +589,7 @@ impl Harness {
                     (_, true) => WhenToRefresh::Defer,
                     _ => WhenToRefresh::Immediate,
                 };
+                let unread = self.sessions[client].as_ref().unwrap().rx.len();
                 let answer = self.push(client, six, when, groups, list).await;
                 if answer.is_err() != matches!(change, Change::TooMany(_)) {
                     return Err(format!("answer: {change:?} got {answer:?}"));
@@ -583,7 +599,9 @@ impl Harness {
                 match change {
                     // Refused whole: nothing changes, and the gate stays.
                     Change::TooMany(None) => {}
-                    _ if when == WhenToRefresh::Immediate => watch.refreshed(UNICAST[family]),
+                    _ if when == WhenToRefresh::Immediate => {
+                        watch.refreshed(UNICAST[family], unread);
+                    }
                     // A reset resends at once if the family is open.
                     _ => watch.deferred[family] = !reset || watch.closed[family],
                 }
@@ -616,7 +634,7 @@ impl Harness {
                 if !session.watch.closed[family] && !session.watch.deferred[family] {
                     continue;
                 }
-                session.watch.refreshed(fam);
+                session.watch.refreshed(fam, session.rx.len());
                 let session_id = session.session_id;
                 let (afi, safi) = fam.afi_safi();
                 self.send(RibUpdate::RouteRefreshRequest {
@@ -878,14 +896,18 @@ impl Harness {
                 let Ok(update) = session.rx.try_recv() else {
                     break;
                 };
-                session.apply(&update)?;
-                if at < unread[client] || changing {
-                    continue;
+                let counts = at >= unread[client] && !changing;
+                if counts {
+                    // What each withdrawn path was: its path ID says nothing.
+                    for key in rows(&update).0 {
+                        if let Some(value) = session.held.get(&key) {
+                            gone.insert((key.0, key.1, value.clone()));
+                        }
+                    }
                 }
-                let (withdrawn, announced) = rows(&update);
-                gone.extend(withdrawn.into_iter().map(|key| (key.0, key.1)));
-                for (key, _) in announced {
-                    gone.remove(&(key.0, key.1));
+                session.apply(&update)?;
+                if !counts {
+                    continue;
                 }
                 for &family in &update.end_of_rib {
                     let fam = Fam::of(family);
@@ -895,7 +917,7 @@ impl Harness {
                     }
                     let most = at.map_or(usize::MAX, |at| most(limits[at]));
                     let (has, whole) = (prefixes(&session.held, fam), prefixes(wanted, fam));
-                    if has.len() < whole.len().min(most) {
+                    if unfinished(&has, &whole, most) {
                         return Err(format!(
                             "untrue: client {client} got the End-of-RIB of {fam:?} without {:?}",
                             whole.difference(&has).collect::<Vec<_>>()
@@ -903,23 +925,120 @@ impl Harness {
                     }
                 }
             }
-            for (fam, key) in gone {
+            let (held, wanted) = (paths(&session.held), paths(wanted));
+            for (fam, key, value) in gone {
                 let at = UNICAST.iter().position(|unicast| *unicast == fam);
                 if at.is_some_and(|at| asks[at]) {
                     continue;
                 }
-                // At its limit a route that came back can be refused.
-                let held = prefixes(&session.held, fam);
-                let full = at.is_some_and(|at| held.len() >= most(limits[at]));
-                if !full
-                    && !held.contains(key.as_str())
-                    && prefixes(wanted, fam).contains(key.as_str())
-                {
-                    return Err(format!("wrong: client {client} lost {fam:?} {key}"));
+                // At its limit a route that came back can be refused, but
+                // never one path of a prefix that the client has.
+                let count = prefixes(&session.held, fam).len();
+                let full = at.is_some_and(|at| count >= most(limits[at]));
+                let [has, wants] = [&held, &wanted].map(|table| {
+                    table
+                        .get(&(fam, key.as_str()))
+                        .map_or(&[][..], Vec::as_slice)
+                });
+                if lost(&value, has, wants) && !(full && has.is_empty()) {
+                    return Err(format!("wrong: client {client} lost {fam:?} {key} {value}"));
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// An End-of-RIB is untrue if prefixes of the `whole` table are missing and no
+/// limit keeps them back. Prefixes of no such table make up for none.
+fn unfinished(has: &BTreeSet<&str>, whole: &BTreeSet<&str>, most: usize) -> bool {
+    has.intersection(whole).count() < whole.len().min(most)
+}
+
+/// The client has no path of a wanted prefix, or too few, and lacks the one
+/// that was withdrawn.
+fn lost(withdrawn: &str, has: &[&str], wants: &[&str]) -> bool {
+    let count = |paths: &[&str]| paths.iter().filter(|path| **path == withdrawn).count();
+    has.len() < wants.len() && (has.is_empty() || count(has) < count(wants))
+}
+
+#[test]
+fn a_stop_that_loses_one_path_or_ends_an_odd_table_is_found() {
+    assert!(lost("a", &["b"], &["a", "b"]));
+    assert!(lost("a", &["a"], &["a", "a"]));
+    assert!(lost("a", &[], &["b"]));
+    // Replaced, moved to another path ID, or not wanted any more.
+    assert!(!lost("a", &["b"], &["a"]));
+    assert!(!lost("a", &["a"], &["a", "b"]));
+    assert!(!lost("a", &["b"], &["b"]));
+    let set = BTreeSet::from;
+    assert!(unfinished(&set(["a", "x"]), &set(["a", "b"]), usize::MAX));
+    assert!(!unfinished(&set(["a", "x"]), &set(["a", "b"]), 1));
+}
+
+/// An envelope with these IPv6 prefixes.
+fn announce(keys: &[u8]) -> OutboundRouteUpdate {
+    let rows = keys.iter().map(|&index| {
+        let mut row = make_route_with_lp(v4(0), addr(CLIENTS), 100);
+        row.prefix = v6(index);
+        row
+    });
+    OutboundRouteUpdate {
+        announce: rows.collect::<Vec<_>>().into(),
+        ..Default::default()
+    }
+}
+
+fn watched_session() -> Link {
+    let mut watch = Watch::default();
+    watch.set_limit6(0, 0, &Table::new());
+    for lists in &mut watch.lists {
+        lists.push_back((0, Filter::default()));
+    }
+    Link {
+        rx: mpsc::channel(1).1,
+        session_id: 1,
+        enhanced: false,
+        held: Table::new(),
+        joining: BTreeSet::new(),
+        filler_due: false,
+        allowance: usize::MAX,
+        limit: usize::MAX,
+        new_limits: VecDeque::new(),
+        outgrown: false,
+        unreplaced: BTreeMap::new(),
+        watch,
+    }
+}
+
+#[test]
+fn a_route_older_than_the_first_request_is_found() {
+    // Two envelopes are unread when the request goes out.
+    for (older, allowed) in [(0, false), (1, false), (2, true)] {
+        let mut client = watched_session();
+        client.watch.closed[1] = true;
+        client.watch.refreshed(Fam::V6, 2);
+        // A later request does not make an open family wait again.
+        client.watch.refreshed(Fam::V6, 9);
+        for _ in 0..older {
+            client.apply(&OutboundRouteUpdate::default()).unwrap();
+        }
+        let read = client.apply(&announce(&[1]));
+        assert_eq!(read.is_ok(), allowed, "{older} {read:?}");
+    }
+}
+
+#[test]
+fn a_new_prefix_above_a_lowered_limit_is_found() {
+    // Four prefixes under a limit of three: one that goes makes no room.
+    for (gone, allowed) in [(1, false), (2, true)] {
+        let mut client = watched_session();
+        client.apply(&announce(&[0, 1, 2, 3])).unwrap();
+        client.watch.set_limit6(0, 3, &client.held);
+        let mut update = announce(&[4]);
+        update.withdraw = (0..gone).map(|index| (v6(index), 0)).collect();
+        let read = client.apply(&update);
+        assert_eq!(read.is_ok(), allowed, "{gone} {read:?}");
     }
 }
 

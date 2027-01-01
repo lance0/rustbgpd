@@ -800,25 +800,29 @@ impl World {
 
     /// Drop the leased rules once their owner's lease is over, and what a
     /// router sent once its restart took too long. Near a deadline, wait until
-    /// it is certainly over. `true` if anything was over.
+    /// it is certainly over, and no other one came near meanwhile. `true` if
+    /// anything was over.
     async fn expire(&mut self) -> bool {
-        let soon = Instant::now() + Duration::from_secs(1);
-        let due = |deadline: &Option<Instant>| deadline.is_some_and(|at| at <= soon);
-        let (lease, restart) = (due(&self.lease), self.restart.each_ref().map(due));
-        if !lease && !restart.contains(&true) {
-            return false;
+        let mut over = false;
+        loop {
+            let soon = Instant::now() + Duration::from_secs(1);
+            let due = |deadline: &Option<Instant>| deadline.is_some_and(|at| at <= soon);
+            let (lease, restart) = (due(&self.lease), self.restart.each_ref().map(due));
+            if !lease && !restart.contains(&true) {
+                return over;
+            }
+            over = true;
+            tokio::time::sleep_until(soon + Duration::from_secs(1)).await;
+            if lease {
+                self.lease = None;
+                self.local.retain(|_, (_, leased)| !*leased);
+            }
+            self.received.retain(|(from, _), _| !restart[*from]);
+            self.unicast.retain(|(from, _)| !restart[*from]);
+            for index in (0..4).filter(|&index| restart[index]) {
+                self.restart[index] = None;
+            }
         }
-        tokio::time::sleep_until(soon + Duration::from_secs(1)).await;
-        if lease {
-            self.lease = None;
-            self.local.retain(|_, (_, leased)| !*leased);
-        }
-        self.received.retain(|(from, _), _| !restart[*from]);
-        self.unicast.retain(|(from, _)| !restart[*from]);
-        for index in (0..4).filter(|&index| restart[index]) {
-            self.restart[index] = None;
-        }
-        true
     }
 
     /// Read every session until nothing more arrives.
@@ -902,6 +906,7 @@ impl World {
                 .collect();
             assert_eq!(recorded, self.expected(router), "recorded {}", router.index);
         }
+        self.local_rules().await;
         self.dispositions(rng).await;
         // A session of the same kind as a router, which originated nothing.
         let like = rng.below(4);
@@ -914,6 +919,39 @@ impl World {
             session_id: fresh.session,
         })
         .await;
+    }
+
+    /// The RIB holds exactly the local rules of the model, also those that no
+    /// router gets, each with its payload and owner.
+    async fn local_rules(&self) {
+        let (reply, rows) = oneshot::channel();
+        self.send(RibUpdate::QueryReceivedFlowSpecRoutes {
+            peer: PeerId::LOCAL,
+            filter: None,
+            reply,
+        })
+        .await;
+        let rows = rows.await.unwrap().routes;
+        let count = rows.len();
+        let held: BTreeMap<_, _> = rows
+            .iter()
+            .map(|row| {
+                let key = row.route.selection_key();
+                let owner = row.injection.as_ref().map(|tag| tag.owner.to_string());
+                let payload = Payload::of(&row.route.attributes);
+                ((key.family().into(), nlri(&key)), (payload, owner))
+            })
+            .collect();
+        let expected: BTreeMap<_, _> = self
+            .local
+            .iter()
+            .map(|(id, (payload, leased))| {
+                let owner = leased.then(|| OWNER.to_string());
+                (self.keys[id].clone(), (payload.clone(), owner))
+            })
+            .collect();
+        assert_eq!(held, expected, "local rules");
+        assert_eq!(count, expected.len(), "a local rule is listed twice");
     }
 
     /// The disposition of one local rule toward every router.
@@ -1320,13 +1358,30 @@ async fn history(seed: u64) -> usize {
         }
         world.step(&mut rng).await;
         STEPS.with(|steps| steps.borrow_mut().clone_from(&world.log));
-        if rng.one_in(8) {
+        // At least once amid every history.
+        if rng.one_in(8) || step == 30 {
             world.log.push("settle".into());
             world.settle(&mut rng).await;
         }
     }
     world.settle(&mut rng).await;
     world.compared
+}
+
+/// A lease that comes near its end while the model waits for the end of a
+/// restart is over too.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_near_the_end_of_another_wait_is_over_too() {
+    let mut world = World::start(&mut Rng(1)).await;
+    let id = (FAMILIES[0], 0);
+    let rule = build_injected_flowspec(request(id.0, id.1, false, 0.0, vec![])).unwrap();
+    world
+        .local
+        .insert(id, (Payload::of(&rule.attributes), true));
+    world.restart[0] = Some(Instant::now() + Duration::from_millis(500));
+    world.lease = Some(Instant::now() + Duration::from_millis(1500));
+    assert!(world.expire().await);
+    assert!(world.local.is_empty() && world.lease.is_none());
 }
 
 /// `FLOWSPEC_HISTORIES` sets how many histories run, `FLOWSPEC_SEED` the
