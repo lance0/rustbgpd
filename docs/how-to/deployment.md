@@ -2775,7 +2775,8 @@ once on VPN, labeled and BGP-LS route listings.
    **Before returning traffic after upgrade or rollback**, compare the
    routes with your pre-stop list. Sessions can be `Established` while
    `rbgp rib fib` still says `No general FIB routes`. Run the checks for
-   the features you use, substituting your table and VXLAN device:
+   the features you use, substituting your table and VXLAN devices (here
+   `vxlan100` for an L2VNI and `vni5000` for an L3VNI):
 
    ```sh
    sudo -u rustbgpd rbgp rib fib
@@ -2786,6 +2787,8 @@ once on VPN, labeled and BGP-LS route listings.
    ip -6 route show table main type blackhole proto bgp
    sudo -u rustbgpd rbgp evpn instances
    sudo -u rustbgpd rbgp evpn vrfs
+   bridge fdb show dev vxlan100
+   bridge fdb show dev vni5000
    ip -d neigh show dev vni5000
    ```
 
@@ -2794,7 +2797,10 @@ once on VPN, labeled and BGP-LS route listings.
    the route from replay. Check the [routing rules](../reference/configuration.md#forward-traffic-through-a-table)
    and test both forwarding and discard from the traffic source. For an
    EVPN IP-VRF, check the remote prefixes in its Linux table and test
-   traffic in both directions.
+   traffic in both directions. For each EVPN VXLAN device, compare the
+   `extern_learn` rows with those from before the stop: every remote MAC with
+   its `dst` VTEP, and on an L2VNI [one zero-MAC flood row](evpn-vtep-troubleshooting.md#bum-traffic-does-not-reach-a-remote-vtep)
+   for each remote VTEP.
 
 ### Rollback
 
