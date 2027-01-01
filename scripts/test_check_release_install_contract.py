@@ -34,6 +34,7 @@ INPUTS = (
     WORKFLOW,
     RELEASE,
     contract.INSTALLER,
+    contract.NEEDRESTART_CONF,
     "packaging/nfpm.yaml",
     *(f"packaging/{kind}.sh" for kind in contract.PACKAGE_SCRIPTS),
     contract.LIFECYCLE_CHECK,
@@ -54,6 +55,55 @@ INPUTS = (
     *(source for source, _, _ in contract.PACKAGED_FILES),
 )
 MUTATIONS = (
+    (
+        "packaging/nfpm.yaml",
+        "  - src: packaging/needrestart.conf\n"
+        "    dst: /etc/needrestart/conf.d/rustbgpd.conf\n"
+        "    type: config|noreplace\n"
+        "    packager: deb\n"
+        "    file_info:\n"
+        "      mode: 0644",
+        "  - src: packaging/needrestart.conf\n"
+        "    dst: /etc/needrestart/conf.d/rustbgpd.conf\n"
+        "    type: config|noreplace\n"
+        "    file_info:\n"
+        "      mode: 0644",
+        "native needrestart config",
+    ),
+    (
+        "packaging/nfpm.yaml",
+        "    dst: /etc/needrestart/conf.d/rustbgpd.conf\n"
+        "    type: config|noreplace\n"
+        "    packager: deb\n",
+        "    dst: /etc/needrestart/conf.d/rustbgpd.conf\n"
+        "    type: config\n"
+        "    packager: deb\n",
+        "native needrestart config",
+    ),
+    (
+        contract.NEEDRESTART_CONF,
+        "$nrconf{override_rc}->{qr(^rustbgpd@.+\\.service$)} = 0;\n",
+        "",
+        "needrestart config missing unit exemption",
+    ),
+    (
+        contract.NEEDRESTART_CONF,
+        "$nrconf{override_rc}->{qr(^rustbgpd\\.service$)} = 0;",
+        "$nrconf{override_rc} = { qr(^rustbgpd\\.service$) => 0 };",
+        "needrestart config must add entries",
+    ),
+    (
+        WORKFLOW,
+        "test ! -e extracted/rpm/etc/needrestart/conf.d/rustbgpd.conf",
+        "test -e extracted/rpm/etc/needrestart/conf.d/rustbgpd.conf",
+        "real native package assertions",
+    ),
+    (
+        WORKFLOW,
+        "dpkg-deb -I \"$deb\" conffiles | grep -qxF '/etc/needrestart/conf.d/rustbgpd.conf'",
+        "true",
+        "real native package assertions",
+    ),
     (
         "packaging/nfpm.yaml",
         "contents:\n",
@@ -1138,6 +1188,8 @@ esac
             (WORKFLOW, TEMPLATE_STOP_POST_ASSERT),
             (WORKFLOW, "grep -qxF 'StateDirectory=rustbgpd/%i rustbgpd/%i/activation' \"$template\""),
             (WORKFLOW, "grep -qxF 'ReadWritePaths=/var/lib/rustbgpd/%i' \"$template\""),
+            (WORKFLOW, "cmp packaging/needrestart.conf extracted/deb/etc/needrestart/conf.d/rustbgpd.conf"),
+            (WORKFLOW, "dpkg-deb -I \"$deb\" conffiles | grep -qxF '/etc/needrestart/conf.d/rustbgpd.conf'"),
         )
         for relative, line in guarded:
             for suffix in (" || true", " || :"):
@@ -1152,6 +1204,59 @@ esac
                     self.assertIn(old, text)
                     path.write_text(text.replace(old, new, 1))
                     self.assertNotEqual(contract.check(root), [])
+
+    def test_needrestart_snippet_matches_both_units_in_perl(self) -> None:
+        perl = shutil.which("perl")
+        self.assertIsNotNone(perl, "perl is required to verify needrestart.conf")
+        snippet = ROOT / contract.NEEDRESTART_CONF
+        script = textwrap.dedent(
+            """\
+            use strict;
+            use warnings;
+            our %nrconf = (override_rc => { qr(^bird) => 0 });
+            my $fn = shift @ARGV;
+            eval do { local(@ARGV, $/) = $fn; <> };
+            die "eval failed: $@" if $@;
+            sub match_override {
+                my ($rc) = @_;
+                for my $re (keys %{$nrconf{override_rc}}) {
+                    return $nrconf{override_rc}->{$re} if $rc =~ /$re/;
+                }
+                return "none";
+            }
+            for my $rc (@ARGV) {
+                print "$rc=", match_override($rc), "\\n";
+            }
+            """
+        )
+        units = (
+            "bird.service",
+            "rustbgpd.service",
+            "rustbgpd@rs1-ipv4.service",
+            "rustbgpd@ixp_v6.service",
+            "rustbgpd@.service",
+            "rustbgpd-container.service",
+            "sshd.service",
+        )
+        result = subprocess.run(
+            [perl, "-e", script, str(snippet), *units],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [
+                "bird.service=0",
+                "rustbgpd.service=0",
+                "rustbgpd@rs1-ipv4.service=0",
+                "rustbgpd@ixp_v6.service=0",
+                "rustbgpd@.service=none",
+                "rustbgpd-container.service=none",
+                "sshd.service=none",
+            ],
+        )
 
     def test_every_read_input_triggers_the_workflow(self) -> None:
         monitoring = {source for source, _, _ in contract.MONITORING}

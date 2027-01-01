@@ -28,6 +28,7 @@ on:
       - examples/prometheus/rustbgpd-alerts_test.yml
       - .github/workflows/release.yml
       - packaging/install.sh
+      - packaging/needrestart.conf
       - packaging/nfpm.yaml
       - packaging/preinstall.sh
       - packaging/postinstall.sh
@@ -66,6 +67,7 @@ on:
       - examples/prometheus/rustbgpd-alerts_test.yml
       - .github/workflows/release.yml
       - packaging/install.sh
+      - packaging/needrestart.conf
       - packaging/nfpm.yaml
       - packaging/preinstall.sh
       - packaging/postinstall.sh
@@ -226,6 +228,14 @@ jobs:
           if template_errors: raise SystemExit("; ".join(template_errors))
           PY
           done
+          test -s extracted/deb/etc/needrestart/conf.d/rustbgpd.conf \
+            || { echo "missing or empty: extracted/deb/etc/needrestart/conf.d/rustbgpd.conf" >&2; exit 1; }
+          cmp packaging/needrestart.conf extracted/deb/etc/needrestart/conf.d/rustbgpd.conf
+          test "$(stat -c '%a' extracted/deb/etc/needrestart/conf.d/rustbgpd.conf)" = "644" \
+            || { echo "unexpected mode on extracted/deb/etc/needrestart/conf.d/rustbgpd.conf" >&2; exit 1; }
+          dpkg-deb -I "$deb" conffiles | grep -qxF '/etc/needrestart/conf.d/rustbgpd.conf'
+          test ! -e extracted/rpm/etc/needrestart/conf.d/rustbgpd.conf \
+            || { echo "RPM must not ship /etc/needrestart/conf.d/rustbgpd.conf" >&2; exit 1; }
   runtime-image:
     runs-on: ubuntu-latest
     timeout-minutes: 45

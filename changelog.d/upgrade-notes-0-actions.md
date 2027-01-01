@@ -100,6 +100,9 @@
   Rebuild derived images on the new container for the glibc fix. For source
   or tarball installs grant write access to the config directory only for
   persistent edits. SIGHUP needs read access.
+- For a tarball install on a host with `needrestart`, exempt the daemon
+  yourself; the `.deb` now does it. See
+  [Package upgrade and rollback](../docs/how-to/deployment.md#package-upgrade-and-rollback).
 - After package replacement, check the unit's effective `ExecStart`, start
   it yourself and verify routes at the peers before stopping the next router.
   For a release tarball upgrade or rollback, also copy `share/systemd/rustbgpd.service`
