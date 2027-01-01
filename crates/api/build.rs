@@ -24,6 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .boxed(".rustbgpd.v1.VpnRouteEntry.prefix_sid")
         .boxed(".rustbgpd.v1.EvpnRouteEntry.prefix_sid")
         .boxed(".rustbgpd.v1.EvpnRouteEntry.smet")
+        .btree_map(".rustbgpd.v1.VrfState.waiting_reasons")
+        .btree_map(".rustbgpd.v1.VrfState.rejected_reasons")
         .compile_protos(
             &[
                 "../../proto/rustbgpd.proto",

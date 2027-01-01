@@ -547,6 +547,9 @@ async fn notify_loop(
                 }
             }
             RouteNetlinkMessage::NewRoute(route) => {
+                if let Some(w) = route_events.encap.get() {
+                    w.route(&route, false);
+                }
                 route_events.notify_route(&route);
                 // `try_send` is right here: the actor's coalesce
                 // window collapses bursts into a single pass, so
@@ -558,6 +561,9 @@ async fn notify_loop(
                 }
             }
             RouteNetlinkMessage::DelRoute(route) => {
+                if let Some(w) = route_events.encap.get() {
+                    w.route(&route, true);
+                }
                 route_events.notify_route(&route);
                 if notify::classify_route(&route, notify::RouteEventKind::Del) {
                     let _ = kernel_event_tx.try_send(KernelEvent::KernelStateChanged);

@@ -1,4 +1,4 @@
-reviewed: bf85fd066cf11bf4
+reviewed: d7bb6ea218846ee6
 crates/rib/src/manager/initial_member_replay.rs RibManager::join_cohort_scan c34e92d75f656c36
 crates/rib/src/manager/initial_member_replay.rs RibManager::leave_cohort_scan 7a1db5e0c5c805a3
 crates/rib/src/loc_rib.rs LocRib::cohort_replay_lap_end b2539f08582f4cc6
@@ -56,6 +56,6 @@ crates/rib/src/manager/distribution/flowspec.rs RibManager::process_flowspec_ann
 crates/rib/src/manager/distribution/evpn.rs RibManager::ingest_evpn_withdraw_chunk 79c5aca0fef3cad9
 crates/rib/src/manager/distribution/evpn.rs RibManager::ingest_evpn_announce_chunk a1556c3ae172b9ca
 crates/rib/src/manager/mod.rs RibManager::handle_bgpls_routes_received a401227bc946d0ca
-crates/rib/src/manager/mod.rs RibManager::handle_vpn_routes_received 04c4335013319c66
+crates/rib/src/manager/mod.rs RibManager::handle_vpn_routes_received fd0fba16461118c5
 crates/rib/src/manager/mod.rs RibManager::handle_labeled_routes_received 0a91ed5049689e2a
 crates/rib/src/manager/mod.rs RibManager::handle_rtc_routes_received 08178d4a4e96dfe1

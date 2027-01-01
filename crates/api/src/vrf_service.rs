@@ -42,6 +42,7 @@ mod tests {
     use super::{VrfService, VrfStateProvider};
     use crate::proto;
     use crate::proto::vrf_service_server::VrfService as _;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use tonic::Request;
 
@@ -58,6 +59,12 @@ mod tests {
                 "VRF device is down".to_string()
             },
             announced_routes: 3,
+            imported_routes: 4,
+            installed_routes: 2,
+            waiting_routes: 1,
+            rejected_routes: 1,
+            waiting_reasons: BTreeMap::from([("sid_unreachable".to_string(), 1)]),
+            rejected_reasons: BTreeMap::from([("missing_prefix_sid".to_string(), 1)]),
         }
     }
 

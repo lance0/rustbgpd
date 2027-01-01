@@ -1450,6 +1450,7 @@ impl RibManager {
                 crate::manager::helpers::L3VPN_FAMILIES,
                 self.loc_rib.family_lens().vpn,
             );
+            Self::publish_vpn_best_keys(&mut self.vpn_best_changes_tx, &changed_keys);
         }
         changed_keys.extend(
             restage

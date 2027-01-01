@@ -39,7 +39,7 @@ enum Transposition {
 
 /// Interpret the supported RFC 9252 and RFC 10018 service encodings.
 /// The inspection model preserves first-service and unknown-type behavior.
-/// Ordinary routes do not allocate; SRv6-bearing checks use its decoded vectors.
+/// Ordinary routes do not allocate; `SRv6`-bearing checks use its decoded vectors.
 fn service_eligible(
     attributes: &[PathAttribute],
     family: (Afi, Safi),
@@ -479,17 +479,76 @@ fn restore_component(
     label: Option<u32>,
     transposition: Transposition,
 ) -> Option<u128> {
+    restore_component_bits(sid, structure, label, transposition, 24)
+}
+
+fn restore_component_bits(
+    sid: &Srv6SidInformation,
+    structure: Srv6SidStructure,
+    label: Option<u32>,
+    transposition: Transposition,
+    label_bits: u16,
+) -> Option<u128> {
     if !structure_eligible(sid, structure, transposition) {
         return None;
     }
     let length = u16::from(structure.transposition_length);
     let mut value = u128::from(sid.sid_value);
     if length != 0 {
-        let label = label.filter(|label| *label < (1 << 24))?;
-        value |= u128::from(label >> (24 - length))
+        let label = label.filter(|label| *label < (1_u32 << label_bits))?;
+        value |= u128::from(label >> (label_bits - length))
             << (128 - u16::from(structure.transposition_offset) - length);
     }
     Some(value)
+}
+
+/// Why a VPN route's `SRv6` SID could not be restored from its Prefix-SID
+/// Service TLV and NLRI label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VpnSidRestoreError {
+    /// No SID Structure sub-sub-TLV was advertised.
+    MissingStructure,
+    /// More than one SID Structure sub-sub-TLV was advertised.
+    AmbiguousStructure,
+    /// The SID Structure fails RFC 9252 transposition validation.
+    InvalidStructure,
+    /// Function bits are transposed but the NLRI carries no label.
+    MissingLabel,
+    /// The NLRI label does not fit in 20 bits.
+    LabelOutOfRange,
+}
+
+/// Restore a VPN route's `SRv6` SID by applying the RFC 9252 section 4
+/// transposition from the 20-bit NLRI label field to the advertised SID.
+///
+/// # Errors
+///
+/// Returns a [`VpnSidRestoreError`] when the advertised structure or label
+/// cannot determine the SID.
+pub fn restore_vpn_srv6_sid(
+    sid: &Srv6SidInformation,
+    label: Option<u32>,
+) -> Result<std::net::Ipv6Addr, VpnSidRestoreError> {
+    let structure = match sid.structures.as_slice() {
+        [] => return Err(VpnSidRestoreError::MissingStructure),
+        [structure] => *structure,
+        _ => return Err(VpnSidRestoreError::AmbiguousStructure),
+    };
+    let transposition = Transposition::Function(20);
+    if !structure_eligible(sid, structure, transposition) {
+        return Err(VpnSidRestoreError::InvalidStructure);
+    }
+    if structure.transposition_length != 0 {
+        let Some(label) = label else {
+            return Err(VpnSidRestoreError::MissingLabel);
+        };
+        if label >= (1_u32 << 20) {
+            return Err(VpnSidRestoreError::LabelOutOfRange);
+        }
+    }
+    restore_component_bits(sid, structure, label, transposition, 20)
+        .map(std::net::Ipv6Addr::from)
+        .ok_or(VpnSidRestoreError::InvalidStructure)
 }
 
 #[cfg(kani)]

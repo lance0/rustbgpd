@@ -182,24 +182,18 @@ fn bare_and_incomplete_vrfs_are_refused() {
 }
 
 #[test]
-fn slice_two_and_three_settings_are_refused() {
+fn import_and_full_encapsulation_are_supported_but_usid_is_refused() {
     let vrf = supported_vrf_toml(
         "red",
         "vrf-red",
         4200,
         "import_route_targets = [\"65001:4200\"]",
     );
-    let error = parse(&supported_srv6_config(&vrf)).unwrap_err().to_string();
-    assert!(error.contains("vrfs[red].import_route_targets"), "{error}");
-    assert!(error.contains("not supported yet"), "{error}");
-
-    let vrf = supported_vrf_toml("red", "vrf-red", 4200, "");
+    parse(&supported_srv6_config(&vrf)).expect("RT import");
     let full = supported_srv6_config(&vrf)
         .replace("encapsulation = \"reduced\"", "encapsulation = \"full\"");
-    let error = parse(&full).unwrap_err().to_string();
-    assert!(error.contains("srv6.encapsulation"), "{error}");
-    assert!(error.contains("full encapsulation"), "{error}");
 
+    parse(&full).expect("full encapsulation with RT import");
     let usid = supported_srv6_config(&vrf).replace("usid = false", "usid = true");
     let error = parse(&usid).unwrap_err().to_string();
     assert!(error.contains("srv6_locators[loc1].usid"), "{error}");

@@ -4102,12 +4102,12 @@
       "type": "object",
       "properties": {
         "encapsulation": {
-          "description": "Only the default `reduced` is accepted. No outbound encapsulation yet.",
+          "description": "Outer encapsulation: `reduced` (default) or `full` with a segment routing header.",
           "$ref": "#/$defs/Srv6EncapsulationConfig",
           "default": "reduced"
         },
         "source_address": {
-          "description": "IPv6 next hop advertised for locally originated VPN routes.",
+          "description": "IPv6 next hop for local VPN routes and outer source for imported routes.",
           "type": "string"
         },
         "underlay_device": {
@@ -4328,7 +4328,7 @@
           }
         },
         "import_route_targets": {
-          "description": "Reserved for import. Must be empty.",
+          "description": "Import remote VPN routes matching any of these Route Targets.",
           "type": "array",
           "default": [],
           "items": {

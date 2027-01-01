@@ -1121,6 +1121,36 @@ impl RibManager {
         let _ = reply.send(result);
     }
 
+    pub(super) fn handle_query_vpn_best(
+        &self,
+        keys: &[rustbgpd_wire::VpnRouteKey],
+        reply: tokio::sync::oneshot::Sender<Vec<crate::route::VpnRibRoute>>,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        let routes = keys
+            .iter()
+            .take(ROUTE_QUERY_MAX_PAGE_SIZE)
+            .filter_map(|key| self.loc_rib.get_vpn(key).cloned())
+            .collect();
+        let _ = reply.send(routes);
+    }
+
+    pub(super) fn handle_query_vpn_best_page(
+        &self,
+        after: Option<usize>,
+        reply: tokio::sync::oneshot::Sender<(Vec<crate::route::VpnRibRoute>, Option<usize>)>,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        let (routes, next) = self
+            .loc_rib
+            .vpn_best_page(after, ROUTE_QUERY_MAX_PAGE_SIZE, 4096);
+        let _ = reply.send((routes, next));
+    }
+
     pub(super) fn handle_query_vpn_routes_page(
         &self,
         scope: RouteQueryScope,
@@ -5190,6 +5220,29 @@ impl RibManager {
     ) {
         let rx = self.evpn_events_tx.subscribe();
         let _ = reply.send(rx);
+    }
+    pub(super) fn handle_subscribe_vpn_changes(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<broadcast::Receiver<rustbgpd_wire::VpnRouteKey>>,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        let rx = if let Some(tx) = &self.vpn_best_changes_tx {
+            tx.subscribe()
+        } else {
+            let (tx, rx) = broadcast::channel(super::VPN_BEST_CHANGES_CAPACITY);
+            self.vpn_best_changes_tx = Some(tx);
+            rx
+        };
+        let _ = reply.send(rx);
+        if self
+            .vpn_best_changes_tx
+            .as_ref()
+            .is_some_and(|tx| tx.receiver_count() == 0)
+        {
+            self.vpn_best_changes_tx = None;
+        }
     }
     pub(super) fn handle_query_evpn_route_event_history(
         &self,

@@ -654,15 +654,19 @@ impl LocRib {
         }
     }
 
-    pub(crate) fn copy_vpn_staleness(&mut self, route: &VpnRibRoute) {
-        if let Some((best, _)) = self
+    pub(crate) fn copy_vpn_staleness(&mut self, route: &VpnRibRoute) -> bool {
+        let Some((best, _)) = self
             .vpn_routes
             .lookup_mut(&mut self.vpn_bodies, &route.nlri.key())
-            && best.peer == route.peer
-            && best.path_id == route.path_id
-        {
-            best.is_stale = route.is_stale;
+        else {
+            return false;
+        };
+        if best.peer != route.peer || best.path_id != route.path_id {
+            return false;
         }
+        let changed = best.is_stale != route.is_stale;
+        best.is_stale = route.is_stale;
+        changed
     }
 
     pub(crate) fn copy_labeled_staleness(&mut self, route: &LabeledRibRoute) {
@@ -2248,6 +2252,38 @@ impl LocRib {
         track(&mut self.second_family.vpn, v6, added, false);
     }
 
+    /// Copy at most `max_rows` selected VPN routes from at most `max_slots`
+    /// backing slots strictly after `after`, returning the cursor for the
+    /// next page (`None` at the end of the slab). Walking by slot index is
+    /// stable under mutation: a row inserted behind the cursor is not
+    /// visited, but a concurrent change stream reports its key.
+    pub(crate) fn vpn_best_page(
+        &self,
+        after: Option<usize>,
+        max_rows: usize,
+        max_slots: usize,
+    ) -> (Vec<VpnRibRoute>, Option<usize>) {
+        let total = self.vpn_bodies.slot_count();
+        let start = after.map_or(0, |slot| slot.saturating_add(1));
+        if start >= total || max_rows == 0 || max_slots == 0 {
+            return (Vec::new(), None);
+        }
+        let end = start.saturating_add(max_slots).min(total);
+        let mut routes = Vec::new();
+        let mut slot = start;
+        while slot < end && routes.len() < max_rows {
+            if let Some((route, _)) = self
+                .vpn_bodies
+                .get(u32::try_from(slot).expect("VPN slab cursor fits the handle space"))
+            {
+                routes.push(route.clone());
+            }
+            slot += 1;
+        }
+        let next = (slot < total).then_some(slot.saturating_sub(1));
+        (routes, next)
+    }
+
     /// Look up the selected VPN route for an RD+prefix identity.
     #[must_use]
     pub fn get_vpn(&self, key: &rustbgpd_wire::VpnRouteKey) -> Option<&VpnRibRoute> {
@@ -2785,7 +2821,9 @@ fn bgpls_stale_rank(route: &BgpLsRibRoute) -> u8 {
     })
 }
 
-pub(crate) fn vpn_tiebreak(a: &VpnRibRoute, b: &VpnRibRoute) -> Ordering {
+/// Compare two VPN routes under the normal best-path order.
+#[must_use]
+pub fn vpn_tiebreak(a: &VpnRibRoute, b: &VpnRibRoute) -> Ordering {
     vpn_cmp_chain(a, b, None)
 }
 

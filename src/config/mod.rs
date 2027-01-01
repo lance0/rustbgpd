@@ -12,6 +12,7 @@ pub(crate) use defaults::keep_running_form;
 mod schema;
 pub(crate) mod source_provenance;
 mod srv6;
+pub mod srv6_import;
 pub(crate) use source_provenance::AcceptedConfigSnapshot;
 mod unnumbered;
 use unnumbered::interface_only_counts;

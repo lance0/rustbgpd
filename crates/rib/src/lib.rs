@@ -75,7 +75,7 @@ pub use best_path::{
 pub use event::{EvpnRouteEvent, EvpnRouteEventHistoryPage, RouteEvent, RouteEventType};
 /// Shared with transport's address-keyed outbound maps.
 pub use fast_hash::AddrHasher;
-pub use loc_rib::{LocRib, evpn_stale_rank, evpn_tiebreak_simple};
+pub use loc_rib::{LocRib, evpn_stale_rank, evpn_tiebreak_simple, vpn_tiebreak};
 pub use manager::RibManager;
 pub use manager::{
     ConditionEntryStatus, ConditionalAdvertiseIf, ConditionalAdvertisement,
@@ -110,6 +110,7 @@ pub use route::{
     LabeledRibRouteKey, LocalVpnRoute, NextHopScope, Route, RouteOrigin, RtcRibRoute,
     RtcRibRouteKey, VpnRibRoute, VpnRibRouteKey, requests_route_refresh,
 };
+pub use srv6::{VpnSidRestoreError, restore_vpn_srv6_sid};
 pub use update::{
     AdjRibInRpkiCounts, AdjRibOutCounts, BestPathCandidate, BestRoutesPage, BgpLsRouteQueryKey,
     BmpPeerStats, DataplaneExactQueryError, DataplanePageError, DataplaneVersions, DatasetSwap,

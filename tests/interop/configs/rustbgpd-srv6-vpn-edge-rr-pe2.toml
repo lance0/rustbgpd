@@ -1,0 +1,51 @@
+config_epoch = 2
+
+[global]
+asn = 65001
+router_id = "10.20.0.2"
+listen_port = 179
+listen_addresses = ["fd00:222::2"]
+ebgp_requires_policy = false
+runtime_state_dir = "/var/lib/rustbgpd/state"
+
+[global.telemetry]
+log_format = "text"
+
+[global.telemetry.grpc_tcp]
+address = "127.0.0.1:50051"
+token_file = "/run/rustbgpd/grpc-test-only-operator.token"
+principal = "rustbgpd://operator/test-only"
+
+[[neighbors]]
+address = "fd00:333::3"
+remote_asn = 65001
+description = "srv6-rr"
+hold_time = 90
+families = ["l3vpn_ipv4_unicast", "l3vpn_ipv6_unicast"]
+
+[security.grpc]
+enforcement = "tier"
+
+[security.grpc.roles]
+"rustbgpd://operator/test-only" = "operator"
+
+[srv6]
+source_address = "fd00:222::2"
+underlay_device = "eth0"
+encapsulation = "full"
+
+[[srv6_locators]]
+name = "loc1"
+prefix = "fd00:2:2::/48"
+block_len = 32
+usid = false
+
+[[vrfs]]
+name = "red"
+device = "red"
+table_id = 10
+rd = "65001:20"
+import_route_targets = ["65001:10"]
+export_route_targets = ["65001:10"]
+locator = "loc1"
+sid_behavior = "dt46"

@@ -2496,7 +2496,8 @@ the peer via MP-BGP capabilities. Supported values:
   withdraws the previously advertised copy, even without RT-Constrain.
   The single-label export limit also applies to labeled unicast. rustbgpd
   supports RFC 8277 §2.4 withdrawals and Enhanced Route Refresh, but does
-  not import into VRFs, allocate labels or program an MPLS FIB (see
+  not allocate MPLS labels or program an MPLS FIB. VRF import requires the separate
+  [SRv6 edge](../how-to/srv6-vpn-edge.md) (see
   [docs/explanation/gobgp-parity.md](../explanation/gobgp-parity.md)).
 - `"ipv4_labeled_unicast"` — IPv4 labeled-unicast (AFI 1, SAFI 4, RFC 8277)
 - `"ipv6_labeled_unicast"` — IPv6 labeled-unicast (AFI 2, SAFI 4, RFC 8277)
@@ -7464,22 +7465,22 @@ $ rbgp fib-table delete edge
 
 ## `[srv6]`, `[[srv6_locators]]` and `[[vrfs]]` (Linux, alpha)
 
-These optional sections enable [local SRv6 VPN export](../how-to/srv6-vpn-edge.md).
+These optional sections enable [SRv6 VPN import and export](../how-to/srv6-vpn-edge.md).
 All three require a restart to change. With no `[[vrfs]]`, there is no
 SRv6 owner or kernel observation. A configured VRF needs all of the following:
 
 | Section | Key | Meaning |
 |---|---|---|
-| `[srv6]` | `source_address` | Unicast IPv6 next hop for locally originated VPN routes. |
-| | `underlay_device` | Existing Linux interface for the main-table local SIDs. |
-| | `encapsulation` | Only `"reduced"` (default) is accepted. No outbound tunnel programming. |
+| `[srv6]` | `source_address` | Unicast IPv6 next hop for local VPN routes and outer source for imported routes. |
+| | `underlay_device` | Existing Linux interface for local SIDs and outgoing tunnels. |
+| | `encapsulation` | `"reduced"` (default) omits the SRH for a single SID. `"full"` always includes it. |
 | `[[srv6_locators]]` | `name`, `prefix` | Unique name and distinct IPv6 prefix, at most `/112`. |
 | | `block_len` | Block length in bits, from 1 through the prefix length (default 32). Remaining prefix bits form the node. |
 | | `usid` | Must be `false` (default). |
 | `[[vrfs]]` | `name`, `device` | Unique name and unique existing Linux VRF device. The daemon does not create it. |
 | | `table_id` | 1–65535 except 252–255. Unique across VRFs, FIB tables and EVPN IP-VRFs. |
 | | `rd`, `export_route_targets` | Unique Route Distinguisher and nonempty array of export Route Targets. |
-| | `import_route_targets` | Must be empty or omitted. |
+| | `import_route_targets` | Import selected remote VPN routes matching any listed target. Omit or leave empty to export only. |
 | | `locator` | Name of a configured locator. |
 | | `sid_behavior` | `"dt46"` (default) uses the table ID as the 16-bit function. `"per_family"` uses that ID for DT4 and the next ID for DT6. Overflow or collisions are errors. |
 

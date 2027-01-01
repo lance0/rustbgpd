@@ -43,6 +43,7 @@ impl Receipts {
             self.host.boot_id, self.host.netns.dev, self.host.netns.ino
         )
     }
+
     pub fn open(
         &self,
         sid: Ipv6Addr,
@@ -163,5 +164,201 @@ impl Claim {
             return Err("SID ownership receipt changed".into());
         }
         Ok(())
+    }
+}
+
+// Each table has one locked extent of reusable exact-route fingerprints.
+// A page of reservations is durable before the first exclusive add. Clearing
+// follows the delete ACK. A short/torn slot can never authorize a different
+// row: recovery only recognizes the digest of an actual, canonical kernel row.
+pub(super) struct EncapBook {
+    name: String,
+    file: Flock<File>,
+    end: u64,
+    free: Vec<u64>,
+    vrf_index: u32,
+}
+
+const SLOT: u64 = 32;
+type Stamp = [u8; 32];
+
+fn stamp(route: Route, vrf_index: u32) -> Stamp {
+    use rustbgpd_evpn_linux::linux::srv6::Mode as TunnelMode;
+    use sha2::{Digest, Sha256};
+    let Route::Encap {
+        prefix,
+        len,
+        table,
+        sid,
+        mode,
+        ifindex,
+        metric,
+    } = route
+    else {
+        unreachable!("only encap rows have slots")
+    };
+    let mut hash = Sha256::new();
+    match prefix {
+        std::net::IpAddr::V4(addr) => hash.update(addr.octets()),
+        std::net::IpAddr::V6(addr) => hash.update(addr.octets()),
+    }
+    hash.update([len, u8::from(mode == TunnelMode::EncapRed)]);
+    hash.update(sid.octets());
+    for value in [table, ifindex, vrf_index, metric] {
+        hash.update(value.to_be_bytes());
+    }
+    hash.finalize().into()
+}
+
+impl EncapBook {
+    pub fn open(receipts: &Receipts, table: u32, vrf_index: u32) -> Result<Self, String> {
+        let host = &receipts.host;
+        let name = format!(
+            "srv6-encap-v1-{}-{}-{}-{table}",
+            host.boot_id, host.netns.dev, host.netns.ino
+        );
+        let fd = openat(
+            &receipts.directory.file,
+            name.as_str(),
+            OFlag::O_RDWR
+                | OFlag::O_CREAT
+                | OFlag::O_CLOEXEC
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        )
+        .map_err(|e| e.to_string())?;
+        let file = Flock::lock(File::from(fd), FlockArg::LockExclusiveNonblock)
+            .map_err(|(_, e)| e.to_string())?;
+        let length = file.metadata().map_err(|e| e.to_string())?.len();
+        let book = Self {
+            name,
+            file,
+            end: length / SLOT,
+            free: Vec::new(),
+            vrf_index,
+        };
+        book.verify(receipts)?;
+        if length % SLOT != 0 {
+            book.file
+                .set_len(book.end * SLOT)
+                .map_err(|e| e.to_string())?;
+        }
+        receipts
+            .directory
+            .file
+            .sync_all()
+            .map_err(|e| e.to_string())?;
+        Ok(book)
+    }
+
+    pub fn verify(&self, receipts: &Receipts) -> Result<(), String> {
+        let meta = self.file.metadata().map_err(|e| e.to_string())?;
+        let path = fstatat(
+            &receipts.directory.file,
+            self.name.as_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(|e| e.to_string())?;
+        if !meta.is_file()
+            || meta.uid() != geteuid().as_raw()
+            || meta.mode() & 0o077 != 0
+            || meta.nlink() != 1
+            || path.st_dev != meta.dev()
+            || path.st_ino != meta.ino()
+            || meta.len() / SLOT != self.end
+        {
+            return Err("invalid SRv6 encap receipt".into());
+        }
+        Ok(())
+    }
+
+    pub fn has_slots(&self) -> bool {
+        self.end != 0
+    }
+
+    pub async fn recover(
+        &mut self,
+        rows: impl IntoIterator<Item = Route>,
+        ambiguous: bool,
+    ) -> Result<Vec<(Route, u64)>, String> {
+        let mut observed = std::collections::HashMap::new();
+        for row in rows {
+            observed.insert(stamp(row, self.vrf_index), row);
+        }
+        let mut owned = Vec::new();
+        let mut page = [0; 8192];
+        let mut i = 0;
+        while i < self.end {
+            let len = usize::try_from((self.end - i).min(256) * SLOT).expect("receipt page");
+            self.file
+                .read_exact_at(&mut page[..len], i * SLOT)
+                .map_err(|e| e.to_string())?;
+            for slot in page[..len].as_chunks::<32>().0 {
+                if let Some(row) = observed.remove(slot) {
+                    owned.push((row, i));
+                } else if !ambiguous || *slot == [0; 32] {
+                    // Stamps do not encode a readable key. If the dump contains
+                    // a duplicate at our metric, an unmatched reservation can
+                    // still describe that row. Keep it until a clean recovery.
+                    if *slot != [0; 32] {
+                        self.write(i, &[0; 32])?;
+                    }
+                    self.free.push(i);
+                }
+                i += 1;
+            }
+            tokio::task::yield_now().await;
+        }
+        self.sync()?;
+        Ok(owned)
+    }
+
+    fn write(&self, slot: u64, value: &Stamp) -> Result<(), String> {
+        self.file
+            .write_all_at(value, slot * SLOT)
+            .map_err(|e| e.to_string())
+    }
+    pub fn reserve(&mut self, route: Route, vrf_index: u32) -> Result<u64, String> {
+        // A failed write changes neither the free slots nor the length.
+        let slot = self.free.last().copied().unwrap_or(self.end);
+        self.write(slot, &stamp(route, vrf_index))?;
+        if self.free.pop().is_none() {
+            self.end += 1;
+        }
+        Ok(slot)
+    }
+    pub fn check(&self, slot: u64, route: Route, vrf_index: u32) -> Result<(), String> {
+        let mut bytes = [0; 32];
+        self.file
+            .read_exact_at(&mut bytes, slot * SLOT)
+            .map_err(|e| e.to_string())?;
+        if bytes != stamp(route, vrf_index) {
+            return Err("SRv6 encap ownership changed".into());
+        }
+        Ok(())
+    }
+    pub fn release(&mut self, slot: u64) -> Result<(), String> {
+        // The slot can be used again even when clearing it fails.
+        self.free.push(slot);
+        self.write(slot, &[0; 32])
+    }
+    // Every later write fails, as on a full disk.
+    #[cfg(test)]
+    pub fn fail_writes(&mut self) {
+        use std::os::fd::AsRawFd;
+        let file = File::open(format!("/proc/self/fd/{}", self.file.as_raw_fd())).unwrap();
+        self.file.relock(FlockArg::LockSharedNonblock).unwrap();
+        self.file = Flock::lock(file, FlockArg::LockSharedNonblock)
+            .map_err(|(_, e)| e)
+            .unwrap();
+    }
+    pub fn sync(&mut self) -> Result<(), String> {
+        if self.free.len() as u64 == self.end && self.end != 0 {
+            self.file.set_len(0).map_err(|e| e.to_string())?;
+            self.end = 0;
+            self.free.clear();
+        }
+        self.file.sync_data().map_err(|e| e.to_string())
     }
 }

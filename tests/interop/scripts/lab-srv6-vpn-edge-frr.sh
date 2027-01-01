@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# SRv6 VPN edge slice 1 lab: two rustbgpd VRFs announce VPNv4/VPNv6 SRv6
-# services to FRR 10.7.1, which imports them into matching VRFs and pings a
-# host behind FRR into each rustbgpd VRF over the SID.
+# SRv6 VPN edge slice 2 lab: two rustbgpd VRFs and FRR 10.7.1 exchange
+# VPNv4/VPNv6 SRv6 services in both directions through automatic import into
+# matching VRFs. rustbgpd installs the encap routes toward FRR's per-VRF SIDs
+# and FRR installs the routes toward rustbgpd's SIDs, with no hand-made
+# route. IPv4 and IPv6 ping in both directions through red and blue VRFs.
+#
+# The lab also checks VRF status and kernel route shapes, restarts local zebra,
+# tests reduced and full SRv6 encapsulation, and measures packet loss with a
+# 100 packets-per-second ping across withdrawal, BGP neighbor loss and return,
+# underlay outage and restoration, clean restart and SIGKILL.
 #
 # Isolated containers on a private internal bridge; no host network, module or
 # sysctl changes. Captures use tcpdump only.
-#
-# IMPORTANT: rustbgpd slice 1 does not import routes or forward toward FRR
-# (slice 2). The reply path in this lab is a hand-made iproute2 route in each
-# rustbgpd VRF table:
-#   ip route replace table 10 10.20.20.0/24 encap seg6 mode encap.red segs <FRR red SID> dev eth0 proto 197
-# and the equivalent IPv6/blue routes. This script installs them itself and
-# prints a note.
 #
 # Run from the repository root:
 #   BIN_DIR=target/debug bash tests/interop/scripts/lab-srv6-vpn-edge-frr.sh
@@ -40,6 +40,9 @@ TOKEN_FIXTURE="$REPO_ROOT/tests/fixtures/grpc-test-only-operator.token"
 CONFIG_RB="$REPO_ROOT/tests/interop/configs/rustbgpd-srv6-vpn-edge.toml"
 CONFIG_FRR="$REPO_ROOT/tests/interop/configs/frr-srv6-vpn-edge.conf"
 DAEMONS_FRR="$REPO_ROOT/tests/interop/configs/frr-srv6-vpn-edge-daemons"
+RB_CONFIG="/etc/rustbgpd/config.toml"
+RB_CONFIG_FULL="/artifacts/config-full.toml"
+SID_METRIC=42760
 
 RD_RED="65001:10"
 RD_BLUE="65001:11"
@@ -73,9 +76,15 @@ if [ -z "${ARTIFACT_DIR:-}" ]; then
 fi
 mkdir -p "$ARTIFACT_DIR"
 ARTIFACT_DIR="$(cd "$ARTIFACT_DIR" && pwd)"
+sed 's/^encapsulation = "reduced"$/encapsulation = "full"/' "$CONFIG_RB" \
+  >"$ARTIFACT_DIR/config-full.toml"
 FRR_RED_SID=""
 FRR_BLUE_SID=""
 PASS=0
+LOSS_SUMMARY="$ARTIFACT_DIR/loss-summary.txt"
+TIMINGS_SUMMARY="$ARTIFACT_DIR/timings.txt"
+: >"$LOSS_SUMMARY"
+: >"$TIMINGS_SUMMARY"
 
 pass() { PASS=$((PASS + 1)); printf 'PASS: %s\n' "$*"; }
 
@@ -85,6 +94,9 @@ collect_diag() {
     timeout 5 docker exec "$RB" ip -6 route show >"$ARTIFACT_DIR/diag-rb-ipv6-routes.txt" 2>&1 || true
     timeout 5 docker exec "$RB" ip -6 route show table all >"$ARTIFACT_DIR/diag-rb-ipv6-all.txt" 2>&1 || true
     timeout 5 docker exec "$RB" ip route show table all >"$ARTIFACT_DIR/diag-rb-ipv4-all.txt" 2>&1 || true
+    timeout 5 docker exec "$RB" /usr/local/bin/rbgp -s http://127.0.0.1:50051 \
+      --token-file /run/rustbgpd/grpc-test-only-operator.token vrf --json \
+      >"$ARTIFACT_DIR/diag-rb-vrf.json" 2>&1 || true
   fi
   if timeout 5 docker inspect "$FRR" >/dev/null 2>&1; then
     timeout 5 docker exec "$FRR" vtysh -c 'show bgp ipv4 vpn json' >"$ARTIFACT_DIR/diag-frr-vpnv4.json" 2>&1 || true
@@ -141,6 +153,32 @@ wait_for() {
   fail "timed out after ${secs}s waiting for $desc"
 }
 
+now_ms() { /usr/bin/date +%s%3N; }
+
+# Poll a predicate every 50 ms and leave the elapsed time in WAIT_ELAPSED_MS.
+timed_wait() {
+  local max_ms=$1 desc=$2
+  shift 2
+  local start deadline
+  start=$(now_ms)
+  deadline=$((start + max_ms))
+  while :; do
+    if "$@" >/dev/null 2>&1; then
+      return 0
+    fi
+    if [ "$(now_ms)" -ge "$deadline" ]; then
+      fail "timed out after ${max_ms}ms waiting for $desc"
+    fi
+    sleep 0.05
+  done
+}
+
+record_timing() { # label key=value...
+  local label=$1
+  shift
+  printf '%s %s\n' "$label" "$*" >>"$TIMINGS_SUMMARY"
+}
+
 require_image() {
   local image=$1
   timeout 20 docker image inspect "$image" >/dev/null 2>&1 \
@@ -155,16 +193,20 @@ preflight() {
   [ -x "$RUSTBGPD_BIN" ] || fail "rustbgpd binary not executable: $RUSTBGPD_BIN (set BIN_DIR)"
   [ -x "$RBGP_BIN" ] || fail "rbgp binary not executable: $RBGP_BIN (set BIN_DIR)"
   [ -s "$TOKEN_FIXTURE" ] || fail "missing test token fixture: $TOKEN_FIXTURE"
+  grep -q '^encapsulation = "full"$' "$ARTIFACT_DIR/config-full.toml" \
+    || fail "could not derive the full-encapsulation rustbgpd config"
   RUSTBGPD_BIN="$(realpath -e "$RUSTBGPD_BIN")"
   RBGP_BIN="$(realpath -e "$RBGP_BIN")"
   require_image "$FRR_IMAGE"
   require_image "$RB_IMAGE"
 
   timeout 40 docker run --rm --pull never --memory 2g \
+    -v "$(command -v ping):/usr/local/bin/ping:ro" \
     -v "$RUSTBGPD_BIN:/usr/local/bin/rustbgpd:ro" \
     -v "$RBGP_BIN:/usr/local/bin/rbgp:ro" \
     --entrypoint sh "$RB_IMAGE" -ec '
       command -v ip >/dev/null
+      ping -V >/dev/null
       command -v tcpdump >/dev/null
       /usr/local/bin/rustbgpd --version >/dev/null
       /usr/local/bin/rbgp --version >/dev/null
@@ -208,6 +250,7 @@ create_lab() {
     --sysctl net.ipv6.conf.all.forwarding=1 \
     --sysctl net.ipv4.conf.all.forwarding=1 \
     --sysctl net.vrf.strict_mode=1 \
+    -v "$(command -v ping):/usr/local/bin/ping:ro" \
     -v "$RUSTBGPD_BIN:/usr/local/bin/rustbgpd:ro" \
     -v "$RBGP_BIN:/usr/local/bin/rbgp:ro" \
     -v "$CONFIG_RB:/etc/rustbgpd/config.toml:ro" \
@@ -222,6 +265,7 @@ create_lab() {
     --sysctl net.vrf.strict_mode=1 \
     -v "$CONFIG_FRR:/etc/frr/frr.conf:ro" \
     -v "$DAEMONS_FRR:/etc/frr/daemons:ro" \
+    -v "$ARTIFACT_DIR:/artifacts:rw" \
     --entrypoint sleep "$FRR_IMAGE" infinity >/dev/null
 
   # Container-local root-owned 0600 token: the daemon runs as uid 0.
@@ -244,6 +288,10 @@ setup_rb_net() {
     ip -6 addr add '"$RB_LOOP"'/128 dev lo nodad
     ip -6 route add '"$FRR_LOOP"'/128 via '"$FRR_UNDERLAY"' src '"$RB_LOOP"'
     ip -6 route add fd00:2:2::/48 via '"$FRR_UNDERLAY"'
+    # Match the configured [srv6] source_address as the SRv6 tunnel source.
+    if ! ip sr tunsrc set '"$RB_LOOP"' 2>/dev/null; then
+      ip -6 addr add '"$RB_LOOP"'/128 dev eth0 nodad 2>/dev/null || true
+    fi
     mkdir -p /run/netns
     ip netns add red-host
     ip netns add blue-host
@@ -398,13 +446,75 @@ start_frr() {
   pass "FRR 10.7.1 started; red SID $FRR_RED_SID, blue SID $FRR_BLUE_SID"
 }
 
-install_return_routes() {
-  # Slice 2 gap: hand-made H.Encaps.Red return routes on rustbgpd.
-  # Protocol 197 keeps the VRF route observer from exporting them as local routes.
-  rb ip route replace table 10 "$FRR_V4" encap seg6 mode encap.red segs "$FRR_RED_SID" dev eth0 proto 197
-  rb ip -6 route replace table 10 "$FRR_V6" encap seg6 mode encap.red segs "$FRR_RED_SID" dev eth0 proto 197
-  rb ip route replace table 11 "$FRR_V4" encap seg6 mode encap.red segs "$FRR_BLUE_SID" dev eth0 proto 197
-  rb ip -6 route replace table 11 "$FRR_V6" encap seg6 mode encap.red segs "$FRR_BLUE_SID" dev eth0 proto 197
+rb_route_lines() { # family table
+  if [ "$1" = v4 ]; then
+    timeout 10 docker exec "$RB" ip route show table "$2" 2>/dev/null
+  else
+    timeout 10 docker exec "$RB" ip -6 route show table "$2" 2>/dev/null
+  fi
+}
+
+rb_route_absent() { # family table dest
+  local out line
+  out=$(rb_route_lines "$1" "$2") || return 1
+  line=$(printf '%s\n' "$out" | awk -v d="$3" '$1 == d')
+  [ -z "$(printf '%s\n' "$line" | tr -d '[:space:]')" ]
+}
+
+rb_route_present() { # family table dest
+  local out line
+  out=$(rb_route_lines "$1" "$2") || return 1
+  line=$(printf '%s\n' "$out" | awk -v d="$3" '$1 == d')
+  [ "$(printf '%s\n' "$line" | grep -c '[^[:space:]]')" -eq 1 ]
+}
+
+# Automatic import: one encap row per remote prefix in each VRF table.
+rb_import_route_ok() { # family table dest sid mode
+  local out line
+  out=$(rb_route_lines "$1" "$2") || return 1
+  line=$(printf '%s\n' "$out" | awk -v d="$3" '$1 == d')
+  [ "$(printf '%s\n' "$line" | grep -c '[^[:space:]]')" -eq 1 ] || return 1
+  line=$(printf '%s\n' "$line" | tr -s '[:space:]' ' ')
+  if [ "$5" = "encap.red" ]; then
+    printf '%s\n' "$line" | grep -qF "encap seg6 mode encap.red segs 1 [ $4 ] dev eth0" || return 1
+  else
+    printf '%s\n' "$line" | grep -qF "encap seg6 mode encap segs 1 [ $4 ] dev eth0" || return 1
+  fi
+  printf '%s\n' "$line" | grep -qF "proto 197" || return 1
+  printf '%s\n' "$line" | grep -qE "metric ${SID_METRIC}( |$)" || return 1
+}
+
+rb_import_route_absent() { # family table dest
+  rb_route_absent "$1" "$2" "$3"
+}
+
+rb_imported_routes_present() { # mode
+  local mode=${1:-encap.red}
+  rb_import_route_ok v4 10 "$FRR_V4" "$FRR_RED_SID" "$mode" &&
+  rb_import_route_ok v6 10 "$FRR_V6" "$FRR_RED_SID" "$mode" &&
+  rb_import_route_ok v4 11 "$FRR_V4" "$FRR_BLUE_SID" "$mode" &&
+  rb_import_route_ok v6 11 "$FRR_V6" "$FRR_BLUE_SID" "$mode"
+}
+
+rb_imported_routes_absent() {
+  rb_import_route_absent v4 10 "$FRR_V4" &&
+  rb_import_route_absent v6 10 "$FRR_V6" &&
+  rb_import_route_absent v4 11 "$FRR_V4" &&
+  rb_import_route_absent v6 11 "$FRR_V6"
+}
+
+assert_rb_imported_routes() { # tag mode
+  local tag=$1 mode=${2:-encap.red}
+  rb_imported_routes_present "$mode"     || fail "$tag: imported VRF encap routes are not the exact $mode shapes"
+  rb_route_lines v4 10 >"$ARTIFACT_DIR/rb-table10-v4-$tag.txt"
+  rb_route_lines v6 10 >"$ARTIFACT_DIR/rb-table10-v6-$tag.txt"
+  rb_route_lines v4 11 >"$ARTIFACT_DIR/rb-table11-v4-$tag.txt"
+  rb_route_lines v6 11 >"$ARTIFACT_DIR/rb-table11-v6-$tag.txt"
+}
+
+assert_rb_imported_routes_absent() { # tag
+  local tag=$1
+  rb_imported_routes_absent || fail "$tag: imported VRF encap routes remain"
 }
 
 rb_sid_route() { timeout 10 docker exec "$RB" ip -6 route show "$1/128" 2>/dev/null || true; }
@@ -415,7 +525,7 @@ rb_sid_route_ok() {
   [ "$(printf '%s\n' "$out" | grep -c '[^[:space:]]')" -eq 1 ] || return 1
   normalized=$(printf '%s\n' "$out" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
   printf '%s\n' "$normalized" | grep -qxE \
-    "${sid}(/128)? encap seg6local action ${action} vrftable ${table} dev eth0 proto 197 metric 42760( pref medium)?" || return 1
+    "${sid}(/128)? encap seg6local action ${action} vrftable ${table} dev eth0 proto 197 metric ${SID_METRIC}( pref medium)?" || return 1
 }
 
 rb_sid_route_absent() {
@@ -445,43 +555,82 @@ STATUS_JQ=$(cat <<'JQ'
   (map(select(.name == "blue")) | length == 1) and
   any(.[]; .name == "red" and .table_id == 10 and .rd == "65001:10" and
       .sids == ["fd00:1:1:a::"] and .ready == true and .reason == "" and
-      .announced_routes == $count) and
+      .announced_routes == $ann and .imported_routes == $imp and
+      .installed_routes == $inst and .waiting_routes == $wait and
+      .rejected_routes == $rej and
+      (.waiting_reasons | type == "object") and
+      ([.waiting_reasons[]] | add // 0) == $wait and
+      (.rejected_reasons | type == "object") and
+      ([.rejected_reasons[]] | add // 0) == $rej) and
   any(.[]; .name == "blue" and .table_id == 11 and .rd == "65001:11" and
       .sids == ["fd00:1:1:b::", "fd00:1:1:c::"] and .ready == true and .reason == "" and
-      .announced_routes == $count)
+      .announced_routes == $ann and .imported_routes == $imp and
+      .installed_routes == $inst and .waiting_routes == $wait and
+      .rejected_routes == $rej and
+      (.waiting_reasons | type == "object") and
+      ([.waiting_reasons[]] | add // 0) == $wait and
+      (.rejected_reasons | type == "object") and
+      ([.rejected_reasons[]] | add // 0) == $rej)
 JQ
 )
 
-status_count_ok() {
+status_counts_ok() { # announced imported installed waiting rejected
   rbgp_cli vrf --json 2>/dev/null \
-    | jq -e --argjson count "$1" "$STATUS_JQ" >/dev/null 2>&1
+    | jq -e --argjson ann "$1" --argjson imp "$2" --argjson inst "$3" \
+      --argjson wait "$4" --argjson rej "$5" "$STATUS_JQ" >/dev/null 2>&1
 }
+
+status_baseline_ok() { status_counts_ok 2 2 2 0 0; }
 
 status_ready_ok() {
   rbgp_cli vrf --json 2>/dev/null \
     | jq -e 'length == 2 and all(.[]; .ready == true and (.sids | length) > 0)' >/dev/null 2>&1
 }
 
-wait_status_count() {
-  local want=$1 secs=$2 label=$3
-  wait_for "$secs" "$label VRF status (announced_routes=$want)" status_count_ok "$want"
+wait_status() { # secs label announced imported installed waiting rejected
+  local secs=$1 label=$2
+  shift 2
+  wait_for "$secs" "$label VRF status" status_counts_ok "$@"
 }
 
-assert_status_count() {
-  local want=$1 name=$2
-  rbgp_cli vrf --json >"$ARTIFACT_DIR/status-$name.json" \
-    || fail "rbgp vrf --json failed ($name)"
-  jq -e --argjson count "$want" "$STATUS_JQ" "$ARTIFACT_DIR/status-$name.json" >/dev/null \
-    || { cat "$ARTIFACT_DIR/status-$name.json" >&2; fail "VRF status mismatch ($name)"; }
+assert_status() { # label announced imported installed waiting rejected
+  local label=$1
+  shift
+  rbgp_cli vrf --json >"$ARTIFACT_DIR/status-$label.json" \
+    || fail "rbgp vrf --json failed ($label)"
+  jq -e --argjson ann "$1" --argjson imp "$2" --argjson inst "$3" \
+    --argjson wait "$4" --argjson rej "$5" "$STATUS_JQ" "$ARTIFACT_DIR/status-$label.json" >/dev/null \
+    || { cat "$ARTIFACT_DIR/status-$label.json" >&2; fail "VRF status mismatch ($label)"; }
 }
 
 red_down_status_ok() {
   rbgp_cli vrf --json 2>/dev/null | jq -e '
     length == 2 and
-    any(.[]; .name == "red" and .ready == false and (.reason | length) > 0 and .announced_routes == 0) and
+    any(.[]; .name == "red" and .ready == false and (.reason | length) > 0 and
+        .announced_routes == 0 and .imported_routes == 2 and
+        .installed_routes == 0 and .waiting_routes == 2 and .rejected_routes == 0 and
+        (.waiting_reasons | type == "object") and
+        ([.waiting_reasons[]] | add // 0) == 2 and
+        (.rejected_reasons | type == "object") and
+        ([.rejected_reasons[]] | add // 0) == 0) and
     any(.[]; .name == "blue" and .table_id == 11 and .rd == "65001:11" and
         .sids == ["fd00:1:1:b::", "fd00:1:1:c::"] and .ready == true and .reason == "" and
-        .announced_routes == 2)
+        .announced_routes == 2 and .imported_routes == 2 and
+        .installed_routes == 2 and .waiting_routes == 0 and .rejected_routes == 0 and
+        .waiting_reasons == {} and .rejected_reasons == {})
+  ' >/dev/null 2>&1
+}
+
+status_waiting_ok() {
+  rbgp_cli vrf --json 2>/dev/null | jq -e '
+    length == 2 and
+    all(.[]; .ready == true and .reason == "" and .announced_routes == 2 and
+        .imported_routes == 2 and .installed_routes == 0 and .waiting_routes == 2 and
+        .rejected_routes == 0 and
+        .waiting_reasons == {sid_unreachable: 2} and
+        ([.waiting_reasons[]] | add // 0) == 2 and
+        ([.waiting_reasons | keys[] | select(test("^[a-z0-9_]+$") == false)] | length == 0) and
+        .rejected_reasons == {})
   ' >/dev/null 2>&1
 }
 
@@ -610,25 +759,162 @@ ping_ok() { # vrf family src dst
   esac
 }
 
-ping_baseline() {
+ping_rb_ok() { # vrf family src dst
+  local fam=$2 src=$3 dst=$4 ns="${1}-host"
+  case "$fam" in
+    v4) timeout 6 docker exec "$RB" ip netns exec "$ns" ping -c 1 -W 2 -I "$src" "$dst" >/dev/null 2>&1 ;;
+    v6) timeout 6 docker exec "$RB" ip netns exec "$ns" ping -6 -c 1 -W 2 -I "$src" "$dst" >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
+ping_baseline_frr_to_rb() {
   ping_ok red v4 10.20.20.1 10.10.10.1 &&
   ping_ok red v6 fd10:20::1 fd10:10::1 &&
   ping_ok blue v4 10.20.20.2 10.10.10.2 &&
   ping_ok blue v6 fd10:20::2 fd10:10::2
 }
 
-ping_added() {
+ping_baseline_rb_to_frr() {
+  ping_rb_ok red v4 10.10.10.1 10.20.20.1 &&
+  ping_rb_ok red v6 fd10:10::1 fd10:20::1 &&
+  ping_rb_ok blue v4 10.10.10.2 10.20.20.2 &&
+  ping_rb_ok blue v6 fd10:10::2 fd10:20::2
+}
+
+ping_baseline() {
+  ping_baseline_frr_to_rb &&
+  ping_baseline_rb_to_frr
+}
+
+ping_added_frr_to_rb() {
   ping_ok red v4 10.20.20.1 10.10.30.1 &&
   ping_ok red v6 fd10:20::1 fd10:30::1 &&
   ping_ok blue v4 10.20.20.2 10.10.31.1 &&
   ping_ok blue v6 fd10:20::2 fd10:31::1
 }
 
+ping_added_rb_to_frr() {
+  ping_rb_ok red v4 10.10.30.1 10.20.20.1 &&
+  ping_rb_ok red v6 fd10:30::1 fd10:20::1 &&
+  ping_rb_ok blue v4 10.10.31.1 10.20.20.2 &&
+  ping_rb_ok blue v6 fd10:31::1 fd10:20::2
+}
+
+ping_added() {
+  ping_added_frr_to_rb &&
+  ping_added_rb_to_frr
+}
+
 ping_added_fails() {
   ! ping_ok red v4 10.20.20.1 10.10.30.1 &&
   ! ping_ok red v6 fd10:20::1 fd10:30::1 &&
   ! ping_ok blue v4 10.20.20.2 10.10.31.1 &&
-  ! ping_ok blue v6 fd10:20::2 fd10:31::1
+  ! ping_ok blue v6 fd10:20::2 fd10:31::1 &&
+  ! ping_rb_ok red v4 10.10.30.1 10.20.20.1 &&
+  ! ping_rb_ok red v6 fd10:30::1 fd10:20::1 &&
+  ! ping_rb_ok blue v4 10.10.31.1 10.20.20.2 &&
+  ! ping_rb_ok blue v6 fd10:31::1 fd10:20::2
+}
+
+ping_baseline_fails() {
+  ! ping_ok red v4 10.20.20.1 10.10.10.1 &&
+  ! ping_ok blue v6 fd10:20::2 fd10:10::2
+}
+
+start_loss_ping() { # name family namespace src dst
+  local name=$1 family=$2 ns=$3 src=$4 dst=$5
+  # shellcheck disable=SC2016 # expanded inside the FRR container
+  timeout 10 docker exec -d "$FRR" sh -ec '
+    name=$1; family=$2; ns=$3; src=$4; dst=$5
+    rm -f "/artifacts/$name.ping" "/artifacts/$name.pid"
+    if [ "$family" = v6 ]; then
+      ip netns exec "$ns" ping -6 -q -i 0.01 -W 1 -I "$src" "$dst" >"/artifacts/$name.ping" 2>&1 &
+    else
+      ip netns exec "$ns" ping -q -i 0.01 -W 1 -I "$src" "$dst" >"/artifacts/$name.ping" 2>&1 &
+    fi
+    child=$!
+    echo "$child" >"/artifacts/$name.pid"
+    wait "$child"
+  ' sh "$name" "$family" "$ns" "$src" "$dst" || fail "could not start loss ping $name"
+  local i=0
+  while [ "$i" -lt 100 ]; do
+    if [ -s "$ARTIFACT_DIR/$name.pid" ]; then
+      return 0
+    fi
+    sleep 0.05
+    i=$((i + 1))
+  done
+  fail "loss ping $name pid did not appear"
+}
+
+stop_loss_ping() { # name
+  local name=$1
+  # shellcheck disable=SC2016 # expanded inside the FRR container
+  frr sh -ec '
+    name=$1
+    p=$(cat "/artifacts/$name.pid" 2>/dev/null || true)
+    if [ -n "$p" ]; then
+      kill -INT "$p" 2>/dev/null || true
+      i=0
+      while kill -0 "$p" 2>/dev/null && [ "$i" -lt 100 ]; do
+        sleep 0.05
+        i=$((i + 1))
+      done
+      if kill -0 "$p" 2>/dev/null; then kill -KILL "$p" 2>/dev/null || true; fi
+    fi
+  ' sh "$name"
+  local i=0
+  while [ "$i" -lt 50 ] && ! grep -q 'packets transmitted' "$ARTIFACT_DIR/$name.ping" 2>/dev/null; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+}
+
+ping_stats() { # name -> PING_SENT PING_RECV PING_LOSS PING_PCT
+  local file="$ARTIFACT_DIR/$1.ping" line sent recv
+  [ -s "$file" ] || fail "loss ping $1 produced no output"
+  line=$(grep 'packets transmitted' "$file" | tail -1 || true)
+  [ -n "$line" ] || { cat "$file" >&2; fail "loss ping $1 has no summary"; }
+  read -r sent recv < <(
+    printf '%s\n' "$line" | awk '{
+      for (i=1; i<=NF; i++) {
+        if ($i == "packets" && $(i+1) == "transmitted,") sent = $(i-1);
+        if ($i == "received,") {
+          if ($(i-1) == "packets") recv = $(i-2); else recv = $(i-1);
+        }
+      }
+      print sent, recv
+    }'
+  )
+  case "$sent" in ''|*[!0-9]*) fail "loss ping $1 summary has no transmitted count: $line" ;; esac
+  case "$recv" in ''|*[!0-9]*) fail "loss ping $1 summary has no received count: $line" ;; esac
+  PING_SENT=$sent
+  PING_RECV=$recv
+  PING_LOSS=$((sent - recv))
+  PING_PCT=$(awk -v l="$PING_LOSS" -v s="$sent" 'BEGIN { if (s == 0) print "0.0"; else printf "%.1f", 100*l/s }')
+}
+
+assert_loss_ping() { # event name min_loss max_loss elapsed_ms
+  local event=$1 name=$2 min_loss=$3 max_loss=$4 elapsed_ms=$5
+  ping_stats "$name"
+  local min_sent=$(( elapsed_ms * 60 / 1000 ))
+  [ "$PING_SENT" -ge "$min_sent" ] || fail "$event $name sent only $PING_SENT packets in ${elapsed_ms}ms (expected 100 pps)"
+  [ "$PING_SENT" -ge 100 ] || fail "$event $name sent only $PING_SENT packets"
+  [ "$PING_RECV" -gt 0 ] || fail "$event $name received no packets"
+  [ "$PING_LOSS" -ge "$min_loss" ] || fail "$event $name lost $PING_LOSS packets, expected at least $min_loss"
+  [ "$PING_LOSS" -le "$max_loss" ] || fail "$event $name lost $PING_LOSS packets, expected at most $max_loss"
+  printf '%s event=%s flow=%s sent=%s received=%s lost=%s loss_pct=%s elapsed_ms=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$event" "$name" "$PING_SENT" "$PING_RECV" \
+    "$PING_LOSS" "$PING_PCT" "$elapsed_ms" >>"$LOSS_SUMMARY"
+  pass "$event $name: sent=$PING_SENT received=$PING_RECV lost=$PING_LOSS (${PING_PCT}%) over ${elapsed_ms}ms"
+}
+
+assert_elapsed_le() { # label elapsed_ms max_ms
+  local label=$1 elapsed_ms=$2 max_ms=$3
+  record_timing "$label" "elapsed_ms=$elapsed_ms"
+  [ "$elapsed_ms" -le "$max_ms" ] || fail "$label took ${elapsed_ms}ms, expected at most ${max_ms}ms"
+  pass "$label transition in ${elapsed_ms}ms (bound ${max_ms}ms)"
 }
 
 start_capture() { # name
@@ -689,12 +975,20 @@ capture_baseline_patterns() {
     "> $FRR_BLUE_SID" \
     '10\.20\.20\.1 > 10\.10\.10\.1:.*ICMP.*echo request' \
     '10\.10\.10\.1 > 10\.20\.20\.1:.*ICMP.*echo reply' \
+    '10\.10\.10\.1 > 10\.20\.20\.1:.*ICMP.*echo request' \
+    '10\.20\.20\.1 > 10\.10\.10\.1:.*ICMP.*echo reply' \
     'fd10:20::1 > fd10:10::1:.*ICMP6.*echo request' \
     'fd10:10::1 > fd10:20::1:.*ICMP6.*echo reply' \
+    'fd10:10::1 > fd10:20::1:.*ICMP6.*echo request' \
+    'fd10:20::1 > fd10:10::1:.*ICMP6.*echo reply' \
     '10\.20\.20\.2 > 10\.10\.10\.2:.*ICMP.*echo request' \
     '10\.10\.10\.2 > 10\.20\.20\.2:.*ICMP.*echo reply' \
+    '10\.10\.10\.2 > 10\.20\.20\.2:.*ICMP.*echo request' \
+    '10\.20\.20\.2 > 10\.10\.10\.2:.*ICMP.*echo reply' \
     'fd10:20::2 > fd10:10::2:.*ICMP6.*echo request' \
-    'fd10:10::2 > fd10:20::2:.*ICMP6.*echo reply'
+    'fd10:10::2 > fd10:20::2:.*ICMP6.*echo reply' \
+    'fd10:10::2 > fd10:20::2:.*ICMP6.*echo request' \
+    'fd10:20::2 > fd10:10::2:.*ICMP6.*echo reply'
 }
 
 assert_baseline_capture() {
@@ -711,23 +1005,34 @@ assert_added_capture() {
   patterns+=(
     '10\.20\.20\.1 > 10\.10\.30\.1:.*ICMP.*echo request'
     '10\.10\.30\.1 > 10\.20\.20\.1:.*ICMP.*echo reply'
+    '10\.10\.30\.1 > 10\.20\.20\.1:.*ICMP.*echo request'
+    '10\.20\.20\.1 > 10\.10\.30\.1:.*ICMP.*echo reply'
     'fd10:20::1 > fd10:30::1:.*ICMP6.*echo request'
     'fd10:30::1 > fd10:20::1:.*ICMP6.*echo reply'
+    'fd10:30::1 > fd10:20::1:.*ICMP6.*echo request'
+    'fd10:20::1 > fd10:30::1:.*ICMP6.*echo reply'
     '10\.20\.20\.2 > 10\.10\.31\.1:.*ICMP.*echo request'
     '10\.10\.31\.1 > 10\.20\.20\.2:.*ICMP.*echo reply'
+    '10\.10\.31\.1 > 10\.20\.20\.2:.*ICMP.*echo request'
+    '10\.20\.20\.2 > 10\.10\.31\.1:.*ICMP.*echo reply'
     'fd10:20::2 > fd10:31::1:.*ICMP6.*echo request'
     'fd10:31::1 > fd10:20::2:.*ICMP6.*echo reply'
+    'fd10:31::1 > fd10:20::2:.*ICMP6.*echo request'
+    'fd10:20::2 > fd10:31::1:.*ICMP6.*echo reply'
   )
   assert_capture "$name" "${patterns[@]}"
 }
 
-start_daemon() {
+start_daemon() { # [config path inside rustbgpd container]
+  local config=${1:-$RB_CONFIG}
   rm -f "$ARTIFACT_DIR/rustbgpd.pid"
+  # shellcheck disable=SC2016 # expanded inside the rustbgpd container
   timeout 15 docker exec -d "$RB" sh -ec '
-    /usr/local/bin/rustbgpd /etc/rustbgpd/config.toml >>/artifacts/rustbgpd.log 2>&1 &
+    config=$1
+    /usr/local/bin/rustbgpd "$config" >>/artifacts/rustbgpd.log 2>&1 &
     echo $! > /artifacts/rustbgpd.pid
     wait $!
-  '
+  ' sh "$config"
   local i=0
   while [ "$i" -lt 50 ]; do
     if [ -s "$ARTIFACT_DIR/rustbgpd.pid" ]; then
@@ -738,6 +1043,8 @@ start_daemon() {
   done
   fail "rustbgpd pid file did not appear"
 }
+
+daemon_pid() { cat "$ARTIFACT_DIR/rustbgpd.pid" 2>/dev/null || true; }
 
 signal_daemon() { # SIGNAL
   local sig=$1 pid
@@ -825,6 +1132,60 @@ assert_local_absent() { # tag rd prefix
   ' "$file" >/dev/null || fail "local RIB still has $rd $prefix ($tag)"
 }
 
+withdraw_absent_ok() {
+  status_counts_ok 2 2 2 0 0 &&
+  extra_frr_absent &&
+  rb_route_absent v4 10 "$EXTRA_RED_V4" &&
+  rb_route_absent v6 10 "$EXTRA_RED_V6" &&
+  rb_route_absent v4 11 "$EXTRA_BLUE_V4" &&
+  rb_route_absent v6 11 "$EXTRA_BLUE_V6"
+}
+
+extra_restored_ok() {
+  status_counts_ok 4 2 2 0 0 &&
+  extra_frr_routes_present &&
+  extra_frr_vpn_present &&
+  rb_route_present v4 10 "$EXTRA_RED_V4" &&
+  rb_route_present v6 10 "$EXTRA_RED_V6" &&
+  rb_route_present v4 11 "$EXTRA_BLUE_V4" &&
+  rb_route_present v6 11 "$EXTRA_BLUE_V6"
+}
+
+baseline_sids_ok() {
+  rb_sid_route_ok "$SID_RED_DT46" End.DT46 10 &&
+  rb_sid_route_ok "$SID_BLUE_DT4" End.DT4 11 &&
+  rb_sid_route_ok "$SID_BLUE_DT6" End.DT6 11
+}
+
+neighbor_down_ok() {
+  status_counts_ok 2 0 0 0 0 &&
+  rb_imported_routes_absent &&
+  baseline_sids_ok
+}
+
+baseline_state_ok() { # mode
+  local mode=${1:-encap.red}
+  status_baseline_ok &&
+  baseline_frr_vpn_present &&
+  baseline_frr_routes_present &&
+  rb_imported_routes_present "$mode" &&
+  baseline_sids_ok
+}
+
+underlay_waiting_ok() {
+  status_waiting_ok &&
+  rb_imported_routes_absent &&
+  baseline_sids_ok
+}
+
+clean_stopped_ok() {
+  rb_sid_route_absent "$SID_RED_DT46" &&
+  rb_sid_route_absent "$SID_BLUE_DT4" &&
+  rb_sid_route_absent "$SID_BLUE_DT6" &&
+  rb_imported_routes_absent &&
+  baseline_frr_absent
+}
+
 # Use FRR's pinned image in the daemon's network namespace. Freeze the
 # owner while zebra starts twice: a repair must not mask a deletion.
 zebra_ready() {
@@ -842,7 +1203,7 @@ ours() {
 
 restart_local_zebra() {
   ours >"$ARTIFACT_DIR/before-zebra.txt"
-  [ "$(wc -l <"$ARTIFACT_DIR/before-zebra.txt")" -eq 7 ] || fail 'expected three SIDs and four manual encap routes'
+  [ "$(wc -l <"$ARTIFACT_DIR/before-zebra.txt")" -eq 7 ] || fail 'expected three SIDs and four imported encap routes'
   rb sh -c "kill -STOP \"\$1\"" sh "$(cat "$ARTIFACT_DIR/rustbgpd.pid")"
   timeout 20 docker run --pull never -d --memory 1g --privileged --name "$ZEBRA" \
     --network "container:$RB" --entrypoint sh "$FRR_IMAGE" -ec '
@@ -857,14 +1218,123 @@ restart_local_zebra() {
   rb sh -c "kill -CONT \"\$1\"" sh "$(cat "$ARTIFACT_DIR/rustbgpd.pid")"
   timeout 10 docker rm -f "$ZEBRA" >/dev/null
   wait_for 10 'host pings after local zebra restart' ping_baseline
-  pass 'local zebra restart preserved three protocol 197 SIDs and four encap routes while rustbgpd was frozen'
+  pass 'local zebra restart preserved three protocol 197 SIDs and four imported encap routes while rustbgpd was frozen'
+}
+
+# Review point 3: a more-specific local route covering the base address of an
+# imported prefix. Two temporary FRR VRFs export 10.0.0.0/8 under the red
+# import target with distinct explicit SIDs; the lower SID wins the import
+# selection, so adding the second route changes only the SID of the existing
+# kernel row. The local 10.0.0.0/24 must stay unchanged throughout.
+shadowed_import_replace() { # [mode]
+  local mode=${1:-encap.red}
+  local sid_hi="fd00:2:2:ff02::"
+  local sid_lo="fd00:2:2:ff01::"
+  local route24 ready=0 i=0
+  frr sh -ec '
+    ip link add labhi type vrf table 12
+    ip link set labhi up
+    ip link add labhi-a type veth peer name labhi-b
+    ip link set labhi-a master labhi
+    ip link set labhi-a up
+    ip link set labhi-b up
+    ip addr add 10.0.0.1/8 dev labhi-a
+    ip link add lablo type vrf table 13
+    ip link set lablo up
+    ip link add lablo-a type veth peer name lablo-b
+    ip link set lablo-a master lablo
+    ip link set lablo-a up
+    ip link set lablo-b up
+    ip addr add 10.0.0.2/8 dev lablo-a
+  '
+  while [ "$i" -lt 100 ]; do
+    if frr vtysh -c 'show vrf' 2>/dev/null | grep -q '^vrf labhi .* table 12$' \
+      && frr vtysh -c 'show vrf' 2>/dev/null | grep -q '^vrf lablo .* table 13$'; then
+      ready=1
+      break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+  done
+  [ "$ready" -eq 1 ] || fail "FRR did not learn temporary VRFs labhi and lablo"
+  sleep 0.5
+
+  frr vtysh -c 'configure terminal' \
+    -c 'router bgp 65001 vrf labhi' \
+    -c 'bgp router-id 10.20.0.2' \
+    -c "sid vpn per-vrf export explicit $sid_hi" \
+    -c 'address-family ipv4 unicast' \
+    -c 'network 10.0.0.0/8' \
+    -c 'rd vpn export 65001:112' \
+    -c 'rt vpn export 65001:10' \
+    -c 'export vpn' \
+    -c 'exit-address-family' \
+    -c 'exit' \
+    || fail "FRR rejected the temporary labhi VRF config"
+  wait_for 30 "FRR high-SID 10.0.0.0/8 import" \
+    rb_import_route_ok v4 10 10.0.0.0/8 "$sid_hi" "$mode"
+
+  rb ip route add 10.0.0.0/24 via 10.10.10.1 dev pe-r table 10
+  route24=$(rb_route_lines v4 10 | awk '$1 == "10.0.0.0/24"')
+  [ -n "$route24" ] || fail "more-specific 10.0.0.0/24 route was not installed"
+
+  frr vtysh -c 'configure terminal' \
+    -c 'router bgp 65001 vrf lablo' \
+    -c 'bgp router-id 10.20.0.2' \
+    -c "sid vpn per-vrf export explicit $sid_lo" \
+    -c 'address-family ipv4 unicast' \
+    -c 'network 10.0.0.0/8' \
+    -c 'rd vpn export 65001:113' \
+    -c 'rt vpn export 65001:10' \
+    -c 'export vpn' \
+    -c 'exit-address-family' \
+    -c 'exit' \
+    || fail "FRR rejected the temporary lablo VRF config"
+  wait_for 30 "FRR low-SID 10.0.0.0/8 replace under shadowing /24" \
+    rb_import_route_ok v4 10 10.0.0.0/8 "$sid_lo" "$mode"
+  [ "$(rb_route_lines v4 10 | awk '$1 == "10.0.0.0/24"')" = "$route24" ] \
+    || fail "10.0.0.0/24 changed during the shadowed SID replacement"
+
+  frr vtysh -c 'configure terminal' \
+    -c 'router bgp 65001 vrf lablo' \
+    -c 'address-family ipv4 unicast' \
+    -c 'no network 10.0.0.0/8' \
+    -c 'exit-address-family' \
+    -c 'exit'
+  wait_for 30 "FRR lablo withdrawal restores high SID under shadowing /24" \
+    rb_import_route_ok v4 10 10.0.0.0/8 "$sid_hi" "$mode"
+  [ "$(rb_route_lines v4 10 | awk '$1 == "10.0.0.0/24"')" = "$route24" ] \
+    || fail "10.0.0.0/24 changed when the shadowed SID reverted"
+
+  frr vtysh -c 'configure terminal' \
+    -c 'router bgp 65001 vrf labhi' \
+    -c 'address-family ipv4 unicast' \
+    -c 'no network 10.0.0.0/8' \
+    -c 'exit-address-family' \
+    -c 'exit'
+  wait_for 30 "shadowed 10.0.0.0/8 deletion with 10.0.0.0/24 still present" \
+    rb_import_route_absent v4 10 10.0.0.0/8
+  [ "$(rb_route_lines v4 10 | awk '$1 == "10.0.0.0/24"')" = "$route24" ] \
+    || fail "10.0.0.0/24 changed when the shadowed /8 was deleted"
+
+  rb ip route del 10.0.0.0/24 via 10.10.10.1 dev pe-r table 10
+  frr vtysh -c 'configure terminal' \
+    -c 'no router bgp 65001 vrf lablo' \
+    -c 'no router bgp 65001 vrf labhi'
+  frr sh -ec '
+    ip link del lablo-a 2>/dev/null || true
+    ip link del labhi-a 2>/dev/null || true
+    ip link del lablo 2>/dev/null || true
+    ip link del labhi 2>/dev/null || true
+  '
+  wait_for 40 "baseline restored after shadowed SID change" baseline_state_ok "$mode"
+  pass "shadowed /8: SID replaced, reverted and deleted while /24 stayed"
 }
 
 main() {
-  printf 'SRv6 VPN edge slice 1 lab, artifacts: %s\n' "$ARTIFACT_DIR"
-  printf 'NOTE: rustbgpd slice 1 does not import or forward toward FRR; reply\n'
-  printf '      path uses hand-made iproute2 encap.red routes in the rustbgpd\n'
-  printf '      red/blue VRF tables toward the FRR per-VRF SIDs.\n'
+  printf 'SRv6 VPN edge slice 2 lab, artifacts: %s\n' "$ARTIFACT_DIR"
+  printf 'Two rustbgpd VRFs and FRR import each other over VPNv4/VPNv6; no\n'
+  printf 'hand-made return routes.\n'
   : >"$ARTIFACT_DIR/rustbgpd.log"
 
   preflight
@@ -872,35 +1342,44 @@ main() {
   setup_rb_net
   setup_frr_net
   start_frr
-  install_return_routes
 
   # Config check runs after the VRF devices exist inside the rustbgpd netns.
-  rb /usr/local/bin/rustbgpd --check --strict /etc/rustbgpd/config.toml \
-    || fail "rustbgpd --check --strict rejected the lab config"
+  rb /usr/local/bin/rustbgpd --check --strict "$RB_CONFIG" \
+    || fail "rustbgpd --check --strict rejected the reduced lab config"
+  rb /usr/local/bin/rustbgpd --check --strict "$RB_CONFIG_FULL" \
+    || fail "rustbgpd --check --strict rejected the full lab config"
 
-  # 1. Initial announcement, FRR import, kernel SID shapes and pings.
+  # 1. Initial two-way automatic import: both daemons install encap routes,
+  #    both directions ping in red and blue over IPv4 and IPv6.
   start_capture initial
-  start_daemon
+  start_daemon "$RB_CONFIG"
   wait_for 30 "rustbgpd VRF status ready" status_ready_ok
-  wait_status_count 2 40 initial
-  assert_status_count 2 initial
+  wait_status 40 initial 2 2 2 0 0
+  assert_status initial 2 2 2 0 0
   assert_rb_sid_routes initial
   wait_for 40 "FRR VPNv4/VPNv6 routes from rustbgpd" baseline_frr_vpn_present
   wait_for 40 "FRR VRF encap routes toward rustbgpd SIDs" baseline_frr_routes_present
+  timed_wait 45000 "reduced two-way automatic import" baseline_state_ok encap.red
+  assert_rb_imported_routes initial encap.red
   frr vtysh -c "show bgp ipv4 vpn json" >"$ARTIFACT_DIR/live-ipv4.json"
   frr vtysh -c "show bgp ipv6 vpn json" >"$ARTIFACT_DIR/live-ipv6.json"
   frr ip -4 route show table all proto bgp >"$ARTIFACT_DIR/frr-ipv4.txt"
   frr ip -6 route show table all proto bgp >"$ARTIFACT_DIR/frr-ipv6.txt"
   assert_local_vpn_v4 initial
   assert_local_vpn_v6 initial
-  wait_for 10 "initial IPv4/IPv6 pings in red and blue VRFs" ping_baseline
+  wait_for 15 "initial IPv4/IPv6 pings in both directions" ping_baseline
   stop_capture initial
   assert_baseline_capture initial
-  pass "initial: two VRFs announce VPNv4/VPNv6, FRR imports, pings and capture pass"
+  pass "initial: rustbgpd and FRR import each other, ping both ways, capture pass"
+
+  rb ip route del table 10 "$FRR_V4" proto 197 metric "$SID_METRIC"
+  wait_for 10 "red IPv4 import repaired after local deletion" rb_import_route_ok v4 10 "$FRR_V4" "$FRR_RED_SID" encap.red
+  ping_baseline || fail "traffic failed after import repair"
+  pass "external deletion repaired without a VPN update"
 
   restart_local_zebra
 
-  # 2. Add and remove connected prefixes (distinct extra networks; the baseline overlaps).
+  # 2. Add connected prefixes on both VRFs, announce to FRR, and ping both ways.
   rb sh -ec '
     ip addr add 10.10.30.254/24 dev pe-r
     ip -6 addr add fd10:30::254/64 dev pe-r nodad
@@ -911,8 +1390,8 @@ main() {
     ip netns exec blue-host ip addr add 10.10.31.1/24 dev host-b
     ip netns exec blue-host ip -6 addr add fd10:31::1/64 dev host-b nodad
   '
-  wait_status_count 4 40 add-connected
-  assert_status_count 4 add-connected
+  wait_status 40 add-connected 4 2 2 0 0
+  assert_status add-connected 4 2 2 0 0
   wait_for 40 "FRR VPN routes for added connected prefixes" extra_frr_vpn_present
   wait_for 20 "FRR VRF encap routes for added prefixes" extra_frr_routes_present
   rbgp_cli rib vpn -a vpnv4 --json >"$ARTIFACT_DIR/rib-vpnv4-add-connected.json"
@@ -925,13 +1404,21 @@ main() {
   assert_local_vpn_entries add-connected "$RD_RED" "$EXTRA_RED_V6" 160 20
   assert_local_vpn_entries add-connected "$RD_BLUE" "$EXTRA_BLUE_V4" 176 19
   assert_local_vpn_entries add-connected "$RD_BLUE" "$EXTRA_BLUE_V6" 192 18
+  assert_rb_imported_routes add-connected encap.red
   start_capture add-prefix
-  wait_for 10 "pings to added connected prefixes" ping_added
-  wait_for 10 "baseline pings during add phase" ping_baseline
+  wait_for 15 "pings both ways to added connected prefixes" ping_added
+  wait_for 15 "baseline pings during add phase" ping_baseline
   stop_capture add-prefix
   assert_added_capture add-prefix
   pass "add connected prefix: announced in both VRFs, imported by FRR and pingable"
 
+  # 3. Withdrawal and return at 100 pps on red IPv4 and blue IPv6 extra prefixes.
+  start_loss_ping wd-red-v4 v4 red-host 10.20.20.1 10.10.30.1
+  start_loss_ping wd-blue-v6 v6 blue-host fd10:20::2 fd10:31::1
+  measure_start=$(now_ms)
+  sleep 1
+  ping_added || fail "loss pings are not reaching the extra prefixes before withdrawal"
+  event_start=$(now_ms)
   rb sh -ec '
     ip addr del 10.10.30.254/24 dev pe-r
     ip -6 addr del fd10:30::254/64 dev pe-r
@@ -942,36 +1429,83 @@ main() {
     ip netns exec blue-host ip addr del 10.10.31.1/24 dev host-b
     ip netns exec blue-host ip -6 addr del fd10:31::1/64 dev host-b
   '
-  wait_status_count 2 40 remove-connected
-  assert_status_count 2 remove-connected
-  wait_for 30 "FRR routes for removed connected prefixes gone" extra_frr_absent
-  rbgp_cli rib vpn -a vpnv4 --json >"$ARTIFACT_DIR/rib-vpnv4-remove-connected.json"
-  rbgp_cli rib vpn -a vpnv6 --json >"$ARTIFACT_DIR/rib-vpnv6-remove-connected.json"
+  timed_wait 20000 "withdrawal state in status, FRR and kernel" withdraw_absent_ok
+  withdraw_ms=$(( $(now_ms) - event_start ))
+  assert_elapsed_le withdraw "$withdraw_ms" 20000
+  assert_status withdraw 2 2 2 0 0
+  rbgp_cli rib vpn -a vpnv4 --json >"$ARTIFACT_DIR/rib-vpnv4-withdraw.json"
+  rbgp_cli rib vpn -a vpnv6 --json >"$ARTIFACT_DIR/rib-vpnv6-withdraw.json"
   jq -e 'map(select(.peer_address == "0.0.0.0")) | length == 2' \
-    "$ARTIFACT_DIR/rib-vpnv4-remove-connected.json" >/dev/null || fail "VPNv4 local RIB count after remove is not 2"
+    "$ARTIFACT_DIR/rib-vpnv4-withdraw.json" >/dev/null || fail "VPNv4 local RIB count after withdrawal is not 2"
   jq -e 'map(select(.peer_address == "0.0.0.0")) | length == 2' \
-    "$ARTIFACT_DIR/rib-vpnv6-remove-connected.json" >/dev/null || fail "VPNv6 local RIB count after remove is not 2"
-  assert_local_absent remove-connected "$RD_RED" "$EXTRA_RED_V4"
-  assert_local_absent remove-connected "$RD_RED" "$EXTRA_RED_V6"
-  assert_local_absent remove-connected "$RD_BLUE" "$EXTRA_BLUE_V4"
-  assert_local_absent remove-connected "$RD_BLUE" "$EXTRA_BLUE_V6"
-  wait_for 10 "pings to removed connected prefixes fail" ping_added_fails
-  pass "remove connected prefix: withdrawn from RIB, FRR and kernel routes gone"
+    "$ARTIFACT_DIR/rib-vpnv6-withdraw.json" >/dev/null || fail "VPNv6 local RIB count after withdrawal is not 2"
+  assert_local_absent withdraw "$RD_RED" "$EXTRA_RED_V4"
+  assert_local_absent withdraw "$RD_RED" "$EXTRA_RED_V6"
+  assert_local_absent withdraw "$RD_BLUE" "$EXTRA_BLUE_V4"
+  assert_local_absent withdraw "$RD_BLUE" "$EXTRA_BLUE_V6"
+  ! ping_ok red v4 10.20.20.1 10.10.30.1 || fail "withdrawn red IPv4 prefix still pings"
+  ! ping_ok blue v6 fd10:20::2 fd10:31::1 || fail "withdrawn blue IPv6 prefix still pings"
+  restore_start=$(now_ms)
+  rb sh -ec '
+    ip addr add 10.10.30.254/24 dev pe-r
+    ip -6 addr add fd10:30::254/64 dev pe-r nodad
+    ip addr add 10.10.31.254/24 dev pe-b
+    ip -6 addr add fd10:31::254/64 dev pe-b nodad
+    ip netns exec red-host ip addr add 10.10.30.1/24 dev host-r
+    ip netns exec red-host ip -6 addr add fd10:30::1/64 dev host-r nodad
+    ip netns exec blue-host ip addr add 10.10.31.1/24 dev host-b
+    ip netns exec blue-host ip -6 addr add fd10:31::1/64 dev host-b nodad
+  '
+  timed_wait 20000 "withdrawal return in status, FRR and kernel" extra_restored_ok
+  restore_ms=$(( $(now_ms) - restore_start ))
+  assert_elapsed_le withdraw-return "$restore_ms" 20000
+  assert_status withdraw-return 4 2 2 0 0
+  wait_for 15 "pings both ways restored after withdrawal" ping_added
+  sleep 0.5
+  measure_end=$(now_ms)
+  stop_loss_ping wd-red-v4
+  stop_loss_ping wd-blue-v6
+  elapsed_ms=$(( measure_end - measure_start ))
+  assert_loss_ping withdraw wd-red-v4 1 2000 "$elapsed_ms"
+  assert_loss_ping withdraw wd-blue-v6 1 2000 "$elapsed_ms"
+  pass "withdrawal: VPN, kernel and status transitions and 100 pps loss measured"
 
-  # 3. VRF device down and up: red withdraws and cleans its SID, blue stays up.
+  # Return to the two baseline prefixes per VRF for the remaining phases.
+  rb sh -ec '
+    ip addr del 10.10.30.254/24 dev pe-r
+    ip -6 addr del fd10:30::254/64 dev pe-r
+    ip addr del 10.10.31.254/24 dev pe-b
+    ip -6 addr del fd10:31::254/64 dev pe-b
+    ip netns exec red-host ip addr del 10.10.30.1/24 dev host-r
+    ip netns exec red-host ip -6 addr del fd10:30::1/64 dev host-r
+    ip netns exec blue-host ip addr del 10.10.31.1/24 dev host-b
+    ip netns exec blue-host ip -6 addr del fd10:31::1/64 dev host-b
+  '
+  timed_wait 20000 "baseline prefixes restored after extra withdrawal" withdraw_absent_ok
+  assert_status post-withdraw 2 2 2 0 0
+  wait_for 15 "baseline pings both ways after extra removal" ping_baseline
+
+  # 4. VRF device down and up: red withdraws and cleans its SID and imported
+  #    rows, blue keeps forwarding both ways.
   rb ip link set red down
   wait_for 25 "red End.DT46 SID route removed after device down" \
     rb_sid_route_absent "$SID_RED_DT46"
   wait_for 30 "FRR red routes withdrawn after device down" red_down_frr_absent
   wait_for 20 "red not ready and blue still ready" red_down_status_ok
   rbgp_cli vrf --json >"$ARTIFACT_DIR/status-red-down.json"
+  rb_import_route_absent v4 10 "$FRR_V4" || fail "red IPv4 imported route remains while red is down"
+  rb_import_route_absent v6 10 "$FRR_V6" || fail "red IPv6 imported route remains while red is down"
   rb_sid_route_ok "$SID_BLUE_DT4" End.DT4 11 || fail "blue DT4 SID route lost while red device is down"
   rb_sid_route_ok "$SID_BLUE_DT6" End.DT6 11 || fail "blue DT6 SID route lost while red device is down"
+  rb_import_route_ok v4 11 "$FRR_V4" "$FRR_BLUE_SID" encap.red || fail "blue IPv4 imported route lost while red is down"
+  rb_import_route_ok v6 11 "$FRR_V6" "$FRR_BLUE_SID" encap.red || fail "blue IPv6 imported route lost while red is down"
   frr_route_ok v4 11 "$RB_V4" "$SID_BLUE_DT4" || fail "FRR blue IPv4 route lost while red device is down"
   frr_route_ok v6 11 "$RB_V6" "$SID_BLUE_DT6" || fail "FRR blue IPv6 route lost while red device is down"
   ping_ok blue v4 10.20.20.2 10.10.10.2 || fail "blue IPv4 ping failed while red device is down"
   ping_ok blue v6 fd10:20::2 fd10:10::2 || fail "blue IPv6 ping failed while red device is down"
-  pass "VRF device down: red withdrawn, red SID cleaned, blue unaffected"
+  ping_rb_ok blue v4 10.10.10.2 10.20.20.2 || fail "blue IPv4 reverse ping failed while red device is down"
+  ping_rb_ok blue v6 fd10:10::2 fd10:20::2 || fail "blue IPv6 reverse ping failed while red device is down"
+  pass "VRF device down: red withdrawn, red SID and imports cleaned, blue unaffected"
 
   rb ip link set red up
   rb ip link set pe-r up
@@ -980,57 +1514,200 @@ main() {
     ip -6 addr replace fd10:10::254/64 dev pe-r nodad
     ip netns exec red-host ip link set host-r up
   '
-  install_return_routes
   wait_for 25 "red End.DT46 SID route restored after device up" \
     rb_sid_route_ok "$SID_RED_DT46" End.DT46 10
-  wait_status_count 2 40 red-up
-  assert_status_count 2 red-up
+  timed_wait 40000 "red two-way state restored after device up" baseline_state_ok encap.red
+  assert_status red-up 2 2 2 0 0
   wait_for 40 "FRR red routes restored after device up" red_up_frr_present
   assert_rb_sid_routes red-up
+  assert_rb_imported_routes red-up encap.red
   start_capture red-up
-  wait_for 10 "pings after red device up" ping_baseline
+  wait_for 15 "pings both ways after red device up" ping_baseline
   stop_capture red-up
   assert_baseline_capture red-up
-  pass "VRF device up: same red SID restored, FRR reimports, pings and capture pass"
+  pass "VRF device up: same red SID restored, imports return, pings both ways pass"
 
-  # 4. Normal restart: withdraw and remove SID routes, then restore same SIDs.
+  # 5. Drop and restore the BGP session while leaving zebra and the
+  #    other protocols running. The scale lab also exercises a TCP RST.
+  start_loss_ping neighbor-red-v4 v4 red-host 10.20.20.1 10.10.10.1
+  start_loss_ping neighbor-blue-v6 v6 blue-host fd10:20::2 fd10:10::2
+  measure_start=$(now_ms)
+  sleep 1
+  ping_baseline || fail "baseline pings are not working before neighbor loss"
+  event_start=$(now_ms)
+  frr vtysh -c "configure terminal" -c "router bgp 65001" -c "neighbor $RB_LOOP shutdown"
+  timed_wait 10000 "BGP neighbor loss transition" neighbor_down_ok
+  down_ms=$(( $(now_ms) - event_start ))
+  assert_elapsed_le neighbor-down "$down_ms" 10000
+  assert_status neighbor-down 2 0 0 0 0
+  assert_rb_imported_routes_absent neighbor-down
+  ping_baseline_fails || fail "pings still succeed while the BGP neighbor is down"
+  restore_start=$(now_ms)
+  frr vtysh -c "configure terminal" -c "router bgp 65001" -c "no neighbor $RB_LOOP shutdown"
+  timed_wait 30000 "BGP neighbor return transition" baseline_state_ok encap.red
+  return_ms=$(( $(now_ms) - restore_start ))
+  assert_elapsed_le neighbor-return "$return_ms" 30000
+  assert_status neighbor-return 2 2 2 0 0
+  assert_rb_imported_routes neighbor-return encap.red
+  wait_for 15 "pings both ways after BGP neighbor return" ping_baseline
+  sleep 0.5
+  measure_end=$(now_ms)
+  stop_loss_ping neighbor-red-v4
+  stop_loss_ping neighbor-blue-v6
+  elapsed_ms=$(( measure_end - measure_start ))
+  assert_loss_ping neighbor-loss neighbor-red-v4 1 2500 "$elapsed_ms"
+  assert_loss_ping neighbor-loss neighbor-blue-v6 1 2500 "$elapsed_ms"
+  pass "neighbor loss and return: status, kernel and 100 pps loss measured"
+
+  # 6. Underlay outage and restoration at 100 pps: removing the route to the
+  #    FRR locator leaves BGP up but makes the remote SID unreachable.
+  start_loss_ping underlay-red-v4 v4 red-host 10.20.20.1 10.10.10.1
+  start_loss_ping underlay-blue-v6 v6 blue-host fd10:20::2 fd10:10::2
+  measure_start=$(now_ms)
+  sleep 1
+  ping_baseline || fail "baseline pings are not working before underlay outage"
+  event_start=$(now_ms)
+  rb ip -6 route del fd00:2:2::/48 via "$FRR_UNDERLAY"
+  timed_wait 15000 "underlay outage waiting state" underlay_waiting_ok
+  outage_ms=$(( $(now_ms) - event_start ))
+  assert_elapsed_le underlay-outage "$outage_ms" 15000
+  rbgp_cli vrf --json >"$ARTIFACT_DIR/status-underlay-outage.json"
+  assert_rb_sid_routes underlay-outage
+  assert_rb_imported_routes_absent underlay-outage
+  baseline_frr_vpn_present || fail "BGP VPN routes disappeared during underlay outage"
+  baseline_frr_routes_present || fail "FRR routes toward rustbgpd disappeared during underlay outage"
+  ping_baseline_fails || fail "pings still succeed while the FRR SID is unreachable"
+  restore_start=$(now_ms)
+  rb ip -6 route add fd00:2:2::/48 via "$FRR_UNDERLAY"
+  timed_wait 15000 "underlay restoration transition" baseline_state_ok encap.red
+  restore_ms=$(( $(now_ms) - restore_start ))
+  assert_elapsed_le underlay-restore "$restore_ms" 15000
+  assert_status underlay-restore 2 2 2 0 0
+  assert_rb_imported_routes underlay-restore encap.red
+  wait_for 15 "pings both ways after underlay restoration" ping_baseline
+  sleep 0.5
+  measure_end=$(now_ms)
+  stop_loss_ping underlay-red-v4
+  stop_loss_ping underlay-blue-v6
+  elapsed_ms=$(( measure_end - measure_start ))
+  assert_loss_ping underlay underlay-red-v4 1 2500 "$elapsed_ms"
+  assert_loss_ping underlay underlay-blue-v6 1 2500 "$elapsed_ms"
+  pass "underlay outage and restoration: waiting status, kernel and 100 pps loss measured"
+
+  # 7. Clean restart at 100 pps: TERM cleans SIDs and imports, then same SIDs
+  #    and routes come back with a new process.
+  start_loss_ping clean-red-v4 v4 red-host 10.20.20.1 10.10.10.1
+  start_loss_ping clean-blue-v6 v6 blue-host fd10:20::2 fd10:10::2
+  measure_start=$(now_ms)
+  sleep 1
+  ping_baseline || fail "baseline pings are not working before clean restart"
+  old_pid=$(daemon_pid)
+  [ -n "$old_pid" ] || fail "could not find rustbgpd pid"
+  event_start=$(now_ms)
   signal_daemon TERM
+  timed_wait 30000 "clean stop cleanup" clean_stopped_ok
+  stop_ms=$(( $(now_ms) - event_start ))
+  assert_elapsed_le clean-stop "$stop_ms" 30000
   assert_rb_sid_routes_absent normal-stop
-  wait_for 30 "FRR routes withdrawn on normal stop" baseline_frr_absent
-  start_daemon
-  wait_for 30 "rustbgpd VRF status ready after normal restart" status_ready_ok
-  wait_status_count 2 40 normal-restart
-  assert_status_count 2 normal-restart
+  assert_rb_imported_routes_absent normal-stop
+  ping_baseline_fails || fail "pings still succeed after clean stop"
+  restore_start=$(now_ms)
+  start_daemon "$RB_CONFIG"
+  new_pid=$(daemon_pid)
+  [ -n "$new_pid" ] && [ "$new_pid" != "$old_pid" ] \
+    || fail "clean restart did not start a new rustbgpd pid ($old_pid -> $new_pid)"
+  timed_wait 45000 "clean restart ready with same SIDs and imports" baseline_state_ok encap.red
+  restart_ms=$(( $(now_ms) - restore_start ))
+  assert_elapsed_le clean-restart "$restart_ms" 45000
+  assert_status normal-restart 2 2 2 0 0
   assert_rb_sid_routes normal-restart
-  wait_for 40 "FRR routes restored after normal restart" baseline_frr_vpn_present
-  wait_for 40 "FRR encap routes restored after normal restart" baseline_frr_routes_present
+  assert_rb_imported_routes normal-restart encap.red
+  wait_for 15 "pings both ways after clean restart" ping_baseline
+  sleep 0.5
+  measure_end=$(now_ms)
+  stop_loss_ping clean-red-v4
+  stop_loss_ping clean-blue-v6
+  elapsed_ms=$(( measure_end - measure_start ))
+  assert_loss_ping clean-restart clean-red-v4 1 2500 "$elapsed_ms"
+  assert_loss_ping clean-restart clean-blue-v6 1 2500 "$elapsed_ms"
   start_capture normal-restart
-  wait_for 10 "pings after normal restart" ping_baseline
+  wait_for 15 "pings both ways during clean restart capture" ping_baseline
   stop_capture normal-restart
   assert_baseline_capture normal-restart
-  pass "normal restart: withdraw/cleanup, then same SIDs and routes restored"
+  pass "clean restart: withdraw/cleanup, same SIDs and routes restored, 100 pps loss measured"
 
-  # 5. SIGKILL and restart: adopt own surviving SID routes.
+  # 8. SIGKILL and restart at 100 pps: forwarding rows survive the crash,
+  #    FRR marks paths stale, and restart adopts the same SIDs and imports.
+  start_loss_ping sigkill-red-v4 v4 red-host 10.20.20.1 10.10.10.1
+  start_loss_ping sigkill-blue-v6 v6 blue-host fd10:20::2 fd10:10::2
+  measure_start=$(now_ms)
+  sleep 1
+  ping_baseline || fail "baseline pings are not working before SIGKILL"
+  old_pid=$(daemon_pid)
+  [ -n "$old_pid" ] || fail "could not find rustbgpd pid"
+  event_start=$(now_ms)
   signal_daemon KILL
   assert_rb_sid_routes crash-leftover
-  wait_for 15 "FRR GR marks all four paths stale after SIGKILL" frr_baseline_stale
-  start_daemon
-  wait_for 30 "rustbgpd VRF status ready after SIGKILL restart" status_ready_ok
-  wait_status_count 2 40 sigkill-restart
-  assert_status_count 2 sigkill-restart
+  assert_rb_imported_routes crash-leftover encap.red
+  ping_baseline || fail "pings failed while rustbgpd was dead despite surviving kernel rows"
+  timed_wait 15000 "FRR GR stale paths after SIGKILL" frr_baseline_stale
+  stale_ms=$(( $(now_ms) - event_start ))
+  assert_elapsed_le sigkill-stale "$stale_ms" 15000
+  restore_start=$(now_ms)
+  start_daemon "$RB_CONFIG"
+  new_pid=$(daemon_pid)
+  [ -n "$new_pid" ] && [ "$new_pid" != "$old_pid" ] \
+    || fail "SIGKILL restart did not start a new rustbgpd pid ($old_pid -> $new_pid)"
+  timed_wait 45000 "SIGKILL restart ready with same SIDs and imports" baseline_state_ok encap.red
+  restart_ms=$(( $(now_ms) - restore_start ))
+  assert_elapsed_le sigkill-restart "$restart_ms" 45000
+  assert_status sigkill-restart 2 2 2 0 0
   assert_rb_sid_routes sigkill-restart
-  wait_for 40 "FRR routes restored after SIGKILL restart" baseline_frr_vpn_present
-  wait_for 40 "FRR encap routes restored after SIGKILL restart" baseline_frr_routes_present
+  assert_rb_imported_routes sigkill-restart encap.red
   frr vtysh -c "show bgp ipv4 vpn json" >"$ARTIFACT_DIR/recovered-ipv4.json"
   frr vtysh -c "show bgp ipv6 vpn json" >"$ARTIFACT_DIR/recovered-ipv6.json"
+  wait_for 15 "pings both ways after SIGKILL restart" ping_baseline
+  sleep 0.5
+  measure_end=$(now_ms)
+  stop_loss_ping sigkill-red-v4
+  stop_loss_ping sigkill-blue-v6
+  elapsed_ms=$(( measure_end - measure_start ))
+  assert_loss_ping sigkill sigkill-red-v4 0 1000 "$elapsed_ms"
+  assert_loss_ping sigkill sigkill-blue-v6 0 1000 "$elapsed_ms"
   start_capture sigkill-restart
-  wait_for 10 "pings after SIGKILL restart" ping_baseline
+  wait_for 15 "pings both ways during SIGKILL restart capture" ping_baseline
   stop_capture sigkill-restart
   assert_baseline_capture sigkill-restart
-  pass "SIGKILL restart: surviving SID routes adopted with the same SIDs"
+  pass "SIGKILL restart: surviving SIDs and imports adopted, 100 pps loss measured"
+
+  # Review point 3: more-specific local /24 covers the base of an imported /8.
+  shadowed_import_replace encap.red
+
+  # 9. Full SRv6 encapsulation: restart with the full config and verify kernel
+  #    rows use mode encap (not encap.red), status and both ping directions hold.
+  signal_daemon TERM
+  timed_wait 30000 "clean stop before full encapsulation" clean_stopped_ok
+  start_daemon "$RB_CONFIG_FULL"
+  wait_for 30 "rustbgpd VRF status ready with full encapsulation" status_ready_ok
+  timed_wait 45000 "full encapsulation two-way import state" baseline_state_ok encap
+  assert_status full 2 2 2 0 0
+  assert_rb_sid_routes full
+  assert_rb_imported_routes full encap
+  if rb_imported_routes_present encap.red; then
+    fail "full encapsulation still has encap.red imported routes"
+  fi
+  wait_for 15 "pings both ways with full encapsulation" ping_baseline
+  start_capture full-baseline
+  wait_for 15 "pings both ways during full encapsulation capture" ping_baseline
+  stop_capture full-baseline
+  assert_baseline_capture full-baseline
+  pass "full encapsulation: full-mode imported rows, status and pings both ways pass"
 
   printf 'ALL PASS (%d checks); artifacts: %s\n' "$PASS" "$ARTIFACT_DIR"
-  printf 'NOTE: return path used hand-made iproute2 encap.red routes on rustbgpd (slice 2 not built).\n'
+  printf '%s\n' '--- loss summary ---'
+  cat "$LOSS_SUMMARY"
+  printf '%s\n' '--- transition timings ---'
+  cat "$TIMINGS_SUMMARY"
 }
 
 main "$@"

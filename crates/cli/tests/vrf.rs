@@ -1,5 +1,6 @@
 //! End-to-end contract for `rbgp vrf` and `VrfService.ListVrfs`.
 use rustbgpd_api::proto;
+use std::collections::BTreeMap;
 use std::process::Command;
 
 #[path = "../src/test_support.rs"]
@@ -31,6 +32,12 @@ async fn vrf_list_json_and_human() {
                 ready: true,
                 reason: String::new(),
                 announced_routes: 3,
+                imported_routes: 4,
+                installed_routes: 2,
+                waiting_routes: 1,
+                rejected_routes: 1,
+                waiting_reasons: BTreeMap::from([("local_route".into(), 1)]),
+                rejected_reasons: BTreeMap::from([("missing_prefix_sid".into(), 1)]),
             },
             proto::VrfState {
                 name: "blue".into(),
@@ -40,6 +47,12 @@ async fn vrf_list_json_and_human() {
                 ready: false,
                 reason: "VRF device is down".into(),
                 announced_routes: 0,
+                imported_routes: 2,
+                installed_routes: 0,
+                waiting_routes: 1,
+                rejected_routes: 1,
+                waiting_reasons: BTreeMap::from([("sid_unreachable".into(), 1)]),
+                rejected_reasons: BTreeMap::from([("unsupported_behavior".into(), 1)]),
             },
         ],
     });
@@ -62,6 +75,12 @@ async fn vrf_list_json_and_human() {
                 "ready": true,
                 "reason": "",
                 "announced_routes": 3,
+                "imported_routes": 4,
+                "installed_routes": 2,
+                "waiting_routes": 1,
+                "rejected_routes": 1,
+                "waiting_reasons": {"local_route": 1},
+                "rejected_reasons": {"missing_prefix_sid": 1},
             },
             {
                 "name": "blue",
@@ -71,6 +90,12 @@ async fn vrf_list_json_and_human() {
                 "ready": false,
                 "reason": "VRF device is down",
                 "announced_routes": 0,
+                "imported_routes": 2,
+                "installed_routes": 0,
+                "waiting_routes": 1,
+                "rejected_routes": 1,
+                "waiting_reasons": {"sid_unreachable": 1},
+                "rejected_reasons": {"unsupported_behavior": 1},
             },
         ])
     );
@@ -87,8 +112,25 @@ async fn vrf_list_json_and_human() {
     assert!(lines[0].contains("name=red"), "{text}");
     assert!(lines[0].contains("sids=[fd00:1::1001]"), "{text}");
     assert!(lines[0].contains("ready=true"), "{text}");
+    assert!(lines[0].contains("imported-routes=4"), "{text}");
+    assert!(lines[0].contains("installed-routes=2"), "{text}");
+    assert!(lines[0].contains("waiting-routes=1"), "{text}");
+    assert!(lines[0].contains("rejected-routes=1"), "{text}");
+    assert!(lines[0].contains("waiting-reasons=local_route:1"), "{text}");
+    assert!(
+        lines[0].contains("rejected-reasons=missing_prefix_sid:1"),
+        "{text}"
+    );
     assert!(lines[1].contains("name=blue"), "{text}");
     assert!(lines[1].contains("reason=VRF device is down"), "{text}");
+    assert!(
+        lines[1].contains("waiting-reasons=sid_unreachable:1"),
+        "{text}"
+    );
+    assert!(
+        lines[1].contains("rejected-reasons=unsupported_behavior:1"),
+        "{text}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

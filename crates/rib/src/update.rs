@@ -4362,6 +4362,14 @@ pub enum RibUpdate {
         /// the selected recent window.
         reply: oneshot::Sender<Vec<RouteEvent>>,
     },
+    /// Subscribe to VPN best-path change keys. The subscriber keeps its
+    /// own view, buffers keys while paging `QueryVpnBestPage`, and resyncs
+    /// after `Lagged`. No channel or per-change send exists until the first
+    /// subscription, and the channel is dropped when no receiver remains.
+    SubscribeVpnChanges {
+        /// Response channel carrying the broadcast receiver.
+        reply: oneshot::Sender<broadcast::Receiver<rustbgpd_wire::VpnRouteKey>>,
+    },
     /// Subscribe to EVPN best-path change events. Distinct from
     /// `SubscribeRouteEvents` because EVPN routes are keyed by
     /// `EvpnRouteKey`, not `Prefix`, and the event payload carries
@@ -5270,6 +5278,25 @@ pub enum RibUpdate {
         /// Response channel.
         reply: oneshot::Sender<EvpnDataplaneRoutesResponse>,
     },
+    /// Query exact selected VPN routes for `keys`, omitting absent keys.
+    /// At most 1000 requested keys are inspected, in request order.
+    QueryVpnBest {
+        /// Selected-route identities to look up.
+        keys: Vec<rustbgpd_wire::VpnRouteKey>,
+        /// Response channel.
+        reply: oneshot::Sender<Vec<VpnRibRoute>>,
+    },
+    /// One bounded page of selected VPN routes in Loc-RIB slab-slot order.
+    /// Scans strictly after `after` (`None` starts at slot 0), reading at
+    /// most 1000 routes and 4096 slots. The reply carries the next cursor,
+    /// or `None` at the arena end. A concurrent `SubscribeVpnChanges`
+    /// receiver covers slots reused behind the cursor.
+    QueryVpnBestPage {
+        /// Slot cursor returned by the preceding page; `None` starts a walk.
+        after: Option<usize>,
+        /// Response channel.
+        reply: oneshot::Sender<(Vec<VpnRibRoute>, Option<usize>)>,
+    },
     /// Query one bounded, live-walk Vpn table page.
     QueryVpnRoutesPage {
         /// Accepted input, selected best, or local export table.
@@ -5784,6 +5811,7 @@ impl RibUpdate {
             | Self::SubscribeFibCandidateChanges { .. }
             | Self::QueryRouteEventHistory { .. }
             | Self::SubscribeEvpnRouteEvents { .. }
+            | Self::SubscribeVpnChanges { .. }
             | Self::QueryEvpnRouteEventHistory { .. }
             | Self::QueryLocRibCount { .. }
             | Self::QueryBmpPeerStats { .. }
@@ -5811,6 +5839,8 @@ impl RibUpdate {
             | Self::QueryEvpnRoutesPage { .. }
             | Self::QueryEvpnDataplaneRoutes { .. }
             | Self::QueryVpnRoutesPage { .. }
+            | Self::QueryVpnBest { .. }
+            | Self::QueryVpnBestPage { .. }
             | Self::QueryLabeledRoutesPage { .. }
             | Self::QueryBgpLsRoutesPage { .. }
             | Self::QueryRtcRoutesPage { .. }
