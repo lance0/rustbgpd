@@ -1182,7 +1182,12 @@ impl RibManager {
             if safi == Safi::Unicast {
                 let (start, after_key) = match state.after {
                     Some(BmpPostDumpKey::Unicast(prefix, path_id)) => {
-                        (Some(prefix), Some((prefix, path_id)))
+                        // Without Add-Path the whole prefix was emitted, even if
+                        // several retained paths still share it after a restart.
+                        (
+                            Some(prefix),
+                            Some((prefix, if add_path { path_id } else { u32::MAX })),
+                        )
                     }
                     _ => (None, None),
                 };
@@ -1200,24 +1205,12 @@ impl RibManager {
                 };
                 let mut last_key = None;
                 let mut full = false;
-                'walk: for (prefix, _, paths) in rib.iter_prefix_groups_from(start) {
+                'walk: for (prefix, paths) in rib.iter_prefix_paths_from(start, after_key) {
                     if prefix_family(&prefix) != (afi, safi) {
                         break;
                     }
-                    let mut group: Vec<(u32, &crate::route::Route)> =
-                        paths.map(|route| (route.path_id, route)).collect();
-                    group.sort_unstable_by_key(|(path_id, _)| *path_id);
-                    if !add_path {
-                        // The paths share one row at the collector.
-                        group.truncate(1);
-                    }
-                    for (path_id, route) in group {
-                        if let Some((after_prefix, after_id)) = after_key
-                            && prefix == after_prefix
-                            && path_id <= after_id
-                        {
-                            continue;
-                        }
+                    for route in paths.take(if add_path { usize::MAX } else { 1 }) {
+                        let path_id = route.path_id;
                         let (pdu, timestamp) =
                             match crate::bmp_sync::synthesize_post_unicast_announce(
                                 route,

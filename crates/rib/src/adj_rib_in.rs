@@ -1615,21 +1615,24 @@ impl AdjRibIn {
             })
     }
 
-    /// Unicast routes grouped by prefix, in [`Prefix`] order, beginning at
-    /// `start` (inclusive). Used by the post-policy BMP dump cursor so a
-    /// chunk starts at the cursor instead of rescanning the whole table.
-    pub(crate) fn iter_prefix_groups_from(
+    /// Seek once per prefix, resuming inside the first group if a BMP chunk
+    /// split its ordered paths. A deleted cursor prefix needs no special case.
+    pub(crate) fn iter_prefix_paths_from(
         &self,
         start: Option<Prefix>,
-    ) -> impl Iterator<Item = (Prefix, usize, impl Iterator<Item = &Route>)> {
+        after: Option<(Prefix, u32)>,
+    ) -> impl Iterator<Item = (Prefix, impl Iterator<Item = &Route>)> {
         let routes = &self.routes;
         self.prefix_index
             .iter_from(start)
             .map(move |(prefix, ids)| {
                 #[cfg(test)]
                 prefix_group_visits::record();
-                let paths = ids.iter().filter_map(move |(_, handle)| routes.get(handle));
-                (prefix, ids.len(), paths)
+                let resume = after.filter(|(key, _)| *key == prefix).map(|(_, id)| id);
+                let paths = ids
+                    .iter_after(resume)
+                    .filter_map(move |(_, handle)| routes.get(handle));
+                (prefix, paths)
             })
     }
 
@@ -1979,12 +1982,14 @@ impl AdjRibIn {
     /// The path that stands for `prefix` where paths have no ID: 0, which a
     /// neighbor without Add-Path uses, or else the lowest.
     pub(crate) fn first_path_id(&self, prefix: &Prefix) -> Option<u32> {
-        self.iter_prefix(prefix).map(|route| route.path_id).min()
+        self.iter_prefix(prefix).next().map(|route| route.path_id)
     }
 
     /// [`Self::first_path_id`] for a VPN route.
     pub(crate) fn first_vpn_path_id(&self, key: &rustbgpd_wire::VpnRouteKey) -> Option<u32> {
-        self.iter_vpn_for_nlri(key).map(|route| route.path_id).min()
+        self.iter_vpn_for_nlri(key)
+            .next()
+            .map(|route| route.path_id)
     }
 
     /// Resume selection at the path after `after`, seeking within this exact prefix.
