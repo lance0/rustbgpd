@@ -2442,9 +2442,11 @@ If you change or remove a profile in use, SIGHUP keeps its running definition
 and reports `[[bfd_profiles]]` as pending restart. Other valid edits still
 apply, including new and unused profiles. Transactions refuse the change.
 To avoid a restart, move the users to another profile. If the same reload
-also edits or removes the old profile, reload again to apply that edit:
-`rbgp config diff` and the log say so, and `rbgp config last-reload` lists
-`[[bfd_profiles]] (reload again, no restart)`.
+also edits or removes the old profile, `rbgp config diff` can advise a
+second reload. Check that the first reload actually moved the last user:
+the log and `rbgp config last-reload` then report
+`[[bfd_profiles]] (reload again, no restart)`. If the reload was refused
+or rolled back, the old profile is still in use.
 Disabled and interface-only neighbors, peer groups and dynamic ranges count
 as users. A session left over from a removed range does not: it keeps its
 own timers until it ends. `rbgp config diff` names the affected profiles

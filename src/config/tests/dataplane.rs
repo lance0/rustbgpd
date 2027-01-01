@@ -2052,6 +2052,23 @@ fn bfd_catalog_last_user_leaving_asks_for_another_reload() {
 }
 
 #[test]
+fn refused_detach_does_not_promise_a_second_reload() {
+    let live = bfd_reload_config();
+    let mut next = live.clone();
+    next.bfd_profiles[0].multiplier += 1;
+    next.peer_groups.get_mut("rrc").unwrap().bfd = None;
+    next.global.honor_graceful_shutdown = !next.global.honor_graceful_shutdown;
+    let diff = diff_config(&live, &next);
+    assert!(diff.sighup_route.describe().contains("rejected"));
+    assert!(
+        super::config_diff_json_value(&diff)
+            .get("reload_again")
+            .is_none()
+    );
+    assert!(!super::format_config_diff(&diff).contains("Reload again"));
+}
+
+#[test]
 fn bfd_catalog_refused_mixed_reload_names_the_profile() {
     let live = bfd_reload_config();
     let mut next = live.clone();

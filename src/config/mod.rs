@@ -4346,6 +4346,11 @@ impl ConfigDiff {
                 && matches!(self.sighup_route, SighupReloadRoute::Rejected { .. }))
     }
 
+    fn bfd_needs_another_reload(&self) -> bool {
+        // A transaction cannot detach a user and edit its profile together.
+        !self.applied_by_transaction && !self.bfd_reload_again.is_empty() && !self.reload_refused()
+    }
+
     /// Changes that SIGHUP will actually reconcile: neighbor
     /// add/remove/modify, plus policy / peer-group / neighbor-set /
     /// global-chain edits that flow down through inheritance.
@@ -6218,17 +6223,18 @@ pub(crate) fn bfd_profile_plan_note(diff: &ConfigDiff, unsupported: &[String]) -
         note.push('\n');
     }
     if (unsupported.iter()).any(|section| section == TRANSACTION_BFD_PROFILES_SECTION) {
-        if !diff.bfd_reload_again.is_empty() {
+        if diff.bfd_reload_again.is_empty() {
+            note.push_str(
+                "Apply [[bfd_profiles]] alone in a transaction, or use SIGHUP for profile and \
+                 member edits.\n",
+            );
+        } else {
             let _ = writeln!(
                 note,
-                "BFD profiles in use: {}.",
+                "BFD profiles in use: {}. Move their users via SIGHUP first, then apply the profile edits.",
                 bfd_profile_list(&diff.bfd_reload_again)
             );
         }
-        note.push_str(
-            "Apply [[bfd_profiles]] alone in a transaction, or use SIGHUP for profile and \
-             member edits.\n",
-        );
     }
     note
 }
@@ -6652,7 +6658,7 @@ fn add_restart_details(document: &mut serde_json::Value, diff: &ConfigDiff) {
     if !diff.bfd_pending.is_empty() {
         document["restart_required"]["bfd_profiles"] = serde_json::json!(&diff.bfd_pending);
     }
-    if !diff.bfd_reload_again.is_empty() {
+    if diff.bfd_needs_another_reload() {
         document["reload_again"]["bfd_profiles"] = serde_json::json!(&diff.bfd_reload_again);
     }
     if diff.neighbor_tcp_ao_pinned {
@@ -7075,7 +7081,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         out.push('\n');
     }
 
-    if !diff.bfd_reload_again.is_empty() && !diff.reload_refused() {
+    if diff.bfd_needs_another_reload() {
         let _ = writeln!(
             out,
             "{}\n",

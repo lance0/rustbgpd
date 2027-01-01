@@ -17869,6 +17869,28 @@ mod bfd_catalog {
     }
 
     #[tokio::test]
+    async fn refused_detach_plan_does_not_promise_a_second_reload() {
+        let c = controller(&format!("{MEMBER}{FAST}"), false);
+        let plan = plan_candidate(&c.deps.peer_mgr_tx, base_toml(EDIT), String::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(plan.status, RuntimeConfigTransactionStatus::Rejected);
+        assert!(
+            !plan.diff.human_text.contains("Reload again"),
+            "{}",
+            plan.diff.human_text
+        );
+        let json: serde_json::Value = serde_json::from_str(&plan.diff.diff_json).unwrap();
+        assert!(json.get("reload_again").is_none(), "{json}");
+        assert!(
+            plan.human_text.contains("10.0.0.2") && plan.human_text.contains("SIGHUP first"),
+            "{}",
+            plan.human_text
+        );
+        assert!(!plan.human_text.contains("Apply [[bfd_profiles]] alone"));
+    }
+
+    #[tokio::test]
     async fn refuse_used_or_mixed() {
         let attached = format!("{MEMBER}{FAST}");
         for (initial, next, reason) in [

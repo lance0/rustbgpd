@@ -445,6 +445,9 @@ pub(crate) struct SighupReloadTrace {
     pub(crate) reject_retention_snapshot_pending: bool,
     /// Schema paths observed on this attempt, without values or row indices.
     pub(crate) pending_restart_required_fields: BTreeSet<String>,
+    /// Held BFD profiles whose last configured user this reload detaches.
+    /// Their next-reload advice is recorded only once the runtime settles.
+    pub(crate) bfd_reload_again: config::BfdProfileUsers,
     pub(crate) planned: BTreeSet<SighupEffect>,
     pub(crate) applied: BTreeSet<SighupEffect>,
 }
@@ -941,6 +944,33 @@ fn acknowledged_reload(
         completion,
         deletions,
     })
+}
+
+/// A partial reload may have kept a user the candidate would have removed.
+fn settle_bfd_reload_again(trace: &SighupReloadTraceHandle, authority: &SighupAuthority) {
+    let candidates = std::mem::take(
+        &mut trace
+            .lock()
+            .expect("SIGHUP trace poisoned")
+            .bfd_reload_again,
+    );
+    if candidates.is_empty() {
+        return;
+    }
+    let detached = match authority.completion {
+        SighupCompletion::Complete => candidates,
+        SighupCompletion::KnownPartial { .. } => {
+            config::split_held_bfd_profiles(candidates, &authority.runtime).1
+        }
+    };
+    if !detached.is_empty() {
+        trace
+            .lock()
+            .expect("SIGHUP trace poisoned")
+            .pending_restart_required_fields
+            .insert(config::BFD_PROFILES_RELOAD_AGAIN.to_owned());
+        warn!("{}", config::bfd_reload_again_message(&detached));
+    }
 }
 
 struct TcpAoRotationPlan {
@@ -2359,6 +2389,9 @@ pub(crate) async fn finalize_sighup_authority(
             reason,
         );
     }
+    if let Some(trace) = trace {
+        settle_bfd_reload_again(trace, &authority);
+    }
     OwnedRuntimeConfigOutcome::AcknowledgedAuthority(authority)
 }
 
@@ -2879,9 +2912,13 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             config::bfd_profile_message(&held)
         );
     }
-    if !reload_again.is_empty() {
-        progress.pending_restart(config::BFD_PROFILES_RELOAD_AGAIN);
-        warn!("{}", config::bfd_reload_again_message(&reload_again));
+    if !reload_again.is_empty()
+        && let Some(trace) = &progress.trace
+    {
+        trace
+            .lock()
+            .expect("SIGHUP trace poisoned")
+            .bfd_reload_again = reload_again;
     }
 
     // Validate the *combined* runtime projection. Both a held IP-VRF and a
@@ -10197,6 +10234,15 @@ hold_time = 90
         new_toml: &str,
         reply: GenerationReply,
     ) -> (SighupReloadOutcome, Vec<String>, Vec<GenerationCall>) {
+        drive_generation_with_trace(initial_toml, new_toml, reply, None).await
+    }
+
+    async fn drive_generation_with_trace(
+        initial_toml: &str,
+        new_toml: &str,
+        reply: GenerationReply,
+        trace: Option<SighupReloadTraceHandle>,
+    ) -> (SighupReloadOutcome, Vec<String>, Vec<GenerationCall>) {
         let path = unique_temp_path("reload-generation");
         write_tier_test_config(&path, initial_toml);
         let current = Config::load_with_diagnostics(path.to_str().unwrap()).unwrap();
@@ -10254,14 +10300,16 @@ hold_time = 90
             }
         });
         let (internal_tx, generation) = spawn_generation_mock(vec![reply], Some(tags.clone()));
-        let outcome = reload_config_generation(
+        let outcome = reload_config_recorded_with_internal(
             path.to_str().unwrap(),
             &current,
             live_grpc_tcp.as_ref(),
             live_grpc_uds.as_ref(),
             &peer_mgr_tx,
-            &internal_tx,
+            Some(&internal_tx),
             None,
+            None,
+            trace,
             None,
         )
         .await;
@@ -16623,18 +16671,86 @@ remote_asn = 65002
         );
         let desired = format!("{}\n[peer_groups.edge]\n", baseline_toml());
         let mut baseline = initial;
-        for (kept, waiting) in [(1, vec![config::BFD_PROFILES_RELOAD_AGAIN]), (0, vec![])] {
+        for (kept, advised) in [(1, true), (0, false)] {
             let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
             let (mut outcomes, _) =
                 drive_reloads_traced(&baseline, &desired, 1, Some(trace.clone())).await;
             let receipt = outcomes.pop().unwrap().expect("reload applies");
             assert!(receipt.peer_groups["edge"].bfd.is_none());
             assert_eq!(receipt.bfd_profiles.len(), kept);
-            assert_eq!(
-                Vec::from_iter(&trace.lock().unwrap().pending_restart_required_fields),
-                waiting
+            let log = CapturedLog::default();
+            let _guard = log.capture();
+            assert!(
+                trace
+                    .lock()
+                    .unwrap()
+                    .pending_restart_required_fields
+                    .is_empty()
             );
+            settle_bfd_reload_again(&trace, &receipt);
             baseline = toml::to_string_pretty(&receipt.runtime).unwrap();
+            let record = crate::last_sighup_record(
+                std::time::SystemTime::now(),
+                &Ok(Ok(receipt)),
+                &trace.lock().unwrap(),
+            );
+            assert_eq!(
+                record
+                    .pending_restart_required_fields
+                    .iter()
+                    .any(|field| field == config::BFD_PROFILES_RELOAD_AGAIN),
+                advised
+            );
+            assert_eq!(
+                log.text().contains("Reload again to apply their edits"),
+                advised
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bfd_catalog_detach_refused_or_undone_does_not_advise_again() {
+        let initial = format!(
+            "{}\n[[bfd_profiles]]\nname = \"fast\"\n[peer_groups.edge]\nbfd = {{ profile = \"fast\" }}\n",
+            baseline_toml()
+        );
+        let desired = format!("{}\n[peer_groups.edge]\n", baseline_toml());
+        for (label, reply) in [
+            (
+                "rejected",
+                GenerationReply::RejectedNoEffect("bfd detach refused"),
+            ),
+            (
+                "undone",
+                GenerationReply::FullyCompensated("bfd detach undone"),
+            ),
+        ] {
+            let log = CapturedLog::default();
+            let _guard = log.capture();
+            let trace: SighupReloadTraceHandle = Arc::default();
+            let (outcome, _, calls) =
+                drive_generation_with_trace(&initial, &desired, reply, Some(trace.clone())).await;
+            assert_eq!(calls.len(), 1);
+            let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
+                panic!("{label}: the reload must have no effect");
+            };
+            let record = crate::last_sighup_record(
+                std::time::SystemTime::now(),
+                &Ok(Err(error)),
+                &trace.lock().unwrap(),
+            );
+            assert!(
+                !record
+                    .pending_restart_required_fields
+                    .iter()
+                    .any(|field| field == config::BFD_PROFILES_RELOAD_AGAIN),
+                "{label}: {record:?}"
+            );
+            let text = log.text();
+            assert!(
+                !text.contains("Reload again to apply their edits"),
+                "{label}: {text}"
+            );
         }
     }
 
