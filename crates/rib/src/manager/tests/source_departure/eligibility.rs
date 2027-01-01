@@ -701,7 +701,6 @@ fn departure_fib_candidate_wake_tracks_held_keys() {
     let (_tx, rx) = mpsc::channel(8);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let mut fib = manager.fib_candidate_changes_tx.subscribe();
-    fib.borrow_and_update();
     manager.start_source_departure(
         peer_v4(SOURCE),
         HashSet::from([Prefix::V4(prefix(1))]),
@@ -709,9 +708,10 @@ fn departure_fib_candidate_wake_tracks_held_keys() {
         &HashSet::new(),
     );
     assert!(manager.source_departure.is_some());
-    assert!(
-        fib.has_changed().unwrap(),
-        "an unheld departure key must wake FIB candidates"
+    assert_eq!(
+        fib_candidate_changes(&mut fib),
+        [Some(Prefix::V4(prefix(1)))],
+        "an unheld departure key must wake FIB candidates with its key"
     );
 
     let mut manager = armed_selection_deferral();
@@ -729,7 +729,6 @@ fn departure_fib_candidate_wake_tracks_held_keys() {
         },
     );
     let mut fib = manager.fib_candidate_changes_tx.subscribe();
-    fib.borrow_and_update();
     manager.start_source_departure(
         peer_v4(SOURCE),
         HashSet::from([Prefix::V4(prefix(2))]),
@@ -738,7 +737,7 @@ fn departure_fib_candidate_wake_tracks_held_keys() {
     );
     assert!(manager.source_departure.is_some());
     assert!(
-        !fib.has_changed().unwrap(),
+        fib_candidate_changes(&mut fib).is_empty(),
         "an all-held departure must not wake FIB candidates"
     );
 }

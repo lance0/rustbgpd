@@ -1115,8 +1115,52 @@ impl RibManager {
     }
 
     pub(super) fn wake_fib_candidates(&self) {
-        self.fib_candidate_changes_tx
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        if self.fib_candidate_changes_tx.receiver_count() == 0 {
+            return;
+        }
+        let _ = self.fib_candidate_changes_tx.send(None);
+    }
+
+    /// Publish dirty FIB candidate prefixes. A batch with more keys than the
+    /// broadcast channel holds sends one `None` full-recovery signal instead of
+    /// scanning or flooding the channel.
+    pub(super) fn notify_fib_candidate_prefixes<'a>(
+        &self,
+        minimum_count: usize,
+        prefixes: impl IntoIterator<Item = &'a Prefix>,
+    ) {
+        if minimum_count == 0 || self.fib_candidate_changes_tx.receiver_count() == 0 {
+            return;
+        }
+        if minimum_count > super::FIB_CANDIDATE_CHANNEL_CAPACITY {
+            let _ = self.fib_candidate_changes_tx.send(None);
+            return;
+        }
+        for (index, prefix) in prefixes.into_iter().enumerate() {
+            if index == super::FIB_CANDIDATE_CHANNEL_CAPACITY
+                || self.selection_deferred(prefix_family(prefix))
+            {
+                self.wake_fib_candidates();
+                return;
+            }
+            if self.fib_candidate_changes_tx.send(Some(*prefix)).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Publish the union of best-changed and all-affected prefixes without
+    /// scanning large batches. The best subset is sent once when it is also
+    /// in `all_affected`.
+    pub(super) fn notify_fib_candidate_sets(
+        &self,
+        best_changed: &HashSet<Prefix>,
+        all_affected: &HashSet<Prefix>,
+    ) {
+        self.notify_fib_candidate_prefixes(
+            best_changed.len().max(all_affected.len()),
+            best_changed.union(all_affected),
+        );
     }
 
     #[cfg_attr(

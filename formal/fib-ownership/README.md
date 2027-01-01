@@ -2,7 +2,7 @@
 
 Run `just check-fib-ownership` from the repository root to check two models of the routes that the daemon writes to the Linux kernel: [`FibTables`](FibTables.tla) for `[[fib_tables]]` and [`Discards`](Discards.tla) for BLACKHOLE discard routes. This is a local check, not a CI gate.
 
-Use a JDK (tested with OpenJDK 21), Bash and GNU coreutils; curl is needed for the first run only. [`formal/tlc.sh`](../tlc.sh) downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Two TLC runs share the machine at a time, each with four workers and a 1 GiB heap. The whole recipe takes a little more than a minute.
+Use a JDK (tested with OpenJDK 21), Bash and GNU coreutils; curl is needed for the first run only. [`formal/tlc.sh`](../tlc.sh) downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Two TLC runs share the machine at a time, each with four workers and a 1 GiB heap. The whole recipe takes a few minutes.
 
 ## What it covers
 
@@ -19,6 +19,9 @@ The daemon marks its routes with `proto bgp`, but FRR and BIRD do the same, so t
 - another program that adds, replaces or deletes a row at any time
 - kernel reads that fail, and reads that end normally but leave out a live row
 - a clean stop at any point, a crash and the next start
+- the guarded per-key delta path: a complete ownership dump becomes the baseline, bounded dirty batches touch one key at a time, a complete read and uninterrupted notification history prove the row is ours or absent before any write, a receipt ahead holds the previous value and the attempted target, and the per-key cursor advances only for the touched key
+- kernel notification continuity proofs that fail closed on a gap, overrun, alias or drift; a foreign insert seen on the subscription also invalidates delta to a full pass
+- unknown replies and refused installs stop delta; full recovery follows, and a fail-closed invalidation or a broken proof hands all keys to the full pass
 
 `Discards` has one host prefix in the main table: the route that asks for the discard, the list on disk, adoption at the start with the time limit for unclaimed rows, and the same faults. The table worker refuses the main table, so the two workers never write to the same key and are checked apart.
 
@@ -47,13 +50,17 @@ Only our documentation specifies kernel ownership, receipts, cleanup, convergenc
 
 | Run | Events | Distinct states |
 |---|---|---|
-| `tables` | 4, of every kind but the next two | 1,867,032 |
-| `tables-incomplete-dumps` | 3, with reads that leave out a row, and installs put off by route changes | 123,560 |
-| `tables-stop-after-skip` | 5: route, other program, stop, incomplete read, crash | 927,223 |
-| `tables-lost-after-skip` | 5: route, other program, lost reply, incomplete read, crash | 540,387 |
-| `tables-settle` | 3, of every kind but those two, for `Settles` | 123,338 |
+| `tables` | 4, of every kind but the next two | 1,927,621 |
+| `tables-incomplete-dumps` | 3, with reads that leave out a row, and installs put off by route changes | 127,554 |
+| `tables-stop-after-skip` | 5: route, other program, stop, incomplete read, crash | 998,440 |
+| `tables-lost-after-skip` | 5: route, other program, lost reply, incomplete read, crash | 597,138 |
+| `tables-settle` | 3, of every kind but those two, for `Settles` | 126,303 |
 | `discards` | 8, of every kind | 59,332 |
 | `discards-settle` | the same, for `Settles` | 59,332 |
+| `tables-delta` | 3: route, other program, kernel stream fault | 47,872 |
+| `tables-delta-replies` | 3: route, refused request, lost reply, stream fault | 3,307 |
+| `tables-delta-stop` | 3: route, stop, crash, stream fault | 5,693 |
+| `tables-stream-refusal` | 4: offline edit, route, refusal, stop, stream fault | 451,436 |
 
 An event is something the daemon does not decide. The work that follows is not bounded. The recipe fails if any action is never taken.
 
@@ -88,8 +95,9 @@ Each run removes one rule through `Dropped` and must fail with the named propert
 | A discard from an earlier run that no route has claimed is reported as installed only if the last read showed it | `HonestStatus` |
 | A missing discard that is still wanted is not given up at all | `RowsRecorded` |
 | A discard request without a reply counts as unknown | `RowsRecorded` |
+| The delta path ignores a broken kernel notification continuity proof, so a key whose notification was dropped stays stale | `Converged` |
 
-The model found the first three, and the eleventh and twelfth. The regression tests are in `src/fib_runtime.rs` (`shutdown_dump_that_leaves_out_a_route_does_not_strand_it`, `shutdown_drain_keeps_the_record_of_a_missing_kernel_route` and `missing_route_with_a_deferred_repair_is_not_reported_installed`) and in `src/blackhole.rs` (`withdrawn_discard_is_deleted_once_a_dump_shows_it` and `refused_install_keeps_the_receipt_of_a_missing_discard`). `netns_blackhole_discard_survives_unrelated_route_churn` shows such reads on a real kernel.
+The last made-up fault, `delta-skipped-continuity`, removes the notification continuity guard and checks that the delta path fails closed to `Converged`. The model found the first three, and the eleventh and twelfth. The regression tests are in `src/fib_runtime.rs` (`shutdown_dump_that_leaves_out_a_route_does_not_strand_it`, `shutdown_drain_keeps_the_record_of_a_missing_kernel_route` and `missing_route_with_a_deferred_repair_is_not_reported_installed`) and in `src/blackhole.rs` (`withdrawn_discard_is_deleted_once_a_dump_shows_it` and `refused_install_keeps_the_receipt_of_a_missing_discard`). `netns_blackhole_discard_survives_unrelated_route_churn` shows such reads on a real kernel.
 
 ## Action map
 
@@ -110,6 +118,8 @@ TLC checks the models, not the Rust code. [functions.txt](functions.txt) tracks 
 | `Change`, `Reload`, `EndChange` | the `OwnedReplaceTables` command in `run_loop`, `merge_pending_transition_tables` |
 | `Publish` | `owned_fib_mutation_body` in `src/fib_table_control.rs`. The model undoes definite nonpublication. Rust fences ambiguous durability or a lost commit acknowledgement; neither case is modeled. |
 | `Drain`, `Stopped` | `drain_owned_with_events`, `drain_shown` |
+| `Continuity` | kernel route notification continuity proof for the per-key delta path: the environment can drop a pending key on a gap, overrun, alias or drift |
+| `DeltaPlan`, `DeltaInvalidate`, `DeltaEnd` | the guarded per-key delta path: complete dump baseline, uninterrupted notifications through the last check before send, receipt ahead with previous and attempted target, one-key dirty cursor, and fallback to full recovery on invalidation, refusal or an unknown reply |
 
 Both `Match` and `contains_owned` exclude nexthop objects. With our inline row first and a BGP object showing the same target second, `Diff` allows deletion or replacement; Rust blocks both. Conversely, `Conflict` blocks deletion for any earlier object, even one with a different IPv4 gateway that Rust can skip. `CleanStop` and `Converged` use that same `Conflict` to excuse leftovers. Both checks and `RowsRecorded` skip an entire table once it enters `lost`, not just the affected row.
 
@@ -125,6 +135,10 @@ Both `Match` and `contains_owned` exclude nexthop objects. With our inline row f
 | `Reached`, `Other` | `LinuxBlackholeFib::discard_request` names loopback on IPv6 deletes. The model selects a marker if present and cannot put a foreign unicast row on another device ahead of our discard at the same metric. |
 | `Save` | `OwnershipState::flush` |
 | `Drain` | One observation stands for up to three dumps in `drain_owned_until` and `drain_shown`. |
+
+The stream-refusal run enables a second table with an offline edit. It must reach a refused request with another operation still pending in both a full pass and a shutdown drain. Only an active delta stops at a refusal. An unknown reply stops every batch. A failed full pass cannot arm delta, and a delta updates only the touched key’s status.
+
+For `FibTables` delta runs, the whole recipe includes `tables-delta`, `tables-delta-replies`, `tables-delta-stop` and `tables-stream-refusal`, plus the seeded defect `delta-skipped-continuity`. Run all checks with `bash formal/fib-ownership/check.sh` from the repository root (or `just check-fib-ownership`); each new run uses the normal `FibTables.cfg` edited by `check.sh`.
 
 ## What the models leave out
 
@@ -146,3 +160,4 @@ The models also leave out:
 - How the kernel orders IPv6 rows and merges them into multipath routes. The rows are kept in the way of IPv4.
 - Real time: the five seconds of a stop, the pauses between reads and the 500 seconds before unclaimed discards are removed.
 - EVPN routes, neighbors and nexthop objects, which have their own workers.
+- The delta path has two keys, one per table, a batch of one key, and a notification stream that drops one pending key on a fault. It assumes a complete ownership dump enables delta and that the exact lookup is an atomic read of that key; the read-to-write window above remains, and a foreign row, alias, drift or missing owned row seen by the lookup invalidates delta instead of writing. Unknown or refused replies stop delta and force a full pass.

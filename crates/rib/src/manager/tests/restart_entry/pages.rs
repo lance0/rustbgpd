@@ -1411,9 +1411,12 @@ fn a_paged_status_only_restart_wakes_fib_candidates() {
     let mut manager = new_manager();
     announce(&mut manager, SOURCE, rows(SOURCE, 2, 100));
     manager.retention_page_rows = 1;
-    let wake = manager.fib_candidate_changes_tx.subscribe();
+    let mut wake = manager.fib_candidate_changes_tx.subscribe();
     manager.handle_update(restart(SOURCE, 1, 120, 360));
     drain_source_departure(&mut manager);
-    assert!(wake.has_changed().unwrap());
+    assert!(
+        fib_candidate_changes(&mut wake).contains(&None),
+        "a status-only restart asks for full recovery"
+    );
     assert!((0..2).all(|row| best(&manager, row).is_stale));
 }

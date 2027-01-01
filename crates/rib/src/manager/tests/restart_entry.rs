@@ -163,11 +163,15 @@ fn best(manager: &RibManager, row: u32) -> &Route {
 fn a_status_only_restart_wakes_fib_readers_without_a_selection_pass() {
     let mut manager = new_manager();
     announce(&mut manager, SOURCE, rows(SOURCE, 1, 100));
-    let wake = manager.fib_candidate_changes_tx.subscribe();
+    let mut wake = manager.fib_candidate_changes_tx.subscribe();
     let work = entry_work(|| manager.handle_update(restart(SOURCE, 1, 120, 360)));
     assert!(best(&manager, 0).is_stale);
     assert_eq!(work, [0, 0]);
-    assert!(wake.has_changed().unwrap());
+    assert_eq!(
+        fib_candidate_changes(&mut wake),
+        [None],
+        "a status-only restart asks for full recovery"
+    );
 }
 
 /// Neither the table nor the client count buys any selection or staging.
@@ -188,7 +192,7 @@ fn unchanged_rows_cost_no_selection_and_no_staging() {
                 for rx in &mut out {
                     while rx.try_recv().is_ok() {}
                 }
-                let wake = manager.fib_candidate_changes_tx.subscribe();
+                let mut wake = manager.fib_candidate_changes_tx.subscribe();
 
                 let work = entry_work(|| {
                     manager.handle_update(restart(SOURCE, 1, 120, 360));
@@ -197,7 +201,7 @@ fn unchanged_rows_cost_no_selection_and_no_staging() {
                 measured.push((other_wins, count, clients, work));
 
                 assert!(
-                    wake.has_changed().unwrap(),
+                    !fib_candidate_changes(&mut wake).is_empty(),
                     "the FIB re-reads its candidates"
                 );
                 assert!(out.iter_mut().all(|rx| rx.try_recv().is_err()));
@@ -821,4 +825,102 @@ fn a_client_that_joined_during_a_restart_lists_fresh_routes_afterwards() {
         });
         assert_eq!(listed(&mut manager), [false], "{receives:?}");
     }
+}
+
+/// A received route names the prefix it changed, not a bare wake.
+#[test]
+fn a_received_route_names_its_prefix_to_fib_candidates() {
+    let mut manager = new_manager();
+    register_test_peer(&mut manager, peer_v4(SOURCE), 1);
+    let mut wake = manager.fib_candidate_changes_tx.subscribe();
+    manager.handle_update(received(SOURCE, 1, rows(SOURCE, 1, 100)));
+    drain_route_chunks(&mut manager);
+    let changes = fib_candidate_changes(&mut wake);
+    assert!(
+        !changes.is_empty(),
+        "the announced prefix must wake FIB candidates"
+    );
+    assert!(
+        changes
+            .iter()
+            .all(|change| *change == Some(Prefix::V4(prefix(0)))),
+        "only the changed prefix is named: {changes:?}"
+    );
+}
+
+/// A lower-ranked candidate that leaves the Loc-RIB best in place still
+/// names its affected prefix.
+#[test]
+fn a_non_best_candidate_names_its_affected_prefix() {
+    let mut manager = new_manager();
+    announce(&mut manager, SOURCE, rows(SOURCE, 1, 100));
+    let before = manager.loc_rib.get(&Prefix::V4(prefix(0))).unwrap().peer;
+    register_test_peer(&mut manager, peer_v4(OTHER), 1);
+    let mut wake = manager.fib_candidate_changes_tx.subscribe();
+    manager.handle_update(received(OTHER, 1, rows(OTHER, 1, 50)));
+    drain_route_chunks(&mut manager);
+    assert_eq!(
+        manager.loc_rib.get(&Prefix::V4(prefix(0))).unwrap().peer,
+        before,
+        "the lower-ranked candidate leaves the best peer in place"
+    );
+    let changes = fib_candidate_changes(&mut wake);
+    assert!(
+        !changes.is_empty()
+            && changes
+                .iter()
+                .all(|change| *change == Some(Prefix::V4(prefix(0)))),
+        "the changed candidate names its prefix: {changes:?}"
+    );
+}
+
+#[test]
+fn fib_candidate_batch_names_best_and_affected_once() {
+    let manager = new_manager();
+    let mut wake = manager.fib_candidate_changes_tx.subscribe();
+    let best = HashSet::from([Prefix::V4(prefix(1))]);
+    let affected = HashSet::from([Prefix::V4(prefix(1)), Prefix::V4(prefix(2))]);
+    manager.notify_fib_candidate_sets(&best, &affected);
+    let changes = fib_candidate_changes(&mut wake);
+    assert_eq!(
+        changes.len(),
+        2,
+        "the best subset is sent once: {changes:?}"
+    );
+    assert!(changes.contains(&Some(Prefix::V4(prefix(1)))));
+    assert!(changes.contains(&Some(Prefix::V4(prefix(2)))));
+}
+
+#[test]
+fn fib_candidate_batch_over_channel_bound_sends_one_full_recovery() {
+    let manager = new_manager();
+    let mut wake = manager.fib_candidate_changes_tx.subscribe();
+    let mut affected = HashSet::with_capacity(crate::manager::FIB_CANDIDATE_CHANNEL_CAPACITY + 1);
+    for index in 0..=u32::try_from(crate::manager::FIB_CANDIDATE_CHANNEL_CAPACITY).unwrap() {
+        let addr = Ipv4Addr::from(0x0a00_0000 + index);
+        affected.insert(Prefix::V4(Ipv4Prefix::new(addr, 32)));
+    }
+    manager.notify_fib_candidate_sets(&HashSet::new(), &affected);
+    assert_eq!(
+        fib_candidate_changes(&mut wake),
+        [None],
+        "an over-bound batch sends one full-recovery signal"
+    );
+}
+
+#[test]
+fn fib_candidate_signals_skip_absent_listeners() {
+    let manager = new_manager();
+    assert_eq!(manager.fib_candidate_changes_tx.receiver_count(), 0);
+    let affected = HashSet::from([Prefix::V4(prefix(1))]);
+    manager.notify_fib_candidate_sets(&affected, &affected);
+    manager.notify_fib_candidate_prefixes(1, affected.iter());
+    manager.wake_fib_candidates();
+    let mut wake = manager.fib_candidate_changes_tx.subscribe();
+    assert!(
+        fib_candidate_changes(&mut wake).is_empty(),
+        "signals before a listener existed are not replayed"
+    );
+    manager.wake_fib_candidates();
+    assert_eq!(fib_candidate_changes(&mut wake), [None]);
 }

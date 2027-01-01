@@ -6915,6 +6915,22 @@ status through `RibService.ListFibRoutes` and
 `rbgp rib fib`. The actor also writes a crash-recovery owned-state
 file at `<runtime_state_dir>/fib-owned.json` so an ungraceful process
 restart can recover routes the previous rustbgpd instance installed.
+
+After a complete kernel read, rustbgpd can update just the prefixes whose
+install candidates changed. It uses a separate route subscription to check
+that no kernel change intervened. A lost event, a busy or ambiguous key,
+an unconfirmed write or a configuration change requires a full pass. Route
+limits, peer-group filters and unresolved next hops also use full passes.
+The 30-second periodic check remains independent of these updates.
+
+Keep `fib-owned.json` and `fib-owned.json.delta` together. The second file
+records changes since the last full receipt, including pending replacements
+and confirmed removals. It applies only to the generation of the first file
+that it names. If the changes are unreadable, the daemon cannot trust the
+older receipt alone. A full receipt supersedes both. Before downgrading to a
+version that reads only `fib-owned.json`, stop the daemon normally and check
+that the managed routes have drained.
+
 Unscoped, same-family, non-link-local next hops whose complete Add/Replace
 target Linux rejects with the family-specific unreachable errno, and targets
 containing a scoped IPv6 link-local next hop rejected with `ENETDOWN` while

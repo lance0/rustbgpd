@@ -63,6 +63,16 @@ start accept tables-incomplete-dumps FibTables "$all" Skip Defer
 start accept tables-stop-after-skip FibTables "$(events '"route", "other", "stop", "skip", "crash"')" Skip Drain
 start accept tables-lost-after-skip FibTables "$(events '"route", "other", "lost", "skip", "crash"')" Skip lost
 start accept tables-settle FibTables "$settles"
+start accept tables-delta FibTables 's/Events = .*/Events = {"route", "other", "stream"}/' \
+    Start Plan EndPass Delta DeltaEnd Invalidate Stream-gap Stream-overrun Stream-alias Stream-drift \
+    Other RecoverFull add replace remove
+start accept tables-delta-replies FibTables 's/Events = .*/Events = {"route", "refused", "lost", "stream"}/' \
+    Start Plan Delta DeltaEnd refused lost unsent RecoverFull
+start accept tables-delta-stop FibTables 's/Events = .*/Events = {"route", "stop", "crash", "stream"}/' \
+    Start Crash Stop Drain Stopped Delta DeltaEnd
+start accept tables-stream-refusal FibTables \
+    's/Budget = 3/Budget = 4/;s/Events = .*/Events = {"edit", "route", "refused", "stop", "stream"}/' \
+    FullContinues DrainContinues
 start accept discards Discards '' \
     Start Crash NoDump Dump Skip NoSave EndPass Reap Stop Drain Stopped Route Other install remove refused lost unsent
 start accept discards-settle Discards "$settles"
@@ -95,5 +105,8 @@ start reject table-change-without-record FibTables RowsRecorded change-needs-rec
 start reject missing-leftover-shown-installed Discards HonestStatus report-shown-leftover
 start reject wanted-discard-released Discards RowsRecorded install-decides
 start reject discard-lost-reply-believed Discards RowsRecorded lost-reply-is-unknown
+
+# Made-up fault: delta writes while the kernel notification proof is broken.
+start reject delta-skipped-continuity FibTables Converged skip-continuity "$(events '"route", "stream"')"
 
 for pid in "${pids[@]}"; do wait "$pid"; done

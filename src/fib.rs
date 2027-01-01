@@ -789,6 +789,8 @@ impl FibRouteTarget {
 /// Daemon-owned route state. Updated only after successful apply ops.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct FibOwnedState {
+    /// A failed publication must be retried even if the next full pass is a no-op.
+    pub receipt_pending: bool,
     /// Routes rustbgpd believes it owns.
     pub routes: BTreeMap<FibRouteKey, FibRoute>,
     /// Write-ahead alternates for owned keys whose Add/Replace to a different
@@ -847,6 +849,9 @@ pub(crate) const MISSED_READ_PAUSE: Duration = Duration::from_millis(500);
 /// Observed kernel route snapshot for the Linux FIB actor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FibKernelSnapshot {
+    // Even an unrelated row at this table metric prevents inferring that
+    // an unowned key is empty without enumerating the table again.
+    pub(crate) untracked: bool,
     /// Linux replaces the first row for a key. Keep subsequent rows in dump
     /// order, without allocating a list per uncontested prefix.
     pub routes: BTreeMap<FibRouteKey, FibKernelRoute>,

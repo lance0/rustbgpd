@@ -736,8 +736,7 @@ impl RibManager {
         }
         let unicast_keys = unicast.iter().map(Vec::len).sum::<usize>();
         if unicast_keys > held.len() {
-            self.fib_candidate_changes_tx
-                .send_modify(|generation| *generation = generation.wrapping_add(1));
+            self.notify_fib_candidate_prefixes(unicast_keys, unicast.iter().flatten());
         }
         (held, unicast)
     }

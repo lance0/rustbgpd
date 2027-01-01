@@ -85,7 +85,7 @@ enum Entry {
 struct Side {
     tx: mpsc::Sender<RibUpdate>,
     actor: tokio::task::JoinHandle<()>,
-    fib: tokio::sync::watch::Receiver<u64>,
+    fib: tokio::sync::broadcast::Receiver<Option<Prefix>>,
     wires: BTreeMap<Ipv4Addr, (mpsc::Receiver<OutboundRouteUpdate>, Wire)>,
     /// A client with an outbound prefix limit, and its unlimited twin.
     limited: Option<Limited>,
@@ -506,8 +506,7 @@ impl Side {
             rows
         });
         let wires = wires.collect();
-        let fib_woken = self.fib.has_changed().unwrap();
-        self.fib.borrow_and_update();
+        let fib_woken = !fib_candidate_changes(&mut self.fib).is_empty();
         let mut best: Vec<_> = query_best_routes(&self.tx).await.iter().map(seen).collect();
         best.sort();
         let outcome = Outcome {

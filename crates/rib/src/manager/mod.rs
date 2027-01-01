@@ -97,7 +97,7 @@ use rustbgpd_telemetry::metrics::StaleSessionMessageKind::{
     BgpLs, Eor, Labeled, Orf, Refresh, Rtc, Vpn,
 };
 use rustbgpd_wire::{Afi, BgpRole, FlowSpecRule, Ipv6Prefix, Prefix, RouteDistinguisher, Safi};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::route::FlowSpecKey;
@@ -1498,11 +1498,11 @@ pub struct RibManager {
     /// Current ASPA table for path verification. `None` = no ASPA data.
     aspa_table: Option<Arc<rustbgpd_rpki::AspaTable>>,
     route_events_tx: broadcast::Sender<Arc<RouteEvent>>,
-    /// FIB install-candidate change generation. Bumped once per unicast
-    /// distribution batch (`distribute_changes_inner`) so the FIB
-    /// reconciler wakes for candidate changes that keep the Loc-RIB best
-    /// and therefore publish no route event.
-    fib_candidate_changes_tx: watch::Sender<u64>,
+    /// FIB install-candidate changes: `Some(prefix)` marks one dirty
+    /// prefix, `None` asks for a full reconcile. A batch over the channel
+    /// bound sends one `None`. The reconciler wakes for candidate changes
+    /// that keep the Loc-RIB best and therefore publish no route event.
+    fib_candidate_changes_tx: broadcast::Sender<Option<Prefix>>,
     /// The denied unicast paths that each client without a group was told of.
     /// This keeps route-level policy-filtered events transition-based instead
     /// of re-emitting on every dirty or forced outbound resync. A client of a
@@ -3045,6 +3045,9 @@ impl PeerSelectionDeferralContext {
 }
 
 const ROUTES_RECEIVED_CHUNK_SIZE: usize = 1024;
+/// Keys the FIB candidate-change broadcast channel holds. A batch with more
+/// keys sends one `None` full-recovery signal instead.
+pub(crate) const FIB_CANDIDATE_CHANNEL_CAPACITY: usize = 16_384;
 /// Server-side hard cap on a paged route-query page — bounds per-page
 /// allocation regardless of the client-requested size.
 pub const ROUTE_QUERY_MAX_PAGE_SIZE: usize = 1000;
@@ -4163,7 +4166,7 @@ impl RibManager {
             waiting_validation: None,
             aspa_table: None,
             route_events_tx,
-            fib_candidate_changes_tx: watch::channel(0).0,
+            fib_candidate_changes_tx: broadcast::channel(FIB_CANDIDATE_CHANNEL_CAPACITY).0,
             policy_filtered_routes: HashMap::new(),
             denials_told: denials_told::DenialsTold::default(),
             export_policy_counters: HashMap::new(),
