@@ -811,9 +811,9 @@ the roadmap:
   implicit permissions-only path distinctly (`authn = "uds_owner"`). A UDS
   listener with `token_file` instead reports `authn = "bearer_token"`, while
   preserving the same principal and role ceiling.
-- The daemon limits `WatchEvents` to 64 concurrent calls across all listeners
-  and HTTP/2 to 128 concurrent streams per connection across all services.
-  These are not per-principal budgets: one client can occupy all 64 watches,
+- All listeners share the [`WatchEvents` limit](api.md#watch-unified-events)
+  (currently 64 calls). HTTP/2 allows 128 concurrent streams per connection
+  across all services. Today one client can occupy all watch slots,
   and the daemon does not limit requests per second. Use listener tier caps,
   role enforcement, management-network controls, client deadlines, and the
   documented `grpc_authz` / stream metrics

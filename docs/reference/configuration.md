@@ -5072,8 +5072,9 @@ For `ipv4_unicast` and `ipv6_unicast`, import and export policy see the
 route's RPKI origin validation state. Global FlowSpec import policy uses
 the rule's destination prefix and the UPDATE's origin AS to compute that
 state. Without a destination prefix it sees `not_found`. FlowSpec export,
-labeled-unicast, VPN, EVPN, BGP-LS and RTC always see `not_found`.
-ASPA validation outside IPv4 and IPv6 unicast returns `unknown`.
+labeled-unicast, VPN, EVPN, BGP-LS and RTC see `not_found`. Outside IPv4
+and IPv6 unicast, ASPA validation returns `unknown`. Extending validation
+to these cases would require explicit opt-in.
 
 | State | Meaning |
 |-------|---------|

@@ -375,7 +375,7 @@ The API uses gRPC status codes consistently across services:
 | `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range | The existing object can have other settings: read it before you treat the call as done |
 | `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled, a policy object still being referenced, a stale config-transaction token, no pending transaction to confirm, or a lease that is no longer live | The code alone is not enough. Where the error carries `google.rpc.ErrorInfo` (`domain: "rustbgpd"`), act on its `reason`; the [InjectionService](#injectionservice) rules explain each one. For a stale snapshot token, the daemon restarted or another change came first. Add such a change to your [candidate's source](#configservice), or the candidate undoes it. Then plan again and check the listed changes before you apply. Otherwise the message names what must change first; do not retry unchanged unless the method's section below lists the condition as transient |
 | `ABORTED` | A listing or policy dry run lost its consistency check, or a later `PrepareRestart` or cancel superseded this call. | For `WALK_INVALIDATED` (the routes, policy, dataset, session or lease changed, or the daemon restarted), discard partial results and restart the walk. On unicast route lists, `live_paging` allows table changes. For `PrepareRestart`, check who changed the preparation. |
-| `RESOURCE_EXHAUSTED` | A bounded limit is reached: a streamed config plan or apply is busy (one operator waiter is allowed), a candidate chunk is over 1 MiB or the candidate is over 384 MiB or cannot be allocated, a gNMI render would exceed 65,536 leaf updates or 64 `Subscribe` streams are in use, all 64 `WatchEvents` streams are in use, both policy dry-run slots are in use, an all-path import-policy explain has more than 4,096 matches, or an injection lease or mutation-window limit is reached (see limits below). The refused request changed nothing. | Make the request smaller, close unused streams, name a `path_id` for the explain, or wait for leases or windows to expire. Then retry with backoff |
+| `RESOURCE_EXHAUSTED` | A bounded limit is reached: a streamed config plan or apply is busy (one operator waiter is allowed), a candidate chunk is over 1 MiB or the candidate is over 384 MiB or cannot be allocated, a gNMI render would exceed 65,536 leaf updates or 64 `Subscribe` streams are in use, all `WatchEvents` slots are in use, both policy dry-run slots are in use, an all-path import-policy explain has more than 4,096 matches, or an injection lease or mutation-window limit is reached (see limits below). The refused request changed nothing. | Make the request smaller, close unused streams, name a `path_id` for the explain, or wait for leases or windows to expire. Then retry with backoff |
 | `DEADLINE_EXCEEDED` | A bounded actor or session read, or the client's own deadline, expired; this does not mean the targeted runtime state is absent | Retry a read. After a change the outcome is unknown: read the state back first. `DisableNeighbor` with the trailing metadata `rustbgpd-neighbor-outcome: disabled` took effect; do not repeat it |
 | `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured; or the daemon is starting and has not registered its configured neighbors yet. Clients can also report it when they cannot connect | Retry a read with backoff. After a change the outcome can be unknown: read the state back first. Check certificate requirements and TLS compatibility if handshakes keep failing. `GetHealth` with `ErrorInfo` reason `DAEMON_SHUTTING_DOWN` or `RUNTIME_CONFIG_RECOVERY_FENCE` stays so until the daemon restarts |
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset | Do not retry; compare the daemon version with the one the client was built for |
@@ -424,7 +424,7 @@ policy dry-run and import-policy explain limits carry no reason.
 | `LEASE_KEY_LIMIT` | 16,384 | Release keys held by this owner. Unicast and FlowSpec share the allowance, including keys awaiting expiry. |
 | `OWNER_WINDOW_LIMIT` | 64 | Reuse a live mutation window for this owner or wait for one to expire. |
 | `GLOBAL_WINDOW_LIMIT` | 4,096 | Wait for a mutation window to expire across the daemon. This reason takes precedence when both window limits apply. |
-| `WATCH_EVENTS_STREAM_LIMIT` | 64 | Close an unused `WatchEvents` stream on any listener. |
+| `WATCH_EVENTS_STREAM_LIMIT` | At least 64 by default | Close an unused `WatchEvents` stream on any listener. |
 
 Older daemons, transport failures and lost replies may provide no reason.
 Neither does a request that the daemon refuses before `ConfigService` sees it:
@@ -2651,9 +2651,11 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 ### Create a named neighbor set
 
-`SetNeighborSet` replaces the whole set. Supply a nonblank name and a
-`definition` with at least one address, remote ASN or peer group. Omitting
-all three lists is `INVALID_ARGUMENT`, not a way to delete the set.
+`SetNeighborSet` replaces `addresses`, `remote_asns` and `peer_groups`.
+Supply a nonblank name and at least one member in `definition`. Leaving all
+three lists empty returns `INVALID_ARGUMENT`, not a deletion. If the lists
+cannot represent an existing set in full, the server must refuse replacement
+with `FAILED_PRECONDITION`. Wider sets require a new method.
 
 `SetNeighborSet` returns `INVALID_ARGUMENT` for an IPv6 link-local address in
 `addresses`. Use `peer_groups` or `remote_asns` instead. The rejected request
@@ -3216,11 +3218,14 @@ that would return `NOT_FOUND` returns `UNAVAILABLE` instead.
 In `ExplainBestPath`, each `BestPathCandidate` compares the candidate to the selected path, not to the next candidate in the list. `vs_best_ordering` is `better`, `equal`, or `worse` from the candidate's point of view. `vs_best_detail` gives the decisive values candidate-first (for example, `local_pref 100 < 200`; an unknown ORR cost reads `unreachable`). Read `vs_best_reason` for the machine-readable step, not the wording of the detail. A retained `srv6_sid_invalid` candidate reports `worse` and a diagnostic instead of two values, even if there is no eligible best route.
 
 `best_reason_detail` gives the winner's value first and is empty for
-`only_path`. Use `best_reason` for comparisons in code.
+`only_path`. Use `best_reason` and `vs_best_reason` for comparisons in code.
+New reasons can appear; existing tokens keep their meaning. An unfamiliar
+reason does not imply a tie. Read `vs_best_ordering` for the comparison.
 
 For ORR, `ExplainAdvertisedRoute` names the resolved vantage in `orr_vantage`
 and lists `orr_candidates` best first. An absent `OrrExplainCandidate.cost`
-means the vantage cost is unknown and ranks as unreachable.
+means the vantage cost is unknown and ranks as unreachable. This says
+nothing about next-hop reachability.
 
 For an ASPA-invalid route accepted on import, `ExplainBestPath` and
 `LookupBestPath` report the first proven `NotProviderPlus` pair in
@@ -3232,12 +3237,11 @@ change `aspa_state`. The field is absent if the route is not Invalid or the
 check cannot prove a pair, including a first-AS mismatch, missing context or
 a table that no longer confirms the failure.
 
-`rank_by_validation` in the same responses reports `[rpki] rank_by_validation`.
-When it is `false`, no path wins or loses by `rpki_preference` or
-`aspa_preference`, whatever the states in the rows. A daemon that predates the
-setting leaves the field unset and always ranks by validation state.
-`ExplainAdvertisedRoute` has no such field; an ORR export explanation names
-`rpki_preference` or `aspa_preference` only when the setting is on.
+`rank_by_validation` in those responses reports whether selection ranks by
+validation for the queried family. When false, neither `rpki_preference` nor
+`aspa_preference` can decide the winner. Older daemons that omit this field
+always rank by validation. `ExplainAdvertisedRoute` omits the field; an ORR
+export explanation names either step only when ranking is on.
 
 SRv6 semantic ineligibility is distinct from an import-policy rejection.
 `ExplainBestPath` retains these candidates with `vs_best_reason =
@@ -3909,11 +3913,13 @@ Type 3's PMSI label field. An MPLS label with the same numeric value does
 not match.
 
 Every request takes `page_size` (0 defaults to 100; values above 1000 clamp
-to 1000) and an opaque `page_token`. Responses carry `routes`, `total_count`,
-`next_page_token` and `page_version { epoch, generation }`. Only the page's
-rows are cloned, using O(page) temporary storage. These unordered family
-tables are scanned per page to compute filtered counts; pagination bounds
-allocation, not scan CPU. Tokens include scope, canonical filters, family,
+to 1000) and an opaque `page_token`. The effective size is a maximum.
+Even after a short page, continue until `next_page_token` is empty.
+Each response includes `routes`, the exact filtered `total_count` for that
+page's view, `next_page_token` and `page_version { epoch, generation }`.
+Temporary row storage scales with page size. The current implementation
+scans the table for each count, so a smaller page need not save CPU.
+Tokens include scope, canonical filters, family,
 source and Add-Path identity. A continuation is a live walk, not a
 snapshot: it returns the rows after the cursor in the table as it is now, so
 a table change between pages never aborts the walk. A row present for the
@@ -4505,7 +4511,7 @@ ADR-0061 per-route FIB apply outcomes, and BFD session state changes.
 
 | Answer | Methods | When, and what to do |
 |--------|---------|----------------------|
-| `RESOURCE_EXHAUSTED` `WATCH_EVENTS_STREAM_LIMIT` | `WatchEvents` | All 64 streams are in use. Close one. |
+| `RESOURCE_EXHAUSTED` `WATCH_EVENTS_STREAM_LIMIT` | `WatchEvents` | All watch slots are in use. Close an unused stream. |
 | `UNAVAILABLE` | `WatchEvents` | The initial roster is not yet available to check a link-local filter, or the daemon is stopping, also at the end of an open stream. Reconnect with backoff. |
 
 A stream that falls behind gets a `STREAM_LAGGED` event, not an error.
@@ -4523,7 +4529,7 @@ fields are removed, and their numbers and names are reserved.
 | Event field | Meaning |
 |---|---|
 | `BgpEvent.event_type` | The `BGP_EVENT_TYPE_*` value in the compatibility table below. The daemon does not emit `BGP_EVENT_TYPE_UNSPECIFIED`. |
-| `BgpEvent.severity` | `EVENT_SEVERITY_INFO` in general; `EVENT_SEVERITY_WARNING` for `SESSION_LOST`, `MAX_PREFIX_WARNING`, `NOTIFICATION_SENT`, `NOTIFICATION_RECEIVED`, `STREAM_LAGGED`, `DATAPLANE_ROUTE_FAILED`, `DATAPLANE_STATUS_CHANGED` when `failed > 0`, and `BFD_SESSION_DOWN`. `EVENT_SEVERITY_ERROR` is reserved and never returned; `EVENT_SEVERITY_UNSPECIFIED` is not emitted by a current daemon. |
+| `BgpEvent.severity` | `EVENT_SEVERITY_INFO` in general; `EVENT_SEVERITY_WARNING` for `SESSION_LOST`, `MAX_PREFIX_WARNING`, `NOTIFICATION_SENT`, `NOTIFICATION_RECEIVED`, `STREAM_LAGGED`, `DATAPLANE_ROUTE_FAILED`, `DATAPLANE_STATUS_CHANGED` when `failed > 0`, and `BFD_SESSION_DOWN`. Future event kinds may use `EVENT_SEVERITY_ERROR`. The daemon does not emit `EVENT_SEVERITY_UNSPECIFIED`. |
 | `BgpEvent.stream_lag`, `StreamLagEvent.source_category` | `stream_lag` is present only on `BGP_EVENT_TYPE_STREAM_LAGGED`, instead of a data payload. `source_category` equals the envelope category: `EVENT_CATEGORY_ROUTE`, `EVENT_CATEGORY_SESSION`, `EVENT_CATEGORY_POLICY`, `EVENT_CATEGORY_DATAPLANE`, `EVENT_CATEGORY_EVPN`, or `EVENT_CATEGORY_BFD`. Both dataplane sources use `EVENT_CATEGORY_DATAPLANE`. The warning counts skipped events before filtering; BFD and per-route FIB also report bridge loss before the next surviving event. |
 | `RouteEvent.event_type` | Uses a different enum from the envelope: `ROUTE_EVENT_TYPE_ADDED` when a unicast prefix gains a best path, `ROUTE_EVENT_TYPE_WITHDRAWN` when it loses its last best path, `ROUTE_EVENT_TYPE_BEST_CHANGED` when a previous and current best both exist, or `ROUTE_EVENT_TYPE_POLICY_FILTERED` for an outbound policy denial. Never zero. |
 | `SessionEvent.event_type` | Same type as the envelope: the eight lifecycle types listed under `ListSessionEvents` below. Entering or leaving Established gives `BGP_EVENT_TYPE_SESSION_ESTABLISHED` or `BGP_EVENT_TYPE_SESSION_LOST`; a promotion snapshot gives `BGP_EVENT_TYPE_SESSION_STATE_CHANGED` even if the new primary is already Established. `ListSessionEvents` also returns it inside a `BgpEvent`, as `session`. |
@@ -4809,11 +4815,13 @@ pages; malformed, pre-restart, or filter-mismatched tokens return
 `INVALID_ARGUMENT`. `rbgp events evpn --all` pages until `next_page_token` is
 empty and prints all retained events in chronological order.
 
-The daemon admits up to 64 concurrent `WatchEvents` calls across all listeners.
-A call counts once, regardless of the number of sources, from admission until
-it fails, ends or is canceled. At capacity, new calls return `RESOURCE_EXHAUSTED`.
-Close unused streams and back off before reconnecting. One client can use all
-64 slots. When the gRPC server stops or restarts, it releases watch slots
+The default `WatchEvents` capacity is at least 64 concurrent calls across
+all listeners (currently 64). No client has reserved slots. Each call uses
+one slot regardless of source count until it fails, ends or is canceled.
+At capacity the daemon refuses new calls with `RESOURCE_EXHAUSTED` and
+`WATCH_EVENTS_STREAM_LIMIT`. Read the limit from `ErrorInfo.metadata["limit"]`.
+Close unused streams and back off before reconnecting.
+When the gRPC server stops or restarts, it releases watch slots
 and reports `UNAVAILABLE` to readers. After that shutdown, a client that
 stops reading can keep the old HTTP/2 connection open, but not its watch
 slot. During normal operation, a slow reader keeps its slot. Reconnect and

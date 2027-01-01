@@ -2960,11 +2960,12 @@ the check again before you start the daemon.
 
 Runtime state lives in `runtime_state_dir` (default `/var/lib/rustbgpd`). The
 v3 commit-confirm locator instead lives beside the lexical launch config so
-startup finds the sole pending authority before trusting candidate contents:
+startup finds the sole pending authority before trusting candidate contents.
 
-Assign a distinct `runtime_state_dir` to every concurrently running rustbgpd
-daemon. The directory is single-writer runtime state; sharing it between live
-processes is unsupported even when their configuration files differ.
+Give each live daemon its own writable config path and `runtime_state_dir`.
+While confirmation is pending, restart with the same launch path. Do not
+switch a parent symlink to another generation: the daemon would look for
+the locator in the new directory.
 
 | Path | Purpose | Survives restart |
 |---|---|---|
