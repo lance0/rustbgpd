@@ -7088,8 +7088,14 @@ install candidates changed. It uses a separate route and interface
 subscription to check that no kernel change intervened. A lost event, a busy
 or ambiguous key, an unconfirmed write or a configuration change requires a
 full pass. Route limits, peer-group filters and unresolved next hops also use
-full passes. So do a changed prefix that `allowed_neighbors` rejects, and a
-configured table that holds any route of another program with the same metric.
+full passes. So does a configured table that holds any route of another program
+with the same metric. If `allowed_neighbors` or `policy` rejects at most 128
+routes of each table, only a change to a rejected prefix needs a full pass.
+Above that, every best-route change does, including changes to permitted
+prefixes. Each pass reads all best routes. With a full Internet table, a
+permitted change then reaches Linux after a second or so instead of a few
+hundredths of a second, and constant route changes can keep up to half of
+one CPU core busy.
 After a change to any other route or interface on the host, even in an
 unrelated table, the next update is a full pass.
 The 30-second periodic check remains independent of these updates.
@@ -7162,6 +7168,45 @@ source peer must match at least one list. `allowed_neighbors` accepts
 addresses not in `[[neighbors]]`, including dynamic peers. A link-local
 address matches on every interface. Use `allowed_peer_groups` to distinguish
 peers that share an address.
+
+To keep a full Loc-RIB but install a subset in Linux, set `policy` to a
+parameterless policy from `[policy].rpol_files`. For example, put this in
+`install.rpol` and set `policy = "small-table"` on the table:
+
+```rpol
+prefix-set selected { 0.0.0.0/0, ::/0, 203.0.113.0/24 }
+policy small-table {
+    default-action reject
+    term selected { if route.prefix in selected { accept } }
+}
+```
+
+**The policy filters only the kernel table.** rustbgpd still advertises a
+rejected best route to neighbors whose export policy permits it. They then
+send traffic for a prefix that this table has no route for: Linux uses a less
+specific route, such as the default, or drops the packets. Reject the same
+prefixes in the export policy of every neighbor that forwards through this
+router, unless a less specific route covers them.
+
+On a running daemon, add a policy with two reloads: first load the `.rpol`
+file, then name its policy on the table. To remove a policy, take it off the
+table first. One reload that does both is refused and changes nothing.
+
+The entries match exact prefixes. Your import policy must also admit them.
+After family, source and next-hop checks, rustbgpd evaluates the selected
+best route once for the whole ECMP row. A rejection excludes the prefix
+without trying a runner-up. A permit keeps the eligible next hops, subject
+to the table's path caps. Only permitted prefixes count toward `max_routes`.
+`rbgp config check CONFIG` runs `rustbgpd --check` from the same directory as
+`rbgp`. It rejects unknown names and policies that modify attributes.
+
+Reload changes to the policy, its sets or its datasets with SIGHUP. After
+config acceptance, rustbgpd scans the best routes in pages and writes only
+changed rows. Check `rbgp rib fib --reason policy_denied` for examples and
+the total when the sample fills. A policy edit alone preserves ownership
+records across a crash or prepared stop. A route the new policy denies can
+remain during replay. When the hold ends, rustbgpd removes it only if it
+still matches the owned route.
 
 `max_routes` covers both address families together. If current eligible
 best paths alone exceed it, the table freezes for that pass. The daemon
@@ -7443,6 +7488,7 @@ programs' routes at any metric.
 | `families` | string[] | no | `["ipv4_unicast", "ipv6_unicast"]` | Address families eligible for install. Only IPv4 and IPv6 unicast are accepted |
 | `allowed_peer_groups` | string[] | no | `[]` | Optional source peer-group allow-list. Entries must reference existing `[peer_groups.NAME]` blocks |
 | `allowed_neighbors` | string[] | no | `[]` | Optional source neighbor-address allow-list. Entries must parse as bare IPv4 or IPv6 addresses (a shared link-local address matches on every interface; use `allowed_peer_groups` for a per-neighbor limit) |
+| `policy` | string | no | unset | Alpha. Name of a decision-only `.rpol` policy on the selected best route. Omit to admit all otherwise eligible routes |
 | `max_routes` | u32 | no | unset | Positive [route limit](#fib-route-limits) shared by both families. Counts routes waiting for replay |
 | `maximum_paths` | u32 | no | `1` | Unicast multipath/ECMP: install up to N equal-cost next-hops per prefix as a kernel `RTA_MULTIPATH` route (ADR-0066). `1` (or unset) = single next-hop, today's behavior. Validated `>= 1`, capped at 256 |
 | `maximum_paths_ebgp` | u32 | no | unset | Per-class ECMP cap for **eBGP** groups (FRR's `maximum-paths`). Overrides `maximum_paths` for eBGP best routes; falls back to `maximum_paths` then `1`. Validated `>= 1`, capped at 256 |
@@ -7450,7 +7496,7 @@ programs' routes at any metric.
 
 **SIGHUP hot-reload** (when the FIB runtime is running): edits to
 `[[fib_tables]]` — adding or removing a table, or changing a table's
-`protocol`, `allowed_neighbors`, `allowed_peer_groups`, `max_routes`, ECMP caps, or
+`protocol`, `allowed_neighbors`, `allowed_peer_groups`, `policy`, `max_routes`, ECMP caps, or
 `families` — are applied to the running reconciler on SIGHUP **without a
 restart**, provided at least one table was present at startup (so the
 reconciler actor is alive). The reconciler swaps to the new desired set and
@@ -7646,6 +7692,9 @@ terminal/intended. Retired TOML history is
 ignored/retained; v2 JSON remains listable and restorable.
 See `docs/reference/operations.md` (config transactions) for the boot-revert and storage
 semantics.
+
+Repeat `--policy` on each set to keep the filter. Upgrade the daemon first:
+an older daemon can ignore this field and install unfiltered routes.
 
 ```console
 $ rbgp fib-table set edge --table-id 1000 --metric 200 --protocol 201 \

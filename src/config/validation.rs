@@ -4426,6 +4426,14 @@ fn validate_fib_table_guardrails(
     check_max_paths("maximum_paths", table.maximum_paths)?;
     check_max_paths("maximum_paths_ebgp", table.maximum_paths_ebgp)?;
     check_max_paths("maximum_paths_ibgp", table.maximum_paths_ibgp)?;
+    if let Some(policy) = &table.policy {
+        config.fib_policy(policy).map_err(|error| match error {
+            ConfigError::InvalidPolicyEntry { reason } => ConfigError::InvalidFibTable {
+                reason: format!("name {:?}: {reason}", table.name),
+            },
+            other => other,
+        })?;
+    }
     let mut seen_groups = std::collections::HashSet::new();
     for group in &table.allowed_peer_groups {
         if !config.peer_groups.contains_key(group) {

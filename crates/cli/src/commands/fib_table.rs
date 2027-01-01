@@ -57,6 +57,7 @@ struct JsonFibTable {
     maximum_paths: Option<u32>,
     maximum_paths_ebgp: Option<u32>,
     maximum_paths_ibgp: Option<u32>,
+    policy: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,6 +80,7 @@ impl From<&FibTableConfig> for JsonFibTable {
             maximum_paths: t.maximum_paths,
             maximum_paths_ebgp: t.maximum_paths_ebgp,
             maximum_paths_ibgp: t.maximum_paths_ibgp,
+            policy: t.policy.clone(),
         }
     }
 }
@@ -100,12 +102,13 @@ fn render(resp: &ListFibTablesResponse, json: bool) -> Result<(), CliError> {
         return Ok(());
     }
     outln!(
-        "{:<16} {:<9} {:<8} {:<7} {:<24} MAX_ROUTES",
+        "{:<16} {:<9} {:<8} {:<7} {:<24} {:<10} POLICY",
         "NAME",
         "TABLE_ID",
         "PROTOCOL",
         "METRIC",
-        "FAMILIES"
+        "FAMILIES",
+        "MAX_ROUTES"
     )?;
     for t in &resp.tables {
         let families = if t.families.is_empty() {
@@ -116,14 +119,16 @@ fn render(resp: &ListFibTablesResponse, json: bool) -> Result<(), CliError> {
         let max_routes = t
             .max_routes
             .map_or_else(|| "-".to_string(), |m| m.to_string());
+        let policy = t.policy.as_deref().unwrap_or("-");
         outln!(
-            "{:<16} {:<9} {:<8} {:<7} {:<24} {}",
+            "{:<16} {:<9} {:<8} {:<7} {:<24} {:<10} {}",
             t.name,
             t.table_id,
             effective_fib_table_protocol(t.protocol),
             t.metric,
             families,
-            max_routes
+            max_routes,
+            policy
         )?;
     }
     Ok(())
@@ -157,6 +162,7 @@ pub async fn set(
     table_id: u32,
     metric: u32,
     protocol: Option<u32>,
+    policy: Option<String>,
     families: Vec<String>,
     allowed_peer_groups: Vec<String>,
     allowed_neighbors: Vec<String>,
@@ -170,6 +176,7 @@ pub async fn set(
         .map(validate_fib_protocol)
         .transpose()
         .map_err(CliError::Argument)?;
+    let requested_policy = policy.clone();
     let mut client = connection.rib_listing_client();
     let resp = mutation_rpc(
         "SetFibTable",
@@ -181,6 +188,7 @@ pub async fn set(
                 table_id,
                 metric,
                 protocol,
+                policy,
                 families,
                 allowed_peer_groups,
                 allowed_neighbors,
@@ -201,6 +209,16 @@ pub async fn set(
     {
         return Err(CliError::Rpc(format!(
             "daemon did not confirm protocol {requested} for FIB table {name}; the table may have changed. Check `rbgp fib-table list` and the daemon version"
+        )));
+    }
+    if let Some(requested) = requested_policy.as_deref()
+        && !resp
+            .tables
+            .iter()
+            .any(|table| table.name == name && table.policy.as_deref() == Some(requested))
+    {
+        return Err(CliError::Rpc(format!(
+            "daemon did not confirm policy {requested} for FIB table {name}; the table may have changed. Check `rbgp fib-table list` and the daemon version"
         )));
     }
     if json {
@@ -257,6 +275,7 @@ mod tests {
             maximum_paths: Some(8),
             maximum_paths_ebgp: Some(4),
             maximum_paths_ibgp: Some(2),
+            policy: Some("kernel-only".into()),
         };
         let mut response = ListFibTablesResponse {
             runtime_available: false,
@@ -268,7 +287,7 @@ mod tests {
                 "runtime_available": false, "tables": [{"name":"edge", "table_id":1000, "metric":200, "protocol":201,
                     "families":["ipv6_unicast","ipv4_unicast"], "allowed_peer_groups":["customers"],
                     "allowed_neighbors":["fe80::1%eth0"], "max_routes":u32::MAX, "maximum_paths":8,
-                    "maximum_paths_ebgp":4, "maximum_paths_ibgp":2}]
+                    "maximum_paths_ebgp":4, "maximum_paths_ibgp":2, "policy":"kernel-only"}]
             })
         );
         response.tables[0] = FibTableConfig::default();
@@ -277,7 +296,7 @@ mod tests {
             serde_json::json!({
                 "runtime_available":false, "tables":[{"name":"", "table_id":0, "metric":0, "protocol":186,
                     "families":[], "allowed_peer_groups":[], "allowed_neighbors":[], "max_routes":null,
-                    "maximum_paths":null, "maximum_paths_ebgp":null, "maximum_paths_ibgp":null}]
+                    "maximum_paths":null, "maximum_paths_ebgp":null, "maximum_paths_ibgp":null, "policy":null}]
             })
         );
         response.tables.clear();
@@ -304,6 +323,7 @@ mod tests {
             1000,
             200,
             Some(201),
+            Some("kernel-only".to_string()),
             vec!["ipv4_unicast".to_string()],
             vec![],
             vec![],
@@ -334,6 +354,7 @@ mod tests {
         assert_eq!(table.maximum_paths, None);
         assert_eq!(table.maximum_paths_ebgp, None);
         assert_eq!(table.maximum_paths_ibgp, None);
+        assert_eq!(table.policy.as_deref(), Some("kernel-only"));
     }
 
     #[tokio::test]
@@ -374,6 +395,7 @@ mod tests {
                 1000,
                 200,
                 Some(protocol),
+                None,
                 vec![],
                 vec![],
                 vec![],
@@ -413,6 +435,7 @@ mod tests {
             1000,
             200,
             Some(201),
+            None,
             vec![],
             vec![],
             vec![],
@@ -437,6 +460,7 @@ mod tests {
             1000,
             200,
             None,
+            None,
             vec![],
             vec![],
             vec![],
@@ -455,6 +479,40 @@ mod tests {
             .await
             .clone()
             .unwrap();
-        assert_eq!(captured.table.unwrap().protocol, None);
+        let table = captured.table.unwrap();
+        assert_eq!(table.protocol, None);
+        assert_eq!(table.policy, None);
+    }
+
+    #[tokio::test]
+    async fn set_does_not_report_a_policy_ignored_by_an_older_daemon() {
+        let server = spawn_mock_server(None).await;
+        *server.state.fib_table_response.lock().await =
+            Some(rustbgpd_api::proto::ListFibTablesResponse {
+                tables: vec![rustbgpd_api::proto::FibTableConfig {
+                    name: "edge".into(),
+                    ..Default::default()
+                }],
+                runtime_available: true,
+            });
+        let error = set(
+            connect(&server.addr, None).await.unwrap(),
+            "edge",
+            1000,
+            200,
+            None,
+            Some("kernel-only".to_string()),
+            vec![],
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, CliError::Rpc(reason) if reason.contains("policy kernel-only")));
     }
 }

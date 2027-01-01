@@ -1,10 +1,10 @@
-# rpol decision corpus: 362 programs, 2914 cases. Regenerate with
+# rpol decision corpus: 364 programs, 2934 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
-ast.policy.default-action 132
+ast.policy.default-action 149
 ast.policy.parameters 44
-ast.stmt.if 861
+ast.stmt.if 864
 ast.stmt.else-if 38
 ast.stmt.else 79
 ast.stmt.nested-if 14
@@ -12,7 +12,7 @@ ast.stmt.for 146
 ast.stmt.call 96
 ast.for.field 125
 ast.for.set 21
-ast.action.accept 1879
+ast.action.accept 1882
 ast.action.done 24
 ast.action.reject 674
 ast.action.set-local-pref 260
@@ -50,7 +50,7 @@ ast.expr.or 38
 ast.expr.and 66
 ast.expr.not 20
 ast.expr.cmp 417
-ast.expr.in 214
+ast.expr.in 217
 ast.expr.ident-in 64
 ast.expr.has 23
 ast.expr.has-parameter 2
@@ -86,7 +86,7 @@ ast.rhs.ip 10
 ast.rhs.prefix 61
 ast.rhs.string 9
 ast.rhs.field 17
-ast.field.route.prefix 230
+ast.field.route.prefix 233
 ast.field.route.communities 89
 ast.field.route.large-communities 7
 ast.field.route.ext-communities 11
@@ -139,7 +139,7 @@ ast.param.asn-set 3
 ast.param.community 6
 ast.param.ip 3
 ast.decl.import 20
-ast.decl.prefix-set 393
+ast.decl.prefix-set 413
 ast.decl.prefix-set.ge-le 156
 ast.decl.community-set 218
 ast.decl.asn-set 166
@@ -205,7 +205,7 @@ ast.test.with.without.med 5
 ast.test.with.without.next-hop 2
 ast.test.with.without.prepend 3
 ir.guard.true 2076
-ir.guard.prefix-in-set 380
+ir.guard.prefix-in-set 400
 ir.guard.address-in-set 13
 ir.guard.prefix-eq 306
 ir.guard.prefix-ne 12
@@ -252,7 +252,7 @@ ir.value.binary 222
 ir.value.min 91
 ir.value.max 11
 ir.value.clamp 11
-ir.action.permit 1821
+ir.action.permit 1824
 ir.action.done 39
 ir.action.deny 622
 ir.action.continue 352
@@ -983,6 +983,7 @@ docs/perf/artifacts/ixp-dualstack-final-campaign-2026-09/700-A-50-P/rustbgpd/sce
 docs/perf/artifacts/ixp-dualstack-final-campaign-2026-09/700-A-50-P/rustbgpd/scenario/gen-b.rpol | member-in | row member-in drop-blocked => #1 reject
 docs/perf/artifacts/ixp-dualstack-final-campaign-2026-09/700-A-50-P/rustbgpd/scenario/gen-b.rpol | member-out | row member-out tag => #1 accept with add community 65400:2000
 docs/perf/artifacts/ixp-dualstack-final-campaign-2026-09/700-A-50-P/rustbgpd/scenario/gen-b.rpol | stable-out | row stable-out tag => #1 accept with add community 65400:9000
+docs/reference/configuration.md#d707de8424f702c5 | small-table | row small-table selected => #1 accept
 docs/reference/rpol-language.md#01a0dec67ca64dc2 | route-server-in | row route-server-in bogon-path-guard => #3 accept
 docs/reference/rpol-language.md#01a0dec67ca64dc2 | route-server-in | row route-server-in bogon-path-guard.1 => #2 for asn in route.as-path { reject }
 docs/reference/rpol-language.md#01a0dec67ca64dc2 | route-server-in | row route-server-in scrub-communities => #1 for c in route.communities { remove community c }
@@ -1132,6 +1133,7 @@ docs/reference/rpol-language.md#f78466098ad857e2 | strip-many-communities | row 
 docs/reference/rpol-language.md#f78466098ad857e2 | strip-many-communities | row strip-many-communities standard => #1 remove community *
 examples/ddos-mitigation/unicast-only.rpol | unicast-only | row unicast-only rest => #2 reject
 examples/ddos-mitigation/unicast-only.rpol | unicast-only | row unicast-only unicast => #1 accept
+examples/linux-edge-fib/install.rpol | kernel-only | row kernel-only selected => #1 accept
 examples/manrs-action1/member-a-irr.rpol | member-a-irr | row member-a-irr accept-authorized => #1 accept
 examples/manrs-action1/member-a-irr.rpol | member-a-irr | row member-a-irr reject-unauthorized => #2 reject
 examples/policy-filters.rpol | blackhole-hosts | row blackhole-hosts agreed-host => #1 accept with add community 65535:65281
@@ -3151,6 +3153,16 @@ docs/perf/artifacts/ixp-dualstack-final-campaign-2026-09/700-A-50-P/rustbgpd/sce
 docs/perf/artifacts/ixp-dualstack-final-campaign-2026-09/700-A-50-P/rustbgpd/scenario/gen-b.rpol | stable-out | m08-host-routes => permit with add community 65400:9000
 docs/perf/artifacts/ixp-dualstack-final-campaign-2026-09/700-A-50-P/rustbgpd/scenario/gen-b.rpol | stable-out | m09-evpn => permit with add community 65400:9000
 docs/perf/artifacts/ixp-dualstack-final-campaign-2026-09/700-A-50-P/rustbgpd/scenario/gen-b.rpol | stable-out | m10-v6-bogon => permit with add community 65400:9000
+docs/reference/configuration.md#d707de8424f702c5 | small-table | m01-v4-transit => deny
+docs/reference/configuration.md#d707de8424f702c5 | small-table | m02-v4-invalid-long => deny
+docs/reference/configuration.md#d707de8424f702c5 | small-table | m03-v6-tagged => deny
+docs/reference/configuration.md#d707de8424f702c5 | small-table | m04-bare => permit
+docs/reference/configuration.md#d707de8424f702c5 | small-table | m05-internal => deny
+docs/reference/configuration.md#d707de8424f702c5 | small-table | m06-local-as-set => deny
+docs/reference/configuration.md#d707de8424f702c5 | small-table | m07-default => permit
+docs/reference/configuration.md#d707de8424f702c5 | small-table | m08-host-routes => deny
+docs/reference/configuration.md#d707de8424f702c5 | small-table | m09-evpn => deny
+docs/reference/configuration.md#d707de8424f702c5 | small-table | m10-v6-bogon => deny
 docs/reference/rpol-language.md#9ea347e0d0bb861e | test customer-in-accepts-tagged | customer-in(200) => permit with set local-pref 200; add community 65001:999
 docs/reference/rpol-language.md#9ea347e0d0bb861e | bogon-filter | m01-v4-transit => deny
 docs/reference/rpol-language.md#9ea347e0d0bb861e | bogon-filter | m02-v4-invalid-long => deny
@@ -3733,6 +3745,16 @@ examples/ddos-mitigation/unicast-only.rpol | unicast-only | m07-default => permi
 examples/ddos-mitigation/unicast-only.rpol | unicast-only | m08-host-routes => permit
 examples/ddos-mitigation/unicast-only.rpol | unicast-only | m09-evpn => deny
 examples/ddos-mitigation/unicast-only.rpol | unicast-only | m10-v6-bogon => permit
+examples/linux-edge-fib/install.rpol | kernel-only | m01-v4-transit => deny
+examples/linux-edge-fib/install.rpol | kernel-only | m02-v4-invalid-long => deny
+examples/linux-edge-fib/install.rpol | kernel-only | m03-v6-tagged => deny
+examples/linux-edge-fib/install.rpol | kernel-only | m04-bare => permit
+examples/linux-edge-fib/install.rpol | kernel-only | m05-internal => deny
+examples/linux-edge-fib/install.rpol | kernel-only | m06-local-as-set => deny
+examples/linux-edge-fib/install.rpol | kernel-only | m07-default => deny
+examples/linux-edge-fib/install.rpol | kernel-only | m08-host-routes => deny
+examples/linux-edge-fib/install.rpol | kernel-only | m09-evpn => deny
+examples/linux-edge-fib/install.rpol | kernel-only | m10-v6-bogon => deny
 examples/manrs-action1/member-a-irr.rpol | test authorized-origin-and-prefix-is-accepted | member-a-irr => permit
 examples/manrs-action1/member-a-irr.rpol | test registered-prefix-with-wrong-origin-is-rejected | member-a-irr => deny
 examples/manrs-action1/member-a-irr.rpol | test registered-origin-with-other-prefix-is-rejected | member-a-irr => deny

@@ -29,6 +29,9 @@ log_format = "json"
 # <runtime_state_dir>/grpc.sock. Use a read-only mTLS TCP listener or mTLS
 # proxy only when remote monitoring needs it.
 
+[policy]
+rpol_files = ["install.rpol"]
+
 # --- Policy for transit peers ---
 #
 # Import: accept what transit sends minus the default route. A box that
@@ -102,4 +105,5 @@ table_id = 1000
 metric = 200
 families = ["ipv4_unicast", "ipv6_unicast"]
 allowed_peer_groups = ["transit"]
+policy = "kernel-only"
 max_routes = 100000

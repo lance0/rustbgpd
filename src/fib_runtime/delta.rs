@@ -68,7 +68,7 @@ impl Queue {
             || config
                 .tables
                 .iter()
-                .any(|table| table.max_routes.is_some() || !table.allowed_peer_groups.is_empty())
+                .any(|table| table.max_routes.is_some() || config.uses_peer_groups(table))
             || !owned.in_flight.is_empty()
             || !unresolved.routes.is_empty()
             || rejections > delta_receipt::DELTA_CAPACITY
@@ -271,7 +271,8 @@ async fn project(
     dirty: &BTreeSet<Prefix>,
     owned: &mut FibOwnedState,
 ) -> Option<(FibIntent, FibPlan)> {
-    let mut builder = FibIntentBuilder::new_exact(&config.tables, &BTreeMap::new());
+    let mut builder = FibIntentBuilder::new_exact(&config.tables, &BTreeMap::new())
+        .with_policies(&config.policies.chains);
     let mut present = BTreeSet::new();
     query_fib_exact(
         rib,

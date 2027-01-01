@@ -53,6 +53,8 @@ use crate::route_event_window::RouteEventWindow;
 #[cfg(target_os = "linux")]
 mod continuity;
 mod delta;
+mod policy;
+pub(crate) use policy::Policies;
 mod delta_receipt;
 mod restart;
 use crate::fib::FibRecovery;
@@ -72,8 +74,10 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(90);
 const FIB_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runtime config resolved from `[[fib_tables]]`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FibRuntimeConfig {
+    pub(crate) policies: Policies,
+    pub(crate) accepted: Option<policy::Source>,
     /// Explicit tables the daemon may write.
     pub tables: Vec<FibTableConfig>,
     /// Optional persisted owned-state file used to recover exact route
@@ -92,6 +96,7 @@ pub struct FibRuntimeConfig {
 impl PartialEq for FibRuntimeConfig {
     fn eq(&self, other: &Self) -> bool {
         self.tables == other.tables
+            && self.policies == other.policies
             && self.owned_state_path == other.owned_state_path
             && self.multipath_relax == other.multipath_relax
             && self.link_bandwidth_weighted == other.link_bandwidth_weighted
@@ -104,6 +109,15 @@ impl PartialEq for FibRuntimeConfig {
 }
 
 impl FibRuntimeConfig {
+    fn uses_peer_groups(&self, table: &FibTableConfig) -> bool {
+        !table.allowed_peer_groups.is_empty()
+            || table
+                .policy
+                .as_ref()
+                .and_then(|name| self.policies.chains.get(name))
+                .is_some_and(|chain| chain.requires_peer_context())
+    }
+
     /// Returns true when the actor should run.
     #[must_use]
     pub fn enabled(&self) -> bool {
@@ -614,6 +628,7 @@ async fn run_loop<F>(
         restart_window = None;
     }
     let mut cmd_open = true;
+    let mut accepted = config.accepted.take();
 
     let mut deltas = delta::Queue::default();
     let mut candidate_changes = subscribe_fib_candidate_changes(&rib_tx, &shutdown).await;
@@ -684,12 +699,32 @@ async fn run_loop<F>(
                 deltas.reset();
                 window.changed();
             }
+            snapshot = config.policies.changed(&mut accepted) => {
+                match Policies::resolve(&config.tables, Some(&snapshot)) {
+                    Ok(policies) if policies != config.policies => {
+                        config.policies = policies;
+                        deltas.reset();
+                        window.changed();
+                    }
+                    Ok(_) => {}
+                    Err(error) => error!(%error, "retaining previous FIB policy after catalog mismatch"),
+                }
+            }
             // Runtime [[fib_tables]] hot-swap, prioritized right after shutdown
             // (biased) so a SIGHUP / gRPC table change isn't starved behind a
             // sustained route-event stream while a caller awaits the ack.
             maybe_cmd = cmd_rx.recv(), if cmd_open => {
                 match maybe_cmd {
                     Some(FibRuntimeCommand::OwnedReplaceTables { tables, reply }) => {
+                        let snapshot = accepted.as_ref().map(|rx| Arc::clone(&rx.borrow()));
+                        let policies = match Policies::resolve(&tables, snapshot.as_deref()) {
+                            Ok(policies) => policies,
+                            Err(error) => {
+                                let _ = reply.send(OwnedFibReplaceOutcome::RejectedNoEffect(error));
+                                continue;
+                            }
+                        };
+                        let old_policies = std::mem::replace(&mut config.policies, policies);
                         let pending=deltas.pending();
                         deltas.reset();
                         if let Some(state) = &forwarding_state {
@@ -784,6 +819,7 @@ async fn run_loop<F>(
                             // adoptable on restart and retried by the periodic
                             // reconcile.
                             let candidate = std::mem::replace(&mut config.tables, previous);
+                            config.policies = old_policies;
                             if pass.is_some() {
                                 restore_rolled_back_table_names(&config, &mut owned, &mut unresolved, &status_tx);
                             }
@@ -935,7 +971,8 @@ async fn run_loop<F>(
 ///   indistinguishable from our own echo and rides the periodic
 ///   backstop.
 /// - **`RTM_NEWROUTE` of an on-link route** (no gateway) also wakes when
-///   the next hop of an owned route lies in its prefix. Linux drops every
+///   the next hop of an owned route, or of a write without an answer yet,
+///   lies in its prefix. Linux drops every
 ///   IPv4 route of an interface that goes down without an `RTM_DELROUTE`,
 ///   so this is the first sign that such a route is gone and can be
 ///   installed again. It arrives with the interface's address, also after
@@ -956,6 +993,11 @@ fn kernel_route_drift_wakes(
         prefix,
     });
     let recorded = |key: &FibRouteKey| owned.routes.get(key).or_else(|| owned.in_flight.get(key));
+    // Linux can have either row of a write without an answer.
+    let any_next_hop = |matches: &dyn Fn(&FibNextHop) -> bool| {
+        let mut rows = owned.routes.values().chain(owned.in_flight.values());
+        rows.any(|row| row.target.next_hops.iter().any(matches))
+    };
     match event.kind {
         KernelRouteEventKind::Del => {
             // This actor only installs `RTN_UNICAST` rows
@@ -976,19 +1018,14 @@ fn kernel_route_drift_wakes(
                 || event.on_link
                     && event.route_type == KernelRouteType::Unicast
                     && event.prefix.is_some_and(|prefix| {
-                        owned.routes.values().any(|route| {
-                            route.target.next_hops.iter().any(|next_hop| {
-                                next_hop.scope.is_none()
-                                    && prefix_contains_addr(prefix, next_hop.addr)
-                            })
+                        any_next_hop(&|next_hop| {
+                            next_hop.scope.is_none() && prefix_contains_addr(prefix, next_hop.addr)
                         })
                     })
         }
         KernelRouteEventKind::LinkUp => event.oif.is_some_and(|oif| {
-            owned.routes.values().any(|route| {
-                route.target.next_hops.iter().any(|nh| {
-                    is_scoped_ipv6_link_local(nh) && nh.scope.is_some_and(|s| s.ifindex == oif)
-                })
+            any_next_hop(&|nh| {
+                is_scoped_ipv6_link_local(nh) && nh.scope.is_some_and(|s| s.ifindex == oif)
             })
         }),
     }
@@ -1419,7 +1456,7 @@ where
         let (peer_groups, first_peer_group_version) = if config
             .tables
             .iter()
-            .any(|table| !table.allowed_peer_groups.is_empty())
+            .any(|table| config.uses_peer_groups(table))
         {
             match tokio::select! {
                 biased;
@@ -1441,7 +1478,8 @@ where
         } else {
             (BTreeMap::new(), rustbgpd_rib::RoutePageVersion::default())
         };
-        let mut builder = FibIntentBuilder::new(&config.tables, &peer_groups);
+        let mut builder = FibIntentBuilder::new(&config.tables, &peer_groups)
+            .with_policies(&config.policies.chains);
         let (first_route_version, page_churn) = tokio::select! {
             biased;
             () = shutdown.cancelled() => return ReconcilePassOutcome::Cancelled,
@@ -1473,7 +1511,8 @@ where
             .collect();
         let mut exact_present = BTreeSet::new();
         if !absent_prefixes.is_empty() {
-            let mut exact_builder = FibIntentBuilder::new_exact(&config.tables, &peer_groups);
+            let mut exact_builder = FibIntentBuilder::new_exact(&config.tables, &peer_groups)
+                .with_policies(&config.policies.chains);
             let result = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return ReconcilePassOutcome::Cancelled,
@@ -1531,13 +1570,13 @@ where
         peer_group_churn = config
             .tables
             .iter()
-            .any(|table| !table.allowed_peer_groups.is_empty())
+            .any(|table| config.uses_peer_groups(table))
             && seal.peer_groups != first_peer_group_version;
         if peer_group_churn {
             let group_tables: BTreeMap<FibTableKey, &FibTableConfig> = config
                 .tables
                 .iter()
-                .filter(|table| !table.allowed_peer_groups.is_empty())
+                .filter(|table| config.uses_peer_groups(table))
                 .map(|table| {
                     (
                         FibTableKey {
@@ -1636,7 +1675,7 @@ where
     let group_tables: BTreeSet<FibTableKey> = config
         .tables
         .iter()
-        .filter(|table| !table.allowed_peer_groups.is_empty())
+        .filter(|table| config.uses_peer_groups(table))
         .map(|table| FibTableKey {
             table_id: table.table_id,
             metric: table.metric,
@@ -2733,6 +2772,7 @@ fn tables_to_dump(config: &FibRuntimeConfig, owned: &FibOwnedState) -> Vec<FibTa
                 metric: key.metric,
                 families: vec![family.to_string()],
                 allowed_peer_groups: Vec::new(),
+                policy: None,
                 allowed_neighbors: Vec::new(),
                 max_routes: None,
                 maximum_paths: None,
@@ -3216,6 +3256,9 @@ impl From<PersistedFibTableSignature> for FibTableConfig {
             families: signature.families,
             allowed_peer_groups: signature.allowed_peer_groups,
             allowed_neighbors: signature.allowed_neighbors,
+            // A filter edit must not orphan a receipt. Withdrawal scopes
+            // describe the old table, never its admission rules.
+            policy: None,
             max_routes: signature.max_routes,
             maximum_paths: signature.maximum_paths,
             maximum_paths_ebgp: signature.maximum_paths_ebgp,
@@ -4043,6 +4086,7 @@ fn drop_reason(drop: &FibDrop) -> &'static str {
         FibDrop::ForeignRouteExists { .. } => "foreign_route_exists",
         FibDrop::OwnedRouteDrifted { .. } => "owned_route_drifted",
         FibDrop::PeerNotAllowed { .. } => "peer_not_allowed",
+        FibDrop::PolicyDenied { .. } => "policy_denied",
         FibDrop::RouteLimitExceeded { .. } => "route_limit_exceeded",
     }
 }
@@ -4076,6 +4120,7 @@ fn build_statuses<'a>(
             | FibDrop::LinkLocalNextHopScopeMissing { .. }
             | FibDrop::NextHopUnspecified { .. }
             | FibDrop::PeerNotAllowed { .. }
+            | FibDrop::PolicyDenied { .. }
             | FibDrop::RouteLimitExceeded { .. } => None,
         })
         .collect::<BTreeSet<_>>();
@@ -4384,7 +4429,15 @@ fn status_for_drop(
                 shared_reason(drop_reasons, "owned_route_drifted"),
             )
         }
-        FibDrop::PeerNotAllowed {
+        FibDrop::PolicyDenied {
+            table_name,
+            table_key,
+            prefix,
+            peer,
+            peer_scope,
+            sampling,
+        }
+        | FibDrop::PeerNotAllowed {
             table_name,
             table_key,
             prefix,
@@ -4403,7 +4456,7 @@ fn status_for_drop(
                 peer: Some(*peer),
                 peer_scope: *peer_scope,
                 state: FibRuntimeState::Rejected,
-                reason: shared_reason(drop_reasons, "peer_not_allowed"),
+                reason: shared_reason(drop_reasons, drop_reason(drop)),
                 sampling: filter_drop_sampling(sampling),
             },
         ),
@@ -5979,6 +6032,8 @@ mod tests {
         FibRuntimeConfig {
             tables: vec![table("edge", 1000, 200, &["ipv4_unicast", "ipv6_unicast"])],
             owned_state_path: None,
+            policies: Policies::default(),
+            accepted: None,
             owned_state_directory: None,
             multipath_relax: false,
             link_bandwidth_weighted: false,
@@ -7159,6 +7214,8 @@ mod tests {
         FibRuntimeConfig {
             tables,
             owned_state_path: None,
+            policies: Policies::default(),
+            accepted: None,
             owned_state_directory: None,
             multipath_relax: false,
             link_bandwidth_weighted: false,
@@ -7722,6 +7779,8 @@ mod tests {
             !FibRuntimeConfig {
                 tables: vec![],
                 owned_state_path: None,
+                policies: Policies::default(),
+                accepted: None,
                 owned_state_directory: None,
                 multipath_relax: false,
                 link_bandwidth_weighted: false,
@@ -9321,6 +9380,826 @@ mod tests {
         assert!(fib.kernel.routes.is_empty());
     }
 
+    fn policy_snapshot(dir: &Path, prefixes: &str) -> Arc<crate::config::AcceptedConfigSnapshot> {
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            crate::test_support::tier_authorized_uds_test_config(
+                r#"
+[global]
+asn = 65001
+listen_port = 179
+router_id = "192.0.2.1"
+[global.telemetry]
+log_format = "json"
+[policy]
+rpol_files = ["edge.rpol"]
+[policy.datasets.selected]
+path = "selected.list"
+[[fib_tables]]
+name = "edge"
+table_id = 1000
+metric = 200
+policy = "install"
+"#,
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("edge.rpol"), "dataset prefix-set selected\npolicy install { default-action reject term chosen { if route.prefix in selected { accept } } }\n").unwrap();
+        std::fs::write(dir.join("selected.list"), prefixes).unwrap();
+        Arc::new(crate::config::AcceptedConfigSnapshot::load(&path, None).unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fib_policy_dataset_publication_and_undo_only_write_changed_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let both = policy_snapshot(dir.path(), "203.0.113.0/24\n203.0.113.0/25\n");
+        let one = policy_snapshot(dir.path(), "203.0.113.0/25\n");
+        let (publish, accepted) = watch::channel(Arc::clone(&both));
+        let mut cfg = config_with(both.config_ref().fib_tables.clone());
+        cfg.policies = Policies::resolve(&cfg.tables, Some(&both)).unwrap();
+        cfg.accepted = Some(accepted);
+        let rib = rib_with_routes(vec![
+            route(v4(24), ip("192.0.2.1")),
+            route(v4(25), ip("192.0.2.1")),
+        ]);
+        let (status, mut rows) = watch::channel(Arc::default());
+        let (events, mut changes) = broadcast::channel(16);
+        let registry = Registry::new();
+        let handle = spawn_with_fib(
+            cfg,
+            rib.clone(),
+            rib,
+            FakeFib::default(),
+            BgpMetrics::with_registry(registry.clone()),
+            status,
+            events,
+            CancellationToken::new(),
+            None,
+        );
+        rows.changed().await.unwrap();
+        assert_eq!(rows.borrow().len(), 2);
+        for _ in 0..2 {
+            assert_eq!(
+                changes.recv().await.unwrap().kind,
+                FibRuntimeEventKind::Installed
+            );
+        }
+        for (snapshot, expected) in [
+            (one, FibRuntimeEventKind::Withdrawn),
+            (both, FibRuntimeEventKind::Installed),
+        ] {
+            publish.send_replace(snapshot);
+            tokio::time::timeout(Duration::from_secs(2), rows.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            let event = changes.recv().await.unwrap();
+            assert_eq!(event.kind, expected);
+            assert_eq!(event.prefix, v4(24));
+            assert!(changes.is_empty());
+            let rows = rows.borrow();
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .any(|row| row.prefix == v4(25) && row.state == FibRuntimeState::Installed)
+            );
+            assert_eq!(
+                rows.iter().any(|row| row.reason == "policy_denied"),
+                expected == FibRuntimeEventKind::Withdrawn
+            );
+        }
+        assert!((rejected_metric_value(&registry, "policy_denied") - 1.0).abs() < f64::EPSILON);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fib_policy_offline_edit_keeps_receipt_until_hold_release_and_respects_drift() {
+        for prepared in [false, true] {
+            for drift in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut cfg = config();
+                cfg.owned_state_path = Some(dir.path().join("fib-owned.json"));
+                let mut owned = one_owned_route();
+                let mut fib = installed_fib(&owned);
+                if prepared {
+                    keep_for_next_start(&cfg, &mut owned, &metrics());
+                } else {
+                    persist_owned_state(&cfg, &owned, &metrics()).unwrap();
+                }
+                let snapshot = policy_snapshot(dir.path(), "203.0.113.0/25\n");
+                cfg.tables[0].policy = Some("install".into());
+                cfg.policies = Policies::resolve(&cfg.tables, Some(&snapshot)).unwrap();
+                let mut recovered = load_owned_state(&cfg);
+                assert_eq!(recovered.routes.len(), 1);
+                let (sender, window) = restart_watch([true, false]);
+                let mut window = Some(window);
+                restart::begin(&mut window, &mut recovered, &cfg, &metrics());
+                let rib = rib_with_routes(vec![route(v4(24), ip("192.0.2.1"))]);
+                let rows =
+                    reconcile_config_for_test(cfg.clone(), rib.clone(), &mut fib, &mut recovered)
+                        .await;
+                assert!(rows.iter().any(|row| row.reason == "restart_hold"));
+                assert_eq!(fib.applied, [] as [FibOp; 0]);
+                if drift {
+                    fib.kernel.routes.get_mut(&key(v4(24))).unwrap().target =
+                        FibRouteTarget::single(ip("192.0.2.99"));
+                }
+                sender.send_modify(|status| status.waiting[0] = false);
+                recovered.recovery = Some(restart::released(&mut window, recovered.recovery).await);
+                let rows = reconcile_config_for_test(cfg, rib, &mut fib, &mut recovered).await;
+                assert!(rows.iter().any(|row| row.reason == "policy_denied"));
+                assert!(recovered.routes.is_empty());
+                assert_eq!(fib.kernel.routes.is_empty(), !drift);
+                assert_eq!(fib.applied.len(), usize::from(!drift));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fib_policy_randomized_history_matches_fresh_kernel_with_same_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalogs = [
+            policy_snapshot(dir.path(), "203.0.113.0/24\n203.0.113.0/26\n"),
+            policy_snapshot(dir.path(), "203.0.113.0/25\n203.0.113.0/27\n"),
+        ];
+        let mut cfg = config();
+        cfg.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        let mut present = 15u32;
+        let mut catalog = 0;
+        let mut seed = 0xa7c9_35d1u32;
+        for step in 0..120 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            match seed % 6 {
+                0 | 1 => present ^= 1 << ((seed >> 8) % 4),
+                2 => {
+                    cfg.tables[0].policy = cfg.tables[0].policy.is_none().then(|| "install".into());
+                }
+                3 => catalog ^= 1,
+                4 => {
+                    cfg.tables[0].max_routes =
+                        [None, Some(1), Some(2), Some(4)][(seed >> 8) as usize % 4];
+                }
+                _ => {
+                    persist_owned_state(&cfg, &owned, &metrics()).unwrap();
+                    owned = load_owned_state(&cfg);
+                }
+            }
+            cfg.policies = Policies::resolve(&cfg.tables, Some(&catalogs[catalog])).unwrap();
+            let routes = (0..4u8)
+                .filter(|i| present & (1 << i) != 0)
+                .map(|i| route(v4(24 + i), ip("192.0.2.1")))
+                .collect();
+            let rib = rib_with_routes(routes);
+            let mut fresh = FakeFib::default();
+            let mut receipts = FibOwnedState::default();
+            // A frozen table retains eligible owned rows, unlike a cold empty
+            // table. Seed only those receipts when comparing the two starts.
+            let eligible = present
+                & if cfg.tables[0].policy.is_some() {
+                    [5, 10][catalog]
+                } else {
+                    15
+                };
+            if cfg.tables[0]
+                .max_routes
+                .is_some_and(|cap| eligible.count_ones() > cap)
+            {
+                receipts.routes.clone_from(&owned.routes);
+                fresh = installed_fib(&receipts);
+            }
+            let mut cold = cfg.clone();
+            cold.owned_state_path = None;
+            reconcile_config_for_test(cold, rib.clone(), &mut fresh, &mut receipts).await;
+            reconcile_config_for_test(cfg.clone(), rib, &mut fib, &mut owned).await;
+            assert_eq!(fib.kernel.routes, fresh.kernel.routes, "step {step}");
+            assert_eq!(owned.routes, receipts.routes, "step {step}");
+        }
+    }
+
+    // ---- random histories of table policies through the live actor ----
+
+    const HIST_RPOL: [&str; 2] = [
+        r#"
+dataset prefix-set chosen
+policy by-set { default-action reject term t { if route.prefix in chosen { accept } } }
+policy by-community { default-action reject term t { if route.communities has 65000:1 { accept } } }
+policy by-rpki { default-action reject term t { if route.rpki == valid { accept } } }
+policy by-aspa { default-action accept term t { if route.aspa == invalid { reject } } }
+policy by-med { default-action reject term t { if route.med <= 50 { accept } } }
+policy by-path { default-action reject term t { if route.as-path contains 65011 { accept } } }
+policy by-asn { default-action reject term t { if peer.asn == 65011 { accept } } }
+policy by-group { default-action reject term t { if peer.group == "core" { accept } } }
+policy by-next-hop { default-action reject term t { if route.next-hop == 192.0.2.1 { accept } } }
+"#,
+        r#"
+dataset prefix-set chosen
+policy by-set { default-action accept term t { if route.prefix in chosen { reject } } }
+policy by-community { default-action accept term t { if route.communities has 65000:1 { reject } } }
+policy by-rpki { default-action accept term t { if route.rpki == valid { reject } } }
+policy by-aspa { default-action reject term t { if route.aspa == invalid { accept } } }
+policy by-med { default-action accept term t { if route.med <= 50 { reject } } }
+policy by-path { default-action accept term t { if route.as-path contains 65011 { reject } } }
+policy by-asn { default-action accept term t { if peer.asn == 65011 { reject } } }
+policy by-group { default-action accept term t { if peer.group == "core" { reject } } }
+policy by-next-hop { default-action accept term t { if route.next-hop == 192.0.2.1 { reject } } }
+"#,
+    ];
+    const HIST_NAMES: [&str; 9] = [
+        "by-set",
+        "by-community",
+        "by-rpki",
+        "by-aspa",
+        "by-med",
+        "by-path",
+        "by-asn",
+        "by-group",
+        "by-next-hop",
+    ];
+    const HIST_SETS: [[usize; 4]; 2] = [[0, 2, 5, 7], [1, 2, 4, 6]];
+
+    fn hist_prefixes() -> [Prefix; 9] {
+        let p4 = |third, len| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 1, third, 0), len));
+        let p6 = |seg, len| {
+            Prefix::V6(Ipv6Prefix::new(
+                Ipv6Addr::new(0x2001, 0xdb8, seg, 0, 0, 0, 0, 0),
+                len,
+            ))
+        };
+        [
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0)),
+            p4(0, 24),
+            p4(0, 25),
+            p4(2, 24),
+            p4(3, 24),
+            Prefix::V6(Ipv6Prefix::new(Ipv6Addr::UNSPECIFIED, 0)),
+            p6(1, 48),
+            p6(1, 64),
+            // A foreign program owns this one in the first table.
+            p4(9, 24),
+        ]
+    }
+
+    #[derive(Clone, Copy)]
+    struct HistPath {
+        peer: usize,
+        hop: usize,
+        community: bool,
+        rpki: usize,
+        aspa: usize,
+        med: u32,
+    }
+
+    fn hist_route(prefix: Prefix, path: HistPath) -> Route {
+        use rustbgpd_wire::{AsPath, AsPathSegment, AspaValidation, Origin, PathAttribute};
+        let v4 = matches!(prefix, Prefix::V4(_));
+        let hop = match (v4, path.hop) {
+            (true, 0) => "192.0.2.1",
+            (true, _) => "192.0.2.2",
+            (false, 0) => "2001:db8:f::1",
+            (false, _) => "2001:db8:f::2",
+        };
+        let asn = [65_011, 65_012][path.peer];
+        let mut route = route_from_peer(
+            prefix,
+            ip(hop),
+            RouteOrigin::Ebgp,
+            0,
+            ip(["198.51.100.1", "198.51.100.2"][path.peer]),
+        );
+        let mut attributes = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![asn, 65_100])],
+            }),
+            PathAttribute::Med(path.med),
+        ];
+        if path.community {
+            attributes.push(PathAttribute::Communities(vec![(65_000 << 16) | 1]));
+        }
+        route.attributes = rustbgpd_rib::AttrSet::new(attributes);
+        route.validation_state = [
+            rustbgpd_wire::RpkiValidation::Valid,
+            rustbgpd_wire::RpkiValidation::Invalid,
+            rustbgpd_wire::RpkiValidation::NotFound,
+        ][path.rpki];
+        route.aspa_state = [
+            AspaValidation::Valid,
+            AspaValidation::Invalid,
+            AspaValidation::Unknown,
+        ][path.aspa];
+        route.aspa_context = AspaContextId::intern_scoped(
+            rustbgpd_rpki::aspa_verify::validation_context(asn, None),
+            None,
+        );
+        route
+    }
+
+    /// What the policy text says, without the policy engine.
+    fn hist_admits(
+        name: &str,
+        flipped: bool,
+        set: usize,
+        index: usize,
+        path: HistPath,
+        groups: [bool; 2],
+    ) -> bool {
+        let v4 = !(5..8).contains(&index);
+        let first = match name {
+            "by-set" => HIST_SETS[set].contains(&index),
+            "by-community" => path.community,
+            "by-rpki" => path.rpki == 0,
+            "by-aspa" => path.aspa != 1,
+            "by-med" => path.med <= 50,
+            "by-path" | "by-asn" => path.peer == 0,
+            "by-group" => groups[path.peer],
+            "by-next-hop" => v4 && path.hop == 0,
+            _ => unreachable!(),
+        };
+        first != flipped
+    }
+
+    fn hist_snapshot(flipped: usize, set: usize) -> Arc<crate::config::AcceptedConfigSnapshot> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            crate::test_support::tier_authorized_uds_test_config(
+                "[global]\nasn = 65001\nlisten_port = 179\nrouter_id = \"192.0.2.1\"\n\
+                 [global.telemetry]\nlog_format = \"json\"\n[policy]\nrpol_files = [\"e.rpol\"]\n\
+                 [policy.datasets.chosen]\npath = \"chosen.list\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("e.rpol"), HIST_RPOL[flipped]).unwrap();
+        let prefixes = hist_prefixes();
+        let list: Vec<_> = HIST_SETS[set]
+            .iter()
+            .map(|&i| prefixes[i].to_string())
+            .collect();
+        std::fs::write(dir.path().join("chosen.list"), list.join("\n") + "\n").unwrap();
+        Arc::new(crate::config::AcceptedConfigSnapshot::load(&path, None).unwrap())
+    }
+
+    #[derive(Default)]
+    struct HistRib {
+        paths: BTreeMap<usize, Vec<HistPath>>,
+        groups: [bool; 2],
+    }
+
+    fn hist_rib(
+        state: &Arc<std::sync::Mutex<HistRib>>,
+        events: &broadcast::Sender<Option<Prefix>>,
+    ) -> mpsc::Sender<RibUpdate> {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (state, events) = (Arc::clone(state), events.clone());
+        tokio::spawn(async move {
+            let version = rustbgpd_rib::RoutePageVersion::default();
+            while let Some(update) = rx.recv().await {
+                let all = |max_paths| {
+                    let prefixes = hist_prefixes();
+                    let routes: Vec<_> = state
+                        .lock()
+                        .unwrap()
+                        .paths
+                        .iter()
+                        .flat_map(|(&i, paths)| {
+                            paths.iter().map(move |&path| hist_route(prefixes[i], path))
+                        })
+                        .collect();
+                    routes_to_candidates(&routes, max_paths)
+                };
+                match update {
+                    RibUpdate::QueryFibInstallCandidatesPage {
+                        max_paths, reply, ..
+                    } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::FibInstallCandidatesPage {
+                            candidates: all(max_paths),
+                            next_cursor: None,
+                            observed_version: version,
+                        }));
+                    }
+                    RibUpdate::QueryFibInstallCandidatesExact {
+                        prefixes,
+                        max_paths,
+                        reply,
+                        ..
+                    } => {
+                        let all = all(max_paths);
+                        let _ = reply.send(Ok(rustbgpd_rib::ExactFibInstallCandidates {
+                            candidates: prefixes
+                                .iter()
+                                .map(|p| all.iter().find(|c| c.best.prefix == *p).cloned())
+                                .collect(),
+                            observed_version: version,
+                        }));
+                    }
+                    RibUpdate::QueryPeerGroupsVersioned { reply, .. } => {
+                        let groups = state.lock().unwrap().groups;
+                        let _ = reply.send(Ok(rustbgpd_rib::VersionedPeerGroups {
+                            groups: ["198.51.100.1", "198.51.100.2"]
+                                .iter()
+                                .zip(groups)
+                                .map(|(peer, core)| {
+                                    let name = if core { "core" } else { "edge" };
+                                    (PeerId::from_addr(ip(peer)), name.to_string())
+                                })
+                                .collect(),
+                            observed_version: version,
+                        }));
+                    }
+                    RibUpdate::QueryDataplaneVersions { reply, .. } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::DataplaneVersions {
+                            routes: version,
+                            peer_groups: version,
+                        }));
+                    }
+                    RibUpdate::SubscribeFibCandidateChanges { reply } => {
+                        let _ = reply.send(events.subscribe());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        tx
+    }
+
+    struct HistRng(u64);
+    impl HistRng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from((self.0 >> 11) % n as u64).unwrap()
+        }
+        fn path(&mut self) -> HistPath {
+            HistPath {
+                peer: self.below(2),
+                hop: self.below(2),
+                community: self.below(2) == 0,
+                rpki: self.below(3),
+                aspa: self.below(3),
+                med: [10, 50, 51, 900][self.below(4)],
+            }
+        }
+        fn tables(&mut self) -> Vec<FibTableConfig> {
+            let mut tables = Vec::new();
+            for (name, id, metric) in [("a", 1000, 200), ("b", 1001, 200), ("c", 1000, 300)] {
+                if name != "a" && self.below(3) == 0 {
+                    continue;
+                }
+                let families: &[&str] = [
+                    &["ipv4_unicast", "ipv6_unicast"][..],
+                    &["ipv4_unicast"][..],
+                    &["ipv6_unicast"][..],
+                ][self.below(4).saturating_sub(1)];
+                let mut table = table(name, id, metric, families);
+                if self.below(5) != 0 {
+                    table.policy = Some(HIST_NAMES[self.below(HIST_NAMES.len())].to_string());
+                }
+                if self.below(4) == 0 {
+                    table.allowed_neighbors = vec!["198.51.100.2".to_string()];
+                }
+                table.max_routes = [None, None, None, Some(2), Some(4)][self.below(5)];
+                table.maximum_paths = [None, Some(2)][self.below(2)];
+                tables.push(table);
+            }
+            tables
+        }
+    }
+
+    type HistKernel = BTreeMap<FibRouteKey, FibKernelRoute>;
+
+    async fn hist_replace(
+        handle: &FibRuntimeHandle,
+        tables: Vec<FibTableConfig>,
+    ) -> OwnedFibReplaceOutcome {
+        let (reply, answer) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables { tables, reply })
+            .await
+            .unwrap();
+        answer.await.unwrap()
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one history: its events, the expected rows and the comparison"
+    )]
+    async fn hist_run(seed: u64, steps: usize, delta: bool) -> [usize; 4] {
+        let mut rng = HistRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let prefixes = hist_prefixes();
+        let catalogs: Vec<_> = (0..4).map(|i| hist_snapshot(i / 2, i % 2)).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let foreign_key = FibRouteKey {
+            table_id: 1000,
+            metric: 200,
+            prefix: prefixes[8],
+        };
+        let foreign = FibKernelRoute {
+            target: FibRouteTarget::single(ip("192.0.2.99")),
+            protocol: 4,
+        };
+        // Linux never offers fast updates while the table holds such a row.
+        let foreign = (!delta).then_some(foreign);
+        let mut rows = HistKernel::new();
+        rows.extend(foreign.clone().map(|row| (foreign_key, row)));
+        let kernel = Arc::new(std::sync::Mutex::new(rows));
+        let state = Arc::new(std::sync::Mutex::new(HistRib {
+            paths: (0..9).map(|i| (i, vec![rng.path()])).collect(),
+            groups: [true, false],
+        }));
+        let (events, _) = broadcast::channel(64);
+        let rib = hist_rib(&state, &events);
+        let mut catalog = rng.below(4);
+        let mut tables = rng.tables();
+        let (mut publish, accepted) = watch::channel(Arc::clone(&catalogs[catalog]));
+        let start =
+            |tables: &Vec<FibTableConfig>,
+             accepted: watch::Receiver<Arc<crate::config::AcceptedConfigSnapshot>>| {
+                let mut cfg = config_with(tables.clone());
+                cfg.owned_state_path = Some(dir.path().join("fib-owned.json"));
+                cfg.policies = Policies::resolve(tables, Some(&accepted.borrow())).unwrap();
+                cfg.accepted = Some(accepted);
+                let mirror = Arc::clone(&kernel);
+                let mut fib = FakeFib {
+                    delta_current: delta,
+                    on_apply: Some(Box::new(move |op| {
+                        let mut rows = mirror.lock().unwrap();
+                        match op {
+                            FibOp::Add(r) | FibOp::Adopt(r) | FibOp::Replace { desired: r, .. } => {
+                                rows.insert(
+                                    r.key,
+                                    FibKernelRoute {
+                                        target: r.target.clone(),
+                                        protocol: r.protocol,
+                                    },
+                                );
+                            }
+                            FibOp::Remove(r) => {
+                                rows.remove(&r.key);
+                            }
+                            FibOp::Forget(_) => {}
+                        }
+                    })),
+                    ..FakeFib::default()
+                };
+                fib.kernel.routes.clone_from(&kernel.lock().unwrap());
+                let (status_tx, status_rx) = watch::channel(Arc::new(FibStatusRows::default()));
+                let (event_tx, _) = broadcast::channel(256);
+                let handle = spawn_with_fib(
+                    cfg,
+                    rib.clone(),
+                    rib.clone(),
+                    fib,
+                    metrics(),
+                    status_tx,
+                    event_tx,
+                    CancellationToken::new(),
+                    None,
+                );
+                (handle, status_rx)
+            };
+        let (mut handle, mut status) = start(&tables, accepted);
+        let mut counts = [0; 4];
+        let mut before = BTreeSet::new();
+        let limit = |table: &FibTableConfig| table.max_routes.map_or(usize::MAX, |n| n as usize);
+        for step in 0..steps {
+            let mut regrouped = false;
+            // The highest limit each table had during this step.
+            let mut highest: BTreeMap<_, _> =
+                tables.iter().map(|t| (t.table_id, limit(t))).collect();
+            let mut trace = String::new();
+            for _ in 0..=rng.below(3) {
+                let op = rng.below(12);
+                trace.extend([" ", &op.to_string()]);
+                match op {
+                    0..=4 => {
+                        let index = rng.below(9);
+                        {
+                            let mut rib = state.lock().unwrap();
+                            match rng.below(5) {
+                                0 => {
+                                    rib.paths.remove(&index);
+                                }
+                                1 => {
+                                    let other = rng.path();
+                                    rib.paths.insert(index, vec![rng.path(), other]);
+                                }
+                                // The next hop stays: only what a policy reads changes.
+                                2 | 3 if rib.paths.contains_key(&index) => {
+                                    let fresh = rng.path();
+                                    let best = &mut rib.paths.get_mut(&index).unwrap()[0];
+                                    match rng.below(4) {
+                                        0 => best.community ^= true,
+                                        1 => best.rpki = fresh.rpki,
+                                        2 => best.aspa = fresh.aspa,
+                                        _ => best.med = fresh.med,
+                                    }
+                                }
+                                _ => {
+                                    rib.paths.insert(index, vec![rng.path()]);
+                                }
+                            }
+                        }
+                        let _ = events.send(Some(prefixes[index]));
+                    }
+                    5..=7 => {
+                        catalog = rng.below(4);
+                        publish.send_replace(Arc::clone(&catalogs[catalog]));
+                    }
+                    8 => {
+                        let next = rng.tables();
+                        assert_eq!(
+                            hist_replace(&handle, next.clone()).await,
+                            OwnedFibReplaceOutcome::Applied
+                        );
+                        tables = next;
+                        for table in &tables {
+                            let highest = highest.entry(table.table_id).or_insert(0);
+                            *highest = limit(table).max(*highest);
+                        }
+                    }
+                    9 => {
+                        // A name that the accepted catalog doesn't have.
+                        let mut next = rng.tables();
+                        next[0].policy = Some("absent".to_string());
+                        let answer = hist_replace(&handle, next).await;
+                        assert!(
+                            matches!(answer, OwnedFibReplaceOutcome::RejectedNoEffect(_)),
+                            "seed {seed} step {step}: {answer:?}"
+                        );
+                    }
+                    10 => {
+                        let member = rng.below(2);
+                        state.lock().unwrap().groups[member] ^= true;
+                        regrouped = true;
+                    }
+                    _ => {
+                        // A stop that keeps the rows, or a crash; then an offline edit.
+                        tokio::time::sleep(Duration::from_millis(rng.below(400) as u64)).await;
+                        if rng.below(2) == 0 {
+                            handle.keep_routes();
+                            (&mut handle.task).await.unwrap();
+                        } else {
+                            handle.task.abort();
+                            let _ = (&mut handle.task).await;
+                        }
+                        if rng.below(2) == 0 {
+                            catalog = rng.below(4);
+                        }
+                        if rng.below(2) == 0 {
+                            for (table, fresh) in tables.iter_mut().zip(rng.tables()) {
+                                table.policy = fresh.policy;
+                            }
+                        }
+                        let (tx, rx) = watch::channel(Arc::clone(&catalogs[catalog]));
+                        publish = tx;
+                        (handle, status) = start(&tables, rx);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis([0, 10, 150, 300][rng.below(4)])).await;
+            }
+            tokio::time::sleep(Duration::from_secs(if regrouped { 31 } else { 2 })).await;
+
+            let at = format!("seed {seed} step {step}:{trace}");
+            let ours: BTreeMap<_, _> = {
+                let mut rows = kernel.lock().unwrap().clone();
+                if foreign.is_some() {
+                    assert_eq!(rows.remove(&foreign_key), foreign, "{at}: foreign row");
+                }
+                rows
+            };
+            let now: BTreeSet<FibRouteKey> = ours.keys().copied().collect();
+            let mut expected = BTreeMap::new();
+            let mut frozen = BTreeSet::new();
+            {
+                let rib = state.lock().unwrap();
+                for table in &tables {
+                    let mut denied = 0;
+                    let mut admitted = BTreeMap::new();
+                    let allowed =
+                        |path: &HistPath| table.allowed_neighbors.is_empty() || path.peer == 1;
+                    for (&index, paths) in &rib.paths {
+                        let best = paths[0];
+                        if !table_allows_prefix(table, prefixes[index]) || !allowed(&best) {
+                            continue;
+                        }
+                        if let Some(name) = &table.policy
+                            && !hist_admits(
+                                name,
+                                catalog / 2 == 1,
+                                catalog % 2,
+                                index,
+                                best,
+                                rib.groups,
+                            )
+                        {
+                            denied += 1;
+                            continue;
+                        }
+                        let hop = |path| hist_route(prefixes[index], path).next_hop;
+                        let hops: BTreeSet<_> = if table.maximum_paths.is_some() {
+                            paths
+                                .iter()
+                                .filter(|p| allowed(p))
+                                .map(|&p| hop(p))
+                                .collect()
+                        } else {
+                            BTreeSet::from([hop(best)])
+                        };
+                        let key = FibRouteKey {
+                            table_id: table.table_id,
+                            metric: table.metric,
+                            prefix: prefixes[index],
+                        };
+                        admitted.insert(key, hops);
+                    }
+                    let shown = status
+                        .borrow()
+                        .iter()
+                        .filter(|row| {
+                            row.table_name.as_str() == table.name && row.reason == "policy_denied"
+                        })
+                        .count();
+                    assert_eq!(shown, denied, "{at}: denied count of {}", table.name);
+                    counts[0] += denied;
+                    counts[1] += admitted.len();
+                    if admitted.len() > limit(table) {
+                        counts[2] += 1;
+                        let scope: Vec<_> = ours
+                            .keys()
+                            .filter(|k| k.table_id == table.table_id && k.metric == table.metric)
+                            .collect();
+                        // A lower limit keeps old rows but never lets a new one in.
+                        assert!(
+                            scope.len() <= highest[&table.table_id]
+                                || scope.iter().all(|key| before.contains(*key)),
+                            "{at}: a full table grew"
+                        );
+                        for key in scope {
+                            assert!(admitted.contains_key(key), "{at}: {key:?} not admitted");
+                        }
+                        frozen.insert((table.table_id, table.metric));
+                    } else {
+                        if foreign.is_some() {
+                            admitted.remove(&foreign_key);
+                        }
+                        expected.append(&mut admitted);
+                    }
+                }
+            }
+            let got: BTreeMap<_, _> = ours
+                .iter()
+                .filter(|(key, _)| !frozen.contains(&(key.table_id, key.metric)))
+                .map(|(key, row)| (*key, row.target.next_hops.iter().map(|h| h.addr).collect()))
+                .collect();
+            assert_eq!(got, expected, "{at} catalog {catalog} tables {tables:?}");
+            // The same input on an empty kernel.
+            if frozen.is_empty() {
+                let mut cold = config_with(tables.clone());
+                cold.policies = Policies::resolve(&tables, Some(&catalogs[catalog])).unwrap();
+                let mut fib = FakeFib::default();
+                fib.kernel
+                    .routes
+                    .extend(foreign.clone().map(|row| (foreign_key, row)));
+                let mut owned = FibOwnedState::default();
+                reconcile_config_for_test(cold, rib.clone(), &mut fib, &mut owned).await;
+                if foreign.is_some() {
+                    fib.kernel.routes.remove(&foreign_key);
+                }
+                assert_eq!(ours, fib.kernel.routes, "{at}: fresh start");
+                counts[3] += 1;
+            }
+            before = now;
+        }
+        handle.task.abort();
+        counts
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fib_policy_live_histories_match_the_policy_text_and_a_fresh_start() {
+        let env = |name: &str, default: u64| {
+            std::env::var(name).map_or(default, |value| value.parse().unwrap())
+        };
+        let first = env("FIB_POLICY_SEED", 1);
+        let steps = usize::try_from(env("FIB_POLICY_STEPS", 40)).unwrap();
+        let mut seen = [0; 4];
+        for seed in first..first + env("FIB_POLICY_COUNT", 6) {
+            let run = hist_run(seed, steps, seed % 2 == 0).await;
+            for (total, n) in seen.iter_mut().zip(run) {
+                *total += n;
+            }
+        }
+        eprintln!("denied, admitted, frozen tables, fresh starts: {seen:?}");
+        assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
+    }
+
     fn one_owned_route() -> FibOwnedState {
         let route = fib_route(v4(24), ip("192.0.2.1"));
         let mut owned = FibOwnedState::default();
@@ -9886,6 +10765,8 @@ metric = 200
         let config = FibRuntimeConfig {
             tables: released.fib_tables,
             owned_state_path: Some(path.clone()),
+            policies: Policies::default(),
+            accepted: None,
             owned_state_directory: None,
             multipath_relax: false,
             link_bandwidth_weighted: false,
@@ -9956,6 +10837,8 @@ metric = 200
             let config = FibRuntimeConfig {
                 tables: released.fib_tables,
                 owned_state_path: Some(path.clone()),
+                policies: Policies::default(),
+                accepted: None,
                 owned_state_directory: None,
                 multipath_relax: false,
                 link_bandwidth_weighted: false,
@@ -16680,6 +17563,42 @@ metric = 200
         ));
     }
 
+    /// Linux can have the new row of a write without an answer, so the next hop
+    /// of that row counts as well as the recorded one.
+    #[test]
+    fn drift_wakes_for_the_next_hop_of_an_unconfirmed_replacement() {
+        let event = |kind, prefix| KernelRouteEvent {
+            oif: Some(7),
+            on_link: kind == KernelRouteEventKind::New,
+            ..drift_event(kind, 254, 0, prefix, false)
+        };
+        let subnet = Some(Prefix::V4(Ipv4Prefix::new(
+            Ipv4Addr::new(198, 51, 100, 0),
+            24,
+        )));
+        let scoped = FibNextHop::scoped(ip("fe80::2"), 7);
+        for (event, target) in [
+            (
+                event(KernelRouteEventKind::New, subnet),
+                fib_route(v4(24), ip("198.51.100.1")).target.clone(),
+            ),
+            (
+                event(KernelRouteEventKind::LinkUp, None),
+                FibRouteTarget::from_set_with_best_hop(scoped, [scoped]),
+            ),
+        ] {
+            let mut owned = owned_with(v4(24)); // via 192.0.2.1
+            assert!(!kernel_route_drift_wakes(&event, &config().tables, &owned));
+            let mut replacement = owned.routes.values().next().unwrap().clone();
+            replacement.target = target;
+            owned.in_flight.insert(replacement.key, replacement);
+            assert!(
+                kernel_route_drift_wakes(&event, &config().tables, &owned),
+                "{event:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn kernel_drift_event_wakes_actor_before_periodic_interval() {
         let (rib_tx, query_count, _candidates_tx) =
@@ -18155,6 +19074,8 @@ metric = 200
         let config = FibRuntimeConfig {
             tables: vec![table],
             owned_state_path: None,
+            policies: Policies::default(),
+            accepted: None,
             owned_state_directory: None,
             multipath_relax: false,
             link_bandwidth_weighted: false,
@@ -18182,6 +19103,8 @@ metric = 200
         let config = FibRuntimeConfig {
             tables: vec![table],
             owned_state_path: None,
+            policies: Policies::default(),
+            accepted: None,
             owned_state_directory: None,
             multipath_relax: false,
             link_bandwidth_weighted: false,
@@ -18457,6 +19380,8 @@ metric = 200
         let config = FibRuntimeConfig {
             tables: vec![table],
             owned_state_path: None,
+            policies: Policies::default(),
+            accepted: None,
             owned_state_directory: None,
             multipath_relax: false,
             link_bandwidth_weighted: false,
@@ -19982,6 +20907,8 @@ metric = 200
             &FibRuntimeConfig {
                 tables: vec![],
                 owned_state_path: None,
+                policies: Policies::default(),
+                accepted: None,
                 owned_state_directory: None,
                 multipath_relax: false,
                 link_bandwidth_weighted: false,
@@ -20894,6 +21821,8 @@ metric = 200
                 table
             }],
             owned_state_path: None,
+            policies: Policies::default(),
+            accepted: None,
             owned_state_directory: None,
             multipath_relax: false,
             link_bandwidth_weighted: false,
@@ -21018,10 +21947,8 @@ metric = 200
                 table.maximum_paths = Some(2);
                 table
             }],
-            owned_state_path: None,
-            owned_state_directory: None,
-            multipath_relax: false,
             link_bandwidth_weighted: true,
+            ..config()
         };
         // Best .1 weighted 256, sibling .3 weighted 64 (a 4:1 bandwidth ratio).
         // Both gateways are on-link in 192.0.2.0/24 (fib0).

@@ -67,6 +67,31 @@ fn chain_budget_only(error: Option<ConfigError>) -> Result<(), ConfigError> {
     }
 }
 
+/// Whether a compiled policy can change route attributes anywhere.
+fn fib_policy_modifies_route(chain: &PolicyChain) -> bool {
+    use rustbgpd_policy::ir::{Term, TermAction};
+    let modifies = |term: &Term| match &term.action {
+        TermAction::Permit(mods) | TermAction::Done(mods) | TermAction::Continue(mods) => {
+            !mods.is_empty()
+        }
+        TermAction::CommunityVar { .. }
+        | TermAction::RemoveLargeCommunityAdmin { .. }
+        | TermAction::RemoveAllCommunities { .. }
+        | TermAction::RemoveCommunitiesInSet { .. } => true,
+        TermAction::Deny
+        | TermAction::Bind { .. }
+        | TermAction::ForEach(_)
+        | TermAction::Break
+        | TermAction::ContinueLoop => false,
+    };
+    chain
+        .compiled()
+        .policies
+        .iter()
+        .flat_map(|policy| &policy.terms)
+        .any(|term| term.any_term(&modifies))
+}
+
 /// How IPv6 link-local interface scope resolution behaves for a static
 /// neighbor.
 #[derive(Clone, Copy, Debug)]
@@ -306,6 +331,70 @@ impl Config {
             self.global.asn,
             store,
         )
+    }
+
+    /// Resolve the decision-only `.rpol` policy bound to a `[[fib_tables]]`
+    /// entry.
+    ///
+    /// `name` must be a bare, parameterless named `.rpol` policy from
+    /// `[policy] rpol_files`. TOML `[policy.definitions]` entries, call-form
+    /// references, and policies that change route attributes are refused:
+    /// a FIB table policy only decides whether the selected best route is
+    /// installed. The chain resolves against this config snapshot's compiled
+    /// rpol registry and dataset bindings.
+    pub fn fib_policy(&self, name: &str) -> Result<PolicyChain, ConfigError> {
+        let invalid = |reason: String| ConfigError::InvalidPolicyEntry {
+            reason: format!("FIB table policy {name:?}: {reason}"),
+        };
+        if name.is_empty() || name.trim() != name {
+            return Err(invalid(
+                "must be a non-empty .rpol policy name without surrounding whitespace".to_string(),
+            ));
+        }
+        let (base, args) = rustbgpd_policy::rpol::parse_call_args(name)
+            .map_err(|detail| invalid(format!("invalid policy reference: {detail:?}")))?;
+        if base != name || !args.is_empty() {
+            return Err(invalid(
+                "only a bare named .rpol policy is accepted; parameterized calls are not"
+                    .to_string(),
+            ));
+        }
+        let Some(entry) = self.policy.rpol.policies.get(base) else {
+            if self.policy.definitions.contains_key(name) {
+                return Err(invalid(
+                    "names a TOML [policy.definitions] policy; only a .rpol policy is accepted"
+                        .to_string(),
+                ));
+            }
+            return Err(ConfigError::UndefinedPolicy {
+                name: name.to_string(),
+            });
+        };
+        if entry.params != 0 {
+            return Err(invalid(format!(
+                "policy takes {} parameter(s); only a parameterless named .rpol policy is accepted",
+                entry.params
+            )));
+        }
+        let owned = name.to_string();
+        let chain = resolve_chain(
+            std::slice::from_ref(&owned),
+            &std::collections::HashMap::new(),
+            &self.policy.rpol,
+            &self.policy.dataset_bindings,
+            &self.policy.neighbor_sets,
+            &self.peer_groups,
+            ChainDirection::Import,
+            self.global.asn,
+        )?
+        .expect("non-empty FIB policy chain resolves to some chain");
+        if fib_policy_modifies_route(&chain) {
+            return Err(invalid(
+                "changes route attributes; a FIB table policy may only accept or reject"
+                    .to_string(),
+            ));
+        }
+        Ok(chain)
     }
 
     /// Build the implicit RFC 8326 chain-tail import rule:
@@ -600,6 +689,12 @@ impl Config {
                 )
                 .err(),
             )?;
+        }
+        for table in &self.fib_tables {
+            let Some(name) = table.policy.as_deref() else {
+                continue;
+            };
+            chain_budget_only(self.fib_policy(name).err())?;
         }
         for (name, group) in &self.peer_groups {
             if let Some(las) = group.local_asn

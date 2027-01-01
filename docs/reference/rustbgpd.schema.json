@@ -1253,6 +1253,13 @@
           "description": "Operator-facing handle for status output and CLI/API filters.\nUnique across `[[fib_tables]]`.",
           "type": "string"
         },
+        "policy": {
+          "description": "Optional name of a decision-only `.rpol` policy bound to this table.\nThe policy is evaluated on the selected best route after family,\nsource, and next-hop eligibility filters: a permit installs the\nprefix, a deny leaves it out. Only a bare, parameterless named\n`.rpol` policy from `[policy] rpol_files` is accepted; TOML\ndefinitions, call-form references, and policies that change route\nattributes are rejected at config validation. Unset installs every\neligible route. Alpha, like the rest of `[[fib_tables]]`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "protocol": {
           "description": "Kernel route protocol number written on daemon-owned rows and used to\nrecognize drift. Default 186 (`RTPROT_BGP`, or `proto bgp`).\n0 to 4 are kernel, boot, or static protocols; 197 is reserved for `SRv6`\nedge. Both are rejected; 5 to 255 otherwise are accepted.",
           "type": "integer",

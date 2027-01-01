@@ -235,6 +235,7 @@ continuously poll the RIB.
 ### Config Transactions
 
 ```bash
+rbgp config check config.toml    # offline; runs rustbgpd --check next to rbgp
 rbgp config plan config.toml
 ```
 
@@ -549,6 +550,11 @@ rbgp flowspec delete -a ipv4_flowspec --match "dest=192.0.2.0/24" --match "port=
 rbgp fib-table list
 rbgp fib-table set edge --table-id 1000 --metric 200 --families ipv4_unicast,ipv6_unicast
 ```
+
+Use `rbgp fib-table set ... --policy NAME` to select a decision-only `.rpol`
+policy. Each set replaces the table, so repeat `--policy` to keep the filter.
+Upgrade the daemon first: an older daemon can ignore the field and install
+unfiltered routes before the CLI reports the mismatch.
 
 In `fib-table list --json`, `families: []` means both unicast families and an
 empty `allowed_*` list means every peer or group.

@@ -5662,6 +5662,8 @@ async fn run<T>(
     } else {
         None
     };
+    let fib_policies = fib_runtime::Policies::resolve(&config.fib_tables, Some(&accepted))
+        .unwrap_or_else(|error| fatal_startup_error("invalid FIB policy", error));
     // ── STARTUP TEARDOWN-OWNERSHIP BOUNDARY ───────────────────────
     // Every startup preflight above runs before the first actor that can
     // require bounded shutdown. All remaining fatal startup arms are the
@@ -6222,10 +6224,21 @@ async fn run<T>(
             .with_settlement(runtime_config_settlement.clone()),
     );
 
+    // FIB and the transaction planner share the accepted external inputs
+    // (ADR-0130). The sender is handed to the config bridge below; without a
+    // config file there is no accepted authority and every candidate stays
+    // unverified (presence-fenced).
+    let mut accepted_watch = config
+        .file_path
+        .is_some()
+        .then(|| watch::channel(Arc::clone(&accepted)));
+
     // Router Advertisement discovery can start a session as soon as the peer manager runs.
     let fib_startup = fib_runtime::prepare(
         fib_runtime::FibRuntimeConfig {
             tables: config.fib_tables.clone(),
+            policies: fib_policies,
+            accepted: accepted_watch.as_ref().map(|(_, rx)| rx.clone()),
             owned_state_path: Some(config.runtime_state_dir().join("fib-owned.json")),
             owned_state_directory: runtime_state_directory.clone(),
             multipath_relax: config.global.multipath_relax,
@@ -6251,17 +6264,6 @@ async fn run<T>(
     let (bfd_desired_tx, bfd_desired_rx) = tokio::sync::watch::channel(bfd_initial.clone());
     let (bfd_state_change_tx, bfd_state_change_rx) = bfd_runtime::state_change_channel();
     let (bfd_reload_tx, bfd_reload_rx) = tokio::sync::mpsc::channel(1);
-
-    // Accepted-config authority watch (ADR-0121), created before the peer
-    // manager so the config-transaction planner can verify a candidate's
-    // captured external-input identity against the accepted snapshot
-    // (ADR-0130). The sender is handed to the config bridge below; without a
-    // config file there is no accepted authority and every candidate stays
-    // unverified (presence-fenced).
-    let mut accepted_watch = config
-        .file_path
-        .is_some()
-        .then(|| watch::channel(Arc::clone(&accepted)));
 
     // The interface-only neighbors the peer manager runs, published as its
     // ports follow reloads; the host IPv6 monitor inspects their interfaces.
@@ -12125,6 +12127,7 @@ mod tests {
             "config.resolve_evpn_instances()",
             "config.resolve_evpn_ip_vrfs()",
             "config.resolve_managed_netdevs()",
+            "fib_runtime::Policies::resolve(",
             ".resolve_ethernet_segments_with(&evpn_auto_lacp_esis)",
             "bfd_runtime::prepare_runtime(&bfd_sockets)",
             "let listener_result =",

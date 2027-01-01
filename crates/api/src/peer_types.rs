@@ -2742,6 +2742,9 @@ pub struct FibTableSnapshot {
     pub maximum_paths_ebgp: Option<u32>,
     /// Per-class iBGP ECMP cap; None falls back to `maximum_paths`.
     pub maximum_paths_ibgp: Option<u32>,
+    /// Optional decision-only rpol policy name evaluated on the best route.
+    /// None means no policy filter.
+    pub policy: Option<String>,
 }
 
 /// Why a config event never reached the config file. Either way nothing was

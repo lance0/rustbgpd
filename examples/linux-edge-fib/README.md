@@ -5,6 +5,16 @@ intended shape: rustbgpd learns BGP best routes, filters them through an
 explicit `[[fib_tables]]` allow-list, and installs eligible routes into a
 dedicated Linux route table. It does not write the main table.
 
+Edit [install.rpol](install.rpol) to choose which transit prefixes to install.
+The example admits two exact prefixes to table 1000. Other imported routes stay
+in the Loc-RIB. Both import policies and the table policy must allow a default
+route before Linux can use it. The example rejects defaults at import.
+
+The table policy does not change what rustbgpd advertises. Before you export
+a prefix to a neighbor that forwards through this router, make sure that Linux
+has a route for it. To add a table policy to a running daemon, reload the
+`.rpol` file first and name the policy on the table in a second reload.
+
 ## Validate
 
 ```bash
@@ -44,6 +54,7 @@ are present.
 
 ```bash
 rbgp rib fib
+rbgp rib fib --reason policy_denied
 rbgp -j rib fib
 ip route show table 1000
 ip -6 route show table 1000

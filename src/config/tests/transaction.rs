@@ -1472,6 +1472,7 @@ fn targeted_fib_transaction_with_unchanged_external_inputs_remains_committable()
         maximum_paths: None,
         maximum_paths_ebgp: None,
         maximum_paths_ibgp: None,
+        policy: None,
     });
     let mut candidate = current.clone();
     candidate.fib_tables[0].metric = 201;
