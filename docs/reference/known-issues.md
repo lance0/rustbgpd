@@ -1657,11 +1657,13 @@ resolved.
 
 - **RFC 7999 BLACKHOLE FIB discard has first-slice guardrails only.**
   `[global] honor_blackhole = true` plus
-  `[global] install_blackhole_discard = true` now installs Linux kernel
-  blackhole routes for accepted EBGP best routes carrying `BLACKHOLE`,
-  but the authorization model is intentionally narrow: EBGP + import
-  policy acceptance + host-prefix-only by default. V1 declines a second FIB
-  allow-list in favor of accepted import and peer-group policy. Optional
+  `[global] install_blackhole_discard = true` installs blackhole routes
+  in `main` for accepted eBGP best routes carrying `BLACKHOLE` (host
+  prefixes only by default). A [routing policy rule](configuration.md#forward-traffic-through-a-table)
+  can select a unicast route in another table first, even for the same
+  prefix. Check the traffic path as well as `rbgp rib blackholes`.
+  Import and peer-group policies control acceptance. There is no separate
+  FIB allow-list for discards. Optional
   actor-wide active and token-bucket install limits are available, but their
   edits are restart-required and pinned across SIGHUP; per-peer limits remain
   a follow-up. Crash recovery is receipt-backed, with

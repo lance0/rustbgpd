@@ -2624,6 +2624,11 @@ once on VPN, labeled and BGP-LS route listings.
    out. Plan for an interruption until the new daemon relearns the routes.
    Later [prepared restarts](../reference/configuration.md#prepared-restart)
    can keep them on the same boot.
+   If Graceful Restart is off for all neighbors, `prepare-restart` can
+   succeed but the daemon writes no restart marker and drains the tables.
+   Even with a marker, a prepared stop tries to remove local BLACKHOLE
+   discards and EVPN forwarding entries. Make sure the alternate path
+   drops the same traffic before you switch.
 
    Check the **running daemon** version, especially if you have already
    replaced the package. `prepare-restart` requires both daemon and CLI
@@ -2767,6 +2772,30 @@ once on VPN, labeled and BGP-LS route listings.
    Wait for every expected session to return to `Established`; `systemd`
    active alone does not prove routing convergence.
 
+   **Before returning traffic after upgrade or rollback**, compare the
+   routes with your pre-stop list. Sessions can be `Established` while
+   `rbgp rib fib` still says `No general FIB routes`. Run the checks for
+   the features you use, substituting your table and VXLAN device:
+
+   ```sh
+   sudo -u rustbgpd rbgp rib fib
+   ip -N -4 route show table 1000
+   ip -N -6 route show table 1000
+   sudo -u rustbgpd rbgp rib blackholes
+   ip -4 route show table main type blackhole proto bgp
+   ip -6 route show table main type blackhole proto bgp
+   sudo -u rustbgpd rbgp evpn instances
+   sudo -u rustbgpd rbgp evpn vrfs
+   ip -d neigh show dev vni5000
+   ```
+
+   Check the next hops, metrics and protocol numbers in each table.
+   After a crash, `restart_hold` means the daemon has not yet confirmed
+   the route from replay. Check the [routing rules](../reference/configuration.md#forward-traffic-through-a-table)
+   and test both forwarding and discard from the traffic source. For an
+   EVPN IP-VRF, check the remote prefixes in its Linux table and test
+   traffic in both directions.
+
 ### Rollback
 
 A rollback is another compatibility migration, not merely a package command.
@@ -2818,6 +2847,12 @@ Builds that recognize newer-format history rows (see
 unreadable and skip recording, with a warning, until they are moved aside.
 For example, v0.87.0 preserves v4 and v5 rows but cannot read them or
 record more history while they remain in the directory.
+
+Version 0.90.4 can read the history entry but reject the config inside
+it. Preview with `rbgp config diff --history N` even if `rbgp config history`
+lists the entry as eligible. An error about a missing or changed external
+source can also mean that the entry uses a newer setting such as
+`[[fib_tables]].protocol`. Use the saved, checked config instead.
 
 For a rollback to v0.64.0 that needs an epoch-aware config converted, v0.83.0
 was the last release with the Linux `downgrade-v0.64` action. Extract both
@@ -2902,9 +2937,21 @@ checks still apply. Without `[[fib_tables]]`, prepare the stop as usual.
 routes. Plain Graceful Restart neighbors drop this router's routes on an
 unprepared stop.
 
+For BLACKHOLE discards or EVPN, go beyond `rbgp health` in step 2.
+Wait for the expected routes to return before step 3. A stop can leave
+entries from the crashed process that the new process has not yet claimed.
+Check them separately from the unicast tables in step 4. Keep
+`blackhole-owned.json` in the state directory. If the rollback turns
+off discards, [check for leftover rows](../reference/configuration.md#honor_blackhole--rfc-7999-receiver-scoping)
+before starting the older daemon.
+
 Do **not** prepare this stop. Version 0.90.4 ignores `fib-owned.json.delta`.
 It can recover matching routes from a v5 receipt, but quarantines a v6
-receipt as a whole, even for routes with protocol 186. See [which receipt
+receipt as a whole, even for routes with protocol 186. After a successful
+drain, 0.90.4 can still log `quarantined stale general FIB owned-state`
+with `unsupported_version` and move an empty v6 receipt to
+`fib-owned.json.stale`. Use the kernel checks below to verify the drain.
+See [which receipt
 version the daemon writes](../reference/configuration.md#changing-the-route-protocol).
 
 1. Write down every combination of `table_id`, `metric` and `protocol` used
@@ -2919,9 +2966,9 @@ version the daemon writes](../reference/configuration.md#changing-the-route-prot
    sudo -u rustbgpd rbgp health
    ```
 
-   Continue when `rbgp health` answers. If systemd refuses the start with
-   `start-limit-hit`, run `sudo systemctl reset-failed rustbgpd` and start it
-   again. If this version no longer starts, use
+   Continue when `rbgp health` answers. If the journal says
+   `Start request repeated too quickly`, run
+   `sudo systemctl reset-failed rustbgpd` and start it again. If this version no longer starts, use
    [the cleanup below](#remove-leftover-kernel-routes).
 3. Stop it without preparation. The first command cancels any earlier
    `prepare-restart`:
