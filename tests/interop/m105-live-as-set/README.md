@@ -2,7 +2,7 @@
 
 M105 sends the same two IPv4 routes from one raw route-server client to five
 route-server implementations: rustbgpd, BIRD 3.4.1, OpenBGPD 9.3,
-GoBGP 4.12.0, and FRR 10.7.1. The first route has an ordinary AS_SEQUENCE; the
+GoBGP 4.13.0, and FRR 10.7.1. The first route has an ordinary AS_SEQUENCE; the
 second has a two-member AS_SET. No daemon's AS_SET policy default is changed.
 
 The live driver records whether each receiver installs the AS_SET route, checks
@@ -14,7 +14,7 @@ Run from the repository root:
 
 Build the current `bird:m101` image using the
 [pinned BIRD 3 recipe](../../../docs/interop.md#pinned-bird-3-images-m43-and-m101)
-before deploying. Build `gobgp:v4.12.0-m104` using the
+before deploying. Build `gobgp:v4.13.0-m104` using the
 [M104 recipe](../m104-arouteserver-current-rs-differential/README.md).
 
 ```console
@@ -31,8 +31,9 @@ pages, but remains outside hosted CI and is not a conformance ranking.
 
 ## Local observation, 2026-12-27
 
-All five accepted the ordinary route. Only GoBGP installed the AS_SET
-route. FRR changed its [default in 10.5](https://github.com/FRRouting/frr/releases/tag/frr-10.5.0).
+Measured with rustbgpd 0.90.4, BIRD 3.4.1, OpenBGPD 9.3, GoBGP 4.12.0, and
+FRR 10.7.1: all five accepted the ordinary route, and only GoBGP installed
+the AS_SET route. FRR changed its [default in 10.5](https://github.com/FRRouting/frr/releases/tag/frr-10.5.0).
 Both prefixes were absent after withdrawal and all five sessions stayed up.
 
 ## Earlier observation

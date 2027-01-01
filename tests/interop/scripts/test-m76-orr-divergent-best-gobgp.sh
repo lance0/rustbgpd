@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M76 interop test — RFC 9107 Optimal Route Reflection divergent-best
-# receipt against checksum-built GoBGP v4.12.0.
+# receipt against checksum-built GoBGP v4.13.0.
 #
 # gobgp-src injects a 4-link BGP-LS square via `gobgp global rib add -a ls
 # link ...`; pe1/pe2 announce the SAME prefix 203.0.113.0/24 with next-hops
@@ -33,9 +33,9 @@
 #
 # Prerequisites:
 #   - docker build --target dev -t rustbgpd:dev .
-#   - docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.12.0 \
-#       --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c \
-#       -t gobgp:v4.12.0-m76 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+#   - docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.13.0 \
+#       --build-arg GOBGP_SHA256=9d5e9c41c5d16e283b23399de2cc9199e41f6486c6f048a60eeefb54f948ac2c \
+#       -t gobgp:v4.13.0-m76 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 #   - containerlab deployed:
 #       containerlab deploy -t tests/interop/m76-orr-divergent-best-gobgp.clab.yml
 
@@ -50,11 +50,11 @@ GOBGP_PE1="clab-${TOPO}-gobgp-pe1"
 GOBGP_PE2="clab-${TOPO}-gobgp-pe2"
 GOBGP_C1="clab-${TOPO}-gobgp-c1"
 GOBGP_C2="clab-${TOPO}-gobgp-c2"
-readonly GOBGP_IMAGE="gobgp:v4.12.0-m76"
-readonly GOBGP_VERSION="gobgp version 4.12.0"
-readonly GOBGPD_VERSION="gobgpd version 4.12.0"
-readonly GOBGP_BINARY_SHA256="5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c"
-readonly GOBGPD_BINARY_SHA256="cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898"
+readonly GOBGP_IMAGE="gobgp:v4.13.0-m76"
+readonly GOBGP_VERSION="gobgp version 4.13.0"
+readonly GOBGPD_VERSION="gobgpd version 4.13.0"
+readonly GOBGP_BINARY_SHA256="637df98f6cfb10cc9f9a36cf031b22e706ba9ba2def0aee1808fc469fd51e30a"
+readonly GOBGPD_BINARY_SHA256="201c6ab1fabc94a2d4fa9851b1fc5f6d8b9040e597658d6ca62530bc43601765"
 
 SRC_ADDR="10.0.0.2"
 PE1_ADDR="10.0.1.2"
@@ -77,7 +77,7 @@ RID_B="2.2.2.2"
 RID_X="9.9.9.1"
 RID_Y="9.9.9.2"
 
-# GoBGP v4.12.0 `gobgp global rib add -a ls link` descriptor arguments for
+# GoBGP v4.13.0 `gobgp global rib add -a ls link` descriptor arguments for
 # one directed link. $1=local rid, $2=remote rid, $3=ipv4-interface-address
 # (local side), $4=ipv4-neighbor-address (remote side), $5=IGP metric
 # (TLV 1095 in the BGP-LS Attribute).
@@ -124,7 +124,7 @@ preflight_gobgp_identity() {
         require_exact "$(docker exec "$container" sha256sum /usr/local/bin/gobgpd | cut -d' ' -f1)" \
             "$GOBGPD_BINARY_SHA256" "$container gobgpd binary SHA-256"
     done
-    log "Verified exact GoBGP 4.12.0 image, amd64 runtime, and binary identities"
+    log "Verified exact GoBGP 4.13.0 image, amd64 runtime, and binary identities"
 }
 
 start_gobgpd() {

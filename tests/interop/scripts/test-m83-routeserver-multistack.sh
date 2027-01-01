@@ -3,13 +3,13 @@
 # proves: RFC 7947 transparency, OTC, per-member views, ROV rejection and per-client-best path hiding for BIRD, GoBGP and FRR members under a reduced lab policy; does not qualify the production cookbook policy
 # claims: selected advertised
 # evidence: docs/interop.md#test-matrix
-# pinned: BIRD 2.19.3, GoBGP 4.10.0 (the lab now pins 4.12.0), digest-pinned FRR 10.7.0, and StayRTR from its latest tag (the lab now pins a digest); local run 2026-10-13, recorded in the M83 test-matrix row
+# pinned: BIRD 2.19.3, GoBGP 4.10.0 (the lab now pins 4.13.0), digest-pinned FRR 10.7.0, and StayRTR from its latest tag (the lab now pins a digest); local run 2026-10-13, recorded in the M83 test-matrix row
 #
 # M83 interop test — route-server profile, multi-stack receipt
 # (RFC 7947 / RFC 7948 / RFC 9234 / ADR-0101 proof-ladder closer).
 #
 # rustbgpd is the route server (AS 65500) for three member stacks —
-# BIRD 2.20.1, GoBGP 4.12.0 (Add-Path receive), FRR 10.7.1 — with a
+# BIRD 2.20.1, GoBGP 4.13.0 (Add-Path receive), FRR 10.7.1 — with a
 # StayRTR RTR fixture feeding ROV and a tshark capture on the RS↔BIRD
 # link for the byte-level assertions.
 #
@@ -17,7 +17,7 @@
 #   FRR 10.7.1  — per-neighbor `no neighbor X enforce-first-as`
 #                 (global form alone is insufficient, the M19 finding)
 #   BIRD 2.20.1 — `enforce first as off` (explicit; also the default)
-#   GoBGP 4.12.0 — no first-AS enforcement exists; nothing to disable
+#   GoBGP 4.13.0 — no first-AS enforcement exists; nothing to disable
 #
 # Assertions:
 #    1  RTR: both VRPs loaded from StayRTR (bgp_rpki_vrps == 2)
@@ -105,7 +105,7 @@
 # Prerequisites:
 #   - docker build --target dev -t rustbgpd:dev .
 #   - docker build -t bird:v2.20.1-m83 -f tests/interop/Dockerfile.bird2 tests/interop
-#   - docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.12.0 --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c -t gobgp:v4.12.0-m83 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+#   - docker build --build-arg TARGETARCH=amd64 --build-arg GOBGP_VERSION=4.13.0 --build-arg GOBGP_SHA256=9d5e9c41c5d16e283b23399de2cc9199e41f6486c6f048a60eeefb54f948ac2c -t gobgp:v4.13.0-m83 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 #   - docker pull quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
 #   - containerlab deploy -t tests/interop/m83-routeserver-multistack.clab.yml
 #
@@ -929,12 +929,12 @@ preflight_incumbent_versions() {
         echo "ERROR: M83 requires BIRD version 2.20.1, got: $bird_version" >&2
         return 1
     }
-    [ "$gobgp_version" = "gobgp version 4.12.0" ] || {
-        echo "ERROR: M83 requires gobgp version 4.12.0, got: $gobgp_version" >&2
+    [ "$gobgp_version" = "gobgp version 4.13.0" ] || {
+        echo "ERROR: M83 requires gobgp version 4.13.0, got: $gobgp_version" >&2
         return 1
     }
-    [ "$gobgpd_version" = "gobgpd version 4.12.0" ] || {
-        echo "ERROR: M83 requires gobgpd version 4.12.0, got: $gobgpd_version" >&2
+    [ "$gobgpd_version" = "gobgpd version 4.13.0" ] || {
+        echo "ERROR: M83 requires gobgpd version 4.13.0, got: $gobgpd_version" >&2
         return 1
     }
     [ "$frr_config_image" = "$FRR_IMAGE" ] || {
@@ -949,7 +949,7 @@ preflight_incumbent_versions() {
         echo "ERROR: M83 requires $FRR_VERSION, got: $frr_version" >&2
         return 1
     }
-    log "Runtime preflight: BIRD 2.20.1, GoBGP 4.12.0, and FRR 10.7.1 exact identities confirmed"
+    log "Runtime preflight: BIRD 2.20.1, GoBGP 4.13.0, and FRR 10.7.1 exact identities confirmed"
 }
 
 stop_capture() {
@@ -1831,7 +1831,7 @@ assert_reload_stability() {
 # ---------------------------------------------------------------------------
 
 main() {
-    log "M83 interop test: route-server profile, multi-stack (BIRD 2.20.1 + GoBGP 4.12.0 + FRR 10.7.1 + RTR)"
+    log "M83 interop test: route-server profile, multi-stack (BIRD 2.20.1 + GoBGP 4.13.0 + FRR 10.7.1 + RTR)"
     log "Topology: $TOPO"
 
     resolve_grpc_addr

@@ -9,7 +9,7 @@ replace its evidence. It reuses M90's site inputs, GoBGP member configs, and
 | ARouteServer (1.23.2 leg) | Python package 1.23.2; Docker schema-2 manifest `sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc64af1f5bbdce7819e8d1c34d66`; image config `sha256:4a08ef740f00a119f5897b0f834da9ff172a282c93d47fdff636c3b50c9aec93`; upstream `v1.23.2` commit `85f24252564822556bd93cb9eba1f73d1e8268ea` |
 | ARouteServer (1.27.0 leg) | Python package 1.27.0; Docker schema-2 manifest `sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8`; image config `sha256:f50b6ada96a9b5022201727ea6b6a4d54297bd180cb5b62f367730930065ef8c` |
 | BIRD | 2.20.1 source archive SHA-256 `553dca02a9b324e3787b1d71334896d7f4afe00dad4c758c401a532bb3e86be2`, staged by the shared producer before image build; ARouteServer target 2.16; exact runtime version plus `bird -p` before daemon start |
-| GoBGP | 4.12.0 release archive SHA-256 `d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c`; `gobgp` binary SHA-256 `5b7f14a7c4f70ccb77f2e253ee95e002f30f2c94aa819b3251b9d34be618792c`; `gobgpd` binary SHA-256 `cb0cf8fcc7876f3194f5e20af976276581f8e2fad32b33e83039235b03efd898` |
+| GoBGP | 4.13.0 release archive SHA-256 `9d5e9c41c5d16e283b23399de2cc9199e41f6486c6f048a60eeefb54f948ac2c`; `gobgp` binary SHA-256 `637df98f6cfb10cc9f9a36cf031b22e706ba9ba2def0aee1808fc469fd51e30a`; `gobgpd` binary SHA-256 `201c6ab1fabc94a2d4fa9851b1fc5f6d8b9040e597658d6ca62530bc43601765` |
 | rustbgpd | Source contains the post-M103 boundary `350eb813b7a2a71ccfae2084d033253e96419cea`; the driver requires the exact checked-out SHA and records the same-run local `rustbgpd:dev` image ID |
 | RTR v2 server (ASPA leg) | In-repo `scripts/rtr-v2-server.py` with `site-aspa/rtr-records.json`, run inside the pinned ARouteServer 1.27.0 image on the containerlab management network; serves RTR v2 ASPA PDU type 11 with 3 ASPA records; no accept timeout, stopped by `containerlab destroy` (M27 labs are stopped the same way; M59 keeps its separate server) |
 
@@ -126,9 +126,9 @@ docker build --target dev -t rustbgpd:dev .
 docker build -t bird:v2.20.1-m104 \
   -f tests/interop/Dockerfile.bird2 tests/interop
 docker build --build-arg TARGETARCH=amd64 \
-  --build-arg GOBGP_VERSION=4.12.0 \
-  --build-arg GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c \
-  -t gobgp:v4.12.0-m104 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
+  --build-arg GOBGP_VERSION=4.13.0 \
+  --build-arg GOBGP_SHA256=9d5e9c41c5d16e283b23399de2cc9199e41f6486c6f048a60eeefb54f948ac2c \
+  -t gobgp:v4.13.0-m104 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 docker pull \
   pierky/arouteserver@sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc64af1f5bbdce7819e8d1c34d66
 docker pull \

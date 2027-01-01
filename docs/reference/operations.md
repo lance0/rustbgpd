@@ -7866,7 +7866,7 @@ not advertise that MAC itself.
   Ordinary GR-stale routes keep their normal best-path rank, including
   Type 2 sticky selection; LLGR-stale routes and routes carrying
   `LLGR_STALE` are least preferred (RFC 4724 §4.2 / RFC 9494 §§4.3–4.4).
-  Unit and integration tests plus CI qualification M122 (GoBGP 4.12.0, EVPN
+  Unit and integration tests plus CI qualification M122 (GoBGP 4.13.0, EVPN
   Types 1–5 RR GR/EoR/LLGR) cover the transitions; the
   [live FRR VTEP restart evidence](../interop.md#p15--evpn-route-reflector-validation-depth)
   remains pending.

@@ -1,7 +1,7 @@
 # SRv6 L3VPN reflection with FRR
 
 M111 checks VPNv4 and VPNv6 SRv6 service advertisements from FRR 10.7.1 through
-a rustbgpd route reflector to a GoBGP 4.12.0 observer.
+a rustbgpd route reflector to a GoBGP 4.13.0 observer.
 
 The source allocates service SIDs beneath `2001:db8:111:1::/64`, with a
 40-bit block, 24-bit node and 16-bit function. Its function bits are transposed

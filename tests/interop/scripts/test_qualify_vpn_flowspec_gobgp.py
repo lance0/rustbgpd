@@ -67,7 +67,7 @@ class VpnFlowSpecOracleTests(unittest.TestCase):
                 check_gobgp(broken, [desired], 14, "192.0.2.1")
 
     def test_pinned_cli_shape_requires_peer_address(self):
-        # Captured GoBGP 4.11.0 CLI JSON; GoBGP 4.12.0 keeps these keys and
+        # Captured GoBGP 4.11.0 CLI JSON; GoBGP 4.13.0 keeps these keys and
         # populates peer-asn and LocalID from the path. Only source addresses
         # are normalized.
         path = {

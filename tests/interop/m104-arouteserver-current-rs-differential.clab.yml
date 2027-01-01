@@ -5,7 +5,7 @@
 # daemon identities under proof:
 #   - rustbgpd: the exact workflow SHA built as rustbgpd:dev
 #   - BIRD 2.20.1, built from the staged checksum-verified source archive
-#   - GoBGP 4.12.0, built from the checksum-pinned release archive
+#   - GoBGP 4.13.0, built from the checksum-pinned release archive
 #   - RTR v2 server (ARouteServer 1.27.0 image for Python) for the ASPA leg
 #
 # The driver renders both route-server configurations after deploy, validates
@@ -56,7 +56,7 @@ topology:
 
     member1:
       kind: linux
-      image: gobgp:v4.12.0-m104
+      image: gobgp:v4.13.0-m104
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m90-member1.toml:/config/gobgp.toml:ro
@@ -66,7 +66,7 @@ topology:
 
     member2:
       kind: linux
-      image: gobgp:v4.12.0-m104
+      image: gobgp:v4.13.0-m104
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m90-member2.toml:/config/gobgp.toml:ro
@@ -76,7 +76,7 @@ topology:
 
     member3:
       kind: linux
-      image: gobgp:v4.12.0-m104
+      image: gobgp:v4.13.0-m104
       cmd: sleep infinity
       binds:
         - ./configs/gobgp-m90-member3.toml:/config/gobgp.toml:ro

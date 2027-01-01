@@ -217,7 +217,7 @@ main() {
     docker exec "$RUSTBGPD" rustbgpd --check --strict /etc/rustbgpd/config.toml
     docker exec "$SINK" gobgpd -d -f /config/gobgp.toml
     docker exec "$SINK" gobgpd --version >"$ARTIFACT_DIR/gobgp-version.txt"
-    grep -qx 'gobgpd version 4\.12\.0' "$ARTIFACT_DIR/gobgp-version.txt"
+    grep -qx 'gobgpd version 4\.13\.0' "$ARTIFACT_DIR/gobgp-version.txt"
     docker exec "$RUSTBGPD" rustbgpd --version >"$ARTIFACT_DIR/rustbgpd-version.txt"
     SINK_ADDR="$(resolve_ip "$SINK"):50051"
     start_capture

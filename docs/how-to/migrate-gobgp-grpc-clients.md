@@ -7,7 +7,7 @@ that key to withdraw it. For reconciliation, read the locally injected
 entries, including those that lost best-path selection.
 
 This guide maps [GoBGP v3.37.0](https://github.com/osrg/gobgp/blob/v3.37.0/api/gobgp.proto)
-(`apipb.GobgpApi`) and [v4.12.0](https://github.com/osrg/gobgp/blob/v4.12.0/proto/api/gobgp.proto)
+(`apipb.GobgpApi`) and [v4.13.0](https://github.com/osrg/gobgp/blob/v4.13.0/proto/api/gobgp.proto)
 (`api.GoBgpService`) to [rustbgpd.v1](../../proto/rustbgpd.proto).
 The examples use global IPv4 routes. Run them from the repository root
 with `SOCKET` set to the absolute path of your lab daemon's
@@ -41,7 +41,7 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -unix "$SOCKET" rustbgpd.v1.InjectionService/AddPath
 ```
 
-As in GoBGP 4.12.0, origin validation results change the selected path only
+As in GoBGP 4.13.0, origin validation results change the selected path only
 through policy, unless `[rpki] rank_by_validation` is set.
 
 Both GoBGP `DeletePath` requests have `table_type`, `vrf_id`, `family`,
@@ -133,7 +133,7 @@ events. There is no `init` snapshot or durable cursor.
 
 ## Add and withdraw FlowSpec rules
 
-Keep IPv6 prefix offsets at zero when exchanging rules with GoBGP 4.12.0
+Keep IPv6 prefix offsets at zero when exchanging rules with GoBGP 4.13.0
 because the [wire formats differ](../reference/limitations.md#routing-role).
 The optional `[flowspec] validation = "rfc9117"` check applies to received
 rules, not to rules your controller injects.
@@ -141,7 +141,7 @@ rules, not to rules your controller injects.
 For GoBGP `AddPath` and `DeletePath`, unpack the
 [v3 FlowSpecNLRI](https://github.com/osrg/gobgp/blob/v3.37.0/api/attribute.proto)
 `rules` from `Any` or read the
-[v4 NLRI](https://github.com/osrg/gobgp/blob/v4.12.0/proto/api/nlri.proto)
+[v4 NLRI](https://github.com/osrg/gobgp/blob/v4.13.0/proto/api/nlri.proto)
 `flow_spec.rules` entries. Translate matches into `components` in strictly
 increasing type order. Translate action communities into `actions` once.
 Here type 1 matches the destination and a zero traffic rate drops traffic.
@@ -263,7 +263,7 @@ The loop it uses applies to any language:
    lease deadline is the fallback. A `--dry-run` plan against the same reads
    makes the next reconcile visible before it mutates anything.
 
-- **End-of-RIB.** Unlike GoBGP 4.12.0 with restart disabled, rustbgpd
+- **End-of-RIB.** Unlike GoBGP 4.13.0 with restart disabled, rustbgpd
   sends End-of-RIB even without Graceful Restart, so track controller
   replay separately.
 - **Owner leases.** Ordinary injections last until deletion or daemon

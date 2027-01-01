@@ -29,7 +29,7 @@ MATRIX=$REPO/bench/scale/matrix
 BIRD_VERSION=3.4.1
 # From https://bird.nic.cz/download/bird-3.4.1.tar.gz
 BIRD_SHA256=7f56164eead51c2d16aea85cef784376e13fb58afd167587027e91e401b38209
-GOBGP_VERSION=4.12.0 # checksum: .github/pinned-archives.sha256
+GOBGP_VERSION=4.13.0 # checksum: .github/pinned-archives.sha256
 OPENBGPD_IMAGE=openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412
 RUST_PIN=1.100.0
 # Unique per run, so the cleanup can never reach another run's containers.

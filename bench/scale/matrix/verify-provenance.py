@@ -32,7 +32,7 @@ COMPETITOR_GENERATIONS = {
     "rerun": {
         "bird": "localhost/rustbgpd-rerun/bird:3.4.1",
         "openbgpd": "openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412",
-        "gobgp": "localhost/rustbgpd-rerun/gobgp:4.12.0",
+        "gobgp": "localhost/rustbgpd-rerun/gobgp:4.13.0",
     },
 }
 # Offline only: published v0.74.0 and v0.75.0 receipts used BIRD 3.3.2

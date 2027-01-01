@@ -1,5 +1,5 @@
 # Official GoBGP 4.x linux/amd64 release binaries, checksum-pinned per image.
-# CI builds 4.7.0 (M92), 4.8.0 (M103) and 4.12.0 by passing
+# CI builds 4.7.0 (M92), 4.8.0 (M103) and 4.13.0 by passing
 # GOBGP_VERSION and GOBGP_SHA256 build arguments.
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS gobgp-release
 

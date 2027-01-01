@@ -166,23 +166,23 @@ are described in [bgpd.conf(5)](https://man.openbsd.org/bgpd.conf).
 
 Reload: replace the filter file, then [`bgpctl reload`](https://man.openbsd.org/bgpctl).
 
-### GoBGP 4.12.0
+### GoBGP 4.13.0
 
 The upstream release archive for linux/amd64, pinned by SHA-256. License: Apache-2.0.
 
 | Setting | Why |
 | --- | --- |
-| [`route-server-client = true`, `passive-mode = true`](https://github.com/osrg/gobgp/blob/v4.12.0/docs/sources/route-server.md) | The documented route-server setup. |
-| [Policy attached to each neighbor](https://github.com/osrg/gobgp/blob/v4.12.0/docs/sources/policy.md) | Route-server clients take import and export policy per neighbor, not from the global policy. |
+| [`route-server-client = true`, `passive-mode = true`](https://github.com/osrg/gobgp/blob/v4.13.0/docs/sources/route-server.md) | The documented route-server setup. |
+| [Policy attached to each neighbor](https://github.com/osrg/gobgp/blob/v4.13.0/docs/sources/policy.md) | Route-server clients take import and export policy per neighbor, not from the global policy. |
 | gRPC API on a socket inside the container, profiling listener off | Nothing but BGP listens on the host. |
 
 `--cpus` stays at its default, which uses every CPU.
 
 Reload: replace the configuration file (GoBGP has no include directive), send
-[`SIGHUP`](https://github.com/osrg/gobgp/blob/v4.12.0/docs/sources/getting-started.md), wait until
+[`SIGHUP`](https://github.com/osrg/gobgp/blob/v4.13.0/docs/sources/getting-started.md), wait until
 `gobgp policy statement` shows the new policy, then run
-[`gobgp neighbor all softresetout`](https://github.com/osrg/gobgp/blob/v4.12.0/docs/sources/cli-operations.md).
-In 4.12.0, `SIGHUP` alone re-evaluates received routes. A changed export policy then sends no
+[`gobgp neighbor all softresetout`](https://github.com/osrg/gobgp/blob/v4.13.0/docs/sources/cli-operations.md).
+In 4.13.0, `SIGHUP` alone re-evaluates received routes. A changed export policy then sends no
 updates, so the reload would never complete. The measured time covers all of these steps.
 
 GoBGP has no row in the published matrix yet.
