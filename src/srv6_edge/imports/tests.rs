@@ -116,9 +116,9 @@ fn connected_route_and_unreachable_sid_suppress_both_encap_modes() {
         let mut table = Table::new(0, 10, mode);
         table.set_binding(Some((2, 3)), Some(true));
         table.select(p, Some(service()), vec![]);
-        table.endpoints.get_mut(&service()).unwrap().up = Some(false);
+        table.endpoints.get_mut(&service()).unwrap().path = Some(SidPath::Missing);
         assert_eq!(table.desired(&vrf, p), Err("sid_unreachable"));
-        table.endpoints.get_mut(&service()).unwrap().up = Some(true);
+        table.endpoints.get_mut(&service()).unwrap().path = Some(SidPath::Underlay);
         vrf.announced.insert(local(p));
         assert_eq!(table.desired(&vrf, p), Err("local_route"));
         vrf.announced.clear();
@@ -205,7 +205,7 @@ fn replay_grace_requires_current_binding_and_source_but_not_reachability() {
     assert_eq!(table.desired(&vrf, p), Ok(None));
     table.replay = Some(Instant::now() + REPLAY);
     table.select(p, Some(service()), vec![]);
-    table.endpoints.get_mut(&service()).unwrap().up = Some(false);
+    table.endpoints.get_mut(&service()).unwrap().path = Some(SidPath::Missing);
     assert_eq!(table.desired(&vrf, p), Err("sid_unreachable"));
 }
 
@@ -350,7 +350,7 @@ fn row_with(n: u8, rd: &str, target: &str) -> VpnRibRoute {
 struct MockIo {
     receipts: Receipts,
     rows: Vec<Route>,
-    sid_up: bool,
+    path: SidPath,
     lookup_fails: bool,
     lookups: usize,
     read_time: Duration,
@@ -359,6 +359,55 @@ struct MockIo {
     silent: Option<bool>,
     unreadable: bool,
     log: Vec<&'static str>,
+    // Answer SID lookups from these routes and rules, not from `path`.
+    world: Option<World>,
+}
+
+type V6Range = std::ops::RangeInclusive<Ipv6Addr>;
+
+// What decides the SID lookup of a forwarded packet, next to our own rows.
+#[derive(Clone, Debug, Default)]
+struct World {
+    main: BTreeSet<Ipv6Addr>,
+    rules: Vec<V6Range>,
+    // The rules that the daemon read last.
+    known_rules: Vec<V6Range>,
+    vrf: Vec<V6Range>,
+}
+
+fn holds(ranges: &[V6Range], sid: Ipv6Addr) -> bool {
+    ranges.iter().any(|range| range.contains(&sid))
+}
+
+fn hides(prefix: IpAddr, len: u8, sid: Ipv6Addr) -> bool {
+    matches!(prefix, IpAddr::V6(addr) if v6_range(addr, len).contains(&sid))
+}
+
+impl World {
+    fn path(&self, rows: &[Route], sid: Ipv6Addr) -> SidPath {
+        let in_vrf = holds(&self.vrf, sid)
+            || rows.iter().any(
+                |row| matches!(row, Route::Encap { prefix, len, .. } if hides(*prefix, *len, sid)),
+            );
+        if !self.main.contains(&sid) {
+            SidPath::Missing
+        } else if holds(&self.rules, sid) || !in_vrf {
+            SidPath::Underlay
+        } else {
+            SidPath::Vrf
+        }
+    }
+    fn check_write(&self, route: &Route) {
+        if let Route::Encap {
+            prefix, len, sid, ..
+        } = route
+        {
+            assert!(
+                !hides(*prefix, *len, *sid) || holds(&self.known_rules, *sid),
+                "{route:?} would hide its own SID"
+            );
+        }
+    }
 }
 
 impl MockIo {
@@ -366,7 +415,7 @@ impl MockIo {
         Self {
             receipts: Receipts::new(directory(dir)).unwrap(),
             rows: Vec::new(),
-            sid_up: true,
+            path: SidPath::Underlay,
             lookup_fails: false,
             lookups: 0,
             read_time: Duration::ZERO,
@@ -374,6 +423,7 @@ impl MockIo {
             silent: None,
             unreadable: false,
             log: Vec::new(),
+            world: None,
         }
     }
     fn answer(&mut self, landed: impl FnOnce(&mut Self)) -> Result<(), DataplaneError> {
@@ -419,6 +469,9 @@ impl write::KernelIo for MockIo {
     async fn encap_add(&mut self, route: &Route) -> Result<(), DataplaneError> {
         tokio::task::yield_now().await;
         self.log.push("add");
+        if let Some(world) = &self.world {
+            world.check_write(route);
+        }
         self.answer(|io| io.rows.push(*route))
     }
     async fn encap_replace_confirmed(
@@ -428,6 +481,9 @@ impl write::KernelIo for MockIo {
     ) -> Result<(), DataplaneError> {
         tokio::task::yield_now().await;
         self.log.push("replace");
+        if let Some(world) = &self.world {
+            world.check_write(new);
+        }
         self.answer(|io| {
             io.rows.retain(|row| row != old);
             io.rows.push(*new);
@@ -444,13 +500,23 @@ impl write::KernelIo for MockIo {
         self.log.push("delete");
         self.answer(|io| io.rows.retain(|row| row != route))
     }
-    async fn reachable(&mut self, _sid: Ipv6Addr) -> Result<bool, DataplaneError> {
+    async fn sid_path(
+        &mut self,
+        sid: Ipv6Addr,
+        source: Ipv6Addr,
+        vrf_index: u32,
+    ) -> Result<SidPath, DataplaneError> {
+        assert_eq!(source, Vrf::resolve(fixture()).remove(0).next_hop);
+        assert_ne!(vrf_index, 0);
         tokio::task::yield_now().await;
         self.lookups += 1;
         if self.lookup_fails {
             return Err(DataplaneError::Unanswered("timeout".into()));
         }
-        Ok(self.sid_up)
+        Ok(match &self.world {
+            Some(world) => world.path(&self.rows, sid),
+            None => self.path,
+        })
     }
 }
 
@@ -1492,7 +1558,7 @@ async fn failed_sid_lookups_keep_installed_rows_and_hold_new_ones() {
     // The SID was up. Failed probes keep that answer and its rows.
     io.lookup_fails = true;
     t.probe = Some(Unbounded);
-    t.probe_page(&mut io, &stop).await;
+    t.probe_page(&mut io, vrf.next_hop, &stop).await;
     flush_table(&mut t, &mut io, &vrf).await;
     assert_eq!(io.rows.len(), 1);
 
@@ -1506,22 +1572,116 @@ async fn failed_sid_lookups_keep_installed_rows_and_hold_new_ones() {
     assert_eq!((io.rows.len(), io.lookups), (1, 1));
     assert_eq!(t.counts.waiting_reasons.get("sid_check_pending"), Some(&3));
     // A row that recovery found for the same SID stays as well.
-    t.endpoints.get_mut(&service()).unwrap().up = None;
+    t.endpoints.get_mut(&service()).unwrap().path = None;
     t.sweep();
     flush_table(&mut t, &mut io, &vrf).await;
     assert_eq!(io.rows.len(), 1);
 
     io.lookup_fails = false;
     t.probe = Some(Unbounded);
-    t.probe_page(&mut io, &stop).await;
+    t.probe_page(&mut io, vrf.next_hop, &stop).await;
     flush_table(&mut t, &mut io, &vrf).await;
     assert_eq!((io.rows.len(), t.counts.waiting_routes), (4, 0));
-    io.sid_up = false;
+    io.path = SidPath::Missing;
     t.probe = Some(Unbounded);
-    t.probe_page(&mut io, &stop).await;
+    t.probe_page(&mut io, vrf.next_hop, &stop).await;
     flush_table(&mut t, &mut io, &vrf).await;
     assert_eq!(io.rows, []);
     assert_eq!(t.counts.waiting_reasons.get("sid_unreachable"), Some(&4));
+}
+
+#[tokio::test]
+async fn a_vrf_route_to_the_sid_withdraws_the_import_until_it_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut io = MockIo::new(&dir);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let vrf = Vrf::resolve(fixture()).remove(0);
+    let mut t = Table::new(0, 10, Mode::EncapRed);
+    bind(&mut t, &io.receipts, 3);
+    t.select(prefix(1), Some(service()), vec![]);
+    for (path, waiting) in [
+        (SidPath::Underlay, None),
+        (SidPath::Vrf, Some("sid_hidden_by_vrf")),
+        (SidPath::Underlay, None),
+    ] {
+        io.path = path;
+        t.probe = Some(Unbounded);
+        t.probe_page(&mut io, vrf.next_hop, &stop).await;
+        flush_table(&mut t, &mut io, &vrf).await;
+        assert_eq!(io.rows.len(), usize::from(waiting.is_none()));
+        assert_eq!(t.entries[&prefix(1)].waiting, waiting);
+        // No slot stays behind for a row that is gone.
+        assert_eq!(
+            t.book.as_ref().unwrap().has_slots(),
+            waiting.is_none(),
+            "{path:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_import_that_would_hide_a_sid_waits_for_a_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut io = MockIo::new(&dir);
+    let vrf = Vrf::resolve(fixture()).remove(0);
+    let mut t = Table::new(0, 10, Mode::EncapRed);
+    bind(&mut t, &io.receipts, 3);
+    let v6 = |net: &str, len| VpnPrefix::v6(net.parse().unwrap(), len).unwrap();
+    let (default, block, plain) = (v6("::", 0), v6("fd00:2::", 32), v6("2001:db8:1::", 48));
+    for p in [default, block, plain, prefix(1)] {
+        t.select(p, Some(service()), vec![]);
+    }
+    flush_table(&mut t, &mut io, &vrf).await;
+    // Nothing is known about the rules yet.
+    assert_eq!(io.rows.len(), 2);
+    assert_eq!(t.entries[&default].waiting, Some("sid_check_pending"));
+    t.set_underlay(vec![]);
+    flush_table(&mut t, &mut io, &vrf).await;
+    assert_eq!(io.rows.len(), 2);
+    for p in [default, block] {
+        assert_eq!(t.entries[&p].waiting, Some("sid_hidden_by_vrf"));
+    }
+    t.set_underlay(vec![v6_range("fd00:2::".parse().unwrap(), 32)]);
+    flush_table(&mut t, &mut io, &vrf).await;
+    assert_eq!((io.rows.len(), t.counts.waiting_routes), (4, 0));
+
+    // A SID outside the rule withdraws only what hides it. It may stay.
+    let other: Ipv6Addr = "fd00:3:3:1::".parse().unwrap();
+    t.select(prefix(2), Some(other), vec![]);
+    flush_table(&mut t, &mut io, &vrf).await;
+    assert_eq!(t.entries[&default].waiting, Some("sid_hidden_by_vrf"));
+    assert_eq!((io.rows.len(), t.counts.waiting_routes), (4, 1));
+    t.select(prefix(2), None, vec![]);
+    flush_table(&mut t, &mut io, &vrf).await;
+    assert_eq!((io.rows.len(), t.counts.waiting_routes), (4, 0));
+
+    t.set_underlay(vec![]);
+    flush_table(&mut t, &mut io, &vrf).await;
+    assert_eq!((io.rows.len(), t.counts.waiting_routes), (2, 2));
+}
+
+#[test]
+fn a_recovered_import_that_hides_its_sid_is_not_kept_for_replay() {
+    let vrf = Vrf::resolve(fixture()).remove(0);
+    let row = Route::encap(
+        "::".parse().unwrap(),
+        0,
+        10,
+        service(),
+        Mode::EncapRed,
+        2,
+        SID_METRIC,
+    );
+    let p = VpnPrefix::v6("::".parse().unwrap(), 0).unwrap();
+    let mut t = Table::new(0, 10, Mode::EncapRed);
+    t.adopt(row, 0, 3);
+    t.set_binding(Some((2, 3)), Some(true));
+    t.replay = Some(Instant::now() + REPLAY);
+    assert_eq!(t.desired(&vrf, p), Ok(Some((row, 3))));
+    t.set_underlay(vec![]);
+    assert_eq!(t.desired(&vrf, p), Err("sid_hidden_by_vrf"));
+    t.set_underlay(vec![v6_range(service(), 48)]);
+    assert_eq!(t.desired(&vrf, p), Ok(Some((row, 3))));
 }
 
 #[test]
@@ -1899,7 +2059,7 @@ fn first_interrupted_source_check_preserves_only_matching_recovered_tunnels() {
     assert_eq!(table.desired(&vrf, old), Ok(Some((row, 3))));
     table.select(old, Some(service()), vec![]);
     table.select(prefix(2), Some(service()), vec![]);
-    table.endpoints.get_mut(&service()).unwrap().up = Some(true);
+    table.endpoints.get_mut(&service()).unwrap().path = Some(SidPath::Underlay);
     assert_eq!(table.desired(&vrf, old), Ok(Some((row, 3))));
     assert_eq!(table.desired(&vrf, prefix(2)), Err("source_unavailable"));
     table.check_source(
@@ -1972,4 +2132,198 @@ async fn a_planned_stop_removes_a_page_that_takes_longer_than_one_turn() {
     drain_with(&mut tables, &mut host, &[]).await.unwrap();
     assert_eq!(host.kernel.rows, []);
     assert_eq!(tables[&10].counts.installed_routes, 0);
+}
+
+// One owner turn: read the rules, probe every SID, then write.
+async fn turn(t: &mut Table, io: &mut MockIo, vrf: &Vrf) {
+    let world = io.world.as_mut().unwrap();
+    world.known_rules.clone_from(&world.rules);
+    t.set_underlay(world.rules.clone());
+    t.schedule_retry();
+    t.promote_retries();
+    t.probe = Some(Unbounded);
+    let stop = tokio_util::sync::CancellationToken::new();
+    t.probe_page(io, vrf.next_hop, &stop).await;
+    flush_table(t, io, vrf).await;
+}
+
+// Imports that cover the SIDs of each other, VRF routes, rules, the underlay,
+// unanswered lookups and writes, and crashes change in a random order. The
+// result depends only on the last state, and it does not move any more.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one random history with its expected result"
+)]
+async fn hidden_sids_settle_the_same_way_in_every_order() {
+    let vrf = Vrf::resolve(fixture()).remove(0);
+    let v6 = |net: &str, len| VpnPrefix::v6(net.parse().unwrap(), len).unwrap();
+    let range = |net: &str, len| v6_range(net.parse().unwrap(), len);
+    let sids: Vec<Ipv6Addr> = ["fd00:2::1", "fd00:2::2", "fd00:3::1"]
+        .map(|sid| sid.parse().unwrap())
+        .to_vec();
+    let prefixes = [
+        prefix(1),
+        prefix(2),
+        v6("::", 0),
+        v6("fd00:2::", 32),
+        v6("fd00:2::1", 128),
+        v6("fd00:3::", 32),
+        v6("2001:db8:1::", 48),
+    ];
+    for seed in 1..=60u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut pick = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 33).unwrap() % n
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = MockHost::new(&dir);
+        host.kernel.world = Some(World {
+            main: sids.iter().copied().collect(),
+            ..World::default()
+        });
+        let mut t = Table::new(0, 10, Mode::EncapRed);
+        bind(&mut t, &host.kernel.receipts, 3);
+        let mut wanted = BTreeMap::new();
+        for _ in 0..30 {
+            let io = &mut host.kernel;
+            let world = io.world.as_mut().unwrap();
+            match pick(12) {
+                0..=3 => {
+                    let p = prefixes[pick(prefixes.len())];
+                    let sid = sids.get(pick(sids.len() + 1)).copied();
+                    t.select(p, sid, vec![]);
+                    match sid {
+                        Some(sid) => wanted.insert(p, sid),
+                        None => wanted.remove(&p),
+                    };
+                }
+                4 => {
+                    let sid = sids[pick(sids.len())];
+                    if !world.main.remove(&sid) {
+                        world.main.insert(sid);
+                    }
+                }
+                5 => {
+                    world.rules = [
+                        vec![],
+                        vec![range("fd00:2::", 32)],
+                        vec![range("fd00:2::1", 128), range("fd00:3::", 32)],
+                        vec![range("::", 0)],
+                    ][pick(4)]
+                    .clone();
+                }
+                6 => {
+                    world.vrf = [
+                        vec![],
+                        vec![range("fd00:2::", 32)],
+                        vec![range("fd00:2::2", 128)],
+                        vec![range("::", 0)],
+                    ][pick(4)]
+                    .clone();
+                }
+                7 => io.lookup_fails = !io.lookup_fails,
+                8 => io.silent = [Some(false), Some(true)][pick(2)],
+                9 if io.silent.is_none() => {
+                    // A crash. The routes come back in another order.
+                    t = Table::new(0, 10, Mode::EncapRed);
+                    let mut book = EncapBook::open(&host.kernel.receipts, 10, 3).unwrap();
+                    let rows = host.kernel.rows.clone();
+                    for (row, slot) in book
+                        .recover(rows.into_iter(), false, &mut host)
+                        .await
+                        .unwrap()
+                    {
+                        t.adopt(row, slot, 3);
+                    }
+                    t.book = Some(book);
+                    t.set_binding(Some((2, 3)), Some(true));
+                    t.replay = Some(Instant::now() + REPLAY);
+                    let mut left: Vec<_> = wanted.iter().map(|(&p, &sid)| (p, sid)).collect();
+                    while !left.is_empty() {
+                        let (p, sid) = left.swap_remove(pick(left.len()));
+                        t.select(p, Some(sid), vec![]);
+                        if pick(3) == 0 {
+                            turn(&mut t, &mut host.kernel, &vrf).await;
+                        }
+                    }
+                    t.replay = None;
+                    t.sweep();
+                }
+                _ => turn(&mut t, io, &vrf).await,
+            }
+        }
+        let io = &mut host.kernel;
+        io.lookup_fails = false;
+        io.silent = None;
+        for _ in 0..4 {
+            turn(&mut t, io, &vrf).await;
+        }
+        let world = io.world.clone().unwrap();
+        let expected: BTreeSet<_> = wanted
+            .iter()
+            .filter(|&(p, &sid)| {
+                let (prefix, len) = match *p {
+                    VpnPrefix::V4 { addr, len } => (IpAddr::V4(addr), len),
+                    VpnPrefix::V6 { addr, len } => (IpAddr::V6(addr), len),
+                };
+                world.path(&[], sid) == SidPath::Underlay
+                    && !wanted.values().any(|&used| {
+                        world.main.contains(&used)
+                            && hides(prefix, len, used)
+                            && !holds(&world.rules, used)
+                    })
+            })
+            .map(|(&p, _)| p)
+            .collect();
+        let installed: BTreeSet<_> = t
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.installed.is_some())
+            .map(|(&p, _)| p)
+            .collect();
+        assert_eq!(installed, expected, "seed {seed}: {wanted:?} {world:?}");
+        assert_eq!(io.rows.len(), expected.len(), "seed {seed}");
+        let writes = io.log.len();
+        for _ in 0..3 {
+            turn(&mut t, io, &vrf).await;
+        }
+        assert_eq!(io.log.len(), writes, "seed {seed}: routes come and go");
+    }
+}
+
+// One neighbor sends a route whose SID nobody can reach. It must not push out
+// another import that happens to cover that SID.
+#[tokio::test]
+async fn a_route_with_an_unreachable_sid_leaves_covering_imports_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut io = MockIo::new(&dir);
+    let vrf = Vrf::resolve(fixture()).remove(0);
+    let mut t = Table::new(0, 10, Mode::EncapRed);
+    bind(&mut t, &io.receipts, 3);
+    let bad: Ipv6Addr = "2001:db8:1::5".parse().unwrap();
+    io.world = Some(World {
+        main: BTreeSet::from([service()]),
+        ..World::default()
+    });
+    let good = VpnPrefix::v6("2001:db8:1::".parse().unwrap(), 48).unwrap();
+    t.select(good, Some(service()), vec![]);
+    turn(&mut t, &mut io, &vrf).await;
+    for n in [1, 2] {
+        t.select(prefix(n), Some(bad), vec![]);
+        turn(&mut t, &mut io, &vrf).await;
+        assert_eq!(t.entries[&prefix(n)].waiting, Some("sid_unreachable"));
+        assert_eq!(t.entries[&good].waiting, None);
+    }
+    assert_eq!(io.log, ["add"]);
+    // Once it is reachable, the covering import gives way.
+    io.world.as_mut().unwrap().main.insert(bad);
+    for _ in 0..3 {
+        turn(&mut t, &mut io, &vrf).await;
+    }
+    assert_eq!(t.entries[&good].waiting, Some("sid_hidden_by_vrf"));
+    assert_eq!(t.counts.installed_routes, 2);
 }

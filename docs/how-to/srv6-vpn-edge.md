@@ -34,6 +34,81 @@ in the underlay. Do not assign a service SID as an interface address.
 The peer must accept IPv6 next hops for VPNv4 and import the matching
 Route Targets. Use a different RD on each PE, even when the RTs match.
 
+### Keep customers and tunnels in the right table
+
+Linux looks up every packet from a customer interface in the VRF table, and
+in the main table if the VRF table has no matching route. This applies to
+customer packets and also to the outer IPv6 header that the router adds for
+a tunnel. Set up three things:
+
+```sh
+# 1. Customer packets without a VRF route do not reach the underlay.
+for table in 10 11; do
+  ip route add unreachable default metric 4278198272 table $table
+  ip -6 route add unreachable default metric 4278198272 table $table
+done
+
+# 2. Tunnel packets from this PE use the main table and never a VRF table.
+ip -6 rule add from fd00:111::1 lookup main pref 900
+ip -6 rule add from fd00:111::1 unreachable pref 901
+
+# 3. Customers cannot send packets to SIDs or with the address of a PE.
+nft -f - <<'NFT'
+table inet srv6_edge {
+  chain customers {
+    type filter hook prerouting priority raw;
+    iifname { "customer0", "customer1" } ip6 daddr { fd00:1:1::/48, fd00:2:2::/48 } drop
+    iifname { "customer0", "customer1" } ip6 saddr { fd00:111::1, fd00:222::2 } drop
+  }
+}
+NFT
+```
+
+In the rules, use the `source_address` of the `[srv6]` section. Both
+preferences must be lower than that of the `l3mdev` rule, which Linux adds
+with the first VRF at 1000. Make the rules and routes persistent with your
+network configuration. rustbgpd reads them but does not add, change or remove
+them.
+
+The rules apply to everything this router sends from that address, also its
+BGP sessions. Such packets never use a VRF table or a rule that comes after
+these two. Add the `lookup main` rule first and delete it last: with only the
+`unreachable` rule, the BGP sessions fail too. Keep the rule for the `local`
+table at 0, or the router no longer reaches its own addresses from there. Do
+not add earlier rules that send packets from this address or from a VRF to
+another table. They win over these two, and an import of a default route then
+waits. rustbgpd cannot see a firewall mark that customer packets carry: an
+earlier `fwmark` rule that leads to a VRF table drops their tunnel packets
+although the import is installed.
+
+The rules are needed as soon as an IPv6 route in the VRF table covers a
+remote SID. Examples are the unreachable default above, a default route
+toward a customer, and a default route that you import to give the VRF
+internet access. Without the rules, rustbgpd does not install an import whose
+SID the VRF table hides. The import waits with the reason
+`sid_hidden_by_vrf`. An IPv6 import that would itself hide a SID used in that
+VRF, such as `::/0`, waits in the same way, and the other imports stay. For
+such an import both rules are required: the second one stops the lookup when
+the main table has no route to the SID. A SID without an underlay route does
+not keep other imports waiting.
+
+rustbgpd checks the rules, and the path of each SID, once per second. When a
+rule or a VRF route changes, imports are withdrawn or installed after about a
+second, and later if the table holds many SIDs or routes. Until then,
+Linux forwards by the new state. Before you remove the rules, stop the import
+of default routes and wait until it is gone from the VRF table.
+
+Test from a customer host. A ping from this router, even with `-I red`, uses
+the main table for the tunnel and can succeed while customer traffic fails.
+
+In the filter, list the locators of all PEs or the whole SID block, and the
+tunnel source addresses of all PEs. The rules look only at the source
+address. Without the filter, a customer who forges the address of this PE can
+reach the SIDs and everything else in the main table. In a VRF without
+the unreachable default, every customer packet that matches no VRF route can
+do so. The filter does not see tunnel packets, because they enter through the
+underlay interface or are created after this hook.
+
 ## Configure the daemon
 
 Use a private runtime state directory. Provision the operator [token
@@ -301,7 +376,9 @@ allocator overhead.
 `imported_routes` counts selected remote prefixes. `installed_routes`
 counts owned encapsulation routes. Check `waiting_reasons` for a local
 route (`local_route`), missing underlay path (`sid_unreachable`), a path
-lookup without an answer (`sid_check_pending`), incorrect
+lookup without an answer (`sid_check_pending`), a VRF table that hides the
+SID (`sid_hidden_by_vrf`, see
+[the rules above](#keep-customers-and-tunnels-in-the-right-table)), incorrect
 source (`source_unavailable`), unavailable VRF (`vrf_unavailable`), a
 kernel failure (`kernel_error`) or an ownership file that cannot be used
 (`receipt_unavailable`). `rejected_reasons` counts matching
@@ -332,7 +409,8 @@ reuses unchanged rows and arms a 30-second replay deadline from that scan;
 later VPN pages do not extend it. A matching route without a Prefix-SID
 ends grace for that prefix immediately. During the window, a survivor with no
 refreshed SID gets grace only for reachability: a missing VRF binding or
-confirmed source mismatch removes the row. An unanswered first source check
+confirmed source mismatch removes the row, and so does a missing rule if the
+row would hide a SID. An unanswered first source check
 keeps matching rows but cannot authorize new ones. A survivor whose VRF or
 underlay ifindex changed is removed. Unmatched survivors are scheduled for removal
 after the deadline at the next one-second reconciliation and deleted in

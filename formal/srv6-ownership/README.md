@@ -35,6 +35,8 @@ recovery interval. Undo is a new plan, not a copy of old kernel state.
 On a new binding the source starts unknown. A matching recovered tunnel can
 stay until the first answer, but that state cannot authorize a new tunnel.
 An interrupted check on the same binding preserves the previous answer.
+A SID that the VRF table hides counts as unreachable in `Replay`. A recovered
+import that would hide a SID goes like one whose source was lost.
 
 A SID receipt without its whole content proves that no add was sent. `Edge`
 charges such a failure to the event budget and expects the name to go again.

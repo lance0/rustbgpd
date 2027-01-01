@@ -11,13 +11,16 @@ mod write;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
-use std::ops::Bound::{self, Excluded, Unbounded};
+use std::ops::{
+    Bound::{self, Excluded, Unbounded},
+    RangeInclusive,
+};
 use std::time::Duration;
 
 use rustbgpd_api::proto::VrfState;
 use rustbgpd_evpn::RouteTarget;
 use rustbgpd_evpn_linux::DataplaneError;
-use rustbgpd_evpn_linux::linux::srv6::{EncapChange, EncapState, Mode, Route};
+use rustbgpd_evpn_linux::linux::srv6::{EncapChange, EncapState, Mode, Route, SidPath, v6_range};
 use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, VpnPrefix};
 use tokio::time::Instant;
 
@@ -150,8 +153,13 @@ impl write::KernelIo for Linux {
         self.io.encap_delete_confirmed(route).await
     }
 
-    async fn reachable(&mut self, sid: Ipv6Addr) -> Result<bool, DataplaneError> {
-        self.io.reachable(sid).await
+    async fn sid_path(
+        &mut self,
+        sid: Ipv6Addr,
+        source: Ipv6Addr,
+        vrf_index: u32,
+    ) -> Result<SidPath, DataplaneError> {
+        self.io.sid_path(sid, source, vrf_index).await
     }
 }
 
@@ -331,6 +339,13 @@ impl Imports {
         live: impl Fn(u32) -> bool,
     ) -> Result<(), String> {
         self.drift.poll(&mut self.tables);
+        let rules = match kernel.io.underlay_rules().await {
+            Ok(rules) => Some(rules),
+            Err(error) => {
+                tracing::debug!(%error, "IPv6 rule read failed; keeping the last answer");
+                None
+            }
+        };
         for table in self.tables.values_mut() {
             if stop.is_cancelled() {
                 break;
@@ -341,6 +356,9 @@ impl Imports {
                 // The failed drain left a sweep behind for an undo.
                 vrf.local_changes.clear();
                 continue;
+            }
+            if let Some(rules) = &rules {
+                table.set_underlay(rules.sids(vrf.next_hop, &vrf.device));
             }
             let binding = vrf.claims.first().and_then(|c| match c.route {
                 Route::Local { ifindex, .. } if vrf.verified => Some((ifindex, c.vrf_index)),
@@ -431,7 +449,8 @@ impl Imports {
             if !table.busy() {
                 continue;
             }
-            table.probe_page(kernel, stop).await;
+            let source = vrfs[table.index].next_hop;
+            table.probe_page(kernel, source, stop).await;
             if stop.is_cancelled() {
                 break;
             }
@@ -545,7 +564,7 @@ struct Entry {
 struct Endpoint {
     users: usize,
     // Unknown until the first lookup succeeds. A failed one never clears it.
-    up: Option<bool>,
+    path: Option<SidPath>,
     // The first lookup failed. Leave the next try to the periodic probe.
     failed: bool,
 }
@@ -573,6 +592,9 @@ struct Table {
     mode: Mode,
     binding: Option<(u32, u32)>,
     source_ok: Option<bool>,
+    // SIDs that operator rules never look up in this VRF's table. Unknown
+    // until the first rule read; a failed one never clears it.
+    underlay: Option<Vec<RangeInclusive<Ipv6Addr>>>,
     retry_state: RetryState,
     book: Option<EncapBook>,
     replay: Option<Instant>,
@@ -670,6 +692,7 @@ impl Table {
             mode,
             binding: None,
             source_ok: None,
+            underlay: None,
             retry_state: RetryState::Clean,
             book: None,
             replay: None,
@@ -725,6 +748,7 @@ impl Table {
         self.counts.installed_routes += 1;
     }
     fn select(&mut self, p: VpnPrefix, sid: Option<Ipv6Addr>, rejected: Vec<&'static str>) {
+        let mut changed = Vec::new();
         let entry = self.entries.entry(p).or_default();
         entry.survivor = false;
         if entry.sid != sid {
@@ -734,10 +758,15 @@ impl Table {
                 endpoint.users -= 1;
                 if endpoint.users == 0 {
                     self.endpoints.remove(&old);
+                    changed.push(old);
                 }
             }
             if let Some(new) = sid {
-                self.endpoints.entry(new).or_default().users += 1;
+                let endpoint = self.endpoints.entry(new).or_default();
+                if endpoint.users == 0 {
+                    changed.push(new);
+                }
+                endpoint.users += 1;
                 self.counts.imported_routes += 1;
             }
             entry.sid = sid;
@@ -751,6 +780,10 @@ impl Table {
             self.counts.rejected_routes += 1;
         }
         entry.rejected = rejected;
+        for sid in changed {
+            self.requeue_covering(sid);
+        }
+        let entry = &self.entries[&p];
         if self.draining
             && entry.installed.is_none()
             && entry.sid.is_none()
@@ -762,6 +795,22 @@ impl Table {
             return;
         }
         self.pending.insert(p);
+    }
+    // A new or unused SID can change whether these imports would hide one.
+    fn requeue_covering(&mut self, sid: Ipv6Addr) {
+        for len in 0..=128 {
+            let addr = *v6_range(sid, len).start();
+            let p = VpnPrefix::V6 { addr, len };
+            if self.entries.contains_key(&p) {
+                self.pending.insert(p);
+            }
+        }
+    }
+    fn set_underlay(&mut self, rules: Vec<RangeInclusive<Ipv6Addr>>) {
+        if self.underlay.as_ref() != Some(&rules) {
+            self.underlay = Some(rules);
+            self.sweep();
+        }
     }
     // Show why the table waits, and log it once rather than at every probe.
     fn hold(&mut self, vrf: &mut Vrf, notice: Option<String>) {
@@ -863,8 +912,17 @@ impl Table {
             }
         }
     }
-    async fn probe_page(&mut self, io: &mut impl write::KernelIo, stop: &super::CancellationToken) {
+    async fn probe_page(
+        &mut self,
+        io: &mut impl write::KernelIo,
+        source: Ipv6Addr,
+        stop: &super::CancellationToken,
+    ) {
         let Some(after) = self.probe else { return };
+        let Some((_, vrf_index)) = self.binding else {
+            self.probe = None;
+            return;
+        };
         let deadline = Instant::now() + READ_BUDGET;
         let mut seen = 0;
         let mut changed = false;
@@ -874,13 +932,14 @@ impl Table {
                 interrupted = true;
                 break;
             }
-            let Some(result) = write::read_until_stop(Some(stop), io.reachable(sid)).await else {
+            let read = io.sid_path(sid, source, vrf_index);
+            let Some(result) = write::read_until_stop(Some(stop), read).await else {
                 interrupted = true;
                 break;
             };
-            if let Ok(up) = result {
-                changed |= state.up != Some(up);
-                state.up = Some(up);
+            if let Ok(path) = result {
+                changed |= state.path != Some(path);
+                state.path = Some(path);
             }
             seen += 1;
             self.probe = Some(Excluded(sid));
