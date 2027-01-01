@@ -6883,6 +6883,10 @@ async fn run_with_deadlines(
                                     .filter(|addr| !addr.is_empty())
                                     .map(ToOwned::to_owned),
                                 local_asn: cfg.and_then(|c| c.local_asn),
+                                local_asn_mode: cfg
+                                    .and_then(|c| c.local_asn_mode.as_deref())
+                                    .filter(|m| !m.is_empty())
+                                    .map(ToOwned::to_owned),
                                 remote_asn: cfg.map(|c| c.remote_asn).unwrap_or(0),
                                 remote_asn_mode: output::remote_asn_mode_label(cfg),
                                 learned_peer_address: n.learned_peer_address.clone(),
@@ -7642,6 +7646,7 @@ mod tests {
                 interface: interface.to_string(),
                 local_address: None,
                 local_asn: None,
+                local_asn_mode: None,
                 remote_asn: 65001,
                 remote_asn_mode: "numeric",
                 learned_peer_address: String::new(),

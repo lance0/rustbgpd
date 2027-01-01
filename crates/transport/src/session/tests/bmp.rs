@@ -436,6 +436,36 @@ async fn accept_any_session_established_uses_learned_asn_for_bmp_and_rib() {
 }
 
 #[tokio::test]
+async fn rs_client_with_local_asn_sends_global_asn_in_set_peer_rs_control() {
+    let (mut session, mut rib_rx, _bmp_rx) = make_test_session_with_rib_and_bmp(64500, 64501);
+    session.config.peer = session.config.peer.clone().with_local_asn(64499);
+    session.config.route_server_client = true;
+    session.config.rs_control_communities = true;
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session
+        .execute_actions(vec![Action::SessionEstablished(Box::new(
+            negotiated_session(64501, false),
+        ))])
+        .await;
+
+    assert!(matches!(
+        rib_rx.recv().await.unwrap(),
+        RibUpdate::SetPeerExportContext { .. }
+    ));
+    match rib_rx.recv().await.unwrap() {
+        RibUpdate::SetPeerRsControl { rs_control_asn, .. } => {
+            assert_eq!(
+                rs_control_asn,
+                Some(64500),
+                "RS control communities must match [global].asn, not session local_asn"
+            );
+        }
+        _ => panic!("expected SetPeerRsControl"),
+    }
+}
+
+#[tokio::test]
 async fn session_down_emits_bmp_peer_down() {
     let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
     session.negotiated = Some(Arc::new(negotiated_session(65002, false)));

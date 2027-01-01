@@ -491,6 +491,7 @@ fn empty_neighbor(address: IpAddr) -> Neighbor {
         llgr_stale_time: None,
         local_address: None,
         local_asn: None,
+        local_asn_mode: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,

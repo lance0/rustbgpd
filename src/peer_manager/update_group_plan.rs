@@ -43,6 +43,7 @@ fn preserves_negotiation(current: &TransportConfig, candidate: &TransportConfig)
     let left = current;
     let right = candidate;
     left.peer.local_asn == right.peer.local_asn
+        && left.peer.local_asn_mode == right.peer.local_asn_mode
         && left.peer.remote_asn == right.peer.remote_asn
         && same_families(&left.peer.families, &right.peer.families)
         && left.peer.add_path_send == right.peer.add_path_send

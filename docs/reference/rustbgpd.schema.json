@@ -2365,13 +2365,20 @@
           ]
         },
         "local_asn": {
-          "description": "Optional per-neighbor local ASN override (eBGP-only; replace\nbehavior: OPEN and outbound `AS_PATH` use `local_asn`, inbound\n`AS_PATH` is unchanged). Overrides any `local_asn` inherited\nfrom `peer_group`. Must be non-zero and differ from\n`[global].asn` and `remote_asn`.",
+          "description": "Optional per-neighbor local ASN override (eBGP-only).\nOverrides any `local_asn` inherited from `peer_group`. Must\nbe non-zero and differ from `[global].asn` and `remote_asn`.\nSee `local_asn_mode` for `AS_PATH` handling.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint32",
           "minimum": 1
+        },
+        "local_asn_mode": {
+          "description": "How `local_asn` modifies `AS_PATH` on send and receive:\n`\"replace\"` (default: send `[local_asn]`, store as received),\n`\"keep-global\"` (send `[local_asn, global_asn]`, store as\nreceived), or `\"prepend-both\"` (send `[local_asn, global_asn]`,\nprepend `local_asn` to stored/policy `AS_PATH` while keeping\nthe wire path for first-AS, loop, RPKI, and ASPA checks).\nOnly valid together with `local_asn`; route-server clients\nallow only `\"replace\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "local_ipv6_nexthop": {
           "description": "Explicit IPv6 next-hop for eBGP advertisements when the TCP session\nis IPv4. If not set, the local IPv6 socket address is used (if\navailable); otherwise IPv6 routes are suppressed for this peer.",
@@ -3137,6 +3144,13 @@
           ],
           "format": "uint32",
           "minimum": 1
+        },
+        "local_asn_mode": {
+          "description": "Optional `local_asn_mode` (`\"replace\"`, `\"keep-global\"`, or\n`\"prepend-both\"`) inherited by neighbors (and dynamic\nneighbors) in this group. Only valid together with\n`local_asn`; route-server clients allow only `\"replace\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "local_ipv6_nexthop": {
           "description": "Explicit IPv6 next-hop. See the neighbor-level `local_ipv6_nexthop`.",

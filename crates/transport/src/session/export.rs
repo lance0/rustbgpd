@@ -8,9 +8,9 @@
 use super::{
     Afi, AsPath, AsPathSegment, BgpLsRibRoute, BgpLsRouteKey, BgpRole, EvpnRibRoute, EvpnRoute,
     EvpnRouteKey, FlowSpecKey, FlowSpecRoute, FlowSpecRule, IpAddr, Ipv4Addr, Ipv4NlriEntry,
-    Ipv4UnicastMode, Ipv6Addr, LabeledRibRoute, LabeledRibRouteKey, MpReachNlri, MpUnreachNlri,
-    NlriEntry, PathAttribute, PeerSession, Prefix, RemovePrivateAs, Route, RtcRibRoute,
-    RtcRibRouteKey, Safi, TransportConfig, UpdateMessage, VpnRibRoute, VpnRibRouteKey,
+    Ipv4UnicastMode, Ipv6Addr, LabeledRibRoute, LabeledRibRouteKey, LocalAsnMode, MpReachNlri,
+    MpUnreachNlri, NlriEntry, PathAttribute, PeerSession, Prefix, RemovePrivateAs, Route,
+    RtcRibRoute, RtcRibRouteKey, Safi, TransportConfig, UpdateMessage, VpnRibRoute, VpnRibRouteKey,
     is_ipv6_link_local, is_private_asn,
 };
 use rustbgpd_wire::{RouteDistinguisher, VpnFlowSpecRule, constants::attr_type};
@@ -37,6 +37,8 @@ pub(crate) struct SessionExportProfile {
     owner_id: u64,
     generation: u64,
     local_asn: u32,
+    global_asn: u32,
+    local_asn_mode: LocalAsnMode,
     local_router_id: Ipv4Addr,
     local_role: Option<BgpRole>,
     route_server_client: bool,
@@ -70,6 +72,8 @@ impl std::fmt::Debug for SessionExportProfile {
             .field("owner_id", &self.owner_id)
             .field("generation", &self.generation)
             .field("local_asn", &self.local_asn)
+            .field("global_asn", &self.global_asn)
+            .field("local_asn_mode", &self.local_asn_mode)
             .field("local_router_id", &self.local_router_id)
             .field("local_role", &self.local_role)
             .field("route_server_client", &self.route_server_client)
@@ -181,6 +185,8 @@ impl SessionExportProfile {
             owner_id: _,
             generation: _,
             local_asn,
+            global_asn,
+            local_asn_mode,
             local_router_id,
             local_role,
             route_server_client,
@@ -218,6 +224,8 @@ impl SessionExportProfile {
             && *route_server_client == other.route_server_client
             && *route_reflector_client == other.route_reflector_client
             && *local_asn == other.local_asn
+            && *global_asn == other.global_asn
+            && *local_asn_mode == other.local_asn_mode
             && *local_router_id == other.local_router_id
             && *local_role == other.local_role
             && *cluster_id == other.cluster_id
@@ -246,6 +254,8 @@ impl SessionExportProfile {
             owner_id: 0,
             generation: 0,
             local_asn: session.config.peer.local_asn,
+            global_asn: session.config.peer.global_asn,
+            local_asn_mode: session.config.peer.local_asn_mode,
             local_router_id: session.config.peer.local_router_id,
             local_role: session.config.peer.local_role,
             route_server_client: session.config.route_server_client,
@@ -330,6 +340,8 @@ impl SessionExportProfile {
             owner_id: 0,
             generation: 0,
             local_asn: config.peer.local_asn,
+            global_asn: config.peer.global_asn,
+            local_asn_mode: config.peer.local_asn_mode,
             local_router_id: config.peer.local_router_id,
             local_role: config.peer.local_role,
             route_server_client: config.route_server_client,
@@ -367,6 +379,44 @@ impl SessionExportProfile {
 
     pub(super) fn is_ebgp(&self) -> bool {
         self.is_ebgp
+    }
+
+    fn outbound_as_prepend(&self) -> Vec<u32> {
+        let include_global = self.local_asn != self.global_asn
+            && matches!(
+                self.local_asn_mode,
+                LocalAsnMode::KeepGlobal | LocalAsnMode::PrependBoth
+            )
+            && (self.remove_private_as == RemovePrivateAs::Disabled
+                || !is_private_asn(self.global_asn));
+        if include_global {
+            vec![self.local_asn, self.global_asn]
+        } else {
+            vec![self.local_asn]
+        }
+    }
+
+    fn prepend_outbound_as_path(&self, as_path: &AsPath) -> AsPath {
+        let cleaned = remove_private_asns(as_path, self.remove_private_as, self.local_asn);
+        let prepend = self.outbound_as_prepend();
+        let mut new_segments = vec![AsPathSegment::AsSequence(prepend)];
+        for segment in &cleaned.segments {
+            match segment {
+                AsPathSegment::AsSequence(asns) => {
+                    if let Some(AsPathSegment::AsSequence(last)) = new_segments.last_mut() {
+                        last.extend(asns);
+                    } else {
+                        new_segments.push(AsPathSegment::AsSequence(asns.clone()));
+                    }
+                }
+                AsPathSegment::AsSet(asns) => {
+                    new_segments.push(AsPathSegment::AsSet(asns.clone()));
+                }
+            }
+        }
+        AsPath {
+            segments: new_segments,
+        }
     }
 
     /// Profile-level mirror of `PeerSession::otc_egress_blocks_unicast`
@@ -736,26 +786,9 @@ impl SessionExportProfile {
         for attr in route.attributes.iter() {
             match attr {
                 PathAttribute::AsPath(as_path) if is_ebgp && !route_server_client => {
-                    let cleaned =
-                        remove_private_asns(as_path, self.remove_private_as, self.local_asn);
-                    let mut new_segments = vec![AsPathSegment::AsSequence(vec![self.local_asn])];
-                    for segment in &cleaned.segments {
-                        match segment {
-                            AsPathSegment::AsSequence(asns) => {
-                                if let Some(AsPathSegment::AsSequence(first)) =
-                                    new_segments.first_mut()
-                                {
-                                    first.extend(asns);
-                                }
-                            }
-                            AsPathSegment::AsSet(asns) => {
-                                new_segments.push(AsPathSegment::AsSet(asns.clone()));
-                            }
-                        }
-                    }
-                    attrs.push(PathAttribute::AsPath(AsPath {
-                        segments: new_segments,
-                    }));
+                    attrs.push(PathAttribute::AsPath(
+                        self.prepend_outbound_as_path(as_path),
+                    ));
                 }
                 PathAttribute::NextHop(_) => {
                     // An IPv4 policy rewrite is the effective next hop even if
@@ -851,7 +884,7 @@ impl SessionExportProfile {
                 .any(|attr| matches!(attr, PathAttribute::AsPath(_)))
         {
             attrs.push(PathAttribute::AsPath(AsPath {
-                segments: vec![AsPathSegment::AsSequence(vec![self.local_asn])],
+                segments: vec![AsPathSegment::AsSequence(self.outbound_as_prepend())],
             }));
         }
         self.apply_reflector_attributes(
@@ -885,26 +918,9 @@ impl SessionExportProfile {
         for attr in attributes.iter() {
             match attr {
                 PathAttribute::AsPath(as_path) if is_ebgp && !self.route_server_client => {
-                    let cleaned =
-                        remove_private_asns(as_path, self.remove_private_as, self.local_asn);
-                    let mut new_segments = vec![AsPathSegment::AsSequence(vec![self.local_asn])];
-                    for segment in &cleaned.segments {
-                        match segment {
-                            AsPathSegment::AsSequence(asns) => {
-                                if let Some(AsPathSegment::AsSequence(first)) =
-                                    new_segments.first_mut()
-                                {
-                                    first.extend(asns);
-                                }
-                            }
-                            AsPathSegment::AsSet(asns) => {
-                                new_segments.push(AsPathSegment::AsSet(asns.clone()));
-                            }
-                        }
-                    }
-                    attrs.push(PathAttribute::AsPath(AsPath {
-                        segments: new_segments,
-                    }));
+                    attrs.push(PathAttribute::AsPath(
+                        self.prepend_outbound_as_path(as_path),
+                    ));
                 }
                 PathAttribute::NextHop(_)
                 | PathAttribute::MpReachNlri(_)
@@ -943,7 +959,7 @@ impl SessionExportProfile {
                 .any(|attr| matches!(attr, PathAttribute::AsPath(_)))
         {
             attrs.push(PathAttribute::AsPath(AsPath {
-                segments: vec![AsPathSegment::AsSequence(vec![self.local_asn])],
+                segments: vec![AsPathSegment::AsSequence(self.outbound_as_prepend())],
             }));
         }
         self.apply_reflector_attributes(&mut attrs, origin_type, peer_router_id, is_ebgp);
@@ -3086,6 +3102,8 @@ pub fn fanout_bench_add_path_export_encoder() -> Arc<dyn ExactExportEncoder> {
         owner_id: 0,
         generation: 0,
         local_asn: 64_512,
+        global_asn: 64_512,
+        local_asn_mode: LocalAsnMode::Replace,
         local_router_id: Ipv4Addr::new(10, 255, 255, 255),
         local_role: None,
         route_server_client: false,
@@ -3122,6 +3140,8 @@ fn fanout_bench_encoder(
         owner_id: 0,
         generation: 0,
         local_asn: 64_512,
+        global_asn: 64_512,
+        local_asn_mode: LocalAsnMode::Replace,
         local_router_id: Ipv4Addr::new(10, 255, 255, 255),
         local_role: None,
         route_server_client,
@@ -3714,8 +3734,12 @@ mod tests {
 
         let config = config_with_auth_secret("not-retained");
         let target = SessionExportProfile::initial(&config, None, false);
-        let cases: [(&str, ProfileMutation); 14] = [
+        let cases: [(&str, ProfileMutation); 16] = [
             ("local ASN", |profile| profile.local_asn += 1),
+            ("global ASN", |profile| profile.global_asn += 1),
+            ("local ASN mode", |profile| {
+                profile.local_asn_mode = LocalAsnMode::KeepGlobal;
+            }),
             ("router ID", |profile| {
                 profile.local_router_id = Ipv4Addr::new(192, 0, 2, 99);
             }),
@@ -4800,6 +4824,8 @@ mod tests {
             owner_id: 1,
             generation: 1,
             local_asn: 65_001,
+            global_asn: 65_001,
+            local_asn_mode: LocalAsnMode::Replace,
             local_router_id: Ipv4Addr::new(192, 0, 2, 1),
             local_role: Some(BgpRole::RouteServer),
             route_server_client: true,
@@ -4854,8 +4880,12 @@ mod tests {
         }
 
         // Every wire-affecting field must break equality when changed alone.
-        let wire_mutations: [(&str, ProfileMutation); 21] = [
+        let wire_mutations: [(&str, ProfileMutation); 23] = [
             ("local_asn", |p| p.local_asn = 65_002),
+            ("global_asn", |p| p.global_asn = 65_003),
+            ("local_asn_mode", |p| {
+                p.local_asn_mode = LocalAsnMode::KeepGlobal;
+            }),
             ("local_router_id", |p| {
                 p.local_router_id = Ipv4Addr::new(192, 0, 2, 9);
             }),
@@ -4988,5 +5018,141 @@ mod tests {
         assert!(uresults.iter().all(Result::is_ok));
         let (attr_cap, len_cap) = LAST_UNICAST_PROBE_CACHE_CAPACITIES.get();
         assert!(attr_cap >= 8 && len_cap >= 8);
+    }
+
+    fn export_profile_for_mode(
+        local_asn: u32,
+        global_asn: u32,
+        mode: LocalAsnMode,
+    ) -> SessionExportProfile {
+        let mut config = config_with_auth_secret("not-retained");
+        config.peer.local_asn = local_asn;
+        config.peer.global_asn = global_asn;
+        config.peer.local_asn_mode = mode;
+        config.peer.remote_asn = 65_200;
+        let mut profile = SessionExportProfile::initial(&config, None, true);
+        profile.is_ebgp = true;
+        profile.four_octet_as = true;
+        profile
+    }
+
+    fn encode_as_path_update_bytes(as_path: AsPath) -> Vec<u8> {
+        let announced = vec![Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+        }];
+        let attrs = vec![
+            PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
+            PathAttribute::AsPath(as_path),
+            PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 1)),
+        ];
+        let msg = UpdateMessage::build(&announced, &[], &attrs, true, false, Ipv4UnicastMode::Body);
+        let mut bytes = bytes::BytesMut::new();
+        msg.encode(&mut bytes).unwrap();
+        bytes.to_vec()
+    }
+
+    fn decode_as_path_from_update(bytes: &[u8]) -> AsPath {
+        let mut buf = bytes::Bytes::copy_from_slice(bytes);
+        let hdr = rustbgpd_wire::BgpHeader::decode(&mut buf, rustbgpd_wire::MAX_MESSAGE_LEN)
+            .expect("valid BGP header");
+        let upd = UpdateMessage::decode(
+            &mut buf,
+            usize::from(hdr.length) - rustbgpd_wire::constants::HEADER_LEN,
+        )
+        .expect("valid UPDATE");
+        let parsed = upd.parse(true, false, &[]).expect("parse UPDATE");
+        parsed
+            .attributes
+            .into_iter()
+            .find_map(|attr| match attr {
+                PathAttribute::AsPath(p) => Some(p),
+                _ => None,
+            })
+            .expect("AS_PATH present")
+    }
+
+    #[test]
+    fn prepend_outbound_as_path_preserves_order_for_255_plus_trailing_sequence() {
+        let profile = export_profile_for_mode(65_100, 65_001, LocalAsnMode::KeepGlobal);
+        let first_seq: Vec<u32> = (1..=255).collect();
+        let input = AsPath {
+            segments: vec![
+                AsPathSegment::AsSequence(first_seq.clone()),
+                AsPathSegment::AsSequence(vec![2_000]),
+            ],
+        };
+        let out = profile.prepend_outbound_as_path(&input);
+        let decoded = decode_as_path_from_update(&encode_as_path_update_bytes(out));
+
+        let mut expected = vec![65_100, 65_001];
+        expected.extend_from_slice(&first_seq);
+        expected.push(2_000);
+        let actual: Vec<u32> = decoded.asns().collect();
+        assert_eq!(actual, expected);
+        assert_eq!(decoded.origin_asn(), Some(2_000));
+    }
+
+    #[test]
+    fn prepend_outbound_as_path_preserves_order_for_254_plus_trailing_with_two_prepends() {
+        let profile = export_profile_for_mode(65_100, 65_001, LocalAsnMode::PrependBoth);
+        let first_seq: Vec<u32> = (1..=254).collect();
+        let input = AsPath {
+            segments: vec![
+                AsPathSegment::AsSequence(first_seq.clone()),
+                AsPathSegment::AsSequence(vec![2_000]),
+            ],
+        };
+        let out = profile.prepend_outbound_as_path(&input);
+        let decoded = decode_as_path_from_update(&encode_as_path_update_bytes(out));
+
+        let mut expected = vec![65_100, 65_001];
+        expected.extend_from_slice(&first_seq);
+        expected.push(2_000);
+        let actual: Vec<u32> = decoded.asns().collect();
+        assert_eq!(actual, expected);
+        assert_eq!(decoded.origin_asn(), Some(2_000));
+
+        // Also ensure an AS_SEQUENCE after an AS_SET is never merged before the set.
+        let with_set = AsPath {
+            segments: vec![
+                AsPathSegment::AsSequence(vec![100]),
+                AsPathSegment::AsSet(vec![200, 300]),
+                AsPathSegment::AsSequence(vec![400]),
+            ],
+        };
+        let out_with_set = profile.prepend_outbound_as_path(&with_set);
+        assert_eq!(
+            out_with_set.segments,
+            vec![
+                AsPathSegment::AsSequence(vec![65_100, 65_001, 100]),
+                AsPathSegment::AsSet(vec![200, 300]),
+                AsPathSegment::AsSequence(vec![400]),
+            ]
+        );
+    }
+
+    #[test]
+    fn prepend_outbound_as_path_replace_matches_main_wire_bytes_for_long_two_sequences() {
+        let profile = export_profile_for_mode(65_100, 65_001, LocalAsnMode::Replace);
+        let first_seq: Vec<u32> = (1..=255).collect();
+        let input = AsPath {
+            segments: vec![
+                AsPathSegment::AsSequence(first_seq.clone()),
+                AsPathSegment::AsSequence(vec![2_000]),
+            ],
+        };
+        let out = profile.prepend_outbound_as_path(&input);
+        let actual_wire = encode_as_path_update_bytes(out);
+
+        // On main, replace unconditionally extended the first AS_SEQUENCE and
+        // let encode_as_path split into 255-ASN wire segments.
+        let mut main_seq = vec![65_100];
+        main_seq.extend_from_slice(&first_seq);
+        main_seq.push(2_000);
+        let main_wire = encode_as_path_update_bytes(AsPath {
+            segments: vec![AsPathSegment::AsSequence(main_seq)],
+        });
+        assert_eq!(actual_wire, main_wire);
     }
 }

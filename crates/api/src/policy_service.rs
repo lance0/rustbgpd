@@ -2042,8 +2042,9 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             .await?;
         require_row_scope(row_scope, &page.routes)?;
 
-        // Peer context (ASN / peer-group) so guards on peer.* fields
-        // see real values.
+        // Peer context (ASN / peer-group / local_asn) so guards on peer.*
+        // fields see real values and export dry runs refuse `prepend as self`
+        // for a named neighbor with `local_asn`.
         let peer_context = self
             .dry_run_setup_read(
                 deadline,
@@ -2055,6 +2056,9 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 ),
             )
             .await?;
+        if !import && let Some(key) = peer_key.as_ref() {
+            refuse_export_local_asn_self_prepend(&chain, key, &peer_context, self.local_asn)?;
+        }
 
         let scope = TestPolicyScope {
             import,
@@ -2333,6 +2337,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 let peer = DryRunPeer {
                     asn,
                     group: page.peer_group.clone(),
+                    local_asn: None,
                     next_hop_self,
                 };
                 (target_key.clone(), peer)
@@ -2361,6 +2366,12 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                     ),
                 )
                 .await?;
+            refuse_export_local_asn_self_prepend(
+                &candidate,
+                &target_key,
+                &peer_context,
+                self.local_asn,
+            )?;
             let source = DryRunSource::Rib {
                 tx: rib_tx,
                 query_scope: RouteQueryScope::Best,
@@ -2680,6 +2691,7 @@ async fn dry_run_peer_context(
                 DryRunPeer {
                     asn: info.remote_asn,
                     group: info.peer_group,
+                    local_asn: info.local_asn,
                     next_hop_self: info
                         .negotiated_session
                         .map(|session| session.import_next_hop_self),
@@ -2871,6 +2883,34 @@ fn attach_candidate(
     }
     chain.local_asn = local_asn;
     Ok(())
+}
+
+/// Refuse `prepend as self` on an export dry run targeting a neighbor with a
+/// `local_asn` override, matching live configuration validation and dynamic
+/// policy attachment.
+fn refuse_export_local_asn_self_prepend(
+    chain: &rustbgpd_policy::ir::CompiledChain,
+    target_key: &PeerKey,
+    peer_context: &DryRunPeerContext,
+    global_asn: Option<u32>,
+) -> Result<(), Status> {
+    let Some(local_asn) = peer_context.get(target_key).and_then(|peer| peer.local_asn) else {
+        return Ok(());
+    };
+    let Some((policy, term)) = chain.self_prepend_action() else {
+        return Ok(());
+    };
+    let global = global_asn.map_or_else(
+        || "[global].asn".to_string(),
+        |asn| format!("[global].asn ({asn})"),
+    );
+    Err(Status::invalid_argument(format!(
+        "neighbor {target_key}: export policy {:?} (term {:?}) uses `prepend as self`, \
+         which cannot be combined with `local_asn = {local_asn}` (`self` resolves to \
+         {global}, not the neighbor's `local_asn`); use a literal ASN instead",
+        policy.unwrap_or("<unnamed>"),
+        term.unwrap_or("<unnamed>"),
+    )))
 }
 
 async fn query_test_policy_page(
@@ -3100,6 +3140,8 @@ fn route_source_key(route: &rustbgpd_rib::Route, peers: &rustbgpd_rib::PeerScope
 struct DryRunPeer {
     asn: u32,
     group: Option<String>,
+    /// Per-neighbor `local_asn` override, when configured.
+    local_asn: Option<u32>,
     /// What `next-hop self` installs on routes imported from it; unknown
     /// without an Established session.
     next_hop_self: Option<PrePolicyNextHopSelf>,
@@ -9800,6 +9842,7 @@ policy client-x {
             let peer = DryRunPeer {
                 asn,
                 group,
+                local_asn: None,
                 next_hop_self,
             };
             (scoped(name), peer)
@@ -10667,5 +10710,77 @@ policy client-x {
             assert_eq!(error.code(), tonic::Code::InvalidArgument);
             assert!(error.message().contains(expected), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn dry_runs_refuse_prepend_as_self_on_export_for_local_asn_peer() {
+        let source = "policy p { term t { prepend as self 1; accept } }";
+        let service = || {
+            let route = test_route("192.0.2.0", 24);
+            let mut local_asn_peer = crate::test_support::peer_info(COMPARE_PEER.parse().unwrap());
+            local_asn_peer.local_asn = Some(COMPARE_LOCAL_ASN + 1);
+            let installed = rustbgpd_rib::InstalledExportChain {
+                chain: None,
+                peer_interface: None,
+            };
+            let (svc, _) = policy_dry_run_service_with_peers(
+                vec![route],
+                None,
+                Some(installed),
+                vec![local_asn_peer],
+            );
+            svc.with_local_asn(COMPARE_LOCAL_ASN)
+        };
+        let test_request = proto::TestPolicyRequest {
+            rpol_source: source.to_string(),
+            policy: "p".to_string(),
+            direction: "export".to_string(),
+            peer: COMPARE_PEER.to_string(),
+            show_changes: 1,
+            ..Default::default()
+        };
+        let compare_request = proto::ComparePolicyRequest {
+            rpol_source: source.to_string(),
+            policies: vec!["p".to_string()],
+            peer: COMPARE_PEER.to_string(),
+            direction: "export".to_string(),
+            max_samples: 10,
+            ..Default::default()
+        };
+        let tested = PolicyServiceRpc::test_policy(&service(), Request::new(test_request)).await;
+        let compared =
+            PolicyServiceRpc::compare_policy(&service(), Request::new(compare_request)).await;
+        for outcome in [tested.map(|_| ()), compared.map(|_| ())] {
+            let status = outcome.expect_err(
+                "export `prepend as self` must be refused for a neighbor with local_asn",
+            );
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(
+                status.message().contains("local_asn"),
+                "{}",
+                status.message()
+            );
+        }
+
+        // Import dry run for the same peer and targetless export remain allowed.
+        let import_req = proto::TestPolicyRequest {
+            rpol_source: source.to_string(),
+            policy: "p".to_string(),
+            direction: "import".to_string(),
+            peer: COMPARE_PEER.to_string(),
+            ..Default::default()
+        };
+        let targetless_export_req = proto::TestPolicyRequest {
+            rpol_source: source.to_string(),
+            policy: "p".to_string(),
+            direction: "export".to_string(),
+            ..Default::default()
+        };
+        PolicyServiceRpc::test_policy(&service(), Request::new(import_req))
+            .await
+            .expect("import dry run with prepend as self remains allowed");
+        PolicyServiceRpc::test_policy(&service(), Request::new(targetless_export_req))
+            .await
+            .expect("targetless export dry run with prepend as self remains allowed");
     }
 }

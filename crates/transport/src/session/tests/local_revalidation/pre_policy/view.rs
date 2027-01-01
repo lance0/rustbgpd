@@ -473,3 +473,49 @@ async fn strict_peer_retains_the_route_without_its_link_local_companion() {
     assert_eq!(route.next_hop, f.session.peer_ip);
     assert_eq!(route.link_local_next_hop, None);
 }
+
+/// Under `local_asn_mode = "prepend-both"`, `PrePolicyPage` carries the
+/// session's inbound prepend ASN for `ComparePolicy` while keeping the listed
+/// pre-policy route on its wire `AS_PATH`.
+#[tokio::test]
+async fn pre_policy_page_exposes_prepend_both_local_asn_without_mutating_listed_path() {
+    let mut stmt = deny_invalid_statement(false);
+    stmt.action = PolicyAction::Permit;
+    stmt.match_aspa_validation = None;
+    stmt.match_as_path = Some(rustbgpd_policy::AsPathRegex::new("^65100 ").unwrap());
+    let permit_prepended = PolicyChain::new(vec![Policy {
+        entries: vec![stmt],
+        default_action: PolicyAction::Deny,
+    }]);
+    let mut f = fixture_with(vrps(vec![]), permit_prepended, |config| {
+        config.retain_pre_policy = true;
+        config.peer.global_asn = 65_001;
+        config.peer.local_asn = 65_100;
+        config.peer.local_asn_mode = rustbgpd_fsm::LocalAsnMode::PrependBoth;
+    })
+    .await;
+    f.announce(VALID).await;
+    let p = page(&mut f, None, None, 10);
+    assert_eq!(p.import_local_asn_prepend, Some(65_100));
+    assert_eq!(p.routes.len(), 1);
+    assert!(
+        p.routes[0].accepted,
+        "live import policy sees [65100, ...] and permits the route"
+    );
+    let listed_asns: Vec<u32> = p.routes[0].route.as_path().unwrap().asns().collect();
+    assert!(
+        !listed_asns.starts_with(&[65_100]),
+        "ListPrePolicyRoutes must stay on the wire path without prepended local_asn: {listed_asns:?}"
+    );
+
+    // Other modes and iBGP do not carry an inbound local_asn prepend.
+    f.session.config.peer.local_asn_mode = rustbgpd_fsm::LocalAsnMode::KeepGlobal;
+    assert_eq!(page(&mut f, None, None, 10).import_local_asn_prepend, None);
+    f.session.config.peer.local_asn_mode = rustbgpd_fsm::LocalAsnMode::Replace;
+    assert_eq!(page(&mut f, None, None, 10).import_local_asn_prepend, None);
+    f.session.config.peer.local_asn_mode = rustbgpd_fsm::LocalAsnMode::PrependBoth;
+    let mut negotiated = (**f.session.negotiated.as_ref().unwrap()).clone();
+    negotiated.peer_asn = f.session.config.peer.local_asn;
+    f.session.negotiated = Some(Arc::new(negotiated));
+    assert_eq!(page(&mut f, None, None, 10).import_local_asn_prepend, None);
+}

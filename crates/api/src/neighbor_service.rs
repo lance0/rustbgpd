@@ -952,6 +952,19 @@ pub(crate) fn parse_presence_aware_create(
         }
         other => other,
     };
+    let local_asn_mode = config
+        .local_asn_mode
+        .as_deref()
+        .map(|raw| {
+            rustbgpd_fsm::LocalAsnMode::parse_str(raw)
+                .map(|mode| mode.as_str().to_string())
+                .ok_or_else(|| {
+                    Status::invalid_argument(format!(
+                        "invalid local_asn_mode {raw:?}; expected \"replace\", \"keep-global\", or \"prepend-both\""
+                    ))
+                })
+        })
+        .transpose()?;
     if config.hold_time > 0 && config.hold_time < 3 {
         return Err(Status::invalid_argument("hold_time must be 0 or >= 3"));
     }
@@ -1030,6 +1043,7 @@ pub(crate) fn parse_presence_aware_create(
         peer_group: (!config.peer_group.trim().is_empty()).then_some(config.peer_group),
         local_address,
         local_asn,
+        local_asn_mode,
         hold_time,
         min_hold_time,
         send_hold_time: config.send_hold_time,
@@ -1139,6 +1153,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
         remote_asn_mode: remote_asn_mode_to_proto(info.remote_asn_mode).into(),
         local_address: info.local_address.map(|addr| addr.to_string()),
         local_asn: info.local_asn,
+        local_asn_mode: info.local_asn_mode.map(|mode| mode.as_str().to_string()),
         description: info.description.clone(),
         hold_time: info.hold_time.map_or(0, u32::from),
         min_hold_time: info.min_hold_time.map(u32::from),

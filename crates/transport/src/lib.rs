@@ -93,6 +93,7 @@ pub use session::offline::{OfflineImport, OfflineUpdate};
 // binary layers (PeerManagerCommand reply, PolicyService mapping).
 pub use session::rejected_routes::{RejectedRouteEntry, RejectedRoutesReply};
 // Pre-policy retention read types, for the same two layers.
+pub use session::inbound::prepend_local_asn_to_route_attrs;
 pub use session::pre_policy::{
     PRE_POLICY_MAX_PAGE_SIZE, PrePolicyAction, PrePolicyFamily, PrePolicyGap, PrePolicyNextHopSelf,
     PrePolicyPage, PrePolicyReader, PrePolicyRoute, PrePolicyVersion,

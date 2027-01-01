@@ -805,6 +805,7 @@ fn presence_create_policy_event_keeps_the_neighbor_sentinel() {
         peer_group: None,
         local_address: None,
         local_asn: None,
+        local_asn_mode: None,
         hold_time: None,
         min_hold_time: None,
         send_hold_time: None,

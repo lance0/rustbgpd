@@ -707,6 +707,7 @@ fn insert_dialing_source_with_retry(
                 peer_group: None,
                 configured_local_address: None,
                 configured_local_asn: None,
+                configured_local_asn_mode: None,
                 enabled: true,
                 operator_disabled: false,
                 hold_time,

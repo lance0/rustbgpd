@@ -430,6 +430,7 @@ fn bind_time_projection(resolved: ResolvedNeighbor) -> BindTimeProjection {
         mut transport_config,
         local_address: _,
         local_asn: _,
+        local_asn_mode: _,
         admin_down,
         max_prefix_restart_seconds,
         label: _,

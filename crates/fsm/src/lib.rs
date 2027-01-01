@@ -65,7 +65,8 @@ mod state;
 
 pub use action::{Action, NegotiatedSession, ReceivedRole, TimerType};
 pub use config::{
-    DEFAULT_HOLD_TIME, PeerConfig, default_send_hold_time, graceful_restart_preserves_family,
+    DEFAULT_HOLD_TIME, LocalAsnMode, PeerConfig, default_send_hold_time,
+    graceful_restart_preserves_family,
 };
 pub use event::Event;
 pub use session::Session;

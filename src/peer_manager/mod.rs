@@ -703,6 +703,8 @@ struct ManagedPeerState {
     configured_local_address: Option<IpAddr>,
     /// Explicitly configured or peer-group-inherited per-neighbor `local_asn`.
     configured_local_asn: Option<u32>,
+    /// Effective `local_asn_mode` when `configured_local_asn` is set.
+    configured_local_asn_mode: Option<rustbgpd_fsm::LocalAsnMode>,
     enabled: bool,
     /// An explicit disable is in force, whatever latch the peer has as well.
     operator_disabled: bool,
@@ -2646,6 +2648,7 @@ impl PeerManager {
         let effective_local_asn = config.local_asn.unwrap_or(self.local_asn);
         let mut peer = PeerConfig::new(effective_local_asn, config.remote_asn, self.router_id);
         peer.global_asn = self.local_asn;
+        peer.local_asn_mode = config.local_asn_mode.unwrap_or_default();
         peer.remote_asn_external = config.remote_asn_external;
         peer.hold_time = config.hold_time.unwrap_or(DEFAULT_HOLD_TIME);
         peer.min_hold_time = config.min_hold_time;

@@ -1576,6 +1576,7 @@ impl PeerManager {
             peer_group: managed.peer_group.clone(),
             local_address: managed.configured_local_address,
             local_asn: managed.configured_local_asn,
+            local_asn_mode: managed.configured_local_asn_mode,
             admin_down: managed.admin_down.clone(),
             restore_admin_enabled: Some(managed.enabled),
             restore_graceful_shutdown: managed.advertise_graceful_shutdown,
@@ -2105,15 +2106,16 @@ impl PeerManager {
                 .as_ref()
                 .and_then(rustbgpd_policy::PolicyChain::self_prepend_action)
         {
-            let policy_label = policy.map_or_else(
-                || "export policy".to_string(),
-                |name| format!("export policy {name:?}"),
-            );
-            let term_label = term.map_or_else(String::new, |t| format!(" term {t:?}"));
-            return Err(PeerLifecycleError::Invalid(format!(
-                "peer {peer_key}: {policy_label}{term_label} uses `prepend as self`, which cannot be combined with local_asn {las} (`self` resolves to global asn {} rather than local_asn {las}); prepend an explicit ASN instead",
-                self.local_asn
-            )));
+            return Err(PeerLifecycleError::Invalid(
+                crate::config::format_local_asn_self_prepend_error(
+                    &format!("peer {peer_key}"),
+                    policy,
+                    term,
+                    las,
+                    self.local_asn,
+                    "be combined with",
+                ),
+            ));
         }
 
         let (mut transport, label, peer_group, import_policy, export_policy) = (
@@ -2315,6 +2317,7 @@ impl PeerManager {
                     peer_group,
                     configured_local_address: config.local_address,
                     configured_local_asn: config.local_asn,
+                    configured_local_asn_mode: config.local_asn_mode,
                     enabled,
                     operator_disabled: false,
                     admin_down,

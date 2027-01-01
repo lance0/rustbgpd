@@ -5112,6 +5112,7 @@ fn interface_only_create(
         peer_group: None,
         local_address: None,
         local_asn: None,
+        local_asn_mode: None,
         hold_time: None,
         min_hold_time: None,
         send_hold_time: None,

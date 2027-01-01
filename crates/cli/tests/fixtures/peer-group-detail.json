@@ -14,6 +14,7 @@
   "llgr_stale_time": 109,
   "local_address": "local_address-value",
   "local_asn": 65100,
+  "local_asn_mode": "keep-global",
   "local_ipv6_nexthop": "local_ipv6_nexthop-value",
   "route_reflector_client": false,
   "route_server_client": true,

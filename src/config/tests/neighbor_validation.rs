@@ -2640,6 +2640,52 @@ peer_group = "v6"
 }
 
 #[test]
+fn listen_addresses_dynamic_link_local_prefix_table() {
+    let cases = [
+        ("fe80::/0", true),
+        ("::/0", true),
+        ("fe80::/8", true),
+        ("fe80::/10", false),
+        ("fe80::/64", false),
+        ("febf::/16", false),
+    ];
+    for (prefix, expect_ok) in cases {
+        let toml = format!(
+            r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+listen_addresses = ["fd00:ff::1"]
+[global.telemetry]
+log_format = "json"
+[peer_groups.v6]
+[[dynamic_neighbors]]
+prefix = "{prefix}"
+peer_group = "v6"
+"#
+        );
+        let res = parse(&toml);
+        if expect_ok {
+            assert!(
+                res.is_ok(),
+                "dynamic prefix {prefix} with explicit listen_addresses should be accepted, got: {res:?}"
+            );
+        } else {
+            let err = res
+                .expect_err(&format!(
+                    "dynamic prefix {prefix} inside fe80::/10 with explicit listen_addresses must fail"
+                ))
+                .to_string();
+            assert!(
+                err.contains("link-local"),
+                "dynamic prefix {prefix} error should mention link-local, got: {err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn local_address_listen_addresses_reachability_policy() {
     // Dynamic range with local_address not in explicit listen_addresses is refused.
     let unreachable_dynamic = r#"
@@ -2952,4 +2998,413 @@ fn local_asn_reload_change_classifies_as_session_reset_and_replace() {
         actions[0].kind,
         crate::config::ReloadPeerActionKind::Replace
     );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "table-driven validation matrix for local_asn_mode, inheritance, and route-server client restrictions"
+)]
+fn local_asn_mode_validation_rules_and_rs_client_limit() {
+    // Valid modes with local_asn (neighbor & peer group & inheritance).
+    for mode in ["replace", "keep-global", "prepend-both"] {
+        let cfg = parse(&local_asn_base_toml(&format!(
+            "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nlocal_asn = 65100\nlocal_asn_mode = \"{mode}\""
+        )))
+        .expect("valid local_asn_mode must pass");
+        let resolved = cfg.resolve_neighbor(&cfg.neighbors[0]).unwrap();
+        assert_eq!(resolved.transport_config.peer.local_asn_mode.as_str(), mode);
+        assert_eq!(
+            resolved
+                .local_asn_mode
+                .map(rustbgpd_fsm::LocalAsnMode::as_str),
+            Some(mode)
+        );
+    }
+
+    // Neighbor inheriting local_asn from group can override local_asn_mode.
+    let inherited = parse(&local_asn_base_toml(
+        r#"[peer_groups.migrated]
+local_asn = 65100
+local_asn_mode = "keep-global"
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "migrated"
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+peer_group = "migrated"
+local_asn_mode = "prepend-both"
+"#,
+    ))
+    .unwrap();
+    let r0 = inherited.resolve_neighbor(&inherited.neighbors[0]).unwrap();
+    let r1 = inherited.resolve_neighbor(&inherited.neighbors[1]).unwrap();
+    assert_eq!(
+        r0.transport_config.peer.local_asn_mode,
+        rustbgpd_fsm::LocalAsnMode::KeepGlobal
+    );
+    assert_eq!(
+        r1.transport_config.peer.local_asn_mode,
+        rustbgpd_fsm::LocalAsnMode::PrependBoth
+    );
+
+    // Route-server client allows replace (explicit or default) and refuses keep-global / prepend-both.
+    parse(&local_asn_base_toml(
+        r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+route_server_client = true
+local_asn = 65100
+local_asn_mode = "replace"
+"#,
+    ))
+    .expect("RS client with local_asn_mode = replace must be accepted");
+
+    for (case, snippet) in [
+        (
+            "neighbor without local_asn",
+            r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+local_asn_mode = "keep-global"
+"#,
+        ),
+        (
+            "peer group without local_asn",
+            r#"[peer_groups.g]
+local_asn_mode = "keep-global"
+"#,
+        ),
+        (
+            "unknown mode on neighbor",
+            r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+local_asn = 65100
+local_asn_mode = "dual-as"
+"#,
+        ),
+        (
+            "unknown mode on group",
+            r#"[peer_groups.g]
+local_asn = 65100
+local_asn_mode = "bogus"
+"#,
+        ),
+        (
+            "RS client neighbor keep-global",
+            r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+route_server_client = true
+local_asn = 65100
+local_asn_mode = "keep-global"
+"#,
+        ),
+        (
+            "RS client neighbor prepend-both",
+            r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+route_server_client = true
+local_asn = 65100
+local_asn_mode = "prepend-both"
+"#,
+        ),
+        (
+            "RS client peer group prepend-both",
+            r#"[peer_groups.rs]
+route_server_client = true
+local_asn = 65100
+local_asn_mode = "prepend-both"
+"#,
+        ),
+        (
+            "RS client neighbor inheriting keep-global from group",
+            r#"[peer_groups.g]
+local_asn = 65100
+local_asn_mode = "keep-global"
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "g"
+route_server_client = true
+"#,
+        ),
+        (
+            "RS client group with neighbor overriding to prepend-both",
+            r#"[peer_groups.rs]
+route_server_client = true
+local_asn = 65100
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "rs"
+local_asn_mode = "prepend-both"
+"#,
+        ),
+    ] {
+        assert!(
+            parse(&local_asn_base_toml(snippet)).is_err(),
+            "{case} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn local_asn_mode_reload_resets_only_that_neighbor_and_default_replace_is_noop() {
+    let base = local_asn_base_toml(
+        r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+local_asn = 65100
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+local_asn = 65100
+"#,
+    );
+    let explicit_replace = local_asn_base_toml(
+        r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+local_asn = 65100
+local_asn_mode = "replace"
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+local_asn = 65100
+"#,
+    );
+    let keep_global = local_asn_base_toml(
+        r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+local_asn = 65100
+local_asn_mode = "keep-global"
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+local_asn = 65100
+"#,
+    );
+    let old_cfg = parse(&base).unwrap();
+    let noop_cfg = parse(&explicit_replace).unwrap();
+    let new_cfg = parse(&keep_global).unwrap();
+
+    assert!(
+        crate::config::plan_reload_peer_actions(&old_cfg, &noop_cfg)
+            .unwrap()
+            .is_empty(),
+        "explicit local_asn_mode = \"replace\" must not reset a session already on default replace"
+    );
+
+    let changes = describe_neighbor_changes(&old_cfg.neighbors[0], &new_cfg.neighbors[0]);
+    assert!(
+        changes.iter().any(|c| {
+            c.field == "local_asn_mode"
+                && c.impact == Some(ConfigFieldImpact::SessionReset)
+                && c.resets_session()
+        }),
+        "expected local_asn_mode SessionReset diff, got: {changes:?}"
+    );
+    let actions = crate::config::plan_reload_peer_actions(&old_cfg, &new_cfg).unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(
+        actions[0].key.address,
+        "10.0.0.2".parse::<IpAddr>().unwrap()
+    );
+    assert_eq!(
+        actions[0].kind,
+        crate::config::ReloadPeerActionKind::Replace
+    );
+}
+
+#[test]
+fn local_asn_mode_explicit_replace_over_group_mode_resets_only_that_neighbor() {
+    for group_mode in ["keep-global", "prepend-both"] {
+        let inherited_toml = local_asn_base_toml(&format!(
+            r#"[peer_groups.migrating]
+local_asn = 65100
+local_asn_mode = "{group_mode}"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "migrating"
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+peer_group = "migrating"
+"#
+        ));
+        let explicit_replace_toml = local_asn_base_toml(&format!(
+            r#"[peer_groups.migrating]
+local_asn = 65100
+local_asn_mode = "{group_mode}"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "migrating"
+local_asn_mode = "replace"
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+peer_group = "migrating"
+"#
+        ));
+
+        let inherited = parse(&inherited_toml).unwrap();
+        let explicit_replace = parse(&explicit_replace_toml).unwrap();
+
+        for (direction, before, after) in [
+            ("add explicit replace", &inherited, &explicit_replace),
+            ("remove explicit replace", &explicit_replace, &inherited),
+        ] {
+            let raw_diff = crate::config::diff_neighbors(&before.neighbors, &after.neighbors);
+            assert_eq!(
+                raw_diff
+                    .changed
+                    .iter()
+                    .map(|n| n.address.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["10.0.0.2"],
+                "{group_mode} ({direction}): raw diff must report only 10.0.0.2"
+            );
+
+            let actions = crate::config::plan_reload_peer_actions(before, after).unwrap();
+            assert_eq!(
+                actions.len(),
+                1,
+                "{group_mode} ({direction}): only one session must reset"
+            );
+            assert_eq!(
+                actions[0].key.address,
+                "10.0.0.2".parse::<IpAddr>().unwrap(),
+                "{group_mode} ({direction})"
+            );
+            assert_eq!(
+                actions[0].kind,
+                crate::config::ReloadPeerActionKind::Replace,
+                "{group_mode} ({direction})"
+            );
+
+            let cfg_diff = crate::config::diff_config(before, after);
+            assert_eq!(cfg_diff.neighbors.changed.len(), 1);
+            assert_eq!(cfg_diff.neighbors.changed[0].address, "10.0.0.2");
+            assert!(
+                cfg_diff.neighbors.changed[0].resets_session,
+                "{group_mode} ({direction}): direct summary must mark session reset"
+            );
+            assert!(
+                !crate::config::transaction_keeps_session(&cfg_diff.neighbors.changed[0].changes),
+                "{group_mode} ({direction}): transaction must rebuild session, not keep it"
+            );
+
+            let tx_class = crate::config::classify_config_transaction_v1(&cfg_diff);
+            assert_eq!(
+                tx_class.unsupported_sections,
+                Vec::<String>::new(),
+                "{group_mode} ({direction}): transaction must be supported"
+            );
+            assert!(
+                tx_class
+                    .supported_sections
+                    .iter()
+                    .any(|s| s == crate::config::TRANSACTION_NEIGHBOR_MODIFY_SECTION),
+                "{group_mode} ({direction}): transaction must classify as neighbor modify, got {:?}",
+                tx_class.supported_sections
+            );
+        }
+    }
+}
+
+#[test]
+fn local_asn_mode_explicit_replace_without_group_mode_resets_nothing() {
+    let no_group_default = parse(&local_asn_base_toml(
+        r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+local_asn = 65100
+"#,
+    ))
+    .unwrap();
+    let no_group_explicit = parse(&local_asn_base_toml(
+        r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+local_asn = 65100
+local_asn_mode = "replace"
+"#,
+    ))
+    .unwrap();
+    for (before, after) in [
+        (&no_group_default, &no_group_explicit),
+        (&no_group_explicit, &no_group_default),
+    ] {
+        assert_eq!(
+            crate::config::plan_reload_peer_actions(before, after).unwrap(),
+            Vec::new()
+        );
+        let cfg_diff = crate::config::diff_config(before, after);
+        assert_eq!(cfg_diff.effective_neighbor_impact.len(), 0);
+        assert!(
+            cfg_diff
+                .neighbors
+                .changed
+                .iter()
+                .all(|c| !c.resets_session && c.config_only())
+        );
+    }
+}
+
+#[test]
+fn local_asn_mode_peer_group_explicit_replace_must_be_noop() {
+    let base = local_asn_base_toml(
+        "[peer_groups.migrated]\nlocal_asn = 65100\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"migrated\"\n",
+    );
+    let explicit = local_asn_base_toml(
+        "[peer_groups.migrated]\nlocal_asn = 65100\nlocal_asn_mode = \"replace\"\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"migrated\"\n",
+    );
+    let old = parse(&base).unwrap();
+    let new = parse(&explicit).unwrap();
+    assert_eq!(
+        crate::config::plan_reload_peer_actions(&old, &new).unwrap(),
+        Vec::new(),
+        "resolved sessions must be unchanged"
+    );
+    let changes = crate::config::describe_peer_group_changes(
+        &old.peer_groups["migrated"],
+        &new.peer_groups["migrated"],
+    );
+    assert!(
+        !changes
+            .iter()
+            .any(crate::config::FieldChange::resets_session),
+        "got: {changes:?}"
+    );
+    let cfg_diff = crate::config::diff_config(&old, &new);
+    assert_eq!(cfg_diff.peer_groups.changed, Vec::<String>::new());
+
+    // Combining explicit default "replace" with another group field change
+    // must still report the group as changed via raw struct equality.
+    let explicit_plus_hold = local_asn_base_toml(
+        "[peer_groups.migrated]\nlocal_asn = 65100\nlocal_asn_mode = \"replace\"\nhold_time = 60\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"migrated\"\n",
+    );
+    let with_hold = parse(&explicit_plus_hold).unwrap();
+    let hold_diff = crate::config::diff_peer_groups(&old.peer_groups, &with_hold.peer_groups);
+    assert_eq!(hold_diff.changed, vec!["migrated"]);
+
+    // Changing from implicit default to a non-default mode still counts.
+    let keep_global = parse(&local_asn_base_toml(
+        "[peer_groups.migrated]\nlocal_asn = 65100\nlocal_asn_mode = \"keep-global\"\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"migrated\"\n",
+    ))
+    .unwrap();
+    let mode_diff = crate::config::diff_peer_groups(&old.peer_groups, &keep_global.peer_groups);
+    assert_eq!(mode_diff.changed, vec!["migrated"]);
 }

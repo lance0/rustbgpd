@@ -1235,7 +1235,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 |------------------------|----------|----------|---------|--------------------------------------------------|
 | `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). Neither `0.0.0.0` (reserved for local injection) nor `::` is a valid peer address. Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
 | `interface`            | string   | IPv6 link-local only | -- | Interface name for `fe80::/10` / unnumbered peers |
-| `remote_asn`           | non-zero u32 or string | yes | --      | Peer's autonomous system number, or `"external"` (any ASN except `global.asn`) or `"internal"` (`global.asn`). Both string forms check the peer's OPEN against the running local ASN. A change to `global.asn` takes effect only after restart, even for neighbors added on reload |
+| `remote_asn`           | non-zero u32 or string | yes | --      | Peer's autonomous system number, or `"external"` (any ASN except `global.asn`, and also except `local_asn` when `local_asn` is set) or `"internal"` (`global.asn`). Both string forms check the peer's OPEN against the running local ASN. A change to `global.asn` takes effect only after restart, even for neighbors added on reload |
 | `description`          | string   | no       | --      | Human-readable label (used in logs; defaults to address if absent) |
 | `peer_group`           | string   | no       | --      | Named peer-group to inherit transport and policy defaults from      |
 | `admin_down`           | bool     | no       | false   | Keep the configured neighbor administratively down: added disabled at startup, no connection attempts, inbound connections refused, still listed in `rbgp neighbor` and metrics. Inherits from the peer group. See [Administrative down](#administrative-down-admin_down) |
@@ -1298,7 +1298,8 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `route_reflector_client` | bool   | no       | false   | Mark this iBGP peer as a route reflector client (RFC 4456) |
 | `orr_vantage`          | string   | no       | --      | RFC 9107 Optimal Route Reflection IGP location: either an IP identifying a node in the BGP-LS-sourced topology, or the literal `"peer_address"` (alias `"peer-address"`) meaning this peer's own peering address — on a `[[dynamic_neighbors]]` peer group that gives every accepted peer its own vantage. This client's best paths use the interior-cost tiebreak from that node's SPF. Requires `route_reflector_client = true` + iBGP; inherits from the peer-group; an unresolved vantage falls back silently to the standard best (see `rbgp orr`). ADR-0095 |
 | `local_address`        | string   | no       | --      | Optional local source IP for active opens and required local destination IP for passive opens (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit it from their peer group). Must be a usable unicast IP matching the neighbor's address family (unspecified, multicast, IPv4 broadcast, IPv4-mapped IPv6, and IPv6 link-local are rejected). Refused for IPv6 link-local and unnumbered (interface-only) neighbors. Active opens bind without `IP_FREEBIND` and retry with a readable error if the address is not assigned yet; inbound connections arriving on any other local address are closed, throttled in logs, and counted under `bgp_inbound_connections_dropped_total{reason="unconfigured"}`. Omit `[global].listen_addresses` (wildcard) or include the address in `listen_addresses` so incoming connections can reach it. This option does not choose the source address of BFD sessions (multihop BFD uses the global per-family source; single-hop BFD uses OS selection). Changing the effective value on reload or via the API resets static sessions immediately; accepted dynamic members keep their running address until they reconnect |
-| `local_asn`            | u32      | no       | --      | Optional per-neighbor local ASN override (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit from their peer group). eBGP-only: must be non-zero and differ from `[global].asn` and `remote_asn`; refused with `remote_asn = "internal"`, `route_reflector_client`, `orr_vantage`, or an export policy using `prepend as self` (in import policy, `self` stays `[global].asn`). Uses replace semantics (like BIRD `local ... as X` and FRR `local-as X no-prepend replace-as`): OPEN, outbound `AS_PATH` prepend, RFC 9234 OTC, and `remove_private_as = "replace"` use `local_asn`, while inbound `AS_PATH` is stored unchanged. Inbound loop detection on this session rejects routes containing either `local_asn` or `[global].asn`; other sessions still check only `[global].asn`, so a route returning via another peer with only `local_asn` in its path is accepted (as in BIRD and FRR). Changing the effective value resets static sessions immediately (only that neighbor); accepted dynamic members keep their running AS until they reconnect |
+| `local_asn`            | u32      | no       | --      | Optional per-neighbor local ASN override (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit from their peer group). eBGP-only: must be non-zero and differ from `[global].asn` and `remote_asn`; refused with `remote_asn = "internal"`, `route_reflector_client`, `orr_vantage`, or an export policy using `prepend as self` (in import policy, `self` stays `[global].asn`). OPEN, RFC 9234 OTC, and `remove_private_as = "replace"` use `local_asn`; `AS_PATH` handling on send and receive is selected by `local_asn_mode` (default `"replace"`). Inbound loop detection on this session rejects routes containing either `local_asn` or `[global].asn`; other sessions still check only `[global].asn`, so a route returning via another peer with only `local_asn` in its path is accepted (as in BIRD and FRR). Changing the effective value resets static sessions immediately (only that neighbor); accepted dynamic members keep their running AS until they reconnect |
+| `local_asn_mode`       | string   | no       | `"replace"` | How `local_asn` modifies `AS_PATH` on send and receive (inherits from `peer_group`; only valid together with `local_asn`; `route_server_client = true` allows only `"replace"`). `"replace"` (default; BIRD `local ... as X`, FRR `local-as X no-prepend replace-as`): sends `[local_asn]`, stores received `AS_PATH` unchanged. `"keep-global"` (FRR `local-as X no-prepend`): sends `[local_asn, global.asn]`, stores received `AS_PATH` unchanged. `"prepend-both"` (FRR plain `local-as X`): sends `[local_asn, global.asn]`, prepends `local_asn` to the stored `AS_PATH` and import policy view while first-AS, loop detection, RPKI origin, ASPA (including live ASPA table revalidation), `ListPrePolicyRoutes`, BMP `rib_in_pre`, and MRT `BGP4MP_MESSAGE` still use the un-prepended wire path. When `remove_private_as` is enabled (`"remove"`, `"all"`, or `"replace"`) and `[global].asn` is a private ASN, `"keep-global"` and `"prepend-both"` omit `[global].asn` from the outbound `AS_PATH`. When two neighbors share the same `local_asn` under `"prepend-both"`, a route received from one is stored with `[local_asn, ...]` and advertised to the other as `[local_asn, global.asn, local_asn, ...]`; the second peer and routers behind it accept that path (matching FRR). Changing the effective mode resets only that static neighbor; accepted dynamic members keep their running mode until reconnect |
 | `local_ipv6_nexthop`   | string   | no       | --      | Override IPv6 next-hop for eBGP and next-hop-self exports (must not be a link-local, loopback, multicast, or unspecified address); also the import `next-hop self` address for IPv6 routes on a session over IPv4 transport |
 | `import_policy_chain`  | [string] | no       | --      | Named policy chain for import (mutually exclusive with inline import_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
 | `export_policy_chain`  | [string] | no       | --      | Named policy chain for export (mutually exclusive with inline export_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
@@ -2578,6 +2579,22 @@ have no family left and is rejected; an IPv6 range keeps `ipv6_unicast`.
 This also suppresses the RFC 8950 capability for IPv4 unicast. The separate
 VPNv4 capability and unnumbered peering are unaffected.
 
+### Local ASN override (`local_asn` and `local_asn_mode`)
+
+| `local_asn_mode` | Outbound eBGP `AS_PATH` | Stored / import-policy `AS_PATH` | Equivalents |
+|---|---|---|---|
+| `"replace"` (default) | `[local_asn, ...]` | received unchanged | BIRD `local ... as X`; FRR `local-as X no-prepend replace-as` |
+| `"keep-global"` | `[local_asn, global.asn, ...]` | received unchanged | FRR `local-as X no-prepend` |
+| `"prepend-both"` | `[local_asn, global.asn, ...]` | `[local_asn, ...]` | FRR plain `local-as X` |
+
+When you come from another router:
+
+- The default mode (`"replace"`) hides `[global].asn` on outbound routes rather than advertising both ASNs.
+- Inbound loop detection checks `local_asn` only on the neighbor that configures it; other sessions still check only `[global].asn`.
+- `"prepend-both"` makes stored `AS_PATH` values one AS longer and presents `local_asn` first to import policy (for example, regexes anchored at the peer's AS see `local_asn` in front).
+- iBGP over the old AS and `dual-as` are not supported.
+- A member of a peer group that sets `local_asn` cannot override back to `[global].asn`; put that neighbor in a separate peer group.
+
 ### Peer groups
 
 Peer groups are reusable neighbor templates defined at the top level under
@@ -2844,14 +2861,16 @@ Dynamic peers:
 | `bfd`         | table  | no       | --      | Single-hop BFD for every accepted session, `{ profile = "..." }`; see [Dynamic-range BFD](#dynamic-range-bfd) |
 
 With `remote_asn = 0`, a group that sets `route_server_client = true`,
-`role`, `next_hop_ownership`, or `remove_private_as` accepts only external
-ASNs. An OPEN with the local ASN gets **Bad Peer AS**. Without these
-settings the wildcard still accepts the local ASN. A nonzero `remote_asn`
-always requires an exact match.
+`role`, `next_hop_ownership`, `remove_private_as`, or `local_asn` accepts
+only external ASNs. An OPEN with `[global].asn` (or with `local_asn` when
+`local_asn` is set) gets **Bad Peer AS**. Without these settings the
+wildcard still accepts the local ASN. A nonzero `remote_asn` always
+requires an exact match.
 
-Adding `role`, `route_server_client = true`, `next_hop_ownership` or
-`remove_private_as` to a wildcard group through SIGHUP or `SetPeerGroup` leaves existing same-AS
-sessions up. The new OPEN check refuses them on their next connection.
+Adding `role`, `route_server_client = true`, `next_hop_ownership`,
+`remove_private_as`, or `local_asn` to a wildcard group through SIGHUP or
+`SetPeerGroup` leaves existing same-AS sessions up. The new OPEN check
+refuses them on their next connection.
 
 The range keeps its wildcard, but each session uses the ASN learned from
 the peer's OPEN. Peer snapshots, gRPC state, BMP peer state, and RIB peer-up
@@ -4206,11 +4225,15 @@ A member steers per-target redistribution with communities keyed on the
 `0:RS` / `RS:0:0` (announce to no one) overridable per target by
 `RS:PEER` / `RS:1:PEER`, and `RS:101|102|103:PEER` (prepend the
 announcing member's leftmost ASN 1–3× toward `PEER`; `RS:10x:0` = every
-target). Standard and RFC 8195 large forms compose. Use large communities
+target). Here `RS` (the route server's ASN) is always `[global].asn`,
+including toward a client that uses `local_asn`. Standard and RFC 8195 large forms compose. Use large communities
 when the ASNs do not fit the 16-bit fields of standard communities.
 
 Control prepends copy the leftmost ASN **before export policy** and go
-to the left of any explicit policy prepend. For an incoming `65010 64510`,
+to the left of any explicit policy prepend. The "announcing client" ASN
+copied here is the first AS of the stored `AS_PATH` (so a route learned
+from a non-RS session with `local_asn_mode = "prepend-both"` carries that
+session's `local_asn` as its leftmost AS). For an incoming `65010 64510`,
 one policy prepend of `64496` and `RS:102:65001` produce
 `65010 65010 64496 65010 64510` toward AS 65001.
 

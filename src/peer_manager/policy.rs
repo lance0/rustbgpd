@@ -8926,16 +8926,15 @@ impl PeerManager {
                     .as_ref()
                     .and_then(PolicyChain::self_prepend_action)
             {
-                let policy_label = policy.map_or_else(
-                    || "export policy".to_string(),
-                    |name| format!("export policy {name:?}"),
-                );
-                let term_label = term.map_or_else(String::new, |t| format!(" term {t:?}"));
                 return Err(PolicySnapshotFailure::rejected_code(
                     RuntimeConfigPolicyFailureCode::PreflightRejected,
-                    format!(
-                        "{key}: {policy_label}{term_label} uses `prepend as self`, which cannot be installed on a session running local_asn {las} (`self` resolves to global asn {} rather than local_asn {las}); prepend an explicit ASN instead",
-                        self.local_asn
+                    crate::config::format_local_asn_self_prepend_error(
+                        &key.to_string(),
+                        policy,
+                        term,
+                        las,
+                        self.local_asn,
+                        "be installed on a session running",
                     ),
                 ));
             }
@@ -9262,6 +9261,7 @@ impl PeerManager {
             llgr_stale_time: None,
             local_address: None,
             local_asn: None,
+            local_asn_mode: None,
             local_ipv6_nexthop: None,
             route_reflector_client: None,
             orr_vantage: None,
@@ -9783,6 +9783,7 @@ impl PeerManager {
             peer_group: resolved.peer_group,
             local_address: resolved.local_address,
             local_asn: resolved.local_asn,
+            local_asn_mode: resolved.local_asn_mode,
             admin_down: resolved.admin_down,
             restore_admin_enabled: None,
             restore_graceful_shutdown: false,
@@ -10607,6 +10608,7 @@ impl PeerManager {
                 }
                 next.local_address = prior.local_address;
                 next.local_asn = prior.local_asn;
+                next.local_asn_mode = prior.local_asn_mode;
                 next.local_ipv6_nexthop = prior.local_ipv6_nexthop;
                 next.remove_private_as = prior.remove_private_as;
                 next.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);

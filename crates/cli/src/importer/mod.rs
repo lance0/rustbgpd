@@ -217,6 +217,7 @@ pub struct Group {
     /// down onto member neighbors at emit time.
     pub remote_asn: Option<RemoteAsn>,
     pub local_asn: Option<u32>,
+    pub local_asn_mode: Option<String>,
     pub route_reflector_client: Option<bool>,
     pub cluster_id: Option<String>,
     pub graceful_restart: Option<bool>,
@@ -245,6 +246,7 @@ pub struct Neighbor {
     pub source_line: usize,
     pub remote_asn: Option<RemoteAsn>,
     pub local_asn: Option<u32>,
+    pub local_asn_mode: Option<String>,
     pub route_reflector_client: Option<bool>,
     pub cluster_id: Option<String>,
     pub graceful_restart: Option<bool>,
@@ -753,6 +755,34 @@ fn finish(
                 }
                 _ => None,
             };
+        } else if format == SourceFormat::Frr {
+            let group_local_asn = group.and_then(|g| g.local_asn);
+            let effective_local_asn = neighbor.local_asn.or(group_local_asn);
+            let effective_rr = neighbor
+                .route_reflector_client
+                .or_else(|| group.and_then(|g| g.route_reflector_client))
+                == Some(true);
+            if let Some(las) = effective_local_asn {
+                let is_internal_or_rr = las == 0
+                    || neighbor.remote_asn == Some(RemoteAsn::Number(las))
+                    || neighbor.remote_asn == Some(RemoteAsn::Number(local_asn))
+                    || effective_rr;
+                if is_internal_or_rr {
+                    if neighbor.local_asn.is_some() {
+                        model.warnings.push(format!(
+                            "neighbor {}: local-as {las} on an internal/RR session (global AS {local_asn}) is not supported; rustbgpd `local_asn` is eBGP-only — run a separate daemon for AS {las} or adjust remote_asn by hand (emitted without local_asn)",
+                            neighbor.address
+                        ));
+                        neighbor.local_asn = None;
+                        neighbor.local_asn_mode = None;
+                    } else {
+                        model.warnings.push(format!(
+                            "neighbor {}: inherits peer-group local_asn {las} on an internal/RR session (global AS {local_asn}); rustbgpd `local_asn` is eBGP-only — move this neighbor to a group without local_asn before running `rustbgpd --check`",
+                            neighbor.address
+                        ));
+                    }
+                }
+            }
         }
         if neighbor
             .route_reflector_client
@@ -1262,6 +1292,10 @@ fn resolve_group_chains(groups: &mut [Group], warnings: &mut Vec<String>) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "template flattening copies each inheritable Group field in one place"
+)]
 fn resolve_one_group_chain(
     idx: usize,
     groups: &mut [Group],
@@ -1306,6 +1340,7 @@ fn resolve_one_group_chain(
 
     let parent_remote_asn = groups[parent_idx].remote_asn;
     let parent_local_asn = groups[parent_idx].local_asn;
+    let parent_local_asn_mode = groups[parent_idx].local_asn_mode.clone();
     let parent_rr = groups[parent_idx].route_reflector_client;
     let parent_cluster_id = groups[parent_idx].cluster_id.clone();
     let parent_restart = groups[parent_idx].graceful_restart;
@@ -1328,7 +1363,12 @@ fn resolve_one_group_chain(
     if child.remote_asn.is_none() {
         child.remote_asn = parent_remote_asn;
     }
-    child.local_asn = child.local_asn.or(parent_local_asn);
+    if child.local_asn.is_none() {
+        child.local_asn = parent_local_asn;
+        if child.local_asn_mode.is_none() {
+            child.local_asn_mode = parent_local_asn_mode;
+        }
+    }
     if child.hold_time.is_none() {
         child.hold_time = parent_hold;
     }
@@ -1891,6 +1931,11 @@ fn emit_toml(
         let _ = write!(out, "\n[peer_groups.\"{}\"]\n", toml_escape(&group.name));
         if let Some(las) = group.local_asn {
             let _ = writeln!(out, "local_asn = {las}");
+            if let Some(mode) = group.local_asn_mode.as_deref()
+                && mode != "replace"
+            {
+                let _ = writeln!(out, "local_asn_mode = \"{mode}\"");
+            }
         }
         write_admin_down(
             &mut out,
@@ -1933,11 +1978,23 @@ fn emit_neighbor(out: &mut String, format: SourceFormat, model: &Model, neighbor
     if let Some(description) = &neighbor.description {
         let _ = writeln!(out, "description = \"{}\"", toml_escape(description));
     }
+    let group_ref = neighbor
+        .peer_group
+        .as_ref()
+        .and_then(|name| model.groups.iter().find(|g| &g.name == name));
     if let Some(group) = &neighbor.peer_group {
         let _ = writeln!(out, "peer_group = \"{}\"", toml_escape(group));
     }
     if let Some(las) = neighbor.local_asn {
         let _ = writeln!(out, "local_asn = {las}");
+        let inherited_mode = group_ref
+            .and_then(|g| g.local_asn_mode.as_deref())
+            .unwrap_or("replace");
+        if let Some(mode) = neighbor.local_asn_mode.as_deref()
+            && mode != inherited_mode
+        {
+            let _ = writeln!(out, "local_asn_mode = \"{mode}\"");
+        }
     }
     write_admin_down(
         out,
@@ -1945,10 +2002,6 @@ fn emit_neighbor(out: &mut String, format: SourceFormat, model: &Model, neighbor
         neighbor.admin_down_reason.as_deref(),
     );
     write_timers(out, neighbor.hold_time, neighbor.graceful_restart);
-    let group_ref = neighbor
-        .peer_group
-        .as_ref()
-        .and_then(|name| model.groups.iter().find(|g| &g.name == name));
     if group_ref.is_none() {
         write_gr_timers(out, model);
     }

@@ -607,15 +607,14 @@ impl Config {
                 )
                 && let Some((policy, term)) = export.self_prepend_action()
             {
-                let policy_label = policy.map_or_else(
-                    || "export policy".to_string(),
-                    |p| format!("export policy {p:?}"),
-                );
-                let term_label = term.map_or_else(String::new, |t| format!(" term {t:?}"));
                 return Err(ConfigError::InvalidPolicyEntry {
-                    reason: format!(
-                        "peer_group {name:?}: {policy_label}{term_label} uses `prepend as self`, which cannot be combined with local_asn {las} (`self` resolves to global asn {} rather than local_asn {las}); prepend an explicit ASN instead",
-                        self.global.asn
+                    reason: super::validation::format_local_asn_self_prepend_error(
+                        &format!("peer_group {name:?}"),
+                        policy,
+                        term,
+                        las,
+                        self.global.asn,
+                        "be combined with",
                     ),
                 });
             }
@@ -710,16 +709,14 @@ impl Config {
         if let Some(las) = effective_local_asn
             && let Some((policy, term)) = export.self_prepend_action()
         {
-            let policy_label = policy.map_or_else(
-                || "export policy".to_string(),
-                |name| format!("export policy {name:?}"),
-            );
-            let term_label = term.map_or_else(String::new, |t| format!(" term {t:?}"));
             return Err(ConfigError::InvalidPolicyEntry {
-                reason: format!(
-                    "{}: {policy_label}{term_label} uses `prepend as self`, which cannot be combined with local_asn {las} (`self` resolves to global asn {} rather than local_asn {las}); prepend an explicit ASN instead",
-                    binding(),
-                    self.global.asn
+                reason: super::validation::format_local_asn_self_prepend_error(
+                    &binding(),
+                    policy,
+                    term,
+                    las,
+                    self.global.asn,
+                    "be combined with",
                 ),
             });
         }
@@ -1275,6 +1272,18 @@ impl Config {
         let configured_local_asn = neighbor
             .local_asn
             .or_else(|| group.and_then(|g| g.local_asn));
+        let configured_local_asn_mode = if configured_local_asn.is_some() {
+            let mode = neighbor
+                .local_asn_mode
+                .as_deref()
+                .or_else(|| group.and_then(|g| g.local_asn_mode.as_deref()))
+                .map(|raw| super::validation::parse_local_asn_mode(&neighbor.label(), raw))
+                .transpose()?
+                .unwrap_or_default();
+            Some(mode)
+        } else {
+            None
+        };
         let effective_local_asn = configured_local_asn.unwrap_or(self.global.asn);
         let mut peer = PeerConfig::new(
             effective_local_asn,
@@ -1282,6 +1291,7 @@ impl Config {
             router_id,
         );
         peer.global_asn = self.global.asn;
+        peer.local_asn_mode = configured_local_asn_mode.unwrap_or_default();
         peer.remote_asn_external = neighbor.remote_asn.is_external();
         peer.hold_time = neighbor
             .hold_time
@@ -1623,6 +1633,7 @@ impl Config {
             transport_config: transport,
             local_address: configured_local_address,
             local_asn: configured_local_asn,
+            local_asn_mode: configured_local_asn_mode,
             admin_down,
             max_prefix_restart_seconds: neighbor
                 .max_prefix_restart_seconds
@@ -1706,6 +1717,7 @@ impl Config {
             llgr_stale_time: None,
             local_address: None,
             local_asn: None,
+            local_asn_mode: None,
             local_ipv6_nexthop: None,
             route_reflector_client: None,
             orr_vantage: None,
@@ -2117,6 +2129,8 @@ pub struct ResolvedNeighbor {
     /// Explicitly configured or peer-group-inherited per-neighbor `local_asn`.
     /// `None` when neither the neighbor nor its peer group overrides `[global].asn`.
     pub local_asn: Option<u32>,
+    /// Effective `local_asn_mode` when `local_asn` is set.
+    pub local_asn_mode: Option<rustbgpd_fsm::LocalAsnMode>,
     /// Config-owned administrative-down boot state: `Some(reason)` when the
     /// resolved `admin_down` is true (an empty reason sends no RFC 9003
     /// shutdown communication), `None` when the peer may run.

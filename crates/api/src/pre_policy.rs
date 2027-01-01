@@ -209,10 +209,32 @@ pub(crate) fn families_without_end_of_rib(afi: Option<Afi>, page: &PrePolicyPage
 }
 
 /// The page in the form a dry run evaluates, keeping the neighbor table the
-/// page was read with.
+/// page was read with and applying the session's `local_asn_mode =
+/// "prepend-both"` inbound prepend through the same helper as the live path.
 pub(crate) fn dry_run_page(page: PrePolicyPage) -> rustbgpd_rib::RoutePage {
+    let mut prepended = std::collections::HashMap::<
+        *const rustbgpd_rib::AttrSet,
+        std::sync::Arc<rustbgpd_rib::AttrSet>,
+    >::new();
+    let routes = page
+        .routes
+        .into_iter()
+        .map(|mut row| {
+            if let Some(local_asn) = page.import_local_asn_prepend {
+                let key = std::sync::Arc::as_ptr(&row.route.attributes);
+                let attrs = prepended.entry(key).or_insert_with(|| {
+                    let mut attrs = row.route.attributes.to_vec();
+                    let _ =
+                        rustbgpd_transport::prepend_local_asn_to_route_attrs(&mut attrs, local_asn);
+                    rustbgpd_rib::AttrSet::new(attrs)
+                });
+                row.route.attributes = std::sync::Arc::clone(attrs);
+            }
+            row.route
+        })
+        .collect();
     rustbgpd_rib::RoutePage {
-        routes: page.routes.into_iter().map(|row| row.route).collect(),
+        routes,
         has_more: page.has_more,
         peer_scope: page.peer_scope,
         ..Default::default()
@@ -412,6 +434,7 @@ mod tests {
                 ipv4: Some("198.51.100.1".parse().unwrap()),
                 ipv6: None,
             },
+            import_local_asn_prepend: None,
             chain: None,
         }
     }
@@ -1261,5 +1284,54 @@ policy member { term rest { set local-pref 200; accept } }
             "2001:db8:2::"
         );
         assert_eq!(second.next_page_token, "");
+    }
+
+    #[tokio::test]
+    async fn import_comparison_applies_local_asn_prepend_while_list_keeps_wire_path() {
+        let wire_as_path = rustbgpd_wire::AsPath {
+            segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![
+                65_002, 65_010,
+            ])],
+        };
+        let mut page = whole_page(vec![row(
+            v4(1),
+            true,
+            vec![PathAttribute::AsPath(wire_as_path)],
+        )]);
+        let require_local_as = r#"policy member { term t { if route.as-path matches "^65100 " { accept } } term d { reject } }"#;
+        page.chain = Some(installed_rpol_chain(require_local_as, &["member"]).compiled_shared());
+        page.import_local_asn_prepend = Some(65_100);
+        let state = Arc::new(Mutex::new(page));
+
+        // ComparePolicy sees [65100, 65002, 65010], so installed permits and
+        // a deny-all candidate reports newly_rejected == 1.
+        let svc = service(&state, None);
+        let deny_all = "policy member { term d { reject } }";
+        let response = compare(svc, import_request(deny_all, &["member"]))
+            .await
+            .unwrap();
+        assert_eq!(response.routes_evaluated, 1);
+        assert_eq!(response.newly_rejected, 1);
+        assert_eq!(response.newly_accepted, 0);
+        assert_eq!(response.attributes_changed, 0);
+
+        // Comparing against the identical policy produces an empty diff.
+        let svc = service(&state, None);
+        let same = compare(svc, import_request(require_local_as, &["member"]))
+            .await
+            .unwrap();
+        assert_eq!(same.routes_evaluated, 1);
+        assert_eq!(same.newly_rejected, 0);
+        assert_eq!(same.newly_accepted, 0);
+        assert_eq!(same.attributes_changed, 0);
+
+        // ListPrePolicyRoutes stays on the raw wire path without 65100.
+        let svc = service(&state, None);
+        let listed = call(&svc, request(0, "")).await.unwrap();
+        assert_eq!(listed.routes.len(), 1);
+        assert_eq!(
+            listed.routes[0].route.as_ref().unwrap().as_path,
+            vec![65_002, 65_010]
+        );
     }
 }

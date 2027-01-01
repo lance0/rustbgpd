@@ -1761,15 +1761,16 @@ impl PeerSession {
                     // Stage RFC 7947 §2.3.2 control-community context before
                     // `PeerUp` for the same reason: the initial Adj-RIB-Out
                     // build must already honor the member's steering
-                    // communities. The RS-side local ASN is what the control
-                    // communities' administrator field is matched against.
+                    // communities. Members tag control communities with the
+                    // route server's published global ASN, even when a client
+                    // peers using a per-neighbor `local_asn` override.
                     let _ = self.send_to_rib(RibUpdate::SetPeerRsControl {
                         peer: self.rib_peer(),
                         session_id: self.session_identity.id,
                         rs_control_asn: self
                             .config
                             .rs_control_communities
-                            .then_some(self.config.peer.local_asn),
+                            .then_some(self.config.peer.global_asn),
                     });
 
                     // Fence the exact encoder to this transport generation

@@ -1512,6 +1512,10 @@ enum FibTableAction {
 }
 
 #[derive(Subcommand)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "CLI subcommand enum is parsed once at startup"
+)]
 enum NeighborAction {
     /// Add a new neighbor
     Add {
@@ -1543,9 +1547,12 @@ enum NeighborAction {
         /// Optional local source and inbound destination IP address for this neighbor
         #[arg(long)]
         local_address: Option<String>,
-        /// Optional per-neighbor local ASN override (eBGP-only; replace behavior)
+        /// Optional per-neighbor local ASN override (eBGP-only)
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         local_asn: Option<u32>,
+        /// How local_asn modifies AS_PATH (replace, keep-global, or prepend-both)
+        #[arg(long, value_parser = ["replace", "keep-global", "prepend-both"])]
+        local_asn_mode: Option<String>,
         /// Restart delay after a max-prefix teardown (must be greater than zero)
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max_prefix_restart_seconds: Option<u32>,
@@ -5285,6 +5292,7 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
                     peer_group,
                     local_address,
                     local_asn,
+                    local_asn_mode,
                     max_prefix_restart_seconds,
                     families,
                     required_families,
@@ -5326,6 +5334,7 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
                         peer_group,
                         local_address,
                         local_asn,
+                        local_asn_mode,
                         max_prefix_restart_seconds,
                         families,
                         required_families,

@@ -990,6 +990,7 @@ fn test_neighbor(addr: &str, asn: u32) -> Neighbor {
         llgr_stale_time: None,
         local_address: None,
         local_asn: None,
+        local_asn_mode: None,
         local_ipv6_nexthop: None,
         route_reflector_client: Some(false),
         orr_vantage: None,

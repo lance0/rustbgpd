@@ -1949,7 +1949,11 @@ neighbors; reads report the effective configured or inherited `local_address`,
 distinct from `NegotiatedSessionState.local_address` which reports the live
 socket address). Omit `local_asn` to inherit any peer-group `local_asn`
 (eBGP-only, nonzero, and distinct from `[global].asn` and `remote_asn`; reads
-report the effective configured or inherited `local_asn` when overridden). Omit `min_hold_time` and `send_hold_time`
+report the effective configured or inherited `local_asn` when overridden). Omit
+`local_asn_mode` to inherit any peer-group `local_asn_mode` or default to
+`"replace"` (`"replace"`, `"keep-global"`, or `"prepend-both"`; only valid
+together with `local_asn`; `route_server_client` allows only `"replace"`; reads
+report the effective mode whenever `local_asn` is set). Omit `min_hold_time` and `send_hold_time`
 to inherit. An explicit `min_hold_time` must be 3–65535 seconds and no
 greater than the effective hold time, which must be nonzero. It rules out
 a peer proposal of zero. `send_hold_time` defaults to the greater of

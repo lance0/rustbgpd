@@ -2301,6 +2301,9 @@ pub struct PeerGroupDefinition {
     pub local_address: Option<String>,
     /// Optional local ASN override (eBGP-only).
     pub local_asn: Option<u32>,
+    /// Optional `AS_PATH` mode for `local_asn` (`replace`, `keep-global`, or
+    /// `prepend-both`).
+    pub local_asn_mode: Option<String>,
     /// Optional explicit IPv6 next-hop.
     pub local_ipv6_nexthop: Option<String>,
     /// Optional route-reflector-client override.
@@ -2383,6 +2386,8 @@ pub struct PresenceAwareNeighborCreate {
     pub local_address: Option<IpAddr>,
     /// Optional explicit per-neighbor local ASN override (eBGP-only).
     pub local_asn: Option<u32>,
+    /// Optional explicit per-neighbor `local_asn_mode` override.
+    pub local_asn_mode: Option<String>,
     /// Explicit hold-time override.
     pub hold_time: Option<u16>,
     /// Explicit minimum hold-time override.
@@ -2514,6 +2519,8 @@ pub struct PeerManagerNeighborConfig {
     pub local_address: Option<IpAddr>,
     /// Explicitly configured or peer-group-inherited per-neighbor local ASN.
     pub local_asn: Option<u32>,
+    /// Effective `local_asn_mode` when `local_asn` is set.
+    pub local_asn_mode: Option<rustbgpd_fsm::LocalAsnMode>,
     /// Config-owned administrative-down state: `Some(reason)` adds the peer
     /// disabled (an empty reason sends no RFC 9003 shutdown communication);
     /// `None` adds it enabled.
@@ -3105,6 +3112,8 @@ pub struct PeerInfo {
     pub local_address: Option<IpAddr>,
     /// Configured or peer-group-inherited per-neighbor local ASN, if any.
     pub local_asn: Option<u32>,
+    /// Effective `local_asn_mode` when `local_asn` is set, if any.
+    pub local_asn_mode: Option<rustbgpd_fsm::LocalAsnMode>,
     /// Current FSM state.
     pub state: SessionState,
     /// Whether the peer is administratively enabled.

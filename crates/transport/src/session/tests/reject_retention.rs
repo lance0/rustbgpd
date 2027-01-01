@@ -1408,3 +1408,66 @@ async fn ipv4_enhanced_refresh_keeps_ipv6_rejection() {
     assert_eq!(retained, vec![v6]);
     assert_eq!(session.rejected_routes.policy_reject_counts(), (0, 1));
 }
+
+#[tokio::test]
+async fn prepend_both_otc_gate_reject_keeps_wire_as_path() {
+    use rustbgpd_telemetry::reason_labels::ImportRejectReason;
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let (mut session, _metrics) = retention_session_with_chain(None, |config| {
+        config.peer.local_asn = 65_100;
+        config.peer.local_asn_mode = rustbgpd_fsm::LocalAsnMode::PrependBoth;
+    });
+    session.config.peer.local_role = Some(BgpRole::Provider);
+    let update = UpdateMessage::build(
+        &[Ipv4NlriEntry { path_id: 0, prefix }],
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+            PathAttribute::OnlyToCustomer(65002),
+        ],
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+    session.process_update(update).await;
+    let entries = session.rejected_routes.snapshot();
+    assert_eq!(entries.len(), 1, "OTC ingress drop must be retained");
+    assert_eq!(entries[0].1.reason, ImportRejectReason::OtcRouteLeak);
+    assert_eq!(
+        entries[0].1.as_path, "65002",
+        "a pre-policy gate must report the received wire path, not prepend-both local_asn"
+    );
+
+    // A policy denial on the same prepend-both session keeps the prepared path.
+    let (mut policy_session, _metrics) =
+        retention_session_with_chain(Some(named_rpol_reject_chain()), |config| {
+            config.peer.local_asn = 65_100;
+            config.peer.local_asn_mode = rustbgpd_fsm::LocalAsnMode::PrependBoth;
+        });
+    let policy_update = UpdateMessage::build(
+        &[Ipv4NlriEntry { path_id: 0, prefix }],
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        ],
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+    policy_session.process_update(policy_update).await;
+    let policy_entries = policy_session.rejected_routes.snapshot();
+    assert_eq!(policy_entries.len(), 1, "policy deny must be retained");
+    assert_eq!(policy_entries[0].1.reason, ImportRejectReason::PolicyReject);
+    assert_eq!(
+        policy_entries[0].1.as_path, "65100 65002",
+        "a policy denial must keep the prepared prepend-both path"
+    );
+}
