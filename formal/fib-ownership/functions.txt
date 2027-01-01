@@ -1,4 +1,4 @@
-reviewed: 423c70057952a970
+reviewed: 0b8a7b68bd0b147a
 src/fib.rs resolve_in_flight cccd8b68a2a04932
 src/fib.rs FibKernelSnapshot::unsettled_keys 469d2bc96f7e6299
 src/fib.rs FibKernelSnapshot::update_key c6752e45a1d96170
@@ -21,13 +21,13 @@ src/fib_runtime.rs drain_owned_with_events 2ec925d4dbadaf88
 src/fib_runtime.rs drain_shown b4ff80e4cbc8e728
 src/blackhole.rs presence_by_prefix 7b762aa895f7919f
 src/blackhole.rs settle_unconfirmed 45c2f35afc0edeba
-src/blackhole.rs count_missed_rows 56743730c8c21345
-src/blackhole.rs install_eligible 4052d72325419143
-src/blackhole.rs withdraw_undesired 98ce3e3c7d3d9e0c
-src/blackhole.rs remove_then_release_until fca444e712214d23
-src/blackhole.rs reap_or_report_adopted 8885e6f547aa90a0
-src/blackhole.rs drain_owned_until d9c019f1f1703486
-src/blackhole.rs drain_shown c5044941a70c6e62
+src/blackhole.rs count_missed_rows 21fab0de9154a7ea
+src/blackhole.rs install_eligible 06335c4558b2ab0f
+src/blackhole.rs withdraw_undesired ba82647383d02d4c
+src/blackhole.rs remove_then_release_until 52d7c18b65182a4c
+src/blackhole.rs reap_or_report_adopted 9bb03d9539e358d0
+src/blackhole.rs drain_owned_until 5b436ca50546fb2c
+src/blackhole.rs drain_shown f3e747defebb781f
 src/blackhole/owned_state.rs OwnershipState::load c304061daacde3d7
 src/blackhole/owned_state.rs OwnershipState::flush a908303b910a2b5d
 src/fib_runtime/delta.rs Queue::after_pass df6d6c0550bd50d6

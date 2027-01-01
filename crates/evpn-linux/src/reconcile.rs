@@ -1031,6 +1031,72 @@ struct CollectOutcome {
     census_failed: bool,
 }
 
+/// One pass can both adopt and reap, or stop before publishing its report.
+#[derive(Default)]
+struct RestartLog {
+    fdb_adopted: u64,
+    fdb_reaped: u64,
+    stale_fdb_removed: u64,
+    l3_adopted: u64,
+    l3_reaped: u64,
+    failures: HashMap<(&'static str, ReapCause), (u64, String, String)>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum ReapCause {
+    Io(std::io::ErrorKind, Option<i32>),
+    Kernel(String),
+    Denied(String),
+    Unsupported(String),
+    Kind(std::mem::Discriminant<DataplaneError>),
+}
+
+impl RestartLog {
+    fn failed(
+        &mut self,
+        table: &'static str,
+        row: std::fmt::Arguments<'_>,
+        error: &DataplaneError,
+    ) {
+        tracing::debug!(table, %row, %error, "failed to reap EVPN row");
+        // The retry class merges distinct errors. Keep OS errors and kernel
+        // reasons separate, but don't key a conflict by its MAC or VTEP.
+        let cause = match error {
+            DataplaneError::Io(e) => ReapCause::Io(e.kind(), e.raw_os_error()),
+            DataplaneError::Other(reason) => ReapCause::Kernel(reason.clone()),
+            DataplaneError::PermissionDenied(reason) => ReapCause::Denied(reason.clone()),
+            DataplaneError::KernelTooOld { feature } => ReapCause::Unsupported(feature.clone()),
+            _ => ReapCause::Kind(std::mem::discriminant(error)),
+        };
+        self.failures
+            .entry((table, cause))
+            .or_insert_with(|| (0, row.to_string(), error.to_string()))
+            .0 += 1;
+    }
+
+    fn emit(self) {
+        if self.fdb_adopted
+            + self.fdb_reaped
+            + self.stale_fdb_removed
+            + self.l3_adopted
+            + self.l3_reaped
+            > 0
+        {
+            tracing::info!(
+                fdb_adopted = self.fdb_adopted,
+                fdb_reaped = self.fdb_reaped,
+                stale_fdb_removed = self.stale_fdb_removed,
+                l3_adopted = self.l3_adopted,
+                l3_reaped = self.l3_reaped,
+                "EVPN restart cleanup"
+            );
+        }
+        for ((table, _), (rows, example, error)) in self.failures {
+            tracing::warn!(table, rows, %example, %error, "failed to reap EVPN rows; will retry");
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PortDrainOutcome {
     Clean,
@@ -2502,7 +2568,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         for confirm in &mut self.state.l3_confirm {
             confirm.followup = confirm.followup.filter(|due| *due > Instant::now());
         }
-        self.reconcile_pass(from_periodic_tick).await;
+        let mut log = RestartLog::default();
+        self.reconcile_pass(from_periodic_tick, &mut log).await;
+        log.emit();
         self.state.warn_held_l3();
         // A blocked read can prevent later reads from running at all.
         // Advance every still-due key on every exit, including stale intent.
@@ -2530,7 +2598,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         clippy::too_many_lines,
         reason = "one reconciliation pass preserves the plan's ordered safety checks"
     )]
-    async fn reconcile_pass(&mut self, from_periodic_tick: bool) {
+    async fn reconcile_pass(&mut self, from_periodic_tick: bool, log: &mut RestartLog) {
         let pass_started = Instant::now();
         self.state.progress.checkpoint();
         self.state.reconcile_generation = self.state.reconcile_generation.saturating_add(1);
@@ -2728,7 +2796,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 self.state.owned.released = Some(crate::snapshot::ReleasedKeys::default());
             }
             if first || now < deadline {
-                self.adopt_fdb_rows(&snapshot, &intent.instances);
+                self.adopt_fdb_rows(&snapshot, &intent.instances, log);
             } else {
                 self.state.owned.released = None;
             }
@@ -3449,6 +3517,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             &probes,
             reap_eligible && failed.is_empty(),
             &unconfirmed,
+            log,
         )
         .await;
 
@@ -3690,7 +3759,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             } else if !intent.ip_vrfs.is_empty() {
                 let first = self.state.l3_adoption_reap_after.is_none();
                 if let Some(dump) = &l3_live {
-                    self.adopt_l3_rows(dump, &intent.ip_vrfs);
+                    self.adopt_l3_rows(dump, &intent.ip_vrfs, log);
                 } else if first && self.state.pending_l3.is_none() {
                     tracing::warn!(
                         "L3 adoption dump failed; sweep deferred to a later reconcile pass"
@@ -4606,6 +4675,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 &scope,
                 &ready_l3vxlan_ifindex,
                 l3_pass_had_failures.then_some(&blocking_hops),
+                log,
             )
             .await;
             // The neighbor left the MAC later in this pass, or its last route is
@@ -6658,7 +6728,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
     /// Adopt each marked L2 row in `snapshot` that has no record, unless this
     /// process wrote a row at its key before.
-    fn adopt_fdb_rows(&mut self, snapshot: &KernelSnapshot, instances: &EvpnInstanceTable) {
+    fn adopt_fdb_rows(
+        &mut self,
+        snapshot: &KernelSnapshot,
+        instances: &EvpnInstanceTable,
+        log: &mut RestartLog,
+    ) {
         let Some(released) = &self.state.owned.released else {
             return;
         };
@@ -6679,7 +6754,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             {
                 self.state.adopted_fdb.insert(key, kernel_entry.dst);
                 self.state.fdb_nhg_drift_since_report.single_dst_adopted += 1;
-                tracing::info!(
+                log.fdb_adopted += 1;
+                tracing::debug!(
                     ?vni,
                     %mac,
                     "adopted extern_learn FDB row from a previous daemon lifetime"
@@ -6713,7 +6789,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     && self.state.adopted_flood.insert((vni, dst))
                 {
                     self.state.fdb_nhg_drift_since_report.single_dst_adopted += 1;
-                    tracing::info!(
+                    log.fdb_adopted += 1;
+                    tracing::debug!(
                         ?vni,
                         %dst,
                         "adopted extern_learn flood FDB row from a previous daemon lifetime"
@@ -6729,6 +6806,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         &mut self,
         dump: &crate::l3_adoption::L3AdoptionDump,
         ip_vrfs: &IpVrfTable,
+        log: &mut RestartLog,
     ) {
         // The census may also cover retained departed
         // VRFs. Adoption stays scoped to current config:
@@ -6752,7 +6830,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     },
                 );
                 self.state.l3_adoption_since_report.routes_adopted += 1;
-                tracing::info!(
+                log.l3_adopted += 1;
+                tracing::debug!(
                     vrf_id = vrf_id.as_u32(),
                     table_id = route.table_id,
                     %prefix,
@@ -6777,7 +6856,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     },
                 );
                 self.state.l3_adoption_since_report.neighbors_adopted += 1;
-                tracing::info!(
+                log.l3_adopted += 1;
+                tracing::debug!(
                     vrf_id = vrf_id.as_u32(),
                     l3vxlan_ifindex = ifindex,
                     %next_hop,
@@ -6787,12 +6867,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
-    fn adopt_l3_rows(&mut self, dump: &crate::l3_adoption::L3AdoptionDump, ip_vrfs: &IpVrfTable) {
+    fn adopt_l3_rows(
+        &mut self,
+        dump: &crate::l3_adoption::L3AdoptionDump,
+        ip_vrfs: &IpVrfTable,
+        log: &mut RestartLog,
+    ) {
         let deadline = Instant::now() + self.config.l3_adoption_reap_deferral;
         let ordinary = self.state.l3_adoption_open();
         if ordinary {
             self.state.l3_adoption_reap_after.get_or_insert(deadline);
-            self.adopt_l3_scalar_rows(dump, ip_vrfs);
+            self.adopt_l3_scalar_rows(dump, ip_vrfs, log);
         }
         let inventory_ready = !self.inventory_missing(InventoryRead::L3Nexthops);
         if inventory_ready {
@@ -6830,7 +6915,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     self.adopt_l3_fdb_nhg_group(group_key, nh_id);
                 }
                 self.state.l3_adoption_since_report.l3vxlan_fdb_adopted += 1;
-                tracing::info!(
+                log.l3_adopted += 1;
+                tracing::debug!(
                     vrf_id = row.vrf_id.as_u32(),
                     l3vxlan_ifindex = ifindex,
                     %router_mac,
@@ -7864,6 +7950,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         probes: &InstanceProbes,
         can_reap: bool,
         unconfirmed: &BTreeSet<FdbVlanKey>,
+        log: &mut RestartLog,
     ) {
         let state = &mut self.state;
         let owned = &state.owned;
@@ -7888,13 +7975,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut vnis: Vec<_> = vnis.into_iter().collect();
         vnis.sort_by_key(|vni| self.state.leftover_stopped.get(vni));
         for vni in vnis {
-            let stopped = self.remove_stale_rows(vni, &stale_rows).await
+            let stopped = self.remove_stale_rows(vni, &stale_rows, log).await
                 || reap
                     && (self
-                        .reap_adopted_flood(vni, snapshot, desired, instances, probes, unconfirmed)
+                        .reap_adopted_flood(
+                            vni,
+                            snapshot,
+                            desired,
+                            instances,
+                            probes,
+                            unconfirmed,
+                            log,
+                        )
                         .await
                         || self
-                            .reap_adopted_fdb(vni, snapshot, desired, instances, unconfirmed)
+                            .reap_adopted_fdb(vni, snapshot, desired, instances, unconfirmed, log)
                             .await);
             if stopped {
                 self.state.leftover_stopped.insert(vni, Instant::now());
@@ -7909,6 +8004,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         &mut self,
         stale_vni: EvpnInstanceId,
         stale_rows: &[(FdbVlanKey, u32)],
+        log: &mut RestartLog,
     ) -> bool {
         // The rows come from the snapshot, which sorts them by VNI.
         let start = stale_rows.partition_point(|(key, _)| key.0 < stale_vni);
@@ -7920,11 +8016,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
                 .await
             {
-                Ok(crate::FdbApplyOutcome::Applied) => tracing::info!(
-                    ?vni,
-                    %mac,
-                    "drift: removed stale tagged FDB row left over from prior daemon"
-                ),
+                Ok(crate::FdbApplyOutcome::Applied) => {
+                    log.stale_fdb_removed += 1;
+                    tracing::debug!(?vni, %mac, "drift: removed stale tagged FDB row left over from prior daemon");
+                }
                 Ok(crate::FdbApplyOutcome::Preserved) => {
                     self.state.surrender_pair((vni, vlan, mac));
                 }
@@ -7939,12 +8034,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     );
                     return true;
                 }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    ?vni,
-                    %mac,
-                    "drift: stale FDB row remove failed; deferring"
-                ),
+                Err(e) => log.failed("stale_fdb", format_args!("vni={vni} mac={mac}"), &e),
             }
         }
         false
@@ -7959,6 +8049,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
         unconfirmed: &BTreeSet<FdbVlanKey>,
+        log: &mut RestartLog,
     ) -> bool {
         // Snapshot the keys into a Vec so the loop body can mutate
         // `adopted_fdb`; cheaper than cloning the tree structure.
@@ -8010,7 +8101,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 Ok(crate::ReapOutcome::Removed) => {
                     self.state.adopted_fdb.remove(&key);
                     self.state.fdb_nhg_drift_since_report.single_dst_reaped += 1;
-                    tracing::info!(
+                    log.fdb_reaped += 1;
+                    tracing::debug!(
                         ?vni,
                         %mac,
                         "reaped adopted single-dst FDB row that no EVPN route re-claimed"
@@ -8031,12 +8123,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     return true;
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        ?vni,
-                        %mac,
-                        "failed to reap adopted single-dst FDB row; will retry next pass"
-                    );
+                    log.failed("fdb", format_args!("vni={vni} mac={mac}"), &e);
                 }
             }
         }
@@ -8046,6 +8133,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// [`Self::reap_adopted_fdb`] for adopted zero-MAC flood destinations. A
     /// desired destination is re-claimed by the diff's idempotent append
     /// instead.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass log accompanies the existing snapshot and eligibility checks"
+    )]
     async fn reap_adopted_flood(
         &mut self,
         reap_vni: EvpnInstanceId,
@@ -8054,6 +8145,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         instances: &EvpnInstanceTable,
         probes: &InstanceProbes,
         unconfirmed: &BTreeSet<FdbVlanKey>,
+        log: &mut RestartLog,
     ) -> bool {
         let candidates: Vec<_> = self
             .state
@@ -8087,7 +8179,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 Ok(()) => {
                     self.state.adopted_flood.remove(&(vni, dst));
                     self.state.fdb_nhg_drift_since_report.single_dst_reaped += 1;
-                    tracing::info!(
+                    log.fdb_reaped += 1;
+                    tracing::debug!(
                         ?vni,
                         %dst,
                         "reaped adopted flood FDB row that no IMET route re-claimed"
@@ -8106,12 +8199,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     // the target again.
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        ?vni,
-                        %dst,
-                        "failed to reap adopted flood FDB row; will retry next pass"
-                    );
+                    log.failed("flood", format_args!("vni={vni} dst={dst}"), &e);
                 }
             }
         }
@@ -8148,6 +8236,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         clippy::too_many_lines,
         reason = "three reap surfaces share one gate and ordering contract"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass log accompanies the existing snapshot and eligibility checks"
+    )]
     async fn reap_adopted_l3(
         &mut self,
         desired: &rustbgpd_evpn::ip_vrf::RemoteIpPrefixTable,
@@ -8156,6 +8248,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         scope: &IpVrfTable,
         ready_l3vxlan_ifindex: &BTreeMap<IpVrfId, u32>,
         only_routes_over: Option<&BTreeSet<(u32, IpAddr)>>,
+        log: &mut RestartLog,
     ) {
         if self.state.pending_l3.is_some()
             || only_routes_over.is_some_and(BTreeSet::is_empty)
@@ -8292,7 +8385,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 Ok(()) => {
                     self.state.adopted_l3_routes.remove(&(table_id, prefix));
                     self.state.l3_adoption_since_report.routes_reaped += 1;
-                    tracing::info!(
+                    log.l3_reaped += 1;
+                    tracing::debug!(
                         vrf_id = vrf_id.as_u32(),
                         %prefix,
                         "reaped adopted VRF route that no Type 5 re-claimed"
@@ -8303,11 +8397,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 Err(e) => {
                     failed_route_ifindexes.insert(l3vxlan_ifindex);
-                    tracing::warn!(
-                        error = %e,
-                        vrf_id = vrf_id.as_u32(),
-                        %prefix,
-                        "failed to reap adopted VRF route; will retry next pass"
+                    log.failed(
+                        "vrf_route",
+                        format_args!("table={table_id} prefix={prefix}"),
+                        &e,
                     );
                 }
             }
@@ -8361,7 +8454,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 Ok(()) => {
                     self.state.adopted_l3_neighbors.remove(&(ifindex, next_hop));
                     self.state.l3_adoption_since_report.neighbors_reaped += 1;
-                    tracing::info!(
+                    log.l3_reaped += 1;
+                    tracing::debug!(
                         vrf_id = vrf_id.as_u32(),
                         l3vxlan_ifindex = ifindex,
                         %next_hop,
@@ -8372,11 +8466,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     return;
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        l3vxlan_ifindex = ifindex,
-                        %next_hop,
-                        "failed to reap adopted L3 neighbor; will retry next pass"
+                    log.failed(
+                        "l3_neighbor",
+                        format_args!("ifindex={ifindex} next_hop={next_hop}"),
+                        &e,
                     );
                 }
             }
@@ -8453,7 +8546,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         continue;
                     }
                     self.state.l3_adoption_since_report.l3vxlan_fdb_reaped += 1;
-                    tracing::info!(
+                    log.l3_reaped += 1;
+                    tracing::debug!(
                         vrf_id = vrf_id.as_u32(),
                         l3vxlan_ifindex = ifindex,
                         %router_mac,
@@ -8466,11 +8560,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     return;
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        l3vxlan_ifindex = ifindex,
-                        %router_mac,
-                        "failed to reap adopted L3VXLAN FDB row; will retry next pass"
+                    log.failed(
+                        "l3_fdb",
+                        format_args!("ifindex={ifindex} router_mac={router_mac}"),
+                        &e,
                     );
                 }
             }
@@ -18030,8 +18123,11 @@ mod l3_delete_bookkeeping_tests {
                 let vrf_id = vrf();
                 let row = crate::l3_adoption::AdoptedL3VxlanFdb { vrf_id, target };
                 dump.l3vxlan_fdb.insert((IFINDEX, router_mac()), row);
-                f.actor
-                    .adopt_l3_rows(&dump, &super::super::l3_identity_guard_tests::current());
+                f.actor.adopt_l3_rows(
+                    &dump,
+                    &super::super::l3_identity_guard_tests::current(),
+                    &mut RestartLog::default(),
+                );
                 assert!(
                     f.actor.state.adopted_l3_fdb.is_empty(),
                     "adopted {nh_id:#x}"
@@ -24358,5 +24454,96 @@ mod accepted_probe_tests {
             forget_resolved_vxlan_target_failures(&mut waiting, &mut flood, &mut macs, &current),
             0
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evpn_restart_log_combines_l2_and_l3_changes_and_separates_errors() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let h = dp.handle();
+        let vrf = IpVrfId::new(101).unwrap();
+        h.set_ip_vrf_status(
+            vrf,
+            IpVrfStatus::Ready {
+                vrf_ifindex: 41,
+                l3vxlan_ifindex: 42,
+                table_id: 201,
+                local_vtep_ip: "10.0.0.1".parse().unwrap(),
+                router_mac: MacAddress::new([2, 0, 0, 0, 0, 16]),
+            },
+        );
+        h.set_l3vxlan_ifindex(vrf, 42);
+        h.set_probe(vni(100), InstanceProbe::Ready);
+        let (mut actor, mut reports, tx) = flood_test_actor(dp);
+        let mut intent = DataplaneIntent::empty();
+        intent.instances = Arc::new(table([instance(100, "br100")]));
+        intent.ip_vrfs = Arc::new(super::l3_identity_guard_tests::current());
+        tx.send_replace(Arc::new(intent));
+        // Observe the VRF becoming ready before counting row changes.
+        actor.reconcile_once_for_test().await;
+        reports.try_recv().unwrap();
+        for i in 1..=50 {
+            let mac = MacAddress::new([2, 0, 0, 0, 1, i]);
+            let dst = IpAddr::from([10, 0, 0, i + 1]);
+            h.pre_load_fdb(
+                vni(100),
+                KernelFdbEntry {
+                    mac,
+                    vlan: None,
+                    dst: Some(dst),
+                    nh_id: None,
+                    protocol: None,
+                    flags: KernelFdbFlags {
+                        extern_learn: true,
+                        master: true,
+                        ..Default::default()
+                    },
+                },
+            );
+            h.pre_load_l3_vxlan_fdb(42, mac, dst, true);
+        }
+        let (sub, lines) = WarnMessages::with_level(tracing::Level::INFO);
+        let _guard = tracing::subscriber::set_default(sub);
+        actor.reconcile_once_for_test().await;
+        let report = reports.try_recv().unwrap();
+        assert_eq!(report.fdb_nhg_drift_counters.single_dst_adopted, 50);
+        assert_eq!(report.l3_adoption_counters.l3vxlan_fdb_adopted, 50);
+        let take = || std::mem::take(&mut *lines.lock().unwrap());
+        let adopted = take();
+        assert_eq!(adopted.len(), 1, "{:?}", adopted.first());
+        assert!(adopted[0].contains("fdb_adopted=50"));
+        assert!(adopted[0].contains("l3_adopted=50"));
+
+        tokio::time::advance(actor.config.fdb_adoption_reap_deferral + Duration::from_secs(1))
+            .await;
+        for (i, reason) in [(1, "busy"), (2, "busy"), (3, "no space")] {
+            let op = DataplaneOp::RemoveRemoteFdb {
+                vni: vni(100),
+                mac: MacAddress::new([2, 0, 0, 0, 1, i]),
+                vlan: None,
+                dst: Some(IpAddr::from([10, 0, 0, i + 1])),
+                nh_id: None,
+            };
+            h.inject_failure_other(Some(op), reason);
+        }
+        actor.reconcile_once_for_test().await;
+        let removed = take();
+        assert_eq!(removed.len(), 3, "{removed:?}");
+        for (reason, count) in [("busy", 2), ("no space", 1)] {
+            let line = removed.iter().find(|line| line.contains(reason)).unwrap();
+            assert!(
+                line.contains(&format!("rows={count}")) && line.contains("example=vni=100 mac="),
+                "{line}"
+            );
+        }
+        assert!(
+            removed
+                .iter()
+                .any(|line| line.contains("fdb_reaped=47") && line.contains("l3_reaped=50")),
+            "{removed:?}"
+        );
+        actor.reconcile_once_for_test().await;
+        let retry = take();
+        assert_eq!(retry.len(), 1, "{retry:?}");
+        assert!(retry[0].contains("fdb_reaped=3"));
     }
 }
