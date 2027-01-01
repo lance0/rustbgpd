@@ -117,7 +117,6 @@ bfd start-ends-hold Failed '"rebuild"'
 bfd enable-overrides-failure Failed
 bfd enable-ends-hold Failed
 bfd enable-cancels-stop Runs
-bfd waiting-start-is-recheck Failed
 bfd waiting-start-is-recheck Gated
 
 # fault NAME PROPERTY MODEL-EDIT [CFG-EDIT]

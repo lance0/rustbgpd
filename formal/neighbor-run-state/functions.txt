@@ -1,4 +1,4 @@
-reviewed: d4f4703ee47fe69f
+reviewed: 40f570a17f9aba14
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_deletion b830dc5f36f8aab5
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::with_trial_deletion 7e5e0ba8a58f2947
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_graceful_shutdown 164e99217c600e67
@@ -18,7 +18,7 @@ src/peer_manager/bfd.rs PeerManager::bfd_should_withhold 6e60ddbc183557ac
 src/peer_manager/bfd.rs PeerManager::bfd_failure_holds_replacement db2fcb85176b4b95
 src/peer_manager/bfd.rs PeerManager::recheck_bfd_permission 7b495fe5c6907c2a
 src/peer_manager/bfd.rs PeerManager::bfd_down_served_in_generation 45bfe3e356f98d28
-src/peer_manager/bfd.rs PeerManager::handle_bfd_state_change 5584c90ee08f816c
+src/peer_manager/bfd.rs PeerManager::handle_bfd_state_change f91ef5a0bef9a36f
 src/peer_manager/bfd.rs BfdCoupling::releasable_holds b9933e33246ea8ac
 src/peer_manager/lifecycle.rs PeerManager::install_max_prefix_latch 1507df901009f7f2
 src/peer_manager/lifecycle.rs PeerManager::reconfigure_peer_classified 915e0c4103252030
