@@ -6965,10 +6965,20 @@ If `allowed_peer_groups` or `allowed_neighbors` is non-empty, a best
 route is eligible when its source peer matches either allow-list. If
 `max_routes` is set and the eligible route count for that table exceeds
 the cap, the table freezes for that pass: still-eligible owned rows stay in
-place (owned rows observed absent or no longer eligible are removed), no new
+place, and owned rows that are no longer eligible are removed. No new
 growth or replacements are emitted, and over-cap candidates that are not
 already owned are reported as `route_limit_exceeded`. Normal reconciliation
-resumes once the eligible count is at or below the cap. The
+resumes once the eligible count is at or below the cap.
+
+A row that Linux removes from a frozen table, for example with its link, comes
+back with the next hops it had. This needs room for all recorded rows, and the
+running daemon must have installed the row or seen it in the kernel with the
+configured `protocol`. A recorded row that is already missing when the daemon
+starts stays missing while the table is frozen: `rbgp rib fib` shows it as
+`rejected/route_limit_exceeded`, and
+`bgp_fib_routes_rejected_total{reason="route_limit_exceeded"}` keeps rising.
+Raise `max_routes` or reduce the number of eligible routes. The daemon then
+installs the current best paths, which can take two passes. The
 rejected status list is sampled for very large over-cap tables so the cap
 does not produce an unbounded API payload.
 `allowed_neighbors` entries are not required to appear in `[[neighbors]]`;
@@ -7011,8 +7021,14 @@ replacing or deleting FRR/BIRD routes in the same table and metric.
 If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
 kernel row. Linux can leave a live route out of a dump while other routes are
-deleted. If a dump shows another route but not the recorded one, the daemon
-first reads up to two more times, half a second apart. If another writer
+deleted. Before giving up a route or withdrawing one that the dump did not
+show, the daemon reads up to two more times, half a second apart. It sends
+no delete without a matching row. A failed read leaves the receipt in place
+for the next pass. A live route missed by all three reads can remain in
+Linux without a receipt. During an IPv6 reread, an add or replacement
+in that table, or a gap in route notifications, makes the result uncertain.
+The status shows `dump_failed` and the reason. The daemon waits 30 seconds
+before trying that verification again. If another writer
 deletes a wanted row, the next reconcile installs it again. Fast route
 changes can put that off in a table with `max_routes`, and so can changing
 peer-group membership in a table with `allowed_peer_groups`. Status then shows
@@ -7068,6 +7084,8 @@ best paths take priority. If one needs a slot, rustbgpd withdraws a waiting
 route before installing it. Remaining slots go to waiting routes in prefix
 order (IPv4 first, then IPv6, by address and prefix length). If a withdrawal
 fails or an alias makes it unsafe, that route still counts toward the limit.
+This also applies after a crash: an install recorded before the kernel
+request does not entitle a missing route to bypass the limit.
 The usual freeze rule applies if current best paths alone exceed the cap.
 
 A second crash does not extend the saved deadline or reopen a released

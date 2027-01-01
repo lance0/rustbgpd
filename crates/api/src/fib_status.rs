@@ -866,6 +866,17 @@ impl IpText {
     }
 }
 
+/// First 16 bytes of the rendered address, zero-padded; all zero for none.
+/// Different keys order as the complete texts do. Equal keys decide nothing
+/// for IPv6, whose text can be longer.
+pub(crate) fn ip_display_key(ip: Option<IpAddr>) -> [u8; 16] {
+    let mut key = [0; 16];
+    if let Some(ip) = ip {
+        key.copy_from_slice(&IpText::new(ip).bytes[..16]);
+    }
+    key
+}
+
 fn cmp_ip_display(a: IpAddr, b: IpAddr) -> Ordering {
     if a == b {
         return Ordering::Equal;
@@ -899,7 +910,7 @@ pub(crate) fn cmp_prefix_display_to_str(a: Prefix, other: &str) -> Ordering {
     IpText::new(prefix_addr(a)).as_bytes().cmp(other.as_bytes())
 }
 
-fn prefix_addr(prefix: Prefix) -> IpAddr {
+pub(crate) fn prefix_addr(prefix: Prefix) -> IpAddr {
     match prefix {
         Prefix::V4(prefix) => IpAddr::V4(prefix.addr),
         Prefix::V6(prefix) => IpAddr::V6(prefix.addr),
@@ -1015,6 +1026,54 @@ mod tests {
                 "display form for {ip}"
             );
         }
+    }
+
+    #[test]
+    fn display_keys_order_random_addresses_as_their_text() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut addresses = vec![None];
+        for _ in 0..200 {
+            let (high, low) = (next(), next());
+            let wide = u128::from(high) << 64 | u128::from(low);
+            addresses.extend([
+                Some(IpAddr::V4(std::net::Ipv4Addr::from_bits(
+                    u32::try_from(high >> 32).unwrap(),
+                ))),
+                // Small octets, so that one text is often a prefix of another.
+                Some(IpAddr::V4(std::net::Ipv4Addr::from_bits(
+                    u32::try_from(low >> 32).unwrap() & 0x0303_0f7f,
+                ))),
+                Some(IpAddr::V6(std::net::Ipv6Addr::from_bits(wide))),
+                // One /48: the first 16 bytes of the text are often equal.
+                Some(IpAddr::V6(std::net::Ipv6Addr::from_bits(
+                    0x2001_0db8_1234 << 80 | wide >> 48 & 0xf_ffff << 64 | wide & 0xff,
+                ))),
+                Some(IpAddr::V6(
+                    std::net::Ipv4Addr::from_bits(u32::try_from(low >> 32).unwrap())
+                        .to_ipv6_mapped(),
+                )),
+            ]);
+        }
+        let text = |ip: Option<IpAddr>| ip.map_or_else(String::new, |ip| ip.to_string());
+        let mut ties = 0;
+        for &a in &addresses {
+            for &b in &addresses {
+                let keys = ip_display_key(a).cmp(&ip_display_key(b));
+                ties += usize::from(keys.is_eq() && a != b);
+                assert_eq!(
+                    keys.then_with(|| cmp_optional_ip_display(a, b)),
+                    text(a).cmp(&text(b)),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        assert!(ties > 0, "no pair needed the complete text");
     }
 
     fn installed_prefix(addr: u32) -> Prefix {

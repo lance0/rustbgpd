@@ -26,6 +26,7 @@ run_tlc() {
     mkdir "$work/$1"
     sed "$3" "$dir/$2.cfg" >"$work/$1/$2.cfg"
     cp "$dir/$2.tla" "$work/$1/"
+    if [[ $2 == Capacity ]]; then cp "$model.tla" "$work/$1/"; fi
     (cd "$work/$1" && timeout --foreground "${TLC_TIMEOUT:-300s}" java -Djava.io.tmpdir="$work/$1" -Xmx1g -XX:+UseParallelGC \
         -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 4 -cleanup -config "$2.cfg" "$2") >"$work/$1/log" 2>&1
 }
@@ -129,8 +130,16 @@ start accept tables-restart-receipt-clear FibTables \
     "$(hold_cfg '"route", "crash", "eor", "restart", "receipt"' 4)" \
     Start Crash Route Eor Plan EndPass add remove ReceiptClearedOnBest ReceiptClearedOnGone
 
+start accept staged-capacity Capacity ""
+start reject receipt-as-slot Capacity WithinLimit count-staged
+start reject clean-pass-not-counted Capacity WithinLimit count-clean-pass
+start reject two-missing-rows-for-one-slot Capacity WithinLimit one-slot-for-each
+start reject left-out-row-lends-its-slot Capacity WithinLimit no-lent-slots
+start reject old-record-put-back Capacity NoOldRecord repair-only-seen
+
 # Shipped bugs.
 start reject table-route-left-out-of-a-dump FibTables RowsRecorded read-again "$all"
+start reject table-deleted-unseen FibTables WithdrawShown withdraw-shown "$all"
 start reject missing-route-forgotten-at-a-stop FibTables RowsRecorded keep-missed "$all"
 start reject missing-route-shown-installed FibTables HonestStatus report-missing "$all"
 start reject nexthop-object-claimed FibTables KeepsForeign skip-nexthop-objects "$all"

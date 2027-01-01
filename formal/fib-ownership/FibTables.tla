@@ -189,12 +189,13 @@ Dumps(x) ==
           ELSE {[t \in Tables |-> IF t = u THEN Without(Listed(x, t), i) ELSE Listed(x, t)] :
                 <<u, i>> \in {p \in Tables \X (1..2) : p[2] \in DOMAIN Listed(x, p[1])}})
 Whole(x) == [t \in Tables |-> Listed(x, t)]
+Want(x, t) == IF Covers(x.run[t]) THEN x.want ELSE 0
 \* unsettled_keys: ownership would end although the dump shows neither recorded
 \* value. The worker then reads the key again. A missing row without a request
-\* in flight normally leads to a request. A hold or a stop must recheck it.
+\* in flight can be repaired with an exclusive add. Recheck before withdrawal.
 Unsettled(x, t, rows, stop) ==
     /\ x.own[t].hop # 0 /\ ~Shows(rows, x.own[t]) /\ ~Shows(rows, x.fly[t])
-    /\ rows # <<>> \/ x.fly[t].hop # 0 \/ stop \/ Held(x, t)
+    /\ rows # <<>> \/ x.fly[t].hop # 0 \/ stop \/ Held(x, t) \/ Absent(Want(x, t))
 Read(x, dump, stop) ==
     [t \in Tables |-> IF Rule("read-again") /\ Unsettled(x, t, dump[t], stop) THEN Listed(x, t) ELSE dump[t]]
 \* The dump left out another program's row and showed ours. For the properties
@@ -203,7 +204,6 @@ Hidden(x, dump) ==
     {t \in Tables : \E i \in DOMAIN x.kern[t] : ~x.kern[t][i].ours /\ dump[t] # Listed(x, t)
         /\ \A j \in DOMAIN dump[t] : dump[t][j] # x.kern[t][i]}
 
-Want(x, t) == IF Covers(x.run[t]) THEN x.want ELSE 0
 WantV(x, t) == IF Want(x, t) \in Hops THEN RVal(Want(x, t), EntryProto(x.run[t])) ELSE NoRoute
 \* A delete must name the protocol recorded for the row, not the protocol the
 \* table is configured with now.
@@ -237,6 +237,7 @@ Diff(x, t, want, own, rows, held) ==
     THEN <<"forget", 0>>
     ELSE IF ~Set(want)
     THEN IF ~Set(own) THEN <<>>
+         ELSE IF rows = <<>> /\ Rule("withdraw-shown") THEN <<"forget", 0>>
          ELSE IF Conflict(rows, own) THEN <<"blocked", 0>>
          ELSE <<"remove", DeleteV(x, t, own)>>
     ELSE IF rows = <<>> THEN <<"add", want>>
@@ -923,6 +924,12 @@ Converged ==
 \* After a pass, a row the dump did not show and no confirmed install since is
 \* not reported installed.
 HonestStatus == s.phase = "idle" => s.show \cap s.gap = {}
+
+\* An unmatched gateway does not protect a foreign IPv6 nexthop object
+\* against DEL. A normal pass needs positive evidence before sending it.
+WithdrawShown ==
+    s.phase = "apply" /\ s.delta = 0 =>
+        \A t \in s.gap : s.ops[t] = <<>> \/ s.ops[t][1] # "remove"
 
 \* Held withdrawals only wait; no removal or repair without demand is sent
 \* while a table is held. An ordinary stop still drains every row.

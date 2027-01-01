@@ -29,6 +29,9 @@
 //! with the periodic reconcile as its only kernel-drift repair, which
 //! is exactly the pre-eventing behavior.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod absence;
+
 use rustbgpd_telemetry::BgpMetrics;
 #[cfg(target_os = "linux")]
 use rustbgpd_telemetry::metrics::NetlinkSubscriber;

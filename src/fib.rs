@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use crate::config::FibTableConfig;
@@ -31,6 +31,7 @@ pub(crate) mod test_probes {
     use std::cell::Cell;
 
     thread_local! {
+        pub(crate) static HELD_OPS: Cell<usize> = const { Cell::new(0) };
         static PEAK_HELD_DROPS: Cell<usize> = const { Cell::new(0) };
         static LIVE_BUILDER_DROPS: Cell<usize> = const { Cell::new(0) };
         static PEAK_EXACT_PRESENT: Cell<usize> = const { Cell::new(0) };
@@ -259,6 +260,21 @@ impl FibIntent {
         exact_confirmed
     }
 
+    /// The pages and the exact answers can each fit a table that both together
+    /// exceed. Changed, retained and unchanged (marked) keys are distinct.
+    pub(crate) fn freeze_over_limit(&mut self, tables: &[FibTableConfig], owned: &FibOwnedState) {
+        let unchanged = owned.routes.values().filter(|row| row.wanted());
+        let eligible = self.routes.keys().chain(&self.retained_keys);
+        let slots = FibSlots::after(tables, eligible.chain(unchanged.map(|row| &row.key)));
+        for (key, table) in slots.0 {
+            if table.occupied > table.limit as usize
+                && self.frozen_tables.insert(key, table.limit).is_none()
+            {
+                self.finalize_newly_frozen_table(key, table.limit, owned);
+            }
+        }
+    }
+
     fn finalize_newly_frozen_table(
         &mut self,
         table_key: FibTableKey,
@@ -412,6 +428,9 @@ pub(crate) struct FibRoute {
     /// Linux route identity.
     pub key: FibRouteKey,
     value: Arc<FibRouteValue>,
+    // Whether this process installed the row or has seen it in the kernel.
+    // False for a row that so far is only a record.
+    seen: AtomicBool,
     // Actor-local scratch in the key's padding. It belongs to neither the
     // receipt nor a cloned route. Relaxed loads/stores suffice: only the FIB
     // actor accesses these marks, including across its async page requests.
@@ -423,6 +442,7 @@ impl Clone for FibRoute {
     fn clone(&self) -> Self {
         let mut row = Self::with_value(self.key, Arc::clone(&self.value));
         row.recovered = self.recovered;
+        row.set_seen(self.seen());
         row
     }
 }
@@ -451,7 +471,22 @@ impl FibRoute {
         self.pass.load(AtomicOrdering::Relaxed) & Self::HELD != 0
     }
 
+    pub(crate) fn seen(&self) -> bool {
+        self.seen.load(AtomicOrdering::Relaxed)
+    }
+
+    pub(crate) fn set_seen(&self, seen: bool) {
+        self.seen.store(seen, AtomicOrdering::Relaxed);
+    }
+
+    /// The row is a record, not evidence of a live route.
+    pub(crate) fn recorded_only(self) -> Self {
+        self.set_seen(false);
+        self
+    }
+
     fn mark_confirmed(&self) {
+        self.set_seen(true);
         let prior = self.pass.load(AtomicOrdering::Relaxed);
         self.pass.store(
             Self::CONFIRMED | (prior & Self::HELD),
@@ -530,6 +565,7 @@ impl FibRoute {
         Self {
             key,
             value,
+            seen: true.into(),
             pass: AtomicU8::default(),
             recovered: false,
         }
@@ -992,16 +1028,22 @@ impl FibKernelSnapshot {
 
     /// Owned keys where ownership would end although the read shows neither
     /// recorded value: another row has the key, or a request without an answer
-    /// waits for this read. `at_shutdown`, ownership also ends without any row.
+    /// waits for this read. With no intent (shutdown), check every missing row.
     pub(crate) fn unsettled_keys(
         &self,
         owned: &FibOwnedState,
-        at_shutdown: bool,
+        intent: Option<&FibIntent>,
     ) -> Vec<FibRouteKey> {
         let unsettled = |route: &FibRoute| {
             let alternate = owned.in_flight.get(&route.key);
             match self.routes.get(&route.key) {
-                None => at_shutdown || alternate.is_some() || (route.held() && !route.confirmed()),
+                None => intent.is_none_or(|wanted| {
+                    alternate.is_some()
+                        || (route.held() && !route.confirmed())
+                        || (!route.wanted()
+                            && !wanted.routes.contains_key(&route.key)
+                            && !wanted.retained_keys.contains(&route.key))
+                }),
                 Some(first) => !std::iter::once(route)
                     .chain(alternate)
                     .any(|value| self.contains_owned(first, value)),
@@ -1037,15 +1079,20 @@ impl FibKernelSnapshot {
         }
     }
 
+    /// Whether the kernel shows `route`, which then counts as seen.
     pub(crate) fn contains_owned(&self, first: &FibKernelRoute, route: &FibRoute) -> bool {
         let owned = |index, row: &FibKernelRoute| {
             row.matches(route) && !self.nexthop_object_rows.contains(&(route.key, index))
         };
-        owned(0, first)
+        let shown = owned(0, first)
             || self
                 .aliases
                 .get(&route.key)
-                .is_some_and(|rows| rows.iter().enumerate().any(|(i, row)| owned(i + 1, row)))
+                .is_some_and(|rows| rows.iter().enumerate().any(|(i, row)| owned(i + 1, row)));
+        if shown {
+            route.set_seen(true);
+        }
+        shown
     }
 
     /// Unlike ownership, selector conflicts include nexthop objects:
@@ -1299,7 +1346,40 @@ impl PendingOps {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &PendingOp> {
+        #[cfg(test)]
+        test_probes::HELD_OPS.set(self.len());
         self.0.iter().flatten()
+    }
+
+    /// Consume one page at a time, after the receipt has been staged. A
+    /// capped table must settle withdrawals before repairing missing rows.
+    /// Keep only those repairs for the second sweep, in their original order.
+    pub(crate) fn drain(&mut self, mut repairs_last: bool) -> impl Iterator<Item = PendingOp> {
+        let mut pages = std::mem::take(&mut self.0).into_iter();
+        let mut repairs = Self::default();
+        std::iter::from_fn(move || {
+            if repairs_last && pages.len() == 0 {
+                pages = std::mem::take(&mut repairs.0).into_iter();
+                repairs_last = false;
+            }
+            let mut page = pages.next()?;
+            if repairs_last {
+                page.retain(|op| {
+                    if matches!(op, PendingOp::Repair(_)) {
+                        repairs.push(*op);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            #[cfg(test)]
+            test_probes::HELD_OPS.set(
+                page.len() + repairs.len() + pages.as_slice().iter().map(Vec::len).sum::<usize>(),
+            );
+            Some(page)
+        })
+        .flatten()
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&PendingOp) -> bool) {
@@ -1868,7 +1948,8 @@ fn annotate_filter_drops(
 /// holds, and check real occupancy again if a withdrawal could not proceed.
 struct TableSlots {
     limit: u32,
-    left: u32,
+    protocol: u8,
+    occupied: usize,
     rejected: RouteLimitDropCounters,
 }
 
@@ -1890,7 +1971,8 @@ impl FibSlots {
                     key,
                     TableSlots {
                         limit,
-                        left: limit,
+                        protocol: table.protocol,
+                        occupied: 0,
                         rejected: RouteLimitDropCounters::default(),
                     },
                 );
@@ -1898,7 +1980,9 @@ impl FibSlots {
         }
         if !slots.0.is_empty() {
             for key in occupied {
-                slots.reserve(*key);
+                if let Some(table) = slots.0.get_mut(&key.table_key()) {
+                    table.occupied += 1;
+                }
             }
         }
         slots
@@ -1908,10 +1992,10 @@ impl FibSlots {
         let Some(table) = self.0.get_mut(&key.table_key()) else {
             return true;
         };
-        let Some(left) = table.left.checked_sub(1) else {
+        if table.occupied >= table.limit as usize {
             return false;
-        };
-        table.left = left;
+        }
+        table.occupied += 1;
         true
     }
 
@@ -1919,9 +2003,22 @@ impl FibSlots {
         &mut self,
         route: &FibRoute,
         owned: &FibOwnedState,
+        full: bool,
         drops: &mut Vec<FibDrop>,
     ) -> bool {
-        if self.0.is_empty() || owned.routes.contains_key(&route.key) || self.reserve(route.key) {
+        // A crash can leave more receipts than slots: the batch was staged
+        // before its withdrawals ran. An absent target is not a free repair.
+        // A full table has no current target for it either. It puts back only
+        // what this process had in the kernel, never a record from disk.
+        let admitted = if let Some(row) = owned.routes.get(&route.key) {
+            self.0.get(&route.key.table_key()).is_none_or(|table| {
+                table.occupied <= table.limit as usize
+                    && (!full || (row.seen() && row.protocol == table.protocol))
+            })
+        } else {
+            self.reserve(route.key)
+        };
+        if admitted {
             return true;
         }
         let table = self
@@ -2163,15 +2260,7 @@ pub(crate) fn compute_fib_diff(
         if desired(key).is_some() {
             continue;
         }
-        match kernel.routes.get(key) {
-            Some(first) if !kernel.contains_owned(first, owned_route) => {
-                push_owned_route_drifted(&mut plan, owned_route);
-            }
-            Some(first) if kernel.delete_conflict(first, owned_route) => {
-                plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
-            }
-            _ => plan.ops.push(PendingOp::Remove(*key)),
-        }
+        plan_withdrawal(&mut plan, kernel, owned_route);
     }
 
     let mut prior = ordered_lookup(&owned.routes);
@@ -2219,6 +2308,25 @@ pub(crate) fn compute_fib_diff(
     }
 
     plan
+}
+
+pub(crate) fn plan_withdrawal(
+    plan: &mut FibPlan,
+    kernel: &FibKernelSnapshot,
+    owned_route: &FibRoute,
+) {
+    let key = &owned_route.key;
+    match kernel.routes.get(key) {
+        Some(first) if !kernel.contains_owned(first, owned_route) => {
+            push_owned_route_drifted(plan, owned_route);
+        }
+        Some(first) if kernel.delete_conflict(first, owned_route) => {
+            plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
+        }
+        Some(_) => plan.ops.push(PendingOp::Remove(*key)),
+        // A gateway selector can delete an unseen IPv6 nexthop object.
+        None => plan.ops.push(PendingOp::Forget(*key)),
+    }
 }
 
 fn push_owned_route_drifted(plan: &mut FibPlan, route: &FibRoute) {
@@ -3292,15 +3400,21 @@ mod tests {
             nexthop_object_rows: BTreeSet::from([(ours.key, 1)]),
             ..Default::default()
         };
-        assert_eq!(read.unsettled_keys(&owned, false), [ours.key]);
+        assert_eq!(
+            read.unsettled_keys(&owned, Some(&FibIntent::default())),
+            [ours.key]
+        );
         read.update_key(ours.key, &later);
         assert_eq!(read, later);
-        assert_eq!(read.unsettled_keys(&owned, true), []);
+        assert_eq!(read.unsettled_keys(&owned, None), []);
 
         // A missing row counts only when ownership would end with it.
         let none = FibKernelSnapshot::default();
-        assert_eq!(none.unsettled_keys(&owned, false), []);
-        assert_eq!(none.unsettled_keys(&owned, true), [ours.key]);
+        assert_eq!(
+            none.unsettled_keys(&owned, Some(&FibIntent::default())),
+            [ours.key]
+        );
+        assert_eq!(none.unsettled_keys(&owned, None), [ours.key]);
         read.update_key(ours.key, &none);
         assert_eq!(read, later);
     }
