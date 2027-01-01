@@ -4,9 +4,26 @@ Start with the closest workload below, then test the memory limit with your own 
 
 > **Document class: CURRENT.**
 
+## Small routers with full Internet feeds
+
+These are **measured examples, not minimum requirements**. Each row covers one Debian 13 VM on a shared host, with two vCPUs, no swap and one Linux routing table. RAM covers **the whole VM**, including kernel routes. Both development builds kept at least 100 MiB available at every sample.
+
+| Full feeds | Installed IPv4 / IPv6 routes | RAM | Lowest `MemAvailable` | When | Build |
+|---:|---:|---:|---:|---|---|
+| 1 | 1,082,684 / 257,449 | 2 GiB | 126 MiB | First load | `757d34406d` |
+| 2 overlapping | 1,083,163 / 257,750 | 3 GiB | 197 MiB | First peer reconnected | `c875eb3a3c` |
+
+Both runs used [`ManageForeignRoutes=no`](../reference/configuration.md#hosts-that-run-systemd-networkd). Check whether other services rely on networkd managing foreign routes before changing it. With the default setting, a shorter two-feed test on 3 GiB left only 76 MiB during reload. That run skipped peer loss and return.
+
+**Test a restart without rebooting the host.** Even after a clean stop, the next install can leave less memory available than the first. On `c875eb3a3c`, the one-feed VM had 104 MiB available on first load but only 90 MiB after restart, below our 100 MiB reserve.
+
+Both runs in the table included peer loss and return, a simple policy reload, a daemon restart and an hour of route changes. We did not test complex policies, more than two peers or VPN routes on these VMs.
+
+Check `MemAvailable` through the second installation, not just daemon RSS at rest. If routes must stop forwarding, [withdraw the table and check both families](../reference/configuration.md#shutdown-and-table-retirement) before stopping rustbgpd. A full table can outlast the 90-second cleanup budget.
+
 ## Choose a starting size
 
-Reserve this memory **per daemon**, in addition to the OS and other services. Size each half of a redundant pair for failover.
+For route exchange **without installing routes in Linux**, reserve this memory **per daemon**, in addition to the OS and other services. Size each half of a redundant pair for failover.
 
 | Workload (total sessions, including senders) | Measured peak: cgroup / process RSS | Starting memory limit |
 |---|---:|---:|
@@ -23,16 +40,6 @@ The single feed and both unicast reflectors used a public route collector's tabl
 The [measurements](../perf/artifacts/host-sizing-2026-12/README.md) show the higher peak from two runs of rustbgpd 0.90.4 (`1e71aa272a`) on four cores on a shared Linux host. We tested load, idle, export policy reload, a sender restart and, where possible, one paused receiver. Each example also completed twice at its suggested limit without swap. We tested route exchange, not forwarding.
 
 **CPU:** Start with two cores for a small exchange and four for the other examples. Only the synthetic exchanges ran on one, two, four and eight cores. Loading 150 members took about 1.4 seconds on one core and 0.9 seconds on four. Eight gave no clear gain. Reloads took about 0.9 seconds at all four settings.
-
-## Install a full table in Linux
-
-**Do not plan on a 2 GiB host for a full feed with `[[fib_tables]]`.** Budget for the kernel routes and any network manager that tracks them, in addition to the daemon. Check the host's `MemAvailable` during route changes, not just the daemon's RSS after import.
-
-In December 2026 we installed 1,082,684 IPv4 and 257,449 IPv6 routes in a Debian 13 VM with two vCPUs, 2 GiB of RAM and no swap. With the kernel routes alone and no BGP daemon, we measured 982 MiB available with stock systemd-networkd and 1,382 MiB with `ManageForeignRoutes=no`. That setting changes how networkd manages routes it did not create. Check your routing policy before changing it.
-
-Even with the larger budget, one feed exhausted memory. The daemon completed import, peer loss and return, a policy reload and a restart. Linux killed it about four minutes into the route changes. In a separate 8 GiB VM with the same networkd setting, we measured peak daemon RSS of 1,453 MiB for one feed and 1,943 MiB for two during import and the next 65 seconds. These December development build measurements exclude later churn and do not establish a safe minimum.
-
-Before stopping the daemon, [withdraw the table and check both address families](../reference/configuration.md#fib_tables) if routes must stop forwarding. A full table can take longer than the five-second shutdown window to drain.
 
 ## Size for many neighbors
 

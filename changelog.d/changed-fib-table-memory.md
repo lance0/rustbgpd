@@ -1,7 +1,9 @@
 ### Changed
 
-- `[[fib_tables]]` uses less memory to reconcile large tables and serve paged
-  route listings. The owned-state file format and route listing order are
-  unchanged. The first page after a change can take longer because it prepares
-  the listing order on demand. Each page still reads the latest published snapshot; changes
-  between requests can cause rows to repeat or be skipped.
+- Linux `[[fib_tables]]` uses less memory for large installs and paged
+  listings. Completed batches release memory during the install. The listing
+  order stays the same, but the first page after a change can take longer.
+  Pages read the latest snapshot, so changes can repeat or skip rows.
+- Small updates can read and record just the changed prefixes. Keep
+  `fib-owned.json.delta` with `fib-owned.json` in the [state
+  directory](../docs/reference/configuration.md#kernel-route-records).

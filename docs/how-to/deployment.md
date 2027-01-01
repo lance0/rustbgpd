@@ -847,9 +847,11 @@ cache or BMP collector has connected.
   fail-stop recovery request and must remain restartable. `RestartSec=5`
   retries a transient failure, while `StartLimitBurst=5` and
   `StartLimitIntervalSec=10min` stop a deterministic failure from flapping
-  forever. After correcting config authority or permissions, recover a
-  rate-limited unit with `systemctl reset-failed rustbgpd` followed by
-  `systemctl start rustbgpd`. An explicit `systemctl stop` suppresses restart,
+  forever. systemd counts every start in that window, including clean
+  `systemctl start`, `systemctl restart`, upgrades, and rollbacks. After
+  correcting config authority or permissions—or after five starts in ten
+  minutes—recover a rate-limited unit (`start-limit-hit`) with
+  `systemctl reset-failed rustbgpd` followed by `systemctl start rustbgpd`. An explicit `systemctl stop` suppresses restart,
   and `TimeoutStopSec=32min` gives an already-owned mutation longer than its
   30-minute watchdog plus five-second terminal grace to settle or fail-stop.
   Nothing else in the stop path needs that long: waits outside settlement
@@ -2602,6 +2604,13 @@ once on VPN, labeled and BGP-LS route listings.
    in the boot config for each neighbor that must stay down, then repeat
    the preflight checks. Reapply any required drains after startup.
 
+   **Move traffic off this router before stopping a kernel route installer.**
+   During the first upgrade from v0.90.4 or earlier, even a prepared stop
+   attempts to remove the unicast routes. Some may remain if cleanup times
+   out. Plan for an interruption until the new daemon relearns the routes.
+   Later [prepared restarts](../reference/configuration.md#prepared-restart)
+   can keep them on the same boot.
+
    Check the **running daemon** version, especially if you have already
    replaced the package. `prepare-restart` requires both daemon and CLI
    v0.90.1 or later. A newer CLI cannot prepare an older daemon. For
@@ -2621,6 +2630,9 @@ once on VPN, labeled and BGP-LS route listings.
    Test the output: a failed unit can also return 3.
    If `rbgp prepare-restart` fails, the daemon keeps running; fix the cause first,
    for example a [full or read-only disk](#full-or-read-only-disk).
+   After restart, check both address families in Linux and verify forwarding
+   before returning traffic to this router.
+
    Run it before each normal restart. Without it, a neighbor with plain
    graceful restart removes the routes on receipt of the shutdown notification.
    Its retry delay and the time to replay the routes determine how long
@@ -2742,6 +2754,9 @@ once on VPN, labeled and BGP-LS route listings.
 ### Rollback
 
 A rollback is another compatibility migration, not merely a package command.
+For `[[fib_tables]]`, read [Rollback with kernel route tables](#rollback-with-kernel-route-tables)
+before choosing the stop command.
+
 Read the release notes of both versions; the newer one lists the steps and
 limits for going back. Extract the old package as above and
 run its `rustbgpd --check --strict` against the intended rollback config before
@@ -2810,10 +2825,15 @@ With a valid restart marker those releases can defer route selection until
 the restart window expires, even for sessions that have come back up.
 From v0.81.0 only neighbors that re-establish can hold selection.
 
-For the package rollback, prepare the **running** daemon as in upgrade
-step 3. A plain Graceful Restart neighbor drops routes on an unprepared
-stop. Use the running release's CLI even when the rollback target lacks
-`prepare-restart`. If preparation fails, resolve the error before stopping.
+**Going back to v0.90.4 or earlier with kernel route tables?** Skip the
+stop commands here. Use [the kernel rollback steps](#rollback-with-kernel-route-tables),
+then continue with the offline checks.
+
+Otherwise, prepare the **running** daemon as in upgrade step 3.
+A plain Graceful Restart neighbor drops
+routes on an unprepared stop. Use the running release's CLI even when the
+rollback target lacks `prepare-restart`. If preparation fails, resolve the
+error before stopping.
 Allow time for installation and reconvergence within the shortest printed
 retention time.
 
@@ -2856,6 +2876,86 @@ without restarting-speaker mode. Do not count on peer route retention across
 that boundary; drain the route-server member of a redundant pair first when
 continuity matters.
 
+#### Rollback with kernel route tables
+
+Use these steps when a router with `[[fib_tables]]` goes back to v0.90.4 or
+earlier. They replace the stop commands above. The other rollback steps and
+checks still apply. Without `[[fib_tables]]`, prepare the stop as usual.
+
+**Move traffic away first.** Expect a gap until the older daemon relearns
+routes. Plain Graceful Restart neighbors drop this router's routes on an
+unprepared stop.
+
+Do **not** prepare this stop. Version 0.90.4 ignores `fib-owned.json.delta`.
+It can recover matching routes from a v5 receipt, but quarantines a v6
+receipt as a whole, even for routes with protocol 186. See [which receipt
+version the daemon writes](../reference/configuration.md#changing-the-route-protocol).
+
+1. For each table, write down `table_id`, `metric` and every `protocol` number
+   used since the upgrade (186 if you never set one). Keep the configuration,
+   the state directory and the installed package as they are for now.
+2. The newer version must do the last stop. If it crashed, was killed or was
+   stopped after `prepare-restart`, start it once more:
+
+   ```sh
+   sudo systemctl start rustbgpd
+   sudo -u rustbgpd rbgp health
+   ```
+
+   Continue when `rbgp health` answers. If this version no longer starts, use
+   [the cleanup below](#remove-leftover-kernel-routes).
+3. Stop it without preparation. The first command ends an earlier one:
+
+   ```sh
+   sudo rbgp prepare-restart --cancel &&
+     sudo systemctl stop rustbgpd
+   test "$(systemctl is-active rustbgpd)" = inactive
+   ```
+
+4. Check both address families. Repeat this for every table and every protocol
+   number, with your own values for 1000, 186 and 200:
+
+   ```sh
+   ip -N -4 route show table 1000 proto 186 metric 200
+   ip -N -6 route show table 1000 proto 186 metric 200
+   ```
+
+   No routes may be listed. `FIB table does not exist` also means that
+   the table is empty (the command exits non-zero in that case). The daemon
+   spends at most 90 seconds on removing routes. If
+   [cleanup](../reference/configuration.md#shutdown-and-table-retirement)
+   timed out, repeat steps 2 to 4. For routes that persist, check
+   [ownership](#remove-leftover-kernel-routes) before deleting anything.
+5. Install the preflighted rollback config without `protocol` in any
+   `[[fib_tables]]` entry. Version 0.90.4 rejects the key even when set to 186.
+   Install the older package and start it as described above. If recent
+   restarts hit the unit's limit of five starts in ten minutes
+   (`start-limit-hit`), run `sudo systemctl reset-failed rustbgpd` first.
+
+##### Remove leftover kernel routes
+
+If you start the old daemon with routes it cannot recover, a withdrawn
+route can keep forwarding or a changed route can retain its old next hop.
+For prefixes the daemon wants to install, check `rbgp rib fib --state rejected`
+for `foreign_route_exists`.
+
+To remove them, stop the daemon with `sudo systemctl stop rustbgpd`. Then run the
+check from step 4 again. What it still lists is left over, or belongs to another
+program that uses the same table, protocol **and** metric. FRR also uses
+protocol 186 for BGP routes. If you are sure that no other program does, delete
+them for every table and protocol number:
+
+```sh
+sudo ip -4 route flush table 1000 proto 186 metric 200
+sudo ip -6 route flush table 1000 proto 186 metric 200
+```
+
+Always give all three values. Without `metric`, the command also deletes other
+programs' routes with that protocol. If another program shares all three, do not
+flush. Delete single routes whose prefix and next hops are recorded in
+`fib-owned.json`, `fib-owned.json.delta` or their `.stale` copies. Run
+the check again before you start the daemon.
+
 ### Persistent state on disk
 
 Runtime state lives in `runtime_state_dir` (default `/var/lib/rustbgpd`). The
@@ -2878,10 +2978,10 @@ processes is unsupported even when their configuration files differ.
 | `<recorded config target>.unconfirmed-<16 hex digits>` | Unconfirmed config that a boot revert moved aside; can hold secrets. The daemon never deletes it. If deleted: only that copy is lost. | Yes |
 | `config-last-persist` | Modification time of the config file when the daemon last read or wrote it. Only `rbgp doctor` reads it. If deleted: `rbgp doctor` compares with the daemon's start time and can report the daemon's own config write as an outside change, until the next start, reload or config write creates the file again. | Yes; rewritten at start |
 | `config-history/*` | Last 20 owner-private JSON rows for `rbgp config history`; newest is index 0. v2/v4 payloads retain secret-bearing TOML up to 10 MiB and hash external sources without archiving them. Rollback requires matching live sources. Larger snapshots get v3/v5 metadata rows (at most 64 KiB) without payloads, source rosters or rollback capability. v4/v5 add the recorded principal. History is independent of commit-confirm recovery. Retired TOML files are ignored and retained. | Yes |
-| `fib-owned.json` | FIB ownership receipt — which kernel routes the daemon installed (ADR-0061). Used to drain orphan installs on next start. | Yes |
-| `fib-owned.json.delta` | Routes changed since `fib-owned.json` was written; each full receipt removes it. Keep it together with that file: without it the next start treats routes added since as foreign and never removes them. | Yes, while it holds changes |
-| `fib-owned.json.delta.stale` | Unusable or superseded changes that a start set aside. Diagnostic only; never read back. | Yes; replaced by the next one |
-| `fib-owned.json.stale` | At startup the daemon tries to rename an unreadable, malformed or unsupported FIB receipt here and starts owning nothing. For a changed `[[fib_tables]]` signature it copies the receipt here and keeps the live `fib-owned.json`, so unchanged tables keep their owned routes. Diagnostic only; never read back. | Yes; replaced by the next one |
+| `fib-owned.json` | [Unicast FIB ownership record](../reference/configuration.md#kernel-route-records). Keep it with the delta. | Yes |
+| `fib-owned.json.delta` | Changes since the full receipt. See [rollback with kernel route tables](#rollback-with-kernel-route-tables). | Until the next full receipt |
+| `fib-owned.json.delta.stale` | Changes set aside at startup. Diagnostic only. | Yes; replaced by the next one |
+| `fib-owned.json.stale` | Receipt set aside or copied during [recovery](../reference/configuration.md#recovering-kernel-routes). Diagnostic only. | Yes; replaced by the next one |
 | `blackhole-owned.json` | Exact BLACKHOLE prefix authority. Mode `0600`; adoption and deletion require this receipt plus the kernel marker. | Yes |
 | `evpn-core-isolation-owned.json` | Links that an EVPN [core-isolation hold](../reference/configuration.md#evpn_core_isolation) took down; removed when none is left. If deleted while the daemon is stopped: nothing raises links that are still down, so raise them by hand. An unreadable receipt is left untouched and no link is changed: stop the daemon, raise any links it held by hand, keep or move the damaged file aside, then restart or rerun the release helper. | Yes, while links are held |
 | `evpn-core-isolation-owned.json.lock` | Empty lock that keeps the daemon and `rustbgpd --release-core-isolation` apart; that command, which the host systemd units run after every stop, also creates it. Created again when needed. Delete it only while neither the daemon nor that command runs; otherwise two of them can change the links at the same time. | Yes |
@@ -2907,13 +3007,12 @@ finish it before upgrade or recover with rustbgpd v0.64.0. Offline `--check`
 does not inspect this runtime state. Before downgrade, finish or abort v3 and
 never delete its live locator manually.
 
-Routing state is **not restored**. The optional shutdown checkpoint contains
+The daemon rebuilds the BGP RIB from peer announcements. This is separate
+from [keeping routes in Linux](../reference/configuration.md#start-after-a-crash).
+The optional shutdown checkpoint contains
 only eligible post-import-policy Adj-RIB-In views for future use; Loc-RIB,
 Adj-RIB-Out, and policy evaluation state are not checkpointed, and the current
-startup path loads none of it. Routing state rebuilds from peer routes after
-restart. GR and checkpoint state support bounded control-plane restart
-handling, but do not guarantee forwarding continuity; peers may withdraw or
-replace routes, and therefore forwarding, until normal convergence.
+startup path loads none of it. Check forwarding as peers reconnect.
 
 The config file itself is mutable across runs: neighbor add/delete
 operations via gRPC persist back to the config file (see

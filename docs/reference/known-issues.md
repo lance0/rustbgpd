@@ -1667,31 +1667,14 @@ resolved.
   M41 covers install/remove; M62 covers crash recovery and the unreceipted
   proto-bgp negative. See ADR-0060/0079.
 
-- **ADR-0061 general FIB crash recovery is exact-match only.** Matching
-  routes stay during replay, but the old next hop may no longer work. A missing route
-  needs a current best path to be reinstalled. See
-  [Start after a crash](configuration.md#fib_tables) for the release deadline
-  and the limits of Graceful Restart. rustbgpd persists daemon-owned rows to
-  `<runtime_state_dir>/fib-owned.json` and reloads that file after crash,
-  `SIGKILL`, or OOM. Recovery is deliberately conservative: the row's
-  `[[fib_tables]]` entry must have an unchanged signature and the live kernel
-  row must match both the recorded protocol and next hops. A protocol-only
-  edit preserves the signature. Rows absent
-  from the file and rows with changed signatures are preserved and reported as
-  `foreign_route_exists` rather than adopted by protocol alone. Rows with
-  persisted owned-state that drifted are reported once as `owned_route_drifted`.
-  If the route remains desired on a later pass, the same live row is then
-  reported as ordinary foreign state after ownership is released.
-  One exception: the file records both table sets of the latest runtime table
-  change. After a restart, the daemon withdraws the matching recorded rows of
-  a table that is in only one of the two sets and that the config no longer
-  has. If neither set was empty and the config has no tables at all, it leaves
-  the routes in the kernel. See
-  [table retirement](configuration.md#fib_tables).
+- **A route kept during replay may have an unreachable next hop.** Check
+  forwarding separately from session state. A route missing from Linux
+  at startup needs a current best path. See [Start after a crash](configuration.md#start-after-a-crash)
+  for the wait and [recovery](configuration.md#recovering-kernel-routes)
+  for offline edits and interrupted table changes.
 
-- **`systemd-networkd` can delete the installed FIB routes.** Set
-  `ManageForeignRoutes=no` on hosts that run it. See
-  [`[[fib_tables]]`](configuration.md#fib_tables).
+- **`systemd-networkd` can delete installed routes.** Review
+  [foreign route management](configuration.md#hosts-that-run-systemd-networkd).
 
 - **An interrupted FIB batch can make a foreign route look owned after a
   restart.** The general FIB and the blackhole worker each save their owned
@@ -1700,7 +1683,7 @@ resolved.
   restart, a route that another program installed can match a saved entry
   and be treated as owned. The daemon may then delete it, but only while it
   still matches.
-  - General FIB (`fib-owned.json`): the route must match the table ID,
+  - General FIB ([receipt and delta](configuration.md#kernel-route-records)): the route must match the table ID,
     metric, prefix, next hops and recorded protocol.
   - Blackhole (`blackhole-owned.json`): the route must match the prefix,
     table 254 (main), `proto bgp`, the blackhole type and the daemon's metric
@@ -1908,17 +1891,10 @@ resolved.
   (AFI 1/2, SAFI 134) is opt-in controller origination only (ADR-0146):
   received VPN FlowSpec rules are decoded, counted, and discarded, never
   stored or reflected. Other families are not implemented.
-- **Graceful Restart: no kernel forwarding-state preservation.** RFC 4724 is
-  implemented as helper (receiving speaker) plus minimal restarting speaker
-  (`R=1` after coordinated restart via marker file, ADR-0040). However,
-  `forwarding_preserved` stays false for families with configured kernel
-  installers because rustbgpd does not verify that kernel forwarding state
-  survived the restart. Control-plane-only families advertise F=1 under the
-  [role rules](rfc-notes.md#3--graceful-restart-capability).
-  ADR-0061 FIB programming is opt-in and scoped; crash recovery re-owns only
-  exact-match rows recorded in `fib-owned.json` (see the ADR-0061 entry
-  above), and other crash-left rows are reported as foreign rather than
-  adopted.
+- **Graceful Restart does not guarantee kernel forwarding.** A valid marker
+  can set `R=1` while `forwarding_preserved` stays false. Even a
+  [prepared restart](configuration.md#prepared-restart) that keeps unicast
+  routes cannot verify that forwarding survived. See the [per-family rules](rfc-notes.md#3--graceful-restart-capability).
 - **Graceful Restart: the restart-window gates do not wait for a family
   added during the window.** After a planned restart, selection-deferral
   waiters and End-of-RIB grace holds cover only the families configured at

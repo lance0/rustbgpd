@@ -16,7 +16,9 @@ out of alpha.
 
 ## Routing role
 
-- Linux FIB integration is opt-in. Use import policy to authorize RFC 7999
+- Linux FIB integration is opt-in and alpha. A [prepared restart](configuration.md#prepared-restart)
+  can keep unicast routes in Linux, but does not guarantee forwarding.
+  Use import policy to authorize RFC 7999
   BLACKHOLE requests from eBGP peers. The source neighbor and peer-group
   allow-lists and per-table route limits apply to `[[fib_tables]]` unicast
   installation, not to the separate BLACKHOLE discard installer. ECMP,

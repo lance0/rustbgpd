@@ -1839,10 +1839,10 @@ chain, etc.).
 | GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown; read at startup | The next start is a cold start: no restart bit, and route selection does not wait for End-of-RIB |
 | Config plan uploads | `<runtime_state_dir>/stream-plan-v1/` | Created at startup, mode `0700`. Holds the candidate of `rbgp config plan` or `rbgp config apply` while the daemon reads it, in a file that is already unlinked. After a restart the folder is used again; its plan tokens are forgotten. An empty `.candidate-*` file left by a crash is never read | While stopped: created again at start. While running: these commands fail until the daemon restarts |
 | Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot | No effect on routing or startup |
-| General FIB owned-state | `<runtime_state_dir>/fib-owned.json` | Records new targets before kernel writes. A batch that only adds new keys and receives every acknowledgement needs no second write. Other ownership changes and batch cleanup persist after apply or drain (ADR-0061). Each publication syncs the file and directory. | While stopped: the next start owns nothing, so routes left in the kernel are treated as foreign and never removed |
-| General FIB changes | `<runtime_state_dir>/fib-owned.json.delta` | Routes changed since `fib-owned.json` was written. A small update appends its routes before and after the kernel write and syncs the file; each full receipt removes it. See [FIB recovery](configuration.md#fib_tables) | While stopped: the next start uses the older receipt alone, so routes added since are treated as foreign and never removed |
-| Stale FIB changes | `<runtime_state_dir>/fib-owned.json.delta.stale` | Unusable or superseded changes, renamed; diagnostic only | No effect; never read back |
-| Stale FIB receipt | `<runtime_state_dir>/fib-owned.json.stale` | An unusable receipt, renamed, or a copy made when a `[[fib_tables]]` signature changed; diagnostic only | No effect; never read back |
+| General FIB receipt | `<runtime_state_dir>/fib-owned.json` | [Kernel route records](configuration.md#kernel-route-records), including pending installs and replacements | Without the receipt, the next start treats remaining routes as foreign |
+| General FIB changes | `<runtime_state_dir>/fib-owned.json.delta` | Changes since the full receipt. Keep the files together | Without the delta, the next start can miss new or changed routes. See [rollback](../how-to/deployment.md#rollback-with-kernel-route-tables) |
+| Stale FIB changes | `<runtime_state_dir>/fib-owned.json.delta.stale` | Unusable or superseded changes | Diagnostic only |
+| Stale FIB receipt | `<runtime_state_dir>/fib-owned.json.stale` | Unusable receipt or a copy from before a table change | Diagnostic only |
 | BLACKHOLE owned-state | `<runtime_state_dir>/blackhole-owned.json` | Exact daemon-owned BLACKHOLE prefixes; written before installs and after removals, mode `0600` (ADR-0060) | While stopped: routes left in the kernel are treated as foreign and never removed. While running: the daemon stops changing BLACKHOLE routes until it restarts |
 | EVPN core-isolation receipt | `<runtime_state_dir>/evpn-core-isolation-owned.json` | Links taken down by an EVPN core-isolation hold | While stopped: nothing raises links that are still down; raise them by hand |
 | EVPN core-isolation lock | `<runtime_state_dir>/evpn-core-isolation-owned.json.lock` | Empty lock keeping the daemon and `rustbgpd --release-core-isolation` apart | Recreated when needed; delete only while neither process runs |
@@ -4798,9 +4798,8 @@ absent.
 
 ### General Unicast FIB
 
-These metrics are present when the daemon is built with the ADR-0061 general
-FIB runtime. The actor is still default-off; configure at least one
-`[[fib_tables]]` block to start it.
+Configure at least one `[[fib_tables]]` entry at startup to install routes.
+With none, [recovery](configuration.md#shutdown-and-table-retirement) can still remove old routes.
 
 | Metric | What it tells you |
 |--------|-------------------|
@@ -4813,13 +4812,13 @@ FIB runtime. The actor is still default-off; configure at least one
 | `bgp_fib_routes_rejected_total{reason="next_hop_unspecified"}` | Desired route suppressed because its next hop is unspecified: a route injected with next-hop self has no gateway to install |
 | `bgp_fib_routes_rejected_total{reason="link_local_next_hop_scope_missing"}` | Desired route suppressed because an IPv6 link-local next-hop was selected without the egress interface needed to resolve it in the Linux FIB |
 | `bgp_fib_routes_rejected_total{reason="peer_not_allowed"}` | Desired route suppressed by a `[[fib_tables]]` peer / peer-group allow-list |
-| `bgp_fib_routes_rejected_total{reason="route_limit_exceeded"}` | Desired route suppressed because the table exceeded its `max_routes` hard cap; still-eligible owned rows are frozen in place |
+| `bgp_fib_routes_rejected_total{reason="route_limit_exceeded"}` | The table had no slot for a route. Check the [limit and restart rules](configuration.md#fib-route-limits) and [sampling](#view-general-fib-route-status) |
 | `bgp_fib_kernel_failures_total{action="setup"}` | Runtime could not open the Linux FIB programming surface at startup |
 | `bgp_fib_kernel_failures_total{action="dump"}` | Runtime could not dump configured route tables during a reconcile pass |
 | `bgp_fib_kernel_failures_total{action="install"}` | An add failed or its outcome is unknown; classified unresolved next hops are counted separately |
 | `bgp_fib_kernel_failures_total{action="replace"}` | A replacement failed or its outcome is unknown; classified unresolved next hops are counted separately |
 | `bgp_fib_kernel_failures_total{action="remove"}` | A removal failed or its outcome is unknown |
-| `bgp_fib_owned_state_persist_failures_total` | A write of `<runtime_state_dir>/fib-owned.json` failed (for example a full or read-only filesystem). While the write fails, route installs and replacements are held with status `failed` / `owned_state_persist_failed:*`; removals continue, and the next reconcile retries the write |
+| `bgp_fib_owned_state_persist_failures_total` | A [FIB ownership write](configuration.md#kernel-route-records) failed, for example on a full or read-only filesystem. While the write fails, route installs and replacements are held with status `failed` / `owned_state_persist_failed:*`; removals continue, and the next reconcile retries the write |
 | `bgp_dataplane_reconcile_planning_failures_total{actor="general_fib",reason}` | Pre-kernel planning aborts; the last successful status snapshot and all kernel/ownership state remain unchanged |
 | `bgp_fib_consecutive_planning_failures` | Consecutive pre-kernel planning failures, capped at 3. A complete plan for the active tables clears the gauge, even if a later kernel operation fails. No configured tables and no owned routes also clears it. Cancellation, a failed receipt write or a rejected table edit cannot clear the streak |
 | `bgp_kernel_route_notify_dropped_total{actor,reason="channel_full"}` | Kernel route-event wake feed dropped an event before the FIB or BLACKHOLE reconciler could consume it; periodic reconcile remains the repair backstop |
@@ -4862,26 +4861,10 @@ or dropped query causes no kernel dump or state publication. Route churn
 freezes Add/Replace for capped tables, while uncapped tables and exact safe
 cleanup continue; peer-group churn similarly freezes programming for tables
 whose eligibility depends on `allowed_peer_groups`.
-The most important states to investigate are `foreign_route_exists` and
-`owned_route_drifted`. `foreign_route_exists` means rustbgpd never proved
-ownership of the live row; `owned_route_drifted` means rustbgpd previously
-owned the key but another writer changed the live kernel row. In both cases,
-rustbgpd preserves the row instead of overwriting or deleting it. After an
-ungraceful restart, rustbgpd only recovers rows that also appear in
-`<runtime_state_dir>/fib-owned.json` or its `.delta` file, belong to a table
-whose `[[fib_tables]]` signature is unchanged, and still have the exact kernel
-next hops and protocol the previous instance owned. A regular owned-state file that
-cannot be read or parsed, has a version other than v5 or v6, or has a payload
-whose shape contradicts its version is renamed to `fib-owned.json.stale` and
-the daemon starts owning nothing. A
-changed `[[fib_tables]]` signature (which excludes the protocol) is handled per table: the receipt is copied
-(not renamed) to `fib-owned.json.stale`, only the changed table's rows drop
-out of ownership, and unchanged tables keep their owned routes. After a
-[prepared restart](configuration.md#fib_tables), rows are found by `table_id`
-and `metric` even if the signature changed, and those of a table that is gone
-are withdrawn. Rows of a
-table recorded during an interrupted runtime table change but absent from the
-booted config are withdrawn by the first reconcile.
+For `foreign_route_exists` or `owned_route_drifted`, compare the live
+route with the [ownership records](configuration.md#recovering-kernel-routes).
+After a [prepared restart](configuration.md#prepared-restart), the table
+signature alone does not tell you which routes the daemon kept.
 
 ### Route-safety alerts
 
@@ -6977,7 +6960,8 @@ for sampled projection rejections (`route_limit_exceeded`, `peer_not_allowed`,
 omitted). For the four filter reasons (`peer_not_allowed`,
 `next_hop_family_unsupported`, `link_local_next_hop_scope_missing`, and
 `next_hop_unspecified`), `bgp_fib_routes_rejected_total` counts every
-rejection; for `route_limit_exceeded`, it still counts the sampled rows. When
+rejection. For `route_limit_exceeded` it counts sampled rejections during
+planning and each install refused for lack of space during the kernel update. When
 routes change during a reconcile pass, sampled rejection rows or their sampling
 totals can be missing for that pass and are corrected on the next pass.
 
@@ -6985,7 +6969,8 @@ totals can be missing for that pass and are corrected on the next pass.
   the current best route.
 - `installed` / `restart_hold`: the row is from before a restart, and the table
   has accepted no best path for the prefix yet. rustbgpd withdraws it if none
-  comes until the [wait ends](configuration.md#fib_tables).
+  comes by the [end of replay](configuration.md#start-after-a-crash), or sooner
+  if a current route needs its slot.
 - `unresolved` / `next_hop_unresolved`: Linux returned the family-specific
   route-level unreachable errno while applying a target made entirely of
   unscoped, same-family, non-link-local next hops, or `ENETDOWN` while applying
@@ -6998,10 +6983,8 @@ totals can be missing for that pass and are corrected on the next pass.
   stale hold.
 - `rejected` / `foreign_route_exists`: a kernel row already exists at the
   same table / metric / prefix but is not owned by this daemon instance.
-  This includes pre-existing same-protocol rows that are absent from
-  `<runtime_state_dir>/fib-owned.json`, have a mismatched `[[fib_tables]]`
-  declaration, or otherwise cannot be tied to persisted owned-state; rustbgpd
-  preserves them rather than taking ownership by protocol alone.
+  This includes same-protocol rows that do not match the
+  [ownership records](configuration.md#recovering-kernel-routes).
 - `rejected` / `owned_route_drifted`: rustbgpd had owned state for the row,
   but a live reconcile found that the kernel row no longer matched the recorded
   next hops or protocol. rustbgpd releases ownership and leaves the
@@ -7013,32 +6996,29 @@ totals can be missing for that pass and are corrected on the next pass.
   install.
 - `rejected` / `peer_not_allowed`: the route's source peer did not match the
   table's `allowed_neighbors` or `allowed_peer_groups` guardrail.
-- `rejected` / `route_limit_exceeded`: the table's eligible route count
-  exceeded `max_routes`. The table freezes for that pass: still-eligible owned
-  rows stay installed, withdrawn or newly ineligible owned rows are still
-  removed, and growth or replacement is suppressed until the eligible count
-  returns to or below the cap. For very large over-cap tables, rejected rows
-  are sampled at 128 examples per table and reason so status output stays
-  bounded.
+- `rejected` / `route_limit_exceeded`: check the [table limit](configuration.md#fib-route-limits)
+  and outstanding withdrawals. A failed or unsafe delete still uses a slot,
+  even when the current best paths would fit without it.
 - `failed` / `dump_failed:*`, `install_failed:*`, `replace_failed:*`, or
   `remove_failed:*`: the runtime hit a RIB or kernel boundary error. Check
   `bgp_fib_kernel_failures_total` and daemon logs for the matching action.
 - `failed` / `owned_state_persist_failed:*`: rustbgpd could not record the
-  route in `<runtime_state_dir>/fib-owned.json` before installing it, so it
+  route in the [ownership records](configuration.md#kernel-route-records), so it
   held the install. Check `bgp_fib_owned_state_persist_failures_total` and
   free space or the mount state of the runtime state directory; the next
   reconcile retries once the write succeeds.
 
-For direct kernel inspection, use the configured table and metric:
+Check both families with your own table ID, protocol and metric:
 
 ```bash
-ip route show table 1000
-ip -6 route show table 1000
+ip -N -4 route show table 1000 proto 186 metric 200
+ip -N -6 route show table 1000 proto 186 metric 200
 ```
 
-On coordinated shutdown, the daemon drains only rows still matching its
-owned next-hop. If a row drifted underneath the daemon, it is preserved and
-ownership is dropped.
+An [ordinary stop](configuration.md#shutdown-and-table-retirement) can
+leave routes behind. A [prepared stop](configuration.md#prepared-restart)
+keeps them for replay. Neither the protocol nor a successful stop proves
+which routes the daemon owns.
 
 **Quick smoke check** — one-shot verification that the runtime is live and
 programming the kernel (substitute the configured `table_id`):
@@ -7059,14 +7039,15 @@ rbgp fib-table delete edge
 ```
 
 `set` is create-or-replace by name and carries the full table definition (not
-a patch); optional ECMP caps are `--maximum-paths`, `--maximum-paths-ebgp`,
+a patch). For custom protocols, [include `--protocol` on each set](configuration.md#changing-the-route-protocol).
+Optional ECMP caps are `--maximum-paths`, `--maximum-paths-ebgp`,
 and `--maximum-paths-ibgp`. Edits hot-apply through the running ADR-0061
 reconciler and persist to the TOML config (atomic write). Changing `--table-id`
 / `--metric` for an existing name is a table-key move: the old kernel rows
 withdraw and the new table back-fills. The mutating verbs require the reconciler to be running (at least
 one `[[fib_tables]]` entry at startup, on Linux); otherwise they fail
 `FAILED_PRECONDITION` — add the first table to the config and restart. See
-[CONFIGURATION.md](configuration.md) for the full `[[fib_tables]]` lifecycle.
+[the FIB table reference](configuration.md#fib_tables) for the full lifecycle.
 
 ### Explain a best-path decision
 
@@ -7328,6 +7309,12 @@ drained route-server pair.
 rbgp prepare-restart && systemctl restart rustbgpd
 ```
 
+Use it before an upgrade or rollback, with one exception. With
+[`[[fib_tables]]`](configuration.md#fib_tables), do not prepare the stop before
+going back to v0.90.4 or earlier. Follow
+[Rollback with kernel route tables](../how-to/deployment.md#rollback-with-kernel-route-tables)
+instead.
+
 The five minutes are **time to signal the stop**, not time to get back
 online. Read `Keeps routes` for each neighbor. Restore sessions within
 the shortest applicable interval; a neighbor can drop routes sooner.
@@ -7360,10 +7347,10 @@ session comes back only when the neighbor connects.
 `notification graceful restart, routes installed in the kernel` (with `--json`,
 `"kernel_routes": true`) means that the neighbor keeps the routes, but this
 daemon forwards for them: it installs routes in the kernel or ends EVPN tunnels.
-Only the routes of [`[[fib_tables]]`](configuration.md#fib_tables) stay in the
-kernel. They do not follow changes while the daemon is down. Other state goes
-away with the daemon, so traffic that the neighbor sends here can be
-lost. Move the traffic away first. On a pure EVPN reflector, a neighbor that
+A [prepared stop](configuration.md#prepared-restart) can keep unicast FIB
+routes, but they do not track changes while the daemon is down. Do not rely
+on it for other forwarding state or the [first upgrade](../how-to/deployment.md#upgrade).
+Move traffic away first. On a pure EVPN reflector, a neighbor that
 negotiated RFC 8538 can keep routes without sending traffic through the
 reflector. An interface-only neighbor with notification
 graceful restart needs nothing special when the daemon does not forward for it:
