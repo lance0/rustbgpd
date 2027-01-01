@@ -3004,6 +3004,25 @@ fn post_dump_unicast_chunk_work_is_cursor_bounded() {
 }
 
 #[test]
+fn post_single_row_projection_reads_only_the_first_retained_path() {
+    let (mut manager, _bmp_rx, peer) = post_dump_manager();
+    let rib = manager.ribs.get_mut(&peer).unwrap();
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 70, 0, 0), 24));
+    let mut vpn = make_vpn_rib_route(Ipv4Addr::new(192, 0, 2, 1), 1, 1042, 100);
+    for path_id in (1..=32).rev() {
+        rib.insert(crate::test_support::make_route_with_path_id(
+            prefix, path_id,
+        ));
+        vpn.path_id = path_id;
+        rib.insert_vpn(vpn.clone());
+    }
+    AdjRibIn::take_path_visits();
+    assert_eq!(rib.first_path_id(&prefix), Some(1));
+    assert_eq!(rib.first_vpn_path_id(&vpn.nlri.key()), Some(1));
+    assert_eq!(AdjRibIn::take_path_visits(), 2);
+}
+
+#[test]
 fn post_dump_cursor_spans_many_paths_within_one_prefix() {
     let (mut manager, _bmp_rx, peer) = post_dump_manager();
     let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 70, 0, 0), 24));
@@ -3013,7 +3032,13 @@ fn post_dump_cursor_spans_many_paths_within_one_prefix() {
         route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
         rib.insert(route);
     }
+    AdjRibIn::take_path_visits();
     let (messages, requests) = drive_post_dump(&manager, &[peer.to_raw()]);
+    assert_eq!(
+        AdjRibIn::take_path_visits(),
+        300,
+        "no path may be revisited"
+    );
     assert!(requests >= 2, "300 paths cross a 256-row chunk boundary");
     let mut path_ids = Vec::new();
     for message in &messages {
