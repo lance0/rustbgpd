@@ -113,6 +113,10 @@ check-reload-model:
 # Check who owns the kernel routes of [[fib_tables]] and BLACKHOLE in TLC.
 check-fib-ownership:
     bash formal/fib-ownership/check.sh
+# Check live and recovered SRv6 SID and import ownership in TLC.
+check-srv6-ownership:
+    bash formal/srv6-ownership/check.sh
+
 
 # Check when one neighbor may run (enable, limits, BFD, reload rollback) in TLC.
 check-neighbor-run-state:
