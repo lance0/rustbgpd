@@ -8,7 +8,7 @@
 # file, explains how to run all of it.
 
 # Latest stable Rust; the workspace needs at least the rust-version in Cargo.toml.
-FROM rust:1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
+FROM rust:1-trixie@sha256:6b610a3d7898d4531aee71ec90b7ac072f128c323e5719af8ff8a97fd1fbe663
 ENV DEBIAN_FRONTEND=noninteractive
 # protoc compiles the gRPC API definitions in proto/. jq is used by the lab and bench scripts that some tests drive.
 # iproute2 lets tests and reproducers inspect sockets.
