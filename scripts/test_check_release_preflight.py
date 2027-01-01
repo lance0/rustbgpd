@@ -279,6 +279,13 @@ class ReleasePreflightTests(unittest.TestCase):
             self.assertEqual(len(result.stdout), size)
             self.assertEqual(result.stdout, body)
 
+    def test_release_section_links_point_to_the_changelog(self):
+        changelog = "## [1.2.3]\n### Upgrade notes\n- See\n  [a](#a).\n```\n[b](#b)\n```\n"
+        self.assertEqual(
+            self.render(changelog).stdout,
+            "### Upgrade notes\n- See [a](CHANGELOG.md#a).\n```\n[b](#b)\n```\n",
+        )
+
     def test_release_links_only_the_longer_category_at_the_candidate_tag(self):
         protected = "".join(
             f"### {name}\n\n- Keep {name}.\n\n"
