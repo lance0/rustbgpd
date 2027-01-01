@@ -7,7 +7,10 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 - **Added:** `VrpTable::list_page` returns the effective VRPs in a stable order,
   one bounded page at a time, all of them or those covering or below a prefix.
-  `VrpTable::version` identifies the table that a page came from.
+  `VrpTable::version` identifies the table that a page came from. New types
+  are `VrpListMatch` and `VrpListPage`. One call examines at most
+  `VRP_LIST_SCAN_BUDGET` rows, so a page can be empty and still have a `next`
+  row to continue from.
 
 - **Fixed:** `RtrClient` removes expired data before reconnecting without
   delaying the next attempt by another retry interval. A wrong-length IPv4
