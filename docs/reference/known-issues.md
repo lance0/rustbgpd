@@ -239,7 +239,9 @@ resolved.
     after the last step. A receiver that is sent every Add-Path path of a
     key takes one key per step. A private VPN receiver that falls
     behind uses unicast's fallback; a group member that shares VPN is
-    resynced as a whole peer in one turn. When a receiver's RT-Constrain
+    resynced as a whole peer in one turn. With a complete record of routes
+    sent, the RIB checks that record once for VPN withdrawals, even after
+    a policy change. When a receiver's RT-Constrain
     membership changes, rustbgpd compares and sends only VPN and EVPN routes
     (using a membership-delta walk for a VPN group member); only a receiver
     that is behind, waiting for a restart to finish, or still receiving a table

@@ -285,16 +285,10 @@ impl Snapshot {
         self.mask_keys().next_multiple_of(64)
     }
 
-    /// The keys, the key buckets of a keyed universe (empty for any other
-    /// pool) and the mask position of the first key.
     fn list(&self, base: usize) -> KeyList<'_> {
         KeyList {
             keys: &self.keys,
-            index: if self.keyed {
-                &self.slot_positions
-            } else {
-                &[]
-            },
+            pool: Some(self),
             base,
         }
     }
@@ -304,9 +298,21 @@ impl Snapshot {
 #[derive(Clone, Copy, Debug, Default)]
 struct KeyList<'a> {
     keys: &'a [Key],
-    /// The key buckets; empty where lookups binary search.
-    index: &'a [u32],
+    pool: Option<&'a Snapshot>,
     base: usize,
+}
+
+impl<'a> KeyList<'a> {
+    /// Replay pools bucket every key. Group pools bucket only VPN keys,
+    /// after the unicast slot map. Both store positions in the full list.
+    fn buckets(self, key: &Key) -> &'a [u32] {
+        match self.pool {
+            Some(pool) if pool.keyed || matches!(key, Key::Vpn(..)) => {
+                &pool.slot_positions[pool.vpn_base..]
+            }
+            _ => &[],
+        }
+    }
 }
 
 /// The keys a mask stands for: one list, or an IPv4 list and an IPv6 list
@@ -341,7 +347,7 @@ impl<'a> SharedKeys<'a> {
         #[cfg(test)]
         KEY_LOOKUPS.set(KEY_LOOKUPS.get() + 1);
         let list = self.list(key);
-        universe_position(list.keys, list.index, key).map(|at| list.base + at)
+        universe_position(list.keys, list.buckets(key), key).map(|at| list.base + at)
     }
 
     /// The position of `key`, given what a caller found in the record's own
@@ -364,7 +370,7 @@ impl<'a> SharedKeys<'a> {
     }
 
     fn keyed(&self) -> bool {
-        !self.first.index.is_empty()
+        self.first.pool.is_some_and(|pool| pool.keyed)
     }
 
     /// One more than the highest position of a key.
@@ -453,7 +459,9 @@ fn universe_position(universe: &[Key], index: &[u32], key: &Key) -> Option<usize
         return universe.binary_search(key).ok();
     }
     let mut bucket = key_bucket(key, index.len());
-    loop {
+    // Keep a point lookup bounded by the sorted search even in a long
+    // cluster. This lookup runs between admission checkpoints.
+    for _ in 0..(usize::BITS - universe.len().leading_zeros()) {
         let position = index[bucket];
         if position == EMPTY_SLOT {
             return None;
@@ -464,6 +472,7 @@ fn universe_position(universe: &[Key], index: &[u32], key: &Key) -> Option<usize
         }
         bucket = (bucket + 1) % index.len();
     }
+    universe.binary_search(key).ok()
 }
 
 /// A borrowed exact set. Only mask bits and sparse keys prove admission;
@@ -629,8 +638,9 @@ impl<'a> AdmittedKeyView<'a> {
         // Path ID zero is the prefix's lowest key: where the universe holds
         // it, its bucket names the lower bound.
         let list = self.universe.list(&lower);
-        let begin = (!list.index.is_empty())
-            .then(|| universe_position(list.keys, list.index, &lower))
+        let buckets = list.buckets(&lower);
+        let begin = (!buckets.is_empty())
+            .then(|| universe_position(list.keys, buckets, &lower))
             .flatten()
             .unwrap_or_else(|| {
                 list.keys.partition_point(|key| {
@@ -7274,6 +7284,35 @@ mod tests {
 
     fn vpn_exact(n: u32) -> ExactExportKey {
         ExactExportKey::Vpn(vpn_route(n).key())
+    }
+
+    #[test]
+    fn vpn_group_lookup_uses_the_pool_buckets_after_unicast_slots() {
+        for count in [512, 4096] {
+            let mut table = slot_table(7);
+            for n in 0..count {
+                table.insert_vpn(vpn_route(n));
+            }
+            let mut ledger = AdmittedRecovery::new();
+            let captured = capture_vpn(&mut ledger, peer(1), None, &table, true);
+            assert!(captured.handle.is_some());
+            let proof = ledger.get(&peer(1)).unwrap();
+            let before = KEY_COMPARISONS.get();
+            for n in 0..count {
+                assert!(proof.contains(&vpn_exact(n)));
+            }
+            let probes = KEY_COMPARISONS.get() - before;
+            eprintln!("{probes} VPN probes for {count} keys");
+            assert!(
+                probes <= 4 * count as usize,
+                "{probes} probes for {count} keys"
+            );
+            assert!(!proof.contains(&vpn_exact(count)));
+            let mut other_path = vpn_route(1).key();
+            other_path.path_id = 1;
+            assert!(!proof.contains(&ExactExportKey::Vpn(other_path)));
+            ledger.check_accounting();
+        }
     }
 
     #[test]

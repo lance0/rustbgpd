@@ -5016,6 +5016,47 @@ fn vpn_dirty_resync_replays_table_and_tombstones() {
     let announced: HashSet<VpnRouteKey> = announce.iter().map(|r| r.nlri.key()).collect();
     assert_eq!(announced, HashSet::from([vpn_key(1)]));
 }
+#[test]
+fn vpn_resync_only_walks_admitted_losses_with_a_proof() {
+    let visits = |count: u8| {
+        let mut group = empty_group();
+        group.apply_vpn_delta(&vpn_announce_delta(1, OTHER1, None));
+        let mut other_path = vpn_route(3, OTHER1).key();
+        other_path.path_id = 1;
+        let admitted: super::admitted_recovery::AdmittedKeys = [
+            ExactExportKey::Vpn(vpn_route(1, OTHER1).key()),
+            ExactExportKey::Vpn(vpn_route(2, OTHER1).key()),
+            ExactExportKey::Vpn(other_path),
+        ]
+        .into_iter()
+        .collect();
+        let baseline = (1..=count)
+            .map(|n| (vpn_key(n), vpn_route(n, OTHER1)))
+            .collect();
+        group.vpn_tombstones.extend((1..=count).map(vpn_key));
+        let extras = (1..=count).map(vpn_key).collect();
+        let mut announce = Vec::new();
+        let mut withdraw = Vec::new();
+        let mut work = 0;
+        RibManager::assemble_group_vpn_resync(
+            &group,
+            MEMBER,
+            None,
+            true,
+            false,
+            Some(&baseline),
+            Some(&extras),
+            Some(admitted.view()),
+            &mut announce,
+            &mut withdraw,
+            &mut |force| work += usize::from(!force),
+        );
+        assert!(announce.is_empty());
+        assert_eq!(withdraw, [vpn_route(2, OTHER1).key()]);
+        work
+    };
+    assert_eq!(visits(8), visits(32));
+}
 
 #[test]
 fn vpn_regroup_compares_the_receivers_reflected_identifier() {

@@ -1,7 +1,7 @@
-reviewed: 4428b3eb7de3c62a
+reviewed: 757858c8ff1d7aca
 crates/rib/src/manager/distribution/mod.rs RibManager::replace_peer_export_policy 893ea8cb832ca37d
 crates/rib/src/manager/distribution/mod.rs RibManager::apply_export_policy_replacements_synchronously_inner 208607bf7028d2c5
-crates/rib/src/manager/distribution/mod.rs RibManager::distribute_changes_with_readiness 7c7c36bffe85c17c
+crates/rib/src/manager/distribution/mod.rs RibManager::distribute_changes_with_readiness d290fe09eafdd775
 crates/rib/src/loc_rib.rs LocRib::start_first_table_scan e6bfdcc8495402b4
 crates/rib/src/loc_rib.rs LocRib::restart_first_table e4ba38178f21cc8f
 crates/rib/src/loc_rib.rs LocRib::take_first_table_page a156d2abadef3bc2
@@ -45,7 +45,7 @@ crates/rib/src/manager/eor_hold.rs RibManager::settle_free_eor 05dcc6ff19747c04
 crates/rib/src/manager/eor_hold.rs RibManager::eor_retry_precedes_data 4fefe585efd4f9cb
 crates/rib/src/manager/initial_member_replay.rs RibManager::owes_first_table 653c928973371598
 crates/rib/src/manager/update_groups.rs RibManager::resync_pending d228decd9fed463e
-crates/rib/src/manager/update_groups/membership.rs RibManager::recompute_update_group_inner 1f26825f1001002f
-crates/rib/src/manager/route_refresh.rs RibManager::send_route_refresh_response_with_readiness 6c1b0c25b4bc21b7
+crates/rib/src/manager/update_groups/membership.rs RibManager::recompute_update_group_inner e743b211e390859d
+crates/rib/src/manager/route_refresh.rs RibManager::send_route_refresh_response_with_readiness 15d4070fe8e6b01a
 crates/rib/src/manager/mod.rs RibManager::outbound_convergence 0ad703a51d8f9f1d
 crates/rib/src/manager/queries.rs RibManager::outbound_resync_state 355f8c9806f43fce
