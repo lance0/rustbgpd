@@ -47,6 +47,8 @@ mod confirm_journal;
 mod fib_runtime;
 #[cfg(all(feature = "bench-internals", not(test)))]
 mod gr_restart_marker;
+#[cfg(all(target_os = "linux", feature = "bench-internals", not(test)))]
+mod kernel_next_hop;
 #[cfg(all(feature = "bench-internals", not(test)))]
 mod kernel_route_notify;
 #[cfg(all(feature = "bench-internals", not(test)))]

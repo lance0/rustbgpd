@@ -477,10 +477,19 @@ fn next_hop_pages_keep_siblings_together_under_ingest() {
         m.loc_rib.get_vpn(&vpn_last).unwrap().peer,
         peer_v4(ORR_SRC_Y)
     );
+    // The first full VPN slot page may need several deliveries. The
+    // unicast tail and final partial VPN page each take at most two turns.
+    let width = m
+        .vpn_departure_page_rows()
+        .min(crate::manager::vrp_validation::EMPTY_PROBES_PER_PAGE / m.ribs.len());
+    let max_pages = u32::try_from(PAGE.div_ceil(width) + 4).unwrap();
     let mut pages = 0;
     while m.advance_validation_walk() {
         pages += 1;
-        assert!(pages <= 6, "new arrivals cannot extend the fixed frontier");
+        assert!(
+            pages <= max_pages,
+            "new arrivals cannot extend the fixed frontier"
+        );
         let bits: Vec<_> = m.ribs[&source]
             .iter_vpn_for_nlri(&vpn_first)
             .map(|r| r.status.next_hop_down())
@@ -595,4 +604,112 @@ fn next_hop_reachable_llgr_exit_beats_a_live_session_with_a_down_exit() {
     manager.set_down_next_hops([ORR_SRC_X.into(), ORR_SRC_Y.into()]);
     assert_eq!(manager.loc_rib.get(&prefix).unwrap().peer, live);
     assert_eq!(manager.loc_rib.get_vpn(&key).unwrap().peer, live);
+}
+
+#[tokio::test(start_paused = true)]
+async fn next_hop_census_latest_only_spacing_and_expiry_even_when_the_source_stops() {
+    use crate::manager::{NEXT_HOP_EXPIRY, NextHopVerdicts};
+    use tokio::time::{Instant, advance};
+    let (m, _tx, _) = setup_orr_pacing_manager(&[], &[], 64);
+    let (inventory, mut requested) = tokio::sync::watch::channel(Arc::default());
+    let (answers, observed) = tokio::sync::watch::channel(NextHopVerdicts::default());
+    let mut m = m.with_next_hop_tracking(
+        vec![
+            Prefix::V4(Ipv4Prefix::new(ORR_SRC_X, 24)),
+            Prefix::V4(Ipv4Prefix::new(ORR_SRC_X, 32)),
+            Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+                "2001:db8::".parse().unwrap(),
+                64,
+            )),
+        ],
+        inventory,
+        observed,
+    );
+    let preferred = make_route_with_lp(orr_prefix(), ORR_SRC_X, 200);
+    let alternate = make_route_with_lp(orr_prefix(), ORR_SRC_Y, 100);
+    let prefix = preferred.prefix;
+    let [a, b] = [preferred.next_hop, alternate.next_hop];
+    for route in [preferred, alternate] {
+        m.handle_update(lifecycle::test_routes_received(route.peer, vec![route]));
+        drain_route_chunks(&mut m);
+    }
+    let mut vpn_route = make_vpn_rib_route(ORR_SRC_X, 77, 100, 200);
+    vpn_route.next_hop = "2001:db8::1".parse().unwrap();
+    let vpn = vpn_route.next_hop;
+    receive_vpn(&mut m, ORR_SRC_X, vec![vpn_route]);
+    while m.advance_validation_walk() {}
+    let inventory = requested.borrow_and_update().clone();
+    assert_eq!(inventory[&a], 32);
+    assert_eq!(inventory[&vpn], 64);
+    let winner = |m: &RibManager| m.loc_rib.get(&prefix).unwrap().next_hop;
+    assert_eq!(winner(&m), a);
+    let lose = |addr| NextHopVerdicts {
+        completed: Some(Instant::now()),
+        down: Arc::new([addr].into()),
+    };
+    answers.send_replace(lose(a));
+    advance(Duration::from_millis(250)).await;
+    assert!(m.advance_validation_walk());
+    assert!(m.validation_walk.is_some());
+    for i in 0..10_000 {
+        answers.send_replace(lose(if i % 2 == 0 { a } else { b }));
+    }
+    advance(Duration::from_secs(2)).await;
+    while m.advance_validation_walk() {}
+    assert_eq!(winner(&m), b, "first pass finishes before the next starts");
+    advance(Duration::from_millis(750)).await;
+    while m.advance_validation_walk() {}
+    assert_eq!(winner(&m), b);
+    advance(Duration::from_millis(250)).await;
+    while m.advance_validation_walk() {}
+    assert_eq!(winner(&m), a);
+    assert!(m.down_next_hops.as_ref().unwrap().contains(&b));
+    answers.send_replace(lose(a));
+    drop(answers);
+    advance(Duration::from_secs(1)).await;
+    while m.advance_validation_walk() {}
+    assert_eq!(winner(&m), b);
+    advance(NEXT_HOP_EXPIRY.checked_sub(Duration::from_secs(1)).unwrap()).await;
+    while m.advance_validation_walk() {}
+    assert_eq!(
+        winner(&m),
+        a,
+        "no heartbeat: stale verdict expires in the RIB"
+    );
+}
+
+/// VPN-IPv6 over an IPv4 core names its exit `::ffff:A`. Its reachability is
+/// the IPv4 route to A, watched by an IPv4 range.
+#[tokio::test(start_paused = true)]
+async fn next_hop_ipv4_mapped_exits_follow_the_ipv4_range() {
+    use crate::manager::NextHopVerdicts;
+    use tokio::time::{Instant, advance};
+    let (m, _tx, _) = setup_orr_pacing_manager(&[], &[], 64);
+    let (inventory, requested) = tokio::sync::watch::channel(Arc::default());
+    let (answers, observed) = tokio::sync::watch::channel(NextHopVerdicts::default());
+    let mut m = m.with_next_hop_tracking(
+        vec![Prefix::V4(Ipv4Prefix::new(ORR_SRC_X, 24))],
+        inventory,
+        observed,
+    );
+    let mut keys = Vec::new();
+    for (source, pref) in [(ORR_SRC_X, 200), (ORR_SRC_Y, 100)] {
+        let mut row = make_vpn_rib_route(source, 77, 100, pref);
+        row.nlri.prefix = VpnPrefix::v6("2001:db8:77::".parse().unwrap(), 48).unwrap();
+        row.next_hop = IpAddr::V6(source.to_ipv6_mapped());
+        keys.push(row.nlri.key());
+        receive_vpn(&mut m, source, vec![row]);
+    }
+    while m.advance_validation_walk() {}
+    assert_eq!(requested.borrow().get(&IpAddr::V4(ORR_SRC_X)), Some(&24));
+    answers.send_replace(NextHopVerdicts {
+        completed: Some(Instant::now()),
+        down: Arc::new([IpAddr::V4(ORR_SRC_X)].into()),
+    });
+    advance(Duration::from_millis(250)).await;
+    while m.advance_validation_walk() {}
+    assert_eq!(
+        m.loc_rib.get_vpn(&keys[0]).unwrap().peer,
+        peer_v4(ORR_SRC_Y)
+    );
 }

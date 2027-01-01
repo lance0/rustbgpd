@@ -37,6 +37,8 @@ pub use srv6::{
 pub(crate) use srv6::{pin_srv6_runtime_fields, srv6_sections_changed};
 #[cfg(test)]
 pub(crate) use validation::credential_read_probe;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use validation::validate_next_hop_tracking_on;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -8239,6 +8241,13 @@ pub(crate) fn pin_unreconciled_daemon_runtime_fields(new_config: &mut Config, cu
         .global
         .unnumbered
         .clone_from(&current.global.unnumbered);
+    // `[global.next_hop_tracking]` is read once at startup. Pinning before
+    // validation keeps the running watch lists, and rejects a mixed SIGHUP
+    // that pairs them with an incompatible role.
+    new_config
+        .global
+        .next_hop_tracking
+        .clone_from(&current.global.next_hop_tracking);
     // The listeners and their roles are checked against each other, so they
     // stay together.
     let live = &current.global.telemetry;

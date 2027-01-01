@@ -388,6 +388,7 @@ fn make_dynamic_manager_config() -> Config {
             cluster_id: None,
             runtime_state_dir: "/tmp/rustbgpd-tests".to_string(),
             unnumbered: None,
+            next_hop_tracking: crate::config::NextHopTrackingConfig::default(),
             telemetry: crate::config::TelemetryConfig {
                 prometheus_addr: Some("127.0.0.1:9179".to_string()),
                 dataplane_readiness: false,

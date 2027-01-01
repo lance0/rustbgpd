@@ -44,9 +44,13 @@ mod forwarding_state;
 mod gnmi_set_bridge;
 mod host_ipv6;
 mod host_ipv6_runtime;
+#[cfg(target_os = "linux")]
+pub mod kernel_next_hop;
 mod kernel_route_notify;
 mod link_failover;
 mod metrics_server;
+#[cfg(target_os = "linux")]
+pub mod next_hop_tracking;
 #[cfg(target_os = "linux")]
 use rustbgpd_evpn_linux::linux::netlink_request;
 mod gr_restart_marker;
@@ -5848,6 +5852,10 @@ async fn run<T>(
                 .try_send(PeerManagerCommand::ResetEvpnRecoverySession { request, reply })
                 .is_ok()
         }));
+    #[cfg(target_os = "linux")]
+    if config.global.next_hop_tracking.enabled() {
+        rib_manager = next_hop_tracking::attach(rib_manager, config.next_hop_ranges(), &metrics);
+    }
     // GetPolicyStats reads the RIB's published export roster (ADR-0136)
     // instead of queueing on the RIB.
     let export_roster = rib_manager.export_roster();
@@ -7335,6 +7343,7 @@ async fn run<T>(
         // Replaced before binding listeners, after fallible preparation enters
         // the same startup result channel as listener failures.
         fib_route_snapshot: rustbgpd_api::rib_service::FibRouteSnapshotReader::default(),
+        next_hop_tracking_enabled: config.global.next_hop_tracking.enabled(),
         fib_table_control: Some(fib_table_control::make_owned_fib_table_control_fn(
             fib_table_control::FibTableControlDeps {
                 local_forwarding_state: Some(local_forwarding_state.clone()),
@@ -16238,6 +16247,7 @@ peer_group = "plain"
                 cluster_id: None,
                 runtime_state_dir: "/tmp".to_string(),
                 unnumbered: None,
+                next_hop_tracking: crate::config::NextHopTrackingConfig::default(),
                 telemetry: crate::config::TelemetryConfig {
                     prometheus_addr: Some("127.0.0.1:9179".to_string()),
                     dataplane_readiness: false,

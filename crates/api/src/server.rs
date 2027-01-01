@@ -1367,6 +1367,10 @@ pub struct ServeConfig {
     /// (they return `FAILED_PRECONDITION`). Wired in `main.rs` where the
     /// FIB actor sender, validator, and config persistence are visible.
     pub fib_table_control: Option<crate::rib_service::FibTableControlFn>,
+    /// Whether `[global.next_hop_tracking]` is enabled at startup. When true,
+    /// received and best route rows report the stored next-hop reachability
+    /// bit; advertised rows omit it.
+    pub next_hop_tracking_enabled: bool,
     /// Daemon hook for gNMI Set. `None` keeps gNMI Set closed with
     /// `UNIMPLEMENTED`.
     pub gnmi_set: Option<GnmiSetFn>,
@@ -1967,6 +1971,7 @@ async fn run_listener(
     let blackhole_discard_snapshot = config.blackhole_discard_snapshot;
     let fib_route_snapshot = config.fib_route_snapshot;
     let fib_table_control = config.fib_table_control;
+    let next_hop_tracking_enabled = config.next_hop_tracking_enabled;
     let gnmi_set = config.gnmi_set;
     let config_transaction_apply = config.config_transaction_apply;
     let config_transaction_confirm = config.config_transaction_confirm;
@@ -2044,6 +2049,7 @@ async fn run_listener(
                 blackhole_discard_snapshot,
                 fib_route_snapshot,
                 fib_table_control,
+                next_hop_tracking_enabled,
                 gnmi_set,
                 config_transaction_apply,
                 config_transaction_confirm,
@@ -2120,6 +2126,7 @@ async fn run_listener(
                 blackhole_discard_snapshot,
                 fib_route_snapshot,
                 fib_table_control,
+                next_hop_tracking_enabled,
                 gnmi_set,
                 config_transaction_apply,
                 config_transaction_confirm,
@@ -2203,6 +2210,7 @@ async fn run_tcp_listener(
     blackhole_discard_snapshot: crate::rib_service::BlackholeDiscardSnapshotFn,
     fib_route_snapshot: crate::rib_service::FibRouteSnapshotReader,
     fib_table_control: Option<crate::rib_service::FibTableControlFn>,
+    next_hop_tracking_enabled: bool,
     gnmi_set: Option<GnmiSetFn>,
     config_transaction_apply: Option<ConfigTransactionApplyFn>,
     config_transaction_confirm: Option<ConfigTransactionConfirmFn>,
@@ -2327,6 +2335,7 @@ async fn run_tcp_listener(
             fib_route_snapshot.clone(),
         )
         .with_fib_table_control(max_tier, fib_table_control.clone())
+        .with_next_hop_tracking_enabled(next_hop_tracking_enabled)
         .with_known_peer_queries(known_peers.clone())
         .with_injection_leases(Arc::clone(&injection_leases)),
         interceptor.clone(),
@@ -2557,6 +2566,7 @@ async fn run_uds_listener(
     blackhole_discard_snapshot: crate::rib_service::BlackholeDiscardSnapshotFn,
     fib_route_snapshot: crate::rib_service::FibRouteSnapshotReader,
     fib_table_control: Option<crate::rib_service::FibTableControlFn>,
+    next_hop_tracking_enabled: bool,
     gnmi_set: Option<GnmiSetFn>,
     config_transaction_apply: Option<ConfigTransactionApplyFn>,
     config_transaction_confirm: Option<ConfigTransactionConfirmFn>,
@@ -2628,6 +2638,7 @@ async fn run_uds_listener(
             fib_route_snapshot.clone(),
         )
         .with_fib_table_control(max_tier, fib_table_control.clone())
+        .with_next_hop_tracking_enabled(next_hop_tracking_enabled)
         .with_known_peer_queries(known_peers.clone())
         .with_injection_leases(Arc::clone(&injection_leases)),
         interceptor.clone(),

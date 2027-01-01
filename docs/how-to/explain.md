@@ -50,8 +50,12 @@ for the distinction from malformed Prefix-SID handling and the
 ## Best-path explain
 
 Run `rbgp rib --prefix PREFIX --explain` to compare the winner with each
-alternative. After the staleness checks and, when `rank_by_validation` is set,
-the RPKI and ASPA checks, higher local preference wins before shorter AS path.
+alternative. SRv6-ineligible paths are excluded first. With
+`[global.next_hop_tracking]`, a path whose watched next hop is known
+unreachable ranks behind every path whose next hop is reachable or unknown,
+before the staleness tier. Then the LLGR stale tier, the RPKI and ASPA checks
+when `rank_by_validation` is set, and higher local preference before shorter
+AS path decide.
 
 Best-path and export explanations infer IPv4 or IPv6 from the exact prefix.
 An optional `--family` must be a matching IPv4/IPv6 unicast alias; conflicting
@@ -76,11 +80,25 @@ speaker holds LLGR-stale, or one that arrived carrying the `LLGR_STALE`
 community, is least preferred (RFC 9494 §4.3/§4.4). When that decides the
 comparison, `stale_preference` means this speaker holds the loser LLGR-stale.
 `llgr_stale_community` means the received community alone put it last, even
-if the route is also GR-stale. With `[rpki] rank_by_validation`,
+if the route is also GR-stale. With `[global.next_hop_tracking]`, a known-down
+next hop loses before that tier (RFC 9494 §5 leaves resolvability in force),
+and `next_hop_unreachable` names the loser; the detail reads
+`next_hop <address> unreachable`. A reachable LLGR-retained path therefore
+beats a fresh path whose next hop is down. If every path for the prefix is
+down, the ordinary ladder still picks one and it can be advertised; unknown
+next hops rank with reachable. This is an opt-in ranking, not an RFC 4271
+§9.1.2 exclusion. With `[rpki] rank_by_validation`,
 `rpki_preference` and `aspa_preference` name the validation steps, where only
 Invalid ranks below the other states. Without `LLGR_STALE`, ordinary GR-stale
-routes keep their normal rank and report no stale reason. This example
-has no RTR cache:
+routes keep their normal rank and report no stale reason.
+
+`rbgp rib`, `rbgp rib received` and the VPN best and received listings mark a
+down next hop as `(unreachable)` in human output when the daemon reports it.
+JSON route rows, best-path explain rows and `ExplainBestPath` candidates
+include `next_hop_unreachable` as an optional boolean only when tracking is
+enabled: `false` is neutral (reachable, unknown or untracked) and `true` is
+known down. Advertised and pre-policy rows omit it because they are not
+locally ranked. This example has no RTR cache:
 
 ```console
 $ rbgp rib --prefix 203.0.113.0/24 --explain

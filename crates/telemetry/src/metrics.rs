@@ -1572,6 +1572,23 @@ impl OutboundWriterBytesGauges {
 #[derive(Debug, Clone)]
 pub struct BgpMetrics(Arc<BgpMetricsInner>);
 
+/// What `[global.next_hop_tracking]` reports about its kernel reads.
+#[derive(Clone, Debug)]
+pub struct NextHopTrackingGauges {
+    pub degraded: IntGauge,
+    pub watched: IntGauge,
+    pub unreachable: IntGauge,
+}
+
+impl NextHopTrackingGauges {
+    /// Publish how many next hops are watched and how many of them are down.
+    pub fn publish(&self, watched: usize, unreachable: usize) {
+        self.watched.set(i64::try_from(watched).unwrap_or(i64::MAX));
+        self.unreachable
+            .set(i64::try_from(unreachable).unwrap_or(i64::MAX));
+    }
+}
+
 impl BgpMetrics {
     /// Serial of the most recently activated RIB export-policy batch. A peer manager
     /// observes it before admission and after that command's acknowledgement.
@@ -5260,6 +5277,46 @@ impl BgpMetrics {
             mrt_dump_bytes_written,
             mrt_dump_failures,
         }))
+    }
+
+    /// Register the next-hop tracking gauges only on reflectors using it.
+    ///
+    /// # Panics
+    /// If startup installs two readers on the same registry.
+    #[must_use]
+    pub fn register_next_hop_tracking(&self) -> NextHopTrackingGauges {
+        let next_hop_tracking_degraded = IntGauge::new(
+            "bgp_next_hop_tracking_degraded",
+            "Whether the reflector's latest kernel next-hop read failed or the reader stopped",
+        )
+        .expect("static metric");
+        let next_hop_tracking_watched = IntGauge::new(
+            "bgp_next_hop_tracking_watched",
+            "Next hops of received routes inside the configured tracking ranges",
+        )
+        .expect("static metric");
+        let next_hop_tracking_unreachable = IntGauge::new(
+            "bgp_next_hop_tracking_unreachable",
+            "Watched next hops known to be unreachable",
+        )
+        .expect("static metric");
+        self.0
+            .registry
+            .register(Box::new(next_hop_tracking_degraded.clone()))
+            .expect("one reader per daemon");
+        self.0
+            .registry
+            .register(Box::new(next_hop_tracking_watched.clone()))
+            .expect("one reader per daemon");
+        self.0
+            .registry
+            .register(Box::new(next_hop_tracking_unreachable.clone()))
+            .expect("one reader per daemon");
+        NextHopTrackingGauges {
+            degraded: next_hop_tracking_degraded,
+            watched: next_hop_tracking_watched,
+            unreachable: next_hop_tracking_unreachable,
+        }
     }
 
     /// The underlying Prometheus registry, for gathering metrics.

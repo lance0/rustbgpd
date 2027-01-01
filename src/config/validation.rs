@@ -2739,6 +2739,7 @@ impl Config {
         let _ = self.resolve_evpn_ip_vrfs()?;
         validate_managed_netdevs(self)?;
         validate_fib_tables(self)?;
+        validate_next_hop_tracking(self)?;
         let resolved_srv6 = self.resolve_srv6()?;
         self.validate_srv6_supported(&resolved_srv6)?;
         validate_bfd(self)?;
@@ -4334,6 +4335,93 @@ fn validate_managed_link_name(name: &str) -> Result<(), ConfigError> {
             reason: format!(
                 "managed netdev name {name:?} must contain only ASCII letters, digits, '_', '-', or '.'"
             ),
+        });
+    }
+    Ok(())
+}
+
+/// The list selects the next-hop family, not the destination family.
+pub(super) fn next_hop_tracking_ranges(
+    tracking: &super::NextHopTrackingConfig,
+) -> Result<Vec<rustbgpd_wire::Prefix>, String> {
+    use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, Prefix};
+    let mut ranges = Vec::with_capacity(tracking.ipv4.len() + tracking.ipv6.len());
+    for (family, values) in [("ipv4", &tracking.ipv4), ("ipv6", &tracking.ipv6)] {
+        for (i, text) in values.iter().enumerate() {
+            let (ip, len) = effective_prefix_str(text)
+                .ok_or_else(|| format!("{family}[{i}]: invalid CIDR {text:?}"))?;
+            if len == 0 {
+                return Err(format!("{family}[{i}]: {text:?} must not be /0"));
+            }
+            ranges.push(match (family, ip) {
+                ("ipv4", IpAddr::V4(a)) => Prefix::V4(Ipv4Prefix::new(a, len)),
+                ("ipv6", IpAddr::V6(a)) if len >= 96 && a.to_ipv4_mapped().is_some() => {
+                    return Err(format!(
+                        "{family}[{i}]: {text:?} is IPv4-mapped; write the IPv4 range under ipv4"
+                    ));
+                }
+                ("ipv6", IpAddr::V6(a)) => Prefix::V6(Ipv6Prefix::new(a, len)),
+                _ => {
+                    return Err(format!(
+                        "{family}[{i}]: {text:?} has the wrong address family"
+                    ));
+                }
+            });
+        }
+    }
+    Ok(ranges)
+}
+
+/// Validate `[global.next_hop_tracking]` and its role restrictions.
+fn validate_next_hop_tracking(config: &Config) -> Result<(), ConfigError> {
+    validate_next_hop_tracking_on(config, cfg!(target_os = "linux"))
+}
+
+/// Platform-parameterized validator so tests can prove the non-Linux refusal.
+pub(crate) fn validate_next_hop_tracking_on(
+    config: &Config,
+    linux: bool,
+) -> Result<(), ConfigError> {
+    let tracking = &config.global.next_hop_tracking;
+    if !tracking.enabled() {
+        return Ok(());
+    }
+    if !linux {
+        return Err(ConfigError::InvalidNextHopTracking {
+            reason: "supported on Linux only; remove the range lists or run rustbgpd on Linux"
+                .to_string(),
+        });
+    }
+    next_hop_tracking_ranges(tracking)
+        .map_err(|reason| ConfigError::InvalidNextHopTracking { reason })?;
+    // Dynamic neighbors take this role from their group.
+    if config
+        .peer_groups
+        .values()
+        .any(|group| group.route_server_client == Some(true))
+        || config
+            .neighbors
+            .all()
+            .any(|neighbor| neighbor.route_server_client == Some(true))
+    {
+        return Err(ConfigError::InvalidNextHopTracking {
+            reason: "route-server clients (route_server_client = true) are not supported; \
+                     next-hop tracking requires a pure route reflector"
+                .to_string(),
+        });
+    }
+    if !config.fib_tables.is_empty() {
+        return Err(ConfigError::InvalidNextHopTracking {
+            reason: "[[fib_tables]] is not supported; next-hop tracking requires a pure route \
+                     reflector without local FIB programming"
+                .to_string(),
+        });
+    }
+    if config.global.install_blackhole_discard {
+        return Err(ConfigError::InvalidNextHopTracking {
+            reason: "install_blackhole_discard = true is not supported; next-hop tracking \
+                     requires a pure route reflector without local FIB programming"
+                .to_string(),
         });
     }
     Ok(())

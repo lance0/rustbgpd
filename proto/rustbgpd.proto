@@ -3540,6 +3540,9 @@ message BestPathCandidate {
   // lower_path_id breaks a tie between paths from one Add-Path peer.
   // An exact endpoint and path-id tie between two live handles of one
   // neighbor reports lower_peer_address, with the handle in the detail.
+  // With [global.next_hop_tracking], next_hop_unreachable means the loser's
+  // next hop is known down; such a path ranks after every path whose next
+  // hop is reachable or unknown. Compare reachability before LLGR (RFC 9494 §5).
   // When the stale tier decides the comparison (RFC 9494 §4.3/§4.4),
   // stale_preference means this speaker holds the loser LLGR-stale.
   // llgr_stale_community means only the received LLGR_STALE community
@@ -3608,12 +3611,13 @@ message ExplainBestPathResponse {
   // The decision step that selected the winner: the step at which the
   // runner-up — the last surviving competitor by best-path order — was
   // eliminated. Same open snake_case vocabulary as vs_best_reason
-  // (stale_preference, llgr_stale_community, rpki_preference,
-  // aspa_preference, higher_local_pref, shorter_as_path, lower_origin,
-  // lower_med, ebgp_over_ibgp, lower_originator_id, lower_bgp_identifier,
-  // shorter_cluster_list, lower_peer_address, lower_path_id, plus
-  // orr_interior_cost for a peer-scoped explanation using a resolved
-  // RFC 9107 vantage).
+  // (next_hop_unreachable, stale_preference, llgr_stale_community,
+  // rpki_preference, aspa_preference, higher_local_pref, shorter_as_path,
+  // lower_origin, lower_med, ebgp_over_ibgp, lower_originator_id,
+  // lower_bgp_identifier, shorter_cluster_list, lower_peer_address,
+  // lower_path_id, plus orr_interior_cost for a peer-scoped explanation
+  // using a resolved RFC 9107 vantage). next_hop_unreachable means the
+  // runner-up's next hop is known down under [global.next_hop_tracking].
   // "only_path" when the prefix has exactly one eligible path. Retained
   // srv6_sid_invalid candidates do not count as competing paths. If all
   // retained paths are ineligible, best_route is absent, candidates still
@@ -3943,6 +3947,14 @@ message Route {
   // Recorded by the session that received the route, so retained routes
   // report the interface they were learned on.
   string peer_interface = 26;
+  // Known next-hop reachability, present only when
+  // [global.next_hop_tracking] is enabled at startup and this row is in a
+  // locally ranked view (received or best, including best-path explain).
+  // False is neutral: reachable, unknown, untracked, local or link-local.
+  // True means the kernel lookup reported the watched next hop down. Absent
+  // when tracking is disabled and on advertised rows and pre-policy views,
+  // whose state is not locally ranked. Older daemons omit it.
+  optional bool next_hop_unreachable = 27;
 }
 
 enum RouteEventType {
@@ -5932,6 +5944,10 @@ message VpnRouteEntry {
   // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
   // empty for a numbered neighbor.
   string peer_interface = 15;
+  // Known next-hop reachability, following Route.next_hop_unreachable:
+  // present only on received and best rows when [global.next_hop_tracking] is
+  // enabled, and omitted from advertised rows and when tracking is disabled.
+  optional bool next_hop_unreachable = 16;
 }
 
 // IPv4/IPv6 labeled-unicast route entry in the RIB (RFC 8277, SAFI 4).

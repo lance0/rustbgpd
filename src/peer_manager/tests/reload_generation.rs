@@ -8787,10 +8787,14 @@ async fn generation_removes_wedged_neighbors_in_one_window() {
     let mut candidate = prior.clone();
     candidate.neighbors.retain(|_| false);
 
-    let (outcome, harness) = one_readiness_serving_window(&readiness_tx, WINDOW, async move {
-        let outcome = harness.apply(&candidate).await;
-        (outcome, harness)
-    })
+    let (outcome, harness) = Box::pin(one_readiness_serving_window(
+        &readiness_tx,
+        WINDOW,
+        async move {
+            let outcome = harness.apply(&candidate).await;
+            (outcome, harness)
+        },
+    ))
     .await;
     let ReloadGenerationOutcome::Applied(receipt) = outcome else {
         panic!("{outcome:?}")

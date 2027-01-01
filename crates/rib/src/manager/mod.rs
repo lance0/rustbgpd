@@ -68,21 +68,32 @@ pub(crate) use slice_timing::record_work;
 mod source_departure;
 mod update_groups;
 mod vrp_validation;
+pub use vrp_validation::{NEXT_HOP_EXPIRY, NextHopVerdicts};
+
+/// The address whose route decides, if any. A VPN-IPv6 route over an IPv4
+/// core carries its IPv4 next hop as an IPv4-mapped address (RFC 4659
+/// §3.2.1.2), which no IPv6 table resolves.
+fn trackable_next_hop(
+    origin: crate::route::RouteOrigin,
+    hop: std::net::IpAddr,
+) -> Option<std::net::IpAddr> {
+    use std::net::IpAddr;
+    let hop = hop.to_canonical();
+    let link_local = match hop {
+        IpAddr::V4(ip) => ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    };
+    (origin != crate::route::RouteOrigin::Local && !link_local).then_some(hop)
+}
 
 pub(crate) fn next_hop_down(
     down: &HashSet<std::net::IpAddr>,
     origin: crate::route::RouteOrigin,
     hop: std::net::IpAddr,
 ) -> bool {
-    use std::net::IpAddr;
-    if origin == crate::route::RouteOrigin::Local
-        || match hop {
-            IpAddr::V4(ip) => ip.is_link_local(),
-            IpAddr::V6(ip) => ip.is_unicast_link_local(),
-        }
-    {
+    let Some(hop) = trackable_next_hop(origin, hop) else {
         return false;
-    }
+    };
     #[cfg(test)]
     record_work("next_hop_lookups", 1);
     down.contains(&hop)
@@ -1518,6 +1529,7 @@ pub struct RibManager {
     /// Current RPKI VRP table for origin validation. `None` = no RPKI data.
     vrp_table: Option<Arc<VrpTable>>,
     validation_walk: Option<Box<vrp_validation::ValidationWalk>>,
+    next_hop_tracking: Option<Box<vrp_validation::Tracking>>,
     down_next_hops: Option<Arc<HashSet<std::net::IpAddr>>>,
     /// The admitted table change behind an older startup release.
     waiting_validation: Option<Box<RibUpdate>>,
@@ -4222,6 +4234,7 @@ impl RibManager {
             vrp_table: None,
             validation_walk: None,
             down_next_hops: None,
+            next_hop_tracking: None,
             waiting_validation: None,
             aspa_table: None,
             route_events_tx,
@@ -10941,7 +10954,9 @@ impl RibManager {
                 && !self.accepted_reload_build()
                 && self.release_general_reads.len() < self.query_rx.max_capacity()
                 && self.can_receive_first_group_general();
-            let needs_timers = has_attr_gc_timer
+            let tracking_at = self.next_hop_tracking.as_ref().map(|t| t.poll_at);
+            let needs_timers = tracking_at.is_some()
+                || has_attr_gc_timer
                 || has_registration_wait_timer
                 || resync_armed
                 || marker_release_armed
@@ -11590,6 +11605,7 @@ impl RibManager {
                         served_attr_gc = true;
                         tokio::task::yield_now().await;
                     }
+                    () = async { tokio::time::sleep_until(tracking_at.expect("guarded")).await }, if tracking_at.is_some() => {}
                     () = resync_sleep.as_mut(), if resync_armed => {}
                     // Each timer only wakes the loop: expiry is applied by
                     // the due checks above, under its admission cutoff.

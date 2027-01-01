@@ -390,3 +390,183 @@ async fn last_importer_releases_idle_vpn_feed_without_another_publication() {
     drop(tx);
     assert!(task.await.unwrap().vpn_best_changes_tx.is_none());
 }
+
+/// Two RDs for one customer prefix, one path each. When the preferred RD's
+/// next hop goes down, only its rank changes; the feed still names that key
+/// so the VRF importer re-reads both, and BMP, events, age and the stored
+/// route payload stay untouched.
+#[test]
+fn vpn_best_feed_names_a_route_whose_rank_changed() {
+    let (bmp_tx, mut bmp_rx) = mpsc::channel(16);
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager =
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()).with_bmp_tx(bmp_tx);
+    let (a, b) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+    let _a = register_vpn_peer(&mut manager, a, &[]);
+    let _b = register_vpn_peer(&mut manager, b, &[]);
+    let first = vpn_route(a, 1, 100, 200);
+    let mut second = vpn_route(b, 1, 200, 100);
+    second.nlri.route_distinguisher = RouteDistinguisher([0, 0, 0xfd, 0xe8, 0, 0, 0, 2]);
+    let keys = vec![first.nlri.key(), second.nlri.key()];
+    announce_vpn(&mut manager, a, vec![first], vec![]);
+    announce_vpn(&mut manager, b, vec![second], vec![]);
+    while bmp_rx.try_recv().is_ok() {}
+    let winner = |manager: &mut RibManager| {
+        let rows = query_vpn_best(manager, keys.clone());
+        rows.iter()
+            .min_by(|x, y| crate::loc_rib::vpn_tiebreak(x, y))
+            .unwrap()
+            .next_hop
+    };
+    assert_eq!(winner(&mut manager), IpAddr::V4(a));
+    let before = manager.loc_rib.get_vpn(&keys[0]).unwrap().clone();
+    let installed = manager.loc_rib.vpn_install_time(&keys[0]);
+    let events = manager.route_event_history.len();
+    let mut changes = subscribe_vpn(&mut manager);
+
+    manager.set_down_next_hops([IpAddr::V4(a)]);
+    assert_eq!(winner(&mut manager), IpAddr::V4(b), "a new reader takes B");
+    assert_eq!(
+        drain_keys(&mut changes),
+        (0, vec![keys[0]]),
+        "a live reader is told"
+    );
+    let after = manager.loc_rib.get_vpn(&keys[0]).unwrap();
+    assert_eq!(after.received_at, before.received_at);
+    assert_eq!(manager.loc_rib.vpn_install_time(&keys[0]), installed);
+    assert_eq!(after.attributes, before.attributes);
+    assert_eq!(after.nlri, before.nlri);
+    assert!(after.status.next_hop_down());
+    assert_eq!(manager.route_event_history.len(), events);
+    assert!(
+        bmp_rx.try_recv().is_err(),
+        "a rank-only change emits no BMP"
+    );
+
+    // Repeating the same snapshot changes no bit and names nothing.
+    manager.set_down_next_hops([IpAddr::V4(a)]);
+    assert_eq!(drain_keys(&mut changes), (0, vec![]));
+    assert!(bmp_rx.try_recv().is_err());
+
+    // The reverse rank change also names the key, with the same guarantees.
+    manager.set_down_next_hops([]);
+    assert_eq!(winner(&mut manager), IpAddr::V4(a));
+    assert_eq!(drain_keys(&mut changes), (0, vec![keys[0]]));
+    assert_eq!(manager.loc_rib.vpn_install_time(&keys[0]), installed);
+    assert_eq!(manager.route_event_history.len(), events);
+    assert!(bmp_rx.try_recv().is_err());
+}
+
+/// A first touch before the walk reaches a key refreshes its siblings and its
+/// stored winner; a rank-only change there names the key too.
+#[test]
+fn vpn_best_feed_names_a_rank_change_on_first_touch() {
+    struct RestorePage(usize);
+    impl Drop for RestorePage {
+        fn drop(&mut self) {
+            crate::loc_rib::TEST_PAGE_ROWS.set(self.0);
+        }
+    }
+    let _restore = RestorePage(crate::loc_rib::TEST_PAGE_ROWS.replace(1));
+
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let (a, b) = (Ipv4Addr::new(192, 0, 2, 11), Ipv4Addr::new(192, 0, 2, 12));
+    let _a = register_vpn_peer(&mut manager, a, &[]);
+    let _b = register_vpn_peer(&mut manager, b, &[]);
+    let mut filler = vpn_route(a, 50, 150, 100);
+    filler.next_hop = IpAddr::V4(b);
+    let target = vpn_route(a, 1, 100, 200);
+    let mut other = vpn_route(b, 1, 200, 100);
+    other.nlri.route_distinguisher = RouteDistinguisher([0, 0, 0xfd, 0xe8, 0, 0, 0, 2]);
+    let keys = vec![target.nlri.key(), other.nlri.key()];
+    announce_vpn(&mut manager, a, vec![filler, target.clone()], vec![]);
+    announce_vpn(&mut manager, b, vec![other], vec![]);
+    let winner = |manager: &mut RibManager| {
+        let rows = query_vpn_best(manager, keys.clone());
+        rows.iter()
+            .min_by(|x, y| crate::loc_rib::vpn_tiebreak(x, y))
+            .unwrap()
+            .next_hop
+    };
+    assert_eq!(winner(&mut manager), IpAddr::V4(a));
+    let before = manager.loc_rib.get_vpn(&keys[0]).unwrap().clone();
+    let installed = manager.loc_rib.vpn_install_time(&keys[0]);
+    let mut changes = subscribe_vpn(&mut manager);
+
+    manager.handle_update(RibUpdate::NextHopSnapshot {
+        down: std::sync::Arc::new([IpAddr::V4(a)].into()),
+    });
+    assert!(manager.validation_walk.is_some(), "walk is mid-page");
+    assert_eq!(drain_keys(&mut changes), (0, vec![]));
+    assert!(!before.status.next_hop_down());
+
+    // Repeating the selected route touches its key while the walk is pending.
+    let mut repeated = target;
+    repeated.received_at = before.received_at + std::time::Duration::from_secs(5);
+    announce_vpn(&mut manager, a, vec![repeated], vec![]);
+    assert_eq!(drain_keys(&mut changes), (0, vec![keys[0]]));
+    assert_eq!(winner(&mut manager), IpAddr::V4(b), "a new reader takes B");
+    let after = manager.loc_rib.get_vpn(&keys[0]).unwrap();
+    assert_eq!(after.received_at, before.received_at);
+    assert_eq!(manager.loc_rib.vpn_install_time(&keys[0]), installed);
+    assert!(after.status.next_hop_down());
+    while manager.advance_validation_walk() {}
+}
+
+#[test]
+fn next_hop_vpn_pages_bound_sparse_source_probes_and_receiver_keys() {
+    use crate::manager::vrp_validation::EMPTY_PROBES_PER_PAGE;
+    let count = || {
+        crate::manager::slice_timing::group_work()
+            .get("next_hop_vpn_sources")
+            .copied()
+            .unwrap_or(0)
+    };
+    for (sources, most_pages) in [(8_u32, 3), (32, 3), (250, 11)] {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let a = Ipv4Addr::new(192, 0, 2, 1);
+        let mut keep = vec![register_vpn_peer(&mut manager, a, &[])];
+        let rows: Vec<_> = (0..256).map(|i| vpn_route(a, i, 100, 200)).collect();
+        let key = rows[255].nlri.key();
+        announce_vpn(&mut manager, a, rows, vec![]);
+        for n in 1..sources {
+            let peer = Ipv4Addr::from(0x0a63_0000 + n);
+            let mut row = vpn_route(peer, 1, 300, 50);
+            row.nlri.route_distinguisher.0[4..].copy_from_slice(&(n + 100).to_be_bytes());
+            keep.push(register_vpn_peer(&mut manager, peer, &[]));
+            announce_vpn(&mut manager, peer, vec![row], vec![]);
+        }
+        let width = manager.vpn_departure_page_rows();
+        let n = manager.ribs.len();
+        assert_eq!(n, usize::try_from(sources).unwrap());
+        let before = count();
+        manager.handle_update(RibUpdate::NextHopSnapshot {
+            down: std::sync::Arc::new([IpAddr::V4(a)].into()),
+        });
+        let mut peak = count() - before;
+        let mut pages = 1;
+        while manager.validation_walk.is_some() {
+            let start = count();
+            assert!(manager.advance_validation_walk());
+            pages += 1;
+            peak = peak.max(count() - start);
+        }
+        assert!(
+            manager
+                .loc_rib
+                .get_vpn(&key)
+                .unwrap()
+                .status
+                .next_hop_down()
+        );
+        assert_eq!(count() - before, 256 * n);
+        assert!(
+            peak <= EMPTY_PROBES_PER_PAGE && peak <= width * n,
+            "{n} sources: {peak}"
+        );
+        // Each page is one more UPDATE for every client.
+        assert!(pages <= most_pages, "{sources} sources: {pages} pages");
+    }
+}

@@ -595,10 +595,12 @@ actions `prefix-limits` and `replay-out`, and `flowspec` listings, `add` and
 FlowSpec CLI commands and output remain outside v1.
 
 Other versioned formats include `rbgp-json/1.9` (`-j --json-version 1` on
-supported paths), `rbgp-rib/1.2` (explicit `--json-lines` accepted-unicast
+supported paths), `rbgp-rib/1.3` (explicit `--json-lines` accepted-unicast
 listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. The RIB JSON-lines header
-declares `format: "rbgp-rib"` and `format_version: "1.2"`. Version 1.2 covers
-the optional `route.lease` object, also present in some 1.1 streams. Additive optional
+declares `format: "rbgp-rib"` and `format_version: "1.3"` for streams with
+the optional `route.next_hop_unreachable` boolean. Other streams retain
+`format_version: "1.2"`. Version 1.2 covers the
+optional `route.lease` object, also present in some 1.1 streams. Additive optional
 fields increment the minor version, while incompatible types, meaning, or
 removal require a major version. Its header, route, and terminal count records
 have executable key/type floors. Ordinary `--json` arrays and bounded

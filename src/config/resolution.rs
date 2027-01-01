@@ -595,6 +595,19 @@ impl Config {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    /// Watched next-hop ranges from `[global.next_hop_tracking]`, IPv4 list
+    /// first then IPv6, in configured order. Validation has already accepted
+    /// every CIDR and its address family.
+    ///
+    /// # Panics
+    /// If called before validating the configuration.
+    #[must_use]
+    pub fn next_hop_ranges(&self) -> Vec<rustbgpd_wire::Prefix> {
+        super::validation::next_hop_tracking_ranges(&self.global.next_hop_tracking)
+            .expect("validated [global.next_hop_tracking] ranges")
+    }
+
     /// An RPKI cache is configured, nothing acts on what it says, and routes
     /// are passed on: no neighbor's or range's policy matches validation state,
     /// selection does not rank by it, and some export policy may permit a

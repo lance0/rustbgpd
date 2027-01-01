@@ -2,6 +2,10 @@
 //! replaced route already uses that snapshot; first touch brings its rivals
 //! current before ranking. No route references survive an actor turn.
 
+mod next_hops;
+pub(super) use next_hops::Tracking;
+pub use next_hops::{NEXT_HOP_EXPIRY, NextHopVerdicts};
+
 use std::collections::HashSet;
 use std::collections::hash_set::IntoIter;
 use std::net::IpAddr;
@@ -22,8 +26,11 @@ use super::helpers::{
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::{PeerId, RibManager, RibUpdate, RoutePageVersion, intake};
 use crate::fast_hash::FastSet;
-use crate::loc_rib::registration_page_rows;
+use crate::loc_rib::{REGISTRATION_PAGE_SIZE, registration_page_rows};
 use crate::route::{AspaContextId, AspaContexts, Route, VpnRibRouteKey};
+
+/// Lookups of one VPN destination in sources that may not have it.
+pub(super) const EMPTY_PROBES_PER_PAGE: usize = 8 * REGISTRATION_PAGE_SIZE;
 
 #[cfg(test)]
 thread_local! {
@@ -323,17 +330,21 @@ impl RibManager {
         self.down_next_hops = Some(down);
         let mut job = Box::<ValidationWalk>::default();
         let mut vpn = Box::<Discovery<VpnRouteKey>>::default();
+        self.next_hop_frontier(&mut job.sweep, &mut vpn);
+        job.vpn = Some(vpn);
+        self.validation_walk = Some(job);
+        self.publish_validation_page();
+    }
+
+    fn next_hop_frontier<U, V>(&self, unicast: &mut Discovery<U>, vpn: &mut Discovery<V>) {
         for (&peer, rib) in &self.ribs {
             if !rib.is_empty() {
-                job.sweep.sources.push((peer, rib.unicast_slot_count()));
+                unicast.sources.push((peer, rib.unicast_slot_count()));
             }
             if rib.vpn_len() != 0 {
                 vpn.sources.push((peer, rib.vpn_slot_count()));
             }
         }
-        job.vpn = Some(vpn);
-        self.validation_walk = Some(job);
-        self.publish_validation_page();
     }
 
     pub(super) fn refreshing_next_hops(&self) -> bool {
@@ -349,7 +360,12 @@ impl RibManager {
             .expect("installed next-hop snapshot");
         let mut visited = 0;
         let mut changed = false;
-        for rib in self.ribs.values_mut().filter(|r| r.vpn_len() != 0) {
+        for rib in self.ribs.values_mut() {
+            #[cfg(test)]
+            super::record_work("next_hop_vpn_sources", 1);
+            if rib.vpn_len() == 0 {
+                continue;
+            }
             rib.refresh_vpn_hops(key, |r| {
                 visited += 1;
                 let bit = super::next_hop_down(down, r.origin_type, r.next_hop);
@@ -542,7 +558,8 @@ impl RibManager {
         !self.accepted_reload_build()
             && self.pending_route_batches.is_empty()
             && (self.validation_walk.is_some()
-                || self.waiting_validation.is_some() && !self.release_owns_selection())
+                || self.waiting_validation.is_some() && !self.release_owns_selection()
+                || self.next_hop_tracking.as_ref().is_some_and(|t| t.due()))
     }
 
     pub(super) fn advance_validation_walk(&mut self) -> bool {
@@ -551,18 +568,31 @@ impl RibManager {
         }
         if self.validation_walk.is_some() {
             self.publish_validation_page();
-        } else if let Some(update) = self.waiting_validation.take() {
+        } else if !self.release_owns_selection()
+            && let Some(update) = self.waiting_validation.take()
+        {
             self.handle_update(*update);
+        } else {
+            return self.advance_tracking();
         }
         true
     }
 
     fn publish_validation_page(&mut self) -> (u64, u64) {
         let job = self.validation_walk.take().expect("validation pending");
-        if job.vpn.is_some() && !job.sweep.pending() {
-            return self.publish_vpn_page(job);
+        let hops = job.vpn.is_some();
+        let result = if hops && !job.sweep.pending() {
+            self.publish_vpn_page(job)
+        } else {
+            self.publish_unicast_page(job)
+        };
+        if hops
+            && self.validation_walk.is_none()
+            && let Some(tracking) = self.next_hop_tracking.as_mut()
+        {
+            tracking.finished();
         }
-        self.publish_unicast_page(job)
+        result
     }
 
     fn publish_vpn_page(&mut self, mut job: Box<ValidationWalk>) -> (u64, u64) {
@@ -577,8 +607,16 @@ impl RibManager {
                 .then(|| r.nlri.key())
         });
         let mut affected = HashSet::new();
+        // A sparse key still probes every source. Charge that loop as
+        // well as the live siblings and the departure receiver budget.
+        // An empty probe costs far less than a route, and a narrow page
+        // sends every client as many UPDATEs as there are pages.
+        // Finish one destination atomically even if it exceeds a page.
+        let width = self
+            .vpn_departure_page_rows()
+            .min((EMPTY_PROBES_PER_PAGE / self.ribs.len().max(1)).max(1));
         let before = job.routes;
-        for key in vpn.ready.by_ref() {
+        for key in vpn.ready.by_ref().take(width) {
             let (visited, changed) = self.refresh_vpn_hops(&key);
             job.routes += visited;
             if changed {
@@ -593,6 +631,7 @@ impl RibManager {
         }
         let result = (job.routes, 0);
         if !affected.is_empty() {
+            self.advance_all_route_pages_except_flowspec();
             self.recompute_vpn_keys(&affected);
         }
         if vpn.pending() {

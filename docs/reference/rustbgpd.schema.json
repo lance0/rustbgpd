@@ -1444,6 +1444,10 @@
           "type": "boolean",
           "default": false
         },
+        "next_hop_tracking": {
+          "description": "Linux kernel next-hop reachability tracking for route reflectors.\nEmpty IPv4 and IPv6 lists mean off; an empty table is omitted from\ncanonical persistence. Restart-required.",
+          "$ref": "#/$defs/NextHopTrackingConfig"
+        },
         "router_id": {
           "description": "BGP router ID in IPv4 dotted-quad form (e.g. `\"192.0.2.1\"`).",
           "type": "string"
@@ -2948,6 +2952,29 @@
           "const": "strict_peer"
         }
       ]
+    },
+    "NextHopTrackingConfig": {
+      "description": "Opt-in Linux kernel next-hop reachability tracking for received unicast\nand VPN routes. Empty lists disable tracking; the table is omitted from\nserialized output while empty.",
+      "type": "object",
+      "properties": {
+        "ipv4": {
+          "description": "IPv4 next-hop ranges to watch, as IPv4 CIDR strings\n(for example `10.239.0.0/24`). Empty means off for IPv4.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "ipv6": {
+          "description": "IPv6 next-hop ranges to watch, as IPv6 CIDR strings\n(for example `2001:db8:1::/64`). Empty means off for IPv6.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "OverlayIndexModeConfig": {
       "description": "Serde form of [`rustbgpd_evpn::OverlayIndexMode`] (ADR-0087).",
