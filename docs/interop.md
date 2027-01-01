@@ -952,6 +952,15 @@ After tests 1–4, dump metrics and verify consistency:
 - FRR sends Cease NOTIFICATION on `clear bgp *` (good for testing TCP reset
   recovery path).
 - `kind: linux` in containerlab — IP addresses assigned via `exec` post-deploy.
+- **IPv6 routes missing after a short link flap:** with FRR 10.7.1, an iBGP
+  session between global IPv6 addresses can stay up while its link goes down
+  for a second. FRR then announces its IPv6 routes with a link-local next hop
+  and no global address, until the session is reset. rustbgpd treats those
+  routes as withdrawn, because this session needs a global next hop. The same
+  happens with eBGP and `no bgp fast-external-failover`. Set
+  `neighbor ADDRESS interface IFNAME` on FRR to avoid it, or run
+  `clear bgp ADDRESS` after a flap. A fix is open as
+  [FRR pull request 17152](https://github.com/FRRouting/frr/pull/17152).
 
 ### BIRD
 
