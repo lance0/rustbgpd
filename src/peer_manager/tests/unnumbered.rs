@@ -4452,6 +4452,63 @@ async fn disabled_binding_never_answers_bfd_before_enable() {
     }
 }
 
+/// A carried max-prefix latch keeps the next binding's BFD session disabled
+/// even after `admin_down` is cleared while the neighbor has no endpoint:
+/// the first membership list the BFD actor sees already has `enabled: false`,
+/// before peer registration can correct it.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn carried_max_prefix_latch_keeps_bound_bfd_disabled() {
+    let (mut h, mut bfd) = attach_bfd(
+        harness_with(
+            &["swp1"],
+            &[("swp1", 7, true)],
+            "admin_down = true\nmax_prefix_restart_seconds = 60\nbfd = { profile = \"fast\" }\n",
+            "[[bfd_profiles]]\nname = \"fast\"\nmin_tx_interval = 250\nmin_rx_interval = 350\nmultiplier = 5\n",
+            None,
+        ),
+        &[],
+    );
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let key = swp1_key(2);
+    let first = bfd.next_applied().sessions.pop().unwrap();
+    assert!(!first.enabled, "configured admin_down starts disabled");
+    let session = h.mgr.peers[&key].session_id();
+    h.mgr
+        .install_max_prefix_latch(key.clone(), session, "max-prefix".into(), Some(60));
+    h.mgr.peers.get_mut(&key).unwrap().enabled = false;
+
+    // Carrier loss leaves the latch and the disabled operator state held.
+    h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+    h.reconcile().await;
+    assert!(!h.mgr.peers.contains_key(&key));
+    assert_eq!(BfdSide::sessions(&bfd.next_applied()), []);
+    assert!(h.mgr.held_latch("swp1").is_some(), "latch carried");
+
+    // Clear admin_down while the neighbor has no address. Without a latch
+    // this enables the next binding; the latch alone must keep BFD off.
+    let mut cleared = h.mgr.current_config.clone();
+    let mut neighbor = cleared.neighbors.interface_only_on("swp1").unwrap().clone();
+    neighbor.admin_down = None;
+    cleared.neighbors.set_interface_only("swp1", Some(neighbor));
+    h.reload(cleared).await;
+    assert_eq!(unbound_state(&h), Some(AdminDownReason::MaxPrefixLatched));
+
+    h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+    h.bind("swp1", Some(endpoint(3, 7))).await;
+    let first = bfd.next_applied().sessions.pop().unwrap();
+    assert_eq!(first.peer, IpAddr::V6(ll(3)));
+    assert!(
+        !first.enabled,
+        "the carried latch keeps the first BFD membership disabled"
+    );
+    assert!(h.mgr.max_prefix_latches.contains_key(&swp1_key(3)));
+    assert!(
+        !h.mgr.peers[&swp1_key(3)].enabled,
+        "peer stays latched down"
+    );
+}
+
 fn bfd_revision(h: &Harness, peer: Ipv6Addr) -> u64 {
     h.mgr.bfd_coupling.as_ref().unwrap().configured[&IpAddr::V6(peer)].revision
 }

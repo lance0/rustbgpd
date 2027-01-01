@@ -5660,7 +5660,20 @@ bfd = { profile = "p" }
                     .iter()
                     .any(|p| p.state == SessionState::Init && p.your_discriminator == 101)
             );
-            assert_eq!(recv_packets(&disabled), vec![]);
+            // Advance past the first periodic transmit deadline: a disabled
+            // session that armed a timer would transmit now even though its
+            // inbound packet is ignored.
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            actor.fire_due_timers(&metrics, &status);
+            assert!(
+                !recv_packets(&enabled).is_empty(),
+                "the enabled session transmitted at its timer deadline"
+            );
+            assert_eq!(
+                recv_packets(&disabled),
+                vec![],
+                "the disabled session must not arm a transmit timer"
+            );
         }
 
         fn control_packet(my_discriminator: u32) -> ControlPacket {
