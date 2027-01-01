@@ -47,6 +47,7 @@ use crate::update::{
     PeerExportPolicyReplacement,
 };
 
+mod contract_pairs;
 mod restart_histories;
 mod small_pages;
 
@@ -205,6 +206,7 @@ struct Config {
     filler: bool,
     credit: Option<usize>,
     settle_ms: u64,
+    contract: Option<contract_pairs::Pair>,
 }
 
 /// What a route carries besides its key: a preference and who may not see it.
@@ -453,6 +455,7 @@ fn policy(variant: u8) -> Option<PolicyChain> {
         vec![statement]
     };
     match variant {
+        90 | 91 => Some(contract_pairs::validation_policy(variant == 91)),
         0 => None,
         1 => chain(vec![], PolicyAction::Deny),
         2 => chain(
@@ -830,6 +833,9 @@ impl Harness {
         let (tx, rx) = mpsc::channel(512);
         let cluster = config.ibgp.then_some(Ipv4Addr::new(192, 0, 2, 1));
         let mut manager = RibManager::new(rx, dummy_query_rx(), None, cluster, BgpMetrics::new());
+        if let Some(pair) = config.contract {
+            manager = contract_pairs::configure(manager, pair);
+        }
         // The outcome must not depend on the host's speed.
         manager.flush_poll_budget = Duration::MAX;
         manager.outbound_row_credit_override = config.credit;
@@ -1032,6 +1038,9 @@ impl Harness {
             if self.config.small_pages && client.is_none() {
                 small_pages::keep_routes_across_a_restart(&mut update);
             }
+            if let Some(pair) = self.config.contract {
+                contract_pairs::add_session_options(pair, peer, &mut update);
+            }
             match &mut update {
                 RibUpdate::SetPeerExportContext { local_role, .. } => {
                     *local_role = client.and_then(|client| client.role);
@@ -1076,6 +1085,13 @@ impl Harness {
                 .await;
         }
         for fam in families {
+            if self
+                .config
+                .contract
+                .is_some_and(|pair| pair.withholds_v4_eor(peer, fam))
+            {
+                continue;
+            }
             let (afi, safi) = fam.afi_safi();
             self.send(RibUpdate::EndOfRib {
                 peer: id(peer),
@@ -1613,6 +1629,7 @@ fn random_config(rng: &mut Rng) -> Config {
         credit: rng.pick(&[None, None, Some(16)]),
         settle_ms: rng.pick(&[0, 2500]),
         filler: false,
+        contract: None,
     }
 }
 

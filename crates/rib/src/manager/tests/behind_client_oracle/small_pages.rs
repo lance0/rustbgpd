@@ -453,6 +453,7 @@ fn a_resync_beside_a_policy_removal_reaches_a_per_client_best_member() {
         filler: false,
         credit: Some(16),
         settle_ms: 2500,
+        contract: None,
     };
     let update = |announce, body| super::Op::Update {
         peer: 4,

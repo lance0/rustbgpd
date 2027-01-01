@@ -3119,3 +3119,140 @@ async fn route_attr_bundle_builds_zero_forms_for_withdraw_only_update() {
     };
     assert_eq!(withdrawn.len(), 3);
 }
+
+#[tokio::test]
+async fn rr_loop_reject_reason_clears_on_clean_replacement() {
+    let cluster_id = Ipv4Addr::new(10, 0, 0, 9);
+    for cluster_loop in [false, true] {
+        let (mut s, _rx) = make_test_session_with_rib(65001, 65001);
+        s.config.cluster_id = Some(cluster_id);
+        s.negotiated = Some(Arc::new(negotiated_session(65001, false)));
+        let loop_attr = if cluster_loop {
+            PathAttribute::ClusterList(vec![cluster_id])
+        } else {
+            PathAttribute::OriginatorId(s.config.peer.local_router_id)
+        };
+        s.process_update(rr_attribute_update(65001, vec![loop_attr]))
+            .await;
+        let rejected = s.rejected_routes.snapshot();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(
+            rejected[0].1.reason,
+            rustbgpd_telemetry::reason_labels::ImportRejectReason::RrLoop
+        );
+        s.process_update(rr_attribute_update(65001, vec![])).await;
+        assert!(s.rejected_routes.is_empty());
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one session, RIB, destination and two discard controls"
+)]
+#[tokio::test]
+async fn discarded_large_community_does_not_suppress_route_server_control() {
+    let (mut source, mut source_updates) = make_test_session_with_rib(65001, 65002);
+    source.config.route_server_client = true;
+    source.negotiated = Some(Arc::new(negotiated_session(65002, false)));
+    let (rib_tx, rib_rx) = mpsc::channel(32);
+    let (_query_tx, query_rx) = mpsc::channel(1);
+    let actor = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let target = PeerId::from_ipv4(Ipv4Addr::new(10, 0, 0, 3));
+    let (tx, mut target_updates) = mpsc::channel(32);
+    let mut sink = make_test_session(65001, 65003);
+    sink.peer_ip = Ipv4Addr::new(10, 0, 0, 3).into();
+    sink.config.route_server_client = true;
+    sink.test_set_export_local_addr(Some(Ipv4Addr::new(10, 0, 0, 1).into()));
+    install_test_negotiated_session(&mut sink, negotiated_session(65003, false));
+    sink.publish_export_profile();
+    rib_tx
+        .send(RibUpdate::SetPeerExportEncoder {
+            peer: target,
+            session_id: 0,
+            encoder: sink.export_encoder.clone(),
+        })
+        .await
+        .unwrap();
+    rib_tx
+        .send(RibUpdate::SetPeerRsControl {
+            peer: target,
+            session_id: 0,
+            rs_control_asn: Some(65001),
+        })
+        .await
+        .unwrap();
+    rib_tx
+        .send(RibUpdate::PeerUp {
+            supersedes: None,
+            peer: target,
+            session_id: 0,
+            peer_asn: 65003,
+            peer_router_id: Ipv4Addr::new(10, 0, 0, 3),
+            outbound_tx: tx,
+            export_policy: None,
+            sendable_families: vec![(Afi::Ipv4, Safi::Unicast)],
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: vec![],
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        })
+        .await
+        .unwrap();
+    let _ = target_updates.recv().await.unwrap();
+    register_test_source(&rib_tx, source.rib_peer(), source.session_identity.id).await;
+
+    for discard in [true, false] {
+        source.config.discard_path_attributes = if discard {
+            Arc::from([32])
+        } else {
+            Arc::from([])
+        };
+        source
+            .process_update(rr_attribute_update(
+                65002,
+                vec![PathAttribute::LargeCommunities(vec![
+                    rustbgpd_wire::LargeCommunity::new(65001, 0, 65003),
+                ])],
+            ))
+            .await;
+        let msg = source_updates.try_recv().unwrap();
+        let RibUpdate::RoutesReceived { announced, .. } = &msg else {
+            panic!()
+        };
+        assert_eq!(announced[0].large_communities().is_empty(), discard);
+        let prefix = announced[0].prefix;
+        rib_tx.send(msg).await.unwrap();
+        let (reply, ans) = oneshot::channel();
+        rib_tx
+            .send(RibUpdate::ExplainAdvertisedRoute {
+                peer: target,
+                prefix,
+                rd: None,
+                labeled: false,
+                source: None,
+                reply,
+            })
+            .await
+            .unwrap();
+        let view = ans.await.unwrap().unwrap();
+        let gates = &view.gates;
+        assert_eq!(view.already_advertised, discard, "{gates:?}");
+        let sent = tokio::time::timeout(Duration::from_secs(3), target_updates.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if discard {
+            assert_eq!(sent.announce.len(), 1);
+            assert_eq!(sent.announce[0].large_communities(), []);
+        } else {
+            assert_eq!(sent.unicast_withdrawals().count(), 1);
+        }
+    }
+    actor.abort();
+}

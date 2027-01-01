@@ -384,6 +384,7 @@ impl World {
             filler: false,
             credit: None,
             settle_ms: 0,
+            contract: None,
         };
         let (tx, rx) = mpsc::channel(512);
         let cluster = setup.ibgp.then_some(Ipv4Addr::new(192, 0, 2, 1));
