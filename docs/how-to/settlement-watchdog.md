@@ -498,8 +498,10 @@ routing through a single route server or reflector.
   or a transient storage error can legitimately produce one.
 - **Repeat fail-stops:** the unit caps recovery at
   `StartLimitBurst=5` starts per `StartLimitIntervalSec=10min`. Five
-  failures inside ten minutes leave the unit **down** in
-  start-limit-hit state — that is a page. A deterministic fault (an
+  starts inside ten minutes — counting planned `systemctl start`/`restart`
+  calls (such as upgrade/rollback cycles) as well as automatic failure
+  restarts — leave the unit **down** in start-limit-hit state. Repeated
+  fail-stops hitting this limit are a page. A deterministic fault (an
   unwritable config directory, a broken read-only bind mount, a
   failing disk) will re-fence every attempt; the rate limit exists so
   it cannot flap every five seconds forever. Fix the root cause,

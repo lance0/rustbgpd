@@ -162,9 +162,9 @@ awk -v file="$TARBALL" '$2 == file || $2 == "./" file { print }' \
   "checksums-${SUFFIX}.txt" | sha256sum -c -
 tar -xzf "$TARBALL"
 sudo install -m 0755 rustbgpd rbgp rs-config-render birdwatcher-adapter /usr/local/bin/
-sudo install -m 0644 share/man/man1/rbgp.1 /usr/local/share/man/man1/
-sudo install -m 0644 share/man/man8/rustbgpd.8 /usr/local/share/man/man8/
-sudo install -m 0644 share/completions/rbgp.bash \
+sudo install -D -m 0644 share/man/man1/rbgp.1 /usr/local/share/man/man1/rbgp.1
+sudo install -D -m 0644 share/man/man8/rustbgpd.8 /usr/local/share/man/man8/rustbgpd.8
+sudo install -D -m 0644 share/completions/rbgp.bash \
   /usr/share/bash-completion/completions/rbgp
 
 sudo useradd --system --home-dir /var/lib/rustbgpd \
@@ -203,6 +203,15 @@ Verify:
 rustbgpd --version
 rbgp --version
 rs-config-render --version
+```
+
+Then edit `/etc/rustbgpd/config.toml` and start the systemd unit (see
+[systemd](#systemd) below):
+
+```sh
+sudo $EDITOR /etc/rustbgpd/config.toml   # set ASN, router_id, neighbors
+sudo systemctl daemon-reload
+sudo systemctl enable --now rustbgpd
 ```
 
 `rs-config-render` matters only if you run an IXP route server — it turns
@@ -2492,6 +2501,10 @@ once on VPN, labeled and BGP-LS route listings.
      /etc/rustbgpd/config.toml
    ```
 
+   For a release tarball install, unpack with `tar -xzf "$candidate_tarball" -C "$candidate_root"`
+   and run `$candidate_root/rustbgpd` and `$candidate_root/rbgp` (there is no
+   `usr/bin/` prefix inside the tarball).
+
    Fix every error before proceeding. There is no general schema-migration
    tool; make release-note field renames by hand, then repeat the candidate
    check. The one exception is the RFC 8212 posture representation, which
@@ -2660,6 +2673,25 @@ once on VPN, labeled and BGP-LS route listings.
      /etc/rustbgpd/config.toml
    ```
 
+   For a release tarball install, replace the binaries, man pages, completions,
+   and unit files from `$candidate_root`, then reload systemd before starting
+   and verify `/usr/local/bin/rustbgpd --version`:
+
+   ```sh
+   sudo install -m 0755 "$candidate_root"/{rustbgpd,rbgp,rs-config-render,birdwatcher-adapter} /usr/local/bin/
+   sudo install -D -m 0644 "$candidate_root/share/man/man1/rbgp.1" /usr/local/share/man/man1/rbgp.1
+   sudo install -D -m 0644 "$candidate_root/share/man/man8/rustbgpd.8" /usr/local/share/man/man8/rustbgpd.8
+   sudo install -D -m 0644 "$candidate_root/share/completions/rbgp.bash" \
+     /usr/share/bash-completion/completions/rbgp
+   sudo install -m 0644 "$candidate_root/share/systemd/rustbgpd.service" \
+     "$candidate_root/share/systemd/rustbgpd@.service" /etc/systemd/system/
+   sudo systemctl daemon-reload
+   systemctl show -p ExecStart -p DropInPaths rustbgpd
+   sudo -u rustbgpd /usr/local/bin/rustbgpd --check --strict \
+     --runtime-state-dir /var/lib/rustbgpd \
+     /etc/rustbgpd/config.toml
+   ```
+
 5. Start and verify the installed version and its operator surfaces:
 
    ```sh
@@ -2789,10 +2821,17 @@ sudo dnf install -y "$previous_pkg"                       # RHEL / Rocky / Alma
 
 On Debian and Ubuntu, `--force-confold` keeps a locally modified
 `/etc/rustbgpd/config.toml` without an interactive conffile prompt, as in the
-upgrade step.
+upgrade step. For a release tarball rollback, extract the previous tarball and
+install its binaries, man pages, completions, and `share/systemd/rustbgpd{,@}.service`
+unit files as in upgrade step 4, then run `sudo systemctl daemon-reload`.
 
 Inspect any `.dpkg-dist`/`.rpmnew`, install the preflighted compatible config,
 then repeat the start and verification commands from the upgrade procedure.
+Because systemd's `StartLimitBurst=5` in `StartLimitIntervalSec=10min` counts
+planned starts as well as failure restarts, rapid upgrade/rollback/re-upgrade
+restarts inside ten minutes can hit `start-limit-hit`; run
+`sudo systemctl reset-failed rustbgpd` before `sudo systemctl start rustbgpd`
+if that happens.
 A binary that predates GR marker v3 rejects the v3 marker and cold-starts
 without restarting-speaker mode. Do not count on peer route retention across
 that boundary; drain the route-server member of a redundant pair first when
