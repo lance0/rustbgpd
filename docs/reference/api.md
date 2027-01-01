@@ -1411,7 +1411,9 @@ with rustbgpd v0.64.0, or delete only after proving it terminal and intended.
 Status reports pending/terminal state.
 A failed abort/auto-revert rollback is not terminal: the transaction stays
 pending with an `ABORT_FAILED`/`AUTO_REVERT_FAILED` status and the mutation
-fence stays closed. A failed abort leaves the original timer armed. Automatic
+fence stays closed. Neither status tells you which config runs. The daemon
+can restore the prior config but fail to durably remove the journal locator.
+A failed abort leaves the original timer armed. Automatic
 rollback can still revert the candidate at that deadline without a retry.
 Check `human_text`: if recovery is required, neither abort nor confirm can
 succeed. Otherwise you can retry the abort, confirm the candidate or restart
@@ -1482,8 +1484,8 @@ runtime mutation. Ordinary unconfirmed Apply remains available.
 | `..._CONFIRMED` | Made permanent by `ConfirmConfigTransaction`. |
 | `..._ABORTED` | Rolled back by `AbortConfigTransaction`. |
 | `..._AUTO_REVERTED` | Timer expired; the pre-commit snapshot was re-applied. |
-| `..._AUTO_REVERT_FAILED` | Timer expired but the rollback re-apply failed. The status human advice says whether a retry can help or supervised recovery is required. |
-| `..._ABORT_FAILED` | Abort requested but the rollback re-apply failed. The status human advice says whether a retry or confirm can help or supervised recovery is required. |
+| `..._AUTO_REVERT_FAILED` | The timer expired but rollback did not finish. Check `human_text` for retry or recovery instructions. |
+| `..._ABORT_FAILED` | The requested abort did not finish. Check `human_text` before retrying or confirming. Neither works if recovery is required. |
 
 (Each value is prefixed `CONFIG_TRANSACTION_CONFIRMATION_STATUS_` in the proto.)
 

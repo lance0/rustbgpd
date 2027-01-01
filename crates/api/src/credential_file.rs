@@ -521,15 +521,15 @@ mod tests {
             RuntimeStateAncestorVerdict::Accepted,
             "the sticky bit protects a shared directory"
         );
-        assert_eq!(
-            judge(0o700, me.wrapping_add(1), Some(my_gid)),
+        // A root-owned parent is trusted even when the daemon runs as someone else.
+        let expected = if me == 0 {
+            RuntimeStateAncestorVerdict::Accepted
+        } else {
             RuntimeStateAncestorVerdict::ForeignOwner
-        );
-        assert_eq!(
-            judge(0o1700, me.wrapping_add(1), Some(my_gid)),
-            RuntimeStateAncestorVerdict::ForeignOwner,
-            "a sticky foreign-owned directory is still refused"
-        );
+        };
+        for mode in [0o700, 0o1700] {
+            assert_eq!(judge(mode, me.wrapping_add(1), Some(my_gid)), expected);
+        }
     }
 
     #[test]

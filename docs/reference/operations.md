@@ -617,15 +617,14 @@ and deadline before confirming:
 
 The terminal outcomes are `confirmed`, `aborted` and `auto_reverted` (the
 timer expired and the daemon restored the pre-commit snapshot).
-`auto_revert_failed` and `abort_failed` mean the daemon could not restore
-that snapshot. The transaction then stays pending and the
-mutation fence stays closed (the revert journal is retained, so a mutation
-accepted on top of the inconsistency would be clobbered by a boot revert).
-A failed abort leaves the original timer armed. The candidate can still
-revert at that deadline without a retry. Check `rbgp config status`. If it
-says recovery is required, neither retrying nor confirming will work. Check
-the locator and boot result after the supervisor restarts the daemon.
-Otherwise, retry the abort, confirm the candidate or restart to boot-revert.
+`auto_revert_failed` and `abort_failed` mean rollback did not finish.
+The daemon may have restored the snapshot but failed to record removal of
+the journal locator on disk. The transaction stays pending and blocks other
+changes. Check `rbgp config status`. If it says recovery is required, neither
+retrying nor confirming will work. Check the locator and boot result after
+the supervisor restarts the daemon. Otherwise, retry the abort, confirm
+the candidate or restart to boot-revert. After a failed abort the original
+timer can still revert a pending candidate without a retry.
 Session churn is not one of the causes: abort and
 timer rollback restore the recorded pre-commit snapshot without checking a
 runtime snapshot token, so peers flapping, dynamic peers arriving or expiring,
@@ -648,10 +647,9 @@ config abort` and `rbgp config status` name each reset peer, and the rollback
 logs a warning with them. A policy restore that fails partway is not undone
 back to the candidate: the daemon fences and exits 70, and the restart
 boot-reverts from the retained journal (see the [settlement watchdog
-guide](../how-to/settlement-watchdog.md)). A rollback failure therefore points
-at the apply path itself — persistence unavailable, or the prior snapshot no
-longer committable — and the abort error and the daemon log carry the reason. A
-confirmed apply that itself fails without proof of a terminal outcome (lost
+guide](../how-to/settlement-watchdog.md)). Check the abort error and daemon
+log to tell a failed restore from a failure to clear the journal locator.
+A confirmed apply that itself fails without proof of a terminal outcome (lost
 persistence acknowledgement, post-persist finalization failure, or compound
 rollback failure) likewise retains the journal and blocks all config mutations
 until a restart boot-reverts.
@@ -5727,7 +5725,7 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 | `rpki.cache.<addr>.record_disagreement` | Sum of `bgp_rpki_cache_records` across all three kinds per configured cache | yellow for a cache more than 10% below the largest retained total |
 | `rpki.cache.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[rpki] cache_servers` entry | yellow on failure because this is CLI-network-vantage evidence, not daemon-side connectivity; use `rpki.cache.<addr>.session` and `rpki.vrp_table` for the daemon's state |
 | `evpn.es.<interface>.auto_esi` | With a reachable daemon, the `evpn_es_auto_esi_state` series at 1 for each `esi = "auto-lacp"` segment in the effective config | yellow when the segment is not ready, no readiness is reported yet, or the metrics snapshot is unavailable. With `reconverge_failed`, the previous ESI binding and its routes may still be active until a retry succeeds. For any other not-ready reason, such as `no_partner` or `down`, the segment originates nothing and is absent from `rbgp evpn es list` |
-| `evpn.es.<interface>.core_isolation` | With `[evpn_core_isolation] enabled = true`, the `evpn_es_core_isolation_state` series at 1 for each bound segment in the effective config | yellow for `isolated`, `backstop_released`, `suppressed_no_peer` or `overridden`, when no state is reported yet, or when the metrics snapshot is unavailable; red for `action_failed`, `ownership_ambiguous` or `uplink_overlap`. The two failure states `action_failed` and `ownership_ambiguous` are reported for any interface even with the table disabled or the binding removed, because a failed release can leave a link down; the red `ownership_ambiguous` detail prints the complete stop-hook command, `rustbgpd --release-core-isolation --runtime-state-dir DIR`, with the configured runtime state directory |
+| `evpn.es.<interface>.core_isolation` | With `[evpn_core_isolation] enabled = true`, the `evpn_es_core_isolation_state` series at 1 for each bound segment in the effective config | yellow for `isolated`, `backstop_released`, `suppressed_no_peer` or `overridden`, when no state is reported yet, or when the metrics snapshot is unavailable; red for `action_failed`, `ownership_ambiguous` or `uplink_overlap`. Doctor reports `action_failed` and `ownership_ambiguous` even after you disable the table or remove the binding because a failed release can leave a link down. For `ownership_ambiguous`, doctor prints `rustbgpd --release-core-isolation --runtime-state-dir DIR` with the instance's directory. If it cannot read the effective config, it asks you to check the instance's `runtime_state_dir` instead. |
 | `evpn.core_isolation.uplinks` | With `uplinks` configured, `evpn_core_isolated{signal="uplinks"}` at 1 while `signal="sessions"` reads 0 | yellow: every configured uplink lacks carrier while EVPN sessions are up, which points to a wrong `uplinks` list |
 | `bmp.collector.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[bmp] collectors` entry | yellow on failure because the daemon may have a different network vantage; inspect rustbgpd and collector logs for actual export state |
 | `mrt.retention` | Whether `[mrt]` lacks `max_files` in the effective config or local fallback described above, not the `--pre-upgrade` candidate | yellow: every periodic and on-demand dump is kept until removed externally; set `[mrt] max_files` (restart-required) or place `output_dir` on its own filesystem. This warning alone leaves exit status 0. |
@@ -5818,7 +5816,7 @@ prefix-limit breach, makes `pre_upgrade.ok` false even when all three
 
 | Check | Evidence | Red when |
 |-------|----------|----------|
-| `upgrade.transaction` | `GetConfigTransactionStatus`, the same RPC as `rbgp config status` | A confirmed transaction is applying (wait and recheck), awaiting confirmation (`rbgp config confirm <id>` or `rbgp config abort <id>` before the deadline), overdue (wait for rollback), rollback-failed (follow the status advice: retry abort or confirm when it applies, otherwise restart to boot-revert), or ambiguous (restart to boot-revert); the RPC is denied, unimplemented, or fails. The detail quotes the daemon's status text, which names the coordinator wait after ten minutes overdue. Green only for an empty "none" record or a terminal `confirmed` / `aborted` / `auto_reverted` outcome |
+| `upgrade.transaction` | `GetConfigTransactionStatus`, the same RPC as `rbgp config status` | A confirmed transaction is applying (wait and recheck), awaiting confirmation (`rbgp config confirm <id>` or `rbgp config abort <id>` before the deadline), overdue (wait for rollback), rollback-failed (follow the daemon's advice or check `rbgp config status` if it gives none), or ambiguous (restart to boot-revert); the RPC is denied, unimplemented, or fails. The detail quotes the daemon's status text, which names the coordinator wait after ten minutes overdue. Green only for an empty "none" record or a terminal `confirmed` / `aborted` / `auto_reverted` outcome |
 | `upgrade.settlement` | `bgp_runtime_config_settlement_active` from the metrics doctor already collects; the daemon emits it only while an owner is live or recovery-fenced | any series is `1` (wait for the transaction, neighbor or FIB change, or SIGHUP reload to settle; a `fence_reason` other than `none` means an exit-70 restart is coming); the metrics RPC failed, or a `bgp_runtime_config_settlement_active` line cannot be parsed ("malformed settlement metric") |
 | `upgrade.posture` | `CONFIG` and the daemon's effective config, both resolved with the `config_epoch` omitted-versus-explicit rules | the effective epoch/posture pair differs (restarting on the file changes RFC 8212 behavior: keep it only with explicit policy on every eBGP direction, or restore the live tuple after the stop: `pin-legacy` writes `(1, false)`, `prepare-secure` writes `(2, true)`; other tuples require setting `config_epoch` and `[global] ebgp_requires_policy` explicitly. Repeat candidate `--check --strict` after any rewrite); doctor cannot read `CONFIG`, parse its TOML or resolve its posture; the effective config is unavailable |
 
