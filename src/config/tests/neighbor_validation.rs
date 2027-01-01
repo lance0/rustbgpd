@@ -3362,3 +3362,32 @@ local_asn_mode = "replace"
         );
     }
 }
+
+#[test]
+fn local_asn_mode_peer_group_explicit_replace_must_be_noop() {
+    let base = local_asn_base_toml(
+        "[peer_groups.migrated]\nlocal_asn = 65100\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"migrated\"\n",
+    );
+    let explicit = local_asn_base_toml(
+        "[peer_groups.migrated]\nlocal_asn = 65100\nlocal_asn_mode = \"replace\"\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"migrated\"\n",
+    );
+    let old = parse(&base).unwrap();
+    let new = parse(&explicit).unwrap();
+    assert_eq!(
+        crate::config::plan_reload_peer_actions(&old, &new).unwrap(),
+        Vec::new(),
+        "resolved sessions must be unchanged"
+    );
+    let changes = crate::config::describe_peer_group_changes(
+        &old.peer_groups["migrated"],
+        &new.peer_groups["migrated"],
+    );
+    assert!(
+        !changes
+            .iter()
+            .any(crate::config::FieldChange::resets_session),
+        "got: {changes:?}"
+    );
+    let cfg_diff = crate::config::diff_config(&old, &new);
+    assert_eq!(cfg_diff.peer_groups.changed, Vec::<String>::new());
+}

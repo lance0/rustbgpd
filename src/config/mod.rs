@@ -8954,7 +8954,7 @@ pub fn diff_peer_groups(
         match old.get(name) {
             None => added.push(name.clone()),
             Some(old_pg) => {
-                if old_pg != new_pg {
+                if !describe_peer_group_changes(old_pg, new_pg).is_empty() {
                     changed.push(name.clone());
                 }
             }
@@ -9038,7 +9038,15 @@ pub fn describe_peer_group_changes(
     cmp_field!(llgr_stale_time);
     cmp_field!(local_address);
     cmp_field!(local_asn);
-    cmp_field!(local_asn_mode);
+    if old.local_asn_mode.as_deref().unwrap_or("replace")
+        != new.local_asn_mode.as_deref().unwrap_or("replace")
+    {
+        changes.push(FieldChange::new(
+            "local_asn_mode",
+            &old.local_asn_mode,
+            &new.local_asn_mode,
+        ));
+    }
     cmp_field!(local_ipv6_nexthop);
     cmp_field!(route_reflector_client);
     cmp_field!(orr_vantage);

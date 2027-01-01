@@ -691,6 +691,16 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
             }),
         ),
     ];
+    if let Some(local_asn) = cfg.filter(|_| !retained).and_then(|c| c.local_asn) {
+        let label = match cfg
+            .and_then(|c| c.local_asn_mode.as_deref())
+            .filter(|m| !m.is_empty())
+        {
+            Some(mode) => format!("{local_asn} ({mode})"),
+            None => local_asn.to_string(),
+        };
+        all_lines.insert(2, row("Local ASN:", label, text));
+    }
     if !neighbor.last_error.is_empty() {
         all_lines.push(row(
             "Last Error:",

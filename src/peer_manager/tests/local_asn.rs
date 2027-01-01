@@ -789,3 +789,22 @@ async fn local_asn_mode_change_resets_only_affected_peer_and_reports_on_peer_inf
         rustbgpd_fsm::LocalAsnMode::KeepGlobal
     );
 }
+
+#[tokio::test]
+async fn local_asn_review_collision_log_names_the_tiebreak_as() {
+    let log = super::admin_down::CapturedLog::default();
+    let writer = log.clone();
+    let _guard = crate::test_support::capture_logs(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    run_equal_rid_collision_case(65001, 65100, 65050, true).await;
+    let text = log.text();
+    let line = text
+        .lines()
+        .find(|s| s.contains("collision: local wins"))
+        .expect(&text);
+    assert!(line.contains("65100"), "{line}");
+}

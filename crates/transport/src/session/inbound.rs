@@ -4095,11 +4095,18 @@ impl PeerSession {
         // happens only on an actual deny, so the clean permit path pays
         // nothing.
         let retention_enabled = self.reject_retention_enabled;
-        // One bounded attribute summary per UPDATE. It is initialized on the
-        // first actual policy, OTC, or ownership rejection; clean permitted
-        // UPDATEs avoid the AS-path render, community copies, and timestamp.
+        // One bounded attribute summary per UPDATE for policy denies (the
+        // prepared path after `prepend-both`) and a separate wire-path
+        // summary for pre-policy gates (OTC, invalid next hop/multicast,
+        // next-hop ownership). Both initialize lazily on first reject.
         let reject_proto_attrs = (parsed_as_path, update_communities, update_large_communities);
         let mut reject_proto: Option<RejectedRouteEntry> = None;
+        let gate_reject_proto_attrs = (
+            validation_as_path,
+            update_communities,
+            update_large_communities,
+        );
+        let mut gate_reject_proto: Option<RejectedRouteEntry> = None;
         let mut rejected_retained: Vec<(Prefix, u32, RejectedRouteEntry)> = Vec::new();
         // RFC 9324: every unicast identity this UPDATE evaluates, with the
         // retained entry for validation-dependent ones (`None` = forget).
@@ -5178,8 +5185,9 @@ impl PeerSession {
                 invalid_unicast.retain(|&((prefix, _), ..)| self.admitted_reject(prefix));
             }
             if !invalid_unicast.is_empty() {
-                let proto = reject_proto
-                    .get_or_insert_with(|| self.build_rejected_route_prototype(reject_proto_attrs));
+                let proto = gate_reject_proto.get_or_insert_with(|| {
+                    self.build_rejected_route_prototype(gate_reject_proto_attrs)
+                });
                 let mut entry = proto.clone();
                 entry.reason = ImportRejectReason::TreatAsWithdraw;
                 for &((prefix, path_id), next_hop, local_hop) in &invalid_unicast {
@@ -5196,8 +5204,9 @@ impl PeerSession {
             if let OtcIngressAction::DropUnicastAnnouncements(otc_reason) = otc_action
                 && !otc_rejected_unicast.is_empty()
             {
-                let proto = reject_proto
-                    .get_or_insert_with(|| self.build_rejected_route_prototype(reject_proto_attrs));
+                let proto = gate_reject_proto.get_or_insert_with(|| {
+                    self.build_rejected_route_prototype(gate_reject_proto_attrs)
+                });
                 let mut entry = proto.clone();
                 entry.reason = ImportRejectReason::OtcRouteLeak;
                 entry.detail = Some(otc_reason.as_str().to_owned());
@@ -5208,8 +5217,9 @@ impl PeerSession {
             if let Some((ownership_reason, violating_next_hop, _)) = next_hop_ownership_rejection
                 && !ownership_rejected_unicast.is_empty()
             {
-                let proto = reject_proto
-                    .get_or_insert_with(|| self.build_rejected_route_prototype(reject_proto_attrs));
+                let proto = gate_reject_proto.get_or_insert_with(|| {
+                    self.build_rejected_route_prototype(gate_reject_proto_attrs)
+                });
                 let mut entry = proto.clone();
                 entry.reason = ImportRejectReason::NextHopOwnership;
                 entry.detail = Some(ownership_reason.as_str().to_owned());

@@ -76,7 +76,11 @@ A source line that asks for what rustbgpd always does, such as FRR
   names and literal decimal AS numbers or IP addresses in `router id`,
   `local ... as` and `neighbor ... as`. It does not evaluate expressions
   or expand filters. Combine a template's `neighbor as N` and each member's
-  address into `neighbor ADDRESS as N` before importing. Explicit
+  address into `neighbor ADDRESS as N` before importing. When protocols use
+  more than one `local ... as` ASN, the first becomes `[global].asn` and
+  others become `local_asn`; unlike BIRD (which checks only each protocol's
+  own `local as`), rustbgpd's inbound loop check rejects routes containing
+  either `local_asn` or `[global].asn`. Explicit
   `graceful restart on` and `off` carry over; review helper-only mode,
   restart timers and long-lived restart separately.
 - **GoBGP:** use TOML with `[global.config]` and `[[neighbors]]` at the

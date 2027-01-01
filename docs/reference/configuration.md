@@ -4209,7 +4209,10 @@ target). Standard and RFC 8195 large forms compose. Use large communities
 when the ASNs do not fit the 16-bit fields of standard communities.
 
 Control prepends copy the leftmost ASN **before export policy** and go
-to the left of any explicit policy prepend. For an incoming `65010 64510`,
+to the left of any explicit policy prepend. The "announcing client" ASN
+copied here is the first AS of the stored `AS_PATH` (so a route learned
+from a non-RS session with `local_asn_mode = "prepend-both"` carries that
+session's `local_asn` as its leftmost AS). For an incoming `65010 64510`,
 one policy prepend of `64496` and `RS:102:65001` produce
 `65010 65010 64496 65010 64510` toward AS 65001.
 
