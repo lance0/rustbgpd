@@ -260,11 +260,24 @@ Before [restarting one reflector](rr-pair-day2.md#draining-an-rr-for-maintenance
 check on each leaf that the other reflector supplies the expected EVPN
 paths. After the restart, verify both copies again before touching the twin.
 `prepare-restart` is not a traffic drain: it only arms the next stop and
-closes nothing itself. The EVPN exclusion applies only to closing without a
-NOTIFICATION, so at shutdown established EVPN sessions still receive Cease
-(including RFC 8538 Notification-GR EVPN peers). For those peers
-`prepare-restart` reports the retention window as an upper bound, not a
-guarantee that the routes are kept across the Cease NOTIFICATION.
+closes nothing itself. Leaves with graceful restart then keep the EVPN routes
+while the reflector is down. Their tunnels end on each other, not on it:
+
+- A leaf with plain graceful restart keeps them because the reflector closes
+  the session without a NOTIFICATION. v0.90.4 and earlier send it a Cease, and
+  it drops every family of the session.
+- A leaf that negotiated RFC 8538 gets a Cease and keeps them too.
+
+In a lab, FRR 10.7.1 kept Types 2, 3 and 5 in both modes, and GoBGP 4.13.0 kept
+them with plain graceful restart. The lab read the BGP tables of the clients, not
+their forwarding entries. Each client had IPv4, VPNv4 and EVPN on one
+session to one reflector. After a 20-second stop, routes withdrawn in the
+meantime were gone once the reflector was back. The time that the command shows
+is an upper bound: a leaf's own limits can be shorter.
+
+If the reflector is also a VTEP, with its own `[[evpn_instances]]` or
+`[[evpn_ip_vrfs]]`, its tunnels end with the daemon. Leaves with plain graceful
+restart then show `no` and get a Cease.
 
 For **leaf** maintenance, withdraw the affected routes at the leaf and
 verify their removal on the other leaves before shutting it down. With

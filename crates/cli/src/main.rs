@@ -699,8 +699,10 @@ enum Command {
     ///
     /// For 5 minutes, the next SIGTERM or SIGINT can close plain graceful
     /// restart sessions without a NOTIFICATION. This excludes dynamic and
-    /// interface-only neighbors, EVPN sessions and sessions for which the
-    /// daemon forwards traffic. Check each neighbor's result and time limit.
+    /// interface-only neighbors, and sessions with an address family that the
+    /// daemon forwards for: kernel route tables, its own EVPN instances and
+    /// IP-VRFs, or SRv6 VRFs. On a route reflector without these, EVPN and
+    /// VPN sessions qualify. Check each neighbor's result and time limit.
     /// Move traffic off kernel routes before stopping.
     ///
     /// Preparation fails during restart recovery or if the daemon cannot
@@ -8116,7 +8118,8 @@ mod tests {
         let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
         for warning in [
             "excludes dynamic and interface-only neighbors",
-            "EVPN sessions",
+            "own EVPN instances",
+            "SRv6 VRFs",
             "kernel routes",
             "through v0.90.4 skip the disk check",
         ] {

@@ -1638,7 +1638,8 @@ restarting-speaker behavior is described in §4.1 and ADR-0040.
   control-plane-only guidance in [RFC 9494 §5](https://www.rfc-editor.org/rfc/rfc9494.html#section-5).
   They remain clear for each unicast family selected by `fib_tables`, for both
   unicast families when `honor_blackhole` and `install_blackhole_discard` are
-  enabled, and for EVPN when an L2 instance or IP-VRF is configured. This does
+  enabled, for EVPN when an L2 instance or IP-VRF is configured, and for VPNv4
+  and VPNv6 when an SRv6 VRF is configured. This does
   not claim kernel-state preservation or restore.
 - If startup recovers routes to withdraw from a removed FIB table, or from
   a family removed from a table, both bits stay clear for those routes’
@@ -1744,8 +1745,15 @@ the queued updates and then a FIN, with no NOTIFICATION. RFC 4271 §8.2.2 has a
 ManualStop send a Cease; this deliberately doesn't, for the one stop the
 operator prepared. The daemon keeps reading until the neighbor closes its side
 or 450 ms have passed, because unread input would turn the FIN into a reset.
-Neighbors whose routes the daemon installs in the kernel, and EVPN neighbors,
-still get the Cease: their forwarding state ends with the daemon. The daemon
+A neighbor still gets the Cease if the daemon forwards for one of the session's
+families, because that forwarding state ends with the daemon. The families are
+the ones whose Forwarding State bit is clear ([§3](#3--graceful-restart-capability)),
+read again at the stop. So a family kept this way has its bit set in the OPEN
+after the restart, unless the configuration changes in between, and the helper
+keeps the routes until End-of-RIB instead of removing them at once (§4.2).
+For EVPN this means that a route reflector, which has no EVPN instance or
+IP-VRF, closes without a NOTIFICATION: EVPN export preserves the next hop, and
+no policy can set it to the reflector. The daemon
 holds no forwarding state for FlowSpec, so FlowSpec neighbors keep the rules.
 
 ### §4.2 — Procedures for the Receiving Speaker

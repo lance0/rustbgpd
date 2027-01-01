@@ -412,6 +412,12 @@ fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
             "A neighbor's own limits can be shorter, and it may not keep every address family."
                 .to_owned(),
         );
+    } else if !prepared.neighbors.is_empty() {
+        lines.push(String::new());
+        lines.push(
+            "No neighbor keeps routes through the stop: move the traffic away first, or check that the neighbors have the routes from another router or reflector."
+                .to_owned(),
+        );
     }
     if prepared.neighbors.iter().any(loses_traffic) {
         lines.push(
@@ -622,14 +628,21 @@ mod tests {
                 ],
             })
         );
-        // No neighbor keeps routes, so there is no time to be back in.
+        // No neighbor keeps routes, so there is no time to be back in; the
+        // last line says what to do instead.
         prepared
             .neighbors
             .retain(|neighbor| neighbor.address == "192.0.2.2");
         assert_eq!(
-            prepared_restart_lines(&prepared).last().unwrap(),
-            "192.0.2.2                                no            no graceful restart"
+            prepared_restart_lines(&prepared)[4..],
+            [
+                "192.0.2.2                                no            no graceful restart",
+                "",
+                "No neighbor keeps routes through the stop: move the traffic away first, or check that the neighbors have the routes from another router or reflector.",
+            ]
         );
+        prepared.neighbors.clear();
+        assert_eq!(prepared_restart_lines(&prepared).len(), 4);
         let canceled = PrepareRestartResponse::default();
         assert_eq!(
             prepared_restart_lines(&canceled),

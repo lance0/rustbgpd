@@ -244,6 +244,13 @@ sudo rbgp prepare-restart
 The command prints how soon the daemon must be back: with the settings above
 7 minutes at most, or 2 for a client without LLGR or with a stale time of 0.
 FRR needs `bgp long-lived-graceful-restart stale-time 300` for the 7 minutes.
+The time holds for all families of a session: IPv4, IPv6, VPN and EVPN.
+A client that shows `no` loses all of them at the stop. That is the case when
+the client has no graceful restart, comes from a dynamic range without RFC 8538,
+or when this RR itself [forwards for one of the families](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors),
+for example with its own EVPN instance. v0.90.4 and earlier also show `no`
+for every client with EVPN that lacks RFC 8538. Such a client needs the
+routes from the other RR.
 If the work can take longer, run `sudo rbgp prepare-restart --cancel` and use
 the first procedure.
 
