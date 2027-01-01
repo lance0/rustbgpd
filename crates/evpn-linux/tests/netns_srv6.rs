@@ -767,6 +767,52 @@ async fn srv6_inner() {
     routes.encap_delete(&second_next).await.unwrap();
     assert!(encap_rows(&mut routes, 1001).await.is_empty());
 
+    // Linux ignores the encap and device of an IPv6 delete when the row uses a
+    // nexthop object. Only the read right before keeps such a row, even at our
+    // protocol and metric.
+    let ip = |args: &str| {
+        let out = Command::new("ip").args(args.split(' ')).output().unwrap();
+        assert!(out.status.success(), "{args}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    ip("nexthop add id 5 via fd00:20::2 dev uplink");
+    let sid = Route::local(
+        "fd00:1::55".parse().unwrap(),
+        Behavior::Dt46,
+        1001,
+        eth,
+        42760,
+    );
+    let import = encap("fd10:5::", 64, "fd00:2::1", Mode::EncapRed);
+    for (ours, key) in [(sid, "fd00:1::55/128"), (import, "fd10:5::/64 table 1001")] {
+        let show = || ip(&format!("-6 route show {key}"));
+        routes.add(&ours).await.unwrap();
+        ip(&format!(
+            "-6 route replace {key} nhid 5 proto 197 metric 42760"
+        ));
+        let before = show();
+        assert!(before.contains("nhid 5") && before.lines().count() == 1);
+        assert!(routes.delete(&ours).await.is_err());
+        assert_eq!(show(), before);
+        if ours == import {
+            assert_ne!(routes.encap_state(&ours).await.unwrap(), EncapState::Exact);
+            let snapshot = routes.encap_snapshot(1001).await.unwrap();
+            assert!(!snapshot.matches(&ours).unwrap_or(false));
+            assert!(routes.encap_delete(&ours).await.is_err());
+            assert_eq!(show(), before);
+            // The write that a caller may send only after such a proof.
+            routes.encap_delete_confirmed(&ours).await.unwrap();
+            assert_eq!(show(), "");
+        } else {
+            assert_eq!(
+                routes.local_state(&ours).await.unwrap(),
+                LocalState::Conflict
+            );
+            ip(&format!("-6 route del {key}"));
+        }
+    }
+    ip("nexthop del id 5");
+
     // Reachability: main-table unicast nondefault only.
     let peer_sid: Ipv6Addr = "fd00:2::1".parse().unwrap();
     assert!(routes.reachable(peer_sid).await.unwrap());
