@@ -15,16 +15,105 @@ use std::ops::Bound::{self, Excluded, Unbounded};
 use std::time::Duration;
 
 use rustbgpd_api::proto::VrfState;
-use rustbgpd_evpn_linux::linux::srv6::{Mode, Route};
+use rustbgpd_evpn::RouteTarget;
+use rustbgpd_evpn_linux::DataplaneError;
+use rustbgpd_evpn_linux::linux::srv6::{EncapChange, EncapState, Mode, Route};
 use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, VpnPrefix};
 use tokio::time::Instant;
 
-use super::receipt::Receipts;
-use super::{Linux, Prefix, Rib, SID_METRIC, Vrf, receipt::EncapBook};
+use super::{
+    Linux, Prefix, Rib, SID_METRIC, Vrf,
+    receipt::{EncapBook, Receipts},
+};
 use crate::config::{ResolvedSrv6, Srv6Encapsulation, srv6_import::ImportPolicy};
-use rustbgpd_evpn_linux::{DataplaneError, linux::srv6::EncapState};
 
-const PAGE: usize = 256;
+pub(super) const PAGE: usize = 256;
+// The initial empty Loc-RIB precedes session establishment. An empty scan
+// is not an EOR. Keep unmatched restart rows for a bounded replay interval.
+const REPLAY: Duration = Duration::from_secs(30);
+
+pub(super) struct Imports {
+    feed: feed::Feed,
+    drift: drift::Drift,
+    tables: BTreeMap<u32, Table>,
+    import_key: ImportKey,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ImportKey {
+    source: Option<Ipv6Addr>,
+    // Sorted. A received SID inside one of these is rejected.
+    locators: Vec<Ipv6Prefix>,
+    targets: BTreeMap<u32, Vec<RouteTarget>>,
+}
+
+fn import_key(plan: &ResolvedSrv6) -> ImportKey {
+    let mut targets = BTreeMap::new();
+    for vrf in &plan.vrfs {
+        if vrf.import_route_targets.is_empty() {
+            continue;
+        }
+        let mut routes = vrf.import_route_targets.clone();
+        routes.sort_unstable();
+        routes.dedup();
+        targets.insert(vrf.table_id, routes);
+    }
+    let mut locators: Vec<_> = plan.locators.iter().map(|l| l.prefix).collect();
+    locators.sort_unstable();
+    ImportKey {
+        source: plan.source_address,
+        locators,
+        targets,
+    }
+}
+
+fn mode_of(encapsulation: Srv6Encapsulation) -> Mode {
+    match encapsulation {
+        Srv6Encapsulation::Reduced => Mode::EncapRed,
+        Srv6Encapsulation::Full => Mode::Encap,
+    }
+}
+
+fn tables_for(plan: &ResolvedSrv6) -> BTreeMap<u32, Table> {
+    let mode = mode_of(plan.encapsulation);
+    plan.vrfs
+        .iter()
+        .enumerate()
+        .filter(|(_, vrf)| !vrf.import_route_targets.is_empty())
+        .map(|(index, vrf)| (vrf.table_id, Table::new(index, vrf.table_id, mode)))
+        .collect()
+}
+
+fn desired_tables(plan: &ResolvedSrv6) -> BTreeMap<u32, usize> {
+    plan.vrfs
+        .iter()
+        .enumerate()
+        .filter(|(_, vrf)| !vrf.import_route_targets.is_empty())
+        .map(|(index, vrf)| (vrf.table_id, index))
+        .collect()
+}
+
+trait Host: super::receipt::EncapCleanup {
+    async fn flush(&mut self, table: &mut Table, stop: Option<&super::CancellationToken>);
+    fn encap_events(
+        &mut self,
+        tables: Vec<u32>,
+    ) -> tokio::sync::broadcast::Receiver<Option<EncapChange>>;
+}
+
+impl Host for Linux {
+    async fn flush(&mut self, table: &mut Table, stop: Option<&super::CancellationToken>) {
+        table.flush(self, None, stop).await;
+    }
+
+    fn encap_events(
+        &mut self,
+        tables: Vec<u32>,
+    ) -> tokio::sync::broadcast::Receiver<Option<EncapChange>> {
+        self.feed.encap_events(SID_METRIC, tables.into_iter())
+    }
+}
+
 impl write::KernelIo for Linux {
     fn receipts(&self) -> &Receipts {
         &self.receipts
@@ -61,41 +150,170 @@ impl write::KernelIo for Linux {
         self.io.reachable(sid).await
     }
 }
-// The initial empty Loc-RIB precedes session establishment. An empty scan
-// is not an EOR. Keep unmatched restart rows for a bounded replay interval.
-const REPLAY: Duration = Duration::from_secs(30);
-
-pub(super) struct Imports {
-    feed: feed::Feed,
-    drift: drift::Drift,
-    tables: BTreeMap<u32, Table>,
-}
 
 impl Imports {
-    pub async fn start(
-        config: ResolvedSrv6,
-        rib: &Rib,
-        dataplane: &super::LinuxDataplane,
-    ) -> Result<Option<Self>, String> {
-        let mode = match config.encapsulation {
-            Srv6Encapsulation::Reduced => Mode::EncapRed,
-            Srv6Encapsulation::Full => Mode::Encap,
-        };
-        let tables: BTreeMap<_, _> = config
+    pub(super) fn retain_pending(
+        &mut self,
+        ids: &mut BTreeSet<u32>,
+        old: &ResolvedSrv6,
+        kept: &mut ResolvedSrv6,
+    ) {
+        ids.extend(self.tables.keys().copied());
+        kept.vrfs = old
             .vrfs
             .iter()
-            .enumerate()
-            .filter(|(_, v)| !v.import_route_targets.is_empty())
-            .map(|(i, v)| (v.table_id, Table::new(i, v.table_id, mode)))
+            .filter(|v| ids.contains(&v.table_id))
+            .cloned()
             .collect();
+        for (index, vrf) in kept.vrfs.iter_mut().enumerate() {
+            if let Some(table) = self.tables.get_mut(&vrf.table_id) {
+                table.index = index;
+            } else {
+                vrf.import_route_targets.clear();
+            }
+        }
+    }
+
+    pub(super) async fn start(
+        plan: &ResolvedSrv6,
+        rib: &Rib,
+        kernel: &mut Linux,
+    ) -> Result<Option<Self>, String> {
+        Self::start_with(plan, rib, kernel).await
+    }
+
+    async fn start_with<H: Host>(
+        plan: &ResolvedSrv6,
+        rib: &Rib,
+        host: &mut H,
+    ) -> Result<Option<Self>, String> {
+        let tables = tables_for(plan);
         if tables.is_empty() {
             return Ok(None);
         }
+        let import_key = import_key(plan);
+        let feed = feed::Feed::subscribe(rib, ImportPolicy::new(plan.clone())).await?;
+        let events = host.encap_events(tables.keys().copied().collect());
         Ok(Some(Self {
-            drift: drift::Drift::new(dataplane.encap_events(SID_METRIC, tables.keys().copied())),
-            feed: feed::Feed::subscribe(rib, ImportPolicy::new(config)).await?,
+            feed,
+            drift: drift::Drift::new(events),
             tables,
+            import_key,
         }))
+    }
+
+    pub(super) async fn reconfigure(
+        current: &mut Option<Self>,
+        plan: &ResolvedSrv6,
+        rib: &Rib,
+        kernel: &mut Linux,
+        stop: &super::CancellationToken,
+    ) -> Result<(), String> {
+        Self::reconfigure_with(current, plan, rib, kernel, Some(stop)).await
+    }
+
+    async fn reconfigure_with<H: Host>(
+        current: &mut Option<Self>,
+        plan: &ResolvedSrv6,
+        rib: &Rib,
+        host: &mut H,
+        stop: Option<&super::CancellationToken>,
+    ) -> Result<(), String> {
+        let mode = mode_of(plan.encapsulation);
+        let desired = desired_tables(plan);
+        if current.is_none() {
+            if desired.is_empty() {
+                return Ok(());
+            }
+            *current = Self::start_with(plan, rib, host).await?;
+            return Ok(());
+        }
+        let imports = current.as_mut().expect("checked present");
+        imports.drift.poll(&mut imports.tables);
+        let new_key = import_key(plan);
+        let removals: Vec<u32> = imports
+            .tables
+            .keys()
+            .copied()
+            .filter(|id| !desired.contains_key(id))
+            .collect();
+        let mut errors = Vec::new();
+        let mut removed = false;
+        for id in removals {
+            let result = {
+                let table = imports.tables.get_mut(&id).expect("present removal");
+                drain_table(table, host, stop).await
+            };
+            match result {
+                Ok(()) => {
+                    imports.tables.remove(&id);
+                    removed = true;
+                }
+                Err(error) => {
+                    if let Some(table) = imports.tables.get_mut(&id) {
+                        table.sweep();
+                    }
+                    errors.push(error);
+                }
+            }
+        }
+        if removed {
+            let live: BTreeSet<u32> = imports.tables.keys().copied().collect();
+            imports.feed.prune_tables(&live);
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        if desired.is_empty() {
+            debug_assert!(imports.tables.is_empty());
+            *current = None;
+            let _ = host.encap_events(Vec::new());
+            return Ok(());
+        }
+        let mut added = false;
+        for (&id, &index) in &desired {
+            if let Some(table) = imports.tables.get_mut(&id) {
+                table.index = index;
+                if table.mode != mode {
+                    table.mode = mode;
+                    table.sweep();
+                }
+            } else {
+                imports.tables.insert(id, Table::new(index, id, mode));
+                added = true;
+            }
+        }
+        let source_changed = imports.import_key.source != new_key.source
+            || imports.import_key.locators != new_key.locators;
+        let mapping_changed = desired
+            .keys()
+            .any(|id| imports.import_key.targets.get(id) != new_key.targets.get(id));
+        // Removing tables without changing retained VRF import rules
+        // updates the policy without restarting the walk; anything else
+        // needs a fresh subscribed best-route walk for the new selection.
+        let needs_walk = source_changed || mapping_changed || added;
+        let policy_changed = imports.import_key != new_key;
+        if needs_walk {
+            if policy_changed {
+                imports.feed.replace_policy(ImportPolicy::new(plan.clone()));
+                imports.import_key = new_key;
+            } else {
+                imports.feed.rewalk();
+            }
+        } else if policy_changed {
+            imports.feed.update_policy(ImportPolicy::new(plan.clone()));
+            imports.import_key = new_key;
+        }
+        if removed || added {
+            imports.drift.poll(&mut imports.tables);
+            let events = host.encap_events(imports.tables.keys().copied().collect());
+            imports.drift = drift::Drift::new(events);
+            for table in imports.tables.values_mut() {
+                table.sweep();
+                table.audit();
+            }
+        }
+        Ok(())
     }
 
     pub async fn tick(
@@ -103,13 +321,20 @@ impl Imports {
         kernel: &mut Linux,
         vrfs: &mut [Vrf],
         stop: &super::CancellationToken,
+        live: impl Fn(u32) -> bool,
     ) -> Result<(), String> {
         self.drift.poll(&mut self.tables);
         for table in self.tables.values_mut() {
             if stop.is_cancelled() {
                 break;
             }
+            table.draining = !live(table.id);
             let vrf = &mut vrfs[table.index];
+            if table.draining {
+                // The failed drain left a sweep behind for an undo.
+                vrf.local_changes.clear();
+                continue;
+            }
             let binding = vrf.claims.first().and_then(|c| match c.route {
                 Route::Local { ifindex, .. } if vrf.verified => Some((ifindex, c.vrf_index)),
                 _ => None,
@@ -127,6 +352,14 @@ impl Imports {
                 notice = table.check_source((dev, vrf_index), source);
             } else {
                 table.set_binding(None, None);
+                // The last SID receipt is unlocked once only imports remain.
+                if vrf.receipt_binding == super::ReceiptBinding::Replaced
+                    && vrf.claims.is_empty()
+                    && table.book.is_none()
+                    && let Err(reason) = table.release_replaced(kernel, stop).await
+                {
+                    notice = Some(reason);
+                }
             }
             table.hold(vrf, notice);
             for p in vrf.local_changes.drain(..) {
@@ -202,28 +435,57 @@ impl Imports {
     }
 
     pub async fn drain(&mut self, kernel: &mut Linux) -> Result<(), String> {
-        let mut errors = Vec::new();
-        for table in self.tables.values_mut() {
-            table.pending.clear();
-            table.retry.clear();
-            table.sweep();
-            while table.scan.is_some() {
-                table.queue_page();
-                table.flush(kernel, None, None).await;
-            }
-            if table.counts.installed_routes != 0 {
-                errors.push(format!(
-                    "table {}: {} imports not removed",
-                    table.id, table.counts.installed_routes
-                ));
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
+        drain_with(&mut self.tables, kernel).await
+    }
+}
+
+async fn drain_with<H: Host>(
+    tables: &mut BTreeMap<u32, Table>,
+    host: &mut H,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for table in tables.values_mut() {
+        if let Err(error) = drain_table(table, host, None).await {
+            errors.push(error);
         }
     }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+async fn drain_table<H: Host>(
+    table: &mut Table,
+    host: &mut H,
+    stop: Option<&super::CancellationToken>,
+) -> Result<(), String> {
+    table.pending.clear();
+    table.retry.clear();
+    table.sweep();
+    while table.scan.is_some() {
+        table.queue_page();
+        host.flush(table, stop).await;
+        if stop.is_some_and(super::CancellationToken::is_cancelled) {
+            return Err("stopping during VRF removal".into());
+        }
+    }
+    if table.counts.installed_routes != 0 {
+        return Err(format!(
+            "table {}: {} imports not removed",
+            table.id, table.counts.installed_routes
+        ));
+    }
+    if table.book.as_ref().is_none_or(EncapBook::has_slots) {
+        // The receipts on disk also name any row of an unanswered write.
+        table.book = None;
+        table.unanswered.clear();
+        super::receipt::drain_unbound(table.id, host, stop)
+            .await
+            .map_err(|error| format!("table {}: {error}", table.id))?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -264,9 +526,13 @@ struct Scan {
     after: Bound<VpnPrefix>,
     verify: bool,
     again: bool,
+    feed_turn: bool,
 }
 
 struct Table {
+    // Continue projecting VPN changes for rollback, but never write or
+    // backpressure retained tables on behalf of a failed removal.
+    draining: bool,
     index: usize,
     id: u32,
     mode: Mode,
@@ -276,6 +542,7 @@ struct Table {
     book: Option<EncapBook>,
     replay: Option<Instant>,
     shadow_read: crate::kernel_route_notify::absence::Retry,
+    recovery_wait: Option<(Instant, String)>,
     notice: Option<String>,
     entries: BTreeMap<VpnPrefix, Entry>,
     endpoints: BTreeMap<Ipv6Addr, Endpoint>,
@@ -303,26 +570,66 @@ fn adjust(counts: &mut BTreeMap<String, u64>, key: &'static str, add: bool) {
 
 impl Table {
     async fn recover_book(&mut self, kernel: &mut Linux, vrf_index: u32) -> Result<(), String> {
-        let mut book = EncapBook::open(&kernel.receipts, self.id, vrf_index)?;
-        if book.has_slots() {
-            let rows = kernel
-                .io
-                .encap_snapshot(self.id)
-                .await
-                .map_err(|e| e.to_string())?;
-            for (row, slot) in book
-                .recover(rows.rows(), rows.has_ambiguity(SID_METRIC))
-                .await?
-            {
-                self.adopt(row, slot, vrf_index);
-            }
-            self.replay = Some(Instant::now() + REPLAY);
+        if let Some((until, reason)) = &self.recovery_wait
+            && Instant::now() < *until
+        {
+            return Err(reason.clone());
         }
-        self.book = Some(book);
-        Ok(())
+        let result: Result<(), String> = async {
+            let mut book = EncapBook::open(&kernel.receipts, self.id, vrf_index)?;
+            if book.has_slots() {
+                let rows = kernel
+                    .io
+                    .encap_snapshot(self.id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                for (row, slot) in book
+                    .recover(rows.rows(), rows.has_ambiguity(SID_METRIC), kernel)
+                    .await?
+                {
+                    self.adopt(row, slot, vrf_index);
+                }
+                self.replay = Some(Instant::now() + REPLAY);
+            }
+            self.book = Some(book);
+            Ok(())
+        }
+        .await;
+        self.recovery_wait = None;
+        result.map_err(|error| {
+            let reason = format!("table {}: import recovery: {error}", self.id);
+            self.recovery_wait = Some((
+                Instant::now() + crate::kernel_route_notify::absence::BACKOFF,
+                reason.clone(),
+            ));
+            reason
+        })
+    }
+    // After a crash no book is open, and the replaced interface never gets
+    // one. Its receipts still prove which rows this daemon installed.
+    async fn release_replaced(
+        &mut self,
+        kernel: &mut Linux,
+        stop: &super::CancellationToken,
+    ) -> Result<(), String> {
+        if let Some((until, reason)) = &self.recovery_wait
+            && Instant::now() < *until
+        {
+            return Err(reason.clone());
+        }
+        self.recovery_wait = None;
+        super::receipt::drain_unbound(self.id, kernel, Some(stop))
+            .await
+            .map_err(|error| {
+                let reason = format!("table {}: import cleanup: {error}", self.id);
+                let until = Instant::now() + crate::kernel_route_notify::absence::BACKOFF;
+                self.recovery_wait = Some((until, reason.clone()));
+                reason
+            })
     }
     fn new(index: usize, id: u32, mode: Mode) -> Self {
         Self {
+            draining: false,
             index,
             id,
             mode,
@@ -332,6 +639,7 @@ impl Table {
             book: None,
             replay: None,
             shadow_read: crate::kernel_route_notify::absence::Retry::default(),
+            recovery_wait: None,
             notice: None,
             entries: BTreeMap::new(),
             endpoints: BTreeMap::new(),
@@ -408,6 +716,16 @@ impl Table {
             self.counts.rejected_routes += 1;
         }
         entry.rejected = rejected;
+        if self.draining
+            && entry.installed.is_none()
+            && entry.sid.is_none()
+            && entry.rejected.is_empty()
+        {
+            // No flush will retire withdrawn candidates while this table is paused.
+            self.pending.remove(&p);
+            self.outcome(p, None, None);
+            return;
+        }
         self.pending.insert(p);
     }
     // Show why the table waits, and log it once rather than at every probe.
@@ -457,6 +775,7 @@ impl Table {
             after: Unbounded,
             verify: false,
             again: false,
+            feed_turn: false,
         });
         scan.again |= scan.after != Unbounded;
     }
@@ -478,10 +797,13 @@ impl Table {
         }
     }
     fn busy(&self) -> bool {
-        self.scan.is_some() || self.probe.is_some() || !self.pending.is_empty()
+        !self.draining && (self.scan.is_some() || self.probe.is_some() || !self.pending.is_empty())
     }
     fn queue_page(&mut self) {
         if !self.pending.is_empty() {
+            if let Some(scan) = &mut self.scan {
+                scan.feed_turn = false;
+            }
             return;
         }
         if let Some(scan) = &mut self.scan {
@@ -496,6 +818,7 @@ impl Table {
                     self.entries.get_mut(p).expect("queued").verify = true;
                 }
             }
+            scan.feed_turn = true;
             if self.pending.len() == PAGE {
                 scan.after = Excluded(*self.pending.last().expect("full page"));
             } else if std::mem::take(&mut scan.again) {
@@ -538,7 +861,7 @@ fn local(p: VpnPrefix) -> Prefix {
 fn backlogged(tables: &BTreeMap<u32, Table>) -> bool {
     tables
         .values()
-        .any(|t| !t.pending.is_empty() || t.scan.is_some())
+        .any(|t| !t.draining && (!t.pending.is_empty() || t.scan.is_some()))
 }
 
 // Never admit a second feed page while the first page is queued. Retry
@@ -548,12 +871,17 @@ async fn next_page<T>(
     tables: &BTreeMap<u32, Table>,
     feed: impl Future<Output = Result<T, String>>,
 ) -> Result<Option<T>, String> {
-    if backlogged(tables) {
+    // Alternate scan pages with ready VPN work. Pending writes still
+    // drain before admitting another page, even when the feed is hot.
+    if tables.values().any(|t| {
+        !t.draining
+            && (!t.pending.is_empty() || t.scan.as_ref().is_some_and(|scan| !scan.feed_turn))
+    }) {
         return Ok(None);
     }
     tokio::select! {
         biased;
         page = feed => page.map(Some),
-        () = std::future::ready(()), if tables.values().any(|t| t.probe.is_some() || t.retry_state == RetryState::Due) => Ok(None),
+        () = std::future::ready(()), if tables.values().any(|t| !t.draining && (t.scan.is_some() || t.probe.is_some() || t.retry_state == RetryState::Due)) => Ok(None),
     }
 }

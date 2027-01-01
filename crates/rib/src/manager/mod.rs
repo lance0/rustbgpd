@@ -11260,6 +11260,8 @@ impl RibManager {
                 }
             } else if needs_timers || !accept_primary {
                 tokio::select! {
+                    () = async { self.vpn_best_changes_tx.as_ref().expect("guarded").closed().await },
+                        if self.vpn_best_changes_tx.is_some() => self.vpn_best_changes_tx = None,
                     // A saturated legacy FIFO cannot poll recv for closure.
                     // Recheck it at the ordinary retry cadence, including when
                     // every remaining sender drops while this actor is asleep.
@@ -11344,6 +11346,8 @@ impl RibManager {
             } else {
                 // No timers needed — wait for a route update or query.
                 tokio::select! {
+                    () = async { self.vpn_best_changes_tx.as_ref().expect("guarded").closed().await },
+                        if self.vpn_best_changes_tx.is_some() => self.vpn_best_changes_tx = None,
                     readiness = Self::receive_readiness_query(&mut self.readiness_rx) => {
                         match readiness {
                             Some(query) => self.serve_readiness_query(query).await,

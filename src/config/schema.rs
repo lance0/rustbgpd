@@ -172,14 +172,14 @@ pub struct Config {
     /// empty config requires a restart.
     #[serde(default)]
     pub fib_tables: Vec<FibTableConfig>,
-    /// Alpha Linux VRFs for `SRv6` VPN export. Restart required.
+    /// Alpha Linux VRFs for `SRv6` VPN import and export, keyed by table ID.
     #[serde(default)]
     pub vrfs: Vec<VrfConfig>,
-    /// Alpha global `SRv6` settings. Absent by default. Restart required.
+    /// Alpha global `SRv6` settings. Absent by default.
     #[serde(default)]
     pub srv6: Option<Srv6Config>,
     /// Alpha `SRv6` locators whose prefixes carry per-VRF SIDs. Empty by
-    /// default. Restart required.
+    /// default.
     #[serde(default)]
     pub srv6_locators: Vec<Srv6LocatorConfig>,
     /// Optional rustbgpd-managed EVPN Linux netdev lifecycle

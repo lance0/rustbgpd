@@ -153,6 +153,7 @@ async fn restart_requires_whole_shape_and_receipt_and_preserves_survivors_until_
         .recover(
             [exact, encap(2, Mode::Encap), encap(3, Mode::EncapRed)],
             false,
+            &mut MockHost::new(&dir),
         )
         .await
         .unwrap();
@@ -258,15 +259,92 @@ async fn ambiguous_recovery_neither_adopts_nor_frees_an_unproven_slot() {
     book.sync().unwrap();
     drop(book);
     let mut book = EncapBook::open(&receipts, 10, 3).unwrap();
-    assert_eq!(book.recover([], true).await.unwrap(), []);
+    assert_eq!(
+        book.recover([], true, &mut MockHost::new(&dir))
+            .await
+            .unwrap(),
+        []
+    );
     assert_ne!(book.reserve(route(2), 3).unwrap(), slot);
     book.check(slot, route(1), 3).unwrap();
     drop(book);
     let mut book = EncapBook::open(&receipts, 10, 3).unwrap();
     assert_eq!(
-        book.recover([route(1)], false).await.unwrap(),
+        book.recover([route(1)], false, &mut MockHost::new(&dir))
+            .await
+            .unwrap(),
         [(route(1), slot)]
     );
+}
+fn make_plan(red_imports: &str, blue_imports: &str, swapped: bool, full: bool) -> ResolvedSrv6 {
+    let mut header = EDGE
+        .split("[[vrfs]]")
+        .next()
+        .expect("header before vrfs")
+        .to_string();
+    if full {
+        header = header.replace(
+            "underlay_device = \"uplink\"",
+            "underlay_device = \"uplink\"\nencapsulation = \"full\"",
+        );
+    }
+    let red_imports = if red_imports.is_empty() {
+        String::new()
+    } else {
+        format!("import_route_targets = [{red_imports}]\n")
+    };
+    let blue_imports = if blue_imports.is_empty() {
+        String::new()
+    } else {
+        format!("import_route_targets = [{blue_imports}]\n")
+    };
+    let red = format!(
+        "[[vrfs]]\nname = \"red\"\ndevice = \"red\"\ntable_id = 10\nrd = \"65001:10\"\nexport_route_targets = [\"65001:10\"]\n{red_imports}locator = \"site\"\n\n"
+    );
+    let blue = format!(
+        "[[vrfs]]\nname = \"blue\"\ndevice = \"blue\"\ntable_id = 11\nrd = \"65001:11\"\nexport_route_targets = [\"65001:11\"]\n{blue_imports}locator = \"site\"\nsid_behavior = \"per_family\"\n"
+    );
+    if swapped {
+        plan(&format!("{header}{blue}{red}"))
+    } else {
+        plan(&format!("{header}{red}{blue}"))
+    }
+}
+
+fn row_with(n: u8, rd: &str, target: &str) -> VpnRibRoute {
+    let (attr, label) = PathAttribute::srv6_l3_service(
+        service(),
+        20,
+        Srv6SidStructure::with_transposition(32, 16, 16, 0, 16, 48),
+    )
+    .unwrap();
+    let peer = "fd00:222::2".parse().unwrap();
+    VpnRibRoute {
+        nlri: VpnNlri {
+            labels: vec![label],
+            route_distinguisher: rd.parse().unwrap(),
+            prefix: prefix(n),
+        },
+        peer: PeerId::from_addr(peer),
+        next_hop: peer,
+        peer_router_id: [192, 0, 2, 2].into(),
+        link_local_next_hop: None,
+        next_hop_scope: None,
+        attributes: AttrSet::new(vec![
+            PathAttribute::ExtendedCommunities(vec![
+                target
+                    .parse::<rustbgpd_evpn::RouteTarget>()
+                    .unwrap()
+                    .to_extended_community(),
+            ]),
+            attr,
+        ]),
+        received_at: std::time::Instant::now(),
+        origin_type: RouteOrigin::Ibgp,
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id: 0,
+    }
 }
 
 struct MockIo {
@@ -371,6 +449,131 @@ impl write::KernelIo for MockIo {
     }
 }
 
+struct MockHost {
+    kernel: MockIo,
+    watch_calls: Vec<Vec<u32>>,
+    event_txs: Vec<broadcast::Sender<Option<EncapChange>>>,
+    links: BTreeMap<u32, BTreeSet<u32>>,
+    snapshot_error: bool,
+}
+
+impl MockHost {
+    fn new(dir: &tempfile::TempDir) -> Self {
+        Self {
+            kernel: MockIo::new(dir),
+            watch_calls: Vec::new(),
+            event_txs: Vec::new(),
+            links: BTreeMap::new(),
+            snapshot_error: false,
+        }
+    }
+}
+
+impl Host for MockHost {
+    async fn flush(
+        &mut self,
+        table: &mut Table,
+        stop: Option<&crate::srv6_edge::CancellationToken>,
+    ) {
+        table.flush(&mut self.kernel, None, stop).await;
+    }
+    fn encap_events(&mut self, tables: Vec<u32>) -> broadcast::Receiver<Option<EncapChange>> {
+        self.watch_calls.push(tables);
+        let (tx, rx) = broadcast::channel(2048);
+        self.event_txs.push(tx);
+        debug_assert!(!self.event_txs.is_empty());
+        rx
+    }
+}
+
+impl super::super::receipt::EncapCleanup for MockHost {
+    async fn encap_state(&mut self, route: &Route) -> Result<EncapState, String> {
+        write::KernelIo::encap_state(&mut self.kernel, route)
+            .await
+            .map_err(|error| error.to_string())
+    }
+    fn receipts(&self) -> &Receipts {
+        &self.kernel.receipts
+    }
+    fn vrf_links(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<BTreeMap<u32, BTreeSet<u32>>, String>> {
+        std::future::ready(Ok(self.links.clone()))
+    }
+    async fn encap_snapshot(&mut self, table: u32) -> Result<Vec<Route>, String> {
+        tokio::task::yield_now().await;
+        if self.snapshot_error {
+            return Err("snapshot failed".into());
+        }
+        Ok(self
+            .kernel
+            .rows
+            .iter()
+            .filter(|row| matches!(row, Route::Encap { table: t, .. } if *t == table))
+            .copied()
+            .collect())
+    }
+    async fn encap_delete_confirmed(&mut self, route: &Route) -> Result<(), String> {
+        write::KernelIo::encap_delete_confirmed(&mut self.kernel, route)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+type FakeRib = (
+    Rib,
+    Arc<Mutex<Vec<VpnRibRoute>>>,
+    Arc<Mutex<usize>>,
+    broadcast::Sender<rustbgpd_wire::VpnRouteKey>,
+);
+fn fake_rib() -> FakeRib {
+    let (tx, mut rx) = mpsc::channel(64);
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let pages = Arc::new(Mutex::new(0));
+    let (changes, _) = broadcast::channel(64);
+    let route_state = Arc::clone(&routes);
+    let page_count = Arc::clone(&pages);
+    let change_tx = changes.clone();
+    tokio::spawn(async move {
+        while let Some(op) = rx.recv().await {
+            match op {
+                RibUpdate::SubscribeVpnChanges { reply } => {
+                    let _ = reply.send(change_tx.subscribe());
+                }
+                RibUpdate::QueryVpnBestPage { after, reply } => {
+                    *page_count.lock().unwrap() += 1;
+                    let rows = if after.is_none() {
+                        route_state.lock().unwrap().clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = reply.send((rows, None));
+                }
+                RibUpdate::QueryVpnBest { keys, reply } => {
+                    let state = route_state.lock().unwrap();
+                    let rows = keys
+                        .iter()
+                        .filter_map(|key| state.iter().find(|row| row.nlri.key() == *key).cloned())
+                        .collect();
+                    let _ = reply.send(rows);
+                }
+                _ => panic!("unexpected RIB command"),
+            }
+        }
+    });
+    (tx, routes, pages, changes)
+}
+
+async fn settle(imports: &mut Imports, rib: &Rib) {
+    for _ in 0..2 {
+        imports
+            .feed
+            .apply(rib, Vec::new(), &mut imports.tables)
+            .await
+            .unwrap();
+    }
+}
+
 fn bind(table: &mut Table, receipts: &Receipts, vrf_index: u32) {
     table.book = Some(EncapBook::open(receipts, table.id, vrf_index).unwrap());
     table.set_binding(Some((2, vrf_index)), Some(true));
@@ -386,24 +589,749 @@ async fn flush_table(table: &mut Table, io: &mut MockIo, vrf: &Vrf) {
     }
 }
 
+#[tokio::test]
+async fn retarget_walk_preserves_installed_rows_until_selection_and_only_differs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rib, routes, pages, _changes) = fake_rib();
+    let old_plan = make_plan("\"65001:11\", \"65001:13\"", "", false, false);
+    let new_plan = make_plan("\"65001:12\", \"65001:13\"", "", false, false);
+    *routes.lock().unwrap() = vec![
+        row_with(1, "65001:100", "65001:11"),
+        row_with(2, "65001:100", "65001:12"),
+        row_with(3, "65001:100", "65001:13"),
+    ];
+    let mut host = MockHost::new(&dir);
+    let old_vrfs = Vrf::resolve(old_plan.clone());
+    let mut current = Imports::start_with(&old_plan, &rib, &mut host)
+        .await
+        .unwrap();
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        bind(table, &host.kernel.receipts, 3);
+    }
+    settle(current.as_mut().unwrap(), &rib).await;
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        flush_table(table, &mut host.kernel, &old_vrfs[0]).await;
+    }
+    assert_eq!(host.kernel.rows.len(), 2);
+    let before = host.kernel.rows.clone();
+    host.kernel.log.clear();
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        table.retry.insert(prefix(3));
+        table.retry_state = RetryState::Waiting;
+    }
+    let watches = host.watch_calls.len();
+    let page_before = *pages.lock().unwrap();
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+        .await
+        .unwrap();
+    {
+        let table = &current.as_ref().unwrap().tables[&10];
+        assert!(table.entries[&prefix(1)].installed.is_some());
+        assert!(table.entries[&prefix(3)].installed.is_some());
+        assert!(table.retry.contains(&prefix(3)));
+        assert_eq!(table.retry_state, RetryState::Waiting);
+        assert_eq!(table.mode, Mode::EncapRed);
+    }
+    assert_eq!(host.watch_calls.len(), watches);
+    assert_eq!(host.kernel.rows, before);
+    settle(current.as_mut().unwrap(), &rib).await;
+    assert!(*pages.lock().unwrap() > page_before);
+    {
+        let table = &current.as_ref().unwrap().tables[&10];
+        assert!(table.entries[&prefix(1)].sid.is_none());
+        assert!(table.entries[&prefix(2)].sid.is_some());
+        assert!(table.entries[&prefix(3)].sid.is_some());
+    }
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        flush_table(table, &mut host.kernel, &old_vrfs[0]).await;
+    }
+    assert_eq!(host.kernel.rows.len(), 2);
+    assert_eq!(host.kernel.ops("delete"), 1);
+    assert_eq!(host.kernel.ops("add"), 1);
+    assert_eq!(host.kernel.ops("replace"), 0);
+    host.kernel.log.clear();
+    let page_settled = *pages.lock().unwrap();
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+        .await
+        .unwrap();
+    {
+        let imports = current.as_mut().unwrap();
+        imports
+            .feed
+            .apply(&rib, Vec::new(), &mut imports.tables)
+            .await
+            .unwrap();
+    }
+    assert_eq!(*pages.lock().unwrap(), page_settled);
+    assert_eq!(host.kernel.log, [] as [&str; 0]);
+}
+
+#[tokio::test]
+async fn removing_a_table_drains_only_it_updates_indices_and_drops_silently() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rib, routes, pages, _changes) = fake_rib();
+    let old_plan = make_plan("\"65001:11\"", "\"65001:12\"", false, false);
+    let new_plan = make_plan("", "\"65001:12\"", true, false);
+    *routes.lock().unwrap() = vec![
+        row_with(1, "65001:100", "65001:11"),
+        row_with(2, "65001:100", "65001:12"),
+    ];
+    let mut host = MockHost::new(&dir);
+    let old_vrfs = Vrf::resolve(old_plan.clone());
+    let mut current = Imports::start_with(&old_plan, &rib, &mut host)
+        .await
+        .unwrap();
+    {
+        let imports = current.as_mut().unwrap();
+        let red = imports.tables.get_mut(&10).unwrap();
+        bind(red, &host.kernel.receipts, 3);
+        let blue = imports.tables.get_mut(&11).unwrap();
+        bind(blue, &host.kernel.receipts, 4);
+    }
+    settle(current.as_mut().unwrap(), &rib).await;
+    {
+        let imports = current.as_mut().unwrap();
+        let red = imports.tables.get_mut(&10).unwrap();
+        flush_table(red, &mut host.kernel, &old_vrfs[0]).await;
+        let blue = imports.tables.get_mut(&11).unwrap();
+        flush_table(blue, &mut host.kernel, &old_vrfs[1]).await;
+    }
+    assert_eq!(host.kernel.rows.len(), 2);
+    host.kernel.log.clear();
+    let page_before = *pages.lock().unwrap();
+    assert_eq!(host.watch_calls.len(), 1);
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+        .await
+        .unwrap();
+    assert_eq!(host.kernel.ops("delete"), 1);
+    assert_eq!(host.kernel.ops("add") + host.kernel.ops("replace"), 0);
+    assert_eq!(host.kernel.rows.len(), 1);
+    assert_eq!(host.watch_calls.last().unwrap().as_slice(), &[11u32][..]);
+    {
+        let imports = current.as_ref().unwrap();
+        let table = &imports.tables[&11];
+        assert_eq!(table.index, 0);
+        assert!(table.entries[&prefix(2)].installed.is_some());
+        assert!(table.book.is_some());
+        assert!(!imports.tables.contains_key(&10));
+    }
+    {
+        let imports = current.as_mut().unwrap();
+        imports
+            .feed
+            .apply(&rib, Vec::new(), &mut imports.tables)
+            .await
+            .unwrap();
+    }
+    assert_eq!(*pages.lock().unwrap(), page_before);
+    let empty = plan("");
+    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+        .await
+        .unwrap();
+    assert!(current.is_none());
+    assert_eq!(host.kernel.rows, []);
+    assert_eq!(host.watch_calls.last().unwrap().as_slice(), [] as [u32; 0]);
+    assert!(
+        !EncapBook::open(&host.kernel.receipts, 10, 3)
+            .unwrap()
+            .has_slots()
+    );
+    assert!(
+        !EncapBook::open(&host.kernel.receipts, 11, 4)
+            .unwrap()
+            .has_slots()
+    );
+    let watches = host.watch_calls.len();
+    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+        .await
+        .unwrap();
+    assert!(current.is_none());
+    assert_eq!(host.watch_calls.len(), watches);
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+        .await
+        .unwrap();
+    settle(current.as_mut().unwrap(), &rib).await;
+    let table = &current.as_ref().unwrap().tables[&11];
+    assert_eq!(table.index, 0);
+    assert!(table.entries[&prefix(2)].sid.is_some());
+    assert!(!table.entries.contains_key(&prefix(1)));
+    assert_eq!(host.watch_calls.last().unwrap().as_slice(), &[11u32][..]);
+}
+
+#[tokio::test]
+async fn failed_drain_keeps_remaining_table_and_retry_finishes_without_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rib, routes, pages, _changes) = fake_rib();
+    let old_plan = make_plan("\"65001:11\"", "\"65001:12\"", false, false);
+    *routes.lock().unwrap() = vec![
+        row_with(1, "65001:100", "65001:11"),
+        row_with(2, "65001:100", "65001:12"),
+    ];
+    let mut host = MockHost::new(&dir);
+    let old_vrfs = Vrf::resolve(old_plan.clone());
+    let mut current = Imports::start_with(&old_plan, &rib, &mut host)
+        .await
+        .unwrap();
+    {
+        let imports = current.as_mut().unwrap();
+        let red = imports.tables.get_mut(&10).unwrap();
+        bind(red, &host.kernel.receipts, 3);
+        let blue = imports.tables.get_mut(&11).unwrap();
+        bind(blue, &host.kernel.receipts, 4);
+    }
+    settle(current.as_mut().unwrap(), &rib).await;
+    {
+        let imports = current.as_mut().unwrap();
+        let red = imports.tables.get_mut(&10).unwrap();
+        flush_table(red, &mut host.kernel, &old_vrfs[0]).await;
+        let blue = imports.tables.get_mut(&11).unwrap();
+        flush_table(blue, &mut host.kernel, &old_vrfs[1]).await;
+    }
+    host.kernel.log.clear();
+    host.kernel.fail_delete = Some((11, [10, 0, 2, 0].into()));
+    let empty = plan("");
+    let error = Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("table 11"), "{error}");
+    assert_eq!(host.kernel.ops("delete"), 1);
+    assert_eq!(host.kernel.rows.len(), 1);
+    {
+        let imports = current.as_ref().unwrap();
+        assert!(!imports.tables.contains_key(&10));
+        let table = &imports.tables[&11];
+        assert_eq!(table.counts.installed_routes, 1);
+        assert!(table.entries[&prefix(2)].installed.is_some());
+        assert!(table.book.is_some());
+        let mut kept = old_plan.clone();
+        kept.vrfs.clear();
+        let mut ids = BTreeSet::new();
+        current
+            .as_mut()
+            .unwrap()
+            .retain_pending(&mut ids, &old_plan, &mut kept);
+        assert_eq!(ids, BTreeSet::from([11]));
+        assert_eq!(kept.vrfs[0].table_id, 11);
+        assert_eq!(current.as_ref().unwrap().tables[&11].index, 0);
+    }
+    {
+        let imports = current.as_mut().unwrap();
+        drain_with(&mut imports.tables, &mut host).await.unwrap();
+    }
+    assert_eq!(host.kernel.ops("delete"), 2);
+    assert_eq!(host.kernel.rows, []);
+    assert_eq!(
+        current.as_ref().unwrap().tables[&11]
+            .counts
+            .installed_routes,
+        0
+    );
+    let pages_before = *pages.lock().unwrap();
+    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+        .await
+        .unwrap();
+    assert!(current.is_none());
+    assert_eq!(host.kernel.rows, []);
+    assert_eq!(*pages.lock().unwrap(), pages_before);
+    assert!(
+        !EncapBook::open(&host.kernel.receipts, 10, 3)
+            .unwrap()
+            .has_slots()
+    );
+    assert!(
+        !EncapBook::open(&host.kernel.receipts, 11, 4)
+            .unwrap()
+            .has_slots()
+    );
+}
+
+#[tokio::test]
+async fn full_mode_change_replaces_rows_only_after_sweep_without_a_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rib, routes, pages, _changes) = fake_rib();
+    let old_plan = make_plan("\"65001:11\"", "", false, false);
+    let new_plan = make_plan("\"65001:11\"", "", false, true);
+    *routes.lock().unwrap() = vec![row_with(1, "65001:100", "65001:11")];
+    let mut host = MockHost::new(&dir);
+    let old_vrfs = Vrf::resolve(old_plan.clone());
+    let mut current = Imports::start_with(&old_plan, &rib, &mut host)
+        .await
+        .unwrap();
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        bind(table, &host.kernel.receipts, 3);
+    }
+    settle(current.as_mut().unwrap(), &rib).await;
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        flush_table(table, &mut host.kernel, &old_vrfs[0]).await;
+    }
+    assert_eq!(host.kernel.rows.len(), 1);
+    assert!(matches!(
+        host.kernel.rows[0],
+        Route::Encap {
+            mode: Mode::EncapRed,
+            ..
+        }
+    ));
+    host.kernel.log.clear();
+    let page_before = *pages.lock().unwrap();
+    let watches = host.watch_calls.len();
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+        .await
+        .unwrap();
+    {
+        let imports = current.as_mut().unwrap();
+        let table = &imports.tables[&10];
+        assert_eq!(table.mode, Mode::Encap);
+        assert!(table.scan.is_some());
+        assert_eq!(table.counts.installed_routes, 1);
+    }
+    assert_eq!(host.kernel.log, [] as [&str; 0]);
+    assert_eq!(host.watch_calls.len(), watches);
+    {
+        let imports = current.as_mut().unwrap();
+        imports
+            .feed
+            .apply(&rib, Vec::new(), &mut imports.tables)
+            .await
+            .unwrap();
+    }
+    assert_eq!(*pages.lock().unwrap(), page_before);
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        flush_table(table, &mut host.kernel, &old_vrfs[0]).await;
+    }
+    assert_eq!(host.kernel.rows.len(), 1);
+    assert!(matches!(
+        host.kernel.rows[0],
+        Route::Encap {
+            mode: Mode::Encap,
+            ..
+        }
+    ));
+    assert_eq!(host.kernel.ops("replace"), 1);
+    assert_eq!(host.kernel.ops("delete") + host.kernel.ops("add"), 0);
+    host.kernel.log.clear();
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+        .await
+        .unwrap();
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        assert!(table.scan.is_none());
+        assert!(table.pending.is_empty());
+    }
+    assert_eq!(host.kernel.log, [] as [&str; 0]);
+}
+
+#[tokio::test]
+async fn partial_drain_undo_reinstalls_missing_import_without_a_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rib, routes, pages, _changes) = fake_rib();
+    let old_plan = make_plan("\"65001:11\"", "", false, false);
+    let removing_plan = make_plan("", "", false, false);
+    *routes.lock().unwrap() = vec![
+        row_with(1, "65001:100", "65001:11"),
+        row_with(2, "65001:100", "65001:11"),
+    ];
+    let mut host = MockHost::new(&dir);
+    let old_vrfs = Vrf::resolve(old_plan.clone());
+    let mut current = Imports::start_with(&old_plan, &rib, &mut host)
+        .await
+        .unwrap();
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        bind(table, &host.kernel.receipts, 3);
+    }
+    settle(current.as_mut().unwrap(), &rib).await;
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        flush_table(table, &mut host.kernel, &old_vrfs[0]).await;
+    }
+    assert_eq!(host.kernel.rows.len(), 2);
+    host.kernel.log.clear();
+    host.kernel.fail_delete = Some((10, [10, 0, 2, 0].into()));
+    let error = Imports::reconfigure_with(&mut current, &removing_plan, &rib, &mut host, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("table 10"), "{error}");
+    assert_eq!(host.kernel.ops("delete"), 1);
+    assert_eq!(host.kernel.rows.len(), 1);
+    {
+        let table = &current.as_ref().unwrap().tables[&10];
+        assert_eq!(table.counts.installed_routes, 1);
+        assert!(table.entries[&prefix(1)].installed.is_none());
+        assert!(table.entries[&prefix(2)].installed.is_some());
+        assert!(table.scan.is_some());
+    }
+    let page_before = *pages.lock().unwrap();
+    Imports::reconfigure_with(&mut current, &old_plan, &rib, &mut host, None)
+        .await
+        .unwrap();
+    {
+        let imports = current.as_mut().unwrap();
+        imports
+            .feed
+            .apply(&rib, Vec::new(), &mut imports.tables)
+            .await
+            .unwrap();
+    }
+    assert_eq!(*pages.lock().unwrap(), page_before);
+    assert_eq!(host.kernel.rows.len(), 1);
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        assert!(table.scan.is_some());
+        table.pending.append(&mut table.retry);
+        flush_table(table, &mut host.kernel, &old_vrfs[0]).await;
+    }
+    assert_eq!(host.kernel.rows.len(), 2);
+    assert_eq!(host.kernel.ops("add"), 1);
+    {
+        let table = &current.as_ref().unwrap().tables[&10];
+        assert_eq!(table.counts.installed_routes, 2);
+        assert!(table.entries[&prefix(1)].installed.is_some());
+        assert!(table.entries[&prefix(2)].installed.is_some());
+    }
+}
+
+#[tokio::test]
+async fn removing_unready_import_tables_drains_receipted_rows_with_identity_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rib, _routes, _pages, _changes) = fake_rib();
+    let imported = make_plan("\"65001:11\"", "\"65001:12\"", false, false);
+    let mut host = MockHost::new(&dir);
+    let red = Route::encap(
+        [10, 0, 1, 0].into(),
+        24,
+        10,
+        service(),
+        Mode::EncapRed,
+        2,
+        SID_METRIC,
+    );
+    let blue = Route::encap(
+        [10, 0, 2, 0].into(),
+        24,
+        11,
+        service(),
+        Mode::EncapRed,
+        4,
+        SID_METRIC,
+    );
+    {
+        let mut red_book = EncapBook::open(&host.kernel.receipts, 10, 3).unwrap();
+        red_book.reserve(red, 3).unwrap();
+        red_book.sync().unwrap();
+        let mut blue_book = EncapBook::open(&host.kernel.receipts, 11, 4).unwrap();
+        blue_book.reserve(blue, 4).unwrap();
+        blue_book.sync().unwrap();
+    }
+    let sid: Ipv6Addr = "fd00:1:1::1".parse().unwrap();
+    drop(
+        host.kernel
+            .receipts
+            .open(
+                sid,
+                rustbgpd_evpn_linux::linux::srv6::Behavior::Dt46,
+                10,
+                Some((7, 3)),
+            )
+            .unwrap(),
+    );
+    host.links.entry(11).or_default().insert(4);
+    host.kernel.rows = vec![red, blue];
+    let mut current = Imports::start_with(&imported, &rib, &mut host)
+        .await
+        .unwrap();
+    {
+        let imports = current.as_ref().unwrap();
+        assert!(imports.tables[&10].book.is_none());
+        assert!(imports.tables[&11].book.is_none());
+    }
+    host.snapshot_error = true;
+    Imports::reconfigure_with(&mut current, &plan(""), &rib, &mut host, None)
+        .await
+        .unwrap_err();
+    assert_eq!(host.kernel.rows, [red, blue]);
+    host.snapshot_error = false;
+    // Two interfaces in one table, and a book without a recorded identity.
+    host.links.insert(10, BTreeSet::from([3, 99]));
+    host.links.insert(11, BTreeSet::from([98]));
+    Imports::reconfigure_with(&mut current, &plan(""), &rib, &mut host, None)
+        .await
+        .unwrap_err();
+    assert_eq!(host.kernel.rows, [red, blue]);
+    host.links.remove(&10);
+    host.links.insert(11, BTreeSet::from([4]));
+    host.kernel.fail_delete = Some((10, [10, 0, 1, 0].into()));
+    let empty = plan("");
+    let error = Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("table 10"), "{error}");
+    {
+        let imports = current.as_ref().unwrap();
+        assert!(imports.tables.contains_key(&10));
+        assert!(!imports.tables.contains_key(&11));
+    }
+    assert_eq!(host.kernel.rows, [red]);
+    assert!(
+        EncapBook::open(&host.kernel.receipts, 10, 3)
+            .unwrap()
+            .has_slots()
+    );
+    Imports::reconfigure_with(&mut current, &empty, &rib, &mut host, None)
+        .await
+        .unwrap();
+    assert!(current.is_none());
+    assert_eq!(host.kernel.rows, []);
+    assert!(
+        !EncapBook::open(&host.kernel.receipts, 10, 3)
+            .unwrap()
+            .has_slots()
+    );
+    assert!(
+        !EncapBook::open(&host.kernel.receipts, 11, 4)
+            .unwrap()
+            .has_slots()
+    );
+}
+
+#[tokio::test]
+async fn replacing_the_drift_receiver_audits_retained_tables_for_lost_invalidations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rib, routes, _pages, _changes) = fake_rib();
+    let old_plan = make_plan("\"65001:11\"", "\"65001:12\"", false, false);
+    let new_plan = make_plan("", "\"65001:12\"", false, false);
+    *routes.lock().unwrap() = vec![
+        row_with(1, "65001:100", "65001:11"),
+        row_with(2, "65001:100", "65001:12"),
+    ];
+    let mut host = MockHost::new(&dir);
+    let old_vrfs = Vrf::resolve(old_plan.clone());
+    let mut current = Imports::start_with(&old_plan, &rib, &mut host)
+        .await
+        .unwrap();
+    {
+        let imports = current.as_mut().unwrap();
+        let red = imports.tables.get_mut(&10).unwrap();
+        bind(red, &host.kernel.receipts, 3);
+        let blue = imports.tables.get_mut(&11).unwrap();
+        bind(blue, &host.kernel.receipts, 4);
+    }
+    settle(current.as_mut().unwrap(), &rib).await;
+    {
+        let imports = current.as_mut().unwrap();
+        let red = imports.tables.get_mut(&10).unwrap();
+        flush_table(red, &mut host.kernel, &old_vrfs[0]).await;
+        let blue = imports.tables.get_mut(&11).unwrap();
+        flush_table(blue, &mut host.kernel, &old_vrfs[1]).await;
+    }
+    assert_eq!(host.kernel.rows.len(), 2);
+    let lost = host
+        .kernel
+        .rows
+        .iter()
+        .find(|row| matches!(row, Route::Encap { table: 11, .. }))
+        .copied()
+        .unwrap();
+    host.kernel.rows.retain(|row| *row != lost);
+    let sender = host.event_txs[0].clone();
+    let dummy = EncapChange {
+        table: 11,
+        prefix: [10, 9, 0, 1].into(),
+        len: 32,
+        current: None,
+    };
+    for _ in 0..2047 {
+        sender.send(Some(dummy)).unwrap();
+    }
+    let target = EncapChange {
+        table: 11,
+        prefix: [10, 0, 2, 0].into(),
+        len: 24,
+        current: None,
+    };
+    sender.send(Some(target)).unwrap();
+    Imports::reconfigure_with(&mut current, &new_plan, &rib, &mut host, None)
+        .await
+        .unwrap();
+
+    host.kernel.log.clear();
+    let new_vrfs = Vrf::resolve(new_plan);
+    {
+        let table = current.as_mut().unwrap().tables.get_mut(&11).unwrap();
+        flush_table(table, &mut host.kernel, &new_vrfs[1]).await;
+    }
+    assert!(
+        host.kernel.rows.contains(&lost),
+        "ownership audit must repair the lost row"
+    );
+    assert_eq!(host.kernel.rows.len(), 1);
+    assert_eq!(host.kernel.ops("add"), 1);
+}
+
+#[tokio::test]
+async fn failed_import_removal_does_not_block_a_retained_withdrawal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rib, routes, _, changes) = fake_rib();
+    let old = make_plan("\"65001:11\"", "\"65001:12\"", false, false);
+    let mut next = old.clone();
+    next.vrfs.pop();
+    let red = row_with(1, "65001:100", "65001:11");
+    let key = red.nlri.key();
+    *routes.lock().unwrap() = vec![red, row_with(2, "65001:100", "65001:12")];
+    let mut host = MockHost::new(&dir);
+    let vrfs = Vrf::resolve(old.clone());
+    let mut current = Imports::start_with(&old, &rib, &mut host).await.unwrap();
+    let imports = current.as_mut().unwrap();
+    settle(imports, &rib).await;
+    for table in imports.tables.values_mut() {
+        bind(table, &host.kernel.receipts, 3);
+        flush_table(table, &mut host.kernel, &vrfs[table.index]).await;
+    }
+    assert_eq!(host.kernel.rows.len(), 2);
+    host.kernel.fail_delete = Some((11, [10, 0, 2, 0].into()));
+    Imports::reconfigure_with(&mut current, &next, &rib, &mut host, None)
+        .await
+        .unwrap_err();
+    let imports = current.as_mut().unwrap();
+    let kept = super::super::live::retained_tables(&old, &next);
+    for table in imports.tables.values_mut() {
+        table.draining = !kept.contains_key(&table.id);
+    }
+    routes.lock().unwrap().remove(0);
+    changes.send(key).unwrap();
+    let page = imports
+        .wait()
+        .await
+        .unwrap()
+        .expect("withdrawal must not wait for blue cleanup");
+    assert_eq!(page, [key]);
+    imports
+        .feed
+        .apply(&rib, page, &mut imports.tables)
+        .await
+        .unwrap();
+    for table in imports.tables.values_mut().filter(|t| t.busy()) {
+        flush_table(table, &mut host.kernel, &vrfs[table.index]).await;
+    }
+    assert_eq!(host.kernel.rows.len(), 1);
+    assert_eq!(imports.tables[&10].counts.installed_routes, 0);
+    assert_eq!(imports.tables[&11].counts.installed_routes, 1);
+}
+
+#[tokio::test]
+async fn link_churn_checks_the_tail_and_admits_a_withdrawal_between_audit_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut io = MockIo::new(&dir);
+    let vrf = Vrf::resolve(fixture()).remove(0);
+    let mut table = Table::new(0, 10, Mode::EncapRed);
+    bind(&mut table, &io.receipts, 3);
+    for n in 0..=u8::MAX {
+        table.select(prefix(n), Some(service()), vec![]);
+    }
+    let tail = VpnPrefix::v4([10, 1, 0, 0].into(), 24).unwrap();
+    table.select(tail, Some(service()), vec![]);
+    flush_table(&mut table, &mut io, &vrf).await;
+    assert_eq!(io.rows.len(), PAGE + 1);
+    let mut tables = BTreeMap::from([(10, table)]);
+    let (tx, rx) = broadcast::channel(4);
+    let mut drift = drift::Drift::new(rx);
+    let mut withdrew = false;
+    let mut checked_tail = false;
+    for _ in 0..3 {
+        tx.send(None).unwrap();
+        drift.poll(&mut tables);
+        let feed = async {
+            if withdrew {
+                std::future::pending().await
+            } else {
+                Ok(prefix(1))
+            }
+        };
+        let ready = next_page(&tables, feed).await.unwrap();
+        let table = tables.get_mut(&10).unwrap();
+        if let Some(p) = ready {
+            table.select(p, None, vec![]);
+            withdrew = true;
+        }
+        table.queue_page();
+        checked_tail |= table.pending.contains(&tail) && table.entries[&tail].verify;
+        table.flush(&mut io, Some(&vrf), None).await;
+    }
+    assert_eq!(io.ops("delete"), 1, "ready withdrawal starved");
+    assert!(checked_tail, "link notification restarted the audit");
+}
+
+#[tokio::test]
+async fn echo_overflow_settles_without_rewriting_unchanged_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let vrf = Vrf::resolve(fixture()).remove(0);
+    let (tx, rx) = broadcast::channel(4096);
+    let mut drift = drift::Drift::new(rx);
+    let mut tables = BTreeMap::new();
+    let mut kernels = BTreeMap::new();
+    for id in 10..60 {
+        let mut io = MockIo::new(&dir);
+        let mut table = Table::new(0, id, Mode::EncapRed);
+        bind(&mut table, &io.receipts, 3);
+        for n in 0..=u8::MAX {
+            table.select(prefix(n), Some(service()), vec![]);
+        }
+        flush_table(&mut table, &mut io, &vrf).await;
+        assert_eq!(io.ops("add"), PAGE);
+        for &row in &io.rows {
+            let Route::Encap {
+                table, prefix, len, ..
+            } = row
+            else {
+                unreachable!()
+            };
+            tx.send(Some(EncapChange {
+                table,
+                prefix,
+                len,
+                current: Some(row),
+            }))
+            .unwrap();
+        }
+        io.log.clear();
+        kernels.insert(id, io);
+        tables.insert(id, table);
+    }
+    drift.poll(&mut tables);
+    assert!(
+        tables
+            .values()
+            .all(|t| t.scan.as_ref().is_some_and(|s| s.verify))
+    );
+    // Overflow followed by 4096 buffered echoes, 512 notifications per turn.
+    for _ in 0..12 {
+        for (&id, table) in &mut tables {
+            table.queue_page();
+            table
+                .flush(kernels.get_mut(&id).unwrap(), Some(&vrf), None)
+                .await;
+        }
+        drift.poll(&mut tables);
+    }
+    assert!(
+        tables
+            .values()
+            .all(|t| !t.busy() && t.entries.values().all(|e| !e.verify && !e.echo_expected))
+    );
+    assert!(kernels.values().all(|io| io.log.is_empty()));
+}
+
 async fn retry_table(table: &mut Table, io: &mut MockIo, vrf: &Vrf) {
     table.schedule_retry();
     table.promote_retries();
     flush_table(table, io, vrf).await;
-}
-
-fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .flat_map(|entry| {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path)
-            } else {
-                vec![path]
-            }
-        })
-        .collect()
 }
 
 #[tokio::test]
@@ -501,6 +1429,20 @@ async fn unwritable_receipt_stops_additions_but_not_removals() {
     }
 }
 
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flat_map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn withdrawal_reports_kernel_error_until_delete_succeeds() {
     let dir = tempfile::tempdir().unwrap();
@@ -594,6 +1536,32 @@ fn an_unanswered_source_check_keeps_the_last_answer_for_the_same_binding() {
 }
 
 #[tokio::test]
+async fn routes_with_our_own_sid_are_rejected_and_a_locator_change_selects_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rib, routes, _pages, _changes) = fake_rib();
+    let plan = make_plan("\"65001:11\"", "", false, false);
+    // `service()` is remote for this plan, and local after the edit.
+    let mut moved = plan.clone();
+    moved.locators[0].prefix = Ipv6Prefix::new(service(), 48);
+    *routes.lock().unwrap() = vec![row_with(1, "65001:100", "65001:11")];
+    let mut host = MockHost::new(&dir);
+    let mut current = Imports::start_with(&plan, &rib, &mut host).await.unwrap();
+    for (plan, sid, rejected) in [
+        (&plan, Some(service()), None),
+        (&moved, None, Some(&1)),
+        (&plan, Some(service()), None),
+    ] {
+        Imports::reconfigure_with(&mut current, plan, &rib, &mut host, None)
+            .await
+            .unwrap();
+        settle(current.as_mut().unwrap(), &rib).await;
+        let table = &current.as_ref().unwrap().tables[&10];
+        assert_eq!(table.entries[&prefix(1)].sid, sid);
+        assert_eq!(table.counts.rejected_reasons.get("local_sid"), rejected);
+    }
+}
+
+#[tokio::test]
 async fn repeated_sweeps_still_reach_the_last_row() {
     let dir = tempfile::tempdir().unwrap();
     let mut io = MockIo::new(&dir);
@@ -651,15 +1619,13 @@ async fn a_stop_ends_a_walk_over_many_rds_and_each_rd_is_asked_once() {
             }
         }
     });
-    let (_events, drift_rx) = broadcast::channel(8);
-    let plan = fixture();
-    let mut imports = Imports {
-        feed: feed::Feed::subscribe(&tx, ImportPolicy::new(plan))
-            .await
-            .unwrap(),
-        drift: drift::Drift::new(drift_rx),
-        tables: BTreeMap::from([(10, Table::new(0, 10, Mode::EncapRed))]),
-    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = MockHost::new(&dir);
+    let plan = make_plan("\"65001:11\"", "", false, false);
+    let mut imports = Imports::start_with(&plan, &tx, &mut host)
+        .await
+        .unwrap()
+        .unwrap();
     for _ in 0..2 {
         assert!(imports.project_page(Vec::new(), &tx, &stop).await.unwrap());
     }
@@ -678,6 +1644,94 @@ async fn a_stop_ends_a_walk_over_many_rds_and_each_rd_is_asked_once() {
     let keys: Vec<_> = asked.concat();
     assert_eq!(keys.len(), 2000);
     assert!(keys.is_sorted_by(|a, b| a.route_distinguisher < b.route_distinguisher));
+}
+
+#[test]
+fn an_incomplete_import_slot_is_free_and_keeps_the_complete_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipts = Receipts::new(crate::srv6_edge::tests::directory(&dir)).unwrap();
+    let path = dir.path().join(receipts.encap_name(10));
+    let row = Route::encap(
+        [10, 0, 1, 0].into(),
+        24,
+        10,
+        service(),
+        Mode::EncapRed,
+        2,
+        SID_METRIC,
+    );
+    for complete in [0, 1] {
+        for torn in [0, 1, 31] {
+            let _ = std::fs::remove_file(&path);
+            let mut book = EncapBook::open(&receipts, 10, 3).unwrap();
+            if complete == 1 {
+                book.reserve(row, 3).unwrap();
+            }
+            drop(book);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(complete * 32 + torn)
+                .unwrap();
+            let book = EncapBook::open_existing(&receipts, 10, 3).unwrap().unwrap();
+            assert_eq!(book.has_slots(), complete == 1, "{torn}");
+            assert_eq!(book.matches_any(&[row]).unwrap(), complete == 1, "{torn}");
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), complete * 32);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stuck_import_removal_stays_paused_and_lets_other_edits_through() {
+    use crate::srv6_edge::{CancellationToken, live::Active, tests::directory};
+    // Blue leaves the plan, or only its imports are switched off.
+    for remove in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (rib, _, _, _) = fake_rib();
+        let old = make_plan("\"65001:11\"", "\"65001:12\"", false, false);
+        let mut next = make_plan("\"65001:99\"", "", false, false);
+        next.vrfs[0].rd = old.vrfs[1].rd;
+        next.vrfs[1].rd = old.vrfs[0].rd;
+        if remove {
+            next.vrfs.pop();
+        }
+        let next = std::sync::Arc::new(next);
+        let kernel = Linux::connect(&directory(&dir)).await.unwrap();
+        let held = dir.path().join("held");
+        drop(EncapBook::open(&kernel.receipts, 11, 3).unwrap());
+        std::fs::hard_link(dir.path().join(kernel.receipts.encap_name(11)), &held).unwrap();
+        let vrfs = Vrf::resolve(old.clone());
+        let mut active = Active::new(kernel, vrfs, std::sync::Arc::new(old.clone()), &rib)
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        for _ in 0..2 {
+            let error = active.change(&next, &rib, &stop).await.unwrap_err();
+            assert!(error.contains("table 11"), "{error}");
+            active.probe(&rib, &stop, Some(&next)).await.unwrap();
+            let imports = active.imports.as_ref().unwrap();
+            assert!(!imports.tables[&10].draining, "remove {remove}");
+            assert!(imports.tables[&11].draining, "remove {remove}");
+            assert_eq!(imports.tables[&11].index, 1);
+            assert_eq!(
+                imports.import_key.targets[&10],
+                next.vrfs[0].import_route_targets
+            );
+            assert_eq!(Some(active.vrfs[0].rd), next.vrfs[0].rd);
+        }
+        // An undo resumes the table in place.
+        let old = std::sync::Arc::new(old);
+        active.change(&old, &rib, &stop).await.unwrap();
+        active.probe(&rib, &stop, None).await.unwrap();
+        assert!(!active.imports.as_ref().unwrap().tables[&11].draining);
+        active.change(&next, &rib, &stop).await.unwrap_err();
+        std::fs::remove_file(held).unwrap();
+        active.change(&next, &rib, &stop).await.unwrap();
+        let imports = active.imports.as_ref().unwrap();
+        assert_eq!(imports.tables.keys().collect::<Vec<_>>(), [&10]);
+        assert_eq!(active.vrfs.len(), next.vrfs.len());
+    }
 }
 
 #[test]

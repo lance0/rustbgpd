@@ -2789,6 +2789,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         );
     }
     pin_unreconciled_daemon_runtime_fields(&mut new_config, current);
+    let srv6_runtime_change = config::pin_srv6_runtime_fields(&mut new_config, current);
     new_config.global.telemetry.grpc_tcp = live_grpc_tcp.cloned();
     new_config.global.telemetry.grpc_uds = live_grpc_uds.cloned();
     let (static_mss_pinned, interface_mss_pinned) =
@@ -3002,16 +3003,15 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              keeps its startup configuration until then."
         );
     }
-    let srv6_restart_sections = config::srv6_restart_sections(current, &desired_config);
+    let srv6_restart_sections = srv6_runtime_change.restart_sections();
     if !srv6_restart_sections.is_empty() {
         for section in &srv6_restart_sections {
             progress.pending_restart(section);
         }
         error!(
             sections = %srv6_restart_sections.join(", "),
-            "SRv6 VPN-edge settings changed — [[vrfs]], [srv6] and [[srv6_locators]] \
-             are read once at startup. Restart rustbgpd to apply; the running VRFs \
-             and SIDs stay until then."
+            "SRv6 VPN-edge settings include changes that require a restart — the pinned \
+             fields stay at their running values; live SRv6 edits in the same file still apply"
         );
     }
     // `[[fib_tables]]` is hot-applied to the running FIB reconciler below
@@ -3106,16 +3106,19 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // place. `diff_config_with` checks the same; what only the coordinator can
     // refuse is checked after its answer.
     let conflict = if !config::evpn_runtime_config_changed(&new_config, &running) {
-        None
+        config::fib_table_handoff_error(&new_config, &running)
     } else if evpn_runtime_apply.is_none()
         || config::classify_evpn_runtime_change(&running, &new_config).is_restart_required()
     {
         let mut held = new_config.clone();
         copy_evpn_runtime_fields(&mut held, &running);
-        held.validate_structure().err().map(|error| {
-            progress.pending_evpn_restart(&running, &new_config);
-            config::pinned_config_error(&error)
-        })
+        held.validate_structure()
+            .err()
+            .map(|error| {
+                progress.pending_evpn_restart(&running, &new_config);
+                config::pinned_config_error(&error)
+            })
+            .or_else(|| config::fib_table_handoff_error(&held, &running))
     } else {
         config::fib_table_handoff_error(&new_config, &running)
     };
@@ -3971,6 +3974,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // sequence. Carry their accepted-or-pinned state into partial snapshots
     // returned by authoritative partial receipts.
     copy_evpn_runtime_fields(&mut working_config, &new_config);
+    config::copy_srv6_runtime_fields(&mut working_config, &new_config);
 
     // The validation above saw the EVPN tables of the file. The running ones
     // can own a kernel table that the file gives to `[[fib_tables]]`.
@@ -16900,9 +16904,9 @@ remote_asn = 65002
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
-    async fn reload_pins_srv6_vrf_edits_to_startup_snapshot() {
+    async fn reload_applies_srv6_enable_and_disable_without_sessions() {
         let initial = baseline_toml();
-        let new_toml = format!(
+        let with_srv6 = format!(
             "{}\n[srv6]\nsource_address = \"fd00:111::1\"\nunderlay_device = \"lo\"\n\
              encapsulation = \"reduced\"\n\n[[srv6_locators]]\nname = \"loc1\"\n\
              prefix = \"fd00:1:1::/48\"\n\n[[vrfs]]\nname = \"red\"\n\
@@ -16910,44 +16914,89 @@ remote_asn = 65002
              export_route_targets = [\"65001:4200\"]\nlocator = \"loc1\"\n",
             baseline_toml()
         );
-        let trace: SighupReloadTraceHandle = Arc::default();
-        let (mut outcomes, tags) =
-            drive_reloads_traced(initial, &new_toml, 1, Some(trace.clone())).await;
-        let returned = outcomes
-            .pop()
-            .unwrap()
-            .expect("reload should return pinned runtime config");
-
-        assert!(
-            tags.is_empty(),
-            "SRv6-only edits are restart-required and must not reconcile peers: {tags:?}"
-        );
-        assert!(
-            returned.vrfs.is_empty(),
-            "runtime snapshot must keep the startup (empty) VRF set"
-        );
-        assert!(returned.srv6.is_none());
-        assert_eq!(returned.srv6_locators, []);
-        assert_eq!(returned.desired.vrfs.len(), 1);
-        assert!(returned.desired.srv6.is_some());
-        assert_eq!(returned.desired.srv6_locators.len(), 1);
-        let pending = &trace.lock().unwrap().pending_restart_required_fields;
-        for section in ["[[vrfs]]", "[srv6]", "[[srv6_locators]]"] {
+        for (from, to, expected_vrfs) in [
+            (initial, with_srv6.as_str(), 1usize),
+            (with_srv6.as_str(), initial, 0usize),
+        ] {
+            let trace: SighupReloadTraceHandle = Arc::default();
+            let (mut outcomes, tags) = drive_reloads_traced(from, to, 1, Some(trace.clone())).await;
+            let returned = outcomes
+                .pop()
+                .unwrap()
+                .expect("live SRv6 reload should acknowledge");
             assert!(
-                pending.iter().any(|field| field == section),
-                "missing {section} in {pending:?}"
+                tags.is_empty(),
+                "SRv6 edit must not touch sessions: {tags:?}"
+            );
+            assert_eq!(returned.vrfs.len(), expected_vrfs);
+            assert_eq!(returned.srv6.is_some(), expected_vrfs == 1);
+            assert_eq!(returned.srv6_locators.len(), expected_vrfs);
+            assert!(
+                trace
+                    .lock()
+                    .unwrap()
+                    .pending_restart_required_fields
+                    .is_empty()
+            );
+            assert!(
+                !config::diff_config(&returned, &returned.desired).has_any_changes(),
+                "the live runtime snapshot adopts the whole first-enable/disable file"
             );
         }
-        let remaining = config::diff_config(&returned, &returned.desired);
-        assert!(remaining.vrfs_changed);
-        assert!(remaining.srv6_changed);
-        assert!(remaining.srv6_locators_changed);
-        assert!(remaining.has_restart_required_changes());
-        let class = config::classify_config_transaction_v1(&remaining);
-        assert!(!class.is_committable());
-        assert_eq!(
-            class.restart_required_sections,
-            ["[[vrfs]]", "[srv6]", "[[srv6_locators]]"]
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn reload_pins_srv6_restart_fields_and_reports_them_on_a_second_reload() {
+        let srv6 = |device: &str, rd: &str| {
+            format!(
+                "{}\n[srv6]\nsource_address = \"fd00:111::1\"\nunderlay_device = \"lo\"\n\
+                 encapsulation = \"reduced\"\n\n[[srv6_locators]]\nname = \"loc1\"\n\
+                 prefix = \"fd00:1:1::/48\"\n\n[[vrfs]]\nname = \"red\"\n\
+                 device = \"{device}\"\ntable_id = 4200\nrd = \"{rd}\"\n\
+                 export_route_targets = [\"{rd}\"]\nlocator = \"loc1\"\n",
+                baseline_toml()
+            )
+        };
+        let initial = srv6("vrf-red", "65001:4200");
+        let new_toml = srv6("vrf-blue", "65001:4300");
+        let trace: SighupReloadTraceHandle = Arc::default();
+        let (outcomes, tags) =
+            drive_reloads_traced(&initial, &new_toml, 2, Some(trace.clone())).await;
+        assert!(
+            tags.is_empty(),
+            "SRv6 edit must not touch sessions: {tags:?}"
+        );
+        assert_eq!(outcomes.len(), 2);
+        for outcome in &outcomes {
+            let returned = outcome
+                .as_ref()
+                .expect("mixed SRv6 reload should acknowledge");
+            assert_eq!(returned.vrfs.len(), 1);
+            assert_eq!(
+                returned.vrfs[0].device, "vrf-red",
+                "the retained table keeps its running device"
+            );
+            assert_eq!(
+                returned.vrfs[0].rd.as_deref(),
+                Some("65001:4300"),
+                "the live RD change applies"
+            );
+            assert_eq!(returned.desired.vrfs[0].device, "vrf-blue");
+            let remaining = config::diff_config(returned, &returned.desired);
+            assert!(remaining.vrfs_changed);
+            assert!(!remaining.has_reload_applied_changes());
+            assert!(remaining.has_restart_required_changes());
+            assert!(remaining.srv6_runtime_change.vrfs.is_restart_required());
+            assert!(!remaining.srv6_runtime_change.vrfs.is_live());
+            let class = config::classify_config_transaction_v1(&remaining);
+            assert_eq!(class.supported_sections, Vec::<String>::new());
+            assert_eq!(class.restart_required_sections, ["[[vrfs]]"]);
+        }
+        let pending = &trace.lock().unwrap().pending_restart_required_fields;
+        assert!(
+            pending.iter().any(|field| field == "[[vrfs]]"),
+            "missing [[vrfs]] in {pending:?}"
         );
     }
 

@@ -43,6 +43,11 @@ impl Retry {
         Ok(answer)
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold(&mut self) {
+        self.defer(&io::Error::other("table 254 changed during dump"));
+    }
+
     fn defer(&mut self, cause: &io::Error) -> String {
         let reason = format!("{UNCLEAR}: {cause}; retry in 30s");
         self.waiting = Some((Instant::now() + BACKOFF, reason.clone()));

@@ -206,7 +206,7 @@
       }
     },
     "srv6": {
-      "description": "Alpha global `SRv6` settings. Absent by default. Restart required.",
+      "description": "Alpha global `SRv6` settings. Absent by default.",
       "anyOf": [
         {
           "$ref": "#/$defs/Srv6Config"
@@ -218,7 +218,7 @@
       "default": null
     },
     "srv6_locators": {
-      "description": "Alpha `SRv6` locators whose prefixes carry per-VRF SIDs. Empty by\ndefault. Restart required.",
+      "description": "Alpha `SRv6` locators whose prefixes carry per-VRF SIDs. Empty by\ndefault.",
       "type": "array",
       "default": [],
       "items": {
@@ -226,7 +226,7 @@
       }
     },
     "vrfs": {
-      "description": "Alpha Linux VRFs for `SRv6` VPN export. Restart required.",
+      "description": "Alpha Linux VRFs for `SRv6` VPN import and export, keyed by table ID.",
       "type": "array",
       "default": [],
       "items": {

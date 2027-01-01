@@ -16,6 +16,7 @@ struct Scope {
     // Sorted. Most prefixes have one RD, some have tens of thousands.
     rds: Vec<RouteDistinguisher>,
     tables: Vec<u32>,
+    projected: bool,
 }
 
 enum Walk {
@@ -45,6 +46,22 @@ impl Feed {
             index: BTreeMap::new(),
             walk: Walk::Discover(None),
         })
+    }
+    pub(super) fn replace_policy(&mut self, policy: ImportPolicy) {
+        self.policy = policy;
+        self.walk = Walk::Discover(None);
+    }
+    pub(super) fn update_policy(&mut self, policy: ImportPolicy) {
+        self.policy = policy;
+    }
+    pub(super) fn rewalk(&mut self) {
+        self.walk = Walk::Discover(None);
+    }
+    pub(super) fn prune_tables(&mut self, live: &BTreeSet<u32>) {
+        self.index.retain(|_, scope| {
+            scope.tables.retain(|id| live.contains(id));
+            !scope.projected || !scope.tables.is_empty()
+        });
     }
     pub async fn next(&mut self) -> Result<Vec<VpnRouteKey>, String> {
         if !matches!(self.walk, Walk::Live) {
@@ -188,6 +205,9 @@ impl Feed {
                 .push(reason(&rejection.reason));
         }
         for ((prefix, id), (sid, rejected)) in changes {
+            let Some(table) = tables.get_mut(&id) else {
+                continue;
+            };
             if sid.is_some() || !rejected.is_empty() {
                 self.index
                     .get_mut(&prefix)
@@ -195,14 +215,13 @@ impl Feed {
                     .tables
                     .push(id);
             }
-            tables
-                .get_mut(&id)
-                .expect("configured VRF")
-                .select(prefix, sid, rejected);
+            table.select(prefix, sid, rejected);
         }
         for p in prefixes {
             if self.index[&p].rds.is_empty() {
                 self.index.remove(&p);
+            } else {
+                self.index.get_mut(&p).expect("indexed").projected = true;
             }
         }
     }

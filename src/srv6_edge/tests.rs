@@ -46,16 +46,21 @@ pub(super) fn directory(dir: &tempfile::TempDir) -> Arc<PinnedRuntimeStateDirect
     Arc::new(PinnedRuntimeStateDirectory::prepare(dir.path()).unwrap())
 }
 
-// No runtime at all: an accidental spawn or opening a request driver fails.
-#[test]
-fn disabled_creates_no_owner_or_kernel_state() {
+#[tokio::test]
+async fn disabled_waits_without_kernel_state_or_a_vpn_subscription() {
     let dir = tempfile::tempdir().unwrap();
     let (rib, mut rx) = mpsc::channel(1);
-    assert!(spawn(plan(""), &rib, &directory(&dir)).is_none());
+    let (_tx, plans) = watch::channel(Arc::new(plan("")));
+    let pinned = directory(&dir);
+    let state = crate::forwarding_state::ForwardingState::new(&toml::from_str(SOURCE).unwrap());
+    let recover = check_startup_receipts(&state, &pinned);
+    assert!(!recover);
+    let mut owner = spawn(plans, recover, &rib, &pinned);
+    assert!(owner.withdraw().await);
+    assert!(owner.cleanup(true).await);
     assert!(rx.try_recv().is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
-
 struct Lab {
     quiet: bool,
     reads: usize,
@@ -64,6 +69,7 @@ struct Lab {
     present: bool,
     vrf_index: u32,
     reject_readback: bool,
+    import_read_error: Option<&'static str>,
     device_error: Option<DataplaneError>,
     source: watch::Sender<VrfPrefixes>,
     events: Arc<Mutex<Vec<&'static str>>>,
@@ -81,6 +87,7 @@ impl Lab {
             present: true,
             vrf_index: 9,
             reject_readback: false,
+            import_read_error: None,
             device_error: None,
             source: watch::channel(VrfPrefixes::Known(BTreeSet::from([prefix()]))).0,
             events: Arc::default(),
@@ -104,6 +111,12 @@ impl Lab {
     }
 }
 impl Kernel for Lab {
+    fn imports_clear(&mut self, _: u32) -> impl Future<Output = Result<bool, String>> {
+        std::future::ready(match self.import_read_error.take() {
+            Some(error) => Err(error.into()),
+            None => Ok(!self.rows.iter().any(|r| matches!(r, Route::Encap { .. }))),
+        })
+    }
     fn quiet(&self) -> bool {
         self.quiet
     }
@@ -171,6 +184,61 @@ async fn step(vrf: &mut Vrf, lab: &mut Lab, rib: &Rib) {
         .reconcile(lab, "uplink", rib, &CancellationToken::new())
         .await;
     vrf.report(result);
+}
+
+#[tokio::test]
+async fn import_identity_survives_unknown_read_and_blocks_table_reuse_until_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let cfg = EDGE.replace(
+        "export_route_targets",
+        "import_route_targets = [\"65001:99\"]\nexport_route_targets",
+    );
+    let mut vrf = Vrf::resolve(plan(&cfg)).remove(0);
+    step(&mut vrf, &mut lab, &rib).await;
+    assert!(vrf.status.ready);
+    let (sid, behavior) = vrf.services[0];
+    let path = dir.path().join(lab.receipts.sid_name(sid, behavior, 10));
+    lab.present = false;
+    lab.import_read_error = Some("snapshot failed");
+    step(&mut vrf, &mut lab, &rib).await;
+    assert!(lab.rows.is_empty() && path.exists());
+    assert!(vrf.status.reason.contains("snapshot failed"));
+    lab.present = true;
+    lab.vrf_index += 1;
+    lab.rows.push(Route::encap(
+        [10, 0, 1, 0].into(),
+        24,
+        10,
+        sid,
+        rustbgpd_evpn_linux::linux::srv6::Mode::EncapRed,
+        7,
+        SID_METRIC,
+    ));
+    step(&mut vrf, &mut lab, &rib).await;
+    assert!(!vrf.status.ready && path.exists());
+    assert!(vrf.status.reason.contains("import cleanup pending"));
+    lab.rows.clear();
+    step(&mut vrf, &mut lab, &rib).await;
+    assert!(!path.exists());
+    step(&mut vrf, &mut lab, &rib).await;
+    assert!(vrf.status.ready);
+    assert_eq!(vrf.claims[0].vrf_index, lab.vrf_index);
+}
+
+pub(super) async fn lose_import_device(dir: &tempfile::TempDir, plan: ResolvedSrv6, row: Route) {
+    let mut lab = Lab::new(dir);
+    let rib = lab.rib();
+    let mut vrf = Vrf::resolve(plan).remove(0);
+    step(&mut vrf, &mut lab, &rib).await;
+    assert!(vrf.status.ready && vrf.importing);
+    lab.rows.push(row);
+    lab.present = false;
+    step(&mut vrf, &mut lab, &rib).await;
+    assert_eq!(vrf.status.announced_routes, 0);
+    assert_eq!(lab.rows, [row]);
+    assert!(vrf.status.reason.contains("import cleanup pending"));
 }
 
 #[tokio::test]
@@ -265,6 +333,56 @@ async fn crash_adopts_receipted_sids_and_same_prefix_in_two_vrfs_stays_distinct(
     }
     assert_eq!(lab.rows.len(), 0);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_stuck_retired_sid_does_not_block_a_later_vpn_withdrawal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let mut vrfs = Vrf::resolve(plan(EDGE));
+    for vrf in &mut vrfs {
+        step(vrf, &mut lab, &rib).await;
+        assert!(vrf.status.ready);
+    }
+    let (sid, action) = *vrfs[1].services.last().unwrap();
+    let name = lab.receipts.sid_name(sid, action, 11);
+    std::fs::hard_link(dir.path().join(name), dir.path().join("held")).unwrap();
+    // No fake SID must reach a real netlink delete, even on failure.
+    let kernel = Linux::connect(&directory(&dir)).await.unwrap();
+    let mut active = Active::new(kernel, vrfs, Arc::new(plan(EDGE)), &rib)
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let mut red_only = plan(EDGE);
+    red_only.vrfs.truncate(1);
+    assert!(
+        active
+            .change(&Arc::new(red_only), &rib, &stop)
+            .await
+            .is_err()
+    );
+    assert_eq!(active.retired.len(), 1);
+    lab.events.lock().unwrap().clear();
+    // Keep the real netlink handle read-only. Blue fails verification
+    // before lookup, and red has no kernel row or receipt to release.
+    let red = &mut active.vrfs[0];
+    lab.receipts.forget(&red.claims.pop().unwrap()).unwrap();
+    let mut replacement = plan(EDGE);
+    replacement.vrfs.truncate(1);
+    replacement.vrfs[0].device = "other".into();
+    // Only blue waits. Red is installed again, here without a device.
+    for (next, active_vrfs) in [(replacement, 1), (plan(""), 0), (plan(EDGE), 1)] {
+        let next = Arc::new(next);
+        let error = active.change(&next, &rib, &stop).await.unwrap_err();
+        assert!(error.contains("blue"), "{error}");
+        assert_eq!(active.vrfs.len(), active_vrfs);
+        assert!(active.vrfs.iter().all(|v| v.status.table_id == 10));
+        assert_eq!(active.retired.len(), 1);
+        assert_eq!(active.retired[0].status.table_id, 11);
+        active.probe(&rib, &stop, Some(&next)).await.unwrap();
+    }
+    assert_eq!(*lab.events.lock().unwrap(), ["withdraw"]);
 }
 
 #[tokio::test]
@@ -485,6 +603,80 @@ async fn planned_stop_withdrawal_refusal_keeps_sids_after_sessions_close() {
     assert!(!lab.events.lock().unwrap().contains(&"delete"));
 }
 
+#[tokio::test]
+async fn rd_interruption_preserves_old_key_then_retries_before_withdrawal_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let mut red = Vrf::resolve(plan(EDGE)).remove(0);
+    step(&mut red, &mut lab, &rib).await;
+    let prior = red.key(prefix());
+    let sid = red.announcement(prefix()).sid;
+    let changed = EDGE.replace("rd = \"65001:10\"", "rd = \"65001:210\"");
+    red.retarget(Vrf::resolve(plan(&changed)).remove(0));
+    let next = red.key(prefix());
+    assert_ne!(prior, next);
+    let (tx, mut rx) = mpsc::channel(1);
+    tokio::join!(step(&mut red, &mut lab, &tx), async {
+        let Some(RibUpdate::InjectVpn { route, reply }) = rx.recv().await else {
+            panic!("withdrew before replacement")
+        };
+        assert_eq!(route.key, next);
+        reply
+            .send(Err(RibCommandError::internal("interrupted")))
+            .unwrap();
+    });
+    assert!(!red.status.ready);
+    assert!(red.status.reason.contains("interrupted"));
+    assert_eq!(red.status.announced_routes, 1);
+    for (add, remove) in [(&next, &prior), (&prior, &next)] {
+        if add == &prior {
+            red.retarget(Vrf::resolve(plan(EDGE)).remove(0));
+        }
+        tokio::join!(step(&mut red, &mut lab, &tx), async {
+            let Some(RibUpdate::InjectVpn { route, reply }) = rx.recv().await else {
+                panic!("missing replacement")
+            };
+            assert_eq!(&route.key, add);
+            assert_eq!(route.sid, sid);
+            reply.send(Ok(())).unwrap();
+            let Some(RibUpdate::WithdrawVpn { key, reply }) = rx.recv().await else {
+                panic!("missing withdrawal")
+            };
+            assert_eq!(&key, remove);
+            reply.send(Ok(())).unwrap();
+        });
+        assert!(red.status.ready);
+        assert_eq!(red.status.announced_routes, 1);
+    }
+}
+
+#[tokio::test]
+async fn export_rt_replaces_the_same_key_without_withdrawing_or_touching_another_vrf() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let mut vrfs = Vrf::resolve(plan(EDGE));
+    for v in &mut vrfs {
+        step(v, &mut lab, &rib).await;
+    }
+    let rows = lab.rows.clone();
+    lab.quiet = true;
+    let changed = EDGE.replace("[\"65001:11\"]", "[\"65001:99\"]");
+    let next = Vrf::resolve(plan(&changed));
+    let blue = next[1].announcement(prefix());
+    assert_ne!(vrfs[1].targets, blue.route_targets);
+    lab.events.lock().unwrap().clear();
+    for (v, new) in vrfs.iter_mut().zip(next) {
+        v.retarget(new);
+        step(v, &mut lab, &rib).await;
+        step(v, &mut lab, &rib).await;
+    }
+    assert_eq!(lab.rows, rows);
+    assert_eq!(vrfs[1].targets, blue.route_targets);
+    assert_eq!(*lab.events.lock().unwrap(), ["inject"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_probes_and_continuous_imports_both_progress_until_planned_stop() {
     let stop = CancellationToken::new();
@@ -532,6 +724,437 @@ async fn failed_import_drain_preserves_sid_receipts_for_restart() {
     assert_eq!(result.unwrap_err(), "import remains");
     assert_eq!(lab.rows.len(), 3);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn unreadable_receipt_blocks_forwarding_claim_until_a_clean_restart() {
+    use crate::forwarding_state::ForwardingState;
+    use rustbgpd_transport::LocalForwardingState;
+    use rustbgpd_wire::{Afi, Safi};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = directory(&dir);
+    let config = toml::from_str(SOURCE).unwrap();
+    let restart = |recover| {
+        let state = ForwardingState::new(&config);
+        assert_eq!(check_startup_receipts(&state, &pinned), recover);
+        state
+    };
+    std::fs::write(dir.path().join("unrelated"), []).unwrap();
+    assert_eq!(restart(false).kernel_families(), []);
+    for name in ["srv6-v1-unreadable", "srv6-encap-v1-unreadable"] {
+        // A self-referencing symlink cannot be opened, even by root.
+        let path = dir.path().join(name);
+        std::os::unix::fs::symlink(name, &path).unwrap();
+        let state = restart(true);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            state.kernel_families(),
+            [(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv6, Safi::MplsVpn)]
+        );
+        assert_eq!(restart(false).kernel_families(), []);
+    }
+}
+
+async fn answer_vpn_inject(
+    rx: &mut mpsc::Receiver<RibUpdate>,
+    expected: VpnRouteKey,
+    result: Result<(), RibCommandError>,
+) {
+    let Some(RibUpdate::InjectVpn { route, reply }) = rx.recv().await else {
+        panic!("missing injection");
+    };
+    assert_eq!(route.key, expected);
+    reply.send(result).unwrap();
+}
+
+async fn answer_vpn_withdraw(
+    rx: &mut mpsc::Receiver<RibUpdate>,
+    expected: VpnRouteKey,
+    result: Result<(), RibCommandError>,
+) {
+    let Some(RibUpdate::WithdrawVpn { key, reply }) = rx.recv().await else {
+        panic!("missing withdrawal");
+    };
+    assert_eq!(key, expected);
+    reply.send(result).unwrap();
+}
+
+#[tokio::test]
+async fn unrelated_edit_keeps_retiring_keys_until_replacement_is_acknowledged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let mut red = Vrf::resolve(plan(EDGE)).remove(0);
+    step(&mut red, &mut lab, &rib).await;
+    assert!(red.status.ready);
+    let old_rd = red.rd;
+    let old_key = red.key(prefix());
+    let changed = EDGE.replace("rd = \"65001:10\"", "rd = \"65001:210\"");
+    let next_plan = plan(&changed);
+    lab.events.lock().unwrap().clear();
+    lab.source.send_replace(VrfPrefixes::Unknown);
+    red.retarget(Vrf::resolve(next_plan.clone()).remove(0));
+    let new_key = red.key(prefix());
+    assert!(red.announced.is_empty());
+    assert_eq!(red.retiring.len(), 1);
+    step(&mut red, &mut lab, &rib).await;
+    assert!(!red.status.ready);
+    assert_eq!(red.status.announced_routes, 1);
+    let mut pending = red.status.clone();
+    red.mark_pending(&mut pending, "another edit");
+    assert_eq!(pending.announced_routes, 1);
+    assert!(
+        red.retiring
+            .get(&old_rd)
+            .is_some_and(|keys| keys.contains(&prefix()))
+    );
+    let owners: std::collections::HashMap<_, _> = next_plan
+        .vrfs
+        .iter()
+        .map(|v| (v.rd.unwrap(), v.table_id))
+        .collect();
+    super::live::hand_off_conflicts(std::slice::from_mut(&mut red), &owners, &rib)
+        .await
+        .unwrap();
+    assert!(!lab.events.lock().unwrap().contains(&"withdraw"));
+    assert!(red.announced.is_empty());
+    assert_eq!(red.retiring.len(), 1);
+    lab.source
+        .send_replace(VrfPrefixes::Known(BTreeSet::from([prefix()])));
+    step(&mut red, &mut lab, &rib).await;
+    assert!(red.status.ready);
+    assert!(red.retiring.is_empty());
+    assert_eq!(red.key(prefix()), new_key);
+    assert_ne!(old_key, new_key);
+    let vpn: Vec<_> = lab
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|event| matches!(*event, "inject" | "withdraw"))
+        .collect();
+    assert_eq!(vpn, ["inject", "withdraw"]);
+}
+
+#[tokio::test]
+async fn rollback_to_a_retiring_rd_republishes_without_withdrawing_live_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let mut red = Vrf::resolve(plan(EDGE)).remove(0);
+    step(&mut red, &mut lab, &rib).await;
+    assert!(red.status.ready);
+    let original_rd = red.rd;
+    let original_key = red.key(prefix());
+    let changed = EDGE.replace("rd = \"65001:10\"", "rd = \"65001:210\"");
+    lab.source.send_replace(VrfPrefixes::Unknown);
+    red.retarget(Vrf::resolve(plan(&changed)).remove(0));
+    lab.events.lock().unwrap().clear();
+    step(&mut red, &mut lab, &rib).await;
+    assert!(!red.status.ready);
+    assert_eq!(red.status.announced_routes, 1);
+    assert_eq!(red.retiring.len(), 1);
+    assert!(!lab.events.lock().unwrap().contains(&"withdraw"));
+    red.retarget(Vrf::resolve(plan(EDGE)).remove(0));
+    assert_eq!(red.rd, original_rd);
+    assert!(red.retiring.is_empty());
+    assert!(red.announced.contains(&prefix()));
+    assert!(red.republish);
+    lab.events.lock().unwrap().clear();
+    step(&mut red, &mut lab, &rib).await;
+    assert!(!red.status.ready);
+    assert_eq!(red.status.announced_routes, 1);
+    assert!(!lab.events.lock().unwrap().contains(&"withdraw"));
+    lab.source
+        .send_replace(VrfPrefixes::Known(BTreeSet::from([prefix()])));
+    step(&mut red, &mut lab, &rib).await;
+    assert!(red.status.ready);
+    assert_eq!(red.status.announced_routes, 1);
+    assert_eq!(red.key(prefix()), original_key);
+    assert!(red.retiring.is_empty());
+    let vpn: Vec<_> = lab
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|event| matches!(*event, "inject" | "withdraw"))
+        .collect();
+    assert_eq!(vpn, ["inject"]);
+}
+
+#[tokio::test]
+async fn repeated_retargets_retire_every_old_rd_after_the_new_key_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let mut red = Vrf::resolve(plan(EDGE)).remove(0);
+    step(&mut red, &mut lab, &rib).await;
+    assert!(red.status.ready);
+    let old_rd = red.rd;
+    let first = red.key(prefix());
+    let second_plan = plan(&EDGE.replace("rd = \"65001:10\"", "rd = \"65001:210\""));
+    red.retarget(Vrf::resolve(second_plan).remove(0));
+    let second = red.key(prefix());
+    let (tx, mut rx) = mpsc::channel(4);
+    tokio::join!(step(&mut red, &mut lab, &tx), async {
+        answer_vpn_inject(&mut rx, second, Ok(())).await;
+        answer_vpn_withdraw(&mut rx, first, Err(RibCommandError::internal("busy"))).await;
+    });
+    assert!(!red.status.ready);
+    assert_eq!(red.announced.len(), 1);
+    assert_eq!(red.retiring.len(), 1);
+    assert_eq!(red.status.announced_routes, 2);
+    let third_plan = plan(&EDGE.replace("rd = \"65001:10\"", "rd = \"65001:310\""));
+    red.retarget(Vrf::resolve(third_plan).remove(0));
+    let third = red.key(prefix());
+    assert_eq!(red.retiring.len(), 2);
+    assert!(red.retiring.contains_key(&old_rd));
+    assert!(red.retiring.contains_key(&second.route_distinguisher));
+    let (tx, mut rx) = mpsc::channel(4);
+    tokio::join!(step(&mut red, &mut lab, &tx), async {
+        answer_vpn_inject(&mut rx, third, Ok(())).await;
+        let mut withdrawn = BTreeSet::new();
+        for _ in 0..2 {
+            let Some(RibUpdate::WithdrawVpn { key, reply }) = rx.recv().await else {
+                panic!("missing withdrawal");
+            };
+            withdrawn.insert(key);
+            reply.send(Ok(())).unwrap();
+        }
+        assert_eq!(withdrawn, BTreeSet::from([first, second]));
+    });
+    assert!(red.status.ready);
+    assert_eq!(red.status.announced_routes, 1);
+    assert_eq!(red.key(prefix()), third);
+    assert!(red.retiring.is_empty());
+}
+
+#[tokio::test]
+async fn conflict_handoff_withdraws_only_keys_claimed_by_another_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let mut red = Vrf::resolve(plan(EDGE)).remove(0);
+    step(&mut red, &mut lab, &rib).await;
+    assert!(red.status.ready);
+    let old_rd = red.rd;
+    let old_key = red.key(prefix());
+    let second_plan = plan(&EDGE.replace("rd = \"65001:10\"", "rd = \"65001:210\""));
+    red.retarget(Vrf::resolve(second_plan).remove(0));
+    let new_key = red.key(prefix());
+    let (tx, mut rx) = mpsc::channel(4);
+    tokio::join!(step(&mut red, &mut lab, &tx), async {
+        answer_vpn_inject(&mut rx, new_key, Ok(())).await;
+        answer_vpn_withdraw(&mut rx, old_key, Err(RibCommandError::internal("busy"))).await;
+    });
+    assert!(!red.status.ready);
+    assert_eq!(red.announced.len(), 1);
+    assert_eq!(red.retiring.len(), 1);
+    let mut owners: std::collections::HashMap<_, u32> = std::collections::HashMap::new();
+    owners.insert(old_rd, 11);
+    owners.insert(new_key.route_distinguisher, 10);
+    let (tx, mut rx) = mpsc::channel(4);
+    let outcome = tokio::join!(
+        super::live::hand_off_conflicts(std::slice::from_mut(&mut red), &owners, &tx),
+        async {
+            answer_vpn_withdraw(&mut rx, old_key, Ok(())).await;
+        }
+    )
+    .0;
+    assert!(outcome.is_ok());
+    assert!(red.retiring.is_empty());
+    assert!(red.announced.contains(&prefix()));
+    assert!(!red.republish);
+    let mut owners: std::collections::HashMap<_, u32> = std::collections::HashMap::new();
+    owners.insert(new_key.route_distinguisher, 11);
+    let (tx, mut rx) = mpsc::channel(4);
+    let outcome = tokio::join!(
+        super::live::hand_off_conflicts(std::slice::from_mut(&mut red), &owners, &tx),
+        async {
+            answer_vpn_withdraw(&mut rx, new_key, Ok(())).await;
+        }
+    )
+    .0;
+    assert!(outcome.is_ok());
+    assert!(red.announced.is_empty());
+    assert!(red.retiring.is_empty());
+    assert!(red.republish);
+}
+
+#[tokio::test]
+async fn failed_conflict_handoff_keeps_remaining_keys_and_rolls_back_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let mut red = Vrf::resolve(plan(EDGE)).remove(0);
+    step(&mut red, &mut lab, &rib).await;
+    assert!(red.status.ready);
+    let old_rd = red.rd;
+    let old_key = red.key(prefix());
+    let second_plan = plan(&EDGE.replace("rd = \"65001:10\"", "rd = \"65001:210\""));
+    red.retarget(Vrf::resolve(second_plan).remove(0));
+    let new_key = red.key(prefix());
+    let (tx, mut rx) = mpsc::channel(4);
+    tokio::join!(step(&mut red, &mut lab, &tx), async {
+        answer_vpn_inject(&mut rx, new_key, Ok(())).await;
+        answer_vpn_withdraw(&mut rx, old_key, Err(RibCommandError::internal("busy"))).await;
+    });
+    assert!(!red.status.ready);
+    let mut owners: std::collections::HashMap<_, u32> = std::collections::HashMap::new();
+    owners.insert(new_key.route_distinguisher, 11);
+    owners.insert(old_rd, 10);
+    let (tx, mut rx) = mpsc::channel(4);
+    let outcome = tokio::join!(
+        super::live::hand_off_conflicts(std::slice::from_mut(&mut red), &owners, &tx),
+        async {
+            answer_vpn_withdraw(&mut rx, new_key, Err(RibCommandError::internal("busy"))).await;
+        }
+    )
+    .0;
+    assert!(outcome.is_err());
+    assert!(red.announced.contains(&prefix()));
+    assert!(
+        red.retiring
+            .get(&old_rd)
+            .is_some_and(|keys| keys.contains(&prefix()))
+    );
+    assert!(red.republish);
+    let (tx, mut rx) = mpsc::channel(4);
+    let outcome = tokio::join!(
+        super::live::hand_off_conflicts(std::slice::from_mut(&mut red), &owners, &tx),
+        async {
+            answer_vpn_withdraw(&mut rx, new_key, Ok(())).await;
+        }
+    )
+    .0;
+    assert!(outcome.is_ok());
+    assert!(red.announced.is_empty());
+    assert!(
+        red.retiring
+            .get(&old_rd)
+            .is_some_and(|keys| keys.contains(&prefix()))
+    );
+    assert!(red.republish);
+    let (tx, mut rx) = mpsc::channel(4);
+    tokio::join!(step(&mut red, &mut lab, &tx), async {
+        answer_vpn_inject(&mut rx, new_key, Ok(())).await;
+        answer_vpn_withdraw(&mut rx, old_key, Ok(())).await;
+    });
+    assert!(red.status.ready);
+    assert_eq!(red.status.announced_routes, 1);
+    assert_eq!(red.key(prefix()), new_key);
+    assert!(red.retiring.is_empty());
+}
+
+// Another program can interrupt one link dump, which decides nothing.
+async fn probe_until_lost(active: &mut Active, rib: &Rib, next: &ResolvedSrv6) {
+    let stop = CancellationToken::new();
+    for _ in 0..50 {
+        active.probe(rib, &stop, Some(next)).await.unwrap();
+        if active.vrfs.iter().all(|vrf| vrf.announced_count() == 0) {
+            return;
+        }
+    }
+    panic!(
+        "a lost SID stayed announced during a pending edit: {}",
+        active.vrfs[0].status.reason
+    );
+}
+
+#[tokio::test]
+async fn pending_removal_withdraws_a_renamed_retained_vrf_when_its_sid_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let old = plan(EDGE);
+    let mut vrfs = Vrf::resolve(old.clone());
+    for vrf in &mut vrfs {
+        step(vrf, &mut lab, &rib).await;
+        assert!(vrf.status.ready);
+    }
+    let (blue_sid, blue_action) = *vrfs[1].services.last().unwrap();
+    let blue_name = lab.receipts.sid_name(blue_sid, blue_action, 11);
+    std::fs::hard_link(dir.path().join(blue_name), dir.path().join("blue-held")).unwrap();
+    let kernel = Linux::connect(&directory(&dir)).await.unwrap();
+    let mut active = Active::new(kernel, vrfs, Arc::new(old), &rib)
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let mut next = plan(&EDGE.replace("name = \"red\"", "name = \"renamed\""));
+    next.vrfs.truncate(1);
+    let next = Arc::new(next);
+    let error = active.change(&next, &rib, &stop).await.unwrap_err();
+    assert!(error.contains("blue"), "{error}");
+    assert_eq!(active.vrfs[0].announced_count(), 1);
+    // This host has no `red` device, so the first real check shows the loss.
+    probe_until_lost(&mut active, &rib, &next).await;
+}
+
+#[tokio::test]
+async fn a_stuck_removal_does_not_hold_an_rd_swap_between_other_vrfs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let green = r#"[[vrfs]]
+name = "green"
+device = "green"
+table_id = 20
+rd = "65001:20"
+export_route_targets = ["65001:20"]
+locator = "site"
+"#;
+    let old = plan(&format!("{EDGE}{green}"));
+    let mut vrfs = Vrf::resolve(old.clone());
+    for vrf in &mut vrfs {
+        step(vrf, &mut lab, &rib).await;
+        assert!(vrf.status.ready);
+    }
+    let (red_sid, red_action) = *vrfs[0].services.last().unwrap();
+    let red_name = lab.receipts.sid_name(red_sid, red_action, 10);
+    let (blue_sid, blue_action) = *vrfs[1].services.last().unwrap();
+    let blue_name = lab.receipts.sid_name(blue_sid, blue_action, 11);
+    let (green_sid, green_action) = *vrfs[2].services.last().unwrap();
+    let green_name = lab.receipts.sid_name(green_sid, green_action, 20);
+    std::fs::hard_link(dir.path().join(green_name), dir.path().join("green-held")).unwrap();
+    let [red_rd, blue_rd] = [vrfs[0].rd, vrfs[1].rd];
+    let kernel = Linux::connect(&directory(&dir)).await.unwrap();
+    let mut active = Active::new(kernel, vrfs, Arc::new(old), &rib)
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let rd_red = "rd = \"65001:10\"";
+    let rd_blue = "rd = \"65001:11\"";
+    let swapped = EDGE
+        .replace(rd_red, "rd = \"65001:SWAP\"")
+        .replace(rd_blue, rd_red)
+        .replace("rd = \"65001:SWAP\"", rd_blue);
+    let mut next = plan(&format!("{swapped}{green}"));
+    next.vrfs.retain(|v| v.table_id != 20);
+    let next = Arc::new(next);
+    let error = active.change(&next, &rib, &stop).await.unwrap_err();
+    assert!(error.contains("green"), "{error}");
+    assert_eq!(active.vrfs.len(), 2);
+    assert_eq!(active.retired.len(), 1);
+    assert_eq!([active.vrfs[0].rd, active.vrfs[1].rd], [blue_rd, red_rd]);
+    let sid_events = active.control_sid_events();
+    lab.events.lock().unwrap().clear();
+    active.probe(&rib, &stop, Some(&next)).await.unwrap();
+    assert_eq!(*lab.events.lock().unwrap(), ["inject", "inject"]);
+    assert_eq!(active.vrfs[0].announced_count(), 1);
+    assert_eq!(active.vrfs[1].announced_count(), 1);
+    // A receipt that cannot be verified proves no loss.
+    std::fs::hard_link(dir.path().join(red_name), dir.path().join("red-held")).unwrap();
+    std::fs::hard_link(dir.path().join(blue_name), dir.path().join("blue-held")).unwrap();
+    active.probe(&rib, &stop, Some(&next)).await.unwrap();
+    assert_eq!(active.vrfs[0].announced_count(), 1);
+    assert_eq!(active.vrfs[1].announced_count(), 1);
+    assert!(active.vrfs[0].status.reason.starts_with("check pending: "));
+    // Losing a retained SID during the pending handoff still withdraws.
+    drop(sid_events);
+    probe_until_lost(&mut active, &rib, &next).await;
 }
 
 #[test]
@@ -695,4 +1318,337 @@ fn failed_sid_receipt_write_inner() {
         .expect("the write exceeds the limit");
     assert!(error.contains("persist SID"), "{error}");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_pending_edit_withdraws_lost_prefixes_and_announces_new_ones_only_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let old = plan(EDGE);
+    let mut vrfs = Vrf::resolve(old.clone());
+    for vrf in &mut vrfs {
+        step(vrf, &mut lab, &rib).await;
+        assert!(vrf.status.ready);
+    }
+    let blue = vrfs.pop().unwrap();
+    // A replaced RD whose key is still announced loses the prefix too.
+    vrfs[0].retiring.insert(blue.rd, BTreeSet::from([prefix()]));
+    let mut old = old;
+    old.vrfs.truncate(1);
+    let kernel = Linux::connect(&directory(&dir)).await.unwrap();
+    let mut active = Active::new(kernel, vrfs, Arc::new(old.clone()), &rib)
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let mut next = plan(&EDGE.replace("= [\"65001:10\"]", "= [\"65001:99\"]"));
+    next.vrfs.truncate(1);
+    let _sid_events = active.control_sid_events();
+    lab.events.lock().unwrap().clear();
+    lab.source.send_replace(VrfPrefixes::Unknown);
+    active.probe(&rib, &stop, Some(&next)).await.unwrap();
+    assert_eq!(active.vrfs[0].announced_count(), 2);
+    let extra = Prefix::V4(Ipv4Prefix::new("198.51.100.0".parse().unwrap(), 24));
+    lab.source
+        .send_replace(VrfPrefixes::Known(BTreeSet::from([extra])));
+    active.probe(&rib, &stop, Some(&next)).await.unwrap();
+    assert_eq!(active.vrfs[0].announced_count(), 0);
+    assert_eq!(*lab.events.lock().unwrap(), ["withdraw", "withdraw"]);
+    // Abort the edit. The snapshot read above must not hide the new prefix.
+    active.probe(&rib, &stop, Some(&old)).await.unwrap();
+    assert_eq!(active.vrfs[0].announced, BTreeSet::from([extra]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vrf_returns_after_its_sid_vanished_in_a_busy_main_table() {
+    for import in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(&dir);
+        let rib = lab.rib();
+        let mut vrf = Vrf::resolve(plan(EDGE)).remove(0);
+        vrf.importing = import;
+        step(&mut vrf, &mut lab, &rib).await;
+        assert!(vrf.status.ready);
+        lab.rows.clear();
+        for ready in [false, true] {
+            // Every reread of the main table sees a route change.
+            for claim in &mut vrf.claims {
+                claim.guard.hold();
+            }
+            step(&mut vrf, &mut lab, &rib).await;
+            assert_eq!(
+                vrf.status.ready, ready,
+                "import {import}: {}",
+                vrf.status.reason
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stuck_removal_holds_only_its_own_table_and_sids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let old = plan(EDGE);
+    let mut vrfs = Vrf::resolve(old.clone());
+    for vrf in &mut vrfs {
+        step(vrf, &mut lab, &rib).await;
+        assert!(vrf.status.ready);
+    }
+    let (sid, action) = *vrfs[1].services.last().unwrap();
+    let held = dir.path().join("held");
+    std::fs::hard_link(
+        dir.path().join(lab.receipts.sid_name(sid, action, 11)),
+        &held,
+    )
+    .unwrap();
+    let kernel = Linux::connect(&directory(&dir)).await.unwrap();
+    let mut active = Active::new(kernel, vrfs, Arc::new(old), &rib)
+        .await
+        .unwrap();
+    let extra = |name: &str, table: u32| {
+        format!(
+            "[[vrfs]]\nname = \"{name}\"\ndevice = \"{name}\"\ntable_id = {table}\nrd = \"65001:{table}\"\nexport_route_targets = [\"65001:{table}\"]\nlocator = \"site\"\n"
+        )
+    };
+    // Blue used the functions 11 and 12. Same table, same SID, unrelated.
+    let red = EDGE.split("[[vrfs]]\nname = \"blue\"").next().unwrap();
+    let next = plan(&format!(
+        "{}{}{}{}",
+        red.replace("= [\"65001:10\"]", "= [\"65001:99\"]"),
+        extra("table", 11),
+        extra("sid", 12),
+        extra("green", 20),
+    ));
+    let next = Arc::new(next);
+    let stop = CancellationToken::new();
+    let names = |active: &Active| -> Vec<String> {
+        active.vrfs.iter().map(|v| v.status.name.clone()).collect()
+    };
+    for _ in 0..2 {
+        let error = active.change(&next, &rib, &stop).await.unwrap_err();
+        assert!(error.starts_with("blue: "), "{error}");
+        assert_eq!(names(&active), ["red", "green"]);
+        assert_eq!(active.retired.len(), 1);
+        let want = next.vrfs[0].export_route_targets[0].to_extended_community();
+        assert_eq!(active.vrfs[0].targets, [want]);
+    }
+    let (publish, status) = watch::channel(Vec::new());
+    active.publish_failure(&publish, &next, "blue");
+    let waiting: Vec<_> = status
+        .borrow()
+        .iter()
+        .filter(|row| row.reason.contains("blue"))
+        .map(|row| row.table_id)
+        .collect();
+    assert_eq!(waiting, [11, 12]);
+    std::fs::remove_file(held).unwrap();
+    // The mock rows do not exist on this host, so the receipt can go.
+    active.change(&next, &rib, &stop).await.unwrap();
+    assert_eq!(names(&active), ["red", "table", "sid", "green"]);
+    assert!(active.retired.is_empty());
+}
+
+fn ip(script: &str) {
+    let status = std::process::Command::new("sh")
+        .args(["-ec", script])
+        .status()
+        .unwrap();
+    assert!(status.success(), "{script}");
+}
+
+fn ifindex(name: &str) -> u32 {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+// Run in the netns test container with `EVPN_LINUX_NETNS=1`.
+#[test]
+fn netns_replaced_vrf_releases_receipted_routes() {
+    if std::env::var("EVPN_LINUX_NETNS").as_deref() != Ok("1") {
+        return;
+    }
+    let ns = format!("srv6-replaced-{}", std::process::id());
+    ip(&format!("ip netns add {ns}"));
+    let output = std::process::Command::new("ip")
+        .args(["netns", "exec", &ns])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "--ignored", "--nocapture"])
+        .arg("srv6_edge::tests::netns_replaced_vrf_inner")
+        .output()
+        .unwrap();
+    ip(&format!("ip netns delete {ns}"));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+// Answer the import feed of an empty VPN table.
+fn empty_vpn_rib() -> Rib {
+    let (rib, mut rx) = mpsc::channel(8);
+    let (changes, _) = tokio::sync::broadcast::channel(8);
+    tokio::spawn(async move {
+        while let Some(op) = rx.recv().await {
+            match op {
+                RibUpdate::SubscribeVpnChanges { reply } => {
+                    let _ = reply.send(changes.subscribe());
+                }
+                RibUpdate::QueryVpnBestPage { reply, .. } => {
+                    let _ = reply.send((Vec::new(), None));
+                }
+                _ => panic!("unexpected RIB command"),
+            }
+        }
+    });
+    rib
+}
+
+#[tokio::test]
+#[ignore = "invoked by netns_replaced_vrf_releases_receipted_routes inside its namespace"]
+async fn netns_replaced_vrf_inner() {
+    ip("mount -t proc -o nosuid,nodev,noexec proc /mnt
+        ip link add uplink type dummy
+        ip link set lo up
+        ip link set uplink up
+        ip -6 addr add fd00:111::1/64 dev uplink nodad
+        echo 1 > /mnt/sys/net/vrf/strict_mode
+        echo 1 > /mnt/sys/net/ipv6/conf/all/forwarding
+        echo 1 > /mnt/sys/net/ipv4/ip_forward
+        ip link add red type vrf table 10
+        ip link set red up");
+    let mut with_red = plan(&EDGE.replace(
+        "export_route_targets = [\"65001:10\"]",
+        "export_route_targets = [\"65001:10\"]\nimport_route_targets = [\"65001:99\"]",
+    ));
+    with_red.vrfs.truncate(1);
+    let (sid, action) = Vrf::resolve(with_red.clone())[0].services[0];
+    for configured in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let pinned = directory(&dir);
+        let mut kernel = Linux::connect(&pinned).await.unwrap();
+        let (dev, old) = (ifindex("uplink"), ifindex("red"));
+        let encap = |prefix: &str, metric| {
+            Route::encap(
+                prefix.parse().unwrap(),
+                24,
+                10,
+                "fd00:2:2:a::".parse().unwrap(),
+                rustbgpd_evpn_linux::linux::srv6::Mode::EncapRed,
+                dev,
+                metric,
+            )
+        };
+        // What a crashed daemon leaves behind.
+        let claim = kernel
+            .receipts
+            .open(sid, action, 10, Some((dev, old)))
+            .unwrap()
+            .unwrap();
+        let local = claim.route;
+        drop(claim);
+        kernel.io.add(&local).await.unwrap();
+        let ours = encap("10.1.0.0", SID_METRIC);
+        let mut book = receipt::EncapBook::open(&kernel.receipts, 10, old).unwrap();
+        book.reserve(ours, old).unwrap();
+        book.sync().unwrap();
+        drop(book);
+        kernel.io.encap_add(&ours).await.unwrap();
+        // The same prefix at another metric, and for the startup cleanup
+        // also a row that only lacks a receipt.
+        let mut foreign = vec![encap("10.1.0.0", 100)];
+        if !configured {
+            foreign.push(encap("10.2.0.0", SID_METRIC));
+        }
+        for row in &foreign {
+            kernel.io.encap_add(row).await.unwrap();
+        }
+        ip("ip link delete red; ip link add red type vrf table 10; ip link set red up");
+        assert_ne!(old, ifindex("red"));
+        let rows = async |kernel: &mut Linux| -> Vec<Route> {
+            kernel.io.encap_snapshot(10).await.unwrap().rows().collect()
+        };
+        assert!(rows(&mut kernel).await.contains(&ours), "survives its VRF");
+        if configured {
+            let (_plans, plans) = watch::channel(Arc::new(with_red.clone()));
+            let mut owner = spawn(plans, true, &empty_vpn_rib(), &pinned);
+            let ready = tokio::time::timeout(
+                Duration::from_secs(20),
+                owner.status.wait_for(|rows| rows.iter().any(|v| v.ready)),
+            )
+            .await
+            .is_ok();
+            assert!(ready, "{:?}", *owner.status.borrow());
+            assert_eq!(
+                kernel.io.local_state(&local).await.unwrap(),
+                LocalState::Exact
+            );
+            assert!(owner.withdraw().await);
+            assert!(owner.cleanup(true).await);
+        } else {
+            receipt::cleanup_orphans(&mut kernel, &plan(""))
+                .await
+                .unwrap();
+        }
+        let left = rows(&mut kernel).await;
+        assert_eq!(left.len(), foreign.len(), "{left:?}");
+        for row in &foreign {
+            assert!(left.contains(row), "{row:?} in {left:?}");
+            kernel.io.encap_delete_confirmed(row).await.unwrap();
+        }
+        assert_eq!(
+            kernel.io.local_state(&local).await.unwrap(),
+            LocalState::Missing
+        );
+        // A clean stop can leave the import receipt behind, without slots.
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            assert_eq!(entry.metadata().unwrap().len(), 0, "{entry:?}");
+            assert_eq!(entry.file_name(), *kernel.receipts.encap_name(10));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_retained_table_gets_the_new_sid_structure() {
+    let old = plan(EDGE);
+    let next = plan(&EDGE.replace("/48\"", "/48\"\nblock_len = 40"));
+    let retained = super::live::retained_tables(&old, &next);
+    assert_eq!(retained.get(&10), Some(&false));
+    let fresh = Vrf::resolve(next.clone()).remove(0).announcement(prefix());
+    let mut vrf = Vrf::resolve(old).remove(0);
+    vrf.retarget(Vrf::resolve(next).remove(0));
+    assert_eq!(vrf.announcement(prefix()).structure, fresh.structure);
+    assert!(vrf.republish);
+}
+
+#[tokio::test]
+async fn pending_sid_check_withdraws_only_known_losses_during_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let rib = lab.rib();
+    let mut vrfs = Vrf::resolve(plan(EDGE));
+    let other = vrfs.pop().unwrap().rd;
+    let vrf = &mut vrfs[0];
+    step(vrf, &mut lab, &rib).await;
+    vrf.retiring.insert(other, BTreeSet::from([prefix()]));
+    lab.events.lock().unwrap().clear();
+    for (snapshot, left) in [
+        (VrfPrefixes::Unknown, 2),
+        (VrfPrefixes::Known(BTreeSet::new()), 0),
+    ] {
+        lab.source.send_replace(snapshot);
+        lab.device_error = Some(DataplaneError::Unanswered("interrupted".into()));
+        let reason = vrf.withdraw_lost(&mut lab, "lo", &rib).await.unwrap_err();
+        assert!(reason.starts_with("check pending:"), "{reason}");
+        assert_eq!(vrf.announced_count(), left);
+        assert!(vrf.verified);
+    }
+    assert_eq!(*lab.events.lock().unwrap(), ["withdraw", "withdraw"]);
 }

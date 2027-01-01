@@ -39,8 +39,9 @@ const VPN_FAMILIES: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv6, 
 /// One snapshot of committed responsibility and possible unconfirmed effects.
 #[derive(Debug)]
 struct Roles {
-    // Recovery withdrawals affect every OPEN until a fresh start, even after reload.
+    // These marks only accumulate until a clean start, even after reload.
     fib_recovery: [bool; 2],
+    srv6_edge: bool,
     committed: [bool; 3],
     potential: [bool; 3],
     evpn_uncertain: bool,
@@ -63,7 +64,6 @@ struct Roles {
 #[derive(Debug)]
 pub(crate) struct ForwardingState {
     blackhole: bool,
-    srv6_edge: bool,
     // IPv4 unicast, IPv6 unicast, EVPN. Both capabilities use one snapshot.
     roles: RwLock<Roles>,
     settlement: Option<rustbgpd_api::runtime_config_settlement::RuntimeConfigSettlementWatchdog>,
@@ -73,10 +73,10 @@ impl ForwardingState {
     pub(crate) fn new(config: &Config) -> Self {
         let kernel = configured_kernel_families(config);
         Self {
-            srv6_edge: !config.vrfs.is_empty(),
             blackhole: config.global.honor_blackhole && config.global.install_blackhole_discard,
             roles: RwLock::new(Roles {
                 fib_recovery: [false; 2],
+                srv6_edge: !config.vrfs.is_empty(),
                 committed: [
                     kernel.contains(&(Afi::Ipv4, Safi::Unicast)),
                     kernel.contains(&(Afi::Ipv6, Safi::Unicast)),
@@ -98,10 +98,15 @@ impl ForwardingState {
     }
 
     pub(crate) fn record_fib_recovery(&self, withdrawing: [bool; 2]) {
+        self.remember_forwarding(withdrawing, false);
+    }
+
+    fn remember_forwarding(&self, withdrawing: [bool; 2], srv6_edge: bool) {
         let mut roles = self
             .roles
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        roles.srv6_edge |= srv6_edge;
         for (marked, removed) in roles.fib_recovery.iter_mut().zip(withdrawing) {
             *marked |= removed;
         }
@@ -113,6 +118,12 @@ impl ForwardingState {
     ) -> Self {
         self.settlement = Some(settlement);
         self
+    }
+
+    // Keep VPN F clear through the last removal; only a clean start can restore it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn remember_srv6(&self) {
+        self.remember_forwarding([false; 2], true);
     }
 
     fn fenced(&self) -> bool {
@@ -254,6 +265,7 @@ impl LocalForwardingState for ForwardingState {
                 *installs |= roles.potential[index];
             }
         }
+        let srv6_edge = roles.srv6_edge;
         drop(roles);
         [
             (Afi::Ipv4, Safi::Unicast),
@@ -263,7 +275,7 @@ impl LocalForwardingState for ForwardingState {
         .into_iter()
         .zip(kernel)
         .filter_map(|(family, installs)| installs.then_some(family))
-        .chain(VPN_FAMILIES.into_iter().filter(|_| self.srv6_edge))
+        .chain(VPN_FAMILIES.into_iter().filter(|_| srv6_edge))
         .collect()
     }
 }
@@ -277,6 +289,26 @@ mod tests {
             "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n{extra}\n[global.telemetry]\nlog_format = \"json\""
         ))
         .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_marks_accumulate_across_families_and_publication() {
+        let state = ForwardingState::new(&config(""));
+        state.record_fib_recovery([true, false]);
+        state.remember_srv6();
+        state.record_fib_recovery([false, true]);
+        state.publish_fib(&[]);
+        state.publish_evpn(false);
+        assert_eq!(
+            state.kernel_families(),
+            [
+                (Afi::Ipv4, Safi::Unicast),
+                (Afi::Ipv6, Safi::Unicast),
+                VPN_FAMILIES[0],
+                VPN_FAMILIES[1]
+            ]
+        );
     }
 
     #[test]
