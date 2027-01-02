@@ -3636,10 +3636,11 @@ message ExplainBestPathResponse {
   // The decision step that selected the winner: the step at which the
   // runner-up — the last surviving competitor by best-path order — was
   // eliminated. Same open snake_case vocabulary as vs_best_reason
-  // (next_hop_unreachable, stale_preference, llgr_stale_community,
-  // rpki_preference, aspa_preference, higher_local_pref, shorter_as_path,
-  // lower_origin, lower_med, ebgp_over_ibgp, lower_originator_id,
-  // lower_bgp_identifier, shorter_cluster_list, lower_peer_address,
+  // (next_hop_unreachable, configured_network, stale_preference,
+  // llgr_stale_community, rpki_preference, aspa_preference,
+  // higher_local_pref, shorter_as_path, lower_origin, lower_med,
+  // ebgp_over_ibgp, lower_originator_id, lower_bgp_identifier,
+  // shorter_cluster_list, lower_peer_address,
   // lower_path_id, plus orr_interior_cost for a peer-scoped explanation
   // using a resolved RFC 9107 vantage). next_hop_unreachable means the
   // runner-up's next hop is known down under [global.next_hop_tracking].

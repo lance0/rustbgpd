@@ -223,6 +223,59 @@ fn injected_route_for_a_configured_network_coexists() {
     assert_eq!(manager.loc_rib.get(&v4(1)).unwrap().path_id, 0);
 }
 
+/// The list decides between local and received routes: for a listed prefix even
+/// a poor injected route wins over a better received one, in both orders of
+/// arrival, and no longer once the prefix leaves the list.
+#[test]
+fn local_routes_win_over_received_ones_while_the_prefix_is_listed() {
+    let source = peer_v4(Ipv4Addr::new(192, 0, 2, 9));
+    let best = |manager: &RibManager| {
+        let route = manager.loc_rib.get(&v4(1)).unwrap();
+        (route.peer == LOCAL_PEER).then_some(route.path_id)
+    };
+    for injected_first in [false, true] {
+        let mut manager = manager();
+        let (tx, _rx) = mpsc::channel(64);
+        manager.handle_update(test_peer_up(source, 1, tx));
+        let Prefix::V4(prefix) = v4(1) else {
+            unreachable!()
+        };
+        let mut received = make_route(prefix, Ipv4Addr::new(192, 0, 2, 9));
+        received.peer = source;
+        let receive = |manager: &mut RibManager, local_pref| {
+            let mut route = received.clone();
+            route.attributes = AttrSet::new(vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath { segments: vec![] }),
+                PathAttribute::LocalPref(local_pref),
+            ]);
+            manager.handle_update(lifecycle::test_session_routes_received(
+                source,
+                1,
+                vec![route],
+            ));
+            drain_route_chunks(manager);
+        };
+        receive(&mut manager, 200);
+        if injected_first {
+            inject(&mut manager, v4(1), 3);
+            assert_eq!(best(&manager), None, "not listed");
+        }
+        configure(&mut manager, &[(v4(1), 5)]);
+        if !injected_first {
+            assert_eq!(best(&manager), Some(CONFIGURED_PATH_ID));
+            inject(&mut manager, v4(1), 3);
+        }
+        assert_eq!(best(&manager), Some(0), "the better of the two local ones");
+        receive(&mut manager, 300);
+        assert_eq!(best(&manager), Some(0), "a later and better received route");
+        configure(&mut manager, &[(v4(1), 2)]);
+        assert_eq!(best(&manager), Some(CONFIGURED_PATH_ID));
+        configure(&mut manager, &[]);
+        assert_eq!(best(&manager), None, "no longer listed");
+    }
+}
+
 /// Inside the RFC 4724 hold an own prefix waits like an injected one. The
 /// release sends it ahead of the End-of-RIB, including an edit made meanwhile.
 #[test]

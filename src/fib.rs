@@ -3005,6 +3005,49 @@ mod tests {
         ));
     }
 
+    /// A prefix of `[[networks]]` becomes best while the table has a received
+    /// route for it: the row moves to the configured next hop, or goes away
+    /// when there is none.
+    #[test]
+    fn a_configured_network_takes_over_the_row_of_a_received_route() {
+        let tables = vec![table("edge", 1000, 200, &["ipv4_unicast"])];
+        let installed = one_route(key(v4_prefix(2, 24)), "203.0.113.1");
+        let owned = FibOwnedState {
+            routes: BTreeMap::from([(installed.key, installed.clone())]),
+            ..Default::default()
+        };
+        let kernel = FibKernelSnapshot {
+            routes: BTreeMap::from([(
+                installed.key,
+                kernel("203.0.113.1", crate::config::DEFAULT_FIB_PROTOCOL),
+            )]),
+            ..Default::default()
+        };
+        let take_over = |next_hop| {
+            let best = route(v4_prefix(2, 24), ip(next_hop), RouteOrigin::Local, 0);
+            compute_fib_diff(
+                &project_fib_intent(&tables, &candidates(vec![best])),
+                &owned,
+                &kernel,
+            )
+        };
+
+        let without = take_over("0.0.0.0");
+        assert_eq!(without.ops, vec![FibOp::Remove(installed.clone())]);
+        assert!(matches!(
+            without.drops.as_slice(),
+            [FibDrop::NextHopUnspecified { .. }]
+        ));
+
+        let with = take_over("203.0.113.9");
+        assert!(
+            matches!(with.ops.as_slice(), [FibOp::Replace { .. }]),
+            "{:?}",
+            with.ops
+        );
+        assert_eq!(with.drops, vec![]);
+    }
+
     #[test]
     fn link_local_next_hop_without_scope_is_dropped_explicitly() {
         let tables = vec![table("edge", 1000, 200, &["ipv4_unicast"])];

@@ -4956,7 +4956,7 @@ has installed any routes.
 | `bgp_fib_routes_rejected_total{reason="foreign_route_exists"}` | Desired route suppressed because a kernel row already exists at the same table / metric / prefix and is not daemon-owned |
 | `bgp_fib_routes_rejected_total{reason="owned_route_drifted"}` | A row rustbgpd previously owned was externally changed; rustbgpd released ownership and preserved the live kernel row |
 | `bgp_fib_routes_rejected_total{reason="next_hop_family_unsupported"}` | Desired route suppressed because the table family and BGP next-hop family do not match |
-| `bgp_fib_routes_rejected_total{reason="next_hop_unspecified"}` | Desired route suppressed because its next hop is unspecified: a route injected with next-hop self has no gateway to install |
+| `bgp_fib_routes_rejected_total{reason="next_hop_unspecified"}` | Desired route suppressed because its next hop is unspecified: a route injected with next-hop self, or a `[[networks]]` prefix without `next_hop`, has no gateway to install |
 | `bgp_fib_routes_rejected_total{reason="link_local_next_hop_scope_missing"}` | Desired route suppressed because an IPv6 link-local next-hop was selected without the egress interface needed to resolve it in the Linux FIB |
 | `bgp_fib_routes_rejected_total{reason="peer_not_allowed"}` | Desired route suppressed by a `[[fib_tables]]` peer / peer-group allow-list |
 | `bgp_fib_routes_rejected_total{reason="policy_denied"}` | Best routes the table policy rejected, including examples omitted from status |
@@ -7330,8 +7330,9 @@ totals can be missing for that pass and are corrected on the next pass.
 - `rejected` / `next_hop_family_unsupported`: the configured table family and
   BGP next-hop family do not match.
 - `rejected` / `next_hop_unspecified`: the route's next hop is `0.0.0.0` or
-  `::`, which marks a route injected with next-hop self. It has no gateway to
-  install.
+  `::`, which marks a route injected with next-hop self or a prefix in
+  [`[[networks]]`](configuration.md#networks) without `next_hop`. It has no
+  gateway to install.
 - `rejected` / `policy_denied`: the table policy rejected the selected best route.
 - `rejected` / `peer_not_allowed`: the route's source peer did not match the
   table's `allowed_neighbors` or `allowed_peer_groups` guardrail.

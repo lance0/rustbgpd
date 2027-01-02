@@ -2502,6 +2502,8 @@ impl RibManager {
             }
             Some(_) => InjectOutcome::Replaced,
         };
+        let listed = route.is_configured() || rib.get(&prefix, CONFIGURED_PATH_ID).is_some();
+        route.status.set_listed(listed);
         let displaced = rib.insert(route);
         self.register_unicast_announcer(LOCAL_PEER, prefix);
         (outcome, displaced)
@@ -2509,8 +2511,8 @@ impl RibManager {
 
     /// Change the configured own prefixes, each stored under
     /// [`CONFIGURED_PATH_ID`]: withdraw those no longer listed, store new and
-    /// changed ones, then select and distribute once. Identical rows and every
-    /// injected row stay untouched.
+    /// changed ones, then select and distribute once. Identical rows stay
+    /// untouched; an injected row only learns whether its prefix is listed.
     pub(in crate::manager) fn update_configured_routes(
         &mut self,
         routes: Vec<crate::route::Route>,
@@ -2540,6 +2542,20 @@ impl RibManager {
         }
         if affected.is_empty() {
             return;
+        }
+        // Injected routes for these prefixes follow the list in selection.
+        if let Some(rib) = self.ribs.get_mut(&LOCAL_PEER) {
+            for prefix in &affected {
+                let listed = rib.get(prefix, CONFIGURED_PATH_ID).is_some();
+                rib.revalidate_prefix(
+                    prefix,
+                    |route| {
+                        route.status.set_listed(listed);
+                        (route.validation_state, route.aspa_state)
+                    },
+                    |_| {},
+                );
+            }
         }
         debug!(
             changed = affected.len(),

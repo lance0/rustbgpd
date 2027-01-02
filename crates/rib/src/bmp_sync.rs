@@ -69,6 +69,7 @@ pub fn path_marking_reason_code(reason: BestPathReason) -> Option<u16> {
         | BestPathReason::StalePreference
         | BestPathReason::LlgrStaleCommunity
         | BestPathReason::NextHopUnreachable
+        | BestPathReason::ConfiguredNetwork
         | BestPathReason::RpkiPreference
         | BestPathReason::AspaPreference
         | BestPathReason::ShorterClusterList

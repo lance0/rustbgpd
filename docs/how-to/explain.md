@@ -52,10 +52,10 @@ for the distinction from malformed Prefix-SID handling and the
 Run `rbgp rib --prefix PREFIX --explain` to compare the winner with each
 alternative. SRv6-ineligible paths are excluded first. With
 `[global.next_hop_tracking]`, a path whose watched next hop is known
-unreachable ranks behind every path whose next hop is reachable or unknown,
-before the staleness tier. Then the LLGR stale tier, the RPKI and ASPA checks
-when `rank_by_validation` is set, and higher local preference before shorter
-AS path decide.
+unreachable ranks behind every path whose next hop is reachable or unknown.
+A prefix in `[[networks]]` then keeps its local route. For the others, the LLGR
+stale tier, the RPKI and ASPA checks when `rank_by_validation` is set, and
+higher local preference before shorter AS path decide.
 
 Best-path and export explanations infer IPv4 or IPv6 from the exact prefix.
 An optional `--family` must be a matching IPv4/IPv6 unicast alias; conflicting
@@ -63,7 +63,7 @@ or unsupported families fail before connecting. The `--rd` and `--labeled`
 selectors on `rib advertised --explain` choose VPN and labeled-unicast explanations.
 
 Why did this path win? Every losing candidate is annotated with the
-decisive comparison step (`only_path`, `higher_local_pref`,
+decisive comparison step (`only_path`, `configured_network`, `higher_local_pref`,
 `shorter_as_path`, `lower_origin`, `lower_med`, ... down to
 `lower_peer_address` and the same-peer Add-Path identity tie
 `lower_path_id`; when two live handles of one neighbor share an endpoint
@@ -75,7 +75,11 @@ carried ORIGINATOR_ID and as `lower_bgp_identifier` when at least one
 side was compared by its advertising peer's BGP Identifier (RFC 4456 §9
 substitution); it precedes `shorter_cluster_list`, and a locally
 originated route, which has no BGP Identifier, wins it against any
-session-learned route (detail `bgp_identifier local < ...`). A route this
+session-learned route (detail `bgp_identifier local < ...`).
+`configured_network` means that the prefix is in
+[`[[networks]]`](../reference/configuration.md#networks). Every local route for
+such a prefix wins over every received one: the configured route (detail
+`config vs ebgp`) and also an injected one (`injected vs ebgp`). A route this
 speaker holds LLGR-stale, or one that arrived carrying the `LLGR_STALE`
 community, is least preferred (RFC 9494 §4.3/§4.4). When that decides the
 comparison, `stale_preference` means this speaker holds the loser LLGR-stale.

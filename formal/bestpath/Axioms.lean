@@ -25,6 +25,9 @@ import BestPath.Proofs
 #print axioms BestPath.best_isBest
 #print axioms BestPath.isBest_tie
 #print axioms BestPath.best_order_independent
+#print axioms BestPath.listed_wins
+#print axioms BestPath.configured_best_is_local
+#print axioms BestPath.marking_only_configured_is_cyclic
 #print axioms BestPath.challenge_isBest
 #print axioms BestPath.challenge_eq_full_scan
 #print axioms BestPath.run_distinct
