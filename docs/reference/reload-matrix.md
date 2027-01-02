@@ -1426,7 +1426,7 @@ for withdrawal order and how to check convergence.
 
 | Section | Class | Notes |
 |---|---|---|
-| `[[networks]]` | live | The daemon announces added prefixes, sends changed attributes and withdraws removed prefixes, once the rest of the reload is in place. Sessions and [injected routes](api.md#unicast-injection-contract) stay as they are. Entry order and how prefixes are grouped make no difference. The daemon works through a long list 32 prefixes at a time and answers reads and readiness checks in between. Routes that neighbors send meanwhile [wait for the whole list](configuration.md#networks). A reload that is rejected, or stops part way, keeps the running list; the next one retries. |
+| `[[networks]]` | live | The daemon announces added prefixes, sends changed attributes and withdraws removed prefixes, once the rest of the reload is in place. Sessions and [injected routes](api.md#unicast-injection-contract) stay as they are. Entry order and how prefixes are grouped make no difference. Removed prefixes are withdrawn before new ones are announced, so a neighbor with a prefix limit does not count both lists. Only a removed prefix that overlaps a new one waits until the new one is out, so that no address loses its route: a limit must leave room for these. The daemon works through a long list 32 prefixes at a time and answers reads and readiness checks in between. Routes that neighbors send meanwhile [wait for the whole list](configuration.md#networks). A reload that is rejected, or stops part way, keeps the running list; the next one retries. |
 
 A transaction can change the section alone,
 [with neighbors, peer groups and policy](#neighbors-groups-and-policy-in-one-transaction)
