@@ -1271,6 +1271,14 @@
             "null"
           ]
         },
+        "preferred_sources": {
+          "description": "Preferred source address of installed routes (`src` in `ip route`), at\nmost one IPv4 and one IPv6 address. Linux uses it as the source of\nconnections that this host opens over these routes. While the address\nis not on the host, no route of that address family is installed.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ip"
+          }
+        },
         "protocol": {
           "description": "Kernel route protocol number written on daemon-owned rows and used to\nrecognize drift. Default 186 (`RTPROT_BGP`, or `proto bgp`).\n0 to 4 are kernel, boot, or static protocols; 197 is reserved for `SRv6`\nedge. Both are rejected; 5 to 255 otherwise are accepted.",
           "type": "integer",

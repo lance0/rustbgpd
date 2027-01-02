@@ -474,6 +474,7 @@ fn dataset_path_change_is_visible_and_transaction_unsupported() {
         maximum_paths_ibgp: None,
         policy: None,
         allow_default_route: false,
+        preferred_sources: Vec::new(),
     });
     let mut mixed_candidate = fib_current.clone();
     mixed_candidate.fib_tables[0].metric = 201;

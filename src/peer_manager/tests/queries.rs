@@ -923,10 +923,11 @@ table_id = 5000
         maximum_paths_ibgp: table.maximum_paths_ibgp,
         policy: table.policy.clone(),
         allow_default_route: table.allow_default_route,
+        preferred_sources: table.preferred_sources.clone(),
     };
     let (reply, receiver) = oneshot::channel();
     tx.send(PeerManagerCommand::StageFibTables {
-        tables: vec![snapshot_table],
+        tables: vec![snapshot_table.clone()],
         reply,
     })
     .await
@@ -942,22 +943,10 @@ table_id = 5000
     assert!(error.contains("tenant-blue"), "unexpected reason: {error}");
 
     // A distinct table_id stages cleanly.
-    let table = crate::test_support::basic_fib_table("distinct", 1001);
     let snapshot_table = rustbgpd_api::peer_types::FibTableSnapshot {
-        name: table.name.clone(),
-        table_id: table.table_id,
-        metric: table.metric,
-        protocol: table.protocol,
-        resolve_via_table: table.resolve_via_table,
-        families: table.families.clone(),
-        allowed_peer_groups: table.allowed_peer_groups.clone(),
-        allowed_neighbors: table.allowed_neighbors.clone(),
-        max_routes: table.max_routes,
-        maximum_paths: table.maximum_paths,
-        maximum_paths_ebgp: table.maximum_paths_ebgp,
-        maximum_paths_ibgp: table.maximum_paths_ibgp,
-        policy: table.policy.clone(),
-        allow_default_route: table.allow_default_route,
+        name: "distinct".into(),
+        table_id: 1001,
+        ..snapshot_table
     };
     let (reply, receiver) = oneshot::channel();
     tx.send(PeerManagerCommand::StageFibTables {

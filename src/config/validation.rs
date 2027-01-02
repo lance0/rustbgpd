@@ -4585,6 +4585,7 @@ fn validate_fib_tables(config: &Config) -> Result<(), ConfigError> {
                 });
             }
         }
+        validate_preferred_sources(table)?;
         validate_fib_table_guardrails(config, table)?;
     }
 
@@ -4595,6 +4596,31 @@ fn validate_fib_tables(config: &Config) -> Result<(), ConfigError> {
 /// supports more, but 256 is a generous practical ceiling that keeps a
 /// misconfiguration from generating pathologically wide route messages.
 const FIB_MAX_MAXIMUM_PATHS: u32 = 256;
+
+fn validate_preferred_sources(table: &super::FibTableConfig) -> Result<(), ConfigError> {
+    for (i, addr) in table.preferred_sources.iter().enumerate() {
+        let problem = if addr.is_unspecified()
+            || addr.is_multicast()
+            || matches!(addr, IpAddr::V6(addr) if addr.is_unicast_link_local())
+        {
+            "not usable as a source"
+        } else if table.preferred_source(addr.is_ipv4()) != Some(*addr)
+            || table.preferred_sources[..i].contains(addr)
+        {
+            "the second one of its address family"
+        } else {
+            continue;
+        };
+        return Err(ConfigError::InvalidFibTable {
+            reason: format!(
+                "name {:?}: preferred_sources has {addr}, which is {problem}; give at most \
+                 one IPv4 and one IPv6 address of this host",
+                table.name
+            ),
+        });
+    }
+    Ok(())
+}
 
 /// The main table also holds the routes of the host itself. Name everything
 /// that is missing at once.

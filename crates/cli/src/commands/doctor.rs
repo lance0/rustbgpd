@@ -1695,7 +1695,7 @@ fn fib_kernel_check(metrics: &str) -> Option<Check> {
 /// Reasons that leave a wanted route out of Linux until somebody acts. Filters
 /// the operator configured, holds that end by themselves, and own routes injected
 /// without a gateway are not listed.
-const FIB_REJECTIONS: [(&str, &str); 11] = [
+const FIB_REJECTIONS: [(&str, &str); 12] = [
     (
         "route_limit_exceeded",
         "the table reached max_routes and is frozen: new routes and next-hop changes are not \
@@ -1709,6 +1709,10 @@ const FIB_REJECTIONS: [(&str, &str); 11] = [
         "covers_neighbor_or_next_hop",
         "the route is more specific than this host's own route to a neighbor or next hop and \
          would take it over. Add a static route to that address if BGP should have the prefix",
+    ),
+    (
+        "preferred_source_missing",
+        "the address in preferred_sources is not on this host, and Linux refuses such a route",
     ),
     (
         "owned_route_drifted",

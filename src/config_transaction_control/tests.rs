@@ -1280,6 +1280,7 @@ fn snapshot(table: &FibTableConfig) -> FibTableSnapshot {
         maximum_paths_ibgp: table.maximum_paths_ibgp,
         policy: table.policy.clone(),
         allow_default_route: table.allow_default_route,
+        preferred_sources: table.preferred_sources.clone(),
     }
 }
 

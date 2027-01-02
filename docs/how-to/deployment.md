@@ -3172,8 +3172,8 @@ See [which receipt
 version the daemon writes](../reference/configuration.md#changing-the-route-protocol).
 
 When preparing the **rollback file**, leave out `protocol` (even 186),
-`policy`, `resolve_via_table` and `allow_default_route` on every
-`[[fib_tables]]` entry. Version 0.90.4 rejects them
+`policy`, `resolve_via_table`, `allow_default_route` and `preferred_sources`
+on every `[[fib_tables]]` entry. Version 0.90.4 rejects them
 and may report only the first one. Removing `policy` can install routes
 the filter rejected. Restore the old restrictions if they still admit
 only the intended routes. Otherwise omit that table. Do not remove the

@@ -4250,6 +4250,12 @@ pub struct FibTableConfig {
     /// it there is rejected.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_default_route: bool,
+    /// Preferred source address of installed routes (`src` in `ip route`), at
+    /// most one IPv4 and one IPv6 address. Linux uses it as the source of
+    /// connections that this host opens over these routes. While the address
+    /// is not on the host, no route of that address family is installed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_sources: Vec<IpAddr>,
 }
 
 /// Linux `RT_TABLE_MAIN`: the table of the host's own routes.
@@ -4259,6 +4265,11 @@ impl FibTableConfig {
     /// Whether rows go to the table that holds the host's own routes.
     pub(crate) fn is_main(&self) -> bool {
         self.table_id == MAIN_TABLE
+    }
+
+    /// The preferred source address for one address family.
+    pub(crate) fn preferred_source(&self, ipv4: bool) -> Option<IpAddr> {
+        (self.preferred_sources.iter().copied()).find(|addr| addr.is_ipv4() == ipv4)
     }
 }
 

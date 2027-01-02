@@ -500,6 +500,7 @@ pub(crate) fn fib_table_snapshot_to_config(snapshot: &FibTableSnapshot) -> FibTa
         maximum_paths_ibgp: snapshot.maximum_paths_ibgp,
         policy: snapshot.policy.clone(),
         allow_default_route: snapshot.allow_default_route,
+        preferred_sources: snapshot.preferred_sources.clone(),
     }
 }
 
@@ -2060,6 +2061,7 @@ peer_group = "edge"
             maximum_paths_ibgp: None,
             policy: None,
             allow_default_route: false,
+            preferred_sources: Vec::new(),
         });
 
         let refs = peer_group_references(&config, "fabric");

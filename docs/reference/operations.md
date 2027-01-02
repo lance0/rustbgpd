@@ -4955,6 +4955,7 @@ has installed any routes.
 | `bgp_fib_next_hop_lookup_failing` | 1 while the daemon cannot read the routing table in [`resolve_via_table`](configuration.md#resolving-a-next-hop-through-another-table). Installed routes keep their last gateway, also if that path is gone; new next hops stay `unresolved`. Alert when it stays 1 for a minute |
 | `bgp_fib_routes_rejected_total{reason="foreign_route_exists"}` | Desired route suppressed because a kernel row already exists at the same table / metric / prefix and is not daemon-owned. In the `main` table a row for the prefix at any metric counts |
 | `bgp_fib_routes_rejected_total{reason="covers_neighbor_or_next_hop"}` | Only in the [`main` table](configuration.md#install-into-the-main-table): the route would take over the host's path to a neighbor or next hop |
+| `bgp_fib_routes_rejected_total{reason="preferred_source_missing"}` | The [preferred source address](configuration.md#preferred-source-address) of the table is not on this host |
 | `bgp_fib_routes_rejected_total{reason="default_route_not_allowed"}` | Only in the `main` table: a default route without `allow_default_route = true` |
 | `bgp_fib_routes_rejected_total{reason="owned_route_drifted"}` | A row rustbgpd previously owned was externally changed; rustbgpd released ownership and preserved the live kernel row |
 | `bgp_fib_routes_rejected_total{reason="next_hop_family_unsupported"}` | Desired route suppressed because the table family and BGP next-hop family do not match |
@@ -7331,6 +7332,9 @@ totals can be missing for that pass and are corrected on the next pass.
   [`main` table](configuration.md#install-into-the-main-table). The route is more
   specific than the host's own route to the address shown, a neighbor or next
   hop, and would take over that path.
+- `rejected` / `preferred_source_missing`: the address shown is in
+  [`preferred_sources`](configuration.md#preferred-source-address) but not on
+  this host.
 - `rejected` / `default_route_not_allowed`: a default route, or one of its `/1`
   halves, for the `main` table without `allow_default_route = true`.
 - `rejected` / `owned_route_drifted`: rustbgpd had owned state for the row,

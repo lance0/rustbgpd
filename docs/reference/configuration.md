@@ -7972,6 +7972,31 @@ for f in -4 -6; do
 done
 ```
 
+### Preferred source address
+
+Linux picks the source address of a connection that this host opens from the
+interface that the route uses. That is often a transfer network that the other
+side doesn't know. `preferred_sources` sets another address of this host on all
+routes of the table, like `src` in `ip route`. It works in `main` and in own
+tables, and doesn't change forwarded traffic:
+
+```toml
+preferred_sources = ["203.0.113.7", "2001:db8:7::7"]
+```
+
+The address must be on the host, for example on `lo`, or for the table of a VRF
+on an interface in that VRF. If it is missing, no
+route of its address family is in the table: `rbgp rib fib` shows
+`preferred_source_missing` with the address, and the log has one warning. Linux
+itself would refuse the routes. When the address goes later, Linux removes only
+the IPv4 routes in `main` and takes the source out of IPv6 routes. rustbgpd
+withdraws the rest within 30 seconds. After the address returns, the routes
+follow within 30 seconds. You can change or remove the setting by reload.
+
+Without the setting, rustbgpd leaves a `src` alone that another program set on
+its routes. When you remove the setting, a route kept over a crash or a prepared
+restart can keep its source until the route changes.
+
 ### Start after a crash
 
 On the same boot, rustbgpd keeps matching kernel
@@ -8111,6 +8136,7 @@ programs' routes at any metric.
 | `allowed_neighbors` | string[] | no | `[]` | Optional source neighbor-address allow-list. Entries must parse as bare IPv4 or IPv6 addresses (a shared link-local address matches on every interface; use `allowed_peer_groups` for a per-neighbor limit) |
 | `policy` | string | no | unset | Alpha. Name of a decision-only `.rpol` policy on the selected best route. Omit to admit all otherwise eligible routes |
 | `allow_default_route` | bool | no | `false` | Only for the `main` table, where a default route from BGP stays out otherwise |
+| `preferred_sources` | string[] | no | `[]` | [Source address](#preferred-source-address) for connections that this host opens over the routes: at most one IPv4 and one IPv6 address |
 | `max_routes` | u32 | no | unset | Positive [route limit](#fib-route-limits) shared by both families. Counts routes waiting for replay |
 | `maximum_paths` | u32 | no | `1` | Unicast multipath/ECMP: install up to N equal-cost next-hops per prefix as a kernel `RTA_MULTIPATH` route (ADR-0066). `1` (or unset) = single next-hop, today's behavior. Validated `>= 1`, capped at 256 |
 | `maximum_paths_ebgp` | u32 | no | unset | Per-class ECMP cap for **eBGP** groups (FRR's `maximum-paths`). Overrides `maximum_paths` for eBGP best routes; falls back to `maximum_paths` then `1`. Validated `>= 1`, capped at 256 |
