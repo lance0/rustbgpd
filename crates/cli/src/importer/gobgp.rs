@@ -4,10 +4,16 @@
 //! consumed keys. Report a line only for a unique source match.
 
 use super::{
-    FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, ImportError, MaxPrefixAction, Model,
-    Neighbor, RPOL_GUIDANCE, Skip,
+    BfdAttachment, BfdProfile, BmpCollector, FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group,
+    ImportError, MaxPrefixAction, Model, Neighbor, RPOL_GUIDANCE, RpkiCache, Skip,
 };
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
+use toml::{Table, Value};
+
+/// A note and the neighbors or servers that it applies to.
+type Notes = BTreeMap<String, Vec<String>>;
 
 const ADD_PATHS_GUIDANCE: &str = "set send, send_max and receive in [neighbors.add_path] by hand. \
     GoBGP takes the best send-max paths, then drops the ones export policy denies; send_max counts \
@@ -40,13 +46,14 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
     };
 
     let mut model = Model::default();
+    let mut notes = Notes::new();
     for (key, val) in root {
         match key.as_str() {
             "global" => global(&mut model, input, val),
             "neighbors" => {
                 if let Some(items) = val.as_array() {
                     for (idx, item) in items.iter().enumerate() {
-                        neighbor(&mut model, input, idx, item);
+                        neighbor(&mut model, input, idx, item, root, &mut notes);
                     }
                 } else {
                     warn_wrong_type(
@@ -99,18 +106,231 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
                 key,
                 super::DYNAMIC_GUIDANCE,
             ),
-            "rpki-servers" => skip_key(&mut model, input, key, key, super::RPKI_GUIDANCE),
-            "bmp-servers" => skip_key(
-                &mut model,
-                input,
-                key,
-                key,
-                "GoBGP BMP servers are not mapped automatically: configure [bmp] and [[bmp.collectors]] with numeric address IP:port and monitor views (rib_in_pre, rib_in_post, rib_out_post, loc_rib) by hand; statistics-timeout is fixed at 60 seconds and route mirroring is unsupported",
-            ),
+            "vrfs" => skip_key(&mut model, input, key, key, super::VRF_GUIDANCE),
+            "rpki-servers" => rpki_servers(&mut model, input, val, &mut notes),
+            "bmp-servers" => bmp_servers(&mut model, input, val, &mut notes),
             _ => skip_key(&mut model, input, key, key, GENERIC_GUIDANCE),
         }
     }
+    for (text, names) in notes {
+        let names = names.join(", ");
+        model.warnings.push(format!("{names}: {text}"));
+    }
+    warn_unused_groups(&mut model, root);
     Ok(model)
+}
+
+/// Neighbors carry `local_asn` and `bfd`, so a group without neighbors would lose them.
+fn warn_unused_groups(model: &mut Model, root: &Table) {
+    for group in tables(root.get("peer-groups")) {
+        let name = config(group).and_then(|config| config.get("peer-group-name"));
+        let used = tables(root.get("neighbors"))
+            .filter_map(config)
+            .any(|config| config.get("peer-group") == name);
+        let sets = group.contains_key("bfd")
+            || config(group).is_some_and(|config| config.contains_key("local-as"));
+        if let Some(name) = name.and_then(Value::as_str)
+            && sets
+            && !used
+        {
+            model.warnings.push(format!(
+                "peer group {name}: local-as and BFD go to each neighbor of a group, and this \
+                 group has none; set local_asn and bfd by hand if dynamic neighbors need them"
+            ));
+        }
+    }
+}
+
+fn tables(value: Option<&Value>) -> impl Iterator<Item = &Table> {
+    let items = value.and_then(Value::as_array);
+    items.into_iter().flatten().filter_map(Value::as_table)
+}
+
+fn config(item: &Table) -> Option<&Table> {
+    item.get("config")?.as_table()
+}
+
+/// Address and `config` of each server. `GoBGP` takes numeric addresses only.
+fn servers<'a>(
+    model: &mut Model,
+    source: &str,
+    key: &str,
+    value: &'a Value,
+    default_port: u16,
+) -> Vec<(String, &'a Table)> {
+    let mut servers = Vec::new();
+    let read = |config: &Table| {
+        let address: IpAddr = config.get("address")?.as_str()?.parse().ok()?;
+        let port = match config.get("port") {
+            Some(port) => u16::try_from(as_u32(port)?).ok()?,
+            None => 0,
+        };
+        let port = if port == 0 { default_port } else { port };
+        Some(SocketAddr::new(address, port).to_string())
+    };
+    for (index, item) in value.as_array().into_iter().flatten().enumerate() {
+        let config = item.get("config").and_then(Value::as_table);
+        if let Some(config) = config
+            && let Some(address) = read(config)
+        {
+            servers.push((address, config));
+        } else {
+            let stanza = format!("{key}[{index}]");
+            let guidance = "needs a numeric address and a valid port; add the server by hand";
+            skip_key(model, source, key, &stanza, guidance);
+        }
+    }
+    if !value.is_array() {
+        let tail = "dropped — carry it over by hand if needed";
+        warn_wrong_type(model, key, value, "an array", tail);
+    }
+    servers
+}
+
+fn bmp_servers(model: &mut Model, source: &str, value: &Value, notes: &mut Notes) {
+    for (address, config) in servers(model, source, "bmp-servers", value, 11_019) {
+        let scope = format!("bmp-servers {address}");
+        let policy = config.get("route-monitoring-policy");
+        let monitor = match policy.map_or(Some("pre-policy"), Value::as_str) {
+            Some("pre-policy" | "") => vec!["rib_in_pre"],
+            Some("post-policy") => vec!["rib_in_post"],
+            Some("local-rib") => vec!["loc_rib"],
+            Some("all") => vec!["rib_in_pre", "rib_in_post", "loc_rib"],
+            _ => {
+                skip_key(
+                    model,
+                    source,
+                    "route-monitoring-policy",
+                    &format!("{scope}: route-monitoring-policy"),
+                    "collector not emitted: GoBGP 4 sends no routes for `both` and knows only \
+                     pre-policy, post-policy, local-rib and all besides; add [[bmp.collectors]] \
+                     with the monitor views by hand",
+                );
+                continue;
+            }
+        };
+        let seconds = config.get("statistics-timeout").and_then(as_u32);
+        if seconds != Some(60) {
+            let text = "rustbgpd sends BMP statistics every 60 seconds and has no setting for \
+                        it; statistics-timeout is different here (GoBGP sends none by default)";
+            notes
+                .entry(text.to_owned())
+                .or_default()
+                .push(scope.clone());
+        }
+        for (key, value) in config {
+            let guidance = match key.as_str() {
+                "address" | "port" | "route-monitoring-policy" | "statistics-timeout" => continue,
+                "route-mirroring-enabled" if value.as_bool() == Some(false) => continue,
+                "route-mirroring-enabled" => "rustbgpd does not mirror BGP messages",
+                "sys-name" | "sys-descr" => {
+                    "set sys_name and sys_descr in [bmp] by hand; all collectors get the same"
+                }
+                _ => GENERIC_GUIDANCE,
+            };
+            skip_key(model, source, key, &format!("{scope}: {key}"), guidance);
+        }
+        if !model.bmp_collectors.iter().any(|c| c.address == address) {
+            model.bmp_collectors.push(BmpCollector {
+                address,
+                monitor,
+                reconnect_interval: 30,
+            });
+        }
+    }
+}
+
+fn rpki_servers(model: &mut Model, source: &str, value: &Value, notes: &mut Notes) {
+    for (address, config) in servers(model, source, "rpki-servers", value, 323) {
+        let scope = format!("rpki-servers {address}");
+        let lifetime = config.get("record-lifetime").and_then(Value::as_integer);
+        let lifetime = lifetime.filter(|seconds| *seconds != 0).unwrap_or(3600);
+        let text = format!(
+            "GoBGP drops the records {lifetime} seconds (record-lifetime) after it lost the \
+             cache. rustbgpd drops them expire_interval after the last complete update: 7200 \
+             seconds, or what the cache sends. max_expire_interval can shorten this"
+        );
+        notes.entry(text).or_default().push(scope.clone());
+        for key in config.keys() {
+            let guidance = match key.as_str() {
+                "address" | "port" | "record-lifetime" => continue,
+                "refresh-time" | "hold-time" | "preference" => {
+                    "GoBGP 4 does not use this value. rustbgpd has refresh_interval and \
+                     retry_interval, and uses the records of all caches"
+                }
+                _ => GENERIC_GUIDANCE,
+            };
+            skip_key(model, source, key, &format!("{scope}: {key}"), guidance);
+        }
+        if !model.rpki_caches.iter().any(|c| c.address == address) {
+            model.rpki_caches.push(RpkiCache {
+                address,
+                ..RpkiCache::default()
+            });
+        }
+    }
+}
+
+/// BFD of a neighbor. `GoBGP` takes each key that it does not set from its peer group.
+fn bfd(
+    model: &mut Model,
+    neighbor: &Value,
+    group: Option<&Table>,
+) -> Result<Option<BfdAttachment>, String> {
+    let own = neighbor.get("bfd").and_then(|bfd| bfd.get("config"));
+    let inherited = group.and_then(|group| group.get("bfd")?.get("config"));
+    let mut config = Table::new();
+    for table in [inherited, own].into_iter().flatten() {
+        let table = table.as_table().ok_or("bfd.config is not a table")?;
+        config.extend(table.clone());
+    }
+    let flag = |key| match config.get(key) {
+        Some(value) => (value.as_bool()).ok_or_else(|| format!("bfd {key} is not a boolean")),
+        None => Ok(false),
+    };
+    let number = |key, default| match config.get(key).map(as_u32) {
+        Some(Some(0)) | None => Ok(default),
+        Some(value) => value.ok_or_else(|| format!("bfd {key} is not a valid number")),
+    };
+    if !flag("enabled")? {
+        return Ok(None);
+    }
+    let multihop = flag("multihop")?;
+    let expected = if multihop { 4784 } else { 3784 };
+    let port = number("port", expected)?;
+    if port != expected {
+        return Err(format!(
+            "bfd port {port}: rustbgpd uses {expected} for this kind of BFD session and has no \
+             setting for it"
+        ));
+    }
+    // Microseconds in GoBGP.
+    let interval = |key| {
+        let micros = number(key, 1_000_000)?;
+        let millis = (micros % 1000 == 0).then_some(micros / 1000);
+        (millis.filter(|millis| *millis >= 100)).ok_or_else(|| {
+            format!("bfd {key} {micros}: rustbgpd takes whole milliseconds, at least 100")
+        })
+    };
+    let transmit = interval("desired-minimum-tx-interval")?;
+    let receive = interval("required-minimum-receive")?;
+    let multiplier = number("detection-multiplier", 3)?;
+    let multiplier = (u8::try_from(multiplier).ok().filter(|value| *value >= 2))
+        .ok_or_else(|| format!("bfd detection-multiplier {multiplier}: rustbgpd takes 2 to 255"))?;
+    let profile = format!("gobgp-{transmit}-{receive}-{multiplier}");
+    if !model.bfd_profiles.iter().any(|p| p.name == profile) {
+        model.bfd_profiles.push(BfdProfile {
+            name: profile.clone(),
+            min_tx_interval: transmit,
+            min_rx_interval: receive,
+            multiplier,
+        });
+    }
+    Ok(Some(BfdAttachment {
+        profile,
+        shutdown: false,
+        multihop,
+    }))
 }
 
 fn type_with_article(value: &toml::Value) -> String {
@@ -339,6 +559,7 @@ struct Session {
     auth_present: bool,
     admin_down: Option<bool>,
     family_source: FamilySource,
+    local_asn: Option<u32>,
 }
 
 const SECONDARY_ROUTE_GUIDANCE: &str = "review route_server_client on eBGP neighbors by hand; the importer does \
@@ -347,10 +568,6 @@ const SECONDARY_ROUTE_GUIDANCE: &str = "review route_server_client on eBGP neigh
      route_server_client = true) or Add-Path send by hand, and set \
      rs_control_communities = false for transparent relay";
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one session dispatcher keeps neighbor and peer-group mapping together"
-)]
 fn session(
     model: &mut Model,
     source: &str,
@@ -417,13 +634,7 @@ fn session(
                 &format!("{label}: apply-policy"),
                 RPOL_GUIDANCE,
             ),
-            "bfd" => skip_key(
-                model,
-                source,
-                "bfd",
-                &format!("{label}: bfd"),
-                "GoBGP BFD settings are not mapped automatically: define [[bfd_profiles]] in milliseconds (GoBGP uses microseconds; its defaults are 1000 ms and multiplier 3) and attach bfd = { profile = ..., multihop = ... } per neighbor or group; check peer-group timer inheritance by hand",
-            ),
+            "bfd" => {} // read with the peer group's, see `bfd`
             "route-reflector" => route_reflector(model, source, label, val, &mut s),
             "as-path-options" => as_path_options(model, source, label, val, &mut s),
             "route-server" => {
@@ -526,10 +737,6 @@ fn transport(
 const TRANSPORT_GUIDANCE: &str = "only transport.config.local-address, remote-port and passive-mode \
      are translated; review other transport settings by hand";
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one config dispatcher keeps the neighbor and peer-group field mapping visible"
-)]
 fn session_config(
     model: &mut Model,
     source: &str,
@@ -574,20 +781,10 @@ fn session_config(
             "peer-as" => {
                 s.remote_asn = u32_field(model, &format!("{label}: config.peer-as"), cval);
             }
-            "local-as" => skip_key(
-                model,
-                source,
-                "local-as",
-                &format!("{label}: config.local-as"),
-                "GoBGP local-as is not mapped automatically: set local_asn and local_asn_mode (replace) by hand; rustbgpd local_asn is eBGP-only and its inbound loop check also rejects paths containing the global AS, while GoBGP checks only local-as",
-            ),
-            "vrf" => skip_key(
-                model,
-                source,
-                "vrf",
-                &format!("{label}: config.vrf"),
-                "GoBGP VRF neighbor: rustbgpd has no VRF neighbors; run a separate daemon or global instance and configure [[vrfs]] by hand where applicable",
-            ),
+            "local-as" => {
+                s.local_asn = u32_field(model, &format!("{label}: config.local-as"), cval);
+            }
+            "vrf" if cval.as_str() == Some("") => {}
             "description" => {
                 s.description = string_field(model, &format!("{label}: config.description"), cval);
             }
@@ -1081,13 +1278,26 @@ impl Session {
     }
 }
 
-fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
+fn neighbor(
+    model: &mut Model,
+    source: &str,
+    idx: usize,
+    value: &toml::Value,
+    root: &Table,
+    notes: &mut Notes,
+) {
     let address_label = value
         .get("config")
         .and_then(|c| c.get("neighbor-address"))
         .and_then(toml::Value::as_str)
         .unwrap_or("?");
     let label = format!("neighbors[{idx}] ({address_label})");
+    let vrf = value.get("config").and_then(|config| config.get("vrf"));
+    if vrf.is_some_and(|vrf| vrf.as_str() != Some("")) {
+        let stanza = format!("{label}: session in a VRF");
+        skip_key(model, source, address_label, &stanza, super::VRF_GUIDANCE);
+        return;
+    }
     let s = session(model, source, "neighbors", &label, value);
     let only_unsupported = s.has_only_unsupported_families();
     let Some(address) = s.address else {
@@ -1098,6 +1308,24 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         });
         return;
     };
+    let group = s.peer_group.as_deref().and_then(|name| {
+        tables(root.get("peer-groups")).find(|group| {
+            config(group).and_then(|config| config.get("peer-group-name")?.as_str()) == Some(name)
+        })
+    });
+    let bfd = bfd(model, value, group).unwrap_or_else(|reason| {
+        let text = format!("{reason}; emitted without bfd. Add [[bfd_profiles]] and bfd by hand");
+        notes.entry(text).or_default().push(address.clone());
+        None
+    });
+    if bfd.as_ref().is_some_and(|bfd| bfd.multihop) {
+        let text = "multihop BFD: unlike GoBGP, rustbgpd does not limit the hops that a received \
+                    BFD packet took";
+        notes
+            .entry(text.to_owned())
+            .or_default()
+            .push(address.clone());
+    }
     if only_unsupported {
         model.warnings.push(format!(
             "{label}: source afi-safis name no supported ipv4-unicast/ipv6-unicast family; \
@@ -1109,7 +1337,7 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         source_line: line_of(source, &address).unwrap_or(0),
         address,
         remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
-        local_asn: None,
+        local_asn: s.local_asn,
         local_asn_mode: None,
         options: s.options,
         local_address: s.local_address,
@@ -1142,7 +1370,7 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         auth_present: s.auth_present,
         admin_down: s.admin_down,
         admin_down_reason: None,
-        bfd: None,
+        bfd,
     });
 }
 
@@ -1179,7 +1407,7 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         name,
         parent_group: None,
         remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
-        local_asn: None,
+        local_asn: s.local_asn,
         local_asn_mode: None,
         options: s.options,
         local_address: s.local_address,

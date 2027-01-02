@@ -53,6 +53,11 @@ const RS_GUIDANCE: &str = "review route_server_client on eBGP neighbors by hand;
 const RPKI_GUIDANCE: &str = "configure the RPKI cache by hand in [rpki] [[rpki.cache_servers]] \
     (address accepts numeric IP:port or hostname:port), and translate the policies that match \
     validation state; a cache alone rejects and prefers no route";
+const VRF_GUIDANCE: &str = "rustbgpd can run BGP neighbors in a Linux VRF (alpha, IPv4 and IPv6 \
+    unicast). Add [[vrfs]] with name, device and table_id (`ip -d link show type vrf` shows both), \
+    set vrf on each [[neighbors]] entry, and add a [[fib_tables]] entry with vrf to install the \
+    routes. Routes do not leave the VRF. First read \"BGP neighbors in a VRF\" in \
+    docs/reference/configuration.md";
 const HELPER_GUIDANCE: &str = "rustbgpd has no helper-only mode; leave graceful_restart on to keep \
     a restarting peer's routes (it then lists GR families itself), or set it to false to do neither";
 const RETAIN_GUIDANCE: &str = "to retain pre-policy unicast routes, review retain_pre_policy and \
@@ -95,6 +100,8 @@ pub struct Model {
     pub multipath_relax: bool,
     /// Canonical `address/length`, without duplicates.
     pub networks: Vec<String>,
+    /// Networks with attributes of their own.
+    pub attributed_networks: Vec<Network>,
     pub bfd_profiles: Vec<BfdProfile>,
     pub bmp_collectors: Vec<BmpCollector>,
     pub rpki_caches: Vec<RpkiCache>,
@@ -252,6 +259,8 @@ pub struct Options {
     pub remote_port: Option<u16>,
     pub passive: Option<bool>,
     pub connect_retry_time: Option<u16>,
+    /// Accepted distance in hops; also turns `ttl_security` on.
+    pub ttl_security_hops: Option<u8>,
 }
 
 impl Options {
@@ -261,6 +270,7 @@ impl Options {
         self.remote_port = self.remote_port.or(parent.remote_port);
         self.passive = self.passive.or(parent.passive);
         self.connect_retry_time = self.connect_retry_time.or(parent.connect_retry_time);
+        self.ttl_security_hops = self.ttl_security_hops.or(parent.ttl_security_hops);
     }
 
     fn write(self, out: &mut String) {
@@ -279,6 +289,9 @@ impl Options {
         if let Some(secs) = self.connect_retry_time {
             let _ = writeln!(out, "connect_retry_time = {secs}");
         }
+        if let Some(hops) = self.ttl_security_hops {
+            let _ = writeln!(out, "ttl_security = true\nttl_security_hops = {hops}");
+        }
     }
 
     /// Takes over a fixed retry interval, which rustbgpd uses as the first
@@ -295,6 +308,14 @@ impl Options {
         }
         true
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Network {
+    pub prefix: String,
+    pub communities: Vec<String>,
+    pub local_pref: Option<u32>,
+    pub med: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -690,6 +711,32 @@ pub fn import_source(
     result
 }
 
+/// Refresh, retry and expire interval of a cache. rustbgpd's defaults are those of FRR and BIRD.
+fn rpki_cache(
+    warnings: &mut Vec<String>,
+    address: String,
+    refresh_name: &str,
+    [mut refresh, retry, mut expire]: [Option<u64>; 3],
+) -> RpkiCache {
+    let (period, limit) = (refresh.unwrap_or(3600), expire.unwrap_or(7200));
+    if period > limit {
+        let warning = format!(
+            "RPKI {refresh_name} {period} is longer than the expire interval {limit}, which \
+             rustbgpd refuses; emitted neither. Set refresh_interval and expire_interval by hand"
+        );
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+        (refresh, expire) = (None, None);
+    }
+    RpkiCache {
+        address,
+        refresh_interval: refresh,
+        retry_interval: retry,
+        expire_interval: expire,
+    }
+}
+
 fn refusal(reason: String, model: Model) -> ImportError {
     let mut items = vec![reason];
     items.extend(model.warnings);
@@ -905,9 +952,13 @@ fn finish(
                 ));
                 neighbor.bird_communities.rs_client = None;
             }
+        }
+        if matches!(format, SourceFormat::Bird | SourceFormat::Gobgp) {
             let effective_local_asn = neighbor
                 .local_asn
-                .or_else(|| group.and_then(|g| g.local_asn));
+                .or_else(|| group.and_then(|g| g.local_asn))
+                // GoBGP reads 0 as the global AS.
+                .filter(|las| *las != 0 || format == SourceFormat::Bird);
             let effective_rr = neighbor
                 .route_reflector_client
                 .or_else(|| group.and_then(|g| g.route_reflector_client))
@@ -930,7 +981,7 @@ fn finish(
                 }
                 _ => None,
             };
-        } else if format == SourceFormat::Frr {
+        } else {
             let group_local_asn = group.and_then(|g| g.local_asn);
             let effective_local_asn = neighbor.local_asn.or(group_local_asn);
             let effective_rr = neighbor
@@ -1083,6 +1134,21 @@ fn finish(
         dedupe(&mut neighbor.families);
         neighbors.push(neighbor);
     }
+    if format == SourceFormat::Gobgp {
+        let changed: Vec<&str> = neighbors
+            .iter()
+            .filter(|neighbor| neighbor.local_asn.is_some())
+            .map(|neighbor| neighbor.address.as_str())
+            .collect();
+        if !changed.is_empty() {
+            model.warnings.push(format!(
+                "local-as of neighbors {}: GoBGP looks only for the local-as in received AS \
+                 paths, rustbgpd also for the global AS {local_asn}; set allow_own_as if it must \
+                 accept such paths",
+                changed.join(", ")
+            ));
+        }
+    }
     if neighbors.is_empty() {
         return Err(refusal(
             format!(
@@ -1094,8 +1160,8 @@ fn finish(
     }
     let mut seen_group_names = std::collections::HashSet::new();
     for group in &mut model.groups {
-        if format == SourceFormat::Bird {
-            group.local_asn = None;
+        if format != SourceFormat::Frr {
+            group.local_asn = None; // written on each neighbor
         }
         if !seen_group_names.insert(group.name.clone()) {
             model.warnings.push(format!(
@@ -2159,6 +2225,17 @@ fn emit_toml(
             let _ = writeln!(out, "    \"{prefix}\",");
         }
         out.push_str("]\n");
+    }
+    for network in &model.attributed_networks {
+        let _ = writeln!(out, "\n[[networks]]\nprefixes = [\"{}\"]", network.prefix);
+        if !network.communities.is_empty() {
+            let _ = writeln!(out, "communities = {:?}", network.communities);
+        }
+        for (key, value) in [("local_pref", network.local_pref), ("med", network.med)] {
+            if let Some(value) = value {
+                let _ = writeln!(out, "{key} = {value}");
+            }
+        }
     }
 
     if !model.rpki_caches.is_empty() {
