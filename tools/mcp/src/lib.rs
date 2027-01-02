@@ -2009,6 +2009,7 @@ impl RustbgpdMcp {
             .read(
                 "`prefix` or `peer_address`",
                 client.explain_best_path(proto::ExplainBestPathRequest {
+                    rd: String::new(),
                     prefix: params.prefix,
                     prefix_length: params.prefix_length,
                     peer_address: params.peer_address,
@@ -3399,6 +3400,7 @@ mod tests {
             });
             let error = service
                 .explain_best_path(Request::new(proto::ExplainBestPathRequest {
+                    rd: String::new(),
                     peer_address: selector.clone(),
                     prefix: "203.0.113.0".into(),
                     prefix_length: 24,

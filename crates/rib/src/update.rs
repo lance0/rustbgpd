@@ -5388,6 +5388,14 @@ pub enum RibUpdate {
         /// Response channel.
         reply: oneshot::Sender<(Vec<VpnRibRoute>, Option<usize>)>,
     },
+    /// Explain why one RD+prefix selected its best VPNv4/VPNv6 path, in the
+    /// same response shape as [`Self::ExplainBestPath`].
+    ExplainVpnBestPath {
+        /// RD + inner prefix identity.
+        nlri_key: rustbgpd_wire::VpnRouteKey,
+        /// Response channel.
+        reply: oneshot::Sender<Option<ExplainBestPath>>,
+    },
     /// Query one bounded, live-walk Vpn table page.
     QueryVpnRoutesPage {
         /// Accepted input, selected best, or local export table.
@@ -5952,6 +5960,7 @@ impl RibUpdate {
             | Self::QueryVpnRoutesPage { .. }
             | Self::QueryVpnBest { .. }
             | Self::QueryVpnBestPage { .. }
+            | Self::ExplainVpnBestPath { .. }
             | Self::QueryLabeledRoutesPage { .. }
             | Self::QueryBgpLsRoutesPage { .. }
             | Self::QueryRtcRoutesPage { .. }

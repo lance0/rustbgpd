@@ -2815,7 +2815,7 @@ route changes through `EventService.WatchEvents`.
 | `ListBestRoutes` | Loc-RIB: best route per prefix after path selection |
 | `ListAdvertisedRoutes` | Adj-RIB-Out: routes advertised to a specific peer, with their attributes before UPDATE encoding. For example, `local_pref_attr` can be present for an eBGP peer, which never receives `LOCAL_PREF`, and the local ASN is not yet prepended |
 | `ExplainAdvertisedRoute` | Dry-run export decision for one prefix (or, with `rd`, one VPN identity) to one peer: the gate ladder in live evaluation order (`best_route`, split horizon, RFC 4456 reflection, family, RFC 9494 LLGR, RFC 5291 ORF, RFC 4684 RT membership for VPN identities, the stop-only `no_advertise` / `no_export` / `rs_control` rungs, ADR-0137 conditional advertisement immediately before export policy (`conditional_advertisement_suppressed` / `conditional_advertisement_eval_error`), export-policy rejection with per-term attribution or nonempty Permit with `chain_default_permit`, then for Add-Path send the stop-only `add_path_send_max` check on the policy-compacted rank, RFC 9234 OTC, Adj-RIB-Out diff), produced by a dry run of the live staging body. `deny_validation` carries the deciding export term's `rpki_<state>` / `aspa_<state>` codes on a `policy_denied` stop, with the same semantics as [export read-back](#export-read-back); it is empty otherwise. The rung set and order vary by selection shape; see the [explain how-to](../how-to/explain.md). With Add-Path send negotiated for the requested VPN or labeled family, this single-path explanation returns `FAILED_PRECONDITION`. For negotiated unicast Add-Path send, optional `source { peer_address, path_id }` selects one exact Adj-RIB-In candidate. |
-| `ExplainBestPath` | Show all candidates for a prefix with decisive comparison reasons; optional `peer_address` field scopes to that peer's Add-Path send view |
+| `ExplainBestPath` | Show all candidates for a prefix with decisive comparison reasons; optional `peer_address` field scopes to that peer's Add-Path send view, and optional `rd` selects the VPNv4/VPNv6 (RD, prefix) best path |
 | `LookupBestPath` | Outside-v1 global-only LPM: bounded ancestor probes return the closest installed Loc-RIB winner plus every alternative for that one matched prefix from one actor turn; old daemons fail with `UNIMPLEMENTED` |
 | `ListNextHops` | Outside-v1 read of tracker and recursive-resolver next-hop state; exact address or paged list, optional unreachable-only filter, bounded pages |
 | `ListFlowSpecRoutes` | FlowSpec selected Loc-RIB, local-intent reconciliation, or per-peer committed advertised Adj-RIB-Out within the scoped controller contract; remote received-candidate diagnostics remain alpha |
@@ -2843,7 +2843,7 @@ route changes through `EventService.WatchEvents`.
 |--------|---------|----------------------|
 | `NOT_FOUND` | `ExplainAdvertisedRoute` | The neighbor is unknown or has no session, or there is no such path. |
 | `NOT_FOUND` `PEER_NOT_REGISTERED` | `ExplainBestPath` | The scoped `peer_address` is unknown or has no outbound registration. |
-| `NOT_FOUND` `NO_PATHS` | `ExplainBestPath` | The requested view has no candidate paths for the prefix. |
+| `NOT_FOUND` `NO_PATHS` | `ExplainBestPath` | The requested view has no candidate paths for the prefix (or RD and prefix). |
 | `NOT_FOUND` | `LookupBestPath` | No best route covers the prefix. |
 | `FAILED_PRECONDITION` | `ListAdvertisedRoutes`, `ListAdvertisedEvpnRoutes`, `ListVpnRibRoutes`, `ExplainAdvertisedRoute` | The neighbor is being brought up to date, so the daemon does not know what it holds. Retry. |
 | `INVALID_ARGUMENT` | `ExplainAdvertisedRoute` | `source`, `rd` and `labeled` are mutually exclusive. |
@@ -3234,6 +3234,19 @@ peer config. Empty `peer_address` returns the v0.7.0 global Loc-RIB view
 unchanged. Unknown `peer_address` → `NOT_FOUND`. Import explain is available via
 `PolicyService.ExplainImportPolicy` (ADR-0073), including structured
 statement/term traces for matched policies.
+
+Set `rd` on `ExplainBestPathRequest` to explain one VPNv4/VPNv6 identity
+instead of unicast: `rd` is the lossless typed RD and `prefix`/`prefix_length`
+are the inner prefix. It cannot be combined with `peer_address` (VPN best-path
+explain is global); both together return `INVALID_ARGUMENT`. The response
+carries the canonical `route_distinguisher` (empty for unicast) and uses the
+same `best_route`, `candidates`, `best_reason`, and `vs_best_reason` fields.
+VPN selection uses the same step names and order as unicast, including
+`next_hop_unreachable`, `stale_preference`, and `llgr_stale_community`; it has
+no `configured_network`, RPKI, or ASPA step. RT-Constrain is a destination
+export gate, not a best-path input: `ExplainAdvertisedRoute` with `rd` reports
+the `rt_membership` rung and `rt_membership_miss` when the peer's advertised
+RT filter hides the path.
 
 For `ExplainBestPath`, match the `google.rpc.ErrorInfo` reason
 (`domain: "rustbgpd"`) on `NOT_FOUND`. Older daemons send only the code and

@@ -1058,11 +1058,21 @@ impl RibService {
         &self,
         prefix: Prefix,
         peer: Option<PeerId>,
+        rd: Option<rustbgpd_wire::RouteDistinguisher>,
     ) -> Result<Option<ExplainBestPath>, Status> {
-        rib_manager_read(&self.rib_tx, |reply| RibUpdate::ExplainBestPath {
-            prefix,
-            peer,
-            reply,
+        rib_manager_read(&self.rib_tx, |reply| match rd {
+            Some(rd) => RibUpdate::ExplainVpnBestPath {
+                nlri_key: rustbgpd_wire::VpnRouteKey {
+                    route_distinguisher: rd,
+                    prefix: vpn_prefix(prefix),
+                },
+                reply,
+            },
+            None => RibUpdate::ExplainBestPath {
+                prefix,
+                peer,
+                reply,
+            },
         })
         .await
     }
@@ -3381,6 +3391,7 @@ fn explain_best_path_to_proto(
         orr_vantage: explain
             .orr_vantage
             .map_or_else(String::new, |vantage| vantage.to_string()),
+        route_distinguisher: String::new(),
     }
 }
 
@@ -3799,6 +3810,14 @@ impl proto::rib_service_server::RibService for RibService {
     ) -> Result<Response<proto::ExplainBestPathResponse>, Status> {
         let req = request.into_inner();
         let prefix = parse_prefix_request(&req.prefix, req.prefix_length)?;
+        let rd = (!req.rd.is_empty())
+            .then(|| parse_rd(&req.rd))
+            .transpose()?;
+        if rd.is_some() && !req.peer_address.is_empty() {
+            return Err(Status::invalid_argument(
+                "rd and peer_address are mutually exclusive: VPN best-path explain is global",
+            ));
+        }
         let roster_pending = !req.peer_address.is_empty() && self.initial_roster_pending();
         let not_found = |reason: &str, message| {
             if roster_pending {
@@ -3818,9 +3837,18 @@ impl proto::rib_service_server::RibService for RibService {
             })?;
         let peer = self.optional_rib_peer(key.as_ref()).await?;
         let explain = self
-            .query_explain_best_path(prefix, peer)
+            .query_explain_best_path(prefix, peer, rd)
             .await?
             .ok_or_else(|| {
+                if rd.is_some() {
+                    return not_found(
+                        EXPLAIN_NO_PATHS,
+                        format!(
+                            "no paths for RD {} prefix {}/{}",
+                            req.rd, req.prefix, req.prefix_length
+                        ),
+                    );
+                }
                 not_found(
                     EXPLAIN_PEER_NOT_REGISTERED,
                     format!("peer {} not registered with this RIB", req.peer_address),
@@ -3838,6 +3866,7 @@ impl proto::rib_service_server::RibService for RibService {
         }
         let mut response = explain_best_path_to_proto(explain, self.next_hop_tracking_enabled);
         response.peer_interface = crate::peer_selector::interface_of(key.as_ref());
+        response.route_distinguisher = rd.map(format_rd).unwrap_or_default();
         Ok(Response::new(response))
     }
 
@@ -6462,6 +6491,9 @@ mod tests {
 
     #[path = "family_pages_tests.rs"]
     mod family_pages;
+
+    #[path = "vpn_best_path_explain_tests.rs"]
+    mod vpn_best_path_explain;
 
     #[path = "rebind_pages_tests.rs"]
     mod rebind_pages;
@@ -9205,6 +9237,7 @@ mod tests {
             prefix: "10.0.0.0".to_string(),
             prefix_length: 24,
             peer_address: String::new(),
+            rd: String::new(),
         }
     }
 
@@ -9373,6 +9406,7 @@ mod tests {
                 prefix: "2001:db8:1234::".to_string(),
                 prefix_length: 48,
                 peer_address: String::new(),
+                rd: String::new(),
             }))
             .await
             .unwrap()
@@ -13848,6 +13882,7 @@ mod tests {
                 prefix: "198.51.100.7".to_string(),
                 prefix_length: 32,
                 peer_address: String::new(),
+                rd: String::new(),
             }))
             .await
             .unwrap()

@@ -544,6 +544,7 @@ rbgp rib advertised <addr> --count
 rbgp rib sent <addr>                        # alias
 rbgp rib --prefix <prefix> --explain
 rbgp rib --prefix <prefix> --explain --explain-peer <peer>   # scope the explain to one peer's Add-Path send view
+rbgp rib --prefix <cidr> --rd <rd> --explain   # VPNv4/VPNv6 best path for one RD and prefix
 rbgp rib blackholes
 rbgp rib fib
 rbgp rib fib --limit 500 [--page-token <token>]   # one bounded page
@@ -1426,6 +1427,8 @@ Version 1.9 adds these fields:
   explanations, when `[global.next_hop_tracking]` is enabled.
 - `failure_detail` on `reload` and `config last-reload`: why the config file
   did not load, `null` otherwise.
+- `route_distinguisher` on a VPN `rib --explain` document (plain `-j` and
+  version 1), empty/absent for unicast.
 - `rank_by_validation` on the best-path explanations of `rib --explain` and
   `rib lookup`. `false` means selection ignores RPKI and ASPA state. Older
   daemons always ranked by validation and omit the key.
@@ -1499,7 +1502,7 @@ where color is used, and colors auto-disable when output is piped to a non-TTY.
 | Advertised routes | `rbgp rib advertised <peer>` or `rbgp rib sent <peer>` |
 | Count matching best/received/advertised routes | add `--count` to the corresponding command |
 | Longest-prefix match for an address or CIDR | `rbgp rib lookup <IP\|CIDR>` |
-| Explain best path | `rbgp rib --prefix <cidr> --explain` |
+| Explain best path | `rbgp rib --prefix <cidr> --explain` (add `--rd <rd>` for VPNv4/VPNv6) |
 | Explain export policy / gates | `rbgp rib --prefix <cidr> advertised <peer> --explain` |
 | Explain import policy | `rbgp policy explain --neighbor <peer> --prefix <cidr> --direction import` |
 | Policy hit counters | `rbgp policy stats --direction both` or `rbgp policy counters --direction both` |

@@ -501,6 +501,10 @@ enum Command {
         #[arg(long, requires = "prefix", conflicts_with = "count")]
         explain: bool,
 
+        /// Route Distinguisher for VPNv4/VPNv6 best-path explain (requires --explain)
+        #[arg(long, requires = "explain", conflicts_with = "explain_peer", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        rd: Option<String>,
+
         /// Print only the number of matching best, received, or advertised routes
         #[arg(long, conflicts_with = "age")]
         count: bool,
@@ -5637,6 +5641,7 @@ async fn run_rib(
             prefix,
             longer,
             explain,
+            rd,
             count,
             age,
             explain_peer,
@@ -6006,6 +6011,7 @@ async fn run_rib(
                             connection,
                             prefix,
                             explain_peer.as_deref(),
+                            rd.as_deref(),
                             json,
                         )
                         .await

@@ -42,8 +42,10 @@ A route with a semantically unusable applicable SRv6 Service TLV remains in
 Adj-RIB-In but is excluded from selection and export. For unicast, run
 `rbgp rib --prefix <cidr> --explain`; for EVPN, use an exact selector such as
 `rbgp evpn explain ip-prefix --rd <rd> --prefix <cidr>`. Both report
-`srv6_sid_invalid`; this is not an import-policy rejection. For VPN, inspect
-accepted routes with `rbgp rib vpn received <peer>`. See [the operator troubleshooting entry](../reference/operations.md#srv6-service-route-is-visible-but-cannot-be-selected)
+`srv6_sid_invalid`; this is not an import-policy rejection. For VPN, run
+`rbgp rib --prefix <cidr> --rd <rd> --explain` (same `srv6_sid_invalid`
+candidate), or inspect accepted routes with `rbgp rib vpn received <peer>`.
+See [the operator troubleshooting entry](../reference/operations.md#srv6-service-route-is-visible-but-cannot-be-selected)
 for the distinction from malformed Prefix-SID handling and the
 [canonical SRv6 contract](../reference/path-attribute-registry.md#srv6-service-eligibility).
 
@@ -60,8 +62,26 @@ higher local preference before shorter AS path decide.
 
 Best-path and export explanations infer IPv4 or IPv6 from the exact prefix.
 An optional `--family` must be a matching IPv4/IPv6 unicast alias; conflicting
-or unsupported families fail before connecting. The `--rd` and `--labeled`
-selectors on `rib advertised --explain` choose VPN and labeled-unicast explanations.
+or unsupported families fail before connecting. `--rd` on `rib --explain`
+selects the VPNv4/VPNv6 (RD, prefix) best-path explanation (it cannot be
+combined with `--explain-peer`). The `--rd` and `--labeled` selectors on
+`rib advertised --explain` choose VPN and labeled-unicast export explanations.
+
+VPNv4/VPNv6 best-path explain uses the same decisive step names, order, and
+compared-value text as unicast (`higher_local_pref`, `shorter_as_path`,
+`lower_origin`, `lower_med`, `ebgp_over_ibgp`, `lower_originator_id`,
+`lower_bgp_identifier`, `shorter_cluster_list`, `lower_peer_address`,
+`lower_path_id`), plus the stale and next-hop steps: with
+`[global.next_hop_tracking]`, `next_hop_unreachable` ranks a known-down next
+hop behind every reachable or unknown one; `stale_preference` and
+`llgr_stale_community` name the LLGR tiers. VPN selection has no
+`configured_network`, RPKI, or ASPA step. Its response carries the canonical
+`route_distinguisher` (CLI JSON adds `route_distinguisher` when non-empty);
+route rows carry the same next-hop, stale, label-agnostic path attributes.
+RFC 4684 RT-Constrain filters a destination's export, not best-path selection:
+to see whether an RT filter hides a path from a peer, run
+`rbgp rib --prefix <cidr> advertised <peer> --explain --rd <rd>` and read the
+`rt_membership` rung (`rt_membership_miss` when hidden).
 
 Why did this path win? Every losing candidate is annotated with the
 decisive comparison step (`only_path`, `configured_network`, `higher_local_pref`,
@@ -139,6 +159,15 @@ is decisive. Its detail prints both costs; `unreachable` means the vantage
 has no known cost to that next hop and therefore ranks it last. A non-ORR peer,
 an unresolved vantage, or an explanation without `--explain-peer` retains
 the ordinary global Loc-RIB ladder.
+For VPNv4/VPNv6, pass the RD and the inner prefix:
+
+```console
+$ rbgp rib --prefix 10.1.0.0/24 --rd 65000:1 --explain
+Best-path explanation for RD 65000:1 10.1.0.0/24
+Best route: peer=198.51.100.2, next_hop=198.51.100.2, as_path=[65002]
+Selected:   higher_local_pref (local_pref 200 > 100) vs runner-up
+```
+
 Details: [OPERATIONS.md](../reference/operations.md#explain-a-best-path-decision).
 
 ## Next-hop state

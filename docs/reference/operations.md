@@ -3098,11 +3098,11 @@ remains in Adj-RIB-In, but is excluded from best-path selection and export.
 For unicast, `rbgp rib --prefix <cidr> --explain` reports
 `srv6_sid_invalid`; an exact EVPN selector uses
 `rbgp evpn explain ip-prefix --rd <rd> --prefix <cidr>`. This is distinct from
-an import-policy rejection. For VPN, `rbgp rib vpn received <peer>`
+an import-policy rejection. For VPN, `rbgp rib --prefix <cidr> --rd <rd> --explain` reports
+`srv6_sid_invalid` on the retained candidate. `rbgp rib vpn received <peer>`
 (`ListVpnRibRoutes` with `view = FAMILY_ROUTE_VIEW_RECEIVED` and
-`neighbor_address` set to the source peer) inspects Adj-RIB-In. VPN has no
-best-path `explain` query, but the export trace
-`rbgp rib --prefix <cidr> advertised <peer> --explain --rd <rd>` reports
+`neighbor_address` set to the source peer) inspects Adj-RIB-In, and the export
+trace `rbgp rib --prefix <cidr> advertised <peer> --explain --rd <rd>` reports
 `srv6_sid_invalid` when every received candidate for that RD and prefix has an
 unusable SID.
 
@@ -7454,6 +7454,17 @@ rbgp rib --prefix 203.0.113.0/24 --explain
 # `rbgp rib --prefix P advertised PEER --explain` shows the gate that
 # stops a path.
 rbgp rib --prefix 203.0.113.0/24 --explain --explain-peer 10.0.0.2
+
+# VPNv4/VPNv6 (SAFI 128): one RD and inner prefix, same reason names and
+# order as unicast (no configured_network, RPKI, or ASPA step). Stale and
+# next-hop reasons (`next_hop_unreachable`, `stale_preference`,
+# `llgr_stale_community`) apply when the RIB recorded them. JSON adds
+# `route_distinguisher`. `--rd` cannot be combined with `--explain-peer`.
+rbgp rib --prefix 10.1.0.0/24 --rd 65000:1 --explain
+
+# RT-Constrain is a destination export gate, not a selection step. If a VPN
+# path is missing toward a peer, inspect rt_membership on the export explain:
+# `rbgp rib --prefix 10.1.0.0/24 advertised 10.0.0.2 --explain --rd 65000:1`
 ```
 
 ### Explain an export decision ("why did/didn't route X go to peer Y?")
@@ -7512,7 +7523,8 @@ acceptance signal, so an `already_advertised` pass never means the peer
 holds the route — a peer that treats the updates as withdrawn (RFC 7606)
 stays Established with none of them. The VPN ladder
 follows the live VPN staging order and adds `rt_membership`
-(RFC 4684), as does the EVPN export ladder of `rbgp evpn explain`; the
+(RFC 4684; `rt_membership_miss` when the route's Route Targets fall outside
+the peer's advertised membership), as does the EVPN export ladder of `rbgp evpn explain`; the
 labeled-unicast ladder follows the live labeled staging
 order (`family` first, no `rt_membership`/`orf`). Neither ladder supports
 Add-Path send for the requested VPN or labeled family. Use the advertised

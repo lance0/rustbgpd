@@ -3604,6 +3604,12 @@ message ExplainBestPathRequest {
   // to match the convention used elsewhere in this file (see
   // e.g. `ExplainAdvertisedRouteRequest.peer_address`).
   string peer_address = 3;
+  // Optional Route Distinguisher (structured text or 0x/0X plus 16 raw hex
+  // digits): explain the VPNv4/VPNv6 best path for the (RD, prefix) identity
+  // instead of the unicast prefix. Mutually exclusive with peer_address.
+  // RT-Constrain filtering is a destination export gate, not a best-path
+  // input; use ExplainAdvertisedRoute for that gate.
+  string rd = 4;
 }
 
 message LookupBestPathRequest {
@@ -3722,6 +3728,9 @@ message ExplainBestPathResponse {
   // aspa_preference. Absent from a daemon that predates the setting; that
   // daemon always ranks by validation state.
   optional bool rank_by_validation = 12;
+  // Canonical lossless RD text when the explanation is for a VPNv4/VPNv6
+  // identity; empty for unicast.
+  string route_distinguisher = 13;
 }
 
 message ListBlackholeDiscardsRequest {}
