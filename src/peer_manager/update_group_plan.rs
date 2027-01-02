@@ -87,6 +87,7 @@ fn candidate_input(
     conditional_advertisement: bool,
 ) -> UpdateGroupClassifierInput {
     let mut input = UpdateGroupClassifierInput {
+        sole_neighbor: live.input.sole_neighbor,
         policy_fingerprint: None,
         policy_provenance: None,
         policy_requires_peer_context: false,
@@ -721,6 +722,7 @@ peer_group = "stable"
         let candidate = negotiation_fixture(true);
         let resolved = current.resolved_neighbors_for_comparison().unwrap();
         let input = UpdateGroupClassifierInput {
+            sole_neighbor: false,
             policy_fingerprint: None,
             policy_provenance: None,
             policy_requires_peer_context: false,
@@ -785,6 +787,7 @@ peer_group = "stable"
 
     fn snapshot_fixture() -> UpdateGroupSnapshot {
         let input = UpdateGroupClassifierInput {
+            sole_neighbor: false,
             policy_fingerprint: Some("policy-a".to_string()),
             policy_provenance: Some("toml_compiled_ir".to_string()),
             policy_requires_peer_context: false,
@@ -946,6 +949,7 @@ peer_group = "stable"
     fn classifier_transition_matrix_covers_planner_states() {
         fn fixture(policy: &str) -> UpdateGroupClassifierInput {
             UpdateGroupClassifierInput {
+                sole_neighbor: false,
                 policy_fingerprint: Some(policy.to_string()),
                 policy_provenance: Some("toml_compiled_ir".to_string()),
                 policy_requires_peer_context: false,

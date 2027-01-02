@@ -56,6 +56,7 @@ fn peer_up(
         sendable_families: ipv4_sendable(),
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best,
         interpret_rfc1997: true,

@@ -115,6 +115,7 @@ impl Router {
             is_ebgp: false,
             // The second source and the client are not route-reflector clients.
             route_reflector_client: address == SOURCES[0],
+            sole_neighbor: false,
             orr_vantage: None,
             add_path_send_families: vec![],
             negotiated_orf_recv: vec![],

@@ -620,6 +620,7 @@ fn srv6_p2mp_imet_replacement_withdrawal_and_recovery_reach_export_and_inspectio
         sendable_families: evpn_sendable(),
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![],
         negotiated_orf_recv: vec![],

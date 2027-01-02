@@ -1209,6 +1209,7 @@ impl Harness {
                 sendable_families: families.clone(),
                 is_ebgp: false,
                 route_reflector_client: true,
+                sole_neighbor: false,
                 orr_vantage: None,
                 add_path_send_families: if add_path {
                     add_path_limits(config.unicast(), config.add_path)

@@ -50,6 +50,7 @@ fn peer_up_with_full_queue() -> (RibManager, mpsc::Receiver<OutboundRouteUpdate>
         sendable_families: vec![FAMILY],
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![],
         negotiated_orf_recv: vec![],

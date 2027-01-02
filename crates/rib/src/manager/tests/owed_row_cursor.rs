@@ -75,6 +75,7 @@ fn up_sized(
         sendable_families: vec![V4],
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![],
         negotiated_orf_recv: Vec::new(),

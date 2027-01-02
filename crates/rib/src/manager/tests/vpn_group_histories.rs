@@ -236,6 +236,7 @@ impl Side {
             sendable_families,
             is_ebgp: !vantage,
             route_reflector_client: vantage,
+            sole_neighbor: false,
             orr_vantage: vantage.then(|| IpAddr::V4(Ipv4Addr::new(10, 0, B, X))),
             per_client_best: false,
             interpret_rfc1997: true,

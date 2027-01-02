@@ -12348,6 +12348,7 @@ remote_asn = 65030
                 sendable_families: vec![(rustbgpd_wire::Afi::Ipv6, rustbgpd_wire::Safi::Unicast)],
                 is_ebgp,
                 route_reflector_client: false,
+                sole_neighbor: false,
                 orr_vantage: None,
                 per_client_best: false,
                 interpret_rfc1997: true,

@@ -2216,7 +2216,7 @@ impl PeerManager {
             }
         }
         let handle = PeerHandle::spawn_at_tcp_ao_generation(
-            transport.clone(),
+            self.session_transport(&peer_key, transport.clone()),
             self.metrics.clone(),
             self.rib_tx.clone(),
             import_policy.clone(),

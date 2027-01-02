@@ -1842,6 +1842,7 @@ fn evpn_export_fixture_for_receivers(
             sendable_families: evpn_sendable(),
             is_ebgp: true,
             route_reflector_client: false,
+            sole_neighbor: false,
             orr_vantage: None,
             add_path_send_families: vec![],
             negotiated_orf_recv: Vec::new(),

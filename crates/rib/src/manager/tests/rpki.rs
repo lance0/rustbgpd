@@ -1256,6 +1256,7 @@ async fn rpki_cache_update_no_change_no_redistribution() {
         sendable_families: ipv4_sendable(),
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![],
         negotiated_orf_recv: Vec::new(),
@@ -2780,6 +2781,7 @@ fn advertised_validation_fixture(
         sendable_families: ipv4_sendable(),
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: if grouped {
             vec![]

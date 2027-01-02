@@ -290,6 +290,7 @@ fn evpn_advertised_scope_is_destination_and_mutation_version_tracks_commit() {
         sendable_families: evpn_sendable(),
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![],
         negotiated_orf_recv: vec![],

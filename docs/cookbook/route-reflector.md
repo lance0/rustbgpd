@@ -490,7 +490,8 @@ using `peer_address`, use per-peer export rather than one group per client.
 The reasons ([full table](../reference/configuration.md#update-groups-automatic)):
 `policy_peer_context` (its export chain matches on peer
 address/ASN/group), `add_path_send`, `orr_vantage`, `orf_installed`,
-`conditional_advertisement`, and `slow_peer` (slow-peer isolation; the peer rejoins a group once its backlog
+`conditional_advertisement`, `sole_neighbor` (the session started alone),
+and `slow_peer` (slow-peer isolation; the peer rejoins a group once its backlog
 clears). For `policy_peer_context`, moving the same match into a
 per-neighbor chain does not help. If the chain assignment already selects
 exactly those neighbors, remove the redundant `match_neighbor_set` and

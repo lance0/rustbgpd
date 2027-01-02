@@ -41,6 +41,8 @@ The [measurements](../perf/artifacts/host-sizing-2026-12/README.md) show the hig
 
 **CPU:** Start with two cores for a small exchange and four for the other examples. Only the synthetic exchanges ran on one, two, four and eight cores. Loading 150 members took about 1.4 seconds on one core and 0.9 seconds on four. Eight gave no clear gain. Reloads took about 0.9 seconds at all four settings.
 
+**One neighbor only:** The one-feed row is from before rustbgpd stopped keeping a shared export table for an only neighbor. It now needs less, but keep the limit in the table until we have measured it on a small host. The saving applies if exactly one neighbor and no dynamic range is configured when rustbgpd starts. If you remove the other neighbors later, restart rustbgpd to get it. A neighbor that you add later doesn't change the first one; `rbgp neighbor ADDRESS` shows `sole_neighbor` for it.
+
 ## Size for many neighbors
 
 These [0.90.4 measurements](../perf/artifacts/many-neighbors-2026-12/measurements.json) used real TCP sessions on loopback, not a full Internet feed. The daemon and test peers shared a 16-CPU, 32 GiB container without swap. Each row is one run. **The table shows daemon RSS, not a tested memory limit.** The container peak includes the receivers' own copies of the routes.

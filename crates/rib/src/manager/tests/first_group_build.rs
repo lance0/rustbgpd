@@ -3,6 +3,8 @@
 use super::lifecycle::{test_peer_up, test_routes_received};
 use super::*;
 
+mod sole_neighbor;
+
 const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const OTHER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const DUAL: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];

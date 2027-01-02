@@ -2249,6 +2249,7 @@ async fn policy_rollback_registers_every_rib_restore_before_refresh_and_lifecycl
                     sendable_families: vec![(Afi::Ipv4, Safi::Unicast)],
                     is_ebgp: true,
                     route_reflector_client: false,
+                    sole_neighbor: false,
                     orr_vantage: None,
                     per_client_best: false,
                     interpret_rfc1997: true,

@@ -374,6 +374,7 @@ fn reregister_owned(
         sendable_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn), EVPN],
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,

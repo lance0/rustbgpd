@@ -1888,10 +1888,11 @@ impl RibManager {
     ) -> Option<Vec<OwedFamily>> {
         let families = self.first_table_families_in(peer, pending)?;
         // A session with Add-Path send, an ORR vantage, a peer-context export
-        // policy, conditional advertisements, or slow-peer isolation never
-        // joins an update group, so a waiting one needs no look at the group
-        // it would get.
-        let eligible_private = self.orr_vantage_in(peer, pending).is_some()
+        // policy, conditional advertisements, or slow-peer isolation, or that
+        // started as the only neighbor, never joins an update group, so a
+        // waiting one needs no look at the group it would get.
+        let eligible_private = self.started_alone(peer, pending)
+            || self.orr_vantage_in(peer, pending).is_some()
             || self
                 .export_policy_in(peer, pending)
                 .is_some_and(super::PolicyChain::requires_peer_context)

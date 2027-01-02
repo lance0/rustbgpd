@@ -325,6 +325,9 @@ pub(super) enum GroupMembership {
     /// ADR-0137: conditional advertisements are attached. The gate depends
     /// on per-definition applied state that `GroupKey` does not cover.
     ConditionalAdvertisement,
+    /// This session started alone. Its own routes would occupy a group
+    /// table that no member can use.
+    SoleNeighbor,
     /// Transport flagged the peer slow and `slow_peer_isolation` is
     /// configured (LAN-470): kept on the per-peer path so its wedged
     /// writer cannot hold back a shared group's staging pass. Rejoins
@@ -351,6 +354,7 @@ impl GroupMembership {
             Self::OrfInstalled => "orf_installed".to_string(),
             Self::ConditionalAdvertisement => "conditional_advertisement".to_string(),
             Self::SlowPeer => "slow_peer".to_string(),
+            Self::SoleNeighbor => "sole_neighbor".to_string(),
         }
     }
 
@@ -366,6 +370,7 @@ impl GroupMembership {
                 UpdateGroupComparisonMembership::ConditionalAdvertisement
             }
             Self::SlowPeer => UpdateGroupComparisonMembership::SlowPeer,
+            Self::SoleNeighbor => UpdateGroupComparisonMembership::SoleNeighbor,
         }
     }
 }
@@ -6531,6 +6536,18 @@ impl RibManager {
         });
     }
 
+    /// Whether `peer`'s session started as the only neighbor and so never
+    /// joins an update group. A waiting registration supplies its own record.
+    pub(super) fn started_alone(
+        &self,
+        peer: PeerId,
+        pending: Option<&super::LiveSessionRecord>,
+    ) -> bool {
+        pending
+            .or_else(|| self.live_sessions.get(&peer)?.last())
+            .is_some_and(|record| record.sole_neighbor)
+    }
+
     /// Build the classifier input for one peer.
     ///
     /// `with_policy_fingerprint` gates the O(chain-size) planning-identity
@@ -6580,6 +6597,7 @@ impl RibManager {
         llgr_families.sort_unstable();
         llgr_families.dedup();
         UpdateGroupClassifierInput {
+            sole_neighbor: self.started_alone(peer, pending),
             policy_fingerprint: with_policy_fingerprint
                 .then(|| chain.map(|value| value.groupability_fingerprint().to_string()))
                 .flatten(),

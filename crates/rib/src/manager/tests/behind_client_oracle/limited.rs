@@ -410,6 +410,15 @@ fn message(
 }
 
 impl Setup {
+    /// Keep the first two clients otherwise groupable for the sole-session
+    /// histories, and let them run to their normal end.
+    pub(super) fn make_sole(&mut self) {
+        self.stop = false;
+        self.filters[0] = 0;
+        self.filters[1] = 0;
+        self.grouped &= !0b11;
+    }
+
     pub(super) fn on(&self) -> bool {
         self.on
     }
@@ -747,7 +756,7 @@ fn limited_event(rng: &mut Rng) -> super::Op {
     }
 }
 
-fn limited_history(seed: u64) -> (Config, Vec<super::Op>) {
+pub(super) fn limited_history(seed: u64) -> (Config, Vec<super::Op>) {
     let (mut config, ops) = if seed.is_multiple_of(2) {
         wide::wide_history(seed)
     } else {

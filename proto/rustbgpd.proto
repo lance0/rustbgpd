@@ -845,7 +845,8 @@ message NeighborState {
   // Live outbound update-group membership: "group:N" for shared staging, or
   // one applicable private-path reason
   // ("policy_peer_context", "add_path_send", "per_client_best",
-  // "orr_vantage", "orf_installed", "conditional_advertisement", "slow_peer").
+  // "orr_vantage", "orf_installed", "conditional_advertisement", "slow_peer",
+  // "sole_neighbor").
   // Empty when the peer has no outbound registration. Diagnostic and
   // explicitly unstable: N is a process-local identifier and the reason set
   // may change. Compare membership with update_group_comparison instead.
@@ -1246,6 +1247,7 @@ enum UpdateGroupComparisonMembership {
   UPDATE_GROUP_COMPARISON_MEMBERSHIP_ORF_INSTALLED = 7;
   UPDATE_GROUP_COMPARISON_MEMBERSHIP_SLOW_PEER = 8;
   UPDATE_GROUP_COMPARISON_MEMBERSHIP_CONDITIONAL_ADVERTISEMENT = 9;
+  UPDATE_GROUP_COMPARISON_MEMBERSHIP_SOLE_NEIGHBOR = 10;
 }
 
 enum UpdateGroupComparisonDifference {

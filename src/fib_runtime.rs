@@ -17445,6 +17445,7 @@ metric = 200
                     sendable_families: vec![(Afi::Ipv4, Safi::Unicast)],
                     is_ebgp: true,
                     route_reflector_client: false,
+                    sole_neighbor: false,
                     orr_vantage: None,
                     per_client_best: false,
                     interpret_rfc1997: true,

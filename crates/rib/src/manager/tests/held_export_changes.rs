@@ -309,6 +309,7 @@ impl Case {
             sendable_families: self.sendable.clone(),
             is_ebgp: false,
             route_reflector_client,
+            sole_neighbor: false,
             orr_vantage: None,
             per_client_best: false,
             interpret_rfc1997: true,

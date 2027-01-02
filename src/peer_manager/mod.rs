@@ -2862,6 +2862,42 @@ impl PeerManager {
         transport
     }
 
+    /// Whether `peer_key` is the only neighbor the manager knows right now.
+    /// Any configured dynamic range can bring more; configured static
+    /// neighbors, live peers and retained dynamic children all count.
+    fn sole_neighbor(&self, peer_key: &PeerKey) -> bool {
+        let neighbors = &self.current_config.neighbors;
+        if !self.current_config.dynamic_neighbors.is_empty()
+            || !self.dynamic_ranges.is_empty()
+            || neighbors.len() + neighbors.interface_only().len() > 1
+            || self.peers.len() > usize::from(self.peers.contains_key(peer_key))
+            || self.retained_dynamic.len()
+                > usize::from(self.retained_dynamic.contains_key(peer_key))
+        {
+            return false;
+        }
+        // A live addition can precede publication of its configuration. Count
+        // the session being created even if no entry names it yet.
+        neighbors.all().all(|neighbor| {
+            peer_key.interface.as_deref() == neighbor.interface.as_deref()
+                && peer_key.vrf.as_deref() == neighbor.vrf_name()
+                && (neighbor.is_interface_only()
+                    || neighbor.address.parse() == Ok(peer_key.address))
+        })
+    }
+
+    /// The copy of `transport` handed to a new session. The manager's stored
+    /// copy keeps the default so reload comparisons never see this one-shot
+    /// decision; the next session of the neighbor asks again.
+    fn session_transport(
+        &self,
+        peer_key: &PeerKey,
+        mut transport: TransportConfig,
+    ) -> TransportConfig {
+        transport.sole_neighbor = self.sole_neighbor(peer_key);
+        transport
+    }
+
     /// The one neighbor at `address` in the global table. What is known by its
     /// address alone, such as a BFD session, never belongs to a VRF.
     pub(super) fn unique_peer_key_for_address(&self, address: IpAddr) -> Option<PeerKey> {

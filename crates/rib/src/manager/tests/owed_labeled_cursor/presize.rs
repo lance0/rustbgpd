@@ -116,6 +116,7 @@ fn receiver_behind(
         sendable_families: vec![L4],
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: if add_path == 0 {
             vec![]

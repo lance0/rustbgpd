@@ -449,7 +449,8 @@ impl PeerManager {
             );
             return false;
         };
-        let mut transport_config = managed.transport_config.clone();
+        let mut transport_config =
+            self.session_transport(&peer_key, managed.transport_config.clone());
         transport_config.quiet_connection = self.connection_log.quiet(&peer_key);
         // Beside a retained reconnect, a candidate is judged by its own OPEN.
         // A restart reconnect replaces an Established session whose AS, RIB
@@ -1040,7 +1041,8 @@ impl PeerManager {
                 // A retained neighbor's last session was retired when it
                 // went idle. Only this session's copy names it: the managed
                 // configuration is compared across reloads.
-                let mut session_transport = transport.clone();
+                let mut session_transport =
+                    self.session_transport(&dynamic_peer_key, transport.clone());
                 session_transport.quiet_connection = self.connection_log.quiet(&dynamic_peer_key);
                 session_transport.supersedes_session = self
                     .retained_dynamic
@@ -2455,7 +2457,8 @@ impl PeerManager {
             let tcp_ao_selected_owner = tcp_ao_info
                 .as_ref()
                 .map(|_| accepted_selected_owner(managed));
-            let mut transport_config = managed.transport_config.clone();
+            let mut transport_config =
+                self.session_transport(&peer_key, managed.transport_config.clone());
             // Inherit the old primary's final registration after joining it below.
             transport_config.supersedes_session = None;
             transport_config.quiet_connection = self.connection_log.quiet(&peer_key);

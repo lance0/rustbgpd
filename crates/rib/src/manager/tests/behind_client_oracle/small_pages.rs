@@ -462,6 +462,8 @@ fn a_resync_beside_a_policy_removal_reaches_a_per_client_best_member() {
         proof_limit: None,
         paced_from: Some(1),
         filler: false,
+        sole_client: None,
+        sole_again: false,
         credit: Some(16),
         settle_ms: 2500,
         contract: None,

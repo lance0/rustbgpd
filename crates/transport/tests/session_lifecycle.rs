@@ -116,6 +116,7 @@ fn transport_config(addr: SocketAddr) -> TransportConfig {
         gr_restart_until: None,
         local_forwarding_state: None,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         route_server_client: false,
         send_non_transitive_extended_communities: false,

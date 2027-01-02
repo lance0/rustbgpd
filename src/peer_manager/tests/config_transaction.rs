@@ -308,6 +308,7 @@ log_format = "json"
                 peers: vec![rustbgpd_rib::UpdateGroupPeerSnapshot {
                     peer: PeerId::from_addr("192.0.2.1".parse().unwrap()),
                     input: rustbgpd_rib::UpdateGroupClassifierInput {
+                        sole_neighbor: false,
                         policy_fingerprint: None,
                         policy_provenance: None,
                         policy_requires_peer_context: false,
@@ -913,6 +914,7 @@ route_server_client = true
     let resolved = current.resolved_neighbors().unwrap();
     let neighbor = &resolved[0];
     let live_input = rustbgpd_rib::UpdateGroupClassifierInput {
+        sole_neighbor: false,
         policy_fingerprint: None,
         policy_provenance: None,
         policy_requires_peer_context: false,
@@ -1320,6 +1322,7 @@ fn dataset_export_input(
         .expect("export chain resolved");
     assert!(policy.references_dataset("customers"));
     rustbgpd_rib::UpdateGroupClassifierInput {
+        sole_neighbor: false,
         policy_fingerprint: Some(policy.groupability_fingerprint().to_string()),
         policy_provenance: Some(policy.groupability_provenance().to_string()),
         policy_requires_peer_context: policy.requires_peer_context(),

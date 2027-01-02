@@ -62,6 +62,7 @@ fn register(manager: &mut RibManager, index: usize, shape: Shape) -> Member {
         sendable_families: shape.families.to_vec(),
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: shape.per_client_best,
         interpret_rfc1997: true,

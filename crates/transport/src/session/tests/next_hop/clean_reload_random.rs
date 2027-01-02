@@ -206,6 +206,7 @@ fn peer_up(
         sendable_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
         is_ebgp: kind.ebgp(),
         route_reflector_client: kind == Kind::Reflector,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: kind != Kind::RouteServer,

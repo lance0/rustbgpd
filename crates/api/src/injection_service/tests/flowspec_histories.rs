@@ -640,6 +640,7 @@ impl World {
             sendable_families: router.families().iter().map(|of| (of.0, of.1)).collect(),
             is_ebgp: router.ebgp(),
             route_reflector_client: router.kind() == 2,
+            sole_neighbor: false,
             orr_vantage: None,
             per_client_best: false,
             interpret_rfc1997: true,

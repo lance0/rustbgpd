@@ -639,6 +639,9 @@ fn update_group_comparison_to_proto(
         UpdateGroupComparisonMembership::OrfInstalled => {
             proto::UpdateGroupComparisonMembership::OrfInstalled
         }
+        UpdateGroupComparisonMembership::SoleNeighbor => {
+            proto::UpdateGroupComparisonMembership::SoleNeighbor
+        }
         UpdateGroupComparisonMembership::SlowPeer => {
             proto::UpdateGroupComparisonMembership::SlowPeer
         }
@@ -8397,6 +8400,7 @@ mod tests {
                 sendable_families: vec![FAMILY],
                 is_ebgp: true,
                 route_reflector_client: false,
+                sole_neighbor: false,
                 orr_vantage: None,
                 add_path_send_families: vec![],
                 negotiated_orf_recv: vec![],

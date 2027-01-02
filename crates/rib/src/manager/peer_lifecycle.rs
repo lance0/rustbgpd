@@ -123,6 +123,7 @@ pub(super) struct PeerUpRegistration {
     pub(super) sendable_families: Vec<(Afi, Safi)>,
     pub(super) is_ebgp: bool,
     pub(super) route_reflector_client: bool,
+    pub(super) sole_neighbor: bool,
     pub(super) orr_vantage: Option<IpAddr>,
     pub(super) per_client_best: bool,
     pub(super) interpret_rfc1997: bool,
@@ -2764,6 +2765,7 @@ impl RibManager {
             sendable_families,
             is_ebgp,
             route_reflector_client,
+            sole_neighbor,
             orr_vantage,
             per_client_best,
             interpret_rfc1997,
@@ -3111,6 +3113,7 @@ impl RibManager {
             sendable_families,
             is_ebgp,
             route_reflector_client,
+            sole_neighbor,
             local_role,
             orr_vantage,
             per_client_best,
@@ -4249,6 +4252,7 @@ impl RibManager {
                             && record.local_role == profile.local_role
                             && record.interpret_rfc1997 == profile.interpret_rfc1997
                             && record.negotiated_llgr_families == profile.negotiated_llgr_families
+                            && !record.sole_neighbor
                             && record.orr_vantage.is_none()
                             && !record.per_client_best
                             && record.add_path_send_families.is_empty()

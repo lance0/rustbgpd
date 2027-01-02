@@ -3759,10 +3759,12 @@ async fn establish_inbound_superseding(
             session_id: id,
             supersedes,
             outbound_tx,
+            sole_neighbor,
             ..
         } = update
             && id == session_id
         {
+            assert!(sole_neighbor, "the new connection decides again");
             break (outbound_tx, supersedes.map(std::num::NonZeroU64::get));
         }
     };
@@ -4590,10 +4592,12 @@ async fn respawn_after_an_aborted_primary_names_the_session_it_supersedes() {
         if let rustbgpd_rib::RibUpdate::PeerUp {
             session_id,
             supersedes,
+            sole_neighbor,
             ..
         } = update
             && session_id == respawned
         {
+            assert!(sole_neighbor, "the respawned session decides again");
             break supersedes.map(std::num::NonZeroU64::get);
         }
     };
@@ -4676,10 +4680,12 @@ async fn promote_candidate_after_pending_edit(
         if let RibUpdate::PeerUp {
             session_id: id,
             export_policy,
+            sole_neighbor,
             ..
         } = update
             && id == session_id
         {
+            assert!(sole_neighbor, "the candidate decides at its own creation");
             break export_policy;
         }
     };

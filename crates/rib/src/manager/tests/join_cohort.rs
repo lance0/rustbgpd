@@ -40,6 +40,8 @@ struct Joiner {
     /// The session's exact-export ceiling (`CohortExactEncoder`).
     max_len: usize,
     sendable: Vec<(Afi, Safi)>,
+    /// The session started as the only neighbor, so it exports privately.
+    sole: bool,
 }
 
 fn joiner(last: u8, asn: u32) -> Joiner {
@@ -51,6 +53,7 @@ fn joiner(last: u8, asn: u32) -> Joiner {
         export_policy: None,
         max_len: 4_096,
         sendable: ipv4_sendable(),
+        sole: false,
     }
 }
 
@@ -96,6 +99,7 @@ fn peer_up(
         sendable_families,
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![],
         negotiated_orf_recv: vec![],
@@ -238,13 +242,17 @@ async fn run(
             &reuses,
         ));
         let (out_tx, out_rx) = mpsc::channel(64);
-        manager.handle_update(peer_up(
+        let mut up = peer_up(
             joiner.addr,
             joiner.asn,
             joiner.sendable.clone(),
             joiner.export_policy.clone(),
             out_tx,
-        ));
+        );
+        if let RibUpdate::PeerUp { sole_neighbor, .. } = &mut up {
+            *sole_neighbor = joiner.sole;
+        }
+        manager.handle_update(up);
         assert!(manager.pending_initial_registrations.contains(&peer));
         receivers.insert(peer, out_rx);
     }
@@ -387,6 +395,19 @@ async fn deferred_same_group_joiners_share_one_replay_like_ungrouped_oracle() {
     assert_eq!(grouped.reuses, 2);
     assert_eq!(oracle.reuses, 0);
     assert!(grouped.probes < oracle.probes);
+}
+
+/// A session that started alone exports privately, so it keeps its own turn,
+/// where its table can go out in pages.
+#[tokio::test]
+async fn a_session_that_started_alone_keeps_its_own_turn() {
+    let mut alone = joiner(2, 65_102);
+    alone.sole = true;
+    let joiners = vec![joiner(1, 65_101), alone, joiner(3, 65_103)];
+    let grouped = run(false, &joiners, &[], None).await;
+    let oracle = run(true, &joiners, &[], None).await;
+    assert_eq!(grouped.streams, oracle.streams);
+    assert_eq!(grouped.first_turn, [joiners[0].addr, joiners[2].addr]);
 }
 
 /// RFC 7947 control: an rs-control joiner whose table carries a control-form

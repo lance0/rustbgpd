@@ -190,6 +190,8 @@ impl Rfc1997Export {
 )]
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UpdateGroupClassifierInput {
+    /// Fixed when the session task is created; policy changes keep it.
+    pub sole_neighbor: bool,
     pub policy_fingerprint: Option<String>,
     pub policy_provenance: Option<String>,
     pub policy_requires_peer_context: bool,
@@ -250,6 +252,7 @@ pub enum UpdateGroupClassification {
     OrrVantage,
     OrfInstalled,
     ConditionalAdvertisement,
+    SoleNeighbor,
 }
 
 impl UpdateGroupClassification {
@@ -263,6 +266,7 @@ impl UpdateGroupClassification {
             Self::OrrVantage => Some("orr_vantage"),
             Self::OrfInstalled => Some("orf_installed"),
             Self::ConditionalAdvertisement => Some("conditional_advertisement"),
+            Self::SoleNeighbor => Some("sole_neighbor"),
         }
     }
 }
@@ -297,6 +301,8 @@ pub fn classify_update_group(mut input: UpdateGroupClassifierInput) -> UpdateGro
         UpdateGroupClassification::OrfInstalled
     } else if input.conditional_advertisement {
         UpdateGroupClassification::ConditionalAdvertisement
+    } else if input.sole_neighbor {
+        UpdateGroupClassification::SoleNeighbor
     } else {
         UpdateGroupClassification::Groupable(UpdateGroupFingerprint {
             policy_fingerprint: input.policy_fingerprint,
@@ -350,6 +356,7 @@ pub enum UpdateGroupComparisonMembership {
     OrfInstalled,
     SlowPeer,
     ConditionalAdvertisement,
+    SoleNeighbor,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -442,6 +449,7 @@ mod update_group_classifier_tests {
 
     fn input() -> UpdateGroupClassifierInput {
         UpdateGroupClassifierInput {
+            sole_neighbor: false,
             policy_fingerprint: Some("permit-all".to_string()),
             policy_provenance: Some("toml_compiled_ir".to_string()),
             policy_requires_peer_context: false,
@@ -563,6 +571,14 @@ mod update_group_classifier_tests {
                     ..input()
                 },
                 Some("orr_vantage"),
+            ),
+            (
+                "sole_neighbor",
+                UpdateGroupClassifierInput {
+                    sole_neighbor: true,
+                    ..input()
+                },
+                Some("sole_neighbor"),
             ),
             (
                 "toml_peer_context",
@@ -3806,6 +3822,9 @@ pub enum RibUpdate {
         is_ebgp: bool,
         /// Whether this peer is a route reflector client (RFC 4456).
         route_reflector_client: bool,
+        /// The peer manager identified this as the only neighbor at session
+        /// creation. This affects sharing only, not route eligibility.
+        sole_neighbor: bool,
         /// Optimal Route Reflection vantage point (RFC 9107) configured
         /// for this route-reflector-client, if any: an IP identifying the
         /// client's IGP location as a BGP-LS topology node.

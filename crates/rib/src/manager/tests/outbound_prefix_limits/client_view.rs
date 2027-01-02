@@ -133,6 +133,7 @@ impl Client {
             sendable_families: ipv4_sendable(),
             is_ebgp: mode == Mode::Pcb,
             route_reflector_client: mode == Mode::Orr,
+            sole_neighbor: false,
             orr_vantage: (mode == Mode::Orr).then(vantage_at_node_a),
             per_client_best: mode == Mode::Pcb,
             interpret_rfc1997: true,

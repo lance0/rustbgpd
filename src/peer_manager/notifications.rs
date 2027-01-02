@@ -260,6 +260,7 @@ impl PeerManager {
         if wait_for_rib {
             self.admit_deferred_rib_updates_for(peer_key).await;
         }
+        transport = self.session_transport(peer_key, transport);
         transport.supersedes_session = superseded;
         let new_session_id = self.allocate_session_id();
         let replacement = PeerHandle::spawn_at_tcp_ao_generation(
@@ -1195,7 +1196,7 @@ impl PeerManager {
     ) {
         self.fence_retired_session(peer, old_id, rib_owner);
         let session_id = self.allocate_session_id();
-        let mut transport = managed.transport_config.clone();
+        let mut transport = self.session_transport(peer, managed.transport_config.clone());
         transport.supersedes_session = rib_owner;
         let handle = PeerHandle::spawn_at_tcp_ao_generation(
             transport,
@@ -1919,7 +1920,7 @@ impl PeerManager {
             // A late terminal block or an unacknowledged RIB
             // fence must retain the explicit recovery target.
             let session_id = self.allocate_session_id();
-            let mut transport = managed.transport_config.clone();
+            let mut transport = self.session_transport(peer_key, managed.transport_config.clone());
             transport.supersedes_session = superseded;
             let handle = PeerHandle::spawn_at_tcp_ao_generation(
                 transport,

@@ -140,6 +140,7 @@ async fn register_observer_with(
             sendable_families: vec![(Afi::Ipv4, Safi::Unicast)],
             is_ebgp: true,
             route_reflector_client: false,
+            sole_neighbor: false,
             orr_vantage: None,
             add_path_send_families: Vec::new(),
             negotiated_orf_recv: Vec::new(),

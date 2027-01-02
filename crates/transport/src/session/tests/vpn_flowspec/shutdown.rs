@@ -113,6 +113,7 @@ async fn close_before_retry(grouped: bool) {
         sendable_families: families,
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,

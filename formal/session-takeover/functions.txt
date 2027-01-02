@@ -1,6 +1,6 @@
-reviewed: eff91266005f0c67
+reviewed: 534269e579987f27
 src/peer_manager/inbound.rs PeerManager::dynamic_takeover_in_range fdede172047fae97
-src/peer_manager/inbound.rs PeerManager::spawn_pending_inbound b566a3e82c37c39b
+src/peer_manager/inbound.rs PeerManager::spawn_pending_inbound c9afa2deae1387ea
 src/peer_manager/inbound.rs PeerManager::close_silent_candidate eebf675b673efff3
 src/peer_manager/inbound.rs PeerManager::resolve_collision e43d6f02189a8bb8
 src/peer_manager/inbound.rs PeerManager::can_take_over_established_primary 8481078c7c2d133f
@@ -11,8 +11,8 @@ src/peer_manager/inbound.rs PeerManager::retire_primary_for_promotion 94a8b526bc
 src/peer_manager/inbound.rs PeerManager::sync_promotion_candidate 7bc7c40d279668e6
 src/peer_manager/inbound.rs PeerManager::finish_inbound_promotion c11502373630ca15
 src/peer_manager/inbound.rs PeerManager::keep_primary_established_since_idle 14ae8a3fc978e81b
-src/peer_manager/inbound.rs PeerManager::replace_with_inbound 8a53aa61c9c5edb5
-src/peer_manager/notifications.rs PeerManager::replace_unstoppable_primary 13b6784ee776920e
+src/peer_manager/inbound.rs PeerManager::replace_with_inbound efd0e60401c3c4ff
+src/peer_manager/notifications.rs PeerManager::replace_unstoppable_primary 9a142b3a11b4ab40
 src/peer_manager/notifications.rs PeerManager::handle_session_task_exit bbb3b3a75b11c2d4
 src/peer_manager/notifications.rs PeerManager::drain_ready_session_notifications d45d5818b24b5e33
 src/peer_manager/notifications.rs PeerManager::prepare_dynamic_notification_retirement 2dd1053ff2640861
