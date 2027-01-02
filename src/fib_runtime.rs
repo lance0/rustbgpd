@@ -1607,6 +1607,7 @@ where
     let mut exact_restored_keys = BTreeSet::new();
     let mut route_churn = false;
     let mut peer_group_churn = false;
+    let mut neighbors_read = rustbgpd_rib::RoutePageVersion::default();
     if !config.tables.is_empty() {
         let planning_deadline = tokio::time::Instant::now() + PLANNING_TIMEOUT;
         let (peer_groups, first_peer_group_version) = if config
@@ -1728,6 +1729,7 @@ where
             }
         };
         route_churn |= seal.routes != first_route_version;
+        neighbors_read = first_peer_group_version;
         peer_group_churn = config
             .tables
             .iter()
@@ -1811,6 +1813,19 @@ where
             }
         }
     };
+
+    if uses_main && !peer_group_churn {
+        // A neighbor that registered during the kernel read is not protected
+        // in this pass: add nothing. The next pass takes out what came before
+        // the neighbor.
+        let deadline = tokio::time::Instant::now() + PLANNING_TIMEOUT;
+        let now = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return ReconcilePassOutcome::Cancelled,
+            result = query_versions(rib_query_tx, deadline) => result,
+        };
+        peer_group_churn = now.map_or(true, |now| now.peer_groups != neighbors_read);
+    }
 
     let in_flight_resolved = resolve_in_flight(owned, &kernel);
     fib.worker_progress().checkpoint();
@@ -6307,6 +6322,8 @@ mod tests {
         hold_dump: Option<oneshot::Sender<()>>,
         dump_active: bool,
         fail_dump: Option<String>,
+        /// Set when a dump starts.
+        on_dump: Option<Arc<std::sync::atomic::AtomicBool>>,
         /// Once set, the next dump fails.
         fail_next_dump: Option<Arc<std::sync::atomic::AtomicBool>>,
         fail_retry: Option<&'static str>,
@@ -6356,6 +6373,9 @@ mod tests {
             scope: DumpScope<'a>,
         ) -> Pin<Box<dyn Future<Output = Result<FibKernelSnapshot, String>> + Send + 'a>> {
             self.dump_calls += 1;
+            if let Some(started) = &self.on_dump {
+                started.store(true, Ordering::SeqCst);
+            }
             Box::pin(async move {
                 // Linux accepts one multipart dump per socket. Dropping the
                 // reader alone does not release a dump still in progress.
