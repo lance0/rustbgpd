@@ -38,19 +38,78 @@ rustbgpd --check config.toml
 rbgp diff advertised --neighbor 198.51.100.2 --against bird-member.ndjson
 ```
 
-The importer covers local AS, router-id, neighbors (address, remote AS,
-description), route reflector clients and cluster ID, peer groups,
-address families, hold timers, max-prefix
-limits and closest actions (BIRD `block`/`warn`/`disable` and FRR
-`warning-only`; BIRD `restart`, other trailing limit options, and
-conflicting per-family actions emit a review warning), and
-administrative-down state: BIRD `disabled`, FRR
-`neighbor X shutdown [message ...]` and GoBGP `admin-down` become
-[`admin_down`](../reference/configuration.md#administrative-down-admin_down). MD5/auth presence is flagged but secrets are never imported. BIRD
-filters, FRR route-maps/prefix-lists, and GoBGP policy-definitions are
-deliberately not translated — a wrong mechanical policy translation would
-be worse than the honest list; the sections below are the hand-translation
-map for exactly those stanzas.
+The importer covers local AS and modes, router-id, neighbors (address,
+remote AS, description), route reflector clients and cluster ID, peer
+groups, address families, hold timers, passive mode, remote port, connect
+retry, own-AS acceptance, AS override, local address, max-prefix limits and
+closest actions (BIRD `block`/`warn`/`disable` and FRR `warning-only`; BIRD
+`restart`, other trailing limit options, and conflicting per-family actions
+emit a review warning), administrative-down state (BIRD `disabled`, FRR
+`neighbor X shutdown [message ...]`, GoBGP `admin-down`). FRR BFD profiles,
+BMP collectors and RPKI caches are mapped as described
+[below](#frr-bfd-bmp-and-rpki). BIRD and GoBGP BFD, BMP and RPKI statements
+are reported with the rustbgpd settings to apply by hand. Plain FRR
+`network` prefixes become
+[`[[networks]]`](../reference/configuration.md#networks).
+MD5/auth presence is flagged but secrets are never imported. BIRD filters,
+FRR route-maps/prefix-lists, and GoBGP policy-definitions are deliberately
+not translated — a wrong mechanical policy translation would be worse than
+the honest list; the sections below are the hand-translation map for exactly
+those stanzas.
+
+### Imported setting coverage
+
+"Yes" means that the setting is translated, with a warning where the two
+daemons differ. "By hand" means that the report lists the statement and names
+the rustbgpd setting, if there is one. OpenBGPD has no importer.
+
+| rustbgpd setting | FRR | BIRD | GoBGP |
+|---|---|---|---|
+| `passive`, `remote_port`, `connect_retry_time`, `local_address` | yes | yes | yes |
+| `local_asn`, `local_asn_mode` | yes, except `dual-as` | yes | by hand |
+| `allow_own_as` | yes | yes | yes |
+| `as_override` | yes | no such statement | yes |
+| `[[networks]]` | plain `network` lines | by hand | no such statement |
+| `[[bfd_profiles]]`, `bfd` | yes | by hand | by hand |
+| `[[bmp.collectors]]` | yes | by hand | by hand |
+| `[[rpki.cache_servers]]` | yes | by hand | by hand |
+| `[global.next_hop_tracking]` | noted in the report | by hand | by hand |
+| `[[fib_tables]]` | by hand | by hand | by hand |
+| `[srv6]`, `[[srv6_locators]]`, `[[vrfs]]` | by hand | not read | not read |
+| VRF neighbors | not supported | not supported | not supported |
+
+### FRR BFD, BMP and RPKI
+
+BFD:
+
+- FRR decides per neighbor between single-hop and multihop BFD. With
+  `ebgp-multihop` above 1 or `ttl-security`, it uses multihop, and so does the
+  output. For an iBGP neighbor the choice depends on FRR's interfaces, which
+  the file does not show. The importer leaves `bfd` out there and names the
+  neighbors: add it by hand, with `multihop = true` unless the neighbor is on a
+  connected subnet.
+- The result is written on each neighbor, not on its peer group. A neighbor
+  added to the group later needs its own `bfd`.
+- `shutdown` in a profile becomes `enabled = false` on its neighbors. Echo
+  mode, passive mode, `minimum-ttl`, authentication, `bfd strict` and
+  `bfd check-control-plane-failure` are reported.
+
+BMP:
+
+- FRR selects views per address family. A rustbgpd `monitor` view covers every
+  family, so a collector can receive more than before; the report lists what.
+- `max-retry` becomes `reconnect_interval`. The first wait is one second, and
+  statistics go out every 60 seconds; neither can be changed.
+- Collectors need a numeric address. Host names, listeners and route mirroring
+  are reported.
+
+RPKI:
+
+- `polling_period`, `retry_interval` and `expire_interval` become the
+  matching intervals. rustbgpd refuses a refresh interval above the expire
+  interval, so such a pair is left out and reported.
+- rustbgpd connects to all caches and uses the records of all. It has no
+  `preference` and no source address per cache. SSH caches are reported.
 
 Compare the reported neighbor count with your source. A file can translate
 even if some sessions do not. For example, an unsupported VRF or address
@@ -342,10 +401,17 @@ Notes:
 - Plain `network` prefixes become
   [`[[networks]]`](../reference/configuration.md#networks). The daemon
   announces them without requiring a matching kernel route, while FRR by
-  default waits for one. Add those with a `route-map` by hand. For
-  `redistribute`, arrange route injection and withdrawal (`rbgp rib add`).
-  Export policy cannot originate a route. GoBGP Zebra integration and
-  BIRD static or kernel protocols also need a separate migration plan.
+  default waits for one. A `network ... route-map` warns: translate its
+  static communities, `local_pref`, `med` and `next_hop` into the
+  `[[networks]]` entry and its conditions into export policy by hand.
+  For `redistribute`, arrange route injection and withdrawal (`rbgp rib add`).
+  Export policy cannot originate a route. `distance` has no rustbgpd
+  equivalent; `[[fib_tables]].metric` is a kernel metric, not
+  administrative distance. `table-map` warns because
+  `[[fib_tables]].policy` filters BGP best routes and does not rewrite
+  attributes. GoBGP Zebra integration and BIRD static or kernel protocols
+  also warn with the `[[fib_tables]]` and `[[networks]]` fields to copy by
+  hand; there is no automatic redistribution.
 - Check each `next-hop-self` attachment. Ordinary eBGP rewrites the next
   hop by default. For iBGP, use `set next-hop self` in the appropriate
   export policy and check the advertised next hop.

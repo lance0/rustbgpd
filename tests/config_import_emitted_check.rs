@@ -692,3 +692,56 @@ config:
         );
     }
 }
+
+/// Run `rustbgpd --check --strict`; used for the importer settings added for
+/// v0.91. The importer never invents policy, so the test adds an explicit
+/// allow-all policy chain before strict validation of the structural output.
+fn run_strict_check(config_toml: &str) -> (Option<i32>, String, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, config_toml).expect("write config");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
+        .arg("--check")
+        .arg("--strict")
+        .arg(&config)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run rustbgpd --check --strict");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn with_allow_policy(toml: String) -> String {
+    let toml = toml.replace(
+        "[[neighbors]]\n",
+        "[[neighbors]]\nimport_policy_chain = [\"allow-all\"]\nexport_policy_chain = [\"allow-all\"]\n",
+    );
+    format!("{toml}\n[policy.definitions.allow-all]\ndefault_action = \"permit\"\n")
+}
+
+#[test]
+fn new_import_mappings_pass_strict_check() {
+    let source = "rpki\n rpki polling_period 86400\n rpki retry_interval 7200\n \
+        rpki cache tcp rtr.example.net 3323 preference 1\nexit\n!\n\
+        bfd\n profile fast\n  detect-multiplier 4\n  receive-interval 150\n exit\n !\n \
+        profile off\n  shutdown\n exit\n !\nexit\n!\n\
+        router bgp 65000\n bgp router-id 192.0.2.10\n \
+        neighbor 192.0.2.2 remote-as 65001\n neighbor 192.0.2.2 bfd profile fast\n \
+        neighbor 192.0.2.3 remote-as 65001\n neighbor 192.0.2.3 ebgp-multihop 5\n \
+        neighbor 192.0.2.3 bfd\n \
+        neighbor 192.0.2.4 remote-as 65001\n neighbor 192.0.2.4 bfd profile off\n \
+        bmp targets lab\n  bmp monitor ipv4 unicast pre-policy\n  \
+        bmp monitor ipv4 unicast post-policy\n  \
+        bmp connect 192.0.2.20 port 1790 min-retry 100 max-retry 250\n exit\n!\n";
+    let imported = import_source(SourceFormat::Frr, "frr-new.conf", source).expect("import");
+    let config = with_allow_policy(imported.config_toml.clone());
+    let (code, stdout, stderr) = run_strict_check(&config);
+    assert_eq!(
+        code,
+        Some(0),
+        "rustbgpd --check --strict rejected the import\nstdout:\n{stdout}\nstderr:\n{stderr}\nconfig:\n{config}"
+    );
+}

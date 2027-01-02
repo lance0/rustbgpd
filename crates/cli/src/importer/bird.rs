@@ -22,6 +22,13 @@ const FLOWSPEC_GUIDANCE: &str = "FlowSpec is outside the structural subset. If y
     validation = \"rfc9117\", even an iBGP rule with an empty AS_PATH needs a covering unicast \
     route, which BIRD's `validate` does not require";
 
+const BGP_BFD_GUIDANCE: &str = "BIRD BGP bfd uses the separate protocol bfd interface/multihop timers and can act gracefully; rustbgpd needs named [[bfd_profiles]] entries and bfd = { profile = ... } per neighbor, and BFD-down always ends the session without graceful mode — copy the effective timers by hand";
+const KERNEL_GUIDANCE: &str = "BIRD protocol kernel exports its routing table through export filters and can set per-route krt_prefsrc; rustbgpd [[fib_tables]] installs only selected Loc-RIB best BGP routes into a Linux table using table_id, metric, preferred_sources (one IPv4/IPv6 source list per table), allowed_neighbors or allowed_peer_groups, max_routes and policy, with no per-route preferred source — carry over by hand";
+const STATIC_GUIDANCE: &str = "BIRD protocol static routes feed BIRD's routing table and can feed IGP or export filters; rustbgpd [[networks]] originates fixed prefixes with communities, local_pref, med and next_hop and has no static-route install or route-table condition — carry over by hand";
+const NEXT_HOP_GUIDANCE: &str = "BIRD resolves next hops through its IGP table and gateway mode; rustbgpd can watch Linux main-table routes for listed next-hop ranges in [global.next_hop_tracking] (IPv4/IPv6 ranges; pure Linux route reflector only, refused with route_server_client or [[fib_tables]]). BIRD tables and gateway mode are not inferred; set the ranges and any policy by hand";
+const VRF_GUIDANCE: &str = "BIRD VRF session: rustbgpd has no VRF neighbors; run a separate daemon or global instance and configure [[vrfs]] by hand where applicable";
+const BMP_GUIDANCE: &str = "BIRD BMP monitoring is not mapped automatically: configure [bmp] and [[bmp.collectors]] with numeric address IP:port and monitor views (rib_in_pre, rib_in_post, rib_out_post, loc_rib) by hand; BIRD tx buffer limit has no rustbgpd setting";
+
 #[derive(Debug)]
 enum Event {
     /// `...;` statement (semicolon stripped).
@@ -428,6 +435,42 @@ fn top_open(model: &mut Model, line: usize, header: &str) -> Frame {
             );
             Frame::Ignore
         }
+        ["protocol", "bmp", ..] => {
+            skip(
+                model,
+                line,
+                &format!("protocol bmp {}", words.get(2).unwrap_or(&"")),
+                BMP_GUIDANCE,
+            );
+            Frame::Ignore
+        }
+        ["protocol", "bfd", ..] => {
+            skip(
+                model,
+                line,
+                &format!("protocol bfd {}", words.get(2).unwrap_or(&"")),
+                BGP_BFD_GUIDANCE,
+            );
+            Frame::Ignore
+        }
+        ["protocol", "kernel", ..] => {
+            skip(
+                model,
+                line,
+                &format!("protocol kernel {}", words.get(2).unwrap_or(&"")),
+                KERNEL_GUIDANCE,
+            );
+            Frame::Ignore
+        }
+        ["protocol", "static", ..] => {
+            skip(
+                model,
+                line,
+                &format!("protocol static {}", words.get(2).unwrap_or(&"")),
+                STATIC_GUIDANCE,
+            );
+            Frame::Ignore
+        }
         ["protocol", kind, ..] => {
             skip(
                 model,
@@ -435,7 +478,7 @@ fn top_open(model: &mut Model, line: usize, header: &str) -> Frame {
                 &format!("protocol {kind} {}", words.get(2).unwrap_or(&"")),
                 format!(
                     "BIRD `{kind}` protocol is outside the BGP structural subset; \
-                     kernel/static route handling differs per deployment — carry over by hand"
+                     carry over by hand"
                 ),
             );
             Frame::Ignore
@@ -459,6 +502,7 @@ fn top_stmt(model: &mut Model, constants: &mut Constants, line: usize, text: &st
     let first = text.split_whitespace().next().unwrap_or("");
     match first {
         "log" | "debug" | "watchdog" | "timeformat" => {}
+        "roa4" | "roa6" | "aspa" if text.split_whitespace().nth(1) == Some("table") => {}
         // A `filter`/`function` header that reached the statement path
         // (rather than the block path) declared local variables after its
         // name; it is still the filter to hand-translate, not an unknown
@@ -497,7 +541,9 @@ fn bgp_open(model: &mut Model, acc: &mut BgpAcc, line: usize, header: &str) -> F
             ) {
                 acc.unsupported_channel = true;
             }
-            let guidance = if matches!(words.first().copied(), Some("flow4" | "flow6")) {
+            let guidance = if words.first() == Some(&"bfd") {
+                BGP_BFD_GUIDANCE
+            } else if matches!(words.first().copied(), Some("flow4" | "flow6")) {
                 FLOWSPEC_GUIDANCE
             } else if header.contains("filter") {
                 RPOL_GUIDANCE
@@ -594,7 +640,7 @@ fn bgp_guidance(words: &[&str]) -> &'static str {
         }
         ["path", "metric", ..] => "rustbgpd always compares AS path length",
         ["igp", "metric", ..] => {
-            "rustbgpd ignores IGP cost; set LOCAL_PREF in import policy to favor an exit"
+            "rustbgpd ignores IGP cost; set LOCAL_PREF in import policy to favor an exit. [global.next_hop_tracking] only withholds routes whose watched next hop disappears, it does not rank IGP cost"
         }
         ["graceful", "restart", "aware"] => super::HELPER_GUIDANCE,
         ["graceful", "restart", "time", ..] => "set gr_restart_time (1 to 4095) by hand",
@@ -619,6 +665,8 @@ fn bgp_guidance(words: &[&str]) -> &'static str {
             "rustbgpd treats an eBGP route with another first AS as withdrawn; only role = \
              \"route_server_client\", for a session to a route server, turns this check off"
         }
+        ["bfd", ..] => BGP_BFD_GUIDANCE,
+        ["vrf", ..] => VRF_GUIDANCE,
         ["flow4" | "flow6", ..] => FLOWSPEC_GUIDANCE,
         _ => GENERIC_GUIDANCE,
     }
@@ -742,6 +790,10 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: us
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "channel options and family limits stay in source order"
+)]
 fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize, text: &str) {
     let words: Vec<&str> = text.split_whitespace().collect();
     let acc_scope = stack
@@ -836,6 +888,12 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
         ["import" | "export", ..] => {
             skip(model, line, &format!("{acc_scope}: {text}"), RPOL_GUIDANCE);
         }
+        ["gateway", ..] | ["igp", "table", ..] => skip(
+            model,
+            line,
+            &format!("{acc_scope}: {text}"),
+            NEXT_HOP_GUIDANCE,
+        ),
         _ => skip(
             model,
             line,
@@ -927,6 +985,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         auth_present: acc.auth_present,
         admin_down: acc.admin_down,
         admin_down_reason: None,
+        bfd: None,
     });
 }
 

@@ -50,8 +50,9 @@ const DYNAMIC_GUIDANCE: &str = "declare [[dynamic_neighbors]] by hand. Copy any 
 const RS_GUIDANCE: &str = "review route_server_client on eBGP neighbors by hand; the importer \
     does not enable transparent route serving. GoBGP relays control communities between clients; \
     set rs_control_communities = false for transparent relay";
-const RPKI_GUIDANCE: &str = "configure the RPKI cache by hand in [rpki], and translate the \
-    policies that match validation state; a cache alone rejects and prefers no route";
+const RPKI_GUIDANCE: &str = "configure the RPKI cache by hand in [rpki] [[rpki.cache_servers]] \
+    (address accepts numeric IP:port or hostname:port), and translate the policies that match \
+    validation state; a cache alone rejects and prefers no route";
 const HELPER_GUIDANCE: &str = "rustbgpd has no helper-only mode; leave graceful_restart on to keep \
     a restarting peer's routes (it then lists GR families itself), or set it to false to do neither";
 const RETAIN_GUIDANCE: &str = "to retain pre-policy unicast routes, review retain_pre_policy and \
@@ -94,6 +95,9 @@ pub struct Model {
     pub multipath_relax: bool,
     /// Canonical `address/length`, without duplicates.
     pub networks: Vec<String>,
+    pub bfd_profiles: Vec<BfdProfile>,
+    pub bmp_collectors: Vec<BmpCollector>,
+    pub rpki_caches: Vec<RpkiCache>,
     pub router_id: Option<String>,
     pub cluster_id: Option<String>,
     /// FRR's instance-wide graceful restart mode and timers. The timers have no
@@ -293,6 +297,60 @@ impl Options {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BfdProfile {
+    pub name: String,
+    pub min_tx_interval: u32,
+    pub min_rx_interval: u32,
+    pub multiplier: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BfdAttachment {
+    pub profile: String,
+    /// Emitted as `enabled = false`.
+    pub shutdown: bool,
+    pub multihop: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BmpCollector {
+    pub address: String,
+    pub monitor: Vec<&'static str>,
+    pub reconnect_interval: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RpkiCache {
+    pub address: String,
+    pub refresh_interval: Option<u64>,
+    pub retry_interval: Option<u64>,
+    pub expire_interval: Option<u64>,
+}
+
+/// Format an RPKI cache or BMP endpoint. RPKI accepts host names; BMP callers
+/// reject names before emitting because its config requires a numeric address.
+pub(crate) fn host_port(host: &str, port: u16) -> Option<String> {
+    let host = host.trim().trim_matches('"');
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(match ip {
+            IpAddr::V4(ip) => format!("{ip}:{port}"),
+            IpAddr::V6(ip) => format!("[{ip}]:{port}"),
+        });
+    }
+    if host.contains(':')
+        || host
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+    {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
 #[derive(Debug, Default)]
 pub struct Group {
     pub name: String,
@@ -364,6 +422,8 @@ pub struct Neighbor {
     pub admin_down: Option<bool>,
     /// Shutdown message configured with the administrative down.
     pub admin_down_reason: Option<String>,
+    /// Effective attachment, with any peer group's settings already applied.
+    pub bfd: Option<BfdAttachment>,
 }
 
 #[derive(Debug)]
@@ -1182,6 +1242,13 @@ fn finish(
         }
     }
 
+    if !model.rpki_caches.is_empty() {
+        model.warnings.push(
+            "RPKI caches provide validation state only; a cache alone rejects and prefers no route — translate the matching policy to .rpol"
+                .to_owned(),
+        );
+    }
+
     // Deterministic report order: by source line, un-lined entries last.
     model.skips.sort_by_key(|s| s.line.unwrap_or(usize::MAX));
 
@@ -1372,7 +1439,9 @@ fn frr_default_notes(model: &Model, role: Role, limits: bool, notes: &mut Vec<&'
     if role == Role::Reflector {
         notes.push(
             "FRR withholds non-VPN routes with an unreachable next hop and compares IGP cost; \
-             rustbgpd does neither. Test the loss of an exit before cutover.",
+             rustbgpd does neither by default. On a pure Linux route reflector, \
+             [global.next_hop_tracking] withholds routes whose watched next-hop range disappears, \
+             but it does not compare IGP cost. Test the loss of an exit before cutover.",
         );
     }
     notes.push(
@@ -2030,6 +2099,10 @@ fn write_communities(out: &mut String, communities: bird::Communities) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one emitter keeps the generated TOML section order explicit"
+)]
 fn emit_toml(
     format: SourceFormat,
     source_path: &str,
@@ -2089,6 +2162,49 @@ fn emit_toml(
         out.push_str("]\n");
     }
 
+    if !model.rpki_caches.is_empty() {
+        out.push_str("\n[rpki]\n");
+        for cache in &model.rpki_caches {
+            out.push_str("\n[[rpki.cache_servers]]\n");
+            let _ = writeln!(out, "address = \"{}\"", toml_escape(&cache.address));
+            for (key, value) in [
+                ("refresh_interval", cache.refresh_interval),
+                ("retry_interval", cache.retry_interval),
+                ("expire_interval", cache.expire_interval),
+            ] {
+                if let Some(value) = value {
+                    let _ = writeln!(out, "{key} = {value}");
+                }
+            }
+        }
+    }
+
+    if !model.bfd_profiles.is_empty() {
+        for profile in &model.bfd_profiles {
+            out.push_str("\n[[bfd_profiles]]\n");
+            let _ = writeln!(out, "name = \"{}\"", toml_escape(&profile.name));
+            let _ = writeln!(out, "min_tx_interval = {}", profile.min_tx_interval);
+            let _ = writeln!(out, "min_rx_interval = {}", profile.min_rx_interval);
+            let _ = writeln!(out, "multiplier = {}", profile.multiplier);
+        }
+    }
+
+    if !model.bmp_collectors.is_empty() {
+        out.push_str("\n[bmp]\n");
+        for collector in &model.bmp_collectors {
+            out.push_str("\n[[bmp.collectors]]\n");
+            let _ = writeln!(out, "address = \"{}\"", toml_escape(&collector.address));
+            let _ = writeln!(out, "reconnect_interval = {}", collector.reconnect_interval);
+            let monitor = collector
+                .monitor
+                .iter()
+                .map(|view| format!("\"{view}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "monitor = [{monitor}]");
+        }
+    }
+
     for group in &model.groups {
         let _ = write!(out, "\n[peer_groups.\"{}\"]\n", toml_escape(&group.name));
         if !group.omit_local_address
@@ -2136,6 +2252,20 @@ fn emit_toml(
     out
 }
 
+fn write_bfd(out: &mut String, bfd: Option<&BfdAttachment>) {
+    let Some(bfd) = bfd else {
+        return;
+    };
+    let _ = write!(out, "bfd = {{ profile = \"{}\"", toml_escape(&bfd.profile));
+    if bfd.shutdown {
+        out.push_str(", enabled = false");
+    }
+    if bfd.multihop {
+        out.push_str(", multihop = true");
+    }
+    out.push_str(" }\n");
+}
+
 fn emit_neighbor(out: &mut String, format: SourceFormat, model: &Model, neighbor: &Neighbor) {
     let _ = write!(
         out,
@@ -2172,6 +2302,7 @@ fn emit_neighbor(out: &mut String, format: SourceFormat, model: &Model, neighbor
         }
     }
     neighbor.options.write(out);
+    write_bfd(out, neighbor.bfd.as_ref());
     write_admin_down(
         out,
         neighbor.admin_down,

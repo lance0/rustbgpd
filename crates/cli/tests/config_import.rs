@@ -6319,6 +6319,21 @@ fn skipped_lines_name_the_setting_to_use() {
         ),
         (
             Frr,
+            "neighbor 192.0.2.2 ttl-security hops 1",
+            "ttl_security = true and ttl_security_hops = 1",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 bfd strict hold-time 20",
+            "strict = true in the neighbor's bfd table",
+        ),
+        (
+            Frr,
+            "network 192.0.2.0/24 backdoor",
+            "outside the structural subset",
+        ),
+        (
+            Frr,
             "neighbor 192.0.2.2 remove-private-AS",
             "remove_private_as = \"remove\"",
         ),
@@ -6618,23 +6633,499 @@ fn frr_stalepath_time_also_bounds_the_outage() {
     assert_eq!(imported.report.exit_code, 0);
 }
 
+/// Import `source` and return the parsed output with its warnings, those that
+/// every small FRR source causes left out.
+fn import_frr(source: &str) -> (toml::Value, Vec<String>, rustbgpctl::importer::Report) {
+    let imported = import_source(SourceFormat::Frr, "frr.conf", source).unwrap();
+    let doc = toml::from_str(&imported.config_toml).unwrap();
+    let warnings = imported.report.warnings.clone();
+    (doc, warnings, imported.report)
+}
+
+/// `show running-config` of FRR 10.7.1, shortened.
 #[test]
-fn frr_rpki_block_is_one_entry() {
-    let source = format!(
-        "rpki\n rpki polling_period 300\n rpki cache tcp 192.0.2.50 3323 preference 1\nexit\n!\n{}",
-        one_peer(SourceFormat::Frr, "")
+fn frr_bfd_follows_the_session_that_frr_starts() {
+    let source = "\
+router bgp 65000
+ bgp router-id 192.0.2.10
+ neighbor G peer-group
+ neighbor G bfd
+ neighbor G bfd profile fast
+ neighbor 192.0.2.2 peer-group G
+ neighbor 192.0.2.2 remote-as 65001
+ neighbor 192.0.2.2 bfd
+ neighbor 192.0.2.7 peer-group G
+ neighbor 192.0.2.7 remote-as 65001
+ neighbor 10.9.0.4 remote-as 65000
+ neighbor 10.9.0.4 bfd
+ neighbor 192.0.2.1 remote-as 65001
+ neighbor 192.0.2.1 bfd
+ neighbor 192.0.2.1 bfd profile fast
+ neighbor 192.0.2.3 remote-as 65001
+ neighbor 192.0.2.3 bfd
+ neighbor 192.0.2.3 ebgp-multihop 5
+ neighbor 192.0.2.5 remote-as 65001
+ neighbor 192.0.2.5 bfd
+ neighbor 192.0.2.5 ttl-security hops 1
+ neighbor 192.0.2.6 remote-as 65001
+ neighbor 192.0.2.6 bfd
+ neighbor 192.0.2.6 bfd profile nosuch
+ neighbor 192.0.2.8 remote-as 65001
+ neighbor 192.0.2.8 bfd
+ neighbor 192.0.2.8 bfd profile slow
+ neighbor 192.0.2.9 remote-as 65001
+ neighbor 192.0.2.9 ebgp-multihop 1
+ neighbor 192.0.2.9 bfd profile fast
+ neighbor 192.0.2.9 bfd
+ neighbor 192.0.2.11 remote-as 65001
+exit
+!
+bfd
+ profile fast
+  detect-multiplier 5
+  transmit-interval 250
+  receive-interval 200
+ exit
+ !
+ profile slow
+  transmit-interval 900
+  shutdown
+ exit
+ !
+exit
+!
+end
+";
+    let (doc, warnings, _) = import_frr(source);
+    // FRR reads the same file without indentation.
+    let flat: Vec<&str> = source.lines().map(str::trim).collect();
+    assert_eq!(import_frr(&flat.join("\n")).0, doc);
+    let timers: Vec<_> = doc["bfd_profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|profile| {
+            (
+                profile["name"].as_str().unwrap(),
+                profile["multiplier"].as_integer().unwrap(),
+                profile["min_rx_interval"].as_integer().unwrap(),
+                profile["min_tx_interval"].as_integer().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        timers,
+        [
+            ("fast", 5, 200, 250),
+            ("slow", 3, 300, 900),
+            ("frr-default", 3, 300, 300),
+        ]
     );
-    let report = import_source(SourceFormat::Frr, "frr.conf", &source)
+    let attached = |address: &str| {
+        let neighbors = doc["neighbors"].as_array().unwrap();
+        let neighbor = neighbors
+            .iter()
+            .find(|neighbor| neighbor["address"].as_str() == Some(address))
+            .unwrap();
+        neighbor.get("bfd").map(ToString::to_string)
+    };
+    for (address, expected) in [
+        ("192.0.2.1", Some(r#"{ profile = "fast" }"#)),
+        // A member's plain `bfd` keeps the group's profile.
+        ("192.0.2.2", Some(r#"{ profile = "fast" }"#)),
+        ("192.0.2.7", Some(r#"{ profile = "fast" }"#)),
+        // The order of the two lines has no effect; one hop is single-hop.
+        ("192.0.2.9", Some(r#"{ profile = "fast" }"#)),
+        (
+            "192.0.2.3",
+            Some(r#"{ multihop = true, profile = "frr-default" }"#),
+        ),
+        (
+            "192.0.2.5",
+            Some(r#"{ multihop = true, profile = "frr-default" }"#),
+        ),
+        ("192.0.2.6", Some(r#"{ profile = "frr-default" }"#)),
+        (
+            "192.0.2.8",
+            Some(r#"{ enabled = false, profile = "slow" }"#),
+        ),
+        ("192.0.2.11", None),
+        // iBGP: single-hop or multihop depends on FRR's interfaces.
+        ("10.9.0.4", None),
+    ] {
+        assert_eq!(attached(address).as_deref(), expected, "{address}");
+    }
+    assert!(doc["peer_groups"]["G"].get("bfd").is_none());
+    for expected in [
+        "neighbors 10.9.0.4: not emitted for iBGP",
+        "neighbors 192.0.2.3, 192.0.2.5: `ebgp-multihop` or `ttl-security`",
+        "neighbors 192.0.2.6: profile \"nosuch\" is not defined",
+        "neighbors 192.0.2.8: profile \"slow\" is shut down",
+    ] {
+        let count = warnings.iter().filter(|w| w.contains(expected)).count();
+        assert_eq!(count, 1, "{expected}: {warnings:#?}");
+    }
+}
+
+#[test]
+fn frr_bfd_reports_what_has_no_setting_once() {
+    let source = one_peer(
+        SourceFormat::Frr,
+        " neighbor 192.0.2.2 bfd profile p\n exit\n",
+    ) + "bfd\n profile p\n  detect-multiplier 1\n  receive-interval 50\n  echo-mode\n exit\n \
+           !\n peer 192.0.2.9 multihop local-address 192.0.2.1\n  detect-multiplier 9\n  \
+           no shutdown\n exit\n !\nexit\n";
+    let (doc, warnings, report) = import_frr(&source);
+    let profile = &doc["bfd_profiles"][0];
+    assert_eq!(profile["multiplier"].as_integer(), Some(3));
+    assert_eq!(profile["min_rx_interval"].as_integer(), Some(300));
+    for line in ["detect-multiplier 1", "receive-interval 50"] {
+        assert!(warnings.iter().any(|w| w.contains(line)), "{warnings:?}");
+    }
+    let stanzas: Vec<&str> = report.skipped.iter().map(|s| s.stanza.as_str()).collect();
+    assert_eq!(
+        stanzas,
+        [
+            "echo-mode",
+            "peer 192.0.2.9 multihop local-address 192.0.2.1"
+        ]
+    );
+}
+
+#[test]
+fn frr_rpki_caches_translate() {
+    let peer = one_peer(SourceFormat::Frr, " exit\n");
+    let source = format!(
+        "rpki\n rpki polling_period 300\n rpki retry_interval 100\n rpki expire_interval 900\n \
+         rpki cache tcp 192.0.2.50 3323 preference 1\nexit\n!\n{peer}"
+    );
+    let (doc, warnings, report) = import_frr(&source);
+    let cache = &doc["rpki"]["cache_servers"][0];
+    assert_eq!(cache["address"].as_str(), Some("192.0.2.50:3323"));
+    assert_eq!(cache["refresh_interval"].as_integer(), Some(300));
+    assert_eq!(cache["retry_interval"].as_integer(), Some(100));
+    assert_eq!(cache["expire_interval"].as_integer(), Some(900));
+    assert!(report.skipped.is_empty(), "{report:?}");
+    // One cache has nothing to prefer.
+    let [warning] = warnings.as_slice() else {
+        panic!("{warnings:?}");
+    };
+    assert!(warning.contains("cache alone rejects"), "{warning}");
+
+    let source = format!(
+        "rpki\n rpki polling_period 86400\n \
+         rpki cache tcp rtr.example.net 3323 source 192.0.2.9 preference 1\n \
+         rpki cache tcp 2001:db8::1 323 preference 2\n \
+         rpki cache tcp rtr2.example.net rpki-rtr preference 3\nexit\n!\n\
+         vrf blue\n rpki\n  rpki polling_period 60\n  \
+         rpki cache tcp 192.0.2.99 3323 preference 1\n exit\nexit-vrf\n!\n{peer}"
+    );
+    let (doc, warnings, report) = import_frr(&source);
+    let caches = doc["rpki"]["cache_servers"].as_array().unwrap();
+    let addresses: Vec<_> = caches
+        .iter()
+        .map(|c| c["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(addresses, ["rtr.example.net:3323", "[2001:db8::1]:323"]);
+    // The daemon refuses a refresh interval above the expire interval.
+    assert!(caches.iter().all(|c| c.get("refresh_interval").is_none()));
+    for expected in ["polling_period 86400", "source address", "`preference`"] {
+        let count = warnings.iter().filter(|w| w.contains(expected)).count();
+        assert_eq!(count, 1, "{expected}: {warnings:#?}");
+    }
+    assert!(report.skipped.iter().any(|s| s.stanza.contains("rpki-rtr")));
+}
+
+#[test]
+fn frr_bmp_targets_translate() {
+    let source = one_peer(
+        SourceFormat::Frr,
+        " !\n bmp targets lab\n\
+  bmp stats interval 60000\n\
+  bmp monitor ipv4 unicast pre-policy\n\
+  bmp monitor ipv4 unicast post-policy\n\
+  bmp monitor ipv4 unicast loc-rib\n\
+  bmp connect 192.0.2.20 port 1790 min-retry 1000 max-retry 2000\n\
+ exit\nexit\n!\n",
+    );
+    let (doc, _, report) = import_frr(&source);
+    let collector = &doc["bmp"]["collectors"][0];
+    assert_eq!(collector["address"].as_str(), Some("192.0.2.20:1790"));
+    assert_eq!(collector["reconnect_interval"].as_integer(), Some(2));
+    assert_eq!(
+        collector["monitor"].to_string(),
+        r#"["rib_in_pre", "rib_in_post", "loc_rib"]"#
+    );
+    assert_eq!(report.exit_code, 0, "{report:?}");
+
+    let source = one_peer(
+        SourceFormat::Frr,
+        " !\n bmp targets A\n\
+  bmp monitor ipv4 unicast pre-policy\n\
+  bmp monitor l2vpn evpn post-policy\n\
+  bmp connect 192.0.2.20 port 1790 min-retry 30000 max-retry 720000\n\
+  bmp connect bmp.example.net port 1790 min-retry 1000 max-retry 2000\n\
+ exit\n !\n bmp targets B\n\
+  bmp stats interval 60000\n\
+  bmp monitor ipv4 unicast loc-rib\n\
+  bmp connect 192.0.2.20 port 1790 min-retry 1000 max-retry 2000 source-interface eth0\n\
+ exit\n !\n bmp targets C\n\
+  bmp monitor ipv4 unicast loc-rib\n\
+   bmp listener 0.0.0.0 port 5001\n\
+ exit\n !\n address-family ipv6 unicast\n\
+  neighbor 192.0.2.2 activate\n exit-address-family\nexit\n!\n",
+    );
+    let (doc, warnings, report) = import_frr(&source);
+    let collectors = doc["bmp"]["collectors"].as_array().unwrap();
+    assert_eq!(collectors.len(), 1, "{collectors:?}");
+    assert_eq!(
+        collectors[0]["monitor"].to_string(),
+        r#"["rib_in_pre", "loc_rib"]"#
+    );
+    assert_eq!(collectors[0]["reconnect_interval"].as_integer(), Some(720));
+    for expected in [
+        "waits 30000 ms",
+        "targets A: a rustbgpd monitor view covers all address families; these collectors also \
+         receive rib_in_pre of ipv6_unicast",
+        "targets B: a rustbgpd monitor view covers all address families; these collectors also \
+         receive loc_rib of ipv6_unicast",
+        "targets A: rustbgpd sends BMP statistics",
+        "is also in another target",
+        "no source-interface",
+    ] {
+        let count = warnings.iter().filter(|w| w.contains(expected)).count();
+        assert_eq!(count, 1, "{expected}: {warnings:#?}");
+    }
+    assert_eq!(warnings.len(), 6, "{warnings:#?}");
+    let stanzas: Vec<&str> = report.skipped.iter().map(|s| s.stanza.as_str()).collect();
+    assert_eq!(
+        stanzas,
+        [
+            "bmp monitor l2vpn evpn post-policy",
+            "bmp connect bmp.example.net port 1790 min-retry 1000 max-retry 2000",
+            "bmp targets C",
+            "bmp listener 0.0.0.0 port 5001",
+        ]
+    );
+}
+
+#[test]
+fn frr_new_feature_guidance_names_the_rustbgpd_setting() {
+    for (line, expected) in [
+        (
+            "distance 200",
+            ["administrative distance", "[[fib_tables]].metric"],
+        ),
+        ("table-map FIB", ["[[fib_tables]].policy", "cannot rewrite"]),
+        ("default-metric 100", ["[[networks]]", "MED"]),
+        ("redistribute connected", ["[[fib_tables]]", "[[networks]]"]),
+        (
+            "network 198.51.100.0/24 route-map TAG",
+            ["[[networks]]", "route-map"],
+        ),
+    ] {
+        let report = import_source(
+            SourceFormat::Frr,
+            "frr.conf",
+            &one_peer(SourceFormat::Frr, &format!("{line}\n")),
+        )
         .unwrap()
         .report;
-    let [skip] = report.skipped.as_slice() else {
-        panic!("{:?}", report.skipped);
-    };
-    assert_eq!(skip.line, Some(1));
+        let [skip] = report.skipped.as_slice() else {
+            panic!("{line}: {:?}", report.skipped);
+        };
+        for term in expected {
+            assert!(skip.guidance.contains(term), "{line}: {}", skip.guidance);
+        }
+    }
+    let source = "router bgp 65000\n bgp router-id 192.0.2.10\n \
+                  neighbor 192.0.2.1 remote-as 65001\n \
+                  segment-routing srv6\n exit\n!\n\
+                  vrf blue\n router bgp 65000\n exit\n!\n";
+    let report = import_source(SourceFormat::Frr, "frr.conf", source)
+        .unwrap()
+        .report;
     assert!(
-        skip.guidance
-            .contains("a cache alone rejects and prefers no route")
+        report
+            .skipped
+            .iter()
+            .any(|s| s.guidance.contains("[[srv6_locators]]"))
     );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.guidance.contains("no VRF neighbors"))
+    );
+}
+
+#[test]
+fn bird_rpki_and_bmp_warn_with_rustbgpd_settings() {
+    let source = "router id 192.0.2.10;\n\
+roa4 table r4;\n\
+protocol rpki r1 {\n\
+ roa4 { table r4; };\n\
+ remote \"rtr.example.net\" port 3323;\n\
+ refresh 900;\n\
+ retry keep 90;\n\
+}\n\
+protocol bmp {\n\
+ station address ip 192.0.2.30 port 1790;\n\
+ monitoring rib in pre_policy yes;\n\
+ tx buffer limit 64;\n\
+}\n\
+protocol bgp edge {\n\
+ local as 65000;\n\
+ neighbor 192.0.2.5 as 65001;\n\
+ ipv4 { import all; export all; };\n\
+}\n";
+    let imported = import_source(SourceFormat::Bird, "bird-rpki-bmp.conf", source).unwrap();
+    assert!(!imported.config_toml.contains("[[rpki"));
+    assert!(!imported.config_toml.contains("[bmp]"));
+    let rpki = imported
+        .report
+        .skipped
+        .iter()
+        .find(|s| s.stanza.starts_with("protocol rpki"))
+        .unwrap_or_else(|| panic!("{:?}", imported.report.skipped));
+    assert!(rpki.guidance.contains("[[rpki.cache_servers]]"));
+    assert!(rpki.guidance.contains("hostname:port"));
+    let bmp = imported
+        .report
+        .skipped
+        .iter()
+        .find(|s| s.stanza.starts_with("protocol bmp"))
+        .unwrap_or_else(|| panic!("{:?}", imported.report.skipped));
+    assert!(bmp.guidance.contains("[bmp]"));
+    assert!(bmp.guidance.contains("[[bmp.collectors]]"));
+}
+
+#[test]
+fn bird_new_feature_guidance_names_the_rustbgpd_setting() {
+    let top = |construct: &str| {
+        let source = format!(
+            "router id 192.0.2.10;\n{construct}\n\
+             protocol bgp edge {{ local as 65000; neighbor 192.0.2.5 as 65001; \
+             ipv4 {{ import all; export all; }}; }}\n"
+        );
+        import_source(SourceFormat::Bird, "bird.conf", &source)
+            .unwrap()
+            .report
+    };
+    for (construct, expected) in [
+        (
+            "protocol kernel k { ipv4 { export all; }; }",
+            ["[[fib_tables]]", "preferred_sources"],
+        ),
+        (
+            "protocol static s { ipv4; route 192.0.2.0/24 blackhole; }",
+            ["[[networks]]", "static"],
+        ),
+        (
+            "protocol bfd { interface \"eth0\" { min rx interval 100 ms; }; }",
+            ["[[bfd_profiles]]", "graceful"],
+        ),
+    ] {
+        let report = top(construct);
+        let prefix = construct
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let skip = report
+            .skipped
+            .iter()
+            .find(|s| s.stanza.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("{construct}: {:?}", report.skipped));
+        for term in expected {
+            assert!(
+                skip.guidance.contains(term),
+                "{construct}: {}",
+                skip.guidance
+            );
+        }
+    }
+    let inline = "router id 192.0.2.10;\n\
+        protocol bgp edge { local as 65000; neighbor 192.0.2.5 as 65001; \
+        ipv4 { gateway recursive; import all; export all; }; bfd on; }\n";
+    let report = import_source(SourceFormat::Bird, "bird-inline.conf", inline)
+        .unwrap()
+        .report;
+    assert!(report.skipped.iter().any(|s| {
+        s.stanza.contains("gateway recursive") && s.guidance.contains("[global.next_hop_tracking]")
+    }));
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.stanza.contains("bfd on") && s.guidance.contains("[[bfd_profiles]]"))
+    );
+}
+
+#[test]
+fn gobgp_bfd_local_as_bmp_and_rpki_warn_with_rustbgpd_settings() {
+    let lines = "local-as = 65001\n\
+        [neighbors.bfd.config]\nenabled = true\ndesired-minimum-tx-interval = 300000\n\
+        [[bmp-servers]]\n[bmp-servers.config]\naddress = \"192.0.2.40\"\nport = 11019\n\
+        route-monitoring-policy = \"all\"\n\
+        [[rpki-servers]]\n[rpki-servers.config]\naddress = \"192.0.2.50\"\nport = 3323\n";
+    let imported = import_source(
+        SourceFormat::Gobgp,
+        "go-new.toml",
+        &one_peer(SourceFormat::Gobgp, lines),
+    )
+    .unwrap();
+    assert!(!imported.config_toml.contains("bfd_profiles"));
+    assert!(!imported.config_toml.contains("[bmp]"));
+    assert!(!imported.config_toml.contains("[[rpki"));
+    assert!(!imported.config_toml.contains("local_asn"));
+    for (prefix, terms) in [
+        ("neighbors[0]", ["local_asn", "local_asn_mode"]),
+        ("neighbors[0]", ["[[bfd_profiles]]", "microseconds"]),
+        ("bmp-servers", ["[bmp]", "[[bmp.collectors]]"]),
+        ("rpki-servers", ["[[rpki.cache_servers]]", "hostname:port"]),
+    ] {
+        let skip = imported
+            .report
+            .skipped
+            .iter()
+            .find(|s| {
+                s.stanza.starts_with(prefix) && terms.iter().all(|term| s.guidance.contains(term))
+            })
+            .unwrap_or_else(|| panic!("{prefix} {terms:?}: {:?}", imported.report.skipped));
+        for term in terms {
+            assert!(skip.guidance.contains(term), "{prefix}: {}", skip.guidance);
+        }
+    }
+}
+
+#[test]
+fn gobgp_new_feature_guidance_names_the_rustbgpd_setting() {
+    for (lines, expected) in [
+        (
+            "[zebra.config]\nenabled = true\n",
+            ["[[fib_tables]]", "preferred_sources"],
+        ),
+        (
+            "[global.route-selection-options.config]\nignore-as-path-length = true\n",
+            ["[global.next_hop_tracking]", "route-selection-options"],
+        ),
+        ("vrf = \"blue\"\n", ["no VRF neighbors", "[[vrfs]]"]),
+    ] {
+        let report = import_source(
+            SourceFormat::Gobgp,
+            "go.toml",
+            &one_peer(SourceFormat::Gobgp, lines),
+        )
+        .unwrap()
+        .report;
+        let skip = report
+            .skipped
+            .iter()
+            .find(|s| expected.iter().all(|term| s.guidance.contains(term)))
+            .unwrap_or_else(|| panic!("{lines}: {:?}", report.skipped));
+        assert!(!skip.guidance.is_empty());
+    }
 }
 
 #[test]
