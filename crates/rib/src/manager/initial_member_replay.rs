@@ -423,6 +423,10 @@ pub(super) struct InitialMemberReplays {
 }
 
 impl InitialMemberReplays {
+    pub(super) fn require_one_turn(&mut self, peer: PeerId, session: u64) {
+        self.one_turn.insert(peer, (session, None));
+    }
+
     pub(super) fn settle_one_turn(&mut self, peer: PeerId) {
         self.one_turn.remove(&peer);
     }

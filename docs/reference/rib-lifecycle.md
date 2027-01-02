@@ -1237,6 +1237,10 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
 - An ungrouped receiver is marked dirty in the pass, with no table walk
   (`a_stalled_vpn_receiver_is_evicted_in_the_pass_and_rebuilt_one_a_tick`
   in [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs)).
+  A unicast table of 10,000 routes or more is then resynced in pages. They
+  first withdraw what the receiver holds and the table no longer has, since
+  the lost log can have named it, and then compare the table. A second
+  eviction before the end sends the table in one turn.
 - A group member evicted from an EVPN, labeled, BGP-LS or FlowSpec cursor waits
   clean. The resync tick marks it dirty and captures what its group sent it, for one
   such receiver per tick and never in the pass
@@ -1255,7 +1259,8 @@ the reply, the daemon logs a warning and continues shutdown. The reply
 does not confirm delivery to the peer.
 
 The RIB makes one attempt per receiver and family (`owing_close_flush`).
-An evicted receiver has no list position, so the RIB
+An evicted receiver has no list position, and one that recovers in
+pages may not have reached every old row, so the RIB
 compares the rows it was sent with what it should have now, and withdraws
 the difference, FlowSpec first
 (`begin_close_withdraws_flowspec_owed_to_an_evicted_group_member` in
@@ -1387,7 +1392,19 @@ run out, the refresh uses the whole-table path and increments
 `bgp_rib_paced_fallback_total` for `grouped_resync` with reason
 `replay_cap` or `proof_budget`.
 
-A mixed-family session or one with an outbound prefix limit still uses the whole-table path.
+A mixed-family group member or one with an outbound prefix limit still uses the whole-table path.
+
+For a client outside an update group, also a sole neighbor, the unicast
+part of the resend goes out in the [pages of a policy reload](#policy-or-config-change)
+from 10,000 routes. Other families go out in one turn. The clients take
+turns in the order of their requests, and a client gets most route changes
+of that time after its last page. Another request starts the pages over, up
+to eight times. The next one goes out in one turn (`reload_build/lag`). A
+client with an outbound prefix limit, with an outstanding ORF gate, in a
+restart selection hold of routes it was sent, or with withdrawals left from
+a group move gets one turn (`reload_build/ineligible_shape`). A smaller
+table does too, uncounted.
+
 `replay-out` is a separate operation.
 
 Before an ordinary pass changes a group's unicast table, it records the

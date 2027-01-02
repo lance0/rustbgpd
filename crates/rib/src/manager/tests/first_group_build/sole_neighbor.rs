@@ -1,5 +1,7 @@
 //! A sole source has no group to build. A later neighbor does, in pages.
 
+mod private_resend;
+
 use super::*;
 use crate::manager::slice_timing::group_work;
 

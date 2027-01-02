@@ -638,7 +638,10 @@ enum DistributionPass {
     /// down). Like [`Self::Ingest`], it leaves a dirty grouped member's
     /// whole table to the resync tick.
     Change,
-    EvictionRecovery(PeerId),
+    EvictionRecovery {
+        peer: PeerId,
+        evicted: bool,
+    },
     SelectionMarker(PeerId),
 }
 
@@ -13529,10 +13532,18 @@ impl RibManager {
             self.mark_outbound_dirty(peer);
         }
         self.set_selection_partial_caught_up(peer, false);
-        if !self.try_paged_refresh(peer, done) {
+        let mut done = done;
+        let private = self.grouped_member_of(peer).is_none();
+        if private || !self.try_paged_refresh(peer, done.take()) {
+            if private {
+                self.start_private_resync(peer, false);
+            }
             self.force_outbound_peers.insert(peer);
             self.refresh_eor_retry(peer);
             self.distribute_scoped_resync([peer], HashMap::new(), false);
+            if let Some(done) = done {
+                self.wait_private_resend(peer, done);
+            }
         }
         let _ = reply.send(Ok(()));
     }
@@ -15725,15 +15736,14 @@ impl RibManager {
     /// whole-table resync, whether or not its commit was then admitted.
     pub(super) fn distribute_changes_without_stale_flush(
         &mut self,
-        evicted: Option<PeerId>,
+        recovery: Option<(PeerId, bool)>,
     ) -> bool {
         self.distribute_changes_inner(
             &HashSet::new(),
             &HashSet::new(),
-            evicted.map_or(
-                DistributionPass::Ordinary,
-                DistributionPass::EvictionRecovery,
-            ),
+            recovery.map_or(DistributionPass::Ordinary, |(peer, evicted)| {
+                DistributionPass::EvictionRecovery { peer, evicted }
+            }),
             false,
             HashMap::new(),
             None,
@@ -16586,6 +16596,15 @@ impl RibManager {
                         self.note_outbound_staging(peer);
                     }
                     let resync = is_dirty || is_force;
+                    if is_dirty
+                        && pass_kind
+                            == (DistributionPass::EvictionRecovery {
+                                peer,
+                                evicted: true,
+                            })
+                    {
+                        self.start_private_resync(peer, true);
+                    }
                     let first_table_paged =
                         resync && member_of.is_none() && self.restart_first_table(peer, is_force);
                     // This resync covers a forced one that pages had not
@@ -16597,7 +16616,9 @@ impl RibManager {
                     }
                     // A drain can send unicast rows again without a resync.
                     let resend = is_force || drain.as_deref().is_some_and(|drain| drain.resend);
-                    if is_dirty && pass_kind == DistributionPass::EvictionRecovery(peer) {
+                    if is_dirty
+                        && matches!(pass_kind, DistributionPass::EvictionRecovery {peer: recovering, ..} if recovering == peer)
+                    {
                         eviction_started = Some(std::time::Instant::now());
                     }
                     // The family a drain enumerates whole, as a resync would.
