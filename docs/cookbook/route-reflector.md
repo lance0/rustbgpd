@@ -193,9 +193,11 @@ sed -i 's#^path = "/var/lib/rustbgpd/grpc.sock"#path = "/tmp/rustbgpd/grpc.sock"
 rustbgpd rr.toml
 ```
 
-`listen_port` changes only where the daemon listens. It always dials neighbors
-on port 179, and no neighbor setting changes that. In this lab the clients
-therefore either dial port 1179 or listen on 179 themselves.
+`listen_port` changes only where the daemon listens. It dials neighbors on
+port 179 unless a neighbor sets
+[`remote_port`](../reference/configuration.md#connecting-to-the-neighbor). In
+this lab the clients therefore either dial port 1179 or listen on 179
+themselves.
 
 In the second terminal, export the socket for your path (both options are
 shown at the start of [Verify](#verify)).

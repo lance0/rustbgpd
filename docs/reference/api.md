@@ -1959,7 +1959,7 @@ mask naming each selected supported override (empty only when none are selected)
 
 The bundled `rbgp neighbor add` command always sends `intent` with a present
 mask, even when no overrides are selected. It does not retry another payload.
-The daemon always dials TCP port 179; a neighbor has no port setting.
+The daemon dials TCP port 179 unless `remote_port` names another.
 
 On create, zero `hold_time` inherits the group setting (default 90 seconds);
 a nonzero value must be 3–65535. Omit `local_address` to inherit any
@@ -1974,8 +1974,10 @@ report the effective configured or inherited `local_asn` when overridden). Omit
 `"replace"` (`"replace"`, `"keep-global"`, or `"prepend-both"`; only valid
 together with `local_asn`; `route_server_client` allows only `"replace"`; reads
 report the effective mode whenever `local_asn` is set). Omit `allow_own_as` (0 to
-10) or `as_override` (eBGP only) to inherit it; reads omit each at its default,
-0 and false. Omit `min_hold_time` and `send_hold_time`
+10), `as_override` (eBGP only), `remote_port` (1 to 65535), `passive` or
+`connect_retry_time` (1 to 300 seconds) to inherit it; reads show the value in
+effect and omit a default (0, false, 179, false and 5) that the neighbor does not
+write itself. Omit `min_hold_time` and `send_hold_time`
 to inherit. An explicit `min_hold_time` must be 3–65535 seconds and no
 greater than the effective hold time, which must be nonzero. It rules out
 a peer proposal of zero. `send_hold_time` defaults to the greater of

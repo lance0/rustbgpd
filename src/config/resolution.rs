@@ -20,8 +20,8 @@ use super::parse::{
     resolve_chain, resolve_chain_with_store,
 };
 use super::schema::{
-    BmpMonitorView, DEFAULT_CONNECT_RETRY_SECS, DEFAULT_DYNAMIC_NEIGHBOR_LIMIT, DEFAULT_HOLD_TIME,
-    DIAL_PORT, OrrVantage, parse_orr_vantage, validate_orr_vantage_address,
+    BGP_PORT, BmpMonitorView, DEFAULT_CONNECT_RETRY_TIME, DEFAULT_DYNAMIC_NEIGHBOR_LIMIT,
+    DEFAULT_HOLD_TIME, DIAL_PORT, OrrVantage, parse_orr_vantage, validate_orr_vantage_address,
 };
 use super::{
     AddPathConfig, BgpRoleConfig, Config, ConfigError, Neighbor, NextHopOwnershipConfig,
@@ -115,6 +115,19 @@ impl Neighbor {
         self.admin_down
             .or_else(|| group.and_then(|group| group.admin_down))
             .unwrap_or(false)
+    }
+
+    /// The session options this neighbor writes at their default, which the
+    /// resolved options no longer tell from unset.
+    pub(crate) fn written_session_defaults(&self) -> SessionOptions {
+        SessionOptions {
+            allow_own_as: self.allow_own_as.filter(|&times| times == 0),
+            as_override: self.as_override.filter(|&on| !on),
+            remote_port: self.remote_port.filter(|&port| port == BGP_PORT),
+            passive: self.passive.filter(|&on| !on),
+            connect_retry_time: (self.connect_retry_time)
+                .filter(|&secs| secs == DEFAULT_CONNECT_RETRY_TIME),
+        }
     }
 }
 
@@ -1423,7 +1436,6 @@ impl Config {
             .send_hold_time
             .or_else(|| group.and_then(|g| g.send_hold_time))
             .unwrap_or_else(|| rustbgpd_fsm::default_send_hold_time(peer.hold_time));
-        peer.connect_retry_secs = DEFAULT_CONNECT_RETRY_SECS;
         peer.families = families;
         peer.required_families = Self::resolved_required_families(neighbor, group)?;
         peer.graceful_restart = neighbor
@@ -1457,6 +1469,12 @@ impl Config {
             .or_else(|| group.and_then(|g| g.link_local_next_hop))
             .unwrap_or(false);
 
+        let session_options = Self::resolved_session_options(neighbor, group);
+        peer.passive = session_options.passive == Some(true);
+        peer.connect_retry_secs = (session_options.connect_retry_time)
+            .unwrap_or(DEFAULT_CONNECT_RETRY_TIME)
+            .into();
+        let port = session_options.remote_port.unwrap_or(DIAL_PORT);
         let (remote_addr, peer_interface, peer_scope_id) = if let (
             IpAddr::V6(v6),
             Some(interface),
@@ -1498,12 +1516,12 @@ impl Config {
                 })?)
             };
             (
-                SocketAddr::V6(SocketAddrV6::new(v6, DIAL_PORT, 0, scope_id.unwrap_or(0))),
+                SocketAddr::V6(SocketAddrV6::new(v6, port, 0, scope_id.unwrap_or(0))),
                 Some(interface.clone()),
                 scope_id,
             )
         } else {
-            (SocketAddr::new(peer_addr, DIAL_PORT), None, None)
+            (SocketAddr::new(peer_addr, port), None, None)
         };
         let mut transport = TransportConfig::new(peer, remote_addr);
         let bmp_monitor = |view: BmpMonitorView| {
@@ -1527,7 +1545,7 @@ impl Config {
             .map(|s| s.parse::<IpAddr>().expect("validated in Config::load"));
         transport.local_address =
             configured_local_address.or_else(|| self.active_source_for(peer_addr));
-        transport.session_options = Self::resolved_session_options(neighbor, group);
+        transport.session_options = session_options;
         transport.peer_interface = peer_interface;
         transport.vrf = neighbor.vrf();
         transport.peer_scope_id = peer_scope_id;
@@ -1846,6 +1864,9 @@ impl Config {
             local_asn_mode: None,
             allow_own_as: None,
             as_override: None,
+            remote_port: None,
+            passive: None,
+            connect_retry_time: None,
             local_ipv6_nexthop: None,
             route_reflector_client: None,
             orr_vantage: None,
@@ -1937,6 +1958,15 @@ impl Config {
             as_override: (neighbor.as_override)
                 .or_else(|| group.and_then(|g| g.as_override))
                 .filter(|&on| on),
+            remote_port: (neighbor.remote_port)
+                .or_else(|| group.and_then(|g| g.remote_port))
+                .filter(|&port| port != BGP_PORT),
+            passive: (neighbor.passive)
+                .or_else(|| group.and_then(|g| g.passive))
+                .filter(|&on| on),
+            connect_retry_time: (neighbor.connect_retry_time)
+                .or_else(|| group.and_then(|g| g.connect_retry_time))
+                .filter(|&secs| secs != DEFAULT_CONNECT_RETRY_TIME),
         }
     }
 
@@ -1950,6 +1980,11 @@ impl Config {
         let mut neighbor =
             Self::synthetic_dynamic_neighbor(addr, remote_asn, description, peer_group_name);
         neighbor.remote_asn = Self::dynamic_remote_asn(remote_asn, group);
+        // A member is never dialed. Leave out what the group says about
+        // dialing, so that changing it is no change to the member's session.
+        neighbor.remote_port = Some(BGP_PORT);
+        neighbor.passive = Some(false);
+        neighbor.connect_retry_time = Some(DEFAULT_CONNECT_RETRY_TIME);
         neighbor
     }
 

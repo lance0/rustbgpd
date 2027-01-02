@@ -243,12 +243,18 @@ impl LocalAddress {
 pub struct Options {
     pub allow_own_as: Option<u8>,
     pub as_override: Option<bool>,
+    pub remote_port: Option<u16>,
+    pub passive: Option<bool>,
+    pub connect_retry_time: Option<u16>,
 }
 
 impl Options {
     fn inherit(&mut self, parent: Self) {
         self.allow_own_as = self.allow_own_as.or(parent.allow_own_as);
         self.as_override = self.as_override.or(parent.as_override);
+        self.remote_port = self.remote_port.or(parent.remote_port);
+        self.passive = self.passive.or(parent.passive);
+        self.connect_retry_time = self.connect_retry_time.or(parent.connect_retry_time);
     }
 
     fn write(self, out: &mut String) {
@@ -258,6 +264,30 @@ impl Options {
         if let Some(on) = self.as_override {
             let _ = writeln!(out, "as_override = {on}");
         }
+        if let Some(port) = self.remote_port {
+            let _ = writeln!(out, "remote_port = {port}");
+        }
+        if let Some(on) = self.passive {
+            let _ = writeln!(out, "passive = {on}");
+        }
+        if let Some(secs) = self.connect_retry_time {
+            let _ = writeln!(out, "connect_retry_time = {secs}");
+        }
+    }
+
+    /// Takes over a fixed retry interval, which rustbgpd uses as the first
+    /// wait. False if the value is not a number of seconds.
+    fn set_connect_retry_time(&mut self, secs: Option<u32>, warnings: &mut Vec<String>) -> bool {
+        let Some(secs) = secs.filter(|&secs| secs != 0) else {
+            return false;
+        };
+        self.connect_retry_time = Some(u16::try_from(secs).unwrap_or(300).min(300));
+        let warning = "connect_retry_time: rustbgpd doubles this wait after repeated failures, \
+                       up to 300 seconds; the source retries at a fixed interval";
+        if !warnings.iter().any(|w| w == warning) {
+            warnings.push(warning.to_string());
+        }
+        true
     }
 }
 

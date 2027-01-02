@@ -3,7 +3,13 @@
 use super::*;
 use rustbgpd_transport::SessionOptions;
 
-const KEYS: &[&str] = &["allow_own_as", "as_override"];
+const KEYS: &[&str] = &[
+    "allow_own_as",
+    "as_override",
+    "remote_port",
+    "passive",
+    "connect_retry_time",
+];
 
 fn with_options(group: &str, members: &[&str]) -> Result<Config, ConfigError> {
     let mut toml = format!("{}\n[peer_groups.edge]\n{group}\n", valid_toml());
@@ -74,7 +80,13 @@ fn as_override_is_inherited_and_a_written_false_is_no_option() {
 #[test]
 fn an_edited_option_is_a_changed_neighbor() {
     let prior = with_options("", &[""]).unwrap();
-    for option in ["allow_own_as = 1", "as_override = true"] {
+    for option in [
+        "allow_own_as = 1",
+        "as_override = true",
+        "remote_port = 1179",
+        "passive = true",
+        "connect_retry_time = 20",
+    ] {
         let next = with_options("", &[option]).unwrap();
         let diff = diff_neighbors(&prior.neighbors, &next.neighbors);
         assert_eq!(diff.changed.len(), 1, "{option}");
@@ -82,8 +94,8 @@ fn an_edited_option_is_a_changed_neighbor() {
 }
 
 #[test]
-fn a_dynamic_member_takes_the_options_of_its_group() {
-    let config = with_options("allow_own_as = 3\nas_override = true", &[]).unwrap();
+fn a_dynamic_member_takes_the_path_options_of_its_group_but_none_for_dialing() {
+    let config = with_options("allow_own_as = 3\nas_override = true\nremote_port = 1179\npassive = true\nconnect_retry_time = 20", &[]).unwrap();
     let member = config
         .resolve_dynamic_neighbor(
             "10.9.0.1".parse().unwrap(),
@@ -99,6 +111,7 @@ fn a_dynamic_member_takes_the_options_of_its_group() {
         SessionOptions {
             allow_own_as: Some(3),
             as_override: Some(true),
+            ..SessionOptions::default()
         }
     );
 }
@@ -180,6 +193,77 @@ fn as_override_makes_a_wildcard_range_external() {
 }
 
 #[test]
+fn remote_port_goes_into_the_dialed_address() {
+    let config = with_options(
+        "remote_port = 1179",
+        &["", "remote_port = 2179", "remote_port = 179"],
+    );
+    let config = config.unwrap();
+    let options: Vec<_> = resolved(&config).iter().map(|o| o.remote_port).collect();
+    assert_eq!(options, [Some(1179), Some(2179), None]);
+    let dialed: Vec<_> = (config.neighbors.iter().skip(1))
+        .map(|n| {
+            config
+                .resolve_neighbor(n)
+                .unwrap()
+                .transport_config
+                .remote_addr
+        })
+        .map(|addr| addr.port())
+        .collect();
+    // Unit tests never dial the real default port.
+    assert_eq!(dialed, [1179, 2179, super::super::schema::DIAL_PORT]);
+}
+
+#[test]
+fn connect_retry_time_is_the_base_of_the_session_timer() {
+    let own = ["", "connect_retry_time = 300", "connect_retry_time = 5"];
+    let config = with_options("connect_retry_time = 20", &own).unwrap();
+    let secs: Vec<_> = (config.neighbors.iter().skip(1))
+        .map(|n| config.resolve_neighbor(n).unwrap().transport_config)
+        .map(|t| t.peer.connect_retry_secs)
+        .collect();
+    assert_eq!(secs, [20, 300, 5]);
+}
+
+/// A passive neighbor whose connection cannot arrive would stay down for
+/// good. Each refusal names the address to listen on, and that is enough.
+#[test]
+fn passive_needs_a_listener_for_the_neighbor() {
+    let toml = |listen: &str, group: &str, neighbor: &str| {
+        valid_toml().replace(
+            "listen_port = 179\n",
+            &format!("listen_port = 179\nlisten_addresses = [{listen}]\n"),
+        ) + &format!(
+            "\n[peer_groups.edge]\n{group}\n[[neighbors]]\npeer_group = \"edge\"\n\
+             remote_asn = 65010\n{neighbor}\n"
+        )
+    };
+    let address = "address = \"10.0.1.1\"";
+    let (local, on) = ("local_address = \"10.0.1.9\"", "passive = true");
+    let (other, its) = ("\"10.0.0.1\"", "\"10.0.1.9\"");
+    let refused = Some("list 10.0.1.9 as its address");
+    for (listen, group, neighbor, expected) in [
+        (other, "", format!("{address}\n{on}\n{local}"), refused),
+        (other, local, format!("{address}\n{on}"), refused),
+        (its, local, format!("{address}\n{on}"), None),
+        (other, on, address.to_string(), None),
+        (
+            other,
+            on,
+            format!("{address}\n{local}\npassive = false"),
+            None,
+        ),
+    ] {
+        match (parse(&toml(listen, group, &neighbor)), expected) {
+            (Ok(_), None) => {}
+            (Err(error), Some(text)) => assert!(error.to_string().contains(text), "{error}"),
+            (result, _) => panic!("{neighbor} {group}: {:?}", result.map(|_| ())),
+        }
+    }
+}
+
+#[test]
 fn bad_values_are_refused_on_neighbors_and_groups() {
     for (line, expected) in [
         ("allow_own_as = 11", "use 1 to 10, or 0"),
@@ -188,6 +272,12 @@ fn bad_values_are_refused_on_neighbors_and_groups() {
         ("allow_own_as = true", "invalid type"),
         ("allow_own_as = \"3\"", "invalid type"),
         ("as_override = 1", "invalid type"),
+        ("passive = 1", "invalid type"),
+        ("remote_port = 0", "use 1 to 65535"),
+        ("connect_retry_time = 0", "use 1 to 300 seconds"),
+        ("connect_retry_time = 301", "use 1 to 300 seconds"),
+        ("remote_port = 65536", "invalid value"),
+        ("remote_port = \"bgp\"", "invalid type"),
         ("as_override = \"yes\"", "invalid type"),
     ] {
         for (group, member) in [(line, ""), ("", line)] {

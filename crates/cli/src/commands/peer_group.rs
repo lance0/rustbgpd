@@ -69,6 +69,12 @@ struct JsonPeerGroupDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     as_override: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    remote_port: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connect_retry_time: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     local_ipv6_nexthop: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     route_reflector_client: Option<bool>,
@@ -120,6 +126,9 @@ fn json_peer_group_detail(
         local_asn_mode: def.local_asn_mode.clone(),
         allow_own_as: def.allow_own_as,
         as_override: def.as_override,
+        remote_port: def.remote_port,
+        passive: def.passive,
+        connect_retry_time: def.connect_retry_time,
         local_ipv6_nexthop: def.local_ipv6_nexthop.clone(),
         route_reflector_client: def.route_reflector_client,
         orr_vantage: def.orr_vantage.clone(),
@@ -277,6 +286,15 @@ pub async fn get(connection: Connection, name: &str, json: bool) -> Result<(), C
         }
         if let Some(on) = def.as_override {
             outln!("AS Override:           {on}")?;
+        }
+        if let Some(value) = def.remote_port {
+            outln!("Remote Port:           {value}")?;
+        }
+        if let Some(value) = def.passive {
+            outln!("Passive:               {value}")?;
+        }
+        if let Some(value) = def.connect_retry_time {
+            outln!("Connect Retry Time:    {value}")?;
         }
         if let Some(n) = &def.local_ipv6_nexthop {
             outln!("Local IPv6 Nexthop:    {n}")?;
@@ -468,6 +486,9 @@ mod tests {
             local_asn_mode: Some("keep-global".to_string()),
             allow_own_as: Some(3),
             as_override: Some(true),
+            remote_port: Some(1179),
+            passive: Some(true),
+            connect_retry_time: Some(20),
             local_ipv6_nexthop: Some("local_ipv6_nexthop-value".to_string()),
             route_reflector_client: Some(false),
             route_server_client: Some(true),

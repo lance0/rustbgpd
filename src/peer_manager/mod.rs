@@ -86,7 +86,7 @@ pub(super) fn boxed<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>
 }
 
 const DEFAULT_HOLD_TIME: u16 = rustbgpd_fsm::DEFAULT_HOLD_TIME;
-const DEFAULT_CONNECT_RETRY_SECS: u32 = crate::config::DEFAULT_CONNECT_RETRY_SECS;
+const DEFAULT_CONNECT_RETRY_TIME: u16 = crate::config::DEFAULT_CONNECT_RETRY_TIME;
 const BMP_STATS_INTERVAL_SECS: u64 = 60;
 
 /// The current policy-transaction phase used to label operator-read waits.
@@ -2705,7 +2705,9 @@ impl PeerManager {
         peer.send_hold_time = config
             .send_hold_time
             .unwrap_or_else(|| rustbgpd_fsm::default_send_hold_time(peer.hold_time));
-        peer.connect_retry_secs = DEFAULT_CONNECT_RETRY_SECS;
+        peer.connect_retry_secs = (config.session_options.connect_retry_time)
+            .unwrap_or(DEFAULT_CONNECT_RETRY_TIME)
+            .into();
         peer.families = families;
         peer.required_families.clone_from(&config.required_families);
         peer.graceful_restart = config.graceful_restart;
@@ -2726,11 +2728,13 @@ impl PeerManager {
                 .as_ref()
                 .and_then(|interface| nix::net::if_::if_nametoindex(interface.as_str()).ok())
         });
+        peer.passive = config.session_options.passive == Some(true);
+        let port = config.session_options.remote_port.unwrap_or(DIAL_PORT);
         let remote_addr = match (config.address, scope_id) {
             (IpAddr::V6(v6), Some(scope_id)) => {
-                SocketAddr::V6(std::net::SocketAddrV6::new(v6, DIAL_PORT, 0, scope_id))
+                SocketAddr::V6(std::net::SocketAddrV6::new(v6, port, 0, scope_id))
             }
-            _ => SocketAddr::new(config.address, DIAL_PORT),
+            _ => SocketAddr::new(config.address, port),
         };
         let mut transport = TransportConfig::new(peer, remote_addr);
         transport.local_forwarding_state =

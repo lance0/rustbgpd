@@ -180,6 +180,8 @@ fn config_for(definition: &str, field: &str, value: i64) -> Option<String> {
             | "llgr_stale_time"
             | "local_asn"
             | "allow_own_as"
+            | "remote_port"
+            | "connect_retry_time"
             | "max_prefixes_out_ipv4_unicast"
             | "max_prefixes_out_ipv6_unicast"
             | "slow_peer_threshold_pct"

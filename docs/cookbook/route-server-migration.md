@@ -105,12 +105,14 @@ does not set the BFD source. Use wildcard listeners or include that address
 in `[global].listen_addresses`. Explicit listeners need their addresses at
 startup.
 
-Static rustbgpd peers also dial out, so put the other end in passive
-mode if you need just one side to initiate the connection.
+Static rustbgpd peers also dial out. Set
+[`passive = true`](../reference/configuration.md#connecting-to-the-neighbor)
+if only the neighbor should open the connection; the importer carries it over.
 rustbgpd does not enforce BIRD `direct` or copy a `multihop` TTL to an
 inbound GTSM check.
 FRR `timers connect` and BIRD `connect retry time` do not set the hold
-timer. rustbgpd uses its own retry backoff.
+timer. The importer carries them over as `connect_retry_time`, which rustbgpd
+doubles after repeated failures.
 
 Check prefix limits before enabling an imported peer:
 

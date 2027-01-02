@@ -172,6 +172,9 @@ def cases():
              default="replace", hup="reset", tx="reset")
     yield _n("allow_own_as", 1, default=0, hup="reset", tx="reset")
     yield _n("as_override", True, default=False, hup="reset", tx="reset")
+    yield _n("remote_port", 1179, default=179, hup="reset", tx="reset")
+    yield _n("passive", True, default=False, hup="reset", tx="reset")
+    yield _n("connect_retry_time", 20, default=5, hup="reset", tx="reset")
     yield _n("description", "matrix description", default="",
              probe=_probe("description", "127.0.0.2"))
     yield Case(
@@ -220,6 +223,9 @@ def cases():
              default="replace", hup="reset", tx="reset")
     yield _g("allow_own_as", 1, default=0, hup="reset", tx="reset")
     yield _g("as_override", True, default=False, hup="reset", tx="reset")
+    yield _g("remote_port", 1179, default=179, hup="reset", tx="reset")
+    yield _g("passive", True, default=False, hup="reset", tx="reset")
+    yield _g("connect_retry_time", 20, default=5, hup="reset", tx="reset")
     # Linux resolves both scope names to loopback. No link-local address or
     # NET_ADMIN needed: check replacement of the connecting task, not an OPEN.
     link = dict(address="fe80::1", interface="lo", remote_asn=65003, peer_group="link")

@@ -33,6 +33,9 @@ remote_asn = 65004
 const OPTIONS: &[(&str, &str)] = &[
     ("allow_own_as = 2", "allow_own_as = 0"),
     ("as_override = true", "as_override = false"),
+    ("remote_port = 1179", "remote_port = 179"),
+    ("passive = true", "passive = false"),
+    ("connect_retry_time = 20", "connect_retry_time = 5"),
 ];
 
 /// Reload from one text to the other; which of the three sessions are new?
@@ -105,6 +108,33 @@ async fn a_reload_rebuilds_only_the_sessions_whose_option_changed() {
             let (mgr, changed) = Box::pin(reload(before, after)).await;
             assert_eq!(changed, expected, "{option}");
             drop(mgr);
+        }
+    }
+}
+
+/// A neighbor that leaves its group's value shows that it does. Without it a
+/// client that reads, deletes and adds the neighbor gives it that value.
+#[tokio::test]
+async fn a_read_shows_the_default_that_a_neighbor_writes() {
+    for (option, default) in OPTIONS {
+        let group = BASE.replace("#group", option);
+        let own = group.replace("#own", &format!("peer_group = \"edge\"\n{default}"));
+        for (toml, expected) in [(BASE, false), (&group, false), (&own, true)] {
+            let (mgr, _) = Box::pin(reload(toml, toml)).await;
+            let rows = mgr.list_peers().await;
+            let row = (rows.into_iter())
+                .find(|row| row.address == IpAddr::from([127, 0, 0, 10]))
+                .unwrap();
+            let one = mgr.get_peer_info(&key(row.address)).await.unwrap();
+            let written = mgr.current_config.neighbors[0].written_session_defaults();
+            assert_eq!(
+                written != rustbgpd_transport::SessionOptions::default(),
+                expected,
+                "{toml}"
+            );
+            // Also the value in effect: none of the three uses the option.
+            assert_eq!(row.session_options, written, "{toml}");
+            assert_eq!(one.session_options, written, "{toml}");
         }
     }
 }

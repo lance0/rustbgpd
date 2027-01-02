@@ -599,7 +599,7 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   [RFC 4271 §6.8](https://www.rfc-editor.org/rfc/rfc4271.html#section-6.8)
   and the OPEN/KEEPALIVE transitions in
   [§8.2.2](https://www.rfc-editor.org/rfc/rfc4271.html#section-8.2.2).
-  Configuring the other speaker as passive, where supported, avoids
+  Setting `passive = true` here or on the other speaker avoids
   simultaneous active opens; FRR provides
   [`neighbor PEER passive`](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_vty.c#L6285-L6295).
 - A configured session in Idle, Connect or Active has no connection to
@@ -685,7 +685,7 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   optional attribute with its IdleHoldTimer. The transport layer applies a
   fixed policy instead. NOTIFICATION errors count even during the OPEN
   exchange. Peer TCP losses count only in OpenConfirm or Established.
-  Both double the Idle reconnect wait from `connect_retry_secs` up to
+  Both double the Idle reconnect wait from `connect_retry_time` up to
   300 s. The cap never shortens the configured base interval before jitter.
   Only errors count toward holding inbound connections, starting with the
   second error. The streak clears after five minutes Established, an
@@ -709,6 +709,10 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   Connect, Active, OpenSent, OpenConfirm and Established it is ignored, so
   enabling an enabled peer sends no NOTIFICATION and leaves the session and
   its backoff streak unchanged.
+- Passive sessions (RFC 4271 §8.1.1 `PassiveTcpEstablishment`): with
+  `passive = true`, `ManualStart` goes from Idle to Active without a dial and
+  without a ConnectRetryTimer, also when a connection is lost before Established.
+  After a session error the Idle wait applies first, as on any other session.
 - Initial hold timer before OPEN negotiation: 240s (RFC 4271 "large
   value"), replaced by negotiated value once OPEN exchange completes.
 - `handle_event` never returns `Result` — every (State, Event) pair

@@ -2241,6 +2241,16 @@
             "type": "string"
           }
         },
+        "connect_retry_time": {
+          "description": "Seconds to wait before another attempt to connect.\nRepeated failures double the wait up to 300 seconds.\nOverrides any value inherited from `peer_group`. Default 5.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 300,
+          "minimum": 1
+        },
         "description": {
           "description": "Free-form operator description.",
           "type": [
@@ -2697,6 +2707,13 @@
             "null"
           ]
         },
+        "passive": {
+          "description": "Never dial the neighbor and only accept the connection that\nit opens. Overrides any value inherited from `peer_group`.\nDefault false: dial, and accept as well.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "peer_group": {
           "description": "Optional peer-group reference for inherited transport/policy defaults.",
           "type": [
@@ -2734,6 +2751,16 @@
               ]
             }
           ]
+        },
+        "remote_port": {
+          "description": "TCP port to dial the neighbor on. It does not limit\nconnections that the neighbor opens, and our own port is\n`[global].listen_port`. Overrides any value inherited from\n`peer_group`. Default 179.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1
         },
         "remove_private_as": {
           "description": "Remove private ASNs from `AS_PATH` before eBGP advertisement.\n\n- `\"remove\"` — only if the entire path consists of private ASNs\n- `\"all\"` — unconditionally remove all private ASNs\n- `\"replace\"` — replace each private ASN with the local ASN\n\nOnly valid for eBGP neighbors.",
@@ -3066,6 +3093,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "connect_retry_time": {
+          "description": "Seconds to wait before another attempt to connect to\nneighbors in this group. See neighbor `connect_retry_time`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 300,
+          "minimum": 1
         },
         "disable_ipv4_unicast": {
           "description": "Never treat IPv4 unicast as available for peers in this group\n(true IPv6-only peering). See the neighbor-level\n`disable_ipv4_unicast` for semantics.",
@@ -3509,6 +3546,13 @@
             "null"
           ]
         },
+        "passive": {
+          "description": "Never dial neighbors in this group and only accept the\nconnections that they open. See neighbor `passive`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "per_client_best": {
           "description": "RFC 7947 §2.3.2 per-client best-path inherited by neighbors in\nthis group. See the neighbor-level `per_client_best`.",
           "type": [
@@ -3522,6 +3566,16 @@
             "boolean",
             "null"
           ]
+        },
+        "remote_port": {
+          "description": "TCP port to dial neighbors in this group on. See neighbor\n`remote_port`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1
         },
         "remove_private_as": {
           "description": "Remove private ASNs before eBGP advertisement (`\"remove\"`,\n`\"all\"`, or `\"replace\"`). See the neighbor-level `remove_private_as`.",

@@ -691,9 +691,9 @@ pub fn session_notification_channel(
     // which counts any crossings made while it waits
     // (`send_max_prefix_warning`), are bounded by state. The OpenConfirm and
     // BackToIdle notifications are bounded by rate instead: one pair per
-    // FSM cycle, and a session waits at least the 5 s connect-retry before
-    // its next cycle, so they accumulate only while the peer manager is
-    // stalled. The reservation accounting exports the queued depth's
+    // FSM cycle, and a session waits for its connect-retry time (5 s unless
+    // configured, at least 1 s) before its next cycle, so they accumulate
+    // only while the peer manager is stalled. The reservation accounting exports the queued depth's
     // high-water mark.
     let (sender, receiver) = mpsc::unbounded_channel();
     (

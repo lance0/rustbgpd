@@ -663,7 +663,7 @@ fn insert_dialing_source(
     mgr: &mut PeerManager,
     listener: &TcpListener,
 ) -> (mpsc::Sender<PeerCommand>, PeerId) {
-    insert_dialing_source_with_retry(mgr, listener, DEFAULT_CONNECT_RETRY_SECS)
+    insert_dialing_source_with_retry(mgr, listener, DEFAULT_CONNECT_RETRY_TIME.into())
 }
 
 fn insert_dialing_source_with_retry(

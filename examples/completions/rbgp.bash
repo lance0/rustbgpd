@@ -10061,7 +10061,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor__subcmd__add)
-            opts="-s -j -h --remote-asn --description --hold-time --min-hold-time --send-hold-time --max-prefixes --peer-group --local-address --local-asn --local-asn-mode --allow-own-as --as-override --no-as-override --max-prefix-restart-seconds --families --required-families --route-server-client --no-route-server-client --per-client-best --no-per-client-best --role --strict-role --no-strict-role --add-path-receive --add-path-send --add-path-send-max --paths-limit-receive-max --no-add-path --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --remote-asn --description --hold-time --min-hold-time --send-hold-time --max-prefixes --peer-group --local-address --local-asn --local-asn-mode --allow-own-as --as-override --no-as-override --remote-port --passive --no-passive --connect-retry-time --max-prefix-restart-seconds --families --required-families --route-server-client --no-route-server-client --per-client-best --no-per-client-best --role --strict-role --no-strict-role --add-path-receive --add-path-send --add-path-send-max --paths-limit-receive-max --no-add-path --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10108,6 +10108,14 @@ _rbgp() {
                     return 0
                     ;;
                 --allow-own-as)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --remote-port)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --connect-retry-time)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

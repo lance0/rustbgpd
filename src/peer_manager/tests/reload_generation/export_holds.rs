@@ -386,6 +386,13 @@ async fn settings_outside_the_group_do_not_defer_dynamic_policy() {
         assert!(!managed.dynamic_policy_deferred(&config, false), "{name}");
     }
     managed.transport_config = base;
+    // A member is never dialed, so its session has nothing to take from these.
+    let mut dialing = config.clone();
+    let group = dialing.peer_groups.get_mut("members").unwrap();
+    group.remote_port = Some(1179);
+    group.passive = Some(true);
+    group.connect_retry_time = Some(20);
+    assert!(!managed.dynamic_policy_deferred(&dialing, false));
     let mut without_group = config;
     without_group.peer_groups.clear();
     assert!(managed.dynamic_policy_deferred(&without_group, false));

@@ -1505,7 +1505,7 @@ class PreFreezeNamingTests(unittest.TestCase):
 
         inventory = copy.deepcopy(self.inventory)
         roots = inventory["config"]["explicitly_unstable_roots"]
-        roots[-1]["path"] = "PeerGroupConfig.nonexistent_path"
+        roots[-1]["path"] += "_nonexistent"
         rejected(inventory, "does not exist")
 
         inventory = copy.deepcopy(self.inventory)

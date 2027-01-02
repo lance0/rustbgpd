@@ -198,6 +198,12 @@ pub struct JsonPeerGroupDefinition {
     #[serde(default)]
     pub as_override: Option<bool>,
     #[serde(default)]
+    pub remote_port: Option<u32>,
+    #[serde(default)]
+    pub passive: Option<bool>,
+    #[serde(default)]
+    pub connect_retry_time: Option<u32>,
+    #[serde(default)]
     pub local_ipv6_nexthop: Option<String>,
     #[serde(default)]
     pub route_reflector_client: Option<bool>,
@@ -255,6 +261,9 @@ impl From<JsonPeerGroupDefinition> for proto::PeerGroupDefinition {
             local_asn_mode: j.local_asn_mode,
             allow_own_as: j.allow_own_as,
             as_override: j.as_override,
+            remote_port: j.remote_port,
+            passive: j.passive,
+            connect_retry_time: j.connect_retry_time,
             local_ipv6_nexthop: j.local_ipv6_nexthop,
             route_reflector_client: j.route_reflector_client,
             orr_vantage: j.orr_vantage,

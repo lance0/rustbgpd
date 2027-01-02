@@ -21,6 +21,9 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   `PeerConfig::with_local_asn_mode`. With `remote_asn_external`,
   `validate_open` then refuses a peer that uses either ASN. The defaults keep
   the previous behavior.
+- Added `PeerConfig::passive`. A passive session goes from Idle to Active on
+  `ManualStart`, asks for no connection and starts no connect-retry timer. The
+  default `false` keeps the previous behavior.
 
 ## 0.17.0 - 2026-12-20
 

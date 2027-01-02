@@ -223,12 +223,31 @@ pub(super) fn build_peer_info(
 
 /// The manager half of one neighbor row: every field the manager owns, with
 /// the stale placeholders a missing session observation reports.
-/// Non-numeric `remote_asn` modes by (address, interface); see
-/// [`PeerManager::non_numeric_remote_asn_modes`].
-pub(super) type RemoteAsnModes = std::collections::HashMap<
+/// What only the neighbor's own record says; see
+/// [`PeerManager::written_settings`].
+pub(super) type WrittenSettings = std::collections::HashMap<
     crate::config::StaticNeighborKey,
-    rustbgpd_api::peer_types::RemoteAsnMode,
+    (
+        rustbgpd_api::peer_types::RemoteAsnMode,
+        rustbgpd_transport::SessionOptions,
+    ),
 >;
+
+/// Show the defaults that the neighbor writes. It may leave a value of its
+/// group that way, so a client that adds it again needs them.
+pub(super) fn show_written_defaults(
+    info: &mut PeerInfo,
+    written: rustbgpd_transport::SessionOptions,
+) {
+    let shown = &mut info.session_options;
+    *shown = rustbgpd_transport::SessionOptions {
+        allow_own_as: shown.allow_own_as.or(written.allow_own_as),
+        as_override: shown.as_override.or(written.as_override),
+        remote_port: shown.remote_port.or(written.remote_port),
+        passive: shown.passive.or(written.passive),
+        connect_retry_time: shown.connect_retry_time.or(written.connect_retry_time),
+    };
+}
 
 /// The owner holding a disabled peer down. The latches, which the manager
 /// keeps outside this state, override it: a max-prefix latch in
@@ -931,12 +950,7 @@ impl PeerManager {
             apply_max_prefix_latch(&mut info, &latch.error, latch.deadline);
         }
         apply_session_crash(&mut info, self.session_crash_error(peer));
-        self.complete_manager_snapshot(
-            &mut info,
-            peer,
-            managed,
-            &self.non_numeric_remote_asn_modes(),
-        );
+        self.complete_manager_snapshot(&mut info, peer, managed, &self.written_settings());
         Some(info)
     }
 
@@ -950,7 +964,7 @@ impl PeerManager {
         // sender (the sender is `Clone`; the handle proper is not).
         let states = collect_session_states(&self.peers).await;
 
-        let modes = self.non_numeric_remote_asn_modes();
+        let written = self.written_settings();
         let mut infos = Vec::with_capacity(self.peers.len());
         for (peer, managed) in &self.peers {
             let session_state = states.get(peer).and_then(|outcome| match outcome {
@@ -968,7 +982,7 @@ impl PeerManager {
                 apply_max_prefix_latch(&mut info, &latch.error, latch.deadline);
             }
             apply_session_crash(&mut info, self.session_crash_error(peer));
-            self.complete_manager_snapshot(&mut info, peer, managed, &modes);
+            self.complete_manager_snapshot(&mut info, peer, managed, &written);
             infos.push(info);
         }
         infos.extend(self.unbound_interface_only_infos());
@@ -988,10 +1002,11 @@ impl PeerManager {
     }
 
     /// The configured neighbors whose `remote_asn` is `external` or
-    /// `internal`, keyed by address (empty for an interface-only neighbor)
-    /// and interface: one pass over the configuration per snapshot, and
-    /// empty for an all-numeric route-server inventory.
-    pub(super) fn non_numeric_remote_asn_modes(&self) -> RemoteAsnModes {
+    /// `internal`, or that write a session option's default, keyed by address
+    /// (empty for an interface-only neighbor) and interface: one pass over the
+    /// configuration per snapshot, and empty for an all-numeric route-server
+    /// inventory.
+    pub(super) fn written_settings(&self) -> WrittenSettings {
         use rustbgpd_api::peer_types::RemoteAsnMode;
         self.current_config
             .neighbors
@@ -1000,9 +1015,12 @@ impl PeerManager {
                 let mode = match neighbor.remote_asn {
                     crate::config::RemoteAsn::External => RemoteAsnMode::External,
                     crate::config::RemoteAsn::Internal => RemoteAsnMode::Internal,
-                    crate::config::RemoteAsn::Asn(_) => return None,
+                    crate::config::RemoteAsn::Asn(_) => RemoteAsnMode::Numeric,
                 };
-                Some((neighbor.identity(), mode))
+                let defaults = neighbor.written_session_defaults();
+                (mode != RemoteAsnMode::Numeric
+                    || defaults != rustbgpd_transport::SessionOptions::default())
+                .then(|| (neighbor.identity(), (mode, defaults)))
             })
             .collect()
     }
@@ -1015,7 +1033,7 @@ impl PeerManager {
         info: &mut PeerInfo,
         peer: &PeerKey,
         managed: &ManagedPeerState,
-        modes: &RemoteAsnModes,
+        written: &WrittenSettings,
     ) {
         use rustbgpd_api::peer_types::{InterfaceOnlyState, NeighborDiscoveryState, RemoteAsnMode};
         if info.stale {
@@ -1025,10 +1043,10 @@ impl PeerManager {
         }
         // A bound interface-only peer's stanza has no address; no static
         // neighbor may share its interface.
-        info.remote_asn_mode = if modes.is_empty() {
-            RemoteAsnMode::Numeric
+        let settings = if written.is_empty() {
+            None
         } else {
-            modes
+            written
                 .get(&(
                     peer.address.to_string(),
                     peer.interface.clone(),
@@ -1036,12 +1054,14 @@ impl PeerManager {
                 ))
                 .or_else(|| {
                     peer.interface.as_ref().and_then(|interface| {
-                        modes.get(&(String::new(), Some(interface.clone()), None))
+                        written.get(&(String::new(), Some(interface.clone()), None))
                     })
                 })
-                .copied()
-                .unwrap_or(RemoteAsnMode::Numeric)
         };
+        if let Some((_, defaults)) = settings {
+            show_written_defaults(info, *defaults);
+        }
+        info.remote_asn_mode = settings.map_or(RemoteAsnMode::Numeric, |(mode, _)| *mode);
         if self.unnumbered_owner_of(peer).is_some() {
             info.interface_only = Some(InterfaceOnlyState {
                 discovery: NeighborDiscoveryState::Bound,
@@ -1097,14 +1117,14 @@ impl PeerManager {
             reserved.push((peer, managed, permit));
         }
         let ebgp_requires_policy = self.current_config.rfc8212_posture().policy_effective;
-        let modes = self.non_numeric_remote_asn_modes();
+        let written = self.written_settings();
         let rows =
             reserved
                 .into_iter()
                 .map(|(peer, managed, permit)| DetachedPeerRow {
                     info: {
                         let mut info = manager_peer_info(peer, managed, ebgp_requires_policy);
-                        self.complete_manager_snapshot(&mut info, peer, managed, &modes);
+                        self.complete_manager_snapshot(&mut info, peer, managed, &written);
                         info.bmp_identity_excluded = self.bmp_excluded.contains(peer);
                         info
                     },

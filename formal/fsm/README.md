@@ -31,7 +31,7 @@ The recipe mutates temporary model copies to reproduce [the pre-0.15.0 retry tim
 | A primary in OpenSent takes part in a collision | RFC 4271 §6.8 allows it if the BGP Identifier is known by other means. Taking it from the OPEN of the other connection, as FRR 10.7.1 does, is our own reading: [RFC notes](../../docs/reference/rfc-notes.md#68--bgp-identifier-collision) |
 | The candidate holds back its KEEPALIVE (`CandidateHeld`) | Our own documentation only: the same RFC notes |
 
-The model follows the crate on TCP failure (Event 18). In Connect and Active, Rust restarts ConnectRetry and enters or stays in Active. RFC 4271 §8.2.2 specifies Idle in both cases when DelayOpen is inactive. It stops ConnectRetry in Connect but restarts it in Active. The model omits DelayOpen and passive-start events. It covers accepting TCP connections after a normal start.
+The model follows the crate on TCP failure (Event 18). In Connect and Active, Rust restarts ConnectRetry and enters or stays in Active. RFC 4271 §8.2.2 specifies Idle in both cases when DelayOpen is inactive. It stops ConnectRetry in Connect but restarts it in Active. The model omits DelayOpen and passive sessions (`PeerConfig::passive`). It covers accepting TCP connections after a normal start.
 
 ## Action map
 

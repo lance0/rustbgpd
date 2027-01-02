@@ -151,6 +151,10 @@ pub struct PeerConfig {
     /// connection failures still wait one second, and later retries produce
     /// zero-second timer actions. The FSM does not validate this field.
     pub connect_retry_secs: u32,
+    /// Never open a connection. A start event leads to Active, where the
+    /// session waits for the peer to connect, and no connect-retry timer runs
+    /// (`PassiveTcpEstablishment` in RFC 4271 §8.1.1).
+    pub passive: bool,
     /// Address families to advertise in OPEN capabilities. IPv4 unicast is
     /// suppressed when [`Self::disable_ipv4_unicast`] is set.
     pub families: Vec<(Afi, Safi)>,
@@ -217,6 +221,7 @@ impl Default for PeerConfig {
             min_hold_time: None,
             send_hold_time: default_send_hold_time(DEFAULT_HOLD_TIME),
             connect_retry_secs: 120,
+            passive: false,
             families: Vec::new(),
             required_families: Vec::new(),
             graceful_restart: false,
@@ -508,6 +513,7 @@ pub(crate) mod test_support {
             min_hold_time: None,
             send_hold_time: default_send_hold_time(90),
             connect_retry_secs: 30,
+            passive: false,
             families: vec![(Afi::Ipv4, Safi::Unicast)],
             required_families: Vec::new(),
             graceful_restart: false,

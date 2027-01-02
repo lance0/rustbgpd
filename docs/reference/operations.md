@@ -5493,7 +5493,8 @@ records for a later outage.
    rbgp neighbor
    ```
    Look at the FSM state. `Active` means we're trying to connect but TCP
-   isn't establishing. `OpenSent`/`OpenConfirm` means OPEN exchange is
+   isn't establishing, or, with `passive = true`, that the neighbor has not
+   connected yet. `OpenSent`/`OpenConfirm` means OPEN exchange is
    failing.
 
    `Idle` with a `Reconnect In` row in `rbgp neighbor <addr>` means the
@@ -5502,7 +5503,7 @@ records for a later outage.
    in `NeighborState`. The API field is absent on older daemons, while JSON
    omits it when absent or zero.
 
-   The first retry starts at `connect_retry_secs` (default 5 s). Repeated
+   The first retry starts at `connect_retry_time` (default 5 s). Repeated
    NOTIFICATION errors double the wait up to 300 s. Examples include an ASN
    mismatch during OPEN, hold-timer expiry and automated EVPN recovery resets
    on provenance exhaustion. A peer dropping TCP without a NOTIFICATION in
@@ -5532,14 +5533,15 @@ records for a later outage.
    `rbgp neighbor <addr> enable` while the session is in Idle, or on an
    operator administrative reset (`rbgp neighbor <addr> reset`). In `Connect` or `Active`, a refused dial gets two
    1 s retries and then the same doubling curve; a dial that gets no answer
-   doubles the interval from `connect_retry_secs` on each miss, up to 300 s.
+   doubles the interval from `connect_retry_time` on each miss, up to 300 s.
    A dial that times out first (the 30 s connect timeout or the kernel's SYN
    retries) waits for the rest of that interval, so the curve is not cut
    short.
    These dial misses do not advance the reconnect streak. Every retry wait is
    jittered down by up to 25% (RFC 4271 §10), so the reported wait can be
    shorter than the doubled value.
-   These retry curves and the jitter are not configurable. After a max-prefix
+   [`connect_retry_time`](configuration.md#connecting-to-the-neighbor) sets the
+   base interval. The doubling, the cap and the jitter are fixed. After a max-prefix
    shutdown, the peer stays down until explicit enable, a configured restart
    attempt or a daemon restart.
 
@@ -6687,7 +6689,7 @@ router down.
 
 On an idle peer, `enable` also clears the NOTIFICATION reconnect backoff,
 so the next attempt starts immediately and any later failure streak
-restarts from `connect_retry_secs`. On a peer whose session is already
+restarts from `connect_retry_time`. On a peer whose session is already
 connecting or up, `enable` changes nothing. It sends no NOTIFICATION and
 keeps the backoff streak, because RFC 4271 §8.2.2 ignores a start event
 outside Idle. To restart a peer that is retrying in `Connect` or `Active`

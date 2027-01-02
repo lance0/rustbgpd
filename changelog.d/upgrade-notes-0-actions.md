@@ -72,8 +72,9 @@
   `--addr unix:///var/lib/rustbgpd/<handle>/grpc.sock`.
 - **Going back to 0.90.4?** Run `rbgp --json config status` and finish
   any transaction. Reconcile the saved config with later edits:
-  - Remove `local_address`, `local_asn`, `local_asn_mode`, `allow_own_as`
-    and `as_override` from neighbors and peer groups.
+  - Remove `local_address`, `local_asn`, `local_asn_mode`, `allow_own_as`,
+    `as_override`, `remote_port`, `passive` and `connect_retry_time` from
+    neighbors and peer groups.
   - Omit `[global.next_hop_tracking]` from the rollback file. Reload
     alone does not stop tracking. Remove `rank_by_validation` from `[rpki]`
     (even `false`). Replace cache host names with `IPv4:port` or `[IPv6]:port`.
@@ -820,7 +821,8 @@
   Restart on `WALK_INVALIDATED`. Before the first snapshot, expect
   `UNAVAILABLE` for a configured source and `FAILED_PRECONDITION` without one.
 - Preserve `local_address`, `local_asn`, `local_asn_mode`,
-  `allow_own_as` and `as_override` in `NeighborConfig` and `PeerGroupDefinition` when editing existing peers.
+  `allow_own_as`, `as_override`, `remote_port`, `passive` and
+  `connect_retry_time` in `NeighborConfig` and `PeerGroupDefinition` when editing existing peers.
 - Regenerate `SighupReloadRecord` clients. Replace `applied_count` and
   `unapplied_count` with `applied_total` and `unapplied_total` (JSON:
   `appliedCount` and `unappliedCount` become `appliedTotal` and `unappliedTotal`).

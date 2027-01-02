@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::num::NonZeroU16;
 
 use super::{
     FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model,
@@ -560,12 +561,11 @@ fn bgp_guidance(words: &[&str]) -> &'static str {
         ["neighbor", "as", _] | ["neighbor", _] => {
             "combine the address and AS in each protocol: `neighbor <ip> as <asn>`"
         }
-        ["passive", ..] => "rustbgpd attempts outbound connections as well as accepting them",
         ["direct", ..] => "rustbgpd does not require a directly connected peer",
         ["multihop", ..] => {
             "rustbgpd permits multihop; the outbound hop limit is not translated to GTSM"
         }
-        ["connect", "retry" | "delay", ..] | ["error", "wait" | "forget", ..] => {
+        ["connect", "delay", ..] | ["error", "wait" | "forget", ..] => {
             "rustbgpd uses its own connection retry backoff"
         }
         ["startup", "hold", "time", ..] => "rustbgpd waits a fixed 240 s for the peer's OPEN",
@@ -624,6 +624,7 @@ fn bgp_guidance(words: &[&str]) -> &'static str {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per BIRD statement")]
 fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: usize, text: &str) {
     let words: Vec<&str> = text.split_whitespace().collect();
     match words.as_slice() {
@@ -667,7 +668,13 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: us
         ),
         ["neighbor", rest @ ..] if rest.len() >= 3 && rest[rest.len() - 2] == "as" => {
             if let Ok(asn) = constants.resolve(rest[rest.len() - 1]).parse::<u32>() {
-                let opts = &rest[1..rest.len() - 2];
+                let mut opts = &rest[1..rest.len() - 2];
+                if let ["port", port] = opts
+                    && let Ok(port) = constants.resolve(port).parse::<NonZeroU16>()
+                {
+                    acc.options.remote_port = Some(port.get());
+                    opts = &[];
+                }
                 warn_untranslated_port_opts(model, &scope(acc), line, "neighbor", opts);
                 acc.address = Some(constants.resolve(rest[0]).to_owned());
                 acc.remote_asn = Some(asn);
@@ -695,6 +702,13 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: us
             acc.graceful_restart = Some(true);
         }
         ["graceful", "restart", "off" | "no" | "false"] => acc.graceful_restart = Some(false),
+        ["connect", "retry", "time", secs]
+            if (acc.options).set_connect_retry_time(
+                constants.resolve(secs).parse().ok(),
+                &mut model.warnings,
+            ) => {}
+        ["passive"] | ["passive", "yes" | "on" | "true"] => acc.options.passive = Some(true),
+        ["passive", "no" | "off" | "false"] => acc.options.passive = Some(false),
         // BIRD switch syntax: a bare `disabled` means yes.
         ["disabled"] | ["disabled", "yes" | "on" | "true"] => acc.admin_down = Some(true),
         ["disabled", "no" | "off" | "false"] => acc.admin_down = Some(false),

@@ -7,6 +7,7 @@ use super::{
     FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, ImportError, MaxPrefixAction, Model,
     Neighbor, RPOL_GUIDANCE, Skip,
 };
+use std::num::NonZeroU16;
 
 const ADD_PATHS_GUIDANCE: &str = "set send, send_max and receive in [neighbors.add_path] by hand. \
     GoBGP takes the best send-max paths, then drops the ones export policy denies; send_max counts \
@@ -448,29 +449,56 @@ fn transport(
     s: &mut Session,
 ) {
     let config = val.get("config").and_then(toml::Value::as_table);
-    if let Some(local) = config.and_then(|c| c.get("local-address")) {
-        if !s.local_address.set(local.as_str()) {
-            skip_key(
-                model,
-                source,
-                "local-address",
-                &format!("{label}: transport.config.local-address"),
-                super::SOURCE_GUIDANCE,
-            );
-        }
-        if val.as_table().is_some_and(|t| t.len() == 1) && config.is_some_and(|c| c.len() == 1) {
-            return;
+    let mut others = config.is_none() || val.as_table().is_some_and(|table| table.len() != 1);
+    for (key, value) in config.into_iter().flatten() {
+        let field = format!("{label}: transport.config.{key}");
+        match key.as_str() {
+            "local-address" => {
+                if !s.local_address.set(value.as_str()) {
+                    skip_key(model, source, key, &field, super::SOURCE_GUIDANCE);
+                }
+            }
+            "remote-port" => {
+                match as_u32(value)
+                    .and_then(|port| NonZeroU16::try_from(u16::try_from(port).ok()?).ok())
+                {
+                    Some(port) => s.options.remote_port = Some(port.get()),
+                    None => warn_wrong_type(
+                        model,
+                        &field,
+                        value,
+                        "a port from 1 to 65535",
+                        "dropped — set remote_port by hand",
+                    ),
+                }
+            }
+            "passive-mode" => match value.as_bool() {
+                Some(on) => s.options.passive = Some(on),
+                None => warn_wrong_type(
+                    model,
+                    &field,
+                    value,
+                    "true or false",
+                    "dropped — set passive by hand",
+                ),
+            },
+            _ => others = true,
         }
     }
-    skip_key(
-        model,
-        source,
-        &format!("[{header}.transport"),
-        &format!("{label}: transport"),
-        "only transport.config.local-address maps to local_address; review other \
-         transport settings by hand",
-    );
+    if others {
+        skip_key(
+            model,
+            source,
+            &format!("[{header}.transport"),
+            &format!("{label}: transport"),
+            TRANSPORT_GUIDANCE,
+        );
+    }
 }
+
+/// The keys `transport` translates.
+const TRANSPORT_GUIDANCE: &str = "only transport.config.local-address, remote-port and passive-mode \
+     are translated; review other transport settings by hand";
 
 fn session_config(
     model: &mut Model,
@@ -702,6 +730,17 @@ fn timers(model: &mut Model, source: &str, label: &str, value: &toml::Value, s: 
                              4.12.0; emitted hold_time = 90. Verify the source OPEN before \
                              cutover: hold_time = 0 disables BGP timers in rustbgpd"
                         ));
+                    }
+                }
+                "connect-retry" => {
+                    if !(s.options).set_connect_retry_time(as_u32(tval), &mut model.warnings) {
+                        warn_wrong_type(
+                            model,
+                            &format!("{label}: timers.config.connect-retry"),
+                            tval,
+                            "a number of seconds",
+                            "dropped — set connect_retry_time by hand",
+                        );
                     }
                 }
                 // GoBGP 4.12.0 reads the advertisement interval but never applies it.

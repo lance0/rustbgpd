@@ -1419,9 +1419,9 @@ gobmp/pmacct already terminate it into Kafka), and BGPsec.
     EAD mass-withdraw, aliasing, quarantine, and IP-VRF config are non-local.
   - Add-Path export: avoid sorting all candidate paths when `send_max` is small
     if deterministic ordering and export-policy filtering can be preserved.
-  - Session establishment tuning: expose connect-retry timing as per-neighbor /
-    peer-group config if operators need it, and only then consider widening FSM
-    timer actions from whole seconds to `Duration` for sub-second retry floors.
+  - Session establishment tuning: `connect_retry_time` sets the base interval
+    per neighbor or peer group. Widen FSM timer actions from whole seconds to
+    `Duration` only if operators need sub-second retry floors.
     The current fixed fast path covers refused TCP dials during boot ordering;
     timeout-bound unreachable peers and protocol/config failures deliberately
     stay on slower guards.
