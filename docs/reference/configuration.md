@@ -826,16 +826,31 @@ as in forwarding. A qualifying static route can mask an IGP failure. The
 reader ignores policy routing and VRF tables and does not check neighbors,
 labels or SIDs.
 
-The reader lists the whole main table, then rests for three times as long as
-that took, at least 500 ms and at most four seconds. A complete read may take
-five seconds. It suits a host whose main table holds the IGP, not a full
-Internet table, where the times below grow by several seconds. A lost next hop
-must stay lost for about one second, so clients hear of it about 1 to 2
-seconds after Linux drops the route, plus the time the IGP needs and the time
-to send the changed routes. A next hop that returns must stay up for about
-five seconds before its routes move back, and another loss starts that wait
-over; a failed read does not. An exit that keeps flapping therefore moves its
-routes away once. Neither time can be set. Right after a daemon start, or when
+Linux route, link and nexthop object notifications wake the reader. It groups
+changes for 25 ms, then reads the local and main tables. A notification alone
+never changes a path. The reader checks again 200 ms after it first sees a
+loss. If the route is back by then, clients see no switch. Losses first seen
+within 200 ms of each other count together, so one that others follow can
+take about 400 ms. A next hop that returns after a confirmed loss must stay up for about five seconds before its
+routes move back. Another observed loss starts that wait over; a failed read
+does not. Neither hold is configurable.
+
+The loss hold covers a route that is replaced in two steps, not an IGP that
+has to find another path. When the reflector itself loses an uplink, Linux
+drops the routes over it at once, until the IGP adds them over another one.
+With OSPF in a small lab this usually took FRR 10.7.1 10 to 40 ms, and BIRD
+2.19.3 between 50 ms and one second. If it takes longer than the hold, routes
+move from those exits to reachable ones and return after about five seconds,
+although the exits never failed. Equal-cost uplinks avoid the gap: a route
+with one live leg stays reachable.
+
+The reader rests at least 100 ms between reads and normally polls after
+500 ms without an event. Polling still works if a notification is lost or
+the subscription fails. A slow read extends the rest to three times the read
+time, up to four seconds, even for a confirmation. A complete read may take
+five seconds. Use an IGP-sized main table: a full Internet table can add
+seconds to detection. Allow time for IGP convergence, selection, transmission
+and installation on the client too. Right after a daemon start, or when
 reads work again after an expired answer, the first complete read applies at
 once. The RIB coalesces changes during a walk and waits at least one second
 after it ends before starting another.

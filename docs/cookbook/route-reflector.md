@@ -381,9 +381,9 @@ update-group gauges):
 
 ## Prepare for the failure of an exit
 
-Two reflectors can both send only the preferred exit, even after its
-loopback leaves the IGP. Change one reflector at a time. Test with traffic
-from a client: `rbgp health` and `/readyz` can stay green throughout.
+By default, both reflectors can keep sending only the preferred exit
+after its next hop leaves the IGP. Test with traffic from a client:
+`rbgp health` and `/readyz` can stay green throughout.
 
 **Give clients the alternate first.** On both reflectors, add this to the
 client group above. Reloading this change resets the affected sessions.
@@ -415,7 +415,7 @@ add paths rx;
 Check one shared prefix with `show bgp ipv4 unicast 100.64.0.1/32` on FRR
 or `show route table igp4 for 100.64.0.1 all` on BIRD (use your table).
 For **each** reflector, look for two different, resolvable next hops
-(`10.239.0.11` and `10.239.0.12` here). Two path IDs can still point to
+(`10.239.0.111` and `10.239.0.112` here). Two path IDs can still point to
 one exit. If the backup exit runs a lower `LOCAL_PREF` and learns the
 primary exit's route from the reflector, the backup exit suppresses its
 own route unless you enable best-external or Add-Path transmit on the
@@ -425,6 +425,40 @@ failed primary and it re-advertises; Add-Path on the reflector still
 forwards that route at once rather than waiting for the primary's hold
 and GR timers. The client can switch locally once its IGP loses the
 preferred next hop. Add-Path itself does not detect failure.
+
+**For single-path clients, consider next-hop tracking.** If both Linux
+reflectors see the same exits as their clients, configure the range of
+**next hops**, not the prefixes they advertise. For the two next hops
+above, add this on both reflectors and restart one at a time:
+
+```toml
+[global.next_hop_tracking]
+ipv4 = ["10.239.0.0/24"]
+```
+
+Check `ip -4 route show table main` on each reflector. A default route
+alone marks both exits unreachable. If all paths are down, the reflector
+still chooses a winner by ordinary preference. An always-present route
+for the whole `/24` can hide the loss of either `/32`. See
+[next-hop tracking](../reference/configuration.md#next-hop-tracking)
+for the Linux route requirements and limits of this alpha feature.
+
+Withdraw just `10.239.0.111/32` from the IGP, leaving both BGP sessions
+up. For a shared prefix, check `rbgp rib --prefix 100.64.0.1/32 --explain`
+on each reflector. For an ORR client, add `--explain-peer 10.0.0.13`
+with the client's address. Expect `next_hop_unreachable` and the reachable
+exit even if it has lower `LOCAL_PREF` or a higher cost from the client's
+vantage. Check the client's active route too. With Add-Path, both paths
+can still arrive, including the unreachable one.
+
+Time the gap from the Linux route deletion to installation on the client.
+This is not a zero-loss switch: the client uses the failed exit until then.
+The reflector groups kernel events for 25 ms and checks a loss again after
+200 ms. A brief loss can end before it switches. Missed events leave the
+500 ms poll to find the change; large tables and a recent switch can add
+more delay. Once it switches, the preferred next hop must stay up for
+about five seconds before the reflector favors it again. Measure the gap
+against your traffic loss budget before replacing the second reflector.
 
 **Detect a silent exit faster.** [BFD is alpha](../reference/stability.md#narrow-stable-daemon-surface).
 Define this profile once on each reflector. SIGHUP adds a profile and attaches
@@ -453,9 +487,11 @@ A timeout after BFD reaches Up ends BGP without graceful restart (GR)
 retention. BFD misses failures that leave its own path working.
 
 **Choose the fallback timers.** If an exit goes silent without resetting
-TCP, single-path clients without BFD wait for the reflector's hold timer.
+TCP and the IGP route stays up, single-path clients without BFD wait
+for the reflector's hold timer.
 A shorter `hold_time` helps only if BGP stops hearing from the exit. If
-keepalives continue, the wait can be indefinite. Set
+keepalives continue and nothing tracks the failed path, the wait can
+be indefinite. Set
 `graceful_restart = false` toward exits that cannot keep forwarding, or
 [cap the extra wait](../reference/configuration.md#graceful-restart-rfc-4724)
 with `gr_peer_restart_time_max` if you need GR.
@@ -521,9 +557,11 @@ checks its own cluster ID in CLUSTER_LIST on import. For a suspected
 loop, check `bgp_rr_loop_detected_total` on the receiving router.
 
 **The preferred next hop disappears from the IGP but BGP stays up.**
-Standard best-path selection does not check the host's routing table for
-next-hop reachability. With `LOCAL_PREF` 200 and 150, both reflectors can
-keep advertising only the unreachable 200 path. See
+Without next-hop tracking, both reflectors can keep advertising only
+the unreachable `LOCAL_PREF` 200 path instead of the reachable 150 path.
+With tracking enabled, check `bgp_next_hop_tracking_watched`,
+`bgp_next_hop_tracking_unreachable` and `bgp_next_hop_tracking_degraded`
+on each reflector. See
 [Prepare for the failure of an exit](#prepare-for-the-failure-of-an-exit).
 
 Before replacing the second RR, withdraw just the preferred next hop in

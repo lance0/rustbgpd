@@ -11077,8 +11077,8 @@ impl RibManager {
                 && !self.accepted_reload_build()
                 && self.release_general_reads.len() < self.query_rx.max_capacity()
                 && self.can_receive_first_group_general();
-            let tracking_at = self.next_hop_tracking.as_ref().map(|t| t.poll_at);
-            let needs_timers = tracking_at.is_some()
+            let tracking = self.next_hop_tracking.is_some();
+            let needs_timers = tracking
                 || has_attr_gc_timer
                 || has_registration_wait_timer
                 || resync_armed
@@ -11728,7 +11728,7 @@ impl RibManager {
                         served_attr_gc = true;
                         tokio::task::yield_now().await;
                     }
-                    () = async { tokio::time::sleep_until(tracking_at.expect("guarded")).await }, if tracking_at.is_some() => {}
+                    () = async { self.next_hop_tracking.as_mut().expect("guarded").wake().await }, if tracking => {}
                     () = resync_sleep.as_mut(), if resync_armed => {}
                     // Each timer only wakes the loop: expiry is applied by
                     // the due checks above, under its admission cutoff.

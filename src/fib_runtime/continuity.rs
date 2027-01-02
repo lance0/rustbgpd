@@ -14,7 +14,7 @@ use rtnetlink::sys::{Socket, protocols::NETLINK_ROUTE};
 use super::{
     FibOp, extract_gateway_and_order, extract_metric, extract_prefix, extract_table_id, op_route,
 };
-use crate::kernel_route_notify::{RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV6_ROUTE, RTNLGRP_LINK};
+use crate::kernel_route_notify::subscribe_routes_and_links;
 
 pub(super) struct Continuity {
     socket: Socket,
@@ -26,11 +26,7 @@ pub(super) struct Continuity {
 impl Continuity {
     pub(super) fn subscribe(tables: &[super::FibTableConfig]) -> std::io::Result<Self> {
         let mut socket = Socket::new(NETLINK_ROUTE)?;
-        socket.bind_auto()?;
-        socket.add_membership(RTNLGRP_IPV4_ROUTE)?;
-        socket.add_membership(RTNLGRP_IPV6_ROUTE)?;
-        // IPv4 routes that leave with their interface send no RTM_DELROUTE.
-        socket.add_membership(RTNLGRP_LINK)?;
+        subscribe_routes_and_links(&mut socket)?;
         Ok(Self {
             socket,
             buffer: vec![0; 16 * 1024],

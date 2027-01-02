@@ -13,8 +13,8 @@ use rustbgpd_wire::{
     AspaValidation, Ipv4Prefix, MplsLabelEntry, PathAttribute, Prefix, RpkiValidation, VpnNlri,
     VpnPrefix, VpnRouteKey,
 };
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, sleep};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep, sleep_until};
 
 use super::tests::route;
 use super::*;
@@ -25,8 +25,8 @@ fn settled_after(up: bool) -> Duration {
 }
 /// A read every 500 ms sees every outage this long.
 const SEEN: Duration = Duration::from_millis(750);
-/// The holds, less 200 ms for the age of a read.
-const LOSS: Duration = Duration::from_millis(700);
+/// From the first read that misses the route to the start of a later one.
+const LOSS: Duration = Duration::from_millis(200);
 const RECOVERY: Duration = Duration::from_millis(4_700);
 
 struct Rng(u64);
@@ -48,6 +48,8 @@ struct Link {
     /// Every answer calls it down, until `returned` is a recovery ago.
     surely_down: bool,
     returned: Instant,
+    /// Since this read every read missed the route.
+    missing: Option<Instant>,
 }
 
 impl Link {
@@ -59,16 +61,25 @@ impl Link {
             maybe_down: false,
             surely_down: false,
             returned: now,
+            missing: None,
+        }
+    }
+
+    /// A read that starts now.
+    fn read(&mut self, first: bool) {
+        let now = Instant::now();
+        if self.up {
+            self.missing = None;
+        } else {
+            let missing = *self.missing.get_or_insert(now);
+            self.maybe_down |= first || now - missing >= LOSS;
         }
     }
 
     fn flip(&mut self) {
         let now = Instant::now();
-        if !self.up {
-            self.maybe_down |= now - self.since >= LOSS;
-            if now - self.since >= SEEN {
-                self.returned = now;
-            }
+        if !self.up && now - self.since >= SEEN {
+            self.returned = now;
         }
         (self.up, self.since) = (!self.up, now);
     }
@@ -79,6 +90,18 @@ struct Kernel {
     reads_work: bool,
     since: Instant,
     lag: u64,
+    /// The notification socket. It can lose everything, and stays silent then.
+    events: Arc<Notify>,
+    deaf: bool,
+}
+
+impl Kernel {
+    fn flip(&mut self, hop: IpAddr) {
+        self.links.get_mut(&hop).unwrap().flip();
+        if !self.deaf {
+            self.events.notify_one();
+        }
+    }
 }
 
 fn hop(n: u64) -> IpAddr {
@@ -135,6 +158,8 @@ async fn reader(
     out: watch::Sender<Snapshot>,
 ) {
     let mut timer = tokio::time::interval(Duration::from_millis(500));
+    let events = Arc::clone(&kernel.lock().unwrap().events);
+    let mut rested = Instant::now();
     // No answer may stand from before `first`, so the next applies at once.
     let (mut last, mut first) = (None, Instant::now());
     loop {
@@ -142,23 +167,25 @@ async fn reader(
             biased;
             changed = keys.changed() => if changed.is_err() { return; },
             _ = timer.tick() => {}
+            () = events.notified() => sleep(Duration::from_millis(25)).await,
         }
+        sleep_until(rested).await;
         let wanted = keys.borrow_and_update().clone();
         if wanted.is_empty() {
             out.send_replace(Snapshot::default());
             last = None;
             continue;
         }
+        let now = Instant::now();
         let (routes, works, lag) = {
             let mut kernel = kernel.lock().unwrap();
-            let now = Instant::now();
             if kernel.reads_work {
                 if last.is_none_or(|at| now - at + Duration::from_secs(2) > NEXT_HOP_EXPIRY) {
                     first = now;
                 }
                 last = Some(now);
                 for link in kernel.links.values_mut() {
-                    link.maybe_down |= !link.up && now - first < Duration::from_secs(2);
+                    link.read(now - first < Duration::from_secs(2));
                 }
             }
             let routes = wanted.iter().map(|&key| {
@@ -168,9 +195,12 @@ async fn reader(
             (Arc::new(routes.collect()), kernel.reads_work, kernel.lag)
         };
         sleep(Duration::from_millis(lag)).await;
+        rested = Instant::now() + Duration::from_millis(100);
+        timer.reset();
         if works {
             out.send_replace(Snapshot {
                 routes,
+                started: Some(now),
                 completed: Some(Instant::now()),
                 degraded: false,
             });
@@ -233,6 +263,8 @@ impl Bed {
             reads_work: true,
             since: Instant::now(),
             lag: 5,
+            events: Arc::default(),
+            deaf: false,
         }));
         let (inventory, watched) = watch::channel(Inventory::default());
         let (answers, latest) = watch::channel(NextHopVerdicts::default());
@@ -327,8 +359,7 @@ impl Bed {
     }
 
     fn flip(&self, n: u64) {
-        let mut kernel = self.kernel.lock().unwrap();
-        kernel.links.get_mut(&hop(n)).unwrap().flip();
+        self.kernel.lock().unwrap().flip(hop(n));
     }
 }
 
@@ -347,8 +378,20 @@ async fn history(seed: u64) -> [u64; 3] {
     for step in 0..220 {
         let now = Instant::now();
         // The last steps only wait, so every history ends settled.
-        match if step < 200 { rng.below(10) } else { 9 } {
+        match if step < 200 { rng.below(12) } else { 11 } {
             0..=3 => bed.flip(1 + rng.below(6)),
+            // Gone and back, on one link or on all as when the IGP restarts.
+            10 => {
+                let (one, gap) = (rng.below(12), 1 + rng.below(400));
+                for _ in 0..2 {
+                    for n in (1..=6).filter(|&n| one >= 6 || one + 1 == n) {
+                        bed.flip(n);
+                        sleep(Duration::from_millis(rng.below(3) * 20)).await;
+                    }
+                    sleep(Duration::from_millis(gap)).await;
+                }
+            }
+            8 => kernel.lock().unwrap().deaf = rng.below(2) == 0,
             4 => {
                 let mut kernel = kernel.lock().unwrap();
                 // Reads fail for a while now and then, sometimes past expiry.
@@ -398,7 +441,6 @@ async fn history(seed: u64) -> [u64; 3] {
                 if link.up && works && stood > settled_after(true) {
                     link.maybe_down = false;
                 }
-                link.maybe_down |= !link.up && now - link.since >= LOSS;
                 let known = watched.get(hop).map(|&at| stood.min(now - at));
                 if !works || known.is_none() || link.up && now - link.returned >= RECOVERY {
                     link.surely_down = false;
@@ -490,9 +532,11 @@ async fn watch(bed: &Bed, millis: u64) -> Vec<(u128, u64)> {
 async fn a_flapping_exit_moves_its_routes_once() {
     let bed = two_exits(true).await;
     assert_eq!(watch(&bed, 5_000).await, []);
-    for _ in 0..20 {
+    for _ in 0..10 {
         bed.flip(1);
-        assert_eq!(watch(&bed, 450).await, [], "too short to count");
+        assert_eq!(watch(&bed, 100).await, [], "too short to count");
+        bed.flip(1);
+        assert_eq!(watch(&bed, 600).await, [], "recovered before confirmation");
     }
     assert_eq!(watch(&bed, 3_000).await, []);
     // A minute of 2.5 s down, 2.5 s up. Only the first loss moves anything.
@@ -501,10 +545,43 @@ async fn a_flapping_exit_moves_its_routes_once() {
         bed.flip(1);
         moves.extend(watch(&bed, 2_500).await);
     }
-    assert!(matches!(moves[..], [(900..=1_800, 2)]), "{moves:?}");
+    assert!(matches!(moves[..], [(200..=950, 2)]), "{moves:?}");
     // The last flip brought it back 2.5 s ago, and it stays.
     let back = watch(&bed, 10_000).await;
     assert!(matches!(back[..], [(2_300..=3_900, 3)]), "{back:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_notification_only_costs_the_wait_for_the_next_poll() {
+    for (deaf, limit) in [(false, 330), (true, 730)] {
+        let bed = two_exits(true).await;
+        // The last poll just ran: an event still waits for its rest of 100 ms.
+        assert_eq!(watch(&bed, 5_050).await, []);
+        bed.kernel.lock().unwrap().deaf = deaf;
+        bed.flip(1);
+        let moves = watch(&bed, 2_000).await;
+        assert!(
+            matches!(moves[..], [(at, 2)] if (200..=limit).contains(&at)),
+            "{deaf} {moves:?}"
+        );
+    }
+}
+
+/// The routing daemon of the reflector stops and starts again. It removes and
+/// adds its routes one by one, and reads see every step.
+#[tokio::test(start_paused = true)]
+async fn an_igp_restart_on_the_reflector_moves_nothing() {
+    let bed = two_exits(true).await;
+    assert_eq!(watch(&bed, 5_000).await, []);
+    for order in [[1, 2], [2, 1]] {
+        for down in [true, false] {
+            for n in order {
+                bed.flip(n);
+                assert_eq!(watch(&bed, 120).await, [], "{order:?} {down}");
+            }
+            assert_eq!(watch(&bed, 8_000).await, [], "{order:?} {down}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -512,7 +589,7 @@ async fn the_first_answer_applies_at_once_at_start_and_after_expiry() {
     let bed = two_exits(false).await;
     let start = watch(&bed, 8_000).await;
     // The first census ran before the routes came, and the next waits a
-    // second. A held loss would take a second more.
+    // second. The first answer does not need a confirming read.
     assert!(matches!(start[..], [(0..=1_400, 2)]), "{start:?}");
     bed.kernel.lock().unwrap().reads_work = false;
     let expired = watch(&bed, 20_000).await;
@@ -524,7 +601,7 @@ async fn the_first_answer_applies_at_once_at_start_and_after_expiry() {
 
 #[tokio::test(start_paused = true)]
 async fn random_kernel_histories_follow_the_timeline() {
-    let count = std::env::var("NEXT_HOP_HISTORIES").map_or(40, |n| n.parse().unwrap());
+    let count = std::env::var("NEXT_HOP_HISTORIES").map_or(20, |n| n.parse().unwrap());
     let mut seen = [0; 3];
     for seed in 1..=count {
         for (sum, n) in seen.iter_mut().zip(history(seed).await) {

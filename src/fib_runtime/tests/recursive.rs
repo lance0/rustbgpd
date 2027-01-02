@@ -34,6 +34,7 @@ pub(super) fn round(
                 .map(|(addr, c)| (Key { table, addr }, c))
                 .collect(),
         ),
+        started: None,
         completed: Some(tokio::time::Instant::now()),
         degraded: false,
     }
@@ -1125,4 +1126,76 @@ async fn netns_recursive_main_table_gives_way_during_group_changes() {
     }
     assert!(gave_way > 0 && stayed > 0 && kept_old_gateway > 0);
     println!("gave way {gave_way}, stayed {stayed}, old gateway {kept_old_gateway}");
+}
+
+/// Run in the same isolated kernel fixture as the recursive reader, but
+/// subscribe as a reflector. Each edit alone must beat the periodic read.
+#[tokio::test]
+async fn netns_tracking_route_and_link_wakes() {
+    if !netns_gate() {
+        return;
+    }
+    if !is_inner_netns() {
+        let ns = NetnsFixture::create("tracking");
+        setup_ipv6_unicast_netns(&ns);
+        run_inner_netns(&ns, "recursive::netns_tracking_route_and_link_wakes");
+        return;
+    }
+    let (requests, mut snapshots) = crate::kernel_next_hop::spawn_tracking();
+    let keys = ["198.51.100.10", "2001:db8:2::1"].map(|addr| Key {
+        table: 254,
+        addr: ip(addr),
+    });
+    requests.send_replace(Arc::new(keys.into()));
+    tokio::time::timeout(Duration::from_secs(3), snapshots.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!snapshots.borrow().degraded);
+    for key in keys {
+        for action in ["add", "del"] {
+            run(
+                "ip",
+                &["route", action, &key.addr.to_string(), "dev", "fib0"],
+            );
+            tokio::time::timeout(
+                Duration::from_millis(400),
+                snapshots
+                    .wait_for(|s| !s.degraded && s.routes[&key].is_some() == (action == "add")),
+            )
+            .await
+            .expect("route event before the safety poll")
+            .unwrap();
+        }
+    }
+    // Linux drops the IPv4 routes of a deleted nexthop object silently.
+    let addr = keys[0].addr.to_string();
+    run("ip", &["nexthop", "add", "id", "9", "dev", "fib0"]);
+    run("ip", &["route", "add", &addr, "nhid", "9"]);
+    for (up, delete) in [(true, None), (false, Some(["nexthop", "del", "id", "9"]))] {
+        if let Some(args) = &delete {
+            run("ip", args);
+        }
+        tokio::time::timeout(
+            Duration::from_millis(400),
+            snapshots.wait_for(|s| !s.degraded && s.routes[&keys[0]].is_some() == up),
+        )
+        .await
+        .expect("nexthop event before the safety poll")
+        .unwrap();
+    }
+    // A pure link attribute change emits no route message.
+    run("ip", &["link", "set", "fib0", "alias", "rr-test"]);
+    tokio::time::timeout(Duration::from_millis(400), snapshots.changed())
+        .await
+        .expect("link event before the safety poll")
+        .unwrap();
+    assert!(!snapshots.borrow().degraded);
+    // Neither a request nor an event shortens the rest between two reads.
+    let begun = std::time::Instant::now();
+    for _ in 0..3 {
+        requests.send_modify(|_| {});
+        snapshots.changed().await.unwrap();
+    }
+    assert!(begun.elapsed() >= Duration::from_millis(200));
 }
