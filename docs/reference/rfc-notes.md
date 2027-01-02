@@ -1658,7 +1658,7 @@ restarting-speaker behavior is described in §4.1 and ADR-0040.
   finds SRv6 cleanup records. The loss survives another crash even after
   cleanup emptied the ownership file. It does not set Restart State.
   Removing the last FIB table of a family, EVPN instance or SRv6 VRF at run
-  time is such a loss too.
+  time is such a loss too, and lasts 10 minutes longer.
   On expiry, current roles and any unresolved effects decide the bits.
 - Committed role changes and rollback affect the next OPEN, including an
   already-running session's reconnect. Staged candidates do not change these

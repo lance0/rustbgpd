@@ -3713,9 +3713,6 @@ where
         )));
     }
 
-    if let Some(state) = forwarding_state {
-        state.record_removal([false, false, !installs, false]).await;
-    }
     let mut coordinator = coordinator.lock().map_err(|_| {
         GrpcEvpnRuntimeApplyError::Internal("EVPN runtime coordinator lock poisoned".to_string())
     })?;
@@ -3868,9 +3865,6 @@ async fn apply_decomposed_evpn_runtime_steps(
                 step.description,
                 error.message(),
             )));
-        }
-        if let Some(state) = forwarding_state {
-            state.record_removal([false, false, !installs, false]).await;
         }
         let report = {
             let mut coordinator = lock_coordinator()?;

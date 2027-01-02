@@ -38,6 +38,10 @@ pub(crate) fn configured_kernel_families(config: &Config) -> Vec<(Afi, Safi)> {
 
 const VPN_FAMILIES: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv6, Safi::MplsVpn)];
 
+/// Longer than a removal takes: the FIB actor has this long before the daemon
+/// fences it, and the EVPN originators withdraw their routes on their own.
+const REMOVAL_TIME: Duration = Duration::from_mins(10);
+
 /// One snapshot of committed responsibility and possible unconfirmed effects.
 #[derive(Debug)]
 struct Roles {
@@ -139,28 +143,34 @@ impl ForwardingState {
         self.record_loss(families, until);
     }
 
-    /// The last table, instance or VRF of these families was removed while the
-    /// daemon runs. A neighbor that is down missed the withdrawals. The owner of
-    /// the kernel routes waits for the disk, at most for its time limit, and the
-    /// role ends only after that. It records the loss before it removes anything,
-    /// so that a crash can't hide it, and again after that: a session can end in
-    /// between, and its time counts from there.
+    /// The last table, instance or VRF of these families goes while the daemon
+    /// runs. A neighbor that is down then misses the withdrawals. The owner of
+    /// the kernel routes calls this before it removes anything, so that a crash
+    /// can't hide the loss. It waits for the disk, at most for its time limit,
+    /// and the role ends only after that. A session can still end during the
+    /// removal, so the loss lasts longer by [`REMOVAL_TIME`].
     pub(crate) async fn record_removal(self: &Arc<Self>, gone: [bool; 4]) {
         let had = self.shutdown_families();
         let lost: [bool; 4] = std::array::from_fn(|i| gone[i] && had[i]);
         if !lost.contains(&true) {
             return;
         }
+        let mut until = Instant::now();
+        let retention = self.advertised_retention();
+        if !retention.is_zero() {
+            until += retention + REMOVAL_TIME;
+        }
         // A neighbor that is down since before this start counts from there.
-        let until = (Instant::now() + self.advertised_retention())
-            .max(self.restart.as_ref().map_or_else(Instant::now, |r| r.until));
+        if let Some(restart) = &self.restart {
+            until = until.max(restart.until);
+        }
         let state = Arc::clone(self);
         // Off this worker: it syncs files.
         let _ = tokio::task::spawn_blocking(move || state.record_loss(lost, until)).await;
     }
 
-    /// The FIB actor withdrew all routes outside `tables`. Discard routes need
-    /// no table and stay.
+    /// The FIB actor withdraws all routes outside `tables` next. Discard routes
+    /// need no table and stay.
     pub(crate) async fn record_fib_removal(self: &Arc<Self>, tables: &[FibTableConfig]) {
         let fib = fib_families(tables);
         let gone = |afi| !self.blackhole && !fib.contains(&(afi, Safi::Unicast));
@@ -476,6 +486,28 @@ mod tests {
             "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n{extra}\n[global.telemetry]\nlog_format = \"json\""
         ))
         .unwrap()
+    }
+
+    /// A session that ends late in the removal keeps the routes from then on.
+    #[tokio::test]
+    async fn a_loss_at_run_time_outlasts_the_removal() {
+        let evpn = [false, false, true, false];
+        for retention in [Duration::ZERO, Duration::from_mins(2)] {
+            let state = Arc::new(ForwardingState::new(&config("")));
+            state.publish_evpn(true);
+            state.advertise_retention(retention);
+            let start = Instant::now();
+            state.record_removal(evpn).await;
+            let end = Instant::now();
+            state.publish_evpn(false);
+            let lost = |at: Instant| state.snapshot(Some(at))[2];
+            if retention.is_zero() {
+                assert!(!lost(end), "no neighbor was told to keep a route");
+            } else {
+                assert!(lost(start + retention + Duration::from_mins(9)));
+                assert!(!lost(end + retention + REMOVAL_TIME));
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
