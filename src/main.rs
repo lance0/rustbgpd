@@ -599,8 +599,19 @@ impl GrRestartMarkerStore {
         .map_err(|error| error.to_string())
     }
 
+    #[cfg(test)]
     fn restart_loss(&self, until: StdInstant) -> forwarding_state::RestartLoss {
-        let inherited = LOSS_FILES.map(|name| {
+        forwarding_state::RestartLoss {
+            inherited: Arc::new(self.inherited_losses(until).into()),
+            until,
+            writer: Box::new(self.clone()),
+        }
+    }
+
+    /// Read and repair the losses of earlier runs. `until` is the end of one
+    /// that has no time of its own.
+    fn inherited_losses(&self, until: StdInstant) -> [Option<StdInstant>; 4] {
+        LOSS_FILES.map(|name| {
             let file = self.loss_file(name);
             // For the whole decision: a caller that gave up waiting for this
             // may record a longer loss next.
@@ -643,12 +654,7 @@ impl GrRestartMarkerStore {
                 warn!(name, %error, "could not rewrite forwarding loss after a clock change");
             }
             Some(now + remaining)
-        });
-        forwarding_state::RestartLoss {
-            inherited,
-            until,
-            writer: Box::new(self.clone()),
-        }
+        })
     }
 }
 
@@ -1041,26 +1047,30 @@ async fn renew_gr_restart_marker(
     })
 }
 
-/// Read and repair the forwarding losses of earlier runs. If the disk takes too
-/// long, every family counts as lost for this run; the files stay for the next.
+/// Load the forwarding losses of earlier runs. If the disk takes too long, the
+/// start goes on and every family counts as lost until the read ends.
 async fn load_forwarding_loss(
     store: &GrRestartMarkerStore,
     until: StdInstant,
 ) -> forwarding_state::RestartLoss {
-    let reader = store.clone();
-    bounded_gr_marker_io(GR_MARKER_IO_DEADLINE, move || reader.restart_loss(until))
-        .await
-        .unwrap_or_else(|| {
-            warn!(
-                deadline_secs = GR_MARKER_IO_DEADLINE.as_secs(),
-                "reading the forwarding losses took too long; keeping all forwarding bits clear while neighbors may hold routes"
-            );
-            forwarding_state::RestartLoss {
-                inherited: [Some(until); 4],
-                until,
-                writer: Box::new(store.clone()),
-            }
-        })
+    let loss = forwarding_state::RestartLoss {
+        inherited: Arc::default(),
+        until,
+        writer: Box::new(store.clone()),
+    };
+    let (reader, inherited) = (store.clone(), Arc::clone(&loss.inherited));
+    if bounded_gr_marker_io(GR_MARKER_IO_DEADLINE, move || {
+        let _ = inherited.set(reader.inherited_losses(until));
+    })
+    .await
+    .is_none()
+    {
+        warn!(
+            deadline_secs = GR_MARKER_IO_DEADLINE.as_secs(),
+            "reading the forwarding losses takes too long; keeping all forwarding bits clear until it ends"
+        );
+    }
+    loss
 }
 
 /// Write the forwarding losses of a stop. They come after the marker and have
@@ -13726,10 +13736,14 @@ mod tests {
     }
 
     /// A start that reads the losses from a disk that hangs: it goes on, and no
-    /// family is claimed as preserved.
+    /// family is claimed as preserved until the files are read. The timers of
+    /// this config say nothing about the time that is on the disk.
     #[tokio::test]
     async fn a_hanging_disk_at_the_start_counts_every_family_as_lost() {
+        use rustbgpd_transport::LocalForwardingState as _;
+        let config: Config = toml::from_str("[global]\nasn=65001\nrouter_id='10.0.0.1'\nlisten_port=179\n[global.telemetry]\nlog_format='json'").unwrap();
         let (_dir, store) = marker_store();
+        store.record_losses([false, true, false, false], Duration::from_mins(62));
         let hanging = store.loss_file(LOSS_FILES[1]);
         let (holds, held) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
@@ -13739,12 +13753,21 @@ mod tests {
             let _ = released.recv();
         });
         held.recv().unwrap();
-        let until = StdInstant::now() + Duration::from_mins(2);
         tokio::time::pause();
-        let losses = load_forwarding_loss(&store, until).await;
+        let losses = load_forwarding_loss(&store, StdInstant::now()).await;
+        tokio::time::resume();
+        let state = forwarding_state::ForwardingState::new(&config).with_restart_loss(losses);
+        assert_eq!(state.kernel_families().len(), 5);
+        assert_eq!(state.shutdown_families(), [false; 4]);
         drop(release);
         disk.join().unwrap();
-        assert_eq!(losses.inherited, [Some(until); 4]);
+        // The late answer ends the wait and keeps what is on the disk.
+        let deadline = StdInstant::now() + Duration::from_secs(30);
+        while state.kernel_families().len() == 5 {
+            assert!(StdInstant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(state.kernel_families(), [(Afi::Ipv6, Safi::Unicast)]);
     }
 
     #[test]
@@ -13793,11 +13816,11 @@ mod tests {
         store.record_losses([false, true, false, false], retention);
         for _ in 0..2 {
             let start = StdInstant::now();
-            let loss = store.restart_loss(start + Duration::from_mins(2));
-            let end = loss.inherited[1].unwrap();
+            let loss = store.inherited_losses(start + Duration::from_mins(2));
+            let end = loss[1].unwrap();
             assert!(end + Duration::from_secs(30) > start + retention);
             assert!(end <= StdInstant::now() + retention);
-            assert_eq!(loss.inherited[0], None);
+            assert_eq!(loss[0], None);
         }
     }
 
@@ -13809,22 +13832,21 @@ mod tests {
         let short = Duration::from_mins(2);
         // Not there at the start: the cleanup of this run records it, before a
         // reload takes LLGR away.
-        let start = store.restart_loss(StdInstant::now() + long);
-        assert_eq!(start.inherited, [None; 4]);
-        store.record([false, true, false, false], start.until);
+        assert_eq!(store.inherited_losses(StdInstant::now() + long), [None; 4]);
+        store.record([false, true, false, false], StdInstant::now() + long);
         let first = store.loss_file(LOSS_FILES[1]).read().unwrap().unwrap();
         // The old IPv6 neighbor is still down. The new session has no LLGR.
         let both = [true, true, false, false];
         persist_forwarding_loss(Some(&store), both, short).await;
         assert_eq!(store.loss_file(LOSS_FILES[1]).read().unwrap(), Some(first));
-        let next = store.restart_loss(StdInstant::now() + long);
-        assert!(next.inherited[0].unwrap() <= StdInstant::now() + short);
-        assert!(next.inherited[1].unwrap() > StdInstant::now() + short);
+        let next = store.inherited_losses(StdInstant::now() + long);
+        assert!(next[0].unwrap() <= StdInstant::now() + short);
+        assert!(next[1].unwrap() > StdInstant::now() + short);
 
         // A longer renewal must still extend the short IPv4 loss.
         persist_forwarding_loss(Some(&store), both, long).await;
-        let renewed = store.restart_loss(StdInstant::now() + long);
-        assert!(renewed.inherited[0].unwrap() > StdInstant::now() + short);
+        let renewed = store.inherited_losses(StdInstant::now() + long);
+        assert!(renewed[0].unwrap() > StdInstant::now() + short);
     }
 
     #[test]
@@ -13845,7 +13867,7 @@ mod tests {
         let written = file.read().unwrap();
         for _ in 0..2 {
             let now = StdInstant::now();
-            let end = store.restart_loss(now + Duration::from_mins(2)).inherited[1].unwrap();
+            let end = store.inherited_losses(now + Duration::from_mins(2))[1].unwrap();
             assert!(end > now + Duration::from_mins(61));
             assert!(end <= StdInstant::now() + long);
             assert_eq!(file.read().unwrap(), written);
@@ -13895,10 +13917,10 @@ mod tests {
             )
             .unwrap();
         // Its own recorded time is the limit, not the timers of this config.
-        let first = store.restart_loss(StdInstant::now() + day).inherited[1].unwrap();
+        let first = store.inherited_losses(StdInstant::now() + day)[1].unwrap();
         assert!(first <= StdInstant::now() + Duration::from_millis(1500));
         std::thread::sleep(Duration::from_millis(1600));
-        let second = store.restart_loss(StdInstant::now() + day).inherited[1];
+        let second = store.inherited_losses(StdInstant::now() + day)[1];
         assert_eq!(second, None);
     }
 
@@ -13909,12 +13931,12 @@ mod tests {
         std::fs::write(dir.path().join(LOSS_FILES[0]), "version = 4\n").unwrap();
         let until = StdInstant::now() + Duration::from_millis(50);
         assert_eq!(
-            store.restart_loss(until).inherited,
+            store.inherited_losses(until),
             [Some(until), None, None, None]
         );
         std::thread::sleep(Duration::from_millis(60));
         let later = StdInstant::now() + Duration::from_mins(2);
-        assert_eq!(store.restart_loss(later).inherited, [None; 4]);
+        assert_eq!(store.inherited_losses(later), [None; 4]);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -13931,9 +13953,9 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(store.read().unwrap().unwrap().version, GR_RESTART_MARKER_V3);
         let end = StdInstant::now() + Duration::from_mins(2);
-        assert_eq!(store.restart_loss(end).inherited, [None; 4]);
+        assert_eq!(store.inherited_losses(end), [None; 4]);
         store.write_selected(Duration::from_mins(2), None).unwrap();
-        assert_eq!(store.restart_loss(end).inherited, [None; 4]);
+        assert_eq!(store.inherited_losses(end), [None; 4]);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 

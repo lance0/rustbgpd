@@ -1,7 +1,7 @@
 //! Local dataplane responsibility and uncertain effects for outgoing GR/LLGR.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use rustbgpd_transport::LocalForwardingState;
@@ -58,7 +58,9 @@ pub(crate) trait RecoveryWriter: std::fmt::Debug + Send + Sync {
 
 #[derive(Debug)]
 pub(crate) struct RestartLoss {
-    pub(crate) inherited: [Option<Instant>; 4],
+    /// Empty until the files are read. Every family counts as lost until then:
+    /// only the files know how long a neighbor may hold the old routes.
+    pub(crate) inherited: Arc<OnceLock<[Option<Instant>; 4]>>,
     pub(crate) until: Instant,
     pub(crate) writer: Box<dyn RecoveryWriter>,
 }
@@ -140,7 +142,9 @@ impl ForwardingState {
     /// The last table, instance or VRF of these families was removed while the
     /// daemon runs. A neighbor that is down missed the withdrawals. The owner of
     /// the kernel routes waits for the disk, at most for its time limit, and the
-    /// role ends only after that.
+    /// role ends only after that. It records the loss before it removes anything,
+    /// so that a crash can't hide it, and again after that: a session can end in
+    /// between, and its time counts from there.
     pub(crate) async fn record_removal(self: &Arc<Self>, gone: [bool; 4]) {
         let had = self.shutdown_families();
         let lost: [bool; 4] = std::array::from_fn(|i| gone[i] && had[i]);
@@ -284,7 +288,7 @@ impl ForwardingState {
     pub(crate) fn with_loss_log(self, log: LossLog) -> Self {
         self.advertise_retention(Duration::from_hours(1));
         self.with_restart_loss(RestartLoss {
-            inherited: [None; 4],
+            inherited: Arc::new(OnceLock::from([None; 4])),
             until: Instant::now(),
             writer: Box::new(log),
         })
@@ -377,9 +381,15 @@ impl ForwardingState {
         let lost = roles.lost;
         drop(roles);
         if let Some(now) = now {
+            let inherited = match &self.restart {
+                None => [None; 4],
+                Some(restart) => match restart.inherited.get() {
+                    Some(inherited) => *inherited,
+                    None => return [true; 4],
+                },
+            };
             for (i, flag) in result.iter_mut().enumerate() {
-                let inherited = self.restart.as_ref().and_then(|loss| loss.inherited[i]);
-                *flag |= lost[i].max(inherited).is_some_and(|end| now < end);
+                *flag |= lost[i].max(inherited[i]).is_some_and(|end| now < end);
             }
         }
         result
@@ -422,7 +432,7 @@ mod tests {
         let before = Instant::now();
         let end = before + Duration::from_millis(1);
         let state = ForwardingState::new(&config("")).with_restart_loss(RestartLoss {
-            inherited: [Some(end), None, None, Some(end)],
+            inherited: Arc::new(OnceLock::from([Some(end), None, None, Some(end)])),
             until: end,
             writer: Box::new(Writer),
         });
@@ -447,7 +457,7 @@ mod tests {
         let (release, released) = mpsc::channel();
         let state = Arc::new(
             ForwardingState::new(&config("")).with_restart_loss(RestartLoss {
-                inherited: [None; 4],
+                inherited: Arc::new(OnceLock::from([None; 4])),
                 until: Instant::now() + Duration::from_mins(2),
                 writer: Box::new(Slow(writes, Mutex::new(released))),
             }),

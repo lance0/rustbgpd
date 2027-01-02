@@ -339,6 +339,9 @@ impl Owner {
                             continue;
                         }
                         backoff = None;
+                        // The receipts are still there.
+                        let gone = [false, false, false, plan.vrfs.is_empty()];
+                        self.forwarding.record_removal(gone).await;
                         if let Err(reason) =
                             active.apply_plan(&plan, &self.rib, &self.shutdown).await
                         {

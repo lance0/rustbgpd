@@ -817,6 +817,7 @@ async fn run_loop<F>(
                         deltas.reset();
                         if let Some(state) = &forwarding_state {
                             state.record_fib_attempt(&tables);
+                            state.record_fib_removal(&tables).await;
                         }
                         // Tentatively swap to the new desired set, then make its
                         // table signatures durable BEFORE the reconcile can
@@ -14257,7 +14258,8 @@ metric = 200
                     .await
                     .unwrap();
                 assert_eq!(response.await.unwrap(), OwnedFibReplaceOutcome::Applied);
-                let recorded = std::mem::take(&mut *log.0.lock().unwrap());
+                let mut recorded = std::mem::take(&mut *log.0.lock().unwrap());
+                recorded.dedup();
                 state.publish_fib(&tables);
                 assert_eq!(
                     state.kernel_families(),
@@ -14269,6 +14271,52 @@ metric = 200
             }
             handle.shutdown().await;
         }
+    }
+
+    // A crash between the removal and the record would leave no trace of it.
+    #[tokio::test]
+    async fn the_loss_of_a_family_is_recorded_before_its_routes_go() {
+        use crate::forwarding_state::{ForwardingState, LossLog};
+
+        let mut startup: crate::config::Config = toml::from_str(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"",
+        )
+        .unwrap();
+        startup.fib_tables = vec![table("edge", 1000, 200, &["ipv4_unicast"])];
+        let log = LossLog::default();
+        let state = Arc::new(ForwardingState::new(&startup).with_loss_log(log.clone()));
+        let (rib_tx, _count, _candidates) = rib_with_events(Vec::new());
+        let handle = spawn_with_fib(
+            config_with(startup.fib_tables.clone()),
+            rib_tx.clone(),
+            rib_tx,
+            // The pass ends before it removes a route.
+            FakeFib {
+                fail_dump: Some("netlink unavailable".to_string()),
+                ..FakeFib::default()
+            },
+            metrics(),
+            watch::channel(Arc::default()).0,
+            broadcast::channel(16).0,
+            CancellationToken::new(),
+            Some(state),
+        );
+        let (reply, response) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables {
+                tables: vec![table("edge", 1000, 200, &["ipv6_unicast"])],
+                reply,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.await.unwrap(),
+            OwnedFibReplaceOutcome::RejectedNoEffect(_)
+        ));
+        assert_eq!(*log.0.lock().unwrap(), [[true, false, false, false]]);
+        handle.shutdown().await;
     }
 
     #[tokio::test]
