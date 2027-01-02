@@ -346,6 +346,8 @@ these are things to look at, not failures. These conditions are counted today:
    install a default route outside BGP), or `ipv6_state_unavailable`;
 10. a peer group or `[[neighbors]]` entry with a non-default setting that its
     sessions ignore:
+    - `remote_port` when `passive = true` or in a dynamic range, where no
+      session dials out;
     - `gr_restart_time`, `gr_peer_restart_time_max`, `gr_stale_routes_time`
       or `llgr_stale_time` while `graceful_restart` is `false`;
     - `max_prefix_action` or `max_prefix_restart_seconds` with no inbound
@@ -375,13 +377,17 @@ these are things to look at, not failures. These conditions are counted today:
     gRPC TCP listener that has a `tls_cert_file`;
 14. a TOML export policy that sets next-hop self on IPv6 unicast routes toward
     a neighbor on IPv4 transport with no `local_ipv6_nexthop`, when the
-    session otherwise keeps the received next hop.
+    session otherwise keeps the received next hop;
+15. a static neighbor whose `local_address` is not among explicit
+    `global.listen_addresses`. Outgoing dials still work, but incoming
+    connections to that address cannot reach the listener. With
+    `passive = true`, this is a validation error instead of a warning.
 
 `<n>` counts one warning per eBGP boundary in condition 1, per expiry kind in
 condition 4, per file in condition 5, per interface finding in condition 9,
 per peer group or neighbor and category in condition 10, per certificate in
-condition 11 and per category in condition 13. Conditions 2, 3, 6, 7, 8, 12
-and 14 count once each, however many neighbors or VRFs they name.
+condition 11 and per category in condition 13. Conditions 2, 3, 6, 7, 8, 12,
+14 and 15 count once each, however many neighbors or VRFs they name.
 A single server certificate can trigger both `server_leaf` and `server_bundle_min`.
 
 All are legitimate configurations and none is rejected; none should reach
@@ -4146,7 +4152,7 @@ name it.
 | `bgp_rib_outbound_owed_drain_step_seconds{scope}` | Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor. The closed `scope` set is `cursor` (up to 1,024 keys of a unicast, labeled-unicast, VPN, EVPN, FlowSpec or BGP-LS family owed whole, sent as a charged ordinary update), `keyed` (up to 1,024 keys of a receiver's owed set) and `whole` (one whole-family pass of RT-Constrain, including one sent for a waiting End-of-RIB). A step runs to completion, so every other peer's updates wait for it; a resync tick runs steps for about 20 ms. `cursor` and `keyed` steps do not grow with the table; a `whole` step does. Bucket edges include 0.05 and 0.25. Every series is exported at 0 from startup |
 | `bgp_rib_outbound_dirty_peers` | Peers currently marked dirty and awaiting outbound resync, sampled from the RIB's dirty set once per manager loop iteration. A group member whose resync reconciles in pages counts until the reconcile completes, a client without an update group until the pages of its policy reload are read, and a group member whose export policy changed during a restart hold until the hold releases the routes it was sent. A healthy episode returns to 0 within seconds; under steady churn it can stay above 0 while every peer keeps resyncing. `rbgp doctor` and `rbgp neighbor` identify the peers |
 | `bgp_rib_outbound_dirty_oldest_seconds` | Age in whole seconds of the oldest wait counted in `bgp_rib_outbound_dirty_peers`, 0 when no peer waits; sampled with `bgp_rib_outbound_dirty_peers`. A wait ends when the resync or its pages complete, including the pages that follow a restart hold, so the value tracks the longest-waiting peer, not churn. `BgpOutboundResyncStalled` fires at 900 seconds |
-| `bgp_next_hop_tracking_degraded`, `bgp_next_hop_tracking_watched`, `bgp_next_hop_tracking_unreachable` | Present only with [next-hop tracking](configuration.md#next-hop-tracking). `degraded` is 1 while the kernel route read fails or the reader stops: the shipped `BgpNextHopTrackingDegraded` alert fires when it stays 1 for a minute. `watched` counts the next hops inside the ranges and `unreachable` those known to be down: when the two stay equal and above 0, every watched next hop is down, which usually means the ranges do not fit the kernel routes or this host lost the IGP. |
+| `bgp_next_hop_tracking_degraded`, `bgp_next_hop_tracking_watched`, `bgp_next_hop_tracking_unreachable` | Present only with [next-hop tracking](configuration.md#next-hop-tracking). `degraded` is 1 while the kernel route read fails or the reader stops: the shipped `BgpNextHopTrackingDegraded` alert fires when it stays 1 for a minute. `watched` counts the next hops inside the ranges and `unreachable` those known to be down: when the two stay equal and above 0, every watched next hop is down, which usually means the ranges do not fit the kernel routes or this host lost the IGP. Run `rbgp nexthop` for per-address state and example dependent prefixes. |
 | `bgp_rib_paced_fallback_total{job,cause}` | Paced RIB refusals, restarts, over-budget prefix selections and recovery handoffs by owning job and cause. See [Paced-job fallbacks](#paced-job-fallbacks) for the labels |
 | `bgp_rib_outbound_credit_rows` | Raw count of private-family rows in ordinary outbound updates queued for or being sent by sessions, summed over all peers. Each announcement or withdrawal counts once, regardless of size. Sampled once per manager loop iteration |
 | `bgp_rib_outbound_credit_units` | Weighted credit in use for the same rows. Each costs one unit except [large global and VPN FlowSpec rules](../adr/0145-flowspec-outbound-credit.md). For example, a destination prefix with 16 ports and eight packet-length ranges costs six units. At 150 peers, that lets a peer queue about 18,500 such rules instead of 111,000. A rule with both prefixes, a protocol and one port costs two. Families on a peer share its allowance. When the peer spends it, the RIB records owed keys or families and drains from current state once credit returns. A refusal at the commit boundary increments `bgp_outbound_commit_refusals_total{reason="outbound_credit"}` and schedules resync |
@@ -5559,14 +5565,14 @@ Key messages to watch for:
 | `unnumbered: a second router advertises on an interface-only link` | WARN | `reason = "multiple_routers_on_link"`: another router advertises on a link that has one peer. One record can stand for several conflicts queued together, given by `conflicts`. The inbound-connection variants log the same reason. Counted in `bgp_unnumbered_ra_conflicts_total` |
 | `cannot open RA socket` | WARN | The interface's discovery socket could not be opened; retried with backoff and counted in `bgp_unnumbered_ra_socket_open_failures_total` |
 | `invalid interface-only FIB restart configuration` | ERROR | Startup cannot resolve the interface-only neighbors needed for the `[[fib_tables]]` restart roster; the daemon exits 1. `error` names the cause |
-| `failed to install configured outbound prefix maxima — exiting` | ERROR | The RIB could not install the configured outbound prefix maxima at startup; the daemon exits 1. `error` names the cause |
+| `failed to install configured outbound prefix maxima or own prefixes — exiting` | ERROR | The RIB could not install the configured outbound prefix maxima or `[[networks]]` prefixes at startup; the daemon exits 1. `error` names the cause |
 | `no route in [[fib_tables]] can be installed` | ERROR | Startup found no usable kernel route writer, for example without `CAP_NET_ADMIN`. The daemon stays up, `rbgp health` reports `fib_tables_error`, and `/readyz` still describes BGP only. `reason` has the detail |
 | `BLACKHOLE ownership receipt unavailable; kernel mutations disabled until the receipt is repaired and the daemon restarted` | WARN | The startup ownership receipt could not be used (`error`). BLACKHOLE kernel changes stay off until the receipt is repaired and the daemon restarts; `rbgp rib blackholes` reports `ownership_state_unavailable`. See [RFC 7999 BLACKHOLE discards](#rfc-7999-blackhole-discards) |
 | `BLACKHOLE ownership receipt unreadable; kernel mutations disabled until the receipt is repaired and the daemon restarted` | WARN | Reading the ownership receipt during a pass failed (`error`). BLACKHOLE kernel changes stay off until the receipt is repaired and the daemon restarts |
 | `BLACKHOLE ownership receipt write failed; retrying next pass (check the runtime-state directory and free space)` | WARN | The ownership receipt could not be written (`error`). Kernel changes stop for this pass and retry on the next; check the runtime-state directory and free space |
 | `core-isolation receipt publication failed; check the runtime-state directory and free space` | ERROR | Writing the core-isolation receipt failed (`error`, `reason`). Held links stay as they are; check the runtime-state directory and free space |
 | `core-isolation receipt unreadable; no link is touched — repair or move the receipt aside after raising any held links` | ERROR | The core-isolation receipt could not be read (`error`, `reason`). No link is changed; repair or move the receipt aside after raising any held link |
-| `another program changed a BGP route in Linux; leaving its route alone. To get ours back, delete the changed route` | WARN | Another writer replaced a daemon-owned general FIB route. The daemon leaves the live row alone and reports both next hops (`prefix`, `table`, `table_id`, `metric`, `our_next_hop`, `kernel_next_hop`, `routes`); `rbgp doctor` warns while the BGP route is missing |
+| `another program changed a BGP route in Linux or joined it; leaving the route alone. To get ours back, delete the changed route` | WARN | Another writer replaced or joined a daemon-owned general FIB route. The daemon leaves the live row alone, reports both next hops (`prefix`, `table`, `table_id`, `metric`, `our_next_hop`, `kernel_next_hop`, `routes`) and notes that the metric is reserved for rustbgpd; `rbgp doctor` warns while the BGP route is missing |
 | `general FIB restart withdrawal hold` | INFO | After a crash or prepared restart, withdrawals of owned routes can wait for replay (`ipv4`, `ipv6`, `until_boot_ms`). See [general FIB route status](#view-general-fib-route-status) |
 | `prepared restart: retaining general FIB routes` | INFO | A prepared restart left `owned_rows` installed general FIB routes in the kernel for the next start |
 | `general FIB shutdown in progress` | INFO | The general FIB worker is draining (`remaining_owned_rows`, `keep`). An entry can wait up to the shutdown budget |
@@ -5586,6 +5592,7 @@ Key messages to watch for:
 | `tracked next hops changed` | INFO | Reachability changed (`watched`, `unreachable`, `lost`, `back`). The last two fields list up to eight addresses each |
 | `kernel next-hop reads keep failing, so unreachable next hops count as reachable again` | WARN | Kernel route reads kept failing for the tracking window (`watched`, `unreachable`). The daemon stops treating those next hops as down; the degraded gauge stays raised while reads fail |
 | `retaining previous kernel next-hop answers` | WARN | A kernel next-hop read failed (`error`). The daemon keeps the previous answers and marks tracking degraded |
+| `kernel next-hop answers are current again` | INFO | A kernel next-hop read succeeded after a failure. The reflector again uses kernel next-hop answers |
 | `graceful restart retention ended without End-of-RIB` | INFO | A peer's graceful-restart retention ended without End-of-RIB, so the caller removes its stale routes (`peer`). Replaces the earlier `peer down during graceful restart` warning |
 | `LLGR retention ended without End-of-RIB` | INFO | The same for long-lived graceful-restart retention (`peer`). Replaces the earlier `peer down during LLGR` warning |
 | `peer did not preserve any retained family — removing its stale routes` | INFO | The new OPEN preserved no retained family (`peer`, `routes`). The daemon removes all stale routes. Family variants: `peer did not preserve a retained family — removing its stale routes`, `peer did not preserve a retained family for GR but did for LLGR — removing only its GR-stale routes` and `peer did not preserve a retained family (omitted from its GR/LLGR capability or forwarding bit clear) — removing its stale routes` |
@@ -5627,7 +5634,6 @@ Key messages to watch for:
 | `failed to record applied config in the config history; check the runtime-state directory and free space` | WARN | Writing a history row failed (`path`, `error`). The accepted config stays authoritative; check free space |
 | `refusing the reload before any runtime change` | ERROR | A reload was refused before any actor changed (`error`); the candidate file is unchanged |
 | `refusing reload before changing dynamic authentication` | ERROR | A reload would change dynamic TCP-AO authentication outside the live rotation shapes (`reason`); the reload is refused before changing it |
-| `live sessions keep the outbound maxima of the reload that stopped until they restart` | ERROR | The daemon could not restore the old outbound limits (`bucket`, `error`). Check the affected sessions and restart them to apply the restored configuration |
 | `dropping inbound connection: arrived on wrong local address` / `dropping dynamic inbound connection: arrived on wrong local address` | WARN | Compare `expected_local` with `actual_local` and check which address the peer dials |
 | `dropping inbound connection on a different port from the learned neighbor` | INFO | The link-local address arrived on a different interface from the one learned. Check the interface, not the TCP port |
 | `connection from this host dropped: a local probe, or a local BGP speaker that is not configured` | INFO | Check local health probes and BGP processes if these connections are unexpected |
@@ -7127,6 +7133,7 @@ Use the narrowest surface for the question you are asking:
 | "Are BFD sessions up?" | `rbgp bfd`, `rbgp bfd show 10.0.0.2` / `BfdService.GetBfdSessions` | Snapshot of configured single-hop and multihop BFD sessions, mode, strict flag, state, diagnostic, and presence-aware remote-AdminDown cause. `Down` plus remote AdminDown means the peer disabled BFD and RFC 5882 permits BGP; an absent cause from an older daemon is shown as unknown. `rbgp doctor` records the same bool/null in `peers/bfd.json`. |
 | "Did BFD flap right now?" | `rbgp events watch --category bfd --type bfd_up,bfd_down,bfd_state_changed` / `EventService.WatchEvents` | Live BFD session events. No bounded BFD history API. |
 | "What routes does the general FIB runtime own or reject?" | `rbgp rib fib` / `ListFibRoutes` | Snapshot of ADR-0061 configured-table route ownership. |
+| "Which next hops are tracked, down, or resolved recursively?" | `rbgp nexthop [ADDR]`, `rbgp nexthop --unreachable` / `ListNextHops` | Reflector next-hop tracking rows (with `unreachable` state and example dependent prefixes for an exact address), or recursive-resolver rows for `[[fib_tables]]` using `resolve_via_table`. Tracking and FIB programming are mutually exclusive; with tracking off, output says `Next-hop tracking: disabled` and lists resolver entries. |
 | "What BLACKHOLE discards are installed or rejected?" | `rbgp rib blackholes` / `ListBlackholeDiscards` | Snapshot of RFC 7999 discard programming. |
 | "Are EVPN L2/L3 dataplane pieces ready?" | `rbgp evpn runtime`, `rbgp evpn instances`, `rbgp evpn nexthops`, `rbgp evpn vrfs` | Snapshot of the committed EVPN runtime generation, resolved EVPN config, and latest dataplane reports. |
 | "Do I need alerting over time?" | Prometheus `/metrics` | Use counters/gauges for alerting; pair with CLI/RPC snapshots for row-level detail. |

@@ -25,7 +25,7 @@ exits `2` if it writes a bundle with a red daemon check.
 | `config confirm` | `0` confirmed / `1` error (unknown handle, connection or daemon failure) |
 | `config abort` | `0` aborted and rolled back / `1` error (unknown handle, connection or daemon failure) |
 | `config check` | `0` valid / `1` invalid, or warnings with `--strict` (the sibling `rustbgpd --check` status) |
-| `config import` | `0` clean / `1` error / `2` written with warnings or skips / `3` refused, no BGP configuration found |
+| `config import` | `0` clean / `1` error / `2` written with warnings or skips / `3` refused, no translatable BGP structure |
 | `reload` | `0` complete / `1` error or timeout / `2` partly applied / `3` rejected or failed |
 | `doctor` | `0` no red check (warnings allowed) / `1` error (no bundle written, or its report could not be printed) / `2` bundle written, a check is red |
 | `policy check` | `0` clean / `1` error or compile diagnostics / `2` failing test, or no tests under `--fail-on-empty` / `3` coverage too low / `4` denied lint |
@@ -218,11 +218,11 @@ commit or roll back, so check `rbgp config history` or `rbgp config status`
 before acting again. The commit-confirm window is a daemon-side auto-revert
 timer, not a client wait.
 
-In `rbgp --json config status`, `pending` with `timeout_seconds` and
-`deadline_unix_seconds` both zero means the daemon is still applying the
-change. Wait until the apply finishes and both values become nonzero, then
-verify the change and confirm within the window. The confirmation ID alone
-does not mean the change took effect.
+In `rbgp --json config status`, a `confirmation` whose `status` is `pending`
+with `timeout_seconds` and `deadline_unix_seconds` both zero means the daemon
+is still applying the change. Wait until the apply finishes and both values
+become nonzero, then verify the change and confirm within the window. The
+confirmation ID alone does not mean the change took effect.
 
 Advertised diff's aggregate deadline, TUI refresh limits and live watches
 retain their existing behavior.
@@ -253,11 +253,23 @@ To roll back automatically if you lose access, **do not run a plain apply
 first**. Review the plan. If it exits `2` (committable), append
 `--confirm-id deploy-123 --confirm-timeout 120` to the printed `next:`
 command. Keep its required runtime snapshot token and any plan token.
-For example, if using the JSON plan, capture its token with `jq`:
+For JSON, save the plan and review it before applying. Without `--plan-token`,
+the CLI plans the file again and can commit edits made since your review.
 
 ```bash
-RUNTIME_SNAPSHOT_TOKEN="$(rbgp --json config plan config.toml | jq -er .runtime_snapshot_token)"
+rc=0
+plan=$(rbgp --json config plan config.toml) || rc=$?
+printf '%s\n' "$plan"
+[ "$rc" -eq 2 ] || exit "$rc"
+```
+
+After review, use both tokens from that plan in the same shell:
+
+```bash
+RUNTIME_SNAPSHOT_TOKEN=$(jq -er '.runtime_snapshot_token | strings | select(length > 0)' <<<"$plan") || exit 1
+PLAN_TOKEN=$(jq -er '.plan_token | strings | select(length > 0)' <<<"$plan") || exit 1
 rbgp config apply config.toml --expected-runtime-snapshot-token "$RUNTIME_SNAPSHOT_TOKEN" \
+  --plan-token "$PLAN_TOKEN" \
   --confirm-id deploy-123 --confirm-timeout 120
 rbgp config status
 ```
@@ -386,7 +398,8 @@ form, the same value as the `collector` label on the BMP metrics. `State` is
 line says why the last attempt failed or the last connection ended. In JSON
 this is `last_error`. It is `null` while connected, before any failure, and
 when the daemon ended the connection, for example to send its tables again.
-`bmp` is unversioned JSON and `--json-version` does not apply. A daemon that
+`--json` prints `{"collectors":[{"address":"...","connected":true,"last_error":null}]}`.
+`bmp` is unversioned JSON and `--json-version` is rejected. A daemon that
 predates `BmpService.ListCollectors` returns `UNIMPLEMENTED`.
 
 In `nexthop`, each row is one origin for one address: a tracker row has no
@@ -395,12 +408,12 @@ recursive-resolver row has its table id and counts dependent projected routes
 for that table. Tracking and FIB programming are mutually exclusive.
 `--unreachable` returns only
 entries in state `unreachable`. When next-hop tracking is off the human output
-prints `Next-hop tracking: disabled` and still lists resolver entries. With an
-exact address, up to eight dependent prefixes print below each row. `--json`
-prints `tracking_enabled` and `entries`, with `table_id` and `metric` as
-`null` when absent; it follows every page. `nexthop` is unversioned JSON and
-`--json-version` does not apply. A daemon that predates
-`RibService.ListNextHops` returns `UNIMPLEMENTED`.
+prints `Next-hop tracking: disabled (recursive resolver entries still listed)`
+and still lists resolver entries. With an exact address, up to eight dependent
+prefixes print below each row. `--json` prints `tracking_enabled` and `entries`,
+with `table_id` and `metric` as `null` when absent; it follows every page.
+`nexthop` is unversioned JSON and `--json-version` is rejected. A daemon that
+predates `RibService.ListNextHops` returns `UNIMPLEMENTED`.
 
 When the RIB takes more than two seconds or is unavailable, `neighbor`
 (alias `summary`) and peer detail still show managed sessions. `Tx Pfx` shows
@@ -599,6 +612,11 @@ unfiltered routes before the CLI reports the mismatch.
 
 `--protocol` sets the Linux route protocol number, 5 through 255 except 197
 (reserved for SRv6). Repeat it on every `set` or the table reverts to 186 (BGP).
+
+`--resolve-via-table TABLE` enables recursive next-hop resolution through that
+Linux table (1 through 254 or 256 through 4294967295; omit to disable).
+`--preferred-source ADDR` sets the `src` address on installed routes; repeat
+or comma-separate at most one IPv4 and one IPv6 address.
 
 Use `--table-id 254` for the Linux `main` table. It needs `--max-routes` and
 `--allowed-neighbor` or `--allowed-peer-group`, and `--allow-default-route` if
