@@ -608,6 +608,49 @@ pub fn peer_label(addr: IpAddr) -> String {
 /// Start of the `peer` label value of every neighbor in a VRF.
 pub const VRF_LABEL_PREFIX: &str = "vrf=";
 
+/// Add `metrics` to `family`. A neighbor's session and its RIB can both count
+/// in one series, as they do for a neighbor of the global table: it then shows
+/// their sum, never twice.
+fn add_metrics(
+    family: &mut prometheus::proto::MetricFamily,
+    metrics: Vec<prometheus::proto::Metric>,
+) {
+    use prometheus::proto::{Counter, Gauge, MetricType};
+
+    let kind = family.get_field_type();
+    let mut all = family.take_metric();
+    all.extend(metrics);
+    // The order of `Registry::gather`, whose label names are sorted.
+    all.sort_by(|a, b| {
+        let (a, b) = (a.get_label(), b.get_label());
+        (a.len().cmp(&b.len())).then_with(|| {
+            (a.iter().map(prometheus::proto::LabelPair::value))
+                .cmp(b.iter().map(prometheus::proto::LabelPair::value))
+        })
+    });
+    all.dedup_by(|next, shown| {
+        if next.get_label() != shown.get_label() {
+            return false;
+        }
+        match kind {
+            MetricType::COUNTER => {
+                let mut sum = Counter::default();
+                sum.set_value(shown.get_counter().get_value() + next.get_counter().get_value());
+                shown.set_counter(sum);
+            }
+            MetricType::GAUGE => {
+                let mut sum = Gauge::default();
+                sum.set_value(shown.get_gauge().get_value() + next.get_gauge().get_value());
+                shown.set_gauge(sum);
+            }
+            // No other kind has a `peer` label.
+            _ => {}
+        }
+        true
+    });
+    family.set_metric(all);
+}
+
 /// Canonical `peer` label value of a neighbor at `addr`, scoped to
 /// `interface` when it has one (an IPv6 link-local neighbor):
 /// `"fe80::1%eth0"`. A numbered neighbor's value is [`peer_label`]. The value
@@ -1184,6 +1227,8 @@ struct BgpMetricsInner {
     registry: Registry,
     /// See [`BgpMetrics::render_slot`].
     render_slot: Arc<tokio::sync::Semaphore>,
+    /// See [`BgpMetrics::show_vrf_neighbors_of`].
+    vrf_tables: std::sync::OnceLock<BgpMetrics>,
     /// See [`NEXT_METRICS_INSTANCE_ID`].
     instance_id: u64,
     /// See [`RibPeerSeries`]: advanced after every removal of a series a
@@ -5035,6 +5080,7 @@ impl BgpMetrics {
         Self(Arc::new(BgpMetricsInner {
             registry,
             render_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            vrf_tables: std::sync::OnceLock::new(),
             instance_id: NEXT_METRICS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             peer_series_epoch: AtomicU64::new(0),
             rib_policy_batch: AtomicU64::new(0),
@@ -5366,6 +5412,39 @@ impl BgpMetrics {
     #[must_use]
     pub fn render_slot(&self) -> &Arc<tokio::sync::Semaphore> {
         &self.0.render_slot
+    }
+
+    /// Add the per-neighbor series of `tables` to every scrape of this
+    /// instance. The RIBs of the VRFs write there: each sets the daemon-wide
+    /// series of a RIB as if it were alone, and those are never shown. Only
+    /// the first call counts.
+    pub fn show_vrf_neighbors_of(&self, tables: &Self) {
+        let _ = self.0.vrf_tables.set(tables.clone());
+    }
+
+    /// Everything a scrape shows: this registry, and from the one of
+    /// [`Self::show_vrf_neighbors_of`] the series of neighbors in a VRF.
+    #[must_use]
+    pub fn gather(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let mut families = self.0.registry.gather();
+        let Some(tables) = self.0.vrf_tables.get() else {
+            return families;
+        };
+        let in_vrf = |metric: &prometheus::proto::Metric| {
+            (metric.get_label().iter())
+                .any(|label| label.name() == "peer" && label.value().starts_with(VRF_LABEL_PREFIX))
+        };
+        for mut extra in tables.0.registry.gather() {
+            extra.mut_metric().retain(in_vrf);
+            if extra.get_metric().is_empty() {
+                continue;
+            }
+            match families.binary_search_by(|family| family.name().cmp(extra.name())) {
+                Err(at) => families.insert(at, extra),
+                Ok(at) => add_metrics(&mut families[at], extra.take_metric()),
+            }
+        }
+        families
     }
 
     /// Reserve one session notification before its lossless channel send.
@@ -15016,5 +15095,78 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    /// The RIBs of the VRFs add their neighbors to a scrape and nothing else:
+    /// every other series keeps its name, labels and value, and appears once.
+    #[test]
+    fn a_scrape_adds_the_neighbors_of_the_vrfs_only() {
+        let addr: IpAddr = "192.0.2.2".parse().unwrap();
+        let global = scoped_peer_label(addr, None, None);
+        let blue = scoped_peer_label(addr, None, Some("blue"));
+        let red = scoped_peer_label(addr, None, Some("red"));
+        let series = |families: &[prometheus::proto::MetricFamily]| {
+            let mut series = Vec::new();
+            for family in families {
+                for metric in family.get_metric() {
+                    let text = format!("{metric:?}");
+                    series.push((family.name().to_string(), metric.get_label().to_vec(), text));
+                }
+            }
+            series
+        };
+
+        let main = BgpMetrics::new();
+        main.set_rib_prefixes(&global, "ipv4_unicast", 7);
+        main.set_loc_rib_prefixes("ipv4_unicast", 7);
+        main.record_state_transition(&blue, "Idle", "Connect");
+        main.record_outbound_route_drop(&blue);
+        let before = series(&main.gather());
+
+        let tables = BgpMetrics::new();
+        main.show_vrf_neighbors_of(&tables);
+        // What each RIB writes as if it were alone.
+        tables.set_loc_rib_prefixes("ipv4_unicast", 99);
+        // No neighbor of the global table belongs here.
+        tables.set_rib_prefixes(&global, "ipv4_unicast", 99);
+        tables.set_rib_prefixes(&blue, "ipv4_unicast", 1);
+        tables.set_rib_prefixes(&red, "ipv4_unicast", 2);
+        tables.record_outbound_route_drop(&blue);
+        let families = main.gather();
+        let after = series(&families);
+
+        assert!(families.is_sorted_by(|a, b| a.name() < b.name()));
+        let mut unique = std::collections::HashSet::new();
+        for (name, labels, _) in &after {
+            assert!(unique.insert(format!("{name}{labels:?}")), "{name} twice");
+        }
+        let in_vrf = |labels: &[prometheus::proto::LabelPair]| {
+            labels
+                .iter()
+                .any(|label| label.value().starts_with(VRF_LABEL_PREFIX))
+        };
+        let without_vrfs = |all: &[(String, Vec<_>, String)]| {
+            // The process figures move by themselves between two scrapes.
+            let kept = (all.iter())
+                .filter(|(name, labels, _)| !in_vrf(labels) && !name.starts_with("process_"));
+            kept.cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(without_vrfs(&before), without_vrfs(&after));
+
+        let value = |name: &str, peer: &str| {
+            let family = families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap();
+            let metric = (family.get_metric().iter())
+                .find(|metric| metric.get_label().iter().any(|label| label.value() == peer))
+                .unwrap();
+            metric.get_gauge().get_value() + metric.get_counter().get_value()
+        };
+        for (peer, count) in [(&global, 7.0), (&blue, 1.0), (&red, 2.0)] {
+            assert!((value("bgp_rib_prefixes", peer) - count).abs() < f64::EPSILON);
+        }
+        // A series both registries hold shows their sum.
+        assert!((value("bgp_outbound_route_drops_total", &blue) - 2.0).abs() < f64::EPSILON);
     }
 }
