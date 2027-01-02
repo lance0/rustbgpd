@@ -1,6 +1,6 @@
 ### Added
 
-- BMP collectors that monitor `rib_in_pre` now receive the retained IPv4
-  and IPv6 unicast table on each connection, including routes that import
-  policy rejected. Each complete family ends with End-of-RIB. Neighbors
-  without `retain_pre_policy` still send live updates only.
+- With `retain_pre_policy`, BMP `rib_in_pre` replays IPv4/IPv6 unicast,
+  including rejected routes, on connect and on Peer Down/Peer Up after a
+  dropped mirror. Each complete family ends with End-of-RIB. Without
+  retention, collectors get live updates only.

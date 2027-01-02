@@ -19,5 +19,4 @@
   countdowns. Saved drains, refreshes and export retries survive temporary
   static deletion until the first matching rollback reconnect, not permanent
   removal or failed replacement.
-- Startup refuses state-file pipes. Logs and `--release-core-isolation`
-  explain receipt recovery.
+- Logs and `--release-core-isolation` explain receipt recovery.

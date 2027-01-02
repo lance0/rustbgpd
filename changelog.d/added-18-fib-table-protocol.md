@@ -1,9 +1,7 @@
 ### Added
 
-- Set `protocol` per `[[fib_tables]]` entry or use `rbgp fib-table set
-  --protocol` to avoid [FRR zebra's `proto bgp`
-  cleanup](../docs/how-to/deployment.md#running-unicast-bgp-beside-frr-zebra).
-  Choose an unused number from 5 through 255 except 197 (SRv6). The default
-  remains 186; omitting `--protocol` on `rbgp fib-table set` resets the table
-  to 186. `rbgp fib-table list` and `rbgp rib fib` show the number. Linux
-  forwarding remains alpha.
+- **Linux alpha:** avoid [FRR zebra
+  cleanup](../docs/how-to/deployment.md#running-unicast-bgp-beside-frr-zebra)
+  of `proto bgp` with `[[fib_tables]].protocol` (unused 5–255 except SRv6's
+  197). Omitting `--protocol` on `rbgp fib-table set` resets it to 186. Check
+  `rbgp fib-table list` or `rbgp rib fib`.

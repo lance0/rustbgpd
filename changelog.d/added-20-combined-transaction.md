@@ -1,11 +1,11 @@
 ### Added
 
-- [One config transaction can change neighbors, peer groups and policy
-  together](../docs/reference/reload-matrix.md#neighbors-groups-and-policy-in-one-transaction).
-  It can also edit a neighbor's own policy or chain, and a history rollback can
-  delete neighbors with their groups and policies. All of it applies or none
-  does, and one confirmation covers it. Plans refused these edits before as
-  `mixed transaction families`. Neighbors that only get a new policy keep their
-  session. If an abort or the confirmation timer cannot bring every neighbor
-  back, the daemon exits with status 70 and its next start restores the earlier
-  config.
+- [One
+  transaction](../docs/reference/reload-matrix.md#neighbors-groups-and-policy-in-one-transaction)
+  can change neighbors, peer groups, neighbor sets and policies together,
+  including a peer's own chain. Previously plans refused `mixed transaction
+  families`. Policy-only changes keep sessions. History rollback can delete
+  peers with their groups and policies. All edits apply or none do. One
+  confirmation covers all. Abort or expiry removes all additions. If undo
+  cannot restore every peer, the daemon exits 70 and restores the old config
+  on startup.
