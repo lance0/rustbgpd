@@ -1078,7 +1078,8 @@ impl RibManager {
     }
     /// One bounded chunk of a per-neighbor post-policy Adj-RIB-In table
     /// dump. Every chunk emits at most [`BMP_DUMP_CHUNK_SIZE`] route
-    /// monitoring or End-of-RIB PDUs for the frozen neighbor list, with
+    /// monitoring or End-of-RIB PDUs for the frozen neighbor list, and
+    /// passes at most as many neighbors, with
     /// the peer's negotiated AS4 and Add-Path framing. Families the session
     /// did not negotiate are skipped, including their End-of-RIB markers.
     #[expect(
@@ -1124,15 +1125,18 @@ impl RibManager {
             }
             Some(cursor) => cursor,
         };
+        let Some(mut index) = neighbors.iter().position(|&n| n == state.neighbor) else {
+            let _ = reply.send(BmpPostDumpChunk {
+                messages,
+                next: None,
+                retry: false,
+            });
+            return;
+        };
+        // A neighbor without one of these families sends nothing, so the
+        // messages alone do not bound the walk.
+        let last = index + BMP_DUMP_CHUNK_SIZE;
         loop {
-            let Some(index) = neighbors.iter().position(|&n| n == state.neighbor) else {
-                let _ = reply.send(BmpPostDumpChunk {
-                    messages,
-                    next: None,
-                    retry: false,
-                });
-                return;
-            };
             let Some(&(afi, safi)) = FAMILIES.get(usize::from(state.family)) else {
                 if index + 1 >= neighbors.len() {
                     let _ = reply.send(BmpPostDumpChunk {
@@ -1142,14 +1146,23 @@ impl RibManager {
                     });
                     return;
                 }
+                index += 1;
                 state = BmpPostDumpCursor {
-                    neighbor: neighbors[index + 1],
+                    neighbor: neighbors[index],
                     family: 0,
                     after: None,
                     emit_eor: false,
                     incomplete: false,
                     vpn_page: None,
                 };
+                if index == last {
+                    let _ = reply.send(BmpPostDumpChunk {
+                        messages,
+                        next: Some(state),
+                        retry: false,
+                    });
+                    return;
+                }
                 continue;
             };
             let peer = PeerId::from_raw(state.neighbor);

@@ -1735,6 +1735,37 @@ fn drive_post_dump(
 }
 
 #[test]
+fn post_dump_passes_a_bounded_number_of_neighbors_without_its_families() {
+    let (mut manager, _bmp_rx, last) = post_dump_manager();
+    let mut neighbors = Vec::new();
+    for n in 0..3 * BMP_DUMP_CHUNK_SIZE {
+        let [.., high, low] = n.to_be_bytes();
+        let peer = peer_v4(Ipv4Addr::new(10, 0, high, low));
+        manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+            peer,
+            session_id: 1,
+            connection_id: 1,
+            four_octet_as: true,
+            add_path_receive_families: Vec::new(),
+            negotiated_families: vec![(Afi::L2Vpn, Safi::Evpn)],
+        });
+        manager.handle_update(registering_peer_up(peer, 1));
+        neighbors.push(peer.to_raw());
+    }
+    neighbors.push(last.to_raw());
+
+    // Three chunks pass the EVPN neighbors, the fourth has the last table.
+    let (messages, requests) = drive_post_dump(&manager, &neighbors);
+    assert_eq!(requests, 4);
+    assert_eq!(messages.len(), ALL_BMP_FAMILIES.len());
+    assert!(
+        messages
+            .iter()
+            .all(|m| m.end_of_rib && m.neighbor == last.to_raw())
+    );
+}
+
+#[test]
 fn post_dump_streams_scoped_families_with_path_ids_and_eor() {
     let (mut manager, _bmp_rx, peer) = post_dump_manager();
     let rib = manager.ribs.get_mut(&peer).unwrap();
