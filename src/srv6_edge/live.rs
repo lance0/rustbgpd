@@ -64,7 +64,8 @@ pub(super) fn with_owned_locators<'a>(
     let mut all = Cow::Borrowed(plan);
     if plan.vrfs.iter().any(|v| !v.import_route_targets.is_empty()) {
         let mut prefixes: BTreeSet<_> = plan.locators.iter().map(|l| l.prefix).collect();
-        for set in vrfs.flat_map(Vrf::sets) {
+        // A drained VRF can wait for a former SID under another locator.
+        for set in vrfs.flat_map(Vrf::sets).filter(|s| !s.services.is_empty()) {
             if prefixes.insert(set.locator.prefix) {
                 all.to_mut().locators.push(set.locator.clone());
             }
@@ -342,7 +343,8 @@ impl Active {
             }
         }
         for old in &self.plan.locators {
-            if !next.locators.iter().any(|l| l.name == old.name) {
+            let held = |v: &ResolvedVrf| v.locator.as_ref() == Some(&old.name);
+            if next.vrfs.iter().any(held) && !next.locators.iter().any(|l| l.name == old.name) {
                 next.locators.push(old.clone());
             }
         }

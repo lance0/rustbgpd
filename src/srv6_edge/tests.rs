@@ -1806,6 +1806,31 @@ async fn a_prefix_that_returns_during_a_rib_wait_is_not_withdrawn() {
     }
 }
 
+// The same while the withdrawal waits for room in a full mailbox.
+#[tokio::test(start_paused = true)]
+async fn a_prefix_that_returns_while_the_rib_mailbox_is_full_is_not_withdrawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let mut vrf = Vrf::resolve(plan(EDGE)).remove(0);
+    let rib = lab.rib();
+    step(&mut vrf, &mut lab, &rib).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    let key = Vrf::vpn_key(vrf.rd, prefix());
+    assert!(tx.try_send(RibUpdate::WithdrawVpn { key, reply }).is_ok());
+    let source = lab.source.clone();
+    let present = source.send_replace(VrfPrefixes::Known(BTreeSet::new()));
+    let (result, ()) = tokio::join!(vrf.withdraw_lost(&mut lab, "lo", &tx), async {
+        // Paused time moves only when the withdrawal waits.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        source.send_replace(present);
+        assert!(rx.recv().await.is_some());
+    });
+    result.unwrap();
+    assert!(rx.try_recv().is_err(), "a withdrawal");
+    assert_eq!(vrf.announced.len(), 1);
+}
+
 #[tokio::test]
 async fn startup_shows_a_locked_orphan_until_the_last_receipt_is_gone() {
     let dir = tempfile::tempdir().unwrap();

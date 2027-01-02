@@ -1128,9 +1128,11 @@ impl Vrf {
             .filter(|&(_, prefix)| self.absent(prefix))
             .collect();
         for (rd, prefix) in obsolete {
-            // It can return while an earlier withdrawal waits for its answer.
+            // It can return while an earlier withdrawal waits for its answer
+            // or while the mailbox is full, so check after both.
+            let permit = Self::admit_withdrawal(rib, deadline).await?;
             if self.absent(prefix) {
-                self.withdraw(rib, rd, prefix, deadline).await?;
+                self.send_withdrawal(permit, rd, prefix, deadline).await?;
             }
         }
         Ok(())
@@ -1286,13 +1288,31 @@ impl Vrf {
         prefix: Prefix,
         deadline: Instant,
     ) -> Result<(), String> {
+        let permit = Self::admit_withdrawal(rib, deadline).await?;
+        self.send_withdrawal(permit, rd, prefix, deadline).await
+    }
+
+    async fn admit_withdrawal(
+        rib: &Rib,
+        deadline: Instant,
+    ) -> Result<mpsc::Permit<'_, RibUpdate>, String> {
+        match timeout_at(deadline, rib.reserve()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err("RIB closed".into()),
+            Err(_) => Err("RIB withdrawal admission timed out".into()),
+        }
+    }
+
+    async fn send_withdrawal(
+        &mut self,
+        permit: mpsc::Permit<'_, RibUpdate>,
+        rd: RouteDistinguisher,
+        prefix: Prefix,
+        deadline: Instant,
+    ) -> Result<(), String> {
         let (reply, answer) = oneshot::channel();
         let key = Self::vpn_key(rd, prefix);
-        match timeout_at(deadline, rib.send(RibUpdate::WithdrawVpn { key, reply })).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err("RIB closed".into()),
-            Err(_) => return Err("RIB withdrawal admission timed out".into()),
-        }
+        permit.send(RibUpdate::WithdrawVpn { key, reply });
         self.unanswered = Some(Unanswered {
             rd,
             prefix,

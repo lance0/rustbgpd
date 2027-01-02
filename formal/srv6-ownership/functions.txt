@@ -1,4 +1,4 @@
-reviewed: 37e90d6a1a3cc3eb
+reviewed: 23cd73a149de0a8d
 src/srv6_edge.rs Owner::serve 4cb8a5d51f6ca623
 src/srv6_edge.rs Owner::activate 3bc8d9750097b080
 src/srv6_edge.rs planned_stop d5022a95d053f466
@@ -6,7 +6,7 @@ src/srv6_edge.rs Vrf::recover 6f5eeaf20db49031
 src/srv6_edge.rs Vrf::ensure 19324c6e48dfe893
 src/srv6_edge.rs Vrf::reconcile 763159c6820da683
 src/srv6_edge.rs Vrf::check_sids b7047c3427ced0bd
-src/srv6_edge.rs Vrf::withdraw 6f02e18cce6408a8
+src/srv6_edge.rs Vrf::withdraw e396bd7700015d34
 src/srv6_edge.rs Vrf::settle 8378528e26c8c796
 src/srv6_edge.rs Vrf::settle_earlier 058cedd4bc88b8a6
 src/srv6_edge.rs Vrf::withdraw_all b6ead0eec1579899
@@ -65,10 +65,10 @@ src/srv6_edge.rs confirm_clear 42e14f3e6bcf42ba
 src/srv6_edge/imports/mod.rs Table::recover_book 3a0d411e65201ed3
 src/srv6_edge.rs Linux::imports_clear 27b99d5e300a242a
 src/srv6_edge.rs Vrf::withdraw_lost a74345fc39764748
-src/srv6_edge.rs Vrf::withdraw_absent 0221aa644861b56e
+src/srv6_edge.rs Vrf::withdraw_absent 96a2f2e8e52250ce
 src/srv6_edge.rs Vrf::subscribe a33f1bf3f0acff4f
 src/srv6_edge.rs Vrf::retarget 9e69c0501cb35b12
-src/srv6_edge/live.rs Active::hold_back 61d3193fe2af3c92
+src/srv6_edge/live.rs Active::hold_back 2831307cd7f74777
 src/srv6_edge/live.rs Vrf::overlaps 4e25f5918de9e2bf
 src/srv6_edge/receipt.rs Receipts::unlink a698194302cdd1c1
 src/srv6_edge/imports/mod.rs Table::release_replaced f915d05cc219411e
@@ -101,3 +101,5 @@ src/srv6_edge/rotation.rs Vrf::add_former 508a598bcf915422
 src/srv6_edge/receipt/orphans.rs bind_to_rows f7bb19ee1aa3ca98
 src/srv6_edge/receipt/orphans.rs no_reserved_rows 6bda55485f58af9d
 src/config/srv6_continuity.rs ResolvedSrv6::continuous_tables_from 10fc0e31662e3a2d
+src/srv6_edge.rs Vrf::admit_withdrawal 216f1c40345af27e
+src/srv6_edge.rs Vrf::send_withdrawal ea94d46331b32d21

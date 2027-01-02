@@ -2573,6 +2573,66 @@ async fn the_owner_releases_an_old_locator_after_the_grace_time() {
     assert_eq!(ours(&active), [new], "{}", active.vrfs[0].status.reason);
 }
 
+// Red has a stuck former SID under the first locator and publishes under the
+// second. Once those SIDs are gone, routes under the second can be imported,
+// whether red gets a new device and locator or leaves.
+#[tokio::test(start_paused = true)]
+async fn a_drained_locator_is_released_while_a_former_sid_is_stuck() {
+    for leaves in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(&dir);
+        let local_rib = lab.rib();
+        let (rib, _routes, _pages, _changes) = fake_rib();
+        // Blue has its own locator throughout.
+        let other = fixture_at(4);
+        let at = |site: u8| {
+            let mut plan = fixture_at(site);
+            let mut own = other.locators[0].clone();
+            own.name = "other".into();
+            plan.vrfs[1].locator = Some(own.name.clone());
+            plan.vrfs[1].sids = other.vrfs[1].sids;
+            plan.vrfs[1].import_route_targets = plan.vrfs[0].import_route_targets.clone();
+            plan.locators.push(own);
+            plan
+        };
+        let (first, second, mut next) = (at(1), at(2), at(3));
+        next.vrfs[0].device = "other".into();
+        if leaves {
+            next.vrfs.remove(0);
+            next.locators.remove(0);
+        }
+        let mut red = Vrf::resolve(first.clone()).remove(0);
+        step(&mut red, &mut lab, &local_rib).await;
+        let (sid, behavior) = red.services[0];
+        let blue = Vrf::resolve(first.clone()).remove(1);
+        let kernel = Linux::connect(&directory(&dir)).await.unwrap();
+        let name = kernel.receipts.sid_name(sid, behavior, 10);
+        let mut active = Active::new(kernel, vec![red, blue], Arc::new(first.clone()), &rib)
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        active
+            .change(&Arc::new(second.clone()), &rib, &stop)
+            .await
+            .unwrap();
+        step(&mut active.vrfs[0], &mut lab, &local_rib).await;
+        std::fs::hard_link(dir.path().join(name), dir.path().join("held")).unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        step(&mut active.vrfs[0], &mut lab, &local_rib).await;
+        assert!(active.vrfs[0].status.reason.contains("former SID"));
+        let next = Arc::new(next);
+        // The local RIB of this test answers only VPN commands.
+        for _ in 0..2 {
+            let result = active.change(&next, &local_rib, &stop).await;
+            assert_eq!(result.is_err(), leaves, "{result:?}");
+            let ours = &active.imports.as_ref().unwrap().import_key.locators;
+            let has = |plan: &ResolvedSrv6| ours.contains(&plan.locators[0].prefix);
+            assert!(has(&first) && has(&next));
+            assert!(!has(&second), "{ours:?}");
+        }
+    }
+}
+
 // Red leaves, but its import receipt is stuck. Blue joins under a new locator
 // with the same name. Only red still has a SID under the old one.
 #[tokio::test]
