@@ -6,6 +6,7 @@ mod import_pairing_dynamic;
 mod import_repair;
 mod scoped_honor_identity;
 pub(in crate::peer_manager) mod scoped_honor_work;
+mod transaction;
 use rustbgpd_rib::PeerId;
 
 use std::collections::BTreeMap;
@@ -82,6 +83,8 @@ struct GenerationSessionCounters {
     late_state_query_after_export: AtomicU32,
     export_owners: Mutex<Vec<PolicyOwners>>,
     stops: AtomicU32,
+    /// Go on after a stop, as a real session does that an operator disables.
+    outlives_stop: AtomicBool,
     starts: AtomicU32,
     bfd_downs: AtomicU32,
     link_checks: AtomicU32,
@@ -282,6 +285,9 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                         continue;
                     }
                     let _ = reply.send(state);
+                }
+                PeerCommand::Stop { .. } if in_task.outlives_stop.load(Ordering::SeqCst) => {
+                    in_task.stops.fetch_add(1, Ordering::SeqCst);
                 }
                 PeerCommand::Shutdown | PeerCommand::Stop { .. } => {
                     in_task.stops.fetch_add(1, Ordering::SeqCst);
@@ -6577,7 +6583,7 @@ async fn dataset_generation_single_replacement_failure_rebuilds_on_prior_content
     // deleted: this synthetic interface cannot resolve through the OS.
     let outcome = harness
         .mgr
-        .apply_peer_reshape_snapshot_classified(vec![replacement], Some(&prior), false)
+        .apply_peer_reshape_snapshot_classified(vec![replacement], Some(&prior), false, false)
         .await;
     assert!(
         matches!(

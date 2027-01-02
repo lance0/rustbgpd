@@ -72,6 +72,20 @@ impl LimitTrial {
     }
 }
 
+/// The interface-only neighbors of `restored` whose session settings differ
+/// from those that `tried` gives them.
+fn changed_ports(tried: &Config, restored: &Config) -> BTreeSet<String> {
+    let settings = |config: &Config, name: &str| {
+        let port = config.neighbors.interface_only_on(name)?;
+        config.bind_time_settings(port)
+    };
+    let ports = restored.neighbors.interface_only().iter();
+    ports
+        .filter_map(|port| port.interface.clone())
+        .filter(|name| settings(tried, name) != settings(restored, name))
+        .collect()
+}
+
 impl PeerManager {
     fn trial_owner(&self, peer: &PeerKey) -> Owner {
         if let Some(name) = &peer.interface
@@ -201,20 +215,18 @@ impl PeerManager {
     /// The rollback of the trial from `tried` to the running configuration is
     /// staged.
     pub(in crate::peer_manager) fn begin_trial_undo(&mut self, tried: &Config) {
-        let restored = &self.current_config;
-        let settings = |config: &Config, name: &str| {
-            let port = config.neighbors.interface_only_on(name)?;
-            config.bind_time_settings(port)
-        };
         if let Some(trial) = &mut self.limit_trial {
-            let ports = restored.neighbors.interface_only().iter();
-            trial.undone_ports = Some((
-                self.next_session_id,
-                ports
-                    .filter_map(|port| port.interface.clone())
-                    .filter(|name| settings(tried, name) != settings(restored, name))
-                    .collect(),
-            ));
+            let ports = changed_ports(tried, &self.current_config);
+            trial.undone_ports = Some((self.next_session_id, ports));
+        }
+    }
+
+    /// The rollback of the trial from the running configuration to `restored`
+    /// begins. `restored` replaces the running configuration later.
+    pub(in crate::peer_manager) fn begin_trial_undo_to(&mut self, restored: &Config) {
+        if let Some(trial) = &mut self.limit_trial {
+            let ports = changed_ports(&self.current_config, restored);
+            trial.undone_ports = Some((self.next_session_id, ports));
         }
     }
 

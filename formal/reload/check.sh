@@ -64,12 +64,12 @@ two_reloads="$one;s/MaxGen = 1/MaxGen = 2/"
 import_one="$one;s/ImportCase = FALSE/ImportCase = TRUE/"
 start accept Reload two-sessions '' \
     Begin Reject TakeHold OpenGate InstallChain Publish HotUpdate RemovePeer ReplacePeer AddPeer \
-    Advance Commit CloseGate Fail UndoSession UndoFails UndoContents UndoAdvance \
+    Advance Commit AskFile FilePublished CloseGate Fail UndoSession UndoFails UndoContents UndoAdvance \
     Release FailStop Down Reconnect Accept Rebind
 start accept Reload two-reloads "$two_reloads"
 start accept Reload import-one "$import_one" \
     Begin Reject TakeHold OpenGate InstallChain Publish HotUpdate RemovePeer ReplacePeer AddPeer \
-    Advance Commit CloseGate Fail UndoSession UndoFails UndoContents UndoAdvance \
+    Advance Commit AskFile FilePublished CloseGate Fail UndoSession UndoFails UndoContents UndoAdvance \
     Release FailStop Down Reconnect Accept Rebind
 start accept Datasets one-dataset-set '' \
     Reload Lock Save Odd Store Even Clear Start LoadPrior LoadCurrent Finish Retry
@@ -87,6 +87,7 @@ drop rebind-keeps-gate Paired
 drop gate-restored-last Paired
 drop contents-after-sessions Paired
 drop contents-after-sessions Loaded
+drop hold-before-unwind Paired
 drop stop-when-stuck Loaded
 drop stop-when-stuck Paired
 # The order before these rules: one gate, installed first and restored first,
@@ -103,7 +104,7 @@ fault waiting-port-misjudged Paired \
 fault dynamic-not-deferred Paired '/^Plan(/i\NoDefer == FALSE
 s/\[\] Deferred(s, c, hotGroup) ->/[] NoDefer ->/'
 fault hold-ends-on-reconnect Paired "/^Reconnect(s)/,/^\$/{s/up = TRUE\\]/&  \\/\\\\ holds' = holds \\\\ {s}/;s/gate, holds, swap/gate, swap/}"
-fault release-before-unwind Paired "/^Fail ==/,/^\$/{s/outcome' = \"undone\"/& \\/\\\\ holds' = {}/;s/plan, holds, swap/plan, swap/}"
+fault release-before-unwind Paired "/^Fail ==/,/^\$/s/holds' = .*/holds' = {}/"
 fault unwind-skips-settings RolledBack 's/phase = "undoHot" -> .*/phase = "undoHot" -> FALSE/'
 fault rollback-keeps-new-gate RolledBack 's/IF outcome = "undone" THEN before\[2\]/IF outcome = "undone" THEN gate/'
 fault addition-forgotten Applied 's/old.roster -> "add"$/old.roster -> "none"/'

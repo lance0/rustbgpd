@@ -16,15 +16,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustbgpd_api::peer_types::{
     ConfigEvent, OwnedHotUpdatePeerOutcome, PeerKey, PeerManagerNeighborConfig, ResolvedPeerPolicy,
 };
 use rustbgpd_policy::PolicyChain;
+use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 
 use crate::config::{
     Config, DatasetRollback, PreparedDatasetGeneration, ReloadPeerAction, ReloadPeerActionKind,
+    plan_transaction_peer_actions,
 };
 use crate::policy_admin;
 
@@ -52,6 +55,14 @@ pub(crate) struct ReloadGenerationReceipt {
     /// Dynamic members left on their old settings or policy, as
     /// [`PeerManager::members_left_running`] names them.
     pub(crate) left_running: Vec<String>,
+    /// Sessions that an undo reset because they cannot be asked for their
+    /// routes again under the restored import policy.
+    pub(crate) reset_sessions: Vec<PeerKey>,
+    /// Neighbors an undo rebuilt because their session refused the edit in
+    /// place.
+    pub(crate) rebuilt: Vec<PeerKey>,
+    /// The configuration that a transaction replaced.
+    pub(crate) prior: Option<Box<Config>>,
     /// The dataset handles the generation runs, when it bound changed
     /// contents to new ones instead of publishing them in place.
     pub(crate) datasets: Option<rustbgpd_policy::datasets::DatasetBindings>,
@@ -98,6 +109,92 @@ pub(crate) enum ReloadGenerationOutcome {
     CompensationAmbiguous(String),
 }
 
+/// How long a transaction's generation waits for its config file. A directory
+/// sync can take tens of seconds on a busy disk. One that takes longer leaves
+/// the file unknown, and the owner fences.
+pub(super) const CONFIG_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Which rules one generation follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GenerationKind {
+    /// A SIGHUP reload. Its file is already in place.
+    Reload,
+    /// A forward config transaction.
+    Transaction,
+    /// The abort, timeout or rollback of a transaction. It may not be refused
+    /// for a reason that a start from the same file accepts.
+    Undo,
+}
+
+/// A generation that applies a config transaction. Its staged config file is
+/// renamed after the last step that can fail and before the last effect that
+/// cannot be undone, so a failed rename still unwinds the whole generation.
+pub(crate) struct GenerationTransaction {
+    undo: bool,
+    ready: oneshot::Sender<()>,
+    published: oneshot::Receiver<Result<(), String>>,
+    /// Exports held for the unwind, while the wait itself runs without them.
+    holds: BTreeSet<rustbgpd_rib::PeerEndpoint>,
+}
+
+/// The coordinator's side of a [`GenerationTransaction`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the config transaction coordinator does not use it yet"
+    )
+)]
+pub(crate) struct GenerationPublication {
+    /// Every step has landed: publish the file now, not before. Dropped when
+    /// the generation ended without asking for the file.
+    pub(crate) ready: oneshot::Receiver<()>,
+    /// Whether the file was published. Dropping it says that nobody knows.
+    pub(crate) published: oneshot::Sender<Result<(), String>>,
+}
+
+impl GenerationTransaction {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the config transaction coordinator does not use it yet"
+        )
+    )]
+    pub(crate) fn new(undo: bool) -> (Self, GenerationPublication) {
+        let (ready, asked) = oneshot::channel();
+        let (answer, published) = oneshot::channel();
+        (
+            Self {
+                undo,
+                ready,
+                published,
+                holds: BTreeSet::new(),
+            },
+            GenerationPublication {
+                ready: asked,
+                published: answer,
+            },
+        )
+    }
+
+    fn kind(transaction: Option<&Self>) -> GenerationKind {
+        match transaction {
+            None => GenerationKind::Reload,
+            Some(Self { undo: false, .. }) => GenerationKind::Transaction,
+            Some(Self { undo: true, .. }) => GenerationKind::Undo,
+        }
+    }
+}
+
+/// Why a transaction's generation did not get its config file.
+enum PublicationFailure {
+    /// The running file is still the old one.
+    NotPublished(String),
+    /// The file, or the holds around the wait for it, are unknown.
+    Unknown(String),
+}
+
 /// Everything the generation resolved before touching a peer.
 struct ResolvedGeneration {
     policy_targets: Vec<ResolvedPeerPolicy>,
@@ -140,6 +237,8 @@ struct RemovedPeer {
 /// Forward effects applied so far, each with what restores it.
 #[derive(Default)]
 struct AppliedEffects {
+    /// These are the steps of an undo, which is never unwound.
+    undo: bool,
     dataset_prior: Option<DatasetRollback>,
     // Some, even when empty, means publication changed content.
     dataset_dependents: Option<Vec<DatasetDependent>>,
@@ -228,23 +327,74 @@ impl PeerManager {
         actions: Vec<ReloadPeerAction>,
         datasets: PreparedDatasetGeneration,
     ) -> ReloadGenerationOutcome {
+        self.apply_generation(candidate, actions, datasets, None)
+            .await
+    }
+
+    /// Apply a config transaction, or undo one, as a generation. It does not
+    /// change datasets or dynamic ranges.
+    pub(super) async fn apply_transaction_generation(
+        &mut self,
+        candidate: Config,
+        transaction: GenerationTransaction,
+    ) -> ReloadGenerationOutcome {
+        if candidate.dynamic_neighbors != self.current_config.dynamic_neighbors {
+            return ReloadGenerationOutcome::RejectedNoEffect(
+                "[[dynamic_neighbors]] changes are not part of this transaction".into(),
+            );
+        }
+        let undo = transaction.undo;
+        let actions = match plan_transaction_peer_actions(&self.current_config, &candidate, undo) {
+            Ok(actions) => actions,
+            Err(error) => return ReloadGenerationOutcome::RejectedNoEffect(error.to_string()),
+        };
+        let datasets = PreparedDatasetGeneration::default();
+        let outcome = self
+            .apply_generation(candidate, actions, datasets, Some(transaction))
+            .await;
+        if undo && !matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
+            // The trial goes on, unless the undo could not be taken back.
+            let ambiguous = matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_));
+            self.cancel_trial_undo(!ambiguous).await;
+        }
+        outcome
+    }
+
+    async fn apply_generation(
+        &mut self,
+        candidate: Config,
+        actions: Vec<ReloadPeerAction>,
+        datasets: PreparedDatasetGeneration,
+        transaction: Option<GenerationTransaction>,
+    ) -> ReloadGenerationOutcome {
         let enabled = self.enabled_before_change();
+        // A transaction's trial settles the prefix limits, both here and when
+        // a confirmed transaction is undone later.
+        let settles_limits = transaction.is_none();
         let mut outcome =
-            Box::pin(self.apply_held_reload_generation(candidate, actions, datasets)).await;
-        Box::pin(self.finish_limit_rollback(
-            enabled,
-            match &mut outcome {
-                ReloadGenerationOutcome::FullyCompensated(undone) => Some(&mut undone.error),
-                _ => None,
-            },
-        ))
-        .await;
+            Box::pin(self.apply_held_reload_generation(candidate, actions, datasets, transaction))
+                .await;
+        if settles_limits {
+            Box::pin(self.finish_limit_rollback(
+                enabled,
+                match &mut outcome {
+                    ReloadGenerationOutcome::FullyCompensated(undone) => Some(&mut undone.error),
+                    _ => None,
+                },
+            ))
+            .await;
+        }
         // Sessions can take their stop during every wait above, so check which
         // stops are still in line only now.
         match &mut outcome {
             ReloadGenerationOutcome::Applied(receipt) => {
                 (receipt.stops_pending).retain(|peer| self.peers.late_stop_pending(peer));
-                info!(%receipt, "reload generation applied");
+                let change = if settles_limits {
+                    "reload"
+                } else {
+                    "transaction"
+                };
+                info!(%receipt, "{change} generation applied");
                 self.finish_snapshot_stage();
                 self.staged_policy_routes_prior = None;
                 self.publish_diagnostics();
@@ -266,7 +416,9 @@ impl PeerManager {
         candidate: Config,
         actions: Vec<ReloadPeerAction>,
         datasets: PreparedDatasetGeneration,
+        transaction: Option<GenerationTransaction>,
     ) -> ReloadGenerationOutcome {
+        let reload = transaction.is_none();
         // ADR-0142: refused before any effect, naming CAP_NET_RAW or the
         // shared-address conflict. The reload route ran the same check before its
         // own effects; learned admission has stayed closed to the
@@ -282,20 +434,33 @@ impl PeerManager {
         let batch = self.peers.begin_batch();
         self.begin_import_retention_scope();
         let outcome =
-            Box::pin(self.apply_reload_generation_inner(candidate, actions, datasets)).await;
+            Box::pin(self.apply_reload_generation_inner(candidate, actions, datasets, transaction))
+                .await;
         self.peers.end_batch(batch);
         match outcome {
             ReloadGenerationOutcome::Applied(receipt) => {
                 match self.commit_bfd_reload(prepared).await {
-                    Ok(()) => match self.end_import_retention_scope(true).await {
-                        Ok(()) => ReloadGenerationOutcome::Applied(receipt),
-                        // The generation committed; only the ordered retention
-                        // end is unconfirmed, so runtime state is unknown.
-                        Err(failure) => ReloadGenerationOutcome::CompensationAmbiguous(format!(
-                            "policy committed but retained-route purges were not admitted: {}",
-                            failure.message
-                        )),
-                    },
+                    Ok(()) => {
+                        // Members a transaction resets run the old import policy
+                        // until then. One that ends first must still be claimed.
+                        let until_reset =
+                            (!reload).then(|| self.retention.claim_on_retirement.clone());
+                        let settled = self.end_import_retention_scope(true).await;
+                        if let Some(until_reset) = until_reset {
+                            self.retention.claim_on_retirement = until_reset;
+                        }
+                        match settled {
+                            Ok(()) => ReloadGenerationOutcome::Applied(receipt),
+                            // The generation committed; only the ordered retention
+                            // end is unconfirmed, so runtime state is unknown.
+                            Err(failure) => {
+                                ReloadGenerationOutcome::CompensationAmbiguous(format!(
+                                    "policy committed but retained-route purges were not admitted: {}",
+                                    failure.message
+                                ))
+                            }
+                        }
+                    }
                     Err(error) => {
                         // BFD did not commit, so the generation is ambiguous.
                         // Drop only the tentative claims it collected; earlier
@@ -327,16 +492,22 @@ impl PeerManager {
 
     /// Apply `candidate` as one owned generation. `actions` is the session
     /// plan the coordinator derived from the prior and candidate configs.
-    pub(super) async fn apply_reload_generation_inner(
+    #[expect(
+        clippy::too_many_lines,
+        reason = "every refusal before the first effect is in one place, in order"
+    )]
+    async fn apply_reload_generation_inner(
         &mut self,
         mut candidate: Config,
         actions: Vec<ReloadPeerAction>,
         mut datasets: PreparedDatasetGeneration,
+        mut transaction: Option<GenerationTransaction>,
     ) -> ReloadGenerationOutcome {
+        let kind = GenerationTransaction::kind(transaction.as_ref());
         let loaded_datasets = datasets.changed_names();
         let mut changed_datasets = loaded_datasets.clone();
         let resolve = |candidate: &Config, changed: &[String]| {
-            let resolved = self.resolve_reload_generation(candidate, &actions, changed)?;
+            let resolved = self.resolve_reload_generation(candidate, &actions, changed, kind)?;
             let conditional = (self.conditional_set(candidate))
                 .map_err(|error| format!("conditional advertisements: {error}"))?;
             Ok((resolved, conditional))
@@ -394,7 +565,13 @@ impl PeerManager {
         }
         let held = !holds.is_empty();
         if held {
-            if let Err(failure) = self.require_rib_room(OperatorReadAdmission::Served).await {
+            if let Some(transaction) = &mut transaction {
+                transaction.holds.clone_from(&holds);
+            }
+            // An undo must run whatever the queue holds.
+            if kind != GenerationKind::Undo
+                && let Err(failure) = self.require_rib_room(OperatorReadAdmission::Served).await
+            {
                 return ReloadGenerationOutcome::RejectedNoEffect(failure.message);
             }
             if let Err(error) = self.set_export_reload_holds(holds).await {
@@ -409,7 +586,12 @@ impl PeerManager {
         }
         // The snapshot can fail before any runtime-config step. Give its
         // own compensation both sides of every coupled import install.
-        for (next, _) in &resolved.hot {
+        let limit_edits = match kind {
+            GenerationKind::Reload => resolved.hot.as_slice(),
+            // A transaction rebuilds a neighbor to change its limits.
+            GenerationKind::Transaction | GenerationKind::Undo => &[],
+        };
+        for (next, _) in limit_edits {
             // Capture before step 1: a joint policy install can trip the
             // limit and roll back before the hot-knob priors even exist.
             let peer = self.capture_limit_rollback(next);
@@ -431,6 +613,7 @@ impl PeerManager {
             &loaded_datasets,
             conditional,
             dependents,
+            transaction,
         ))
         .await;
         self.paired_import_limits.clear();
@@ -541,13 +724,15 @@ impl PeerManager {
     async fn apply_resolved_generation(
         &mut self,
         candidate: Config,
-        resolved: ResolvedGeneration,
+        mut resolved: ResolvedGeneration,
         datasets: PreparedDatasetGeneration,
         changed_datasets: Vec<String>,
         loaded_datasets: &[String],
         conditional: rustbgpd_rib::ConditionalAdvertisementSet,
         dependents: Vec<DatasetDependent>,
+        transaction: Option<GenerationTransaction>,
     ) -> ReloadGenerationOutcome {
+        let kind = GenerationTransaction::kind(transaction.as_ref());
         let mut receipt = ReloadGenerationReceipt {
             policy_updated: resolved.policy_targets.len(),
             hot_updated: resolved.hot.len(),
@@ -556,11 +741,17 @@ impl PeerManager {
             removed: resolved.remove.len(),
             stops_pending: Vec::new(),
             left_running: Vec::new(),
+            reset_sessions: Vec::new(),
+            rebuilt: Vec::new(),
+            prior: None,
             datasets: (changed_datasets.is_empty() && !loaded_datasets.is_empty())
                 .then(|| candidate.policy.dataset_bindings.clone()),
         };
         info!(%receipt, "reload generation resolved; applying");
-        let mut applied = AppliedEffects::default();
+        let mut applied = AppliedEffects {
+            undo: kind == GenerationKind::Undo,
+            ..Default::default()
+        };
         applied.hot_window.cohort_manages_export_holds = true;
 
         // The install holds these when their `condition_policy` reads a
@@ -579,14 +770,23 @@ impl PeerManager {
             .collect();
 
         // Unless the hold already checked, preflight before changing any gate.
-        if let Err(failure) = self
-            .require_rib_room_for(&resolved.policy_targets, OperatorReadAdmission::Served)
-            .await
+        if kind != GenerationKind::Undo
+            && let Err(failure) = self
+                .require_rib_room_for(&resolved.policy_targets, OperatorReadAdmission::Served)
+                .await
         {
             return ReloadGenerationOutcome::RejectedNoEffect(format!(
                 "policy snapshot: {}",
                 failure.message
             ));
+        }
+
+        // A session that starts or resets from here on belongs to the trial,
+        // or to its undo.
+        match kind {
+            GenerationKind::Reload => {}
+            GenerationKind::Transaction => self.begin_limit_trial(),
+            GenerationKind::Undo => self.begin_trial_undo_to(&candidate),
         }
 
         // 0. Attach both gates before changing any chain or registering
@@ -597,13 +797,14 @@ impl PeerManager {
         //    failure to dispatch leaves the prior generation in place.
         //    An unacknowledged install is ambiguous: the RIB may
         //    have committed it. The reply has no deadline of its own; the
-        //    reload's settlement budget bounds it.
+        //    reload's settlement budget bounds it. An undo also waits for
+        //    room, since nothing would retry it.
+        let conditional_wait = match kind {
+            GenerationKind::Undo => ConditionalReplyWait::UntilAdmitted,
+            GenerationKind::Reload | GenerationKind::Transaction => ConditionalReplyWait::Owned,
+        };
         match self
-            .install_conditional_advertisements(
-                conditional,
-                &changed_datasets,
-                ConditionalReplyWait::Owned,
-            )
+            .install_conditional_advertisements(conditional, &changed_datasets, conditional_wait)
             .await
         {
             Ok(prior) => applied.conditional_prior = prior,
@@ -621,15 +822,28 @@ impl PeerManager {
 
         // 1. Policy chains through the rollback-capable snapshot. No session
         //    identity is at stake yet, so a failure here costs nothing beyond
-        //    restoring the conditional install above.
-        match self
-            .apply_resolved_policy_snapshot_nested(
+        //    restoring the conditional install above. An undo is not refused
+        //    for a neighbor without Route Refresh; it resets that session.
+        let installed = if kind == GenerationKind::Undo {
+            self.restore_resolved_policy_snapshot(
+                resolved.policy_targets,
+                false,
+                OperatorReadAdmission::Served,
+            )
+            .await
+            .map(|restored| {
+                receipt.reset_sessions = restored.reset_sessions;
+                restored.priors
+            })
+        } else {
+            self.apply_resolved_policy_snapshot_nested(
                 resolved.policy_targets,
                 true,
                 OperatorReadAdmission::Served,
             )
             .await
-        {
+        };
+        match installed {
             Ok(priors) => applied.policy_priors = Some(priors),
             Err(failure) => {
                 error!(
@@ -713,6 +927,14 @@ impl PeerManager {
         //    construction reads (explain settings, registry, groups).
         applied.prior_config =
             Some(self.replace_current_config_with_datasets(candidate, &changed_datasets));
+        if kind != GenerationKind::Reload
+            && let Some(prior) = &applied.prior_config
+        {
+            self.claim_retained_dynamic_imports(
+                prior,
+                super::retained_dynamic::ImportEdit::Snapshot,
+            );
+        }
         self.dynamic_neighbor_limit = self.current_config.effective_dynamic_neighbor_limit();
         self.metrics
             .set_dynamic_neighbor_capacity(self.dynamic_peer_count, self.dynamic_neighbor_limit);
@@ -775,6 +997,7 @@ impl PeerManager {
                 super::lifecycle::copy_import_limits(&mut prior, &next);
             }
             let latch = self.max_prefix_latches.get(&peer).cloned();
+            let rebuild = (kind == GenerationKind::Undo).then(|| next.clone());
             match self
                 .hot_update_peer_in_place_owned_inner(
                     next,
@@ -792,6 +1015,16 @@ impl PeerManager {
                         .await;
                 }
                 OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) => {
+                    // A session whose routes wait for room in the RIB can
+                    // refuse the edit. An undo must not fail for that.
+                    if let Some(rebuild) = rebuild {
+                        warn!(%peer, %error, "in-place undo refused; rebuilding the neighbor");
+                        receipt.hot_updated -= 1;
+                        receipt.replaced += 1;
+                        receipt.rebuilt.push(peer);
+                        resolved.replace.push(rebuild);
+                        continue;
+                    }
                     return self
                         .fail_reload_generation(
                             applied,
@@ -846,6 +1079,11 @@ impl PeerManager {
             }
         }
         let removed = self.delete_detached_peers(detached).await;
+        if kind != GenerationKind::Reload {
+            for prior in &removed {
+                self.note_trial_deletion(prior);
+            }
+        }
         applied
             .removed
             .extend(removed.into_iter().zip(runtime_state).map(
@@ -866,12 +1104,22 @@ impl PeerManager {
         //    and a first-member failure reports no effect. Stopping every
         //    member's sessions together would tear down later members
         //    before an earlier re-add can fail.
+        if kind == GenerationKind::Undo && self.undoing_trial().is_none() {
+            // Without a trial, only the running neighbor has operator state.
+            for config in &mut resolved.replace {
+                if let Some(managed) = self.peers.get(&config.key()) {
+                    config.restore_admin_enabled = Some(managed.enabled);
+                    config.scope_id = config.scope_id.or(managed.transport_config.peer_scope_id);
+                }
+            }
+        }
         if !resolved.replace.is_empty() {
             match self
                 .apply_peer_reshape_snapshot_classified(
                     resolved.replace,
                     applied.prior_config.as_ref(),
                     false,
+                    applied.undo,
                 )
                 .await
             {
@@ -901,12 +1149,29 @@ impl PeerManager {
                 displaced.insert(peer.clone(), member.peer_group.clone());
             }
             applied.ended_members.insert(peer.clone());
+            let config = if kind == GenerationKind::Reload {
+                config
+            } else {
+                self.with_trial_deletion(config)
+            };
             if let Err(error) = self.add_peer(config).await {
                 return self
                     .fail_reload_generation(applied, format!("add {peer}: {error}"), false)
                     .await;
             }
             applied.added.push(peer);
+        }
+
+        if let Some(transaction) = transaction {
+            match self.await_config_publication(transaction).await {
+                Ok(()) => self.sessions_before_commit = self.next_session_id,
+                Err(PublicationFailure::NotPublished(error)) => {
+                    return self.fail_reload_generation(applied, error, false).await;
+                }
+                Err(PublicationFailure::Unknown(error)) => {
+                    return ReloadGenerationOutcome::CompensationAmbiguous(error);
+                }
+            }
         }
 
         // Nothing after this unwinds the generation, so the kept routes can go.
@@ -939,7 +1204,17 @@ impl PeerManager {
         // Only a committed static deletion ends an earlier dynamic member's
         // intent. Keep its place in the bounded eviction queue through undo.
         for removed in &applied.removed {
-            self.take_dead_lettered_pending(removed.config.address);
+            match kind {
+                GenerationKind::Reload => {
+                    self.take_dead_lettered_pending(removed.config.address);
+                }
+                GenerationKind::Transaction => {
+                    self.end_dead_lettered_pending(removed.config.address);
+                }
+                // This deletes what the transaction added. The member from
+                // before then keeps its intent.
+                GenerationKind::Undo => {}
+            }
         }
         let prior_config = applied
             .prior_config
@@ -962,6 +1237,11 @@ impl PeerManager {
             })
             .collect();
         changed_groups.sort();
+        // A transaction's coordinator resets its dynamic members once the
+        // generation has settled, and reports those left on old settings.
+        if kind != GenerationKind::Reload {
+            changed_groups.clear();
+        }
         let mut sessions = BTreeSet::new();
         for (name, purge) in &changed_groups {
             if *purge {
@@ -977,9 +1257,11 @@ impl PeerManager {
             self.sync_dynamic_max_prefix_restart_for_group(name);
         }
         self.reconcile_stale_dynamic_max_prefix_restarts();
-        receipt.left_running = self.members_left_running(|name| {
-            dynamic_group_changed(&prior_config, &self.current_config, name)
-        });
+        if kind == GenerationKind::Reload {
+            receipt.left_running = self.members_left_running(|name| {
+                dynamic_group_changed(&prior_config, &self.current_config, name)
+            });
+        }
         for name in loaded_datasets {
             self.metrics.record_policy_dataset_loaded(name);
         }
@@ -1036,7 +1318,87 @@ impl PeerManager {
             &sessions,
             &displaced,
         );
+        if kind != GenerationKind::Reload {
+            receipt.prior = Some(Box::new(prior_config));
+        }
         ReloadGenerationOutcome::Applied(receipt)
+    }
+
+    /// Every session runs the candidate: ask the coordinator to publish the
+    /// config file, and wait for its answer. Exports go on meanwhile, and the
+    /// events that a policy walk serves are served here too: a BFD Down stops
+    /// BGP, and a session that ended is replaced. Commands wait, also a
+    /// shutdown, which comes only after the transaction has settled. The holds
+    /// return before an unwind, which changes sessions step by step again.
+    async fn await_config_publication(
+        &mut self,
+        transaction: GenerationTransaction,
+    ) -> Result<(), PublicationFailure> {
+        let GenerationTransaction {
+            undo,
+            ready,
+            published,
+            holds,
+        } = transaction;
+        if !holds.is_empty()
+            && let Err(error) = self.set_export_reload_holds(BTreeSet::new()).await
+        {
+            return Err(PublicationFailure::Unknown(format!(
+                "could not release export holds before publishing the config file: {error}"
+            )));
+        }
+        let refused = if ready.send(()).is_err() {
+            "the transaction ended before its config file was published".to_owned()
+        } else {
+            let mut published = published;
+            let deadline = tokio::time::Instant::now() + CONFIG_PUBLICATION_TIMEOUT;
+            let owns_actor = self.begin_owned_walk();
+            // In slices, not in one select with the next BFD change: a Down can
+            // overwrite a queued level without a wake, and what this generation
+            // does not handle must stay queued for its end.
+            let answer = loop {
+                let slice = tokio::time::Instant::now() + super::OWNED_EVENT_SLICE;
+                let answer = self
+                    .await_with_readiness(
+                        tokio::time::timeout_at(slice.min(deadline), &mut published),
+                        OperatorReadAdmission::Served,
+                    )
+                    .await;
+                if answer.is_ok() || tokio::time::Instant::now() >= deadline {
+                    break answer;
+                }
+                self.serve_owned_walk_events().await;
+            };
+            if owns_actor {
+                self.end_owned_walk();
+            }
+            match answer {
+                Ok(Ok(Ok(()))) => return Ok(()),
+                Ok(Ok(Err(error))) => error,
+                Ok(Err(_)) => {
+                    return Err(PublicationFailure::Unknown(
+                        "config_publication_unknown: the transaction ended while its config file \
+                         was being published"
+                            .into(),
+                    ));
+                }
+                Err(_) => {
+                    return Err(PublicationFailure::Unknown(format!(
+                        "config_publication_timeout: the config file was not published within {}s",
+                        CONFIG_PUBLICATION_TIMEOUT.as_secs()
+                    )));
+                }
+            }
+        };
+        if !undo
+            && !holds.is_empty()
+            && let Err(error) = self.set_export_reload_holds(holds).await
+        {
+            return Err(PublicationFailure::Unknown(format!(
+                "{refused}; could not hold exports to restore the prior generation: {error}"
+            )));
+        }
+        Err(PublicationFailure::NotPublished(refused))
     }
 
     /// Resolve every action and policy target against `candidate` without
@@ -1050,6 +1412,7 @@ impl PeerManager {
         candidate: &Config,
         actions: &[ReloadPeerAction],
         changed_datasets: &[String],
+        kind: GenerationKind,
     ) -> Result<ResolvedGeneration, String> {
         // The coordinator's post-pin `validate()` bounded every named chain,
         // and nothing after it edits one. Pins applied after that validation
@@ -1069,7 +1432,7 @@ impl PeerManager {
             let neighbor = record(peer)
                 .ok_or_else(|| format!("peer {peer} has no neighbor record in the candidate"))?;
             let resolved = candidate
-                .resolve_neighbor(&neighbor)
+                .resolve_transaction_neighbor(&neighbor, kind == GenerationKind::Undo)
                 .map_err(|error| error.to_string())?;
             Ok(Self::peer_manager_config_from_resolved(resolved, false))
         };
@@ -1083,16 +1446,22 @@ impl PeerManager {
             add: Vec::new(),
             retiring: BTreeSet::new(),
         };
-        for (peer, kind) in &kinds {
+        for (peer, action) in &kinds {
             let managed = self.peers.get(peer);
-            match kind {
+            match action {
                 ReloadPeerActionKind::Add => {
                     // A dynamic member gives way to a static neighbor.
                     if managed.is_some_and(|managed| !managed.is_dynamic) {
                         return Err(format!("peer {peer} to add is already managed"));
                     }
-                    self.refuse_over_disabled_member(peer)?;
-                    resolved.add.push(resolve(peer)?);
+                    if kind != GenerationKind::Undo {
+                        self.refuse_over_disabled_member(peer)?;
+                    }
+                    let next = resolve(peer)?;
+                    if kind != GenerationKind::Reload {
+                        Self::refuse_listener_change(peer, None, Some(&next))?;
+                    }
+                    resolved.add.push(next);
                 }
                 ReloadPeerActionKind::Remove
                 | ReloadPeerActionKind::Replace
@@ -1103,9 +1472,20 @@ impl PeerManager {
                             "peer {peer} is a dynamic peer; reload actions cover static neighbors only"
                         ));
                     }
-                    match kind {
-                        ReloadPeerActionKind::Remove => resolved.remove.push((*peer).clone()),
-                        ReloadPeerActionKind::Replace => resolved.replace.push(resolve(peer)?),
+                    match action {
+                        ReloadPeerActionKind::Remove => {
+                            if kind != GenerationKind::Reload {
+                                Self::refuse_listener_change(peer, Some(managed), None)?;
+                            }
+                            resolved.remove.push((*peer).clone());
+                        }
+                        ReloadPeerActionKind::Replace => {
+                            let next = resolve(peer)?;
+                            if kind != GenerationKind::Reload {
+                                Self::refuse_listener_change(peer, Some(managed), Some(&next))?;
+                            }
+                            resolved.replace.push(next);
+                        }
                         ReloadPeerActionKind::HotUpdate => {
                             let neighbor = record(peer).ok_or_else(|| {
                                 format!("peer {peer} has no neighbor record in the candidate")
@@ -1138,10 +1518,12 @@ impl PeerManager {
 
         // Group-only hot edits must reach accepted dynamic members too. Their
         // captured accepting group determines inheritance, not today's matcher.
-        // Session-shaping group edits retain the reconnect boundary.
+        // Session-shaping group edits retain the reconnect boundary. A
+        // transaction resets its dynamic members instead.
         let mut hot_groups: Vec<_> = candidate
             .peer_groups
             .iter()
+            .filter(|_| kind == GenerationKind::Reload)
             .filter_map(|(name, group)| {
                 let prior = self.current_config.peer_groups.get(name)?;
                 crate::config::peer_group_change_hot_applicable_in(
@@ -1292,7 +1674,12 @@ impl PeerManager {
                 .accepted_dynamic_range
                 .as_ref()
                 .is_some_and(|range| hot_groups.binary_search(&range.peer_group.as_str()).is_ok());
-            if rebind || managed.dynamic_policy_deferred(candidate, hot) {
+            // A transaction leaves a member alone while it changes the session
+            // settings of the member's group, whichever side the member runs.
+            // Otherwise an undo could not take its policy back.
+            let moved = kind != GenerationKind::Reload
+                && managed.dynamic_policy_deferred(&self.current_config, false);
+            if rebind || moved || managed.dynamic_policy_deferred(candidate, hot) {
                 resolved.retiring.insert(peer.clone());
                 resolved.policy_targets.extend(retirement());
             } else if !settled {
@@ -1308,19 +1695,59 @@ impl PeerManager {
         Ok(resolved)
     }
 
-    /// Classify a forward failure: unwind every retained prior unless the
-    /// failing primitive already left state unknown.
+    /// Startup and SIGHUP own the listener's keys and hop limits and a
+    /// session's MSS. A transaction cannot change what they hold for `peer`,
+    /// which it adds as `next`, removes, or replaces with `next`.
+    fn refuse_listener_change(
+        peer: &PeerKey,
+        managed: Option<&super::ManagedPeer>,
+        next: Option<&PeerManagerNeighborConfig>,
+    ) -> Result<(), String> {
+        let next = next.map_or((None, None, None), |next| {
+            (
+                next.md5_password.as_ref(),
+                next.ttl_security_hops,
+                next.tcp_mss,
+            )
+        });
+        let held = managed.map_or((None, None, None), |managed| {
+            let running = &managed.transport_config;
+            (
+                running.md5_password.as_ref(),
+                running.ttl_security_hops,
+                running.tcp_mss,
+            )
+        });
+        if held == next {
+            return Ok(());
+        }
+        Err(format!(
+            "peer {peer} changes md5_password, ttl_security, or tcp_mss; a config transaction \
+             cannot change inbound listener enforcement. Use the config file and SIGHUP for \
+             md5_password/ttl_security, or restart for tcp_mss"
+        ))
+    }
+
+    /// Classify a failure: unwind every retained prior unless the failing
+    /// primitive already left state unknown. An undo does not go back to the
+    /// transaction that it removes. The earlier file is saved, so the owner
+    /// fences and the restart finishes the undo.
     async fn fail_reload_generation(
         &mut self,
         applied: AppliedEffects,
         error: String,
         ambiguous: bool,
     ) -> ReloadGenerationOutcome {
+        if !ambiguous && !applied.any() {
+            return ReloadGenerationOutcome::RejectedNoEffect(error);
+        }
+        if applied.undo {
+            return ReloadGenerationOutcome::CompensationAmbiguous(format!(
+                "{error}; the earlier configuration is not completely back"
+            ));
+        }
         if ambiguous {
             return ReloadGenerationOutcome::CompensationAmbiguous(error);
-        }
-        if !applied.any() {
-            return ReloadGenerationOutcome::RejectedNoEffect(error);
         }
         // Boxed: the unwind awaits every restoring primitive, and this future
         // is otherwise inlined at each failure site of the generation.

@@ -1,6 +1,6 @@
 ---- MODULE Reload ----
-\* One SIGHUP reload generation applied to live BGP sessions: hold, gates,
-\* import and export policy chains with inbound limits, dataset contents,
+\* One reload generation applied to live BGP sessions, by SIGHUP or by a
+\* config transaction: hold, gates, import and export policy chains with inbound limits, dataset contents,
 \* export settings, session replacement and rollback. README.md maps every
 \* action to the code and lists what is left out.
 EXTENDS Integers, FiniteSets, Sequences, TLC
@@ -113,7 +113,9 @@ InPlace(c, p) ==
     /\ Rule("retiring-gate") => ~\E s \in Sess : p[s] \in Retires /\ "gate" \in reads[s]
 
 External == Now.gate # Next1.gate \/ Now.data # Next1.data
-HotHolds == {s \in With({"hot"}) : External \/ sess[s].chain # Next1.chain}
+\* The chain is the one from before the walk: a refused file takes the same
+\* holds again.
+HotHolds == {s \in With({"hot"}) : External \/ Old(s).chain # Next1.chain}
 Holds == HotHolds \cup (IF External THEN With({"replace"}) ELSE {})
 \* An import policy install pairs its limits in the same policy step when
 \* the import chain changes, including a fresh handle for new contents.
@@ -250,6 +252,18 @@ Commit ==
     /\ pc' = "close" /\ outcome' = "applied"
     /\ UNCHANGED <<kind, reads, cfgs, tries, todo, plan, sess, gate, holds, swap, before>>
 
+\* A config transaction renames its file here. Exports go on during the wait,
+\* since every session is on the candidate. Fail is a file that was not
+\* published, and FailStop one whose state is unknown.
+AskFile ==
+    /\ pc = "add" /\ todo = {}
+    /\ pc' = "file" /\ holds' = {}
+    /\ UNCHANGED <<kind, reads, cfgs, tries, todo, plan, outcome, sess, gate, swap, before>>
+FilePublished ==
+    /\ pc = "file"
+    /\ pc' = "close" /\ outcome' = "applied"
+    /\ UNCHANGED <<kind, reads, cfgs, tries, todo, plan, sess, gate, holds, swap, before>>
+
 \* The last step either way: leave only the gate the sessions now run under.
 \* A port that rebinds later keeps its own until then.
 CloseGate ==
@@ -284,7 +298,8 @@ Undone(phase) == {s \in Sess :
 To(phase) == pc' = phase /\ todo' = Undone(phase)
 
 Fail ==
-    /\ pc \in {"chain", "hot", "remove", "replace", "add"}
+    /\ pc \in {"chain", "hot", "remove", "replace", "add", "file"}
+    /\ holds' = IF pc = "file" /\ Rule("hold-before-unwind") THEN Holds ELSE holds
     /\ IF swap /\ pc # "chain" /\ ~Rule("contents-after-sessions") THEN Move(Next1.data, Now.data)
        ELSE IF Rule("gate-restored-last") THEN UNCHANGED <<sess, gate>>
        ELSE gate' = before[2] /\ UNCHANGED sess
@@ -292,7 +307,7 @@ Fail ==
          [] pc = "replace" -> To("undoBatch")
          [] OTHER -> To("undoAdd")
     /\ outcome' = "undone"
-    /\ UNCHANGED <<kind, reads, cfgs, tries, plan, holds, swap, before>>
+    /\ UNCHANGED <<kind, reads, cfgs, tries, plan, swap, before>>
 
 \* A session that cannot be put back stays as it is. The generation is then
 \* ambiguous, and the daemon exits once the rollback has gone as far as it may.
@@ -386,7 +401,7 @@ Rebind(s) ==
 Forward == Reject \/ TakeHold \/ OpenGate \/ (\E s \in Sess : InstallChain(s)) \/ Publish
     \/ (\E s \in Sess : HotUpdate(s)) \/ (\E s \in Sess : RemovePeer(s))
     \/ (\E s \in Sess : ReplacePeer(s)) \/ (\E s \in Sess : AddPeer(s))
-    \/ Advance \/ Commit \/ CloseGate \/ Release
+    \/ Advance \/ Commit \/ AskFile \/ FilePublished \/ CloseGate \/ Release
 Backward == Fail \/ (\E s \in Sess : UndoSession(s) \/ UndoFails(s)) \/ UndoContents \/ UndoAdvance
 Next == Begin \/ Forward \/ Backward \/ CloseEarly \/ FailStop
     \/ \E s \in Sess : Down(s) \/ Reconnect(s) \/ Accept(s) \/ Rebind(s)

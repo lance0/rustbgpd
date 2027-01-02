@@ -2484,7 +2484,7 @@ impl PeerManager {
             ));
         }
         let mut effect = ReconfigurePeerFailureEffect::NoEffect;
-        self.reconfigure_peer_classified(config, &mut effect, None)
+        self.reconfigure_peer_classified(config, &mut effect, None, false)
             .await
             .map_err(|error| match effect {
                 ReconfigurePeerFailureEffect::NoEffect => PeerReconfigureError::NoEffect(error),
@@ -2502,7 +2502,7 @@ impl PeerManager {
         config: PeerManagerNeighborConfig,
     ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
         let mut effect = ReconfigurePeerFailureEffect::NoEffect;
-        self.reconfigure_peer_classified(config, &mut effect, None)
+        self.reconfigure_peer_classified(config, &mut effect, None, false)
             .await
     }
 
@@ -2536,11 +2536,13 @@ impl PeerManager {
             .expect("one detached peer settles one delete"))
     }
 
+    /// An `undo` that fails does not put the previous neighbor back.
     async fn reconfigure_peer_classified(
         &mut self,
         mut config: PeerManagerNeighborConfig,
         effect: &mut ReconfigurePeerFailureEffect,
         rollback_config: Option<&crate::config::Config>,
+        undo: bool,
     ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
         let peer = config.key();
         #[cfg(any(test, debug_assertions))]
@@ -2588,61 +2590,42 @@ impl PeerManager {
                 effect,
             )
             .await?;
-        if let Err(add_error) = self.add_peer_with_admin_state(config, enabled).await {
-            return match self
+        let added = match self.add_peer_with_admin_state(config, enabled).await {
+            Ok(()) => self
+                .apply_reconfigured_peer_state(peer.clone(), graceful_shutdown)
+                .await
+                .map_err(|error| {
+                    format!("failed to restore runtime state for reconfigured peer {peer}: {error}")
+                }),
+            Err(error) => Err(format!("failed to add reconfigured peer {peer}: {error}")),
+        };
+        if let Err(error) = added {
+            if undo {
+                self.set_bfd_peer_disabled(peer.address, true);
+                *effect = ReconfigurePeerFailureEffect::CompensationAmbiguous;
+                self.invalidate_max_prefix_restart(&peer);
+                return Err(PeerLifecycleError::Internal(error));
+            }
+            let restored = self
                 .restore_reconfigured_peer(
                     peer.clone(),
-                    previous.clone(),
+                    previous,
                     was_enabled,
                     graceful_shutdown,
                     rollback_config,
                 )
-                .await
-            {
+                .await;
+            return Err(PeerLifecycleError::Internal(match restored {
                 Ok(()) => {
                     *effect = ReconfigurePeerFailureEffect::FullyCompensated;
-                    Err(PeerLifecycleError::Internal(format!(
-                        "failed to add reconfigured peer {peer}: {add_error}; previous peer restored"
-                    )))
+                    format!("{error}; previous peer restored")
                 }
                 Err(restore_error) => {
                     *effect = ReconfigurePeerFailureEffect::CompensationAmbiguous;
                     self.invalidate_max_prefix_restart(&peer);
-                    Err(PeerLifecycleError::Internal(format!(
-                        "failed to add reconfigured peer {peer}: {add_error}; restore previous peer failed: {restore_error}"
-                    )))
+                    format!("{error}; restore previous peer failed: {restore_error}")
                 }
-            };
-        }
-
-        if let Err(state_error) = self
-            .apply_reconfigured_peer_state(peer.clone(), graceful_shutdown)
-            .await
-        {
-            return match self
-                .restore_reconfigured_peer(
-                    peer.clone(),
-                    previous.clone(),
-                    was_enabled,
-                    graceful_shutdown,
-                    rollback_config,
-                )
-                .await
-            {
-                Ok(()) => {
-                    *effect = ReconfigurePeerFailureEffect::FullyCompensated;
-                    Err(PeerLifecycleError::Internal(format!(
-                        "failed to restore runtime state for reconfigured peer {peer}: {state_error}; previous peer restored"
-                    )))
-                }
-                Err(restore_error) => {
-                    *effect = ReconfigurePeerFailureEffect::CompensationAmbiguous;
-                    self.invalidate_max_prefix_restart(&peer);
-                    Err(PeerLifecycleError::Internal(format!(
-                        "failed to restore runtime state for reconfigured peer {peer}: {state_error}; restore previous peer failed: {restore_error}"
-                    )))
-                }
-            };
+            }));
         }
 
         self.replace_max_prefix_restart(&peer, &mut previous, replay, carried);
@@ -3178,7 +3161,7 @@ impl PeerManager {
         targets: Vec<PeerManagerNeighborConfig>,
     ) -> Result<Vec<PeerManagerNeighborConfig>, PeerReconfigureError> {
         match self
-            .apply_peer_reshape_snapshot_classified(targets, None, false)
+            .apply_peer_reshape_snapshot_classified(targets, None, false, false)
             .await
         {
             PeerReshapeSnapshotOutcome::Success(priors) => Ok(priors),
@@ -3195,29 +3178,37 @@ impl PeerManager {
     }
 
     /// Reshape every target peer as one operation: one import-roster
-    /// publication for the whole cohort and its compensation.
+    /// publication for the whole cohort and its compensation. An `undo` that
+    /// fails leaves the neighbors it replaced on the earlier configuration.
     pub(super) async fn apply_peer_reshape_snapshot_classified(
         &mut self,
         targets: Vec<PeerManagerNeighborConfig>,
         rollback_config: Option<&crate::config::Config>,
         listener_converged: bool,
+        undo: bool,
     ) -> PeerReshapeSnapshotOutcome {
         let batch = self.peers.begin_batch();
         let result = Box::pin(self.apply_peer_reshape_snapshot_unbatched(
             targets,
             rollback_config,
             listener_converged,
+            undo,
         ))
         .await;
         self.peers.end_batch(batch);
         result
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "every refusal before the first rebuild and every failure outcome are in one place"
+    )]
     async fn apply_peer_reshape_snapshot_unbatched(
         &mut self,
         targets: Vec<PeerManagerNeighborConfig>,
         rollback_config: Option<&crate::config::Config>,
         listener_converged: bool,
+        undo: bool,
     ) -> PeerReshapeSnapshotOutcome {
         let mut seen = BTreeSet::new();
         for target in &targets {
@@ -3280,7 +3271,7 @@ impl PeerManager {
             let peer = target.key();
             let mut effect = ReconfigurePeerFailureEffect::NoEffect;
             match self
-                .reconfigure_peer_classified(target, &mut effect, rollback_config)
+                .reconfigure_peer_classified(target, &mut effect, rollback_config, undo)
                 .await
             {
                 Ok(previous) => {
@@ -3290,6 +3281,16 @@ impl PeerManager {
                 }
                 Err(error) => {
                     let had_prior_effects = !priors.is_empty();
+                    if undo
+                        && (had_prior_effects
+                            || !matches!(effect, ReconfigurePeerFailureEffect::NoEffect))
+                    {
+                        return PeerReshapeSnapshotOutcome::CompensationAmbiguous(
+                            PeerLifecycleError::Internal(format!(
+                                "failed to reconfigure peer {peer}: {error}"
+                            )),
+                        );
+                    }
                     let undo_reads = if matches!(
                         effect,
                         ReconfigurePeerFailureEffect::CompensationAmbiguous

@@ -28,7 +28,9 @@ use rustbgpd_rib::PeerId;
 use std::collections::BTreeMap;
 
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
-use crate::peer_manager::generation::{CompensatedGeneration, ReloadGenerationOutcome};
+use crate::peer_manager::generation::{
+    CompensatedGeneration, GenerationTransaction, ReloadGenerationOutcome,
+};
 use rustbgpd_api::peer_types::{PeerInfo, PeerManagerOperatorQuery, ResolvedPeerPolicy};
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_rib::{
@@ -157,6 +159,8 @@ enum Drive {
     ConfiguredOwnerPublication,
     /// A reload commits a BFD membership change and awaits the BFD actor.
     BfdReload,
+    /// A config transaction's generation waits for its config file.
+    ConfigPublication,
     /// A reload or catalog change installs conditional advertisements.
     ConditionalInstall,
     /// A dynamic wire-history source went idle: its notification round
@@ -945,6 +949,19 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
+        site: "generation.rs::await_config_publication",
+        awaits: "the coordinator's rename and directory sync of the staged config file",
+        drive: Drive::ConfigPublication,
+        rib: RibHold::None,
+        session: answer_all,
+        additional_entry: None,
+        window: HELD_FOREVER,
+        // Every step has landed, so reads report the configuration the
+        // sessions run.
+        contract: Contract::Served,
+        completion: Completion::Finished,
+    },
+    WaitSite {
         site: "lifecycle.rs::pace_ipv6_unlock",
         awaits: "the RIB's turn with the IPv6 table of the edit's last unlocked neighbor",
         drive: Drive::Ipv6UnlockPacing,
@@ -1657,7 +1674,12 @@ fn target(address: IpAddr, import: bool, export: bool) -> ResolvedPeerPolicy {
     clippy::too_many_lines,
     reason = "the matrix drives the real policy and dataset generation entries, including compensation"
 )]
-async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> Result<(), String> {
+async fn drive(
+    manager: &mut PeerManager,
+    drive: Drive,
+    peers: [IpAddr; 2],
+    gate: &Gate,
+) -> Result<(), String> {
     let (targets, clean) = match drive {
         Drive::ForwardCohort { import_delta, .. } => (
             peers
@@ -1706,6 +1728,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         | Drive::MaxPrefixRestart
         | Drive::ConfiguredOwnerPublication
         | Drive::BfdReload
+        | Drive::ConfigPublication
         | Drive::ConditionalInstall
         | Drive::UpdateGroupSnapshot
         | Drive::ReplacePrimary
@@ -1938,6 +1961,20 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
                 .map_err(|error| error.to_string())?;
             assert_eq!(published, receipt);
             Ok(())
+        }
+        Drive::ConfigPublication => {
+            let (transaction, publication) = GenerationTransaction::new(false);
+            let candidate = manager.current_config.clone();
+            let publish = async {
+                publication.ready.await.unwrap();
+                gate.hold().await;
+                publication.published.send(Ok(())).unwrap();
+            };
+            let apply = Box::pin(manager.apply_transaction_generation(candidate, transaction));
+            match tokio::join!(apply, publish).0 {
+                ReloadGenerationOutcome::Applied(_) => Ok(()),
+                outcome => Err(format!("{outcome:?}")),
+            }
         }
         Drive::BfdReload => {
             let coupling = manager.bfd_coupling.as_mut().unwrap();
@@ -2303,6 +2340,12 @@ async fn run(row: &WaitSite) {
         | Drive::ReplacePrimary
         | Drive::PeerRemoval
         | Drive::UnboundRetention => {}
+        Drive::ConfigPublication => drop(manager.replace_current_config(load_test_config(
+            "[global]\nasn = 65001\nrouter_id = '10.0.0.1'\nlisten_port = 1179\n\
+             [global.telemetry]\nlog_format = 'json'\n\
+             [[neighbors]]\naddress = '10.39.0.1'\nremote_asn = 65002\n\
+             [[neighbors]]\naddress = '10.39.0.2'\nremote_asn = 65003\n",
+        ))),
         Drive::DampeningRetirement => {
             let admission = Box::pin(super::dampening_control::wire_history_admission()).await;
             let retiring = manager.peers.get_mut(&key(first)).unwrap();
@@ -2331,8 +2374,9 @@ async fn run(row: &WaitSite) {
     let import_roster = manager.import_roster();
     let peers = [first, second];
     let drive_kind = row.drive;
+    let drive_gate = gate.clone();
     let transaction = tokio::spawn(async move {
-        let result = drive(&mut manager, drive_kind, peers).await;
+        let result = drive(&mut manager, drive_kind, peers, &drive_gate).await;
         (manager, result)
     });
 
@@ -3444,6 +3488,7 @@ async fn serial_policy_walk_serves_reads(drive_kind: Drive, preflight: bool) {
                 &mut manager,
                 drive_kind,
                 [targets[0].address, targets[1].address],
+                &Gate::new(),
             )
             .await
         } else {
@@ -3662,6 +3707,7 @@ async fn expired_capacity_wait_finishes_its_admitted_read_without_late_dispatch(
                             failed_restore: false,
                         },
                         [peer.addr(), peer.addr()],
+                        &Gate::new(),
                     )
                     .await
                 }
@@ -4168,7 +4214,13 @@ async fn detached_snapshot_lets_the_reload_finish_while_a_session_reply_is_held(
     let (manager, operator_tx, mut first, _second) = detach_fixture(rib_tx, 4, 16);
     let transaction = tokio::spawn(async move {
         let mut manager = manager;
-        let result = drive(&mut manager, FORWARD_COHORT, [DETACH_FIRST, DETACH_SECOND]).await;
+        let result = drive(
+            &mut manager,
+            FORWARD_COHORT,
+            [DETACH_FIRST, DETACH_SECOND],
+            &Gate::new(),
+        )
+        .await;
         (manager, result)
     });
 

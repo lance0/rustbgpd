@@ -1373,7 +1373,12 @@ async fn reconfigure_peer_restores_previous_peer_when_replacement_add_fails() {
     candidate.policy.reject_retention.capacity += 1;
     mgr.replace_current_config(candidate.clone());
     let outcome = mgr
-        .apply_peer_reshape_snapshot_classified(vec![replacement], Some(&prior_config), false)
+        .apply_peer_reshape_snapshot_classified(
+            vec![replacement],
+            Some(&prior_config),
+            false,
+            false,
+        )
         .await;
     let crate::peer_manager::lifecycle::PeerReshapeSnapshotOutcome::FullyCompensated(error) =
         outcome
