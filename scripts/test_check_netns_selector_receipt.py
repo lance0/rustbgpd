@@ -50,10 +50,12 @@ def unselected(root):
     script = "\n".join(
         line for line in (root / HARNESS).read_text().splitlines()
         if (case := re.match(r"    (\w+)\)", line)) and case[1] in {*BASE, *VRF, *release})
-    filters = [word for value in re.findall(r'FILTER="([^"$]*)"', script)
-               for word in value.split() if "::" in word]
+    # The script runs a daemon test named in FILTER alone with --exact.
+    exact = re.findall(r'\bFILTER="([^"$]*)"', script)
+    parts = [word for value in re.findall(r'RUSTBGPD_TEST_FILTER="([^"$]*)"', script)
+             for word in value.split()]
     missing = {name for name in gated_tests(root)
-               if not any(word in name for word in filters)}
+               if name not in exact and not any(part in name for part in parts)}
     binaries = set(re.findall(r'RUSTBGPD_TEST_BIN="(\w+)"', script))
     return missing | {path.stem for path in (root / "tests").glob("*.rs")
                       if GATE.search(path.read_text()) and path.stem not in binaries}
@@ -70,11 +72,12 @@ class DaemonTestsAreSelectedTest(unittest.TestCase):
             for name, text in {
                 HARNESS: '    fib_runtime) RUSTBGPD_TEST_FILTER="fib::tests::netns_" ;;\n'
                          '    core_isolation) RUSTBGPD_TEST_BIN="known" ;;\n'
-                         '    srv6) FILTER="srv6::tests::netns_" ;;\n'
-                         '    never_run) FILTER="bfd::netns_" ;;\n',
+                         '    srv6) FILTER="srv6::tests::netns_c" ;;\n'
+                         '    never_run) RUSTBGPD_TEST_FILTER="bfd::netns_" ;;\n',
                 CANDIDATE: 'NETNS_TESTS = {"srv6": ("x",)}\n',
                 "src/bfd.rs": "#[test]\nfn netns_gate_in_a_helper() {\n}\n",
-                "src/srv6/tests.rs": "#[test]\nfn netns_c() {\n    in_netns(1);\n}\n",
+                "src/srv6/tests.rs": "#[test]\nfn netns_c() {\n    in_netns(1);\n}\n"
+                                     "#[test]\nfn netns_c_again() {\n    in_netns(1);\n}\n",
                 "src/fib.rs": "mod tests {\n    #[test]\n    fn netns_a() {\n"
                               "        if !netns_gate() {\n        }\n    }\n"
                               "    #[test]\n    fn plain() {\n    }\n"
@@ -93,7 +96,8 @@ class DaemonTestsAreSelectedTest(unittest.TestCase):
             self.assertEqual(
                 unselected(root),
                 {"bfd::netns_gate_in_a_helper", "fib::tests::other",
-                 "fib::tests::recursive::netns_b", "new"},
+                 "fib::tests::recursive::netns_b", "new",
+                 "srv6::tests::netns_c_again"},
             )
 
 
