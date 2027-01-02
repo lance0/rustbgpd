@@ -6471,11 +6471,23 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
         .chain(removed)
         .collect();
     let mut note = String::new();
-    if diff.srv6_runtime_change.is_live() {
-        note.push_str(
-            "Apply the SRv6 VPN-edge sections ([[vrfs]], [srv6], [[srv6_locators]]) \
-             separately from other runtime changes.\n",
-        );
+    let change = diff.srv6_runtime_change;
+    if change.is_live() {
+        let sections = [
+            (change.vrfs, "[[vrfs]]"),
+            (change.srv6, "[srv6]"),
+            (change.srv6_locators, "[[srv6_locators]]"),
+        ];
+        note.push_str("Apply ");
+        let mut separator = "";
+        for (part, name) in sections {
+            if part.is_live() {
+                note.push_str(separator);
+                note.push_str(name);
+                separator = ", ";
+            }
+        }
+        note.push_str(" separately from other runtime changes.\n");
     }
     if !neighbors.is_empty() {
         note.push_str("Neighbors in this change: ");
