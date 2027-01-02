@@ -1,6 +1,7 @@
 //! Local dataplane responsibility and uncertain effects for outgoing GR/LLGR.
 
 use std::sync::RwLock;
+use std::time::Instant;
 
 use rustbgpd_transport::LocalForwardingState;
 use rustbgpd_wire::{Afi, Safi};
@@ -39,12 +40,25 @@ const VPN_FAMILIES: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv6, 
 /// One snapshot of committed responsibility and possible unconfirmed effects.
 #[derive(Debug)]
 struct Roles {
-    // These marks only accumulate until a clean start, even after reload.
-    fib_recovery: [bool; 2],
+    recovery: [bool; 4],
     srv6_edge: bool,
     committed: [bool; 3],
     potential: [bool; 3],
     evpn_uncertain: bool,
+}
+
+/// The FIB worker can discover withdrawals after peer startup on a dual-stack
+/// installer. Record them before it can drain the ownership file. The wait for
+/// the disk is bounded: the callers run at startup and in the FIB task.
+pub(crate) trait RecoveryWriter: std::fmt::Debug + Send + Sync {
+    fn record(&self, families: [bool; 4], until: Instant);
+}
+
+#[derive(Debug)]
+pub(crate) struct RestartLoss {
+    pub(crate) inherited: [Option<Instant>; 4],
+    pub(crate) until: Instant,
+    pub(crate) writer: Box<dyn RecoveryWriter>,
 }
 
 /// OPEN emission never takes config-transaction or EVPN planning locks.
@@ -64,6 +78,7 @@ struct Roles {
 #[derive(Debug)]
 pub(crate) struct ForwardingState {
     blackhole: bool,
+    restart: Option<RestartLoss>,
     // IPv4 unicast, IPv6 unicast, EVPN. Both capabilities use one snapshot.
     roles: RwLock<Roles>,
     settlement: Option<rustbgpd_api::runtime_config_settlement::RuntimeConfigSettlementWatchdog>,
@@ -74,8 +89,9 @@ impl ForwardingState {
         let kernel = configured_kernel_families(config);
         Self {
             blackhole: config.global.honor_blackhole && config.global.install_blackhole_discard,
+            restart: None,
             roles: RwLock::new(Roles {
-                fib_recovery: [false; 2],
+                recovery: [false; 4],
                 srv6_edge: !config.vrfs.is_empty(),
                 committed: [
                     kernel.contains(&(Afi::Ipv4, Safi::Unicast)),
@@ -98,17 +114,29 @@ impl ForwardingState {
     }
 
     pub(crate) fn record_fib_recovery(&self, withdrawing: [bool; 2]) {
-        self.remember_forwarding(withdrawing, false);
+        self.record_recovery([withdrawing[0], withdrawing[1], false, false]);
     }
 
-    fn remember_forwarding(&self, withdrawing: [bool; 2], srv6_edge: bool) {
+    pub(crate) fn with_restart_loss(mut self, restart: RestartLoss) -> Self {
+        self.restart = Some(restart);
+        self
+    }
+
+    pub(crate) fn record_recovery(&self, families: [bool; 4]) {
+        if !families.contains(&true) {
+            return;
+        }
+        // First in memory: an OPEN during a slow write must not claim the family.
         let mut roles = self
             .roles
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        roles.srv6_edge |= srv6_edge;
-        for (marked, removed) in roles.fib_recovery.iter_mut().zip(withdrawing) {
+        for (marked, removed) in roles.recovery.iter_mut().zip(families) {
             *marked |= removed;
+        }
+        drop(roles);
+        if let Some(restart) = &self.restart {
+            restart.writer.record(families, restart.until);
         }
     }
 
@@ -120,10 +148,15 @@ impl ForwardingState {
         self
     }
 
-    // Keep VPN F clear through the last removal; only a clean start can restore it.
+    /// A VRF is configured for `SRv6`, or its routes and SIDs are not gone yet.
+    /// Both callers hold the watch channel of the plan, so a removal that ends
+    /// late can't clear the mark of a VRF added after it.
     #[cfg(target_os = "linux")]
-    pub(crate) fn remember_srv6(&self) {
-        self.remember_forwarding([false; 2], true);
+    pub(crate) fn set_srv6(&self, edge: bool) {
+        self.roles
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .srv6_edge = edge;
     }
 
     fn fenced(&self) -> bool {
@@ -247,8 +280,13 @@ impl Drop for EvpnAttempt<'_> {
     }
 }
 
-impl LocalForwardingState for ForwardingState {
-    fn kernel_families(&self) -> Vec<(Afi, Safi)> {
+impl ForwardingState {
+    // Never renew an inherited loss just because this process stops too.
+    pub(crate) fn shutdown_families(&self) -> [bool; 4] {
+        self.snapshot(None)
+    }
+
+    fn snapshot(&self, now: Option<Instant>) -> [bool; 4] {
         let roles = self
             .roles
             .read()
@@ -257,23 +295,39 @@ impl LocalForwardingState for ForwardingState {
         // linearization point relative to publication and fence transitions.
         let fenced = self.fenced();
         let mut kernel = roles.committed;
-        for (installs, removed) in kernel.iter_mut().zip(roles.fib_recovery) {
-            *installs |= removed;
-        }
         for (index, installs) in kernel.iter_mut().enumerate() {
             if fenced || (index == 2 && roles.evpn_uncertain) {
                 *installs |= roles.potential[index];
             }
         }
-        let srv6_edge = roles.srv6_edge;
+        let mut result = [kernel[0], kernel[1], kernel[2], roles.srv6_edge];
+        let recovery = roles.recovery;
         drop(roles);
+        if let Some(now) = now {
+            for (i, flag) in result.iter_mut().enumerate() {
+                *flag |= match &self.restart {
+                    Some(loss) => {
+                        loss.inherited[i].is_some_and(|end| now < end)
+                            || (recovery[i] && now < loss.until)
+                    }
+                    None => recovery[i],
+                };
+            }
+        }
+        result
+    }
+}
+
+impl LocalForwardingState for ForwardingState {
+    fn kernel_families(&self) -> Vec<(Afi, Safi)> {
+        let [v4, v6, evpn, srv6_edge] = self.snapshot(Some(Instant::now()));
         [
             (Afi::Ipv4, Safi::Unicast),
             (Afi::Ipv6, Safi::Unicast),
             (Afi::L2Vpn, Safi::Evpn),
         ]
         .into_iter()
-        .zip(kernel)
+        .zip([v4, v6, evpn])
         .filter_map(|(family, installs)| installs.then_some(family))
         .chain(VPN_FAMILIES.into_iter().filter(|_| srv6_edge))
         .collect()
@@ -283,6 +337,56 @@ impl LocalForwardingState for ForwardingState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restart_losses_expire_without_clearing_committed_roles() {
+        #[derive(Debug)]
+        struct Writer;
+        impl RecoveryWriter for Writer {
+            fn record(&self, families: [bool; 4], _: Instant) {
+                assert_eq!(families, [false, true, false, false]);
+            }
+        }
+        let before = Instant::now();
+        let end = before + std::time::Duration::from_millis(1);
+        let state = ForwardingState::new(&config("")).with_restart_loss(RestartLoss {
+            inherited: [Some(end), None, None, Some(end)],
+            until: end,
+            writer: Box::new(Writer),
+        });
+        state.record_fib_recovery([false, true]);
+        state.publish_evpn(true);
+        assert_eq!(state.snapshot(Some(before)), [true; 4]);
+        assert_eq!(state.snapshot(Some(end)), [false, false, true, false]);
+    }
+
+    #[test]
+    fn an_open_during_the_write_of_a_recovery_does_not_claim_the_family() {
+        use std::sync::{Arc, Mutex, mpsc};
+        #[derive(Debug)]
+        struct Slow(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+        impl RecoveryWriter for Slow {
+            fn record(&self, _: [bool; 4], _: Instant) {
+                self.0.send(()).unwrap();
+                let _ = self.1.lock().unwrap().recv();
+            }
+        }
+        let (writes, writing) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let state = Arc::new(
+            ForwardingState::new(&config("")).with_restart_loss(RestartLoss {
+                inherited: [None; 4],
+                until: Instant::now() + std::time::Duration::from_mins(2),
+                writer: Box::new(Slow(writes, Mutex::new(released))),
+            }),
+        );
+        let recovering = Arc::clone(&state);
+        let task = std::thread::spawn(move || recovering.record_fib_recovery([false, true]));
+        writing.recv().unwrap();
+        let during = state.kernel_families();
+        drop(release);
+        task.join().unwrap();
+        assert_eq!(during, [(Afi::Ipv6, Safi::Unicast)]);
+    }
 
     fn config(extra: &str) -> Config {
         toml::from_str(&format!(
@@ -296,7 +400,7 @@ mod tests {
     fn recovery_marks_accumulate_across_families_and_publication() {
         let state = ForwardingState::new(&config(""));
         state.record_fib_recovery([true, false]);
-        state.remember_srv6();
+        state.set_srv6(true);
         state.record_fib_recovery([false, true]);
         state.publish_fib(&[]);
         state.publish_evpn(false);

@@ -1282,6 +1282,39 @@ fn grpc_bind_failure_exits_nonzero() {
     );
 }
 
+/// The failed start stops like any other and withdraws the kernel routes that
+/// a crash left behind. The next start has to know that, whatever its config.
+#[test]
+fn a_failed_start_records_the_forwarding_that_it_ends() {
+    let temp = private_tempdir();
+    let occupied = TcpListener::bind("127.0.0.1:0").expect("bind occupied port");
+    let grpc_port = occupied.local_addr().unwrap().port();
+    let config_path = write_config(temp.path(), grpc_port, DAEMON_CHOOSES);
+    add_loopback_neighbor(&config_path);
+    let mut config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("graceful_restart = false", "graceful_restart = true");
+    config.push_str(
+        "\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n\
+         families = [\"ipv6_unicast\"]\n",
+    );
+    std::fs::write(&config_path, config).unwrap();
+
+    let mut daemon = spawn_daemon(temp.path(), &config_path);
+    let status = daemon.wait_within(Duration::from_secs(120));
+    let logs = daemon.logs();
+    assert_eq!(status.code(), Some(1), "{logs}");
+    assert!(
+        logs.contains("shutdown after gRPC service startup failure"),
+        "{logs}"
+    );
+    let runtime = temp.path().join("runtime");
+    assert!(runtime.join("gr-loss-ipv6.toml").exists(), "{logs}");
+    assert!(!runtime.join("gr-loss-ipv4.toml").exists(), "{logs}");
+    // A failed start is not a planned restart.
+    assert!(!runtime.join("gr-restart.toml").exists(), "{logs}");
+}
+
 #[test]
 fn rib_manager_panic_drains_established_peer_and_exits_nonzero() {
     let temp = private_tempdir();

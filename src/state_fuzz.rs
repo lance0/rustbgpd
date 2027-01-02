@@ -191,6 +191,11 @@ fn marker_from_valid(marker: &ValidGrRestartMarker) -> Result<GrRestartMarker, S
         boottime_offset_secs,
         boottime_offset_nanos,
         expires_at_boottime_ms,
+        duration_ms: marker
+            .duration
+            .map(|duration| u64::try_from(duration.as_millis()))
+            .transpose()
+            .map_err(|_| "duration does not fit milliseconds".to_string())?,
     })
 }
 
@@ -199,6 +204,7 @@ fn same_valid_marker(a: &ValidGrRestartMarker, b: &ValidGrRestartMarker) -> bool
         && a.expires_at == b.expires_at
         && a.checkpoint_generation == b.checkpoint_generation
         && a.clock_domain == b.clock_domain
+        && a.duration == b.duration
 }
 
 /// Exercise the real `gr-restart.toml` file reader and the production

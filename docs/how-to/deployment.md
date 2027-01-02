@@ -3249,6 +3249,7 @@ the locator in the new directory.
 | Path | Purpose | Survives restart |
 |---|---|---|
 | `gr-restart.toml` | Graceful Restart coordination marker. With GR enabled, the daemon attempts to write it at shutdown. A valid, unexpired marker allows the next process to set the R-bit in OPEN. | Yes |
+| `gr-loss-ipv4.toml`, `gr-loss-ipv6.toml`, `gr-loss-evpn.toml`, `gr-loss-vpn.toml` | Address families whose forwarding ended with an earlier stop or cleanup, and until when a neighbor may hold the old routes. Written only if the daemon forwarded for the family. If deleted: after a change of the config, the next OPEN can claim that forwarding survived. | Yes; removed by the first start after their time |
 | `stream-plan-v1/` | Private folder for the candidates of `rbgp config plan` and `rbgp config apply`, each in a file that is unlinked before it is written. A crash can leave an empty `.candidate-*` file, which is never read. | Yes, but plan tokens do not; created again at start if missing |
 | `warm-bundle-v1/` | Optional owner-private shutdown checkpoint (`manifest.json` plus a content-addressed MRT artifact). Published only when `warm_cache_checkpoint_on_shutdown = true`; not restored on startup. | Yes |
 | `<runtime_state_dir>/commit-confirm-journal.json` | Retired locator-free v1/v2 authority; secret-bearing normalized TOML. Its presence makes v0.65.0 and every later release refuse boot untouched. | Until recovery with rustbgpd v0.64.0 or operator-proven terminal deletion |

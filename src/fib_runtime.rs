@@ -15288,6 +15288,75 @@ metric = 200
         }
     }
     #[tokio::test]
+    async fn review_clean_stop_then_offline_removal() {
+        use crate::forwarding_state::ForwardingState;
+        use rustbgpd_transport::LocalForwardingState;
+        use std::os::unix::fs::PermissionsExt as _;
+        for clean in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fib-owned.json");
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let pinned = Arc::new(crate::PinnedRuntimeStateDirectory::prepare(dir.path()).unwrap());
+            let store = crate::GrRestartMarkerStore::new(pinned.clone());
+            let a = table("a", 1000, 200, &["ipv4_unicast"]);
+            let b = table("b", 1001, 200, &["ipv6_unicast"]);
+            let row = fib_route_in("b", 1001, 200, v6(64), ip("2001:db8::2"));
+            let mut config: crate::config::Config = toml::from_str("[global]\nasn=65001\nrouter_id='10.0.0.1'\nlisten_port=179\n[global.telemetry]\nlog_format='json'").unwrap();
+            config.fib_tables = vec![a.clone(), b];
+            let mut owned = FibOwnedState {
+                routes: BTreeMap::from([(row.key, row.clone())]),
+                ..Default::default()
+            };
+            if !clean {
+                owned.transition_tables.push(a.clone());
+            }
+            write_owned_state(&path, &config.fib_tables, &owned).unwrap();
+            let duration = Duration::from_mins(2);
+            let until = std::time::Instant::now() + duration;
+            if clean {
+                store.write_selected(duration, None).unwrap();
+                store.record_losses(ForwardingState::new(&config).shutdown_families(), duration);
+            } else {
+                config.fib_tables.pop();
+            }
+            let mut cfg = config_with(config.fib_tables.clone());
+            cfg.owned_state_path = Some(path.clone());
+            let state = ForwardingState::new(&config).with_restart_loss(store.restart_loss(until));
+            let mut loaded = load_recovery(&cfg, Some(&state));
+            let mut fib = FakeFib::default();
+            fib.kernel.routes.insert(
+                row.key,
+                FibKernelRoute {
+                    target: row.target.clone(),
+                    protocol: row.protocol,
+                },
+            );
+            let remaining = DrainProgress::new(&loaded);
+            drain_owned_with_events(
+                &cfg,
+                &mut fib,
+                &metrics(),
+                &watch::channel(Arc::default()).0,
+                &broadcast::channel(16).0,
+                &mut loaded,
+                &remaining,
+            )
+            .await;
+            assert!(!fib.kernel.routes.contains_key(&row.key));
+            assert!(load_owned_state(&cfg).routes.is_empty());
+            config.fib_tables = vec![a];
+            let next = crate::GrRestartMarkerStore::new(pinned);
+            assert_eq!(next.read().unwrap().is_some(), clean);
+            let after = ForwardingState::new(&config).with_restart_loss(next.restart_loss(until));
+            assert_eq!(
+                after.kernel_families(),
+                [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+                "clean={clean}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn recovery_flag_excludes_offline_edits_and_unreadable_receipts() {
         use rustbgpd_transport::LocalForwardingState;
         for case in [StartupCase::Ordinary, StartupCase::Unreadable] {

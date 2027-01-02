@@ -30,18 +30,19 @@ use tracing::{error, warn};
 use crate::{
     PinnedRuntimeStateDirectory,
     config::{ResolvedSrv6, ResolvedVrf, VrfSidBehavior},
+    forwarding_state::ForwardingState,
 };
 use receipt::{Claim, Receipts};
 
 // Check names once before the first OPEN. Without records there is no
 // need to read the boot ID or network namespace at activation.
 pub(super) fn check_startup_receipts(
-    state: &crate::forwarding_state::ForwardingState,
+    state: &ForwardingState,
     directory: &PinnedRuntimeStateDirectory,
 ) -> bool {
     let recover = receipt::may_have_records(directory);
     if recover {
-        state.remember_srv6();
+        state.record_recovery([false, false, false, true]);
     }
     recover
 }
@@ -160,6 +161,7 @@ impl Handle {
 pub(super) fn spawn(
     plans: watch::Receiver<Arc<ResolvedSrv6>>,
     recover: bool,
+    forwarding: &Arc<ForwardingState>,
     rib: &Rib,
     directory: &Arc<PinnedRuntimeStateDirectory>,
 ) -> Handle {
@@ -169,6 +171,7 @@ pub(super) fn spawn(
     let stop = CancellationToken::new();
     let owner = Owner {
         plans,
+        forwarding: forwarding.clone(),
         rib: rib.clone(),
         directory: directory.clone(),
         publish,
@@ -186,6 +189,7 @@ pub(super) fn spawn(
 
 struct Owner {
     plans: watch::Receiver<Arc<ResolvedSrv6>>,
+    forwarding: Arc<ForwardingState>,
     rib: Rib,
     directory: Arc<PinnedRuntimeStateDirectory>,
     publish: watch::Sender<Vec<VrfState>>,
@@ -243,6 +247,13 @@ impl Owner {
                 }
                 Ok(None) => {
                     startup = false;
+                    // The last VRF is gone: its routes are withdrawn and no
+                    // SID or receipt is left.
+                    let current = self.plans.borrow();
+                    if current.vrfs.is_empty() {
+                        self.forwarding.set_srv6(false);
+                    }
+                    drop(current);
                     publish_status(&self.publish, &vrfs);
                 }
                 Err(reason) => {
