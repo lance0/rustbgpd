@@ -657,11 +657,17 @@ the optional `vrf` field beside it. Address strings never contain the VRF.
   is never selected instead. A VRF without a route table is `NOT_FOUND`.
 - **Responses.** `NeighborConfig`, `SessionEvent`, `NotificationEvent` and
   `PolicyEvent` name the VRF. `ListNeighbors` returns the neighbors of every
-  table.
+  table. Key rows by VRF as well as address and interface. An unfiltered
+  `WatchEvents` can include those VRF events; filtering by `neighbor_address`
+  selects the global peer.
 - **Not covered.** `AddNeighbor` refuses `vrf`, `DeleteNeighbor` and
   `ReplayOutbound` have no such field, and a neighbor comparison inside a VRF is
   refused. Route events, per-term policy hit counters and export dispositions
   leave these neighbors out.
+
+Before sending a VRF request, verify that the daemon understands `vrf`.
+An older daemon can ignore the field and act on the global neighbor at
+the same address. `rbgp` checks support first. Do not retry without `vrf`.
 
 ---
 
@@ -1492,8 +1498,9 @@ advice says recovery is required and that retrying or confirming will not help.
 
 Abort and timer rollback do not depend on the runtime snapshot token. The
 token is a Plan→Apply change detector for callers: it covers the runtime config
-and the live update-group membership, so a session going up or down changes
-it, and a caller's Plan, Apply, or `RollbackConfigTransaction` holding the older
+and the global RIB's live update-group membership. A change in that
+membership invalidates it; a VRF session flap alone does not. A caller's
+Plan, Apply, or `RollbackConfigTransaction` holding the older
 token still fails with `FAILED_PRECONDITION` and must re-plan. A SIGHUP that
 accepts an edit into the file changes it too, even if the edit waits for a
 restart, because the apply would remove an edit that the plan did not name. A
@@ -5412,9 +5419,9 @@ reconciles after reconnecting to the daemon. A `ControlService.GetHealth`
 reconcile at once, not the detector: a poll can see a restarted daemon whose
 uptime has already passed the previous reading. A
 [leased](#leased-injection) controller gets a stronger signal: renewing a
-lease generation from before the restart fails. To list exactly the injected
+lease generation from before the restart fails. To list only injected
 routes, call `RibService.ListReceivedRoutes` with
-`neighbor_address: "0.0.0.0"`.
+`neighbor_address: "0.0.0.0"` and skip rows with `configured = true`.
 
 #### Export read-back
 
@@ -6660,8 +6667,9 @@ without plain VRFs omit the breakdown.
 
 ### Health check
 
-`GetHealth.healthy=true` means the core peer-manager and RIB snapshot was
-obtained. It does not assert that every BGP session or the dataplane is healthy.
+`GetHealth.healthy=true` means the peer manager and the global RIB answered.
+HTTP `/readyz` also probes the VRF RIBs. Neither result asserts that every
+BGP session or the dataplane is healthy.
 Failure to obtain the snapshot returns an RPC error, rather than a successful
 `healthy=false` response. When the peer manager or the RIB misses the 200 ms
 core-probe deadline, the error is `UNAVAILABLE`. A reply first observed after
@@ -6683,7 +6691,7 @@ the daemon found a reason at startup. It does not change `healthy`. Like
 `[[fib_tables]]`, this field is alpha.
 `daemon_version` gives the daemon package version; an older daemon can
 leave it empty. `active_peers` counts managed peers whose session reports
-`Established`, including dynamically admitted peers.
+`Established`, including dynamically admitted peers and VRF neighbors.
 Each session publishes its state on every FSM transition and clears it when it
 ends, and the peer manager counts from that published state without querying
 any session, so a session busy writing a large export burst is still counted.

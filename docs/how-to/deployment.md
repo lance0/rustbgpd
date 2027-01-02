@@ -3256,7 +3256,8 @@ both of these are true:
   prefix in `fib-owned.json.delta` first. Its last entry for them replaces the
   one in `fib-owned.json`. If that entry has neither `previous` nor `attempted`,
   rustbgpd no longer owns the route: leave it. Ignore the delta if its
-  `base_generation` differs from the one in `fib-owned.json`.
+  `base_generation` differs from the one in `fib-owned.json`. For a VRF,
+  use `fib-owned-vrf-NAME.json` and its own delta instead.
 
 A `.stale` copy is not proof. It can name routes that rustbgpd gave up and
 another program installed since. Use it only to find routes to ask about.
@@ -3289,7 +3290,7 @@ the locator in the new directory.
 | `<recorded config target>.unconfirmed-<16 hex digits>` | Unconfirmed config that a boot revert moved aside; can hold secrets. The daemon never deletes it. If deleted: only that copy is lost. | Yes |
 | `config-last-persist` | Modification time of the config file when the daemon last read or wrote it. Only `rbgp doctor` reads it. If deleted: `rbgp doctor` compares with the daemon's start time and can report the daemon's own config write as an outside change, until the next start, reload or config write creates the file again. | Yes; rewritten at start |
 | `config-history/*` | Last 20 owner-private JSON rows for `rbgp config history`; newest is index 0. v2/v4 payloads retain secret-bearing TOML up to 10 MiB and hash external sources without archiving them. Rollback requires matching live sources. Larger snapshots get v3/v5 metadata rows (at most 64 KiB) without payloads, source rosters or rollback capability. v4/v5 add the recorded principal. History is independent of commit-confirm recovery. Retired TOML files are ignored and retained. | Yes |
-| `fib-owned.json` | [Unicast FIB ownership record](../reference/configuration.md#kernel-route-records). Keep it with the delta. | Yes |
+| `fib-owned.json`, `fib-owned-vrf-NAME.json` | [Unicast FIB ownership record](../reference/configuration.md#kernel-route-records). Keep each with its own delta. The following suffixes apply to both. | Yes |
 | `fib-owned.json.delta` | Changes since the full receipt. See [rollback with kernel route tables](#rollback-with-kernel-route-tables). | Until the next full receipt |
 | `fib-owned.json.delta.stale` | Changes set aside at startup. Diagnostic only. | Yes; replaced by the next one |
 | `fib-owned.json.stale` | Receipt set aside or copied during [recovery](../reference/configuration.md#recovering-kernel-routes). Diagnostic only. | Yes; replaced by the next one |

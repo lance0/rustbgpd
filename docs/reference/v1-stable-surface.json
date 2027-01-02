@@ -198,6 +198,7 @@
       {"path": "Config.vrfs", "classification": "alpha"},
       {"path": "DynamicNeighborConfig.bfd", "classification": "outside_v1"},
       {"path": "Global.multipath_relax", "classification": "alpha"},
+      {"path": "Global.next_hop_tracking", "classification": "alpha"},
       {"path": "Neighbor.allow_own_as", "classification": "outside_v1"},
       {"path": "Neighbor.as_override", "classification": "outside_v1"},
       {"path": "Neighbor.bfd", "classification": "outside_v1"},

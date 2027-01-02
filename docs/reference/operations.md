@@ -650,7 +650,8 @@ If the rollback replaces a disabled dynamic peer and then fails on another
 neighbor, its router can reconnect enabled until the abort is retried or the
 daemon restarts and boot-reverts; a successful retry puts the static neighbor
 back disabled.
-(A caller's own Plan→Apply token does go stale on those events; re-plan.)
+(Re-plan if the global RIB's update-group membership changes: that makes
+a caller's Plan→Apply token stale. A VRF session flap alone does not.)
 Losing Route Refresh inside the window does not block it either: the rollback
 restores the prior import policy and applies it to the routes that the session
 kept (`retain_pre_policy`), or asks the peer to resend them. This is decided
@@ -1862,9 +1863,9 @@ chain, etc.).
 | Config plan uploads | `<runtime_state_dir>/stream-plan-v1/` | Created at startup, mode `0700`. Holds the candidate of `rbgp config plan` or `rbgp config apply` while the daemon reads it, in a file that is already unlinked. After a restart the folder is used again; its plan tokens are forgotten. An empty `.candidate-*` file left by a crash is never read | While stopped: created again at start. While running: these commands fail until the daemon restarts |
 | Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot | No effect on routing or startup |
 | General FIB receipt | `<runtime_state_dir>/fib-owned.json`, and `fib-owned-vrf-NAME.json` for a VRF with BGP neighbors | [Kernel route records](configuration.md#kernel-route-records), including pending installs and replacements | Without the receipt, the next start treats remaining routes as foreign |
-| General FIB changes | `<runtime_state_dir>/fib-owned.json.delta` | Changes since the full receipt. Keep the files together | Without the delta, the next start can miss new or changed routes. See [rollback](../how-to/deployment.md#rollback-with-kernel-route-tables) |
-| Stale FIB changes | `<runtime_state_dir>/fib-owned.json.delta.stale` | Unusable or superseded changes | Diagnostic only |
-| Stale FIB receipt | `<runtime_state_dir>/fib-owned.json.stale` | Unusable receipt or a copy from before a table change | Diagnostic only |
+| General FIB changes | `<runtime_state_dir>/fib-owned.json.delta`, `fib-owned-vrf-NAME.json.delta` | Changes since the full receipt. Keep the files together | Without the delta, the next start can miss new or changed routes. See [rollback](../how-to/deployment.md#rollback-with-kernel-route-tables) |
+| Stale FIB changes | `<runtime_state_dir>/fib-owned.json.delta.stale`, `fib-owned-vrf-NAME.json.delta.stale` | Unusable or superseded changes | Diagnostic only |
+| Stale FIB receipt | `<runtime_state_dir>/fib-owned.json.stale`, `fib-owned-vrf-NAME.json.stale` | Unusable receipt or a copy from before a table change | Diagnostic only |
 | SRv6 service SIDs | `<runtime_state_dir>/srv6-v1-*` | One ownership record per local SID, tied to the boot and network namespace | Without a matching record a leftover SID can block VRF readiness |
 | SRv6 imports | `<runtime_state_dir>/srv6-encap-v1-*` | Ownership records for imported routes by Linux table | Without proof of ownership the daemon can leave tunnels in the table. See [recovery and cleanup](../how-to/srv6-vpn-edge.md#check-readiness-and-recovery) |
 | BLACKHOLE owned-state | `<runtime_state_dir>/blackhole-owned.json` | Exact daemon-owned BLACKHOLE prefixes; written before installs and after removals, mode `0600` (ADR-0060) | While stopped: routes left in the kernel are treated as foreign and never removed. While running: the daemon stops changing BLACKHOLE routes until it restarts |
@@ -3894,8 +3895,8 @@ identifies the peer the same way, never by the transport endpoint's
 `addr:port`. `sum by (peer)` therefore returns one series per peer, and a
 `by (peer)` join across any two families matches.
 
-- A numbered neighbor's value is its bare address: `192.0.2.1` or
-  `2001:db8::1`.
+- A numbered global neighbor uses its bare address: `192.0.2.1` or `2001:db8::1`.
+  A VRF neighbor adds a prefix, for example `vrf=blue/192.0.2.2`.
 - An IPv6 link-local neighbor's value is its scoped address, `addr%interface`,
   for example `fe80::1%eth0`. The scope is always present, even when no other
   neighbor uses that address, so adding a second neighbor never renames the
@@ -4090,7 +4091,7 @@ name it.
 | Metric | What it tells you |
 |--------|-------------------|
 | `bgp_rib_loc_prefixes{family}` | Loc-RIB size (best paths) by canonical family: `ipv4_unicast`, `ipv6_unicast`, `ipv4_flowspec`, `ipv6_flowspec`, `l2vpn_evpn`, `linkstate`, `linkstate_vpn`, `l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `rtc`, `l3vpn_ipv4_flowspec`, `l3vpn_ipv6_flowspec`. A family's series appears after the RIB publishes a count for that family, so families not yet counted are absent: the IPv4 and IPv6 unicast series can be absent until the first unicast count update, and the other non-VPN families appear when their table is counted. The two VPN FlowSpec series count selected local IPv4 and IPv6 VPN rules separately from global rules and are exported at 0 from startup. Summing every present `family` gives the whole Loc-RIB |
-| `bgp_rib_prefixes{peer,family}` | Adj-RIB-In size per peer (received) by canonical family: `ipv4_unicast`, `ipv6_unicast`, `l2vpn_evpn`, `ipv4_flowspec` and `ipv6_flowspec`, each Add-Path path counted individually. The synthetic peer `0.0.0.0` reports locally injected unicast and FlowSpec rules, including rules not selected into Loc-RIB; its `l3vpn_ipv4_flowspec` and `l3vpn_ipv6_flowspec` series count local VPN rules across RDs separately from global IPv4/IPv6 rules. Counts update on injection, deletion and lease expiry. Received VPN FlowSpec is discarded, and VPN unicast, labeled-unicast, BGP-LS and RTC routes are not counted here |
+| `bgp_rib_prefixes{peer,family}` | Adj-RIB-In size per peer (received) by canonical family: `ipv4_unicast`, `ipv6_unicast`, `l2vpn_evpn`, `ipv4_flowspec` and `ipv6_flowspec`, each Add-Path path counted individually. The synthetic peer `0.0.0.0` reports configured and injected unicast routes and locally injected FlowSpec rules, including rules not selected into Loc-RIB; its `l3vpn_ipv4_flowspec` and `l3vpn_ipv6_flowspec` series count local VPN rules across RDs separately from global IPv4/IPv6 rules. Counts update on network configuration changes, injection, deletion and lease expiry. Received VPN FlowSpec is discarded, and VPN unicast, labeled-unicast, BGP-LS and RTC routes are not counted here |
 | `bgp_rib_adj_out_prefixes{peer,family}` | Adj-RIB-Out size per peer (advertised) for each of the 14 canonical families listed for `bgp_rib_loc_prefixes`, each initialized to 0 when the peer registers. Update-group members report their synthesized per-family view |
 | `bgp_dynamic_neighbor_slots_used` | Dynamic peers currently consuming the process-global admission limit, including idle GR/LLGR-retained neighbors and retained disabled max-prefix recovery targets |
 | `bgp_dynamic_neighbor_slots_limit` | Effective process-global `dynamic_neighbor_limit` |

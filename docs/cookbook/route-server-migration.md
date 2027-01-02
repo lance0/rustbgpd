@@ -84,7 +84,7 @@ BFD:
 
 - FRR decides per neighbor between single-hop and multihop BFD. With
   `ebgp-multihop` above 1 or `ttl-security`, it uses multihop, and so does the
-  output. For an iBGP neighbor the choice depends on FRR's interfaces, which
+  output. For a non-link-local iBGP neighbor the choice depends on FRR's interfaces, which
   the file does not show. The importer leaves `bfd` out there and names the
   neighbors: add it by hand, with `multihop = true` unless the neighbor is on a
   connected subnet.

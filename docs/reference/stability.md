@@ -58,13 +58,26 @@ In particular:
   change between pages does not cause `ABORTED`. Advertised VPN and EVPN
   pages can still return `FAILED_PRECONDITION` during outbound admission
   or recovery (see [the RibService notes](api.md#ribservice)).
-- [SRv6 VPN import and export](../how-to/srv6-vpn-edge.md), local SID programming,
-  `VrfService.ListVrfs` and `rbgp vrf` are alpha, outside the L3VPN reflector contract.
+- [SRv6 VPN import and export](../how-to/srv6-vpn-edge.md), live changes to
+  SRv6 settings, local SID programming, `VrfService.ListVrfs` and `rbgp vrf`
+  are alpha, outside the L3VPN reflector contract.
 - [BGP neighbors in a VRF](configuration.md#bgp-neighbors-in-a-vrf) are alpha,
-  with the `vrf` configuration keys, API fields, metric label form and the
-  `rbgp --vrf` options. Neighbors of the global table keep their contract.
-- Linux dataplane work, including FIB (with `[[fib_tables]].policy` and the `main` table) and
-  managed-netdev behavior, remains alpha and outside the control-plane contract.
+  including live addition and removal, the separate listener and unicast RIB,
+  `vrf` fields, metric value syntax and `--vrf` on `rbgp neighbor` and `rbgp rib`.
+  See [which reads include VRFs](api.md#neighbors-in-a-vrf).
+- Linux forwarding remains alpha, including managed devices, FIB policy,
+  the `main` table and recursive next-hop resolution with `resolve_via_table`.
+  [Next-hop tracking](configuration.md#next-hop-tracking) on a Linux reflector
+  is separate and also alpha, including kernel event handling,
+  `RibService.ListNextHops` and `rbgp nexthop`.
+- [Configured networks](configuration.md#networks) are outside v1. The
+  additive `Route.configured`, `Route.next_hop_unreachable` and
+  `VpnRouteEntry.next_hop_unreachable` fields on inventoried reads do not
+  make the settings behind them stable. The same distinction applies to
+  [mixed transactions](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction):
+  the unary plan and apply methods are stable, not every setting they accept.
+- `rbgp config import`, including the FRR translations, and the BMP
+  collector controls, `BmpService.ListCollectors` and `rbgp bmp` are alpha.
 - Experimental features remain outside the contract.
 - Global IPv4/IPv6 FlowSpec controller origination, local-intent reconciliation,
   and selected / committed advertised views use the
