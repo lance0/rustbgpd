@@ -735,6 +735,23 @@ fn neighbor_action_help_and_tips_put_the_address_before_the_subcommand() {
             vec!["neighbor", "192.0.2.1", "disable", "192.0.2.2"],
             "error: unexpected argument '192.0.2.2' found\n\nUsage:",
         ),
+        // An interface can have the name of the command.
+        (
+            vec!["neighbor", "neighbor", "disable", "192.0.2.2"],
+            "error: unexpected argument '192.0.2.2' found\n\nUsage:",
+        ),
+        (
+            vec!["summary", "summary", "disable", "192.0.2.2"],
+            "error: unexpected argument '192.0.2.2' found\n\nUsage:",
+        ),
+        (
+            vec!["neighbor", "--json", "disable", "192.0.2.1"],
+            "as in `rbgp neighbor 192.0.2.1 disable`",
+        ),
+        (
+            vec!["neighbor", "--token-file", "a", "disable", "192.0.2.1"],
+            "as in `rbgp neighbor 192.0.2.1 disable`",
+        ),
         (
             vec!["neighbor", "--state", "idle", "prefix-limits"],
             "--state applies only to the neighbor list",

@@ -4025,10 +4025,16 @@ fn with_command_tip(mut error: clap::Error, args: &[std::ffi::OsString]) -> clap
     }
     let change = commands::neighbor::CHANGE_EXISTING;
     let tip = match argument.as_str() {
-        // Only without a selector before the action is this one misplaced.
-        _ if is_address && let Some(action) = neighbor_action => args
-            .windows(2)
-            .any(|pair| (pair[0] == "neighbor" || pair[0] == "summary") && pair[1] == action)
+        // Only without a selector before the action is this one misplaced. The
+        // parser itself tells a selector from an option's value.
+        _ if is_address && let Some(action) = neighbor_action => cli_command(BINARY_NAME)
+            .ignore_errors(true)
+            .try_get_matches_from(args)
+            .is_ok_and(|matches| {
+                matches
+                    .subcommand_matches("neighbor")
+                    .is_some_and(|neighbor| !neighbor.contains_id("address"))
+            })
             .then(|| {
                 format!(
                     "the neighbor address comes before the subcommand, as in \
