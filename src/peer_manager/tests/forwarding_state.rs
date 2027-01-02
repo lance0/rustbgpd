@@ -69,6 +69,27 @@ async fn forwarding_state_static_dynamic_and_managed_construction_agree() {
     );
 }
 
+/// A reload adds neighbors first and then removes FIB routes.
+#[tokio::test]
+async fn an_added_neighbor_counts_for_a_loss_before_its_first_open() {
+    let mut mgr = dynamic_test_manager();
+    let mut neighbor = config_neighbor("192.0.2.1".parse().unwrap(), 65002);
+    neighbor.graceful_restart = Some(true);
+    neighbor.gr_restart_time = Some(120);
+    neighbor.llgr_stale_time = Some(3600);
+    let resolved = mgr.current_config.resolve_neighbor(&neighbor).unwrap();
+    assert!(mgr.local_forwarding_state.advertised_retention().is_zero());
+    mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+        resolved, false,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        mgr.local_forwarding_state.advertised_retention(),
+        Duration::from_mins(62)
+    );
+}
+
 #[tokio::test]
 async fn forwarding_state_transaction_stage_commit_rollback_and_reload_publication() {
     let (tx, rx) = mpsc::channel(8);

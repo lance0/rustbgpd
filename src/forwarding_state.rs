@@ -4,10 +4,70 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use rustbgpd_api::runtime_config_settlement::OWNED_SETTLEMENT_BUDGET;
 use rustbgpd_transport::LocalForwardingState;
 use rustbgpd_wire::{Afi, Safi};
+use tokio::sync::watch;
 
-use crate::config::{Config, FibTableConfig};
+use crate::config::{AcceptedConfigSnapshot, Config, FibTableConfig, ResolvedNeighbor};
+
+/// How long after our shutdown a neighbor keeps our routes, by our settings:
+/// the Restart Time plus the Long-Lived Stale Time (RFC 9494 §4.2).
+pub(crate) fn gr_retention_secs(restart_time: u16, llgr_stale_time: u32) -> u64 {
+    u64::from(restart_time) + u64::from(llgr_stale_time)
+}
+
+/// The neighbors that take part in a planned restart: every Graceful Restart
+/// neighbor, addressed or interface-only. The selection-deferral roster, the
+/// End-of-RIB grace windows, the interface-only Restart State eligibility and
+/// the restart window are all derived from this one filter.
+pub(crate) fn planned_restart_neighbors<'a>(
+    neighbors: impl IntoIterator<Item = &'a ResolvedNeighbor>,
+) -> impl Iterator<Item = &'a rustbgpd_transport::TransportConfig> {
+    neighbors
+        .into_iter()
+        .map(|neighbor| &neighbor.transport_config)
+        .filter(|transport| transport.peer.graceful_restart)
+}
+
+pub(crate) fn max_resolved_gr_seconds(
+    neighbors: &[ResolvedNeighbor],
+    seconds: fn(u16, u32) -> u64,
+) -> Option<u64> {
+    planned_restart_neighbors(neighbors)
+        .map(|transport| {
+            seconds(
+                transport.peer.gr_restart_time,
+                transport.peer.llgr_stale_time,
+            )
+        })
+        .filter(|seconds| *seconds > 0)
+        .max()
+}
+
+/// The longest retention at the neighbors that the peer manager learns of by
+/// their first session: dynamic and interface-only ones. None is in a VRF.
+pub(crate) fn unseen_retention(config: &Config) -> Duration {
+    // A config in force has resolved before.
+    let interface_only = (config.interface_only_resolved_for_comparison()).unwrap_or_default();
+    let dynamic = config
+        .dynamic_neighbors
+        .iter()
+        .filter_map(|range| config.peer_groups.get(&range.peer_group))
+        .filter(|group| group.graceful_restart.unwrap_or(true))
+        .map(|group| {
+            gr_retention_secs(
+                group.gr_restart_time.unwrap_or(120),
+                group.llgr_stale_time.unwrap_or(0),
+            )
+        })
+        .max();
+    Duration::from_secs(
+        dynamic
+            .max(max_resolved_gr_seconds(&interface_only, gr_retention_secs))
+            .unwrap_or(0),
+    )
+}
 
 pub(crate) fn fib_families(tables: &[FibTableConfig]) -> Vec<(Afi, Safi)> {
     let mut families = Vec::new();
@@ -38,9 +98,10 @@ pub(crate) fn configured_kernel_families(config: &Config) -> Vec<(Afi, Safi)> {
 
 const VPN_FAMILIES: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv6, Safi::MplsVpn)];
 
-/// Longer than a removal takes: the FIB actor has this long before the daemon
-/// fences it, and the EVPN originators withdraw their routes on their own.
-const REMOVAL_TIME: Duration = Duration::from_mins(10);
+/// Longer than a removal takes. A config change that is not settled within its
+/// budget ends the daemon. The EVPN originators withdraw their routes on their
+/// own after it, and get 10 minutes more.
+const REMOVAL_TIME: Duration = OWNED_SETTLEMENT_BUDGET.saturating_add(Duration::from_mins(10));
 
 /// One snapshot of committed responsibility and possible unconfirmed effects.
 #[derive(Debug)]
@@ -69,6 +130,15 @@ pub(crate) struct RestartLoss {
     pub(crate) writer: Box<dyn RecoveryWriter>,
 }
 
+/// The config in force, whose text can hold secrets.
+struct Accepted(watch::Receiver<Arc<AcceptedConfigSnapshot>>);
+
+impl std::fmt::Debug for Accepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Accepted(..)")
+    }
+}
+
 /// OPEN emission never takes config-transaction or EVPN planning locks.
 ///
 /// Lock-poison contract: every `roles` critical section is straight-line
@@ -88,8 +158,12 @@ pub(crate) struct ForwardingState {
     blackhole: bool,
     restart: Option<RestartLoss>,
     /// The longest time in seconds that an OPEN of this run let a neighbor keep
-    /// our routes. The config can have shorter timers by now.
+    /// our routes, or the first OPEN of an added neighbor will. The config can
+    /// have shorter timers by now.
     advertised: AtomicU64,
+    /// For the neighbors that no session made known yet. A VRF has none: its
+    /// neighbors all count in `advertised` from when they are added.
+    accepted: Option<Accepted>,
     // IPv4 unicast, IPv6 unicast, EVPN. Both capabilities use one snapshot.
     roles: RwLock<Roles>,
     settlement: Option<rustbgpd_api::runtime_config_settlement::RuntimeConfigSettlementWatchdog>,
@@ -102,6 +176,7 @@ impl ForwardingState {
             blackhole: config.global.honor_blackhole && config.global.install_blackhole_discard,
             restart: None,
             advertised: AtomicU64::new(0),
+            accepted: None,
             roles: RwLock::new(Roles {
                 lost: [None; 4],
                 srv6_edge: config.srv6_vrfs().next().is_some(),
@@ -123,6 +198,7 @@ impl ForwardingState {
             blackhole: false,
             restart: None,
             advertised: AtomicU64::new(0),
+            accepted: None,
             roles: RwLock::new(Roles {
                 lost: [None; 4],
                 srv6_edge: false,
@@ -168,8 +244,9 @@ impl ForwardingState {
     /// runs. A neighbor that is down then misses the withdrawals. The owner of
     /// the kernel routes calls this before it removes anything, so that a crash
     /// can't hide the loss. It waits for the disk, at most for its time limit,
-    /// and the role ends only after that. A session can still end during the
-    /// removal, so the loss lasts longer by [`REMOVAL_TIME`].
+    /// and the role ends only after that. A session can still start or end
+    /// during the removal, so the loss counts the timers of every neighbor
+    /// that the config has in this table, and lasts longer by [`REMOVAL_TIME`].
     pub(crate) async fn record_removal(self: &Arc<Self>, gone: [bool; 4]) {
         let had = self.shutdown_families();
         let lost: [bool; 4] = std::array::from_fn(|i| gone[i] && had[i]);
@@ -177,7 +254,10 @@ impl ForwardingState {
             return;
         }
         let mut until = Instant::now();
-        let retention = self.advertised_retention();
+        let accepted = self.accepted.as_ref().map(|rx| Arc::clone(&rx.0.borrow()));
+        let retention = accepted
+            .map_or(Duration::ZERO, |a| unseen_retention(a.config_ref()))
+            .max(self.advertised_retention());
         if !retention.is_zero() {
             until += retention + REMOVAL_TIME;
         }
@@ -224,6 +304,14 @@ impl ForwardingState {
         if let Some(restart) = &self.restart {
             restart.writer.record(families, until);
         }
+    }
+
+    pub(crate) fn with_accepted(
+        mut self,
+        accepted: Option<watch::Receiver<Arc<AcceptedConfigSnapshot>>>,
+    ) -> Self {
+        self.accepted = accepted.map(Accepted);
+        self
     }
 
     pub(crate) fn with_settlement(
@@ -525,10 +613,33 @@ mod tests {
             if retention.is_zero() {
                 assert!(!lost(end), "no neighbor was told to keep a route");
             } else {
-                assert!(lost(start + retention + Duration::from_mins(9)));
+                // As long as a config change may take, and the withdrawals
+                // that go on after it.
+                let removal = OWNED_SETTLEMENT_BUDGET + Duration::from_mins(9);
+                assert!(lost(start + retention + removal));
                 assert!(!lost(end + retention + REMOVAL_TIME));
             }
         }
+    }
+
+    /// No neighbor has sent an OPEN yet. The first one can come and go while
+    /// the routes are removed. A neighbor in a VRF never gets these routes.
+    #[tokio::test]
+    async fn a_loss_at_run_time_counts_neighbors_without_a_session() {
+        let config = config(
+            "[peer_groups.g]\ngraceful_restart=true\ngr_restart_time=120\nllgr_stale_time=3600\n[[dynamic_neighbors]]\nprefix='192.0.2.0/24'\npeer_group='g'\nremote_asn=65002\n[[vrfs]]\nname='blue'\ndevice='blue0'\ntable_id=1001\n[[neighbors]]\naddress='198.51.100.1'\nremote_asn=65003\nvrf='blue'\nllgr_stale_time=86400",
+        );
+        let (_tx, accepted) =
+            watch::channel(AcceptedConfigSnapshot::from_config_for_test(config.clone()));
+        let state = Arc::new(ForwardingState::new(&config).with_accepted(Some(accepted)));
+        state.publish_evpn(true);
+        let start = Instant::now();
+        state.record_removal([false, false, true, false]).await;
+        let end = Instant::now();
+        state.publish_evpn(false);
+        let lost = |at: Instant| state.snapshot(Some(at))[2];
+        assert!(lost(start + Duration::from_mins(62)));
+        assert!(!lost(end + Duration::from_mins(62) + REMOVAL_TIME));
     }
 
     #[cfg(target_os = "linux")]

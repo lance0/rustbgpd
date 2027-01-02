@@ -2138,7 +2138,7 @@ crash only the timers of the new config are known. Removing the last FIB table
 of a family, EVPN instance or SRv6 VRF, or the last neighbor in a VRF, while the
 daemon runs records such a loss too: a neighbor that is down then misses the
 withdrawals, and one in a VRF can come back after a restart. The daemon writes
-it before it removes the routes, and such a loss lasts 10 minutes longer, for
+it before it removes the routes, and such a loss lasts 40 minutes longer, for
 sessions that end during the removal. If the files can't be read within 5
 seconds at the start, the daemon goes on, and every family counts as lost until
 the read ends. While a loss lasts, `rbgp prepare-restart` shows

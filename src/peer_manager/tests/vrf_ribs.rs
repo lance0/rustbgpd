@@ -481,7 +481,7 @@ async fn a_reload_refused_after_its_preflight_closes_the_new_vrf() {
 
 /// The last neighbors of a VRF take its kernel routes with them. That loss is
 /// on disk for the longest time that an OPEN in this VRF let one of them hold our
-/// routes, and 10 minutes for the removal. A VRF that keeps or gains a neighbor
+/// routes, and 40 minutes for the removal. A VRF that keeps or gains a neighbor
 /// records none.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -531,9 +531,63 @@ async fn the_last_neighbors_of_a_vrf_record_its_forwarding_loss() {
             panic!("{:?}", lost("blue"));
         };
         let left = end.saturating_duration_since(Instant::now()).as_secs();
-        assert!((4290..=4320).contains(&left), "{left}");
+        assert!((6090..=6120).contains(&left), "{left}");
         assert_eq!(lost("red"), [None; 4]);
     }
+}
+
+/// A loss counts the timers of the neighbors in its own VRF, before their first
+/// OPEN and also in a VRF that the same reload adds.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_forwarding_loss_counts_the_timers_of_its_vrf() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let pinned = crate::PinnedRuntimeStateDirectory::prepare(dir.path()).unwrap();
+    let store = crate::GrRestartMarkerStore::new(Arc::new(pinned));
+    let (mut mgr, _global_rx, _) = manager(&[]);
+    let (runtimes, _ended) = crate::vrf_runtime::VrfRuntimes::new(BgpMetrics::new(), None);
+    mgr = mgr.with_vrf_opener(runtimes.clone(), opener(&runtimes));
+    let mut next = with_blue(&mgr.current_config, 1001);
+    let mut red = next.vrfs[0].clone();
+    red.name = "red".into();
+    red.device = "vrf-red".into();
+    red.table_id = 1002;
+    next.vrfs.push(red);
+    mgr.open_vrfs(&next).unwrap();
+    for vrf in ["blue", "red"] {
+        let state =
+            crate::forwarding_state::ForwardingState::for_vrf(&[(Afi::Ipv4, Safi::Unicast)])
+                .with_restart_loss(store.for_vrf(vrf).restart_loss(Instant::now()));
+        mgr.vrf_ribs.0.get_mut(vrf).unwrap().forwarding_state = Arc::new(state);
+    }
+    let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let neighbor = |vrf, llgr_stale_time| PeerManagerNeighborConfig {
+        graceful_restart: true,
+        gr_restart_time: 120,
+        llgr_stale_time,
+        ..config(address, Some(vrf))
+    };
+    let added = vec![neighbor("blue", 0), neighbor("red", 3600)];
+    mgr.reconcile_peers(added, Vec::new(), Vec::new()).await;
+    // A later reload gives one neighbor a longer time.
+    let changed = vec![neighbor("blue", 600)];
+    mgr.reconcile_peers(Vec::new(), Vec::new(), changed).await;
+    let removed = vec![in_vrf(address, "blue"), in_vrf(address, "red")];
+    mgr.reconcile_peers(Vec::new(), removed, Vec::new()).await;
+    for (vrf, minutes) in [("blue", 12 + 40), ("red", 62 + 40)] {
+        let until = Instant::now() + Duration::from_secs(1);
+        let end = store.for_vrf(vrf).inherited_losses(until)[0].unwrap();
+        let left = end.saturating_duration_since(Instant::now()).as_secs();
+        assert!(
+            (minutes * 60 - 30..=minutes * 60).contains(&left),
+            "{vrf}: {left}"
+        );
+    }
+    let global = &mgr.local_forwarding_state;
+    assert!(global.advertised_retention().is_zero());
 }
 
 /// A new VRF device resets a passive neighbor as well: it stays passive and
