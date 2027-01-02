@@ -319,8 +319,10 @@ impl fmt::Display for DaemonNotReady {
 pub struct CoreHealthSnapshot {
     /// Configured peers whose session is Established.
     pub active_peers: usize,
-    /// Current Loc-RIB best-path count.
+    /// Current global Loc-RIB best-path count.
     pub total_routes: usize,
+    /// Each plain VRF's best-path count, absent when its lane did not answer.
+    pub vrf_routes: Vec<crate::proto::VrfRouteCount>,
 }
 
 /// A bounded readiness probe for the two core control-plane actors.
@@ -374,7 +376,7 @@ impl CoreReadinessProbe {
     }
 
     /// Ask the RIBs of the VRFs too: [`Self::check`] fails while one of them
-    /// is stalled. The other questions are about the global table alone.
+    /// is stalled. In [`Self::snapshot`] only that VRF's count is absent.
     #[must_use]
     pub fn with_vrf_ribs(mut self, vrf_ribs: crate::rib_service::VrfRibs) -> Self {
         self.vrf_ribs = vrf_ribs;
@@ -459,7 +461,7 @@ impl CoreReadinessProbe {
                 Ok(count)
             }
         };
-        let (active_peers, total_routes) = tokio::try_join!(
+        let (active_peers, total_routes, vrf_routes) = tokio::try_join!(
             biased;
             async {
                 let peers = self.count_active_peers(deadline).await?;
@@ -468,12 +470,14 @@ impl CoreReadinessProbe {
             async {
                 let routes = self.query_rib(deadline).await?;
                 on_time(routes, CoreReadinessError::RibTimedOut)
-            }
+            },
+            async { Ok(self.vrf_route_counts(deadline).await) }
         )?;
         self.check_gate()?;
         Ok(CoreHealthSnapshot {
             active_peers,
             total_routes,
+            vrf_routes,
         })
     }
 
@@ -579,12 +583,29 @@ impl CoreReadinessProbe {
         .await
     }
 
+    // A VRF failure affects /readyz, not GetHealth. Keep the other counts and
+    // never spend a fresh deadline on each missing answer.
+    async fn vrf_route_counts(&self, deadline: Instant) -> Vec<crate::proto::VrfRouteCount> {
+        let lanes = self.vrf_ribs.readiness_lanes();
+        futures::future::join_all(lanes.into_iter().map(|(name, lane)| async move {
+            let count = tokio::time::timeout_at(deadline, ask_rib_readiness(&lane)).await;
+            crate::proto::VrfRouteCount {
+                name: name.to_string(),
+                total_routes: match count {
+                    Ok(Ok(n)) if Instant::now() <= deadline => u64::try_from(n).ok(),
+                    _ => None,
+                },
+            }
+        }))
+        .await
+    }
+
     async fn check_vrf_ribs(&self, deadline: Instant) -> Result<(), CoreReadinessError> {
         let lanes = self.vrf_ribs.readiness_lanes();
         if lanes.is_empty() {
             return Ok(());
         }
-        let answers = lanes.iter().map(ask_rib_readiness);
+        let answers = lanes.iter().map(|(_, lane)| ask_rib_readiness(lane));
         timeout_until(deadline, CoreReadinessError::RibTimedOut, async {
             futures::future::try_join_all(answers).await.map(drop)
         })
@@ -1010,6 +1031,7 @@ mod tests {
         // Both join after the probe was made, like a VRF opened by a reload.
         for (name, readiness) in [("blue", blue_tx), ("red", red_tx)] {
             let lanes = crate::rib_service::VrfRibLanes {
+                fib: std::sync::Arc::default(),
                 queries: mpsc::channel(1).0,
                 summaries: mpsc::channel(1).0,
                 readiness,

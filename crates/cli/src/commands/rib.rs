@@ -48,6 +48,7 @@ pub struct RouteFilterOpts {
 
 /// Parsed general FIB status filter options from CLI flags.
 pub struct FibRouteFilterOpts {
+    pub vrf: Option<String>,
     pub table: Option<String>,
     pub state: Option<String>,
     pub reason: Option<String>,
@@ -619,6 +620,7 @@ fn make_fib_request(filters: &FibRouteFilterOpts) -> Result<ListFibRoutesRequest
     };
 
     Ok(ListFibRoutesRequest {
+        vrf: filters.vrf.clone(),
         table_name: filters.table.clone().unwrap_or_default(),
         state: filters
             .state
@@ -2662,6 +2664,13 @@ pub async fn fib(
     )
     .await?
     .into_inner();
+    // A daemon may understand VRF neighbors but ignore this newer selector.
+    // Never print global routes as a VRF's, even on an empty page.
+    if resp.vrf != filters.vrf {
+        return Err(CliError::Argument(
+            "daemon did not confirm the requested FIB scope; use rbgp vrf and ip route show table ID".into(),
+        ));
+    }
     for route in &mut resp.routes {
         scope_row_source(
             &mut route.peer_address,
@@ -5070,6 +5079,7 @@ mod tests {
         fib(
             connection,
             FibRouteFilterOpts {
+                vrf: None,
                 table: None,
                 state: None,
                 reason: None,
@@ -5093,9 +5103,34 @@ mod tests {
         assert_eq!(request.peer_address, "fe80::2%eth0");
     }
 
+    #[tokio::test]
+    async fn vrf_fib_refuses_a_daemon_that_returns_global_routes() {
+        let server = spawn_mock_server(None).await;
+        let err = fib(
+            connect(&server.addr, None).await.unwrap(),
+            FibRouteFilterOpts {
+                vrf: Some("blue".into()),
+                table: None,
+                state: None,
+                reason: None,
+                prefix: None,
+                peer: None,
+                page_size: None,
+                page_token: None,
+            },
+            true,
+        )
+        .await
+        .unwrap_err();
+        let request = server.state.last_list_fib.lock().await;
+        assert_eq!(request.as_ref().unwrap().vrf.as_deref(), Some("blue"));
+        assert!(err.to_string().contains("did not confirm"), "{err}");
+    }
+
     #[test]
     fn fib_request_filters_are_parsed() {
         let request = make_fib_request(&FibRouteFilterOpts {
+            vrf: None,
             table: Some("edge".to_string()),
             state: Some("rejected".to_string()),
             reason: Some("route_limit_exceeded".to_string()),
@@ -5119,6 +5154,7 @@ mod tests {
     #[test]
     fn fib_unresolved_state_filter_and_label_are_supported() {
         let request = make_fib_request(&FibRouteFilterOpts {
+            vrf: None,
             table: None,
             state: Some("unresolved".to_string()),
             reason: Some("next_hop_unresolved".to_string()),
@@ -5140,6 +5176,7 @@ mod tests {
     #[test]
     fn fib_request_defaults_to_unpaged_snapshot() {
         let request = make_fib_request(&FibRouteFilterOpts {
+            vrf: None,
             table: None,
             state: None,
             reason: None,
@@ -5157,6 +5194,7 @@ mod tests {
     #[test]
     fn fib_request_rejects_page_token_without_limit() {
         let err = make_fib_request(&FibRouteFilterOpts {
+            vrf: None,
             table: None,
             state: None,
             reason: None,
@@ -5169,6 +5207,7 @@ mod tests {
         assert!(err.to_string().contains("--page-token requires --limit"));
 
         let err = make_fib_request(&FibRouteFilterOpts {
+            vrf: None,
             table: None,
             state: None,
             reason: None,
@@ -5184,6 +5223,7 @@ mod tests {
     #[test]
     fn fib_page_metadata_is_only_enabled_for_nonzero_page_size() {
         let filters = FibRouteFilterOpts {
+            vrf: None,
             table: None,
             state: None,
             reason: None,
@@ -5204,6 +5244,7 @@ mod tests {
     #[test]
     fn fib_request_rejects_bad_filters() {
         let err = make_fib_request(&FibRouteFilterOpts {
+            vrf: None,
             table: None,
             state: Some("stuck".to_string()),
             reason: None,
@@ -5216,6 +5257,7 @@ mod tests {
         assert!(err.to_string().contains("unsupported FIB route state"));
 
         let err = make_fib_request(&FibRouteFilterOpts {
+            vrf: None,
             table: None,
             state: None,
             reason: None,
@@ -6082,6 +6124,7 @@ mod tests {
         });
         assert_eq!(value, expected);
         let response = ListFibRoutesResponse {
+            vrf: None,
             routes: vec![route],
             next_page_token: "opaque-next".into(),
             total_count: u64::MAX,
@@ -6599,6 +6642,7 @@ mod tests {
     #[test]
     fn fib_paginated_json_projection_includes_metadata() {
         let response = ListFibRoutesResponse {
+            vrf: None,
             routes: vec![],
             next_page_token: "100".into(),
             total_count: 250,
@@ -6612,6 +6656,7 @@ mod tests {
     #[test]
     fn paginated_empty_fib_page_uses_page_specific_message() {
         let resp = ListFibRoutesResponse {
+            vrf: None,
             routes: vec![],
             next_page_token: String::new(),
             total_count: 250,

@@ -9,11 +9,11 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rustbgpd_api::proto::VrfState;
-use rustbgpd_api::rib_service::{VrfRibLanes, VrfRibs};
+use rustbgpd_api::rib_service::{FibRouteSnapshotReader, VrfRibLanes, VrfRibs};
 use rustbgpd_rib::{RibManager, RibReadinessQuery, RibSummaryQuery, RibUpdate};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_transport::{AcceptedConnection, VrfListeners};
@@ -116,6 +116,7 @@ pub(crate) struct VrfRibSenders {
     pub(crate) queries: mpsc::Sender<RibUpdate>,
     pub(crate) summaries: mpsc::Sender<RibSummaryQuery>,
     pub(crate) readiness: mpsc::Sender<RibReadinessQuery>,
+    fib_reader: Arc<OnceLock<FibRouteSnapshotReader>>,
 }
 
 impl VrfRibSenders {
@@ -125,6 +126,7 @@ impl VrfRibSenders {
             queries: self.queries.clone(),
             summaries: self.summaries.clone(),
             readiness: self.readiness.clone(),
+            fib: self.fib_reader.clone(),
         }
     }
 }
@@ -144,6 +146,7 @@ pub(crate) fn rib_channels(capacity: usize) -> (VrfRibSenders, VrfRibReceivers) 
     let (readiness, readiness_rx) = mpsc::channel(64);
     (
         VrfRibSenders {
+            fib_reader: Arc::default(),
             updates,
             queries,
             summaries,
@@ -198,6 +201,7 @@ struct Vrfs {
 /// What `rbgp vrf` shows of one VRF.
 #[derive(Clone)]
 struct Status {
+    fib: Arc<OnceLock<FibRouteSnapshotReader>>,
     table_id: u32,
     device: String,
     state: Result<(), String>,
@@ -350,18 +354,34 @@ impl VrfRuntimes {
         let Some(entry) = vrfs.running.get_mut(vrf) else {
             return;
         };
+        let (publish, rows) = watch::channel(Arc::default());
         entry.fib = crate::fib_runtime::spawn_in_vrf(
             &entry.config.device,
             startup,
             entry.rib.updates.clone(),
             entry.rib.queries.clone(),
             metrics,
-            watch::channel(Arc::default()).0,
+            publish,
             // Route events name no VRF: a watcher of the global table must not
             // take these for its own.
             tokio::sync::broadcast::channel(1).0,
             CancellationToken::new(),
         );
+        if entry.fib.is_some() && !entry.tables.is_empty() {
+            // Subscribe before starting the writer, so even an immediate
+            // first reconciliation reaches the off-actor projector.
+            let (tx, rx) = watch::channel(rustbgpd_api::rib_service::FibRouteSnapshot::default());
+            entry
+                .rib
+                .fib_reader
+                .set(FibRouteSnapshotReader::new(rx))
+                .expect("one writer per VRF");
+            vrfs.helpers.spawn(crate::refresh_fib_route_snapshots(
+                rows,
+                tx,
+                crate::project_fib_route_snapshot,
+            ));
+        }
     }
 
     /// The VRFs of the configuration. A parked one has recorded its lost
@@ -401,6 +421,11 @@ impl VrfRuntimes {
                 .map(|(name, status)| VrfState {
                     name: name.to_string(),
                     table_id: status.table_id,
+                    fib_installed_routes: status.fib.get().map(|reader| {
+                        reader.with_snapshot(
+                            rustbgpd_api::rib_service::FibRouteSnapshot::installed_routes,
+                        )
+                    }),
                     device: status.device.clone(),
                     ready: status.state.is_ok(),
                     reason: status.state.clone().err().unwrap_or_default(),
@@ -471,6 +496,7 @@ impl Vrfs {
     fn show(&self, vrf: &Arc<str>, config: &VrfConfig, lanes: VrfRibLanes) {
         self.status.send_modify(|status| {
             let row = Status {
+                fib: lanes.fib.clone(),
                 table_id: config.table_id,
                 device: config.device.clone(),
                 state: Err("starting".to_string()),
@@ -730,8 +756,17 @@ mod tests {
         let config: VrfConfig =
             toml::from_str("name = \"blue\"\ndevice = \"vrf-blue\"\ntable_id = 1001").unwrap();
         let forwarding = Arc::new(ForwardingState::for_vrf(&[]));
-        vrfs.open(config, Vec::new(), senders, rib, forwarding);
-        let rows = vrfs.state_reader()();
+        let fib = senders.fib_reader.clone();
+        vrfs.open(config.clone(), Vec::new(), senders, rib, forwarding);
+        let read = vrfs.state_reader();
+        let rows = read();
+        assert_eq!(rows[0].fib_installed_routes, None);
+        fib.set(FibRouteSnapshotReader::default()).unwrap();
+        assert_eq!(read()[0].fib_installed_routes, Some(0));
+        vrfs.park("blue");
+        assert_eq!(read(), Vec::<VrfState>::new());
+        vrfs.resume(&config, &[]).unwrap().unwrap();
+        assert_eq!(read()[0].fib_installed_routes, Some(0));
         assert_eq!(rows.len(), 1);
         assert_eq!(
             (rows[0].device.as_str(), rows[0].table_id),

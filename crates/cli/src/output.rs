@@ -1086,6 +1086,9 @@ pub struct JsonHealth {
     pub uptime_seconds: u64,
     pub active_peers: u32,
     pub total_routes: u32,
+    /// Per-VRF best routes, or null when a table did not answer.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub vrf_routes: std::collections::BTreeMap<String, Option<u64>>,
     /// The running daemon's version; `null` from a daemon that does not
     /// report one.
     pub daemon_version: Option<String>,

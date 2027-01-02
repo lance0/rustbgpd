@@ -1408,6 +1408,7 @@ impl rustbgpd_api::proto::control_service_server::ControlService for MockControl
                 .await
                 .clone()
                 .unwrap_or_else(|| "0.0.0-mock".to_string()),
+            vrf_routes: Vec::new(),
             fib_tables_error: self.state.fib_tables_error.lock().await.clone(),
         }))
     }
@@ -2854,6 +2855,7 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         };
         let total_count = routes.len() as u64;
         Ok(Response::new(server_proto::ListFibRoutesResponse {
+            vrf: None,
             routes,
             next_page_token: String::new(),
             total_count,

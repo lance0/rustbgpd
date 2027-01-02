@@ -196,6 +196,12 @@ impl FibRouteSnapshot {
         snapshot
     }
 
+    /// Installed rows only, counted once when publishing the snapshot.
+    #[must_use]
+    pub fn installed_routes(&self) -> u64 {
+        self.summary.installed
+    }
+
     pub(crate) fn summary(&self) -> crate::event_service::dataplane::DataplaneSummary {
         self.summary
     }
@@ -326,6 +332,7 @@ impl FibRouteSnapshot {
         if page.is_none() && self.matching_mask(filters) == Some(0) {
             // Every row in publication order needs no index.
             return Ok(proto::ListFibRoutesResponse {
+                vrf: None,
                 routes: self.rows.iter().map(fib_status_to_proto).collect(),
                 next_page_token: String::new(),
                 total_count: u64::try_from(self.rows.len()).unwrap_or(u64::MAX),
@@ -339,6 +346,7 @@ impl FibRouteSnapshot {
             FIB_UNPAGED_REORDER_ROWS.with(|rows| rows.set(rows.get() + original_order.len()));
             original_order.sort_unstable();
             return Ok(proto::ListFibRoutesResponse {
+                vrf: None,
                 routes: original_order
                     .into_iter()
                     .map(|i| fib_status_to_proto(&self.rows[i]))
@@ -360,6 +368,7 @@ impl FibRouteSnapshot {
             String::new()
         };
         Ok(proto::ListFibRoutesResponse {
+            vrf: None,
             routes: matching[page.offset..end]
                 .iter()
                 .map(|&i| fib_status_to_proto(&self.rows[i]))
@@ -427,6 +436,9 @@ pub struct VrfRibLanes {
     pub summaries: mpsc::Sender<rustbgpd_rib::RibSummaryQuery>,
     /// The readiness probe.
     pub readiness: mpsc::Sender<rustbgpd_rib::RibReadinessQuery>,
+    /// The writer attaches its reader after the RIB starts. It stays attached
+    /// through removal and reactivation of the same table.
+    pub fib: Arc<OnceLock<FibRouteSnapshotReader>>,
 }
 
 /// The RIBs of the running VRFs, by VRF name. All services share one set, and
@@ -464,9 +476,11 @@ impl VrfRibs {
         Some((name.clone(), lanes.clone()))
     }
 
-    pub(crate) fn readiness_lanes(&self) -> Vec<mpsc::Sender<rustbgpd_rib::RibReadinessQuery>> {
-        (self.read().values())
-            .map(|lanes| lanes.readiness.clone())
+    pub(crate) fn readiness_lanes(
+        &self,
+    ) -> Vec<(Arc<str>, mpsc::Sender<rustbgpd_rib::RibReadinessQuery>)> {
+        (self.read().iter())
+            .map(|(name, lanes)| (name.clone(), lanes.readiness.clone()))
             .collect()
     }
 }
@@ -586,7 +600,7 @@ pub struct RibService {
     vrf: Option<std::sync::Arc<str>>,
     vrf_ribs: VrfRibs,
     blackhole_discard_snapshot: BlackholeDiscardSnapshotFn,
-    fib_route_snapshot: FibRouteSnapshotReader,
+    fib_route_snapshot: Option<FibRouteSnapshotReader>,
     /// Per-listener ceiling; gates the mutating FIB-table RPCs as
     /// defense-in-depth behind the authz interceptor's `Mutating` tier.
     max_tier: crate::authz::AuthTier,
@@ -625,7 +639,7 @@ impl RibService {
             vrf: None,
             vrf_ribs: VrfRibs::default(),
             blackhole_discard_snapshot: std::sync::Arc::new(Vec::new),
-            fib_route_snapshot: FibRouteSnapshotReader::default(),
+            fib_route_snapshot: Some(FibRouteSnapshotReader::default()),
             // Fail closed: callers opt into mutations via `with_fib_table_control`.
             max_tier: crate::authz::AuthTier::SensitiveRead,
             fib_table_control: None,
@@ -647,7 +661,7 @@ impl RibService {
             vrf: None,
             vrf_ribs: VrfRibs::default(),
             blackhole_discard_snapshot,
-            fib_route_snapshot,
+            fib_route_snapshot: Some(fib_route_snapshot),
             max_tier: crate::authz::AuthTier::SensitiveRead,
             fib_table_control: None,
             known_peers: None,
@@ -741,6 +755,7 @@ impl RibService {
             .ok_or_else(|| Status::not_found(format!("VRF {vrf:?} has no route table")))?;
         Ok(Some(Self {
             rib_tx: lanes.queries,
+            fib_route_snapshot: lanes.fib.get().cloned(),
             vrf: Some(name),
             ..self.clone()
         }))
@@ -1591,8 +1606,7 @@ pub(crate) struct FibRouteFilters {
     prefix: Option<(String, u32)>,
     peer_address: Option<String>,
     peer_interface: Option<String>,
-    /// Page-token binding of a scoped peer selector; `None` keeps the plain
-    /// decimal offset token.
+    /// Bind paging to both the scoped peer and the selected table.
     peer_scope: Option<String>,
 }
 
@@ -1630,6 +1644,14 @@ impl FibRouteFilters {
             .as_ref()
             .filter(|key| key.interface.is_some())
             .map(|key| crate::peer_selector::scoped_identity("fib".to_string(), Some(key)));
+        let peer_scope = match &req.vrf {
+            None => peer_scope,
+            Some(vrf) => Some(crate::peer_selector::identity_with(
+                b"rustbgpd-vrf-fib-page-v1\0",
+                peer_scope.as_deref().unwrap_or_default(),
+                vrf,
+            )),
+        };
         let state = match proto::FibRouteState::try_from(req.state) {
             Ok(proto::FibRouteState::Unspecified) => None,
             Ok(state) => Some(state),
@@ -4031,12 +4053,17 @@ impl proto::rib_service_server::RibService for RibService {
         request: Request<proto::ListFibRoutesRequest>,
     ) -> Result<Response<proto::ListFibRoutesResponse>, Status> {
         let req = request.into_inner();
-        let key = self.optional_roster_neighbor("peer_address", &req.peer_address)?;
+        let scoped = self.in_vrf(req.vrf.as_ref())?;
+        let service = scoped.as_ref().unwrap_or(self);
+        let snapshot = service.fib_route_snapshot.as_ref().ok_or_else(|| {
+            Status::failed_precondition("VRF has no active [[fib_tables]] writer; use rbgp vrf to check the table ID and ip route show table ID")
+        })?;
+        let key = service.optional_roster_neighbor("peer_address", &req.peer_address)?;
         let filters = FibRouteFilters::from_request_with_peer(&req, key.as_ref())?;
         let page = parse_fib_page_params(&req, &filters).map_err(Status::invalid_argument)?;
-        Ok(Response::new(
-            self.fib_route_snapshot.list(filters, page).await?,
-        ))
+        let mut response = snapshot.list(filters, page).await?;
+        response.vrf = req.vrf;
+        Ok(Response::new(response))
     }
 
     async fn list_route_events(
@@ -11539,6 +11566,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vrf_fib_pages_and_install_counts_never_cross_tables() {
+        let snapshot = |table| {
+            fib_snapshot_provider(vec![
+                fib_status(
+                    table,
+                    "203.0.113.0",
+                    24,
+                    "198.51.100.1",
+                    proto::FibRouteState::Installed,
+                    "owned",
+                ),
+                fib_status(
+                    table,
+                    "203.0.114.0",
+                    24,
+                    "198.51.100.1",
+                    proto::FibRouteState::Failed,
+                    "kernel",
+                ),
+            ])
+        };
+        let ribs = VrfRibs::default();
+        let svc = RibService::with_status_snapshots(
+            mpsc::channel(1).0,
+            Arc::new(Vec::new),
+            snapshot("global"),
+        )
+        .with_vrf_ribs(ribs.clone());
+        let page = async |vrf: Option<&str>, page_token: String| {
+            svc.list_fib_routes(Request::new(proto::ListFibRoutesRequest {
+                vrf: vrf.map(Into::into),
+                page_size: 1,
+                page_token,
+                ..Default::default()
+            }))
+            .await
+            .map(tonic::Response::into_inner)
+        };
+        for table in ["blue", "red"] {
+            let lanes = VrfRibLanes {
+                queries: mpsc::channel(1).0,
+                summaries: mpsc::channel(1).0,
+                readiness: mpsc::channel(1).0,
+                fib: Arc::default(),
+            };
+            ribs.insert(table.into(), lanes.clone());
+            let missing = page(Some(table), String::new()).await.unwrap_err();
+            assert_eq!(missing.code(), tonic::Code::FailedPrecondition);
+            let reader = snapshot(table);
+            assert_eq!(reader.with_snapshot(FibRouteSnapshot::installed_routes), 1);
+            lanes.fib.set(reader).unwrap();
+        }
+        let blue = page(Some("blue"), String::new()).await.unwrap();
+        assert_eq!(blue.vrf.as_deref(), Some("blue"));
+        assert_eq!(blue.routes[0].table_name, "blue");
+        assert_eq!(blue.total_count, 2);
+        let token = blue.next_page_token;
+        for table in [None, Some("red")] {
+            let other = page(table, String::new()).await.unwrap();
+            assert_eq!(other.routes[0].table_name, table.unwrap_or("global"));
+            let err = page(table, token.clone()).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+        assert_eq!(
+            page(Some("blue"), token).await.unwrap().routes[0].prefix,
+            "203.0.114.0"
+        );
+        ribs.remove("blue");
+        assert_eq!(
+            page(Some("blue"), String::new()).await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+    }
+
+    #[tokio::test]
     async fn list_fib_routes_returns_live_snapshot() {
         let (tx, _rx) = mpsc::channel(16);
         let svc = RibService::with_status_snapshots(
@@ -14592,6 +14694,7 @@ mod tests {
         let vrf_ribs = VrfRibs::default();
         for (vrf, peer) in tables.iter().zip(peers).skip(1) {
             let lanes = VrfRibLanes {
+                fib: Arc::default(),
                 queries: rib(peer),
                 summaries: mpsc::channel(1).0,
                 readiness: mpsc::channel(1).0,

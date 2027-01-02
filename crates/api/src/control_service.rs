@@ -45,6 +45,7 @@ pub struct ControlService {
     peer_mgr_readiness_tx: Option<mpsc::Sender<PeerManagerReadinessQuery>>,
     rib_query_tx: mpsc::Sender<RibUpdate>,
     rib_readiness_tx: Option<mpsc::Sender<RibReadinessQuery>>,
+    vrf_ribs: crate::rib_service::VrfRibs,
     gate: Option<DaemonGate>,
     shutdown_tx: watch::Sender<bool>,
     mrt_trigger_tx: Option<MrtTriggerTx>,
@@ -73,6 +74,7 @@ impl ControlService {
             peer_mgr_readiness_tx: None,
             rib_query_tx,
             rib_readiness_tx: None,
+            vrf_ribs: crate::rib_service::VrfRibs::default(),
             gate: None,
             shutdown_tx,
             mrt_trigger_tx,
@@ -105,6 +107,13 @@ impl ControlService {
     #[must_use]
     pub fn with_rib_readiness(mut self, rib_readiness_tx: mpsc::Sender<RibReadinessQuery>) -> Self {
         self.rib_readiness_tx = Some(rib_readiness_tx);
+        self
+    }
+
+    /// Include per-VRF route counts in health snapshots.
+    #[must_use]
+    pub fn with_vrf_ribs(mut self, vrf_ribs: crate::rib_service::VrfRibs) -> Self {
+        self.vrf_ribs = vrf_ribs;
         self
     }
 
@@ -237,7 +246,8 @@ impl proto::control_service_server::ControlService for ControlService {
         let uptime = self.start_time.elapsed().as_secs();
 
         let mut probe =
-            CoreReadinessProbe::new(self.peer_mgr_tx.clone(), self.rib_query_tx.clone());
+            CoreReadinessProbe::new(self.peer_mgr_tx.clone(), self.rib_query_tx.clone())
+                .with_vrf_ribs(self.vrf_ribs.clone());
         if let Some(readiness_tx) = &self.peer_mgr_readiness_tx {
             probe = probe.with_peer_manager_readiness(readiness_tx.clone());
         }
@@ -254,6 +264,7 @@ impl proto::control_service_server::ControlService for ControlService {
             uptime_seconds: uptime,
             active_peers: u32::try_from(snapshot.active_peers).unwrap_or(u32::MAX),
             total_routes: u32::try_from(snapshot.total_routes).unwrap_or(u32::MAX),
+            vrf_routes: snapshot.vrf_routes,
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             fib_tables_error: self
                 .gate
@@ -953,22 +964,47 @@ mod tests {
             None,
         )
         .with_gate(gate);
+        let ribs = crate::rib_service::VrfRibs::default();
+        let svc = svc.with_vrf_ribs(ribs.clone());
+        // Include zero, nonzero and one unanswered VRF. A late join must be
+        // visible, and its failed probe must not fail the global snapshot.
+        let mut wedged = None;
+        for (name, count) in [("red", Some(7)), ("blue", Some(0)), ("green", None)] {
+            let (readiness, mut requests) = mpsc::channel(1);
+            ribs.insert(
+                name.into(),
+                crate::rib_service::VrfRibLanes {
+                    readiness,
+                    queries: mpsc::channel(1).0,
+                    summaries: mpsc::channel(1).0,
+                    fib: std::sync::Arc::default(),
+                },
+            );
+            if let Some(count) = count {
+                tokio::spawn(async move {
+                    let RibReadinessQuery::LocRibCount { reply, .. } =
+                        requests.recv().await.unwrap();
+                    reply.send(Ok(count)).unwrap();
+                });
+            } else {
+                wedged = Some(requests);
+            }
+        }
 
         // The peer manager counts Established sessions itself; GetHealth
         // reports that count and never lists peers.
         tokio::spawn(async move {
-            match peer_rx.recv().await {
-                Some(PeerManagerCommand::ActivePeers { reply }) => {
-                    let _ = reply.send(1);
-                }
-                Some(_) => panic!("GetHealth must ask only for the active-peer count"),
-                None => {}
+            while let Some(command) = peer_rx.recv().await {
+                let PeerManagerCommand::ActivePeers { reply } = command else {
+                    panic!("GetHealth must ask only for the active-peer count");
+                };
+                reply.send(1).unwrap();
             }
         });
 
         tokio::spawn(async move {
-            if let Some(RibUpdate::QueryLocRibCount { reply }) = rib_rx.recv().await {
-                let _ = reply.send(42);
+            while let Some(RibUpdate::QueryLocRibCount { reply }) = rib_rx.recv().await {
+                reply.send(42).unwrap();
             }
         });
 
@@ -983,6 +1019,27 @@ mod tests {
         assert_eq!(resp.fib_tables_error, "no CAP_NET_ADMIN");
         assert_eq!(resp.active_peers, 1, "active_peers from the peer manager");
         assert_eq!(resp.total_routes, 42, "total_routes from Loc-RIB");
+        assert_eq!(
+            resp.vrf_routes
+                .iter()
+                .map(|v| (v.name.as_str(), v.total_routes))
+                .collect::<Vec<_>>(),
+            [("blue", Some(0)), ("green", None), ("red", Some(7))]
+        );
+        assert_eq!(wedged.unwrap().len(), 1);
+
+        // A parked RIB can still be alive. Its row must vanish, not become
+        // an unavailable count or a stale zero on this same service.
+        for name in ["red", "green", "blue"] {
+            ribs.remove(name);
+        }
+        let global = svc
+            .get_health(Request::new(proto::HealthRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(global.vrf_routes, Vec::<proto::VrfRouteCount>::new());
+        assert_eq!(global.total_routes, 42);
     }
 
     #[tokio::test(start_paused = true)]

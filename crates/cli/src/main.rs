@@ -3533,7 +3533,7 @@ fn validate_vrf_action(command: &Command) -> Result<(), CliError> {
             ..
         } => match action {
             None => rd.is_some(),
-            Some(RibAction::Lookup { .. }) => false,
+            Some(RibAction::Lookup { .. } | RibAction::Fib { .. }) => false,
             Some(RibAction::Received {
                 rejected,
                 pre_policy,
@@ -5800,6 +5800,7 @@ async fn run_rib(
                     return commands::rib::fib(
                         connection,
                         commands::rib::FibRouteFilterOpts {
+                            vrf,
                             table,
                             state,
                             reason,
@@ -9752,6 +9753,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "rbgp rib lookup 198.51.100.1 --vrf blue",
             "rbgp rib received 192.0.2.2 --vrf blue",
             "rbgp rib --vrf blue advertised 192.0.2.2",
+            "rbgp rib --vrf blue fib",
         ] {
             let command = parsed(line);
             assert!(
@@ -9777,7 +9779,6 @@ printf '%s\n' "${COMPREPLY[@]}"
             "rbgp rib --vrf blue received 192.0.2.2 --pre-policy",
             "rbgp rib --vrf blue --prefix 198.51.100.0/24 --explain --rd 65000:1",
             "rbgp rib --vrf blue vpn",
-            "rbgp rib --vrf blue fib",
         ] {
             assert!(validate_vrf_action(&parsed(line)).is_err(), "{line}");
         }
