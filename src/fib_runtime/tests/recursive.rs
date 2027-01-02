@@ -298,6 +298,23 @@ fn flapping_next_hops_do_not_starve_the_last_routes() {
 }
 
 #[tokio::test]
+async fn routes_without_a_usable_next_hop_share_one_status_value() {
+    let hop = ip("198.51.100.10");
+    let mut router = Router::default();
+    router.holds.resolution.update(round(254, [(hop, None)]));
+    let rows = (24..32).map(|len| route(v4(len), hop)).collect();
+    router
+        .full(&recursive_config(), &rib_with_routes(rows))
+        .await;
+    let rows: Vec<_> = router.holds.resolution.blocked.values().collect();
+    assert_eq!(rows.len(), 8);
+    for row in &rows {
+        assert_eq!(row.reason.as_str(), "next_hop_no_route");
+        assert!(Arc::ptr_eq(row.shared_value(), rows[0].shared_value()));
+    }
+}
+
+#[tokio::test]
 async fn random_igp_histories_match_fresh_start_without_new_full_reads() {
     let cfg = recursive_config();
     let mut live = Router::default();
@@ -455,6 +472,8 @@ async fn limited_histories_read_everything_only_at_the_limit() {
                 .resolution
                 .wave(|prefix| queue.enqueue(Some(prefix), &mut window));
             let rows = paths.iter().map(|(&n, &hop)| route(prefix(n), hop));
+            // A local route is rejected for its next hop, not by limit or policy.
+            let rows = rows.chain([route(prefix(30), ip("0.0.0.0"))]);
             let (rib, reads, _) = rib_with_events(rows.collect());
             let (metrics, token) = (metrics(), CancellationToken::new());
             let done = queue.pending()
@@ -812,6 +831,66 @@ async fn netns_recursive_next_hops() {
     );
     handle.shutdown().await;
     assert_eq!(route_show(2001, "203.0.113.0/24").trim(), "");
+}
+
+/// The pass for a new table set fails after it rebuilt the resolver state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn netns_recursive_refused_edit_still_follows_the_kernel() {
+    if !netns_gate() {
+        return;
+    }
+    if !is_inner_netns() {
+        let ns = NetnsFixture::create("recurse-edit");
+        setup_unicast_netns(&ns);
+        run_inner_netns(
+            &ns,
+            "recursive::netns_recursive_refused_edit_still_follows_the_kernel",
+        );
+        return;
+    }
+    let via = |gateway| {
+        let route = format!("route replace 198.51.100.10/32 via {gateway} dev fib0");
+        run("ip", &route.split(' ').collect::<Vec<_>>());
+    };
+    via("192.0.2.5");
+    let hop = ip("198.51.100.10");
+    let cfg = recursive_config();
+    let mut edited = cfg.tables.clone();
+    edited[0].resolve_via_table = None;
+    let fail_next_dump = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fib = FakeFib {
+        fail_next_dump: Some(Arc::clone(&fail_next_dump)),
+        ..FakeFib::default()
+    };
+    let (rib, _, _) = rib_with_events(vec![route(v4(24), hop)]);
+    let (tx, mut rx) = watch::channel(Arc::default());
+    let handle = spawn_with_fib(
+        cfg,
+        rib.clone(),
+        rib,
+        fib,
+        metrics(),
+        tx,
+        broadcast::channel(1).0,
+        CancellationToken::new(),
+        None,
+    );
+    wait_status(&mut rx, v4(24), "owned", ip("192.0.2.5")).await;
+    fail_next_dump.store(true, Ordering::SeqCst);
+    let (reply, outcome) = oneshot::channel();
+    let command = FibRuntimeCommand::OwnedReplaceTables {
+        tables: edited,
+        reply,
+    };
+    handle.command_sender().send(command).await.unwrap();
+    assert!(matches!(
+        outcome.await.unwrap(),
+        OwnedFibReplaceOutcome::RejectedNoEffect(_)
+    ));
+    // Long before the next periodic pass.
+    via("192.0.2.4");
+    wait_status(&mut rx, v4(24), "owned", ip("192.0.2.4")).await;
+    handle.shutdown().await;
 }
 
 fn wait_route(needles: &[&str]) {
