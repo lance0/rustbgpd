@@ -216,7 +216,123 @@ fn rib_updates_carry_the_difference_in_pages() {
     let page = CONFIGURED_ROUTES_PAGE;
     let (short, long) = (list(0, page, 1), list(1, 2 * page + 2, 1));
     assert_eq!(sizes(&short, &short), []);
-    assert_eq!(sizes(&short, &long), [(page, 0), (2, 0), (0, 1)]);
+    assert_eq!(sizes(&short, &long), [(0, 1), (page, 0), (2, 0)]);
     assert_eq!(sizes(&long, &[]), [(0, page), (0, page), (0, 1)]);
     assert_eq!(sizes(&short, &list(0, page, 2)), [(page, 0)]);
+}
+
+/// The test below lists prefixes among sixteen addresses of each family.
+const ADDRESSES: u8 = 16;
+
+fn addresses(prefix: &rustbgpd_wire::Prefix) -> impl Iterator<Item = (bool, u8)> {
+    let (v6, first, len) = match prefix {
+        rustbgpd_wire::Prefix::V4(p) => (false, p.addr.octets()[3], p.len - 28),
+        rustbgpd_wire::Prefix::V6(p) => (true, p.addr.octets()[15], p.len - 124),
+    };
+    (first..first + (ADDRESSES >> len)).map(move |address| (v6, address))
+}
+
+/// A neighbor with a prefix limit that fits both lists also fits every step
+/// between them, apart from removed prefixes that overlap a new one. Those keep
+/// every address covered that is covered before and after.
+#[test]
+fn rib_updates_open_no_hole_and_count_no_list_twice() {
+    use crate::config::network_rib_updates;
+    use rustbgpd_rib::RibUpdate;
+    use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, Prefix};
+    use std::collections::BTreeSet;
+
+    const BASE_V4: u32 = 0xc000_0200;
+    const BASE_V6: u128 = 0x2001_0db8 << 96;
+    let prefix = |v6: bool, first: u8, bits: u8| {
+        if v6 {
+            Prefix::V6(Ipv6Prefix::new(
+                (BASE_V6 | u128::from(first)).into(),
+                124 + bits,
+            ))
+        } else {
+            Prefix::V4(Ipv4Prefix::new(
+                (BASE_V4 | u32::from(first)).into(),
+                28 + bits,
+            ))
+        }
+    };
+    let covered = |held: &BTreeSet<Prefix>| -> BTreeSet<(bool, u8)> {
+        held.iter().flat_map(addresses).collect()
+    };
+    let overlap = |a: &Prefix, b: &Prefix| addresses(a).any(|x| addresses(b).any(|y| x == y));
+    let count = |held: &BTreeSet<Prefix>, v6| {
+        (held
+            .iter()
+            .filter(|prefix| matches!(prefix, Prefix::V6(_)) == v6))
+        .count()
+    };
+
+    let mut waited = 0;
+    for seed in 1..=3_000_u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u8::try_from(state % n).unwrap()
+        };
+        let mut list = || -> BTreeSet<Prefix> {
+            (0..below(12))
+                .map(|_| {
+                    let bits = below(5);
+                    let size = ADDRESSES >> bits;
+                    let first = below(u64::from(ADDRESSES / size)) * size;
+                    prefix(below(2) == 0, first, bits)
+                })
+                .collect()
+        };
+        let (old, new) = (list(), list());
+        let config = |list: &BTreeSet<Prefix>, med: u8| {
+            let listed: Vec<_> = list.iter().map(|prefix| format!("\"{prefix}\"")).collect();
+            if listed.is_empty() {
+                return Vec::new();
+            }
+            with(&format!(
+                "[[networks]]\nprefixes = [{}]\nmed = {med}\n",
+                listed.join(", ")
+            ))
+            .networks
+        };
+        let added: Vec<_> = new.difference(&old).collect();
+        let overlapping: BTreeSet<_> = (old.difference(&new))
+            .filter(|gone| added.iter().any(|new| overlap(gone, new)))
+            .copied()
+            .collect();
+        let limit = |v6| count(&old, v6).max(count(&new, v6)) + count(&overlapping, v6);
+        let always: BTreeSet<_> = (covered(&old).intersection(&covered(&new)))
+            .copied()
+            .collect();
+        waited += overlapping.len();
+
+        let mut held = old.clone();
+        let check = |held: &BTreeSet<Prefix>| {
+            assert!(covered(held).is_superset(&always), "seed {seed}: {held:?}");
+            for v6 in [false, true] {
+                assert!(count(held, v6) <= limit(v6), "seed {seed}: {held:?}");
+            }
+        };
+        for update in network_rib_updates(&config(&old, 1), &config(&new, below(2))) {
+            let RibUpdate::UpdateConfiguredRoutes { routes, withdrawn } = update else {
+                unreachable!();
+            };
+            // One message must not leave the order to its receiver.
+            assert!(routes.is_empty() || withdrawn.is_empty());
+            for prefix in withdrawn {
+                assert!(held.remove(&prefix), "seed {seed}: {prefix}");
+                check(&held);
+            }
+            for route in routes {
+                held.insert(route.prefix);
+                check(&held);
+            }
+        }
+        assert_eq!(held, new, "seed {seed}");
+    }
+    assert!(waited > 1_000, "{waited}");
 }

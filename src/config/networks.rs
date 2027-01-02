@@ -91,29 +91,67 @@ fn route_change(old: &[NetworkConfig], new: &[NetworkConfig]) -> RouteChange {
 
 /// What the RIB is told when `new` replaces `old`, in messages small enough
 /// for one RIB turn each. All are queued at once: reads get in between them,
-/// later route changes wait for the last one. New routes go first, so that a
-/// prefix split into longer ones stays covered.
+/// later route changes wait for the last one.
+///
+/// Removed prefixes go first, so that a neighbor with a prefix limit does not
+/// count both lists. Only one that overlaps a new prefix stays until that is
+/// announced: a split or a merge leaves no address uncovered.
 pub(crate) fn rib_updates(old: &[NetworkConfig], new: &[NetworkConfig]) -> Vec<RibUpdate> {
     let RouteChange {
         mut added,
         changed,
         removed,
     } = route_change(old, new);
+    let (replaced, unrelated) = split_overlapping(removed, &added);
     added.extend(changed);
-    let stored =
-        added
-            .chunks(CONFIGURED_ROUTES_PAGE)
-            .map(|routes| RibUpdate::UpdateConfiguredRoutes {
-                routes: routes.to_vec(),
-                withdrawn: Vec::new(),
-            });
-    let withdrawn = (removed.chunks(CONFIGURED_ROUTES_PAGE)).map(|withdrawn| {
+    let withdraw = |prefixes: Vec<Prefix>| -> Vec<RibUpdate> {
+        (prefixes.chunks(CONFIGURED_ROUTES_PAGE))
+            .map(|withdrawn| RibUpdate::UpdateConfiguredRoutes {
+                routes: Vec::new(),
+                withdrawn: withdrawn.to_vec(),
+            })
+            .collect()
+    };
+    let mut updates = withdraw(unrelated);
+    updates.extend(added.chunks(CONFIGURED_ROUTES_PAGE).map(|routes| {
         RibUpdate::UpdateConfiguredRoutes {
-            routes: Vec::new(),
-            withdrawn: withdrawn.to_vec(),
+            routes: routes.to_vec(),
+            withdrawn: Vec::new(),
         }
-    });
-    stored.chain(withdrawn).collect()
+    }));
+    updates.extend(withdraw(replaced));
+    updates
+}
+
+/// The removed prefixes that contain an added one or lie inside one, and the
+/// others.
+fn split_overlapping(removed: Vec<Prefix>, added: &[Route]) -> (Vec<Prefix>, Vec<Prefix>) {
+    let mut spans: Vec<_> = added.iter().map(|route| span(route.prefix)).collect();
+    // Two prefixes are nested or apart, so the outermost ones are enough.
+    spans.sort_by_key(|&(first, last)| (first, std::cmp::Reverse(last)));
+    spans.dedup_by(|inner, outer| inner.0 <= outer.1);
+    removed.into_iter().partition(|prefix| {
+        let (first, last) = span(*prefix);
+        let next = spans.partition_point(|added| added.1 < first);
+        spans.get(next).is_some_and(|added| added.0 <= last)
+    })
+}
+
+/// The first and last address, with IPv4 before IPv6.
+fn span(prefix: Prefix) -> ((bool, u128), (bool, u128)) {
+    let (v6, first, host) = match prefix {
+        Prefix::V4(p) => (
+            false,
+            u32::from(p.addr).into(),
+            u32::MAX.checked_shr(p.len.into()).unwrap_or(0).into(),
+        ),
+        Prefix::V6(p) => (
+            true,
+            u128::from(p.addr),
+            u128::MAX.checked_shr(p.len.into()).unwrap_or(0),
+        ),
+    };
+    ((v6, first), (v6, first | host))
 }
 
 impl Config {
