@@ -1729,7 +1729,8 @@ const FIB_REJECTIONS: [(&str, &str); 12] = [
     ),
     (
         "next_hop_default_route",
-        "the table in resolve_via_table has only a default route to the next hop",
+        "the table in resolve_via_table has no route to the next hop, only a default route, \
+         which is not used",
     ),
     (
         "next_hop_non_unicast",
@@ -14853,6 +14854,42 @@ paths = ["x"]
         assert!(check.detail.contains("Raise max_routes"));
         rows.routes.clear();
         assert!(fib_rejected_check(reason, meaning, &rows).is_none());
+    }
+
+    #[test]
+    fn default_route_lookup_rejection_explains_that_defaults_are_ignored() {
+        let (reason, meaning) = FIB_REJECTIONS
+            .iter()
+            .find(|(reason, _)| *reason == "next_hop_default_route")
+            .expect("default-route rejection reason");
+        let rows = ListFibRoutesResponse {
+            routes: vec![crate::proto::FibRouteStatus {
+                table_name: "edge".into(),
+                table_id: 1000,
+                prefix: "198.51.100.0".into(),
+                prefix_length: 24,
+                ..Default::default()
+            }],
+            total_count: 1,
+            ..Default::default()
+        };
+        let check = fib_rejected_check(reason, meaning, &rows).unwrap();
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check.detail.contains("no route to the next hop"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("only a default route"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("which is not used"),
+            "{}",
+            check.detail
+        );
     }
 
     /// Extract a produced tar.gz into (root-relative path -> contents).

@@ -547,8 +547,9 @@ automatic plan and applies only that exact reviewed candidate. A plan token
 expires after 30 minutes, and a daemon restart forgets it. Apply then fails
 before it changes anything and says `plan again`, as it does when the file or
 the running config changed since the plan. Without a plan token,
-`config apply` first streams a plan for the file as it is then and applies only
-a `COMMITTABLE` result. `NOOP` and `REJECTED` return a non-mutating status without
+`config apply` still requires `--expected-runtime-snapshot-token`; it first
+streams a plan for the file as it is then and applies only a `COMMITTABLE`
+result. `NOOP` and `REJECTED` return a non-mutating status without
 calling Apply; the CLI prints that receipt and exits `0` for `NOOP` and `3` for
 `REJECTED`. Older daemons are supported only when the streaming method is
 explicitly `UNIMPLEMENTED`; Plan and automatically planned Apply then retry the
