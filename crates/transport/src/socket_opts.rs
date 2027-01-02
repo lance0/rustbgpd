@@ -55,6 +55,18 @@ pub(crate) fn set_network_control(socket: &Socket, addr: SocketAddr) {
     }
 }
 
+/// The device `socket` is bound to, `None` without one.
+#[cfg(target_os = "linux")]
+pub(crate) fn bound_device(socket: &Socket) -> io::Result<Option<String>> {
+    let device = socket.device()?;
+    Ok(device.map(|name| String::from_utf8_lossy(&name).into_owned()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn bound_device(_socket: &Socket) -> io::Result<Option<String>> {
+    Ok(None)
+}
+
 /// Check an idle path without periodic BGP messages: six missed probes at a
 /// ten-second interval expire a blackholed idle path after about two minutes.
 /// Send-hold, not this option, bounds stalled writes.

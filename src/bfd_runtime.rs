@@ -2911,6 +2911,7 @@ mod linux {
                         altnames: Vec::new(),
                         admin_up: true,
                         lower_up: true,
+                        vrf: None,
                     },
                 )]),
                 ..LinkSnapshot::default()

@@ -186,6 +186,7 @@ async fn a_purged_retention_cannot_end_a_later_connections_routes() {
             connection: Some(crate::session::ConnectionStamp {
                 local: std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 41_000)),
                 remote: std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 179)),
+                vrf: None,
                 carrier: None,
             }),
             ebgp: true,

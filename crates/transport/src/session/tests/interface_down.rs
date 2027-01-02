@@ -18,6 +18,7 @@ pub(super) fn iface(ifindex: u32, admin_up: bool, lower_up: bool, locals: &[&str
                 altnames: Vec::new(),
                 admin_up,
                 lower_up,
+                vrf: None,
             },
         )]),
         addresses: BTreeMap::from([(

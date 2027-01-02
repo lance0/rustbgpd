@@ -34,6 +34,8 @@ pub(crate) enum Observation {
         altnames: Option<Vec<String>>,
         admin_up: bool,
         lower_up: bool,
+        /// The VRF device it is enslaved to.
+        vrf: Option<u32>,
     },
     /// `RTM_DELLINK`.
     LinkRemoved { ifindex: u32 },
@@ -74,6 +76,7 @@ impl LinkTable {
                 altnames,
                 admin_up,
                 lower_up,
+                vrf,
             } => match snapshot.links.entry(ifindex) {
                 Entry::Vacant(entry) => {
                     entry.insert(LinkState {
@@ -81,6 +84,7 @@ impl LinkTable {
                         altnames: altnames.unwrap_or_default(),
                         admin_up,
                         lower_up,
+                        vrf,
                     });
                     true
                 }
@@ -95,6 +99,7 @@ impl LinkTable {
                     }
                     link.admin_up = admin_up;
                     link.lower_up = lower_up;
+                    link.vrf = vrf;
                     *link != before
                 }
             },
@@ -192,7 +197,9 @@ mod linux {
     use super::{Dump, LinkTable, Observation, ingest, publish};
     use futures::StreamExt;
     use netlink_packet_route::address::{AddressAttribute, AddressMessage};
-    use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
+    use netlink_packet_route::link::{
+        InfoPortKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
+    };
     use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
     use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
     use rtnetlink::sys::AsyncSocket;
@@ -270,6 +277,7 @@ mod linux {
                 altnames,
                 admin_up,
                 lower_up,
+                vrf,
             } = link_observation(&link)
             {
                 links.push((
@@ -279,6 +287,7 @@ mod linux {
                         altnames: altnames.unwrap_or_default(),
                         admin_up,
                         lower_up,
+                        vrf,
                     },
                 ));
             }
@@ -445,7 +454,23 @@ mod linux {
                 .then(|| extract_altnames(link)),
             admin_up: flags.contains(LinkFlags::Up),
             lower_up: flags.contains(LinkFlags::LowerUp),
+            vrf: vrf_of(link),
         }
+    }
+
+    /// The VRF device `link` is enslaved to. A bridge or a bond is a
+    /// controller too, so the kind of the port decides.
+    fn vrf_of(link: &LinkMessage) -> Option<u32> {
+        let in_vrf = link.attributes.iter().any(|attribute| {
+            matches!(attribute, LinkAttribute::LinkInfo(info)
+                if info.contains(&LinkInfo::PortKind(InfoPortKind::Vrf)))
+        });
+        link.attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                LinkAttribute::Controller(index) if in_vrf => Some(*index),
+                _ => None,
+            })
     }
 
     /// `IFA_LOCAL` is the address sockets bind to; `IFA_ADDRESS` is the
@@ -511,6 +536,7 @@ mod linux {
                     altnames: Some(Vec::new()),
                     admin_up: true,
                     lower_up: true,
+                    vrf: None,
                 }]
             );
             assert!(overrun, "a second overrun during the dump invalidates it");
@@ -730,6 +756,7 @@ mod linux {
                 altnames: Vec::new(),
                 admin_up: true,
                 lower_up: true,
+                vrf: None,
             };
             assert!(table.resync(Ok::<_, ()>((vec![(4, up)], Vec::new()))));
             let (tx, rx) = watch::channel(Arc::new(table.snapshot().clone()));
@@ -738,6 +765,22 @@ mod linux {
             let snapshot = rx.borrow();
             assert!(!snapshot.valid);
             assert!(snapshot.links.contains_key(&4), "last contents are kept");
+        }
+
+        /// Only a VRF is another routing domain; a bond or bridge is not.
+        #[test]
+        fn a_port_is_in_a_vrf_by_the_kind_of_its_controller() {
+            let port = |kind: InfoPortKind| {
+                let mut link = LinkMessage::default();
+                link.attributes = vec![
+                    LinkAttribute::Controller(3),
+                    LinkAttribute::LinkInfo(vec![LinkInfo::PortKind(kind)]),
+                ];
+                vrf_of(&link)
+            };
+            assert_eq!(port(InfoPortKind::Vrf), Some(3));
+            assert_eq!(port(InfoPortKind::Bridge), None);
+            assert_eq!(vrf_of(&LinkMessage::default()), None);
         }
 
         #[tokio::test]
@@ -789,6 +832,7 @@ mod tests {
             altnames: Some(Vec::new()),
             admin_up,
             lower_up,
+            vrf: None,
         }
     }
 
@@ -802,6 +846,7 @@ mod tests {
                     altnames: Vec::new(),
                     admin_up: true,
                     lower_up: true,
+                    vrf: None,
                 },
             )],
             vec![(4, addr("10.0.0.1", 30))],
@@ -890,6 +935,7 @@ mod tests {
             altnames: Some(vec!["enp1s0".into()]),
             admin_up: true,
             lower_up: true,
+            vrf: Some(3),
         });
         table.apply(Observation::Link {
             ifindex: 4,
@@ -897,9 +943,11 @@ mod tests {
             altnames: None,
             admin_up: false,
             lower_up: false,
+            vrf: None,
         });
         let link = &table.snapshot().links[&4];
         assert_eq!(link.name, "eth0");
+        assert_eq!(link.vrf, None, "it left the VRF");
         assert_eq!(link.altnames, ["enp1s0"]);
         // A full link message without a list means the last one is gone.
         table.apply(eth0(true, true));

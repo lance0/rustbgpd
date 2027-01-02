@@ -68,6 +68,8 @@ pub struct LinkState {
     pub admin_up: bool,
     /// `IFF_LOWER_UP` (carrier).
     pub lower_up: bool,
+    /// Index of the VRF device the interface is enslaved to.
+    pub vrf: Option<u32>,
 }
 
 /// The kernel's interfaces and addresses as the monitor last saw them.
@@ -142,8 +144,12 @@ impl LinkSnapshot {
     /// address with the peer inside its connected prefix. `None` when the
     /// snapshot is invalid or nothing proves the connection is direct
     /// (loopback-sourced, multihop).
+    ///
+    /// `vrf` is the VRF device the socket is bound to. Interfaces of other
+    /// VRFs, or of any VRF for a socket without one, can have the same
+    /// address and do not count.
     #[must_use]
-    pub fn carrier(&self, local: SocketAddr, peer: SocketAddr) -> Option<u32> {
+    pub fn carrier(&self, local: SocketAddr, peer: SocketAddr, vrf: Option<u32>) -> Option<u32> {
         if !self.valid {
             return None;
         }
@@ -152,13 +158,12 @@ impl LinkSnapshot {
         }
         let (local_ip, peer_ip) = (local.ip().to_canonical(), peer.ip().to_canonical());
         self.addresses.iter().find_map(|(ifindex, addresses)| {
-            addresses
-                .iter()
-                .any(|address| {
+            (self.links.get(ifindex).and_then(|link| link.vrf) == vrf
+                && addresses.iter().any(|address| {
                     address.local == local_ip
                         && in_prefix(peer_ip, address.prefix, address.prefix_len)
-                })
-                .then_some(*ifindex)
+                }))
+            .then_some(*ifindex)
         })
     }
 
@@ -170,6 +175,7 @@ impl LinkSnapshot {
         &self,
         local: SocketAddr,
         peer: SocketAddr,
+        vrf: Option<u32>,
         known_carrier: Option<u32>,
     ) -> Option<LinkDown> {
         if !self.valid {
@@ -179,7 +185,7 @@ impl LinkSnapshot {
         let ifindex = match link_local_scope(local, peer) {
             Some(0) => return None,
             Some(scope) => scope,
-            None => self.carrier(local, peer).or(known_carrier)?,
+            None => self.carrier(local, peer, vrf).or(known_carrier)?,
         };
         let down = |cause| {
             Some(LinkDown {
@@ -444,6 +450,7 @@ mod tests {
                     altnames: Vec::new(),
                     admin_up,
                     lower_up,
+                    vrf: None,
                 },
             )]),
             addresses: BTreeMap::from([(
@@ -469,7 +476,7 @@ mod tests {
         known: Option<u32>,
     ) -> Option<LinkDownCause> {
         snapshot
-            .connection_down(sock(local), sock(peer), known)
+            .connection_down(sock(local), sock(peer), None, known)
             .map(|down| down.cause)
     }
 
@@ -512,6 +519,7 @@ mod tests {
                 altnames: Vec::new(),
                 admin_up: false,
                 lower_up: false,
+                vrf: None,
             },
         );
         assert_eq!(links.ifindex_of("swp1"), Some(7));
@@ -524,10 +532,40 @@ mod tests {
     fn healthy_link_is_not_down() {
         let up = snapshot(true, true, V4);
         assert_eq!(
-            up.carrier(sock("10.0.0.1:179"), sock("10.0.0.2:4000")),
+            up.carrier(sock("10.0.0.1:179"), sock("10.0.0.2:4000"), None),
             Some(4)
         );
         assert_eq!(down(&up, "10.0.0.1:179", "10.0.0.2:4000", None), None);
+    }
+
+    /// Customers of two VRFs and a neighbor outside them can use one subnet.
+    /// Each connection follows the interface in its own routing domain.
+    #[test]
+    fn an_interface_of_another_vrf_does_not_carry_the_connection() {
+        let (local, peer) = (sock("10.0.0.1:179"), sock("10.0.0.2:4000"));
+        let mut links = snapshot(true, true, V4);
+        let eth0 = links.links[&4].clone();
+        // eth0 is the customer's port, in the VRF device 3. eth1 is global.
+        links.links.get_mut(&4).unwrap().vrf = Some(3);
+        links.links.insert(7, eth0);
+        let address = links.addresses[&4].clone();
+        links.addresses.insert(7, address);
+        assert_eq!(links.carrier(local, peer, None), Some(7));
+        assert_eq!(links.carrier(local, peer, Some(3)), Some(4));
+        assert_eq!(links.carrier(local, peer, Some(9)), None);
+
+        let stopped = |links: &LinkSnapshot, vrf| {
+            links
+                .connection_down(local, peer, vrf, None)
+                .map(|down| down.ifindex)
+        };
+        links.links.get_mut(&4).unwrap().lower_up = false;
+        assert_eq!(stopped(&links, None), None, "the customer's port is down");
+        assert_eq!(stopped(&links, Some(3)), Some(4));
+        links.links.get_mut(&4).unwrap().lower_up = true;
+        links.links.get_mut(&7).unwrap().lower_up = false;
+        assert_eq!(stopped(&links, None), Some(7), "its own port is down");
+        assert_eq!(stopped(&links, Some(3)), None);
     }
 
     #[test]
@@ -684,7 +722,7 @@ mod tests {
             ("[fe80::1%4]:179", "[fe80::2%4]:4000", Some(4)),
             ("[fe80::1]:179", "[fe80::2]:4000", None),
         ] {
-            assert_eq!(healthy.carrier(sock(local), sock(remote)), carrier);
+            assert_eq!(healthy.carrier(sock(local), sock(remote), None), carrier);
         }
     }
 

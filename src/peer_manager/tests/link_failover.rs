@@ -217,6 +217,7 @@ pub(super) fn snapshot_with(name: &str, ifindex: u32) -> Arc<rustbgpd_transport:
                 altnames: Vec::new(),
                 admin_up: true,
                 lower_up: true,
+                vrf: None,
             },
         )]),
         addresses: std::collections::BTreeMap::new(),
@@ -313,6 +314,7 @@ pub(super) fn loopback_links(primary_up: bool, other_up: bool) -> rustbgpd_trans
                     altnames: Vec::new(),
                     admin_up: true,
                     lower_up: primary_up,
+                    vrf: None,
                 },
             ),
             (
@@ -322,6 +324,7 @@ pub(super) fn loopback_links(primary_up: bool, other_up: bool) -> rustbgpd_trans
                     altnames: Vec::new(),
                     admin_up: true,
                     lower_up: other_up,
+                    vrf: None,
                 },
             ),
         ]),

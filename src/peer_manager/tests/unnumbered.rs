@@ -42,6 +42,7 @@ pub(super) fn snapshot(valid: bool, links: &[(&str, u32, bool)]) -> Arc<LinkSnap
                         altnames: Vec::new(),
                         admin_up: true,
                         lower_up: up,
+                        vrf: None,
                     },
                 )
             })

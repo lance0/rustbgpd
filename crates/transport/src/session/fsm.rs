@@ -625,7 +625,8 @@ impl PeerSession {
     fn remember_link_carriers(&mut self, snapshot: &LinkSnapshot) {
         if let Some(mut retained) = self.gr_retained_connection.get().filter(|r| r.ebgp) {
             if let Some(connection) = retained.connection.as_mut()
-                && let Some(carrier) = snapshot.carrier(connection.local, connection.remote)
+                && let Some(carrier) =
+                    snapshot.carrier(connection.local, connection.remote, connection.vrf)
             {
                 connection.carrier = Some(carrier);
             }
@@ -633,7 +634,8 @@ impl PeerSession {
         }
         if self.read_half.is_some()
             && let Some(connection) = self.connection.as_mut()
-            && let Some(carrier) = snapshot.carrier(connection.local, connection.remote)
+            && let Some(carrier) =
+                snapshot.carrier(connection.local, connection.remote, connection.vrf)
         {
             connection.carrier = Some(carrier);
         }
@@ -647,7 +649,12 @@ impl PeerSession {
         if !self.peer_is_ebgp() {
             return None;
         }
-        snapshot.connection_down(connection.local, connection.remote, connection.carrier)
+        snapshot.connection_down(
+            connection.local,
+            connection.remote,
+            connection.vrf,
+            connection.carrier,
+        )
     }
 
     /// The eBGP connection whose routes are retained under GR/LLGR, when its
@@ -658,8 +665,12 @@ impl PeerSession {
     ) -> Option<(super::RetainedConnection, LinkDown)> {
         let retained = self.gr_retained_connection.get().filter(|r| r.ebgp)?;
         let connection = retained.connection?;
-        let down =
-            snapshot.connection_down(connection.local, connection.remote, connection.carrier)?;
+        let down = snapshot.connection_down(
+            connection.local,
+            connection.remote,
+            connection.vrf,
+            connection.carrier,
+        )?;
         Some((retained, down))
     }
 

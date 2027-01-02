@@ -1332,16 +1332,22 @@ const CLOSED_WITHOUT_NOTIFICATION: &str = "closed without NOTIFICATION";
 pub(super) struct ConnectionStamp {
     pub(super) local: SocketAddr,
     pub(super) remote: SocketAddr,
+    /// VRF device the socket is bound to.
+    pub(super) vrf: Option<u32>,
     pub(super) carrier: Option<u32>,
 }
 
 impl ConnectionStamp {
     fn of(read_half: &OwnedReadHalf, link_state: &crate::link::LinkStateFeed) -> Option<Self> {
         let (local, remote) = (read_half.local_addr().ok()?, read_half.peer_addr().ok()?);
+        let socket = socket2::SockRef::from(read_half.as_ref());
+        let vrf = (crate::socket_opts::bound_device(&socket).ok().flatten())
+            .and_then(|device| crate::socket_opts::interface_index(&device));
         Some(Self {
             local,
             remote,
-            carrier: link_state.current().carrier(local, remote),
+            vrf,
+            carrier: link_state.current().carrier(local, remote, vrf),
         })
     }
 }

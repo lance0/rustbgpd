@@ -18,6 +18,7 @@ fn snapshot_with(name: &str, ifindex: u32) -> LinkSnapshot {
                 altnames: Vec::new(),
                 admin_up: true,
                 lower_up: true,
+                vrf: None,
             },
         )]),
         addresses: BTreeMap::new(),
