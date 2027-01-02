@@ -384,6 +384,135 @@ async fn random_igp_histories_match_fresh_start_without_new_full_reads() {
     assert_eq!(reads.load(Ordering::SeqCst), 65);
 }
 
+/// Routes come and go and next hops move around a limit. Only a change that
+/// crosses it, or starts above it, may read the whole RIB and kernel again.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one history: changes, the small update, and the comparison"
+)]
+#[tokio::test]
+async fn limited_histories_read_everything_only_at_the_limit() {
+    const LIMIT: usize = 12;
+    let mut cfg = recursive_config();
+    cfg.tables[0].max_routes = Some(12);
+    // More routes than the limit in a table without one.
+    let mut open = cfg.tables[0].clone();
+    open.name = "open".to_string();
+    open.table_id = 1001;
+    open.max_routes = None;
+    cfg.tables.push(open);
+    let prefix = |n: usize| {
+        let [_, n] = u16::try_from(n).unwrap().to_be_bytes();
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, n, 0), 24))
+    };
+    // Every fifth prefix is denied.
+    let dir = tempfile::tempdir().unwrap();
+    let selected = (0..20).filter(|n| n % 5 != 4);
+    let list = selected.fold(String::new(), |list, n| format!("{list}10.0.{n}.0/24\n"));
+    let snapshot = policy_snapshot(dir.path(), &list);
+    let hops = ["198.51.100.10", "198.51.100.20", "198.51.100.30"].map(ip);
+    let (mut small, mut whole) = (0, 0);
+    for seed in 1..=20u32 {
+        let mut state = seed;
+        let with_policy = seed % 2 == 0;
+        for table in &mut cfg.tables {
+            table.policy = with_policy.then(|| "install".to_string());
+        }
+        cfg.policies = Policies::resolve(&cfg.tables, Some(&snapshot)).unwrap();
+        let mut next = |bound: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state as usize >> 16) % bound
+        };
+        let mut live = Router::default();
+        live.fib.delta_current = true;
+        let mut queue = delta::Queue::default();
+        let (mut status, _) = watch::channel(Arc::default());
+        let mut answers = hops.map(|hop| (hop, Some(cover(None))));
+        let mut paths: BTreeMap<usize, IpAddr> = (0..9).map(|n| (n, hops[n % 3])).collect();
+        let mut over = false;
+        for step in 0..80 {
+            let mut window = RouteEventWindow::new();
+            if step > 0 {
+                for _ in 0..=next(3) {
+                    let n = next(20);
+                    if next(2) == 0 && paths.remove(&n).is_some() {
+                    } else {
+                        paths.insert(n, hops[next(3)]);
+                    }
+                    queue.enqueue(Some(prefix(n)), &mut window);
+                }
+                if next(3) == 0 {
+                    answers[next(3)].1 = match next(3) {
+                        0 => None,
+                        1 => Some(cover(None)),
+                        _ => Some(cover(Some(ip("192.0.2.1")))),
+                    };
+                }
+            }
+            let snapshot = round(254, answers.clone());
+            live.holds.resolution.update(snapshot.clone());
+            live.holds
+                .resolution
+                .wave(|prefix| queue.enqueue(Some(prefix), &mut window));
+            let rows = paths.iter().map(|(&n, &hop)| route(prefix(n), hop));
+            let (rib, reads, _) = rib_with_events(rows.collect());
+            let (metrics, token) = (metrics(), CancellationToken::new());
+            let done = queue.pending()
+                && queue
+                    .apply(
+                        &cfg,
+                        &rib,
+                        &mut live.fib,
+                        &metrics,
+                        &status,
+                        &broadcast::channel(1).0,
+                        &mut live.owned,
+                        &mut live.holds,
+                        &token,
+                        None,
+                    )
+                    .await;
+            let at = format!("seed {seed} step {step}: {} routes", paths.len());
+            let permitted = paths.keys().filter(|n| !with_policy || **n % 5 != 4);
+            let was_over = std::mem::replace(&mut over, permitted.count() > LIMIT);
+            if done {
+                small += 1;
+                assert!(!over, "{at}");
+                assert_eq!(reads.load(Ordering::SeqCst), 0, "{at}");
+            } else {
+                whole += 1;
+                assert!(step == 0 || over || was_over, "{at}");
+                status = live.full(&cfg, &rib).await;
+                let rows = status.borrow().clone();
+                queue.after_pass(true, &mut live.fib, &cfg, &live.owned, &live.holds, &rows);
+            }
+            let kernel = &live.fib.kernel.routes;
+            let limited = kernel.keys().filter(|key| key.table_id == 1000).count();
+            assert!(limited <= LIMIT, "{at}");
+            if !over {
+                let mut fresh = Router::default();
+                fresh.holds.resolution.update(snapshot);
+                let reference = fresh.full(&cfg, &rib).await;
+                assert_eq!(*kernel, fresh.fib.kernel.routes, "{at}");
+                // Small updates list new rejections by prefix, not by table.
+                let sorted = |rows: &FibStatusRows| {
+                    let mut rows: Vec<_> = rows.iter().cloned().collect();
+                    rows.sort_by_key(|row| {
+                        (
+                            row.state != FibRuntimeState::Rejected,
+                            status_route_key(row),
+                        )
+                    });
+                    rows
+                };
+                let (live, fresh) = (sorted(&status.borrow()), sorted(&reference.borrow()));
+                assert_eq!(live, fresh, "{at}");
+            }
+        }
+    }
+    assert!(small > 400 && whole > 200, "{small} small, {whole} whole");
+}
+
 #[tokio::test]
 async fn upgrade_v0904_and_crash_after_delta_before_gateway_moves_again() {
     let dir = tempfile::tempdir().unwrap();

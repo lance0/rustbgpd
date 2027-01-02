@@ -27,8 +27,10 @@
 //!
 //! The first line is published atomically and names the base generation. Each
 //! later `stage` or `settled` appends one line: a checksum and the entries it
-//! touched, which replace earlier ones for the same key. Every line is synced
-//! before the actor goes on, so a crash can only damage the last one. A damaged
+//! touched, which replace earlier ones for the same key. Every line is written
+//! before the actor goes on, so a crash of the daemon can only damage the last
+//! one. Lines are not synced: after a crash of the host the boot ID voids the
+//! base receipt and this file with it, and the routes are gone. A damaged
 //! last line is ignored: its batch never reached the kernel (`stage`), or the
 //! staged entries still describe it (`settled`). Damage before that fails
 //! closed. One case is not noticed: if a line break is lost together with the
@@ -448,12 +450,11 @@ impl Log {
         if metadata.nlink() != 1 || metadata.len() != self.length {
             return Err(io::Error::other("delta receipt was replaced or resized"));
         }
-        let result = write_line(&self.file, line, self.length).and_then(|()| self.file.sync_data());
+        let result = write_line(&self.file, line, self.length);
         if result.is_ok() {
             self.length += line.len() as u64;
         } else {
-            // After a failed sync the page cache may show a line that the
-            // disk does not have. A later reader must not build on it.
+            // A later reader must not build on part of a line.
             let _ = self.file.set_len(self.length);
         }
         result
