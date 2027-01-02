@@ -15,16 +15,16 @@ use rustbgpd_policy::{PolicyAction, PolicyChain, RouteContext, RouteFamily, Rout
 use rustbgpd_rib::route::AspaContextId;
 use rustbgpd_rib::{FibInstallCandidate, FibInstallNextHop, PeerId, Route, RouteOrigin};
 use rustbgpd_wire::AspaValidationContext;
-use rustbgpd_wire::Prefix;
+use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, Prefix};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
 use std::time::Duration;
 
-use crate::config::FibTableConfig;
+use crate::config::{FibTableConfig, MAIN_TABLE};
 use crate::fib_common::{prefix_and_nexthop_same_family, table_allows_prefix};
 
 #[cfg(test)]
@@ -82,6 +82,7 @@ pub(crate) const MAX_SAMPLED_DROPS_PER_TABLE_REASON: usize = 128;
 pub(crate) enum FibFilterDropKind {
     PeerNotAllowed,
     PolicyDenied,
+    DefaultRouteNotAllowed,
     NextHopFamilyUnsupported,
     LinkLocalNextHopScopeMissing,
     NextHopUnspecified,
@@ -92,6 +93,7 @@ impl FibFilterDropKind {
         match self {
             Self::PeerNotAllowed => "peer_not_allowed",
             Self::PolicyDenied => "policy_denied",
+            Self::DefaultRouteNotAllowed => "default_route_not_allowed",
             Self::NextHopFamilyUnsupported => "next_hop_family_unsupported",
             Self::LinkLocalNextHopScopeMissing => "link_local_next_hop_scope_missing",
             Self::NextHopUnspecified => "next_hop_unspecified",
@@ -137,6 +139,9 @@ pub(crate) struct FibIntent {
     /// Exact lookup results and frozen-table keys. The ordinary page walk
     /// marks unchanged receipts directly instead of duplicating their keys.
     pub retained_keys: BTreeSet<FibRouteKey>,
+    /// With a main table: the neighbors and next hops of this daemon. A BGP
+    /// route must not take them away from the host's own route.
+    pub protected: BTreeSet<IpAddr>,
 }
 
 impl FibIntent {
@@ -976,6 +981,18 @@ impl FibOwnedState {
             .is_some_and(|r| r.waiting[FibRecovery::family(prefix)])
     }
 
+    /// Whether a row in the main table is recorded, without walking the rest.
+    pub(crate) fn has_main_rows(&self) -> bool {
+        let first = FibRouteKey {
+            table_id: MAIN_TABLE,
+            metric: 0,
+            prefix: prefix_of(Ipv4Addr::UNSPECIFIED.into(), 0),
+        };
+        [&self.routes, &self.in_flight].into_iter().any(|rows| {
+            (rows.range(first..).next()).is_some_and(|(key, _)| key.table_id == MAIN_TABLE)
+        })
+    }
+
     /// The restart is over for every family. Rows that are still here without
     /// an accepted best path may not wait again after another crash.
     pub(crate) fn end_recovery(&mut self) {
@@ -1023,6 +1040,30 @@ pub(crate) const MAX_MISSED_READS: usize = 3;
 /// Reads right after each other can leave out the same route.
 pub(crate) const MISSED_READ_PAUSE: Duration = Duration::from_millis(500);
 
+/// A row of another program, in the terms of `ip route`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForeignRow {
+    /// `None` without a gateway, such as a connected route.
+    pub next_hop: Option<IpAddr>,
+    pub metric: u32,
+    pub protocol: u8,
+    pub ifindex: Option<u32>,
+    /// `blackhole`, `unreachable`, and so on; empty for a unicast route.
+    pub kind: &'static str,
+}
+
+/// Why a wanted route is not in the kernel although nothing failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeptOut {
+    /// Another program has a route for the prefix: in an own table at our
+    /// metric, in the main table at any metric.
+    Foreign(ForeignRow),
+    /// Main table only. The route is more specific than the host's own route
+    /// to this neighbor or next hop and would take it over: the session that
+    /// the route came from could then end through it.
+    CoversOwn(IpAddr),
+}
+
 /// Observed kernel route snapshot for the Linux FIB actor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FibKernelSnapshot {
@@ -1042,6 +1083,12 @@ pub(crate) struct FibKernelSnapshot {
     /// A compatibility dump can also show the same gateway as an inline
     /// route, but rustbgpd only installs inline next hops.
     pub(crate) nexthop_object_rows: BTreeSet<(FibRouteKey, usize)>,
+    /// Main table only: wanted or owned keys that must not be in the kernel.
+    /// Rows for prefixes that we do not want are not stored.
+    pub(crate) kept_out: BTreeMap<FibRouteKey, KeptOut>,
+    /// Main table only: length of the host's longest route to each protected
+    /// address.
+    pub(crate) host_routes: BTreeMap<IpAddr, u8>,
 }
 
 impl FibKernelRoute {
@@ -1100,6 +1147,84 @@ impl FibKernelSnapshot {
         }
     }
 
+    /// Look at a row that is not ours in the main table. `metrics` are those
+    /// of the configured main table, and of an earlier one that still has rows.
+    pub(crate) fn observe_foreign_main(
+        &mut self,
+        prefix: Prefix,
+        row: &ForeignRow,
+        metrics: impl Iterator<Item = u32>,
+        owned: &FibOwnedState,
+        intent: &FibIntent,
+    ) {
+        for metric in metrics {
+            let key = FibRouteKey {
+                table_id: MAIN_TABLE,
+                metric,
+                prefix,
+            };
+            // At our own metric an owned key is drift, which the diff settles.
+            let owns = owned.routes.contains_key(&key) || owned.in_flight.contains_key(&key);
+            if owns && row.metric != metric || !owns && intent.routes.contains_key(&key) {
+                let why = self
+                    .kept_out
+                    .entry(key)
+                    .or_insert_with(|| KeptOut::Foreign(row.clone()));
+                // Name the row that Linux prefers.
+                if matches!(why, KeptOut::Foreign(known) if row.metric < known.metric) {
+                    *why = KeptOut::Foreign(row.clone());
+                }
+            }
+        }
+        if row.kind.is_empty() && !intent.protected.is_empty() {
+            let (first, last) = prefix_range(prefix);
+            for addr in intent.protected.range(first..=last) {
+                let longest = self.host_routes.entry(*addr).or_default();
+                *longest = prefix.prefix_len().max(*longest);
+            }
+        }
+    }
+
+    /// Complete `kept_out` after a read of the main table. Each protected
+    /// address costs one lookup per longer prefix length, whatever the size of
+    /// the table.
+    pub(crate) fn settle_kept_out(
+        &mut self,
+        metrics: &[u32],
+        owned: &FibOwnedState,
+        intent: &FibIntent,
+    ) {
+        for (&addr, &host) in &self.host_routes {
+            for len in host + 1..=if addr.is_ipv4() { 32 } else { 128 } {
+                for &metric in metrics {
+                    let key = FibRouteKey {
+                        table_id: MAIN_TABLE,
+                        metric,
+                        prefix: prefix_of(addr, len),
+                    };
+                    if owned.routes.contains_key(&key) || intent.routes.contains_key(&key) {
+                        self.kept_out.entry(key).or_insert(KeptOut::CoversOwn(addr));
+                    }
+                }
+            }
+        }
+        // An exact match left no row. The withdrawal needs it.
+        for key in self.kept_out.keys() {
+            if let Some(route) = owned.routes.get(key)
+                && route.confirmed()
+            {
+                route.undo_confirmation();
+                self.routes.insert(
+                    *key,
+                    FibKernelRoute {
+                        target: route.target.clone(),
+                        protocol: route.protocol,
+                    },
+                );
+            }
+        }
+    }
+
     /// Owned keys where ownership would end although the read shows neither
     /// recorded value: another row has the key, or a request without an answer
     /// waits for this read. With no intent (shutdown), check every missing row.
@@ -1113,6 +1238,7 @@ impl FibKernelSnapshot {
             match self.routes.get(&route.key) {
                 None => intent.is_none_or(|wanted| {
                     alternate.is_some()
+                        || self.kept_out.contains_key(&route.key)
                         || (route.held() && !route.confirmed())
                         || (!route.wanted()
                             && !wanted.routes.contains_key(&route.key)
@@ -1302,6 +1428,29 @@ pub(crate) enum FibDrop {
         /// Per-`(table, reason)` sampling summary.
         sampling: FibDropSampling,
     },
+    /// The main table takes no default route from BGP without its opt-in.
+    DefaultRouteNotAllowed {
+        /// Table that rejected the route.
+        table_name: String,
+        /// Linux table / metric identity.
+        table_key: FibTableKey,
+        /// Destination prefix.
+        prefix: Prefix,
+        /// Peer that supplied the route.
+        peer: IpAddr,
+        /// Interned interface of a scoped `peer`, from [`source_scope`].
+        peer_scope: AspaContextId,
+        /// Per-`(table, reason)` sampling summary.
+        sampling: FibDropSampling,
+    },
+    /// A wanted route stays out of the kernel, or leaves it, for the reason
+    /// in `why`.
+    KeptOut {
+        /// The wanted route.
+        route: FibRoute,
+        /// What stands against it.
+        why: KeptOut,
+    },
     /// A table exceeded its configured hard route-count limit.
     RouteLimitExceeded {
         /// Table that rejected the route.
@@ -1342,6 +1491,13 @@ impl FibDrop {
             Self::PolicyDenied {
                 table_key, prefix, ..
             } => (*table_key, *prefix, FibFilterDropKind::PolicyDenied),
+            Self::DefaultRouteNotAllowed {
+                table_key, prefix, ..
+            } => (
+                *table_key,
+                *prefix,
+                FibFilterDropKind::DefaultRouteNotAllowed,
+            ),
             Self::NextHopFamilyUnsupported {
                 table_key, prefix, ..
             } => (
@@ -1360,6 +1516,7 @@ impl FibDrop {
                 table_key, prefix, ..
             } => (*table_key, *prefix, FibFilterDropKind::NextHopUnspecified),
             Self::RouteLimitExceeded { .. }
+            | Self::KeptOut { .. }
             | Self::ForeignRouteExists { .. }
             | Self::OwnedRouteDrifted { .. } => return None,
         };
@@ -1379,8 +1536,10 @@ impl FibDrop {
             | Self::NextHopUnspecified { sampling, .. }
             | Self::LinkLocalNextHopScopeMissing { sampling, .. }
             | Self::PeerNotAllowed { sampling, .. }
-            | Self::PolicyDenied { sampling, .. } => *sampling = value,
+            | Self::PolicyDenied { sampling, .. }
+            | Self::DefaultRouteNotAllowed { sampling, .. } => *sampling = value,
             Self::RouteLimitExceeded { .. }
+            | Self::KeptOut { .. }
             | Self::ForeignRouteExists { .. }
             | Self::OwnedRouteDrifted { .. } => {}
         }
@@ -1669,6 +1828,33 @@ impl<'a> FibProjectionTable<'a> {
         }
     }
 
+    /// The report of a route that the table settings or its policy refuse.
+    fn refused(&self, kind: FibFilterDropKind, route: &Route) -> FibDrop {
+        let table_name = self.name.to_string();
+        let (table_key, prefix, peer) = (self.key, route.prefix, route.peer.addr());
+        let peer_scope = source_scope(route);
+        let sampling = FibDropSampling::default();
+        if kind == FibFilterDropKind::DefaultRouteNotAllowed {
+            FibDrop::DefaultRouteNotAllowed {
+                table_name,
+                table_key,
+                prefix,
+                peer,
+                peer_scope,
+                sampling,
+            }
+        } else {
+            FibDrop::PolicyDenied {
+                table_name,
+                table_key,
+                prefix,
+                peer,
+                peer_scope,
+                sampling,
+            }
+        }
+    }
+
     fn eligible_hops(
         &self,
         candidate: &FibInstallCandidate,
@@ -1894,7 +2080,12 @@ impl FibIntentBuilder {
                 ) else {
                     continue;
                 };
-                if table.table.policy.is_some()
+                let refused = if table.table.is_main()
+                    && !table.table.allow_default_route
+                    && route.prefix.prefix_len() <= 1
+                {
+                    Some(FibFilterDropKind::DefaultRouteNotAllowed)
+                } else if table.table.policy.is_some()
                     && !policy_permits(
                         state.policy.as_deref(),
                         route,
@@ -1902,23 +2093,20 @@ impl FibIntentBuilder {
                         &self.peer_groups,
                     )
                 {
-                    let denial = || FibDrop::PolicyDenied {
-                        table_name: table.name.to_string(),
-                        table_key: table.key,
-                        prefix: route.prefix,
-                        peer: route.peer.addr(),
-                        peer_scope: source_scope(route),
-                        sampling: FibDropSampling::default(),
-                    };
+                    Some(FibFilterDropKind::PolicyDenied)
+                } else {
+                    None
+                };
+                if let Some(kind) = refused {
                     if self.report_denials {
-                        state.intent.drops.push(denial());
+                        state.intent.drops.push(table.refused(kind, route));
                     } else {
                         push_filter_drop(
                             record_filter_drops,
                             &mut state.intent.drops,
                             &mut state.filter_drops,
-                            FibFilterDropKind::PolicyDenied,
-                            denial,
+                            kind,
+                            || table.refused(kind, route),
                         );
                     }
                     continue;
@@ -2479,6 +2667,13 @@ pub(crate) fn compute_fib_diff(
 
     let mut desired = ordered_lookup(&intent.routes);
     for (key, owned_route) in &owned.routes {
+        if let Some(why) = kernel.kept_out.get(key) {
+            let wanted = owned_route.wanted()
+                || intent.retained_keys.contains(key)
+                || desired(key).is_some();
+            plan_kept_out(&mut plan, kernel, owned_route, why, wanted);
+            continue;
+        }
         if owned_route.wanted()
             || intent.retained_keys.contains(key)
             || (intent.frozen_tables.contains_key(&key.table_key()) && desired(key).is_some())
@@ -2508,12 +2703,32 @@ pub(crate) fn compute_fib_diff(
         if intent.frozen_tables.contains_key(&key.table_key()) {
             continue;
         }
+        if let Some(why) = kernel.kept_out.get(key) {
+            // The loop above withdraws an owned row.
+            if !owned.routes.contains_key(key) {
+                plan.drops.push(FibDrop::KeptOut {
+                    route: desired.clone(),
+                    why: why.clone(),
+                });
+            }
+            continue;
+        }
         match (prior(key), observed(key)) {
             (None | Some(_), None) => {
                 plan.ops.push(PendingOp::Add(*key));
             }
-            (None, Some(_)) => {
-                plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
+            (None, Some(row)) => {
+                let next_hop = row.target.primary();
+                plan.drops.push(FibDrop::KeptOut {
+                    route: desired.clone(),
+                    why: KeptOut::Foreign(ForeignRow {
+                        next_hop: (!next_hop.is_unspecified()).then_some(next_hop),
+                        metric: key.metric,
+                        protocol: row.protocol,
+                        ifindex: None,
+                        kind: "",
+                    }),
+                });
             }
             (Some(previous), Some(first)) if !kernel.contains_owned(first, previous) => {
                 push_owned_route_drifted(&mut plan, previous);
@@ -2548,6 +2763,25 @@ pub(crate) fn compute_fib_diff(
     }
 
     plan
+}
+
+/// Withdraw an owned row that has to stay out. A conflict of the withdrawal
+/// itself is the better report.
+fn plan_kept_out(
+    plan: &mut FibPlan,
+    kernel: &FibKernelSnapshot,
+    owned_route: &FibRoute,
+    why: &KeptOut,
+    wanted: bool,
+) {
+    let conflicts = plan.drops.len();
+    plan_withdrawal(plan, kernel, owned_route);
+    if wanted && plan.drops.len() == conflicts {
+        plan.drops.push(FibDrop::KeptOut {
+            route: owned_route.clone(),
+            why: why.clone(),
+        });
+    }
 }
 
 pub(crate) fn plan_withdrawal(
@@ -2606,6 +2840,36 @@ pub(crate) fn record_fib_success(owned: &mut FibOwnedState, op: &FibOp) -> bool 
             .is_none_or(|previous| !previous.same_owned_row(route)),
         FibOp::Remove(route) => owned.routes.remove(&route.key).is_some(),
         FibOp::Forget(key) => owned.routes.remove(key).is_some(),
+    }
+}
+
+/// The network of `len` bits that holds `addr`.
+pub(crate) fn prefix_of(addr: IpAddr, len: u8) -> Prefix {
+    match addr {
+        IpAddr::V4(addr) => Prefix::V4(Ipv4Prefix::new(addr, len)),
+        IpAddr::V6(addr) => Prefix::V6(Ipv6Prefix::new(addr, len)),
+    }
+}
+
+/// First and last address of a prefix.
+pub(crate) fn prefix_range(prefix: Prefix) -> (IpAddr, IpAddr) {
+    match prefix {
+        Prefix::V4(p) => {
+            let host = u32::MAX.checked_shr(u32::from(p.len)).unwrap_or(0);
+            let first = u32::from(p.addr) & !host;
+            (
+                Ipv4Addr::from(first).into(),
+                Ipv4Addr::from(first | host).into(),
+            )
+        }
+        Prefix::V6(p) => {
+            let host = u128::MAX.checked_shr(u32::from(p.len)).unwrap_or(0);
+            let first = u128::from(p.addr) & !host;
+            (
+                Ipv6Addr::from(first).into(),
+                Ipv6Addr::from(first | host).into(),
+            )
+        }
     }
 }
 
@@ -2776,6 +3040,20 @@ mod tests {
             RouteOrigin::Ebgp,
             0,
         )
+    }
+
+    /// A wanted route beside another program's row at its key.
+    fn kept_out(route: &FibRoute, row: &FibKernelRoute) -> FibDrop {
+        FibDrop::KeptOut {
+            route: route.clone(),
+            why: KeptOut::Foreign(ForeignRow {
+                next_hop: Some(row.target.primary()),
+                metric: route.key.metric,
+                protocol: row.protocol,
+                ifindex: None,
+                kind: "",
+            }),
+        }
     }
 
     fn kernel(next_hop: &str, protocol: u8) -> FibKernelRoute {
@@ -3823,6 +4101,7 @@ mod tests {
             metric: 200,
         };
         let mut page_intent = FibIntent {
+            protected: BTreeSet::new(),
             routes: BTreeMap::new(),
             drops: vec![FibDrop::PeerNotAllowed {
                 table_name: "b".to_string(),
@@ -4405,10 +4684,7 @@ mod tests {
                 FibOp::Add(route(7))
             ]
         );
-        assert_eq!(
-            plan.drops,
-            [FibDrop::ForeignRouteExists { key: route(1).key }]
-        );
+        assert_eq!(plan.drops, [kept_out(&route(1), &kernel("203.0.113.2", 4))]);
     }
 
     #[test]
@@ -4494,7 +4770,7 @@ mod tests {
         assert_eq!(plan.ops.len(), 0);
         assert_eq!(
             plan.drops,
-            vec![FibDrop::ForeignRouteExists { key: route.key }]
+            vec![kept_out(&route, &kernel.routes[&route.key])]
         );
     }
 
@@ -4519,7 +4795,7 @@ mod tests {
         assert_eq!(plan.ops.len(), 0);
         assert_eq!(
             plan.drops,
-            vec![FibDrop::ForeignRouteExists { key: route.key }]
+            vec![kept_out(&route, &kernel.routes[&route.key])]
         );
     }
 
@@ -4544,7 +4820,7 @@ mod tests {
         assert_eq!(plan.ops.len(), 0);
         assert_eq!(
             plan.drops,
-            vec![FibDrop::ForeignRouteExists { key: desired.key }]
+            vec![kept_out(&desired, &kernel.routes[&desired.key])]
         );
     }
 
@@ -5689,5 +5965,171 @@ mod tests {
         assert!(page.routes.contains_key(&key(p)));
         assert_eq!(page.drops, [] as [FibDrop; 0]);
         assert!(page.filter_drop_totals.is_empty());
+    }
+
+    fn main_key(prefix: Prefix) -> FibRouteKey {
+        FibRouteKey {
+            table_id: MAIN_TABLE,
+            metric: 200,
+            prefix,
+        }
+    }
+
+    fn foreign(metric: u32) -> ForeignRow {
+        ForeignRow {
+            next_hop: Some(ip("203.0.113.254")),
+            metric,
+            protocol: 4,
+            ifindex: Some(2),
+            kind: "",
+        }
+    }
+
+    /// Whether we have the row, want it, and where another program has one.
+    #[test]
+    fn another_programs_route_keeps_ours_out_of_main_at_any_metric() {
+        let prefix = v4_prefix(2, 24);
+        let route = one_route(main_key(prefix), "203.0.113.1");
+        for (owns, wants, theirs) in [false, true]
+            .into_iter()
+            .flat_map(|owns| [(owns, false), (owns, true)])
+            .flat_map(|(owns, wants)| [0, 100, 300].map(|metric| (owns, wants, metric)))
+        {
+            let mut owned = FibOwnedState::default();
+            let mut kernel = FibKernelSnapshot::default();
+            if owns {
+                owned.routes.insert(route.key, route.clone());
+                kernel.routes.insert(
+                    route.key,
+                    super::tests::kernel("203.0.113.1", route.protocol),
+                );
+            }
+            let mut intent = FibIntent::default();
+            if wants {
+                intent.routes.insert(route.key, route.clone());
+            }
+            kernel.observe_foreign_main(
+                prefix,
+                &foreign(theirs),
+                std::iter::once(200),
+                &owned,
+                &intent,
+            );
+            kernel.settle_kept_out(&[200], &owned, &intent);
+            let plan = compute_fib_diff(&intent, &owned, &kernel);
+            let ops = if owns {
+                vec![FibOp::Remove(route.clone())]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(plan.ops, ops, "{owns} {wants} {theirs}");
+            let drops = if wants {
+                vec![FibDrop::KeptOut {
+                    route: route.clone(),
+                    why: KeptOut::Foreign(foreign(theirs)),
+                }]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(plan.drops, drops, "{owns} {wants} {theirs}");
+        }
+    }
+
+    #[test]
+    fn unwanted_rows_of_the_main_table_are_not_stored() {
+        let mut kernel = FibKernelSnapshot::default();
+        let intent = FibIntent {
+            protected: BTreeSet::from([ip("203.0.113.1")]),
+            ..FibIntent::default()
+        };
+        for third in 0..=255 {
+            kernel.observe_foreign_main(
+                v4_prefix(third, 24),
+                &foreign(0),
+                std::iter::once(200),
+                &FibOwnedState::default(),
+                &intent,
+            );
+        }
+        assert_eq!(kernel, FibKernelSnapshot::default());
+    }
+
+    #[test]
+    fn a_route_to_our_own_neighbor_or_next_hop_stays_out_of_main() {
+        let parse = |text: &str| {
+            let (addr, len) = text.split_once('/').unwrap();
+            prefix_of(ip(addr), len.parse().unwrap())
+        };
+        for (host, ours, expected) in [
+            // More specific than the connected route of the neighbor.
+            (vec!["203.0.113.0/24"], "203.0.113.0/25", true),
+            (vec!["203.0.113.0/24"], "203.0.113.1/32", true),
+            // The other half, and a less specific route, leave it alone.
+            (vec!["203.0.113.0/24"], "203.0.113.128/25", false),
+            (vec!["203.0.113.0/24"], "203.0.112.0/22", false),
+            // A static host route keeps the path.
+            (vec!["0.0.0.0/0", "203.0.113.1/32"], "203.0.113.0/25", false),
+            (vec!["0.0.0.0/0"], "203.0.112.0/20", true),
+            // Without any host route there is no path to take over.
+            (vec![], "203.0.113.0/25", false),
+            (vec!["2001:db8::/64"], "2001:db8::/65", true),
+            (vec!["2001:db8::/64"], "2001:db8::/63", false),
+        ] {
+            let route = one_route(main_key(parse(ours)), "203.0.113.9");
+            let neighbors = [ip("203.0.113.1"), ip("2001:db8::1")];
+            let intent = FibIntent {
+                routes: BTreeMap::from([(route.key, route.clone())]),
+                protected: BTreeSet::from(neighbors),
+                ..FibIntent::default()
+            };
+            let owned = FibOwnedState::default();
+            let mut kernel = FibKernelSnapshot::default();
+            for prefix in &host {
+                let row = foreign(0);
+                let metrics = std::iter::once(200);
+                kernel.observe_foreign_main(parse(prefix), &row, metrics, &owned, &intent);
+            }
+            kernel.settle_kept_out(&[200], &owned, &intent);
+            let plan = compute_fib_diff(&intent, &owned, &kernel);
+            assert_eq!(plan.ops.is_empty(), expected, "{host:?} {ours}");
+            assert_eq!(
+                matches!(
+                    plan.drops.as_slice(),
+                    [FibDrop::KeptOut { why: KeptOut::CoversOwn(addr), .. }]
+                        if neighbors.contains(addr)
+                ),
+                expected,
+                "{host:?} {ours}"
+            );
+        }
+    }
+
+    #[test]
+    fn main_table_takes_a_default_route_only_when_allowed() {
+        let prefixes = [
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0)),
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(128, 0, 0, 0), 1)),
+            v4_prefix(2, 24),
+        ];
+        let routes = |prefixes: &[Prefix]| {
+            let route = |prefix: &Prefix| route(*prefix, ip("203.0.113.1"), RouteOrigin::Ebgp, 0);
+            candidates(prefixes.iter().map(route).collect())
+        };
+        for (id, allow, installed) in [
+            (MAIN_TABLE, false, 1),
+            (MAIN_TABLE, true, 3),
+            (1000, false, 3),
+        ] {
+            let mut table = table("edge", id, 200, &["ipv4_unicast"]);
+            table.allow_default_route = allow;
+            let mut builder = FibIntentBuilder::new(&[table], &BTreeMap::new());
+            builder.push(&routes(&prefixes));
+            let intent = builder.finish();
+            assert_eq!(intent.routes.len(), installed, "table {id} {allow}");
+            assert_eq!(intent.drops.len(), 3 - installed);
+            assert!(intent.drops.iter().all(|drop| {
+                drop.filter_kind() == Some(FibFilterDropKind::DefaultRouteNotAllowed)
+            }));
+        }
     }
 }

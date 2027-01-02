@@ -25,14 +25,14 @@ The daemon marks its routes with `proto bgp`, but FRR and BIRD do the same, so t
 - unknown replies and refused installs stop delta; full recovery follows, and a fail-closed invalidation or a broken proof hands all keys to the full pass
 - a restart hold for recovered rows without an accepted best path. Each prefix stops waiting at the first best path that the table accepts, even an unchanged one. A rejected best path is no answer yet. End-of-RIB or the original deadline releases the rest. A reboot voids the receipt. A prepared stop leaves routes in place and says so in the receipt: the next start on the same boot finds them by table id and metric even if the table was edited, and withdraws those of a table that is gone. An ordinary stop still drains them. A released row keeps a mark on disk until the table accepts a best path for it or the row leaves the map, so a second crash does not hold that row again or grant a fresh window.
 
-`Discards` has one host prefix in the main table: the route that asks for the discard, the list on disk, adoption at the start with the time limit for unclaimed rows, and the same faults. The table worker refuses the main table, so the two workers never write to the same key and are checked apart.
+`Discards` has one host prefix in the main table: the route that asks for the discard, the list on disk, adoption at the start with the time limit for unclaimed rows, and the same faults. The configuration refuses `[[fib_tables]]` in the main table together with discards, so the two workers never write to the same key and are checked apart.
 
 | Property | Meaning |
 |---|---|
 | `KeepsForeign` | The daemon never replaces or deletes another program's row, including a foreign row that happens to carry the configured protocol number. The limits below name the exceptions. |
 | `RowsRecorded` | The receipt on disk covers the daemon's rows with their installed protocol, including a possible in-flight value in `FibTables`. |
 | `CleanStop` | Cleanup is best effort. With a complete read, successful deletes and no competing writes, only conflicting table rows may remain. `Discards` checks confirmed ownership with no unanswered request, not pending adoption. |
-| `Converged` | At rest, `FibTables` requires the exact target and protocol only without foreign rows. With no demand, only conflicting rows of ours may remain. `Discards` requires a nonempty key on demand and no discard of ours otherwise. |
+| `Converged` | At rest, `FibTables` requires the exact target and protocol only without foreign rows. With no demand, or with another program's route for the prefix in the main table, only conflicting rows of ours may remain. `Discards` requires a nonempty key on demand and no discard of ours otherwise. |
 | `HonestStatus` | A row that the last read did not show, and that was not installed since, is not reported as installed. |
 | `WithdrawShown` | A full pass cannot send a delete for a row the kernel did not show. A gateway selector alone does not protect an IPv6 nexthop object. |
 | `NoHeldRemoval` | While a table is held and it has accepted no best path for the prefix, no remove is sent for a key without demand; an ordinary stop is exempt. |
@@ -64,6 +64,8 @@ Only our documentation specifies kernel ownership, receipts, cleanup, convergenc
 | `tables-stop-after-skip` | 5: route, other program, stop, incomplete read, crash | 995,570 |
 | `tables-lost-after-skip` | 5: route, other program, lost reply, incomplete read, crash | 594,618 |
 | `tables-settle` | 3, of every kind but those two, for `Settles` | 126,235 |
+| `tables-main` | 4: table 1 is the main table, where another program can have a route for the prefix at another metric; route, crash, stop, refused, lost and failed reads | 220,742 |
+| `tables-main-restart` | 4: the same with a restart hold and End-of-RIB | 153,918 |
 | `discards` | 8, of every kind | 59,332 |
 | `discards-settle` | the same, for `Settles` | 59,332 |
 | `tables-delta` | 3: route, other program, kernel stream fault | 47,868 |
@@ -111,6 +113,7 @@ Each run removes one rule through `Dropped` and must fail with the named propert
 | A delete names the next hop | `KeepsForeign` |
 | A row that another program changed is given up | `HonestStatus` |
 | Another program's row is not replaced | `KeepsForeign` |
+| A route in the main table is withdrawn while another program has one for the prefix at another metric | `Converged` |
 | A table request without a reply counts as unknown | `Converged` |
 | The next read decides which of the two values of such a request is there | `RowsRecorded` |
 | An install that the kernel refused leaves the list | `KeepsForeign` |
@@ -152,6 +155,7 @@ TLC checks the models, not the Rust code. [functions.txt](functions.txt) tracks 
 |---|---|
 | `Start`, `Loaded` | `load_owned_state`; `spawn` for a start without tables. Equal `sig` is `PersistedFibTableSignature::same_table`: both spellings of a default are one signature. The restart runs add boot ID, the recorded absolute deadline, the per-table hold, and the released mark from the ownership file. `disk.kept` is `kept_on_purpose`. |
 | `BeginPass`, `NoDump`, `Plan` | `reconcile_once_inner`; `keep_churn_op` for `defer` |
+| `Beside`, `OtherMetric` | `observe_foreign_main` and `settle_kept_out` in `fib.rs`; `main_table_wakes` starts the next pass |
 | `Listed`, `Dumps` | `tables_to_dump`, `dump_configured_routes`, `ingest_route_message` |
 | `Unsettled`, `Read` | `dump_until_settled`; `unsettled_keys` and `update_key` in `fib.rs` |
 | `Resolved` | `resolve_in_flight` in `fib.rs` |
@@ -210,12 +214,13 @@ The models also leave out:
 - Restart timing and peer lists. Each table gets one End-of-RIB event or a one-event deadline. The model does not track static or dynamic neighbors or the remaining time on a prepared restart.
 - The receipt runs isolate a foreign nexthop-object alias ahead of an owned row before planning. They do not combine the blocked withdrawal with apply failures or duplicate BGP aliases.
 - Each table has one prefix, so a new prefix cannot displace a waiting one under `max_routes`. The model distinguishes no answer from a rejected best path, but not the source or rejection reason. A withdrawal before the worker observes any best path is indistinguishable from a prefix that has not replayed.
+- In the main table, a route that stays out because it covers the address of a neighbor or next hop. It takes the same branch of `Diff` as another program's route.
 - Neighbor failure during the hold: the model does not send link or next-hop loss events; the kernel's own removal of a link-down route appears as a missing row that the hold must not repair without demand.
 - Which next hops can be reached, weights, multipath sets and interface scopes. A next hop is one of two values.
 - How the kernel orders IPv6 rows and merges them into multipath routes. The rows are kept in the way of IPv4.
 - Real time: the 90 seconds of a stop, the pauses between reads and the 500 seconds before unclaimed discards are removed.
 - EVPN routes, neighbors and nexthop objects, which have their own workers.
-- The delta path has two keys, one per table, a batch of one key, and a notification stream that drops one pending key on a fault. It models the complete dump and uninterrupted notifications as an atomic observation of the touched key; the read-to-write window above remains, and a foreign row, alias, drift or missing owned row seen before a send invalidates delta instead of writing. Unknown or refused replies stop delta and force a full pass. It has no route limit: the code counts the installed, unresolved and rejected rows of a table and leaves a batch that would exceed `max_routes` to a full pass. Within a batch, removals come before additions, and the first failure ends it.
+- The delta path has two keys, one per table, a batch of one key, and a notification stream that drops one pending key on a fault. It models the complete dump and uninterrupted notifications as an atomic observation of the touched key; the read-to-write window above remains, and a foreign row, alias, drift or missing owned row seen before a send invalidates delta instead of writing. Unknown or refused replies stop delta and force a full pass. It takes no part while a table is the main table, as in the code. It has no route limit: the code counts the installed, unresolved and rejected rows of a table and leaves a batch that would exceed `max_routes` to a full pass. Within a batch, removals come before additions, and the first failure ends it.
 - With recursive resolution, a gateway change or loss changes the desired route just like a BGP update. The model starts at that resolved target, not at the lookup. A notification outside every reserved table and metric cannot change a modeled key, except the removal of a host address: Linux can flush the routes over its interface without naming them, so it also requires the continuity check. A gap, ambiguous message or change inside a reservation still requires the continuity check.
 - Protocol numbers: only the default 186 and one custom value 201 are modeled. The allowed range 5..255, configuration and protobuf schema output, status and metric fields, and the real kernel's mixed IPv4/IPv6 row ordering beyond the observed atomic replace and mismatched-delete rejection are outside the model.
 

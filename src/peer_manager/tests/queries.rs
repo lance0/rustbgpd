@@ -922,6 +922,7 @@ table_id = 5000
         maximum_paths_ebgp: table.maximum_paths_ebgp,
         maximum_paths_ibgp: table.maximum_paths_ibgp,
         policy: table.policy.clone(),
+        allow_default_route: table.allow_default_route,
     };
     let (reply, receiver) = oneshot::channel();
     tx.send(PeerManagerCommand::StageFibTables {
@@ -956,6 +957,7 @@ table_id = 5000
         maximum_paths_ebgp: table.maximum_paths_ebgp,
         maximum_paths_ibgp: table.maximum_paths_ibgp,
         policy: table.policy.clone(),
+        allow_default_route: table.allow_default_route,
     };
     let (reply, receiver) = oneshot::channel();
     tx.send(PeerManagerCommand::StageFibTables {

@@ -574,6 +574,12 @@ unfiltered routes before the CLI reports the mismatch.
 `--protocol` sets the Linux route protocol number, 5 through 255 except 197
 (reserved for SRv6). Repeat it on every `set` or the table reverts to 186 (BGP).
 
+Use `--table-id 254` for the Linux `main` table. It needs `--max-routes` and
+`--allowed-neighbor` or `--allowed-peer-group`, and `--allow-default-route` if
+BGP may set the default route. Read
+[Install into the main table](../../docs/reference/configuration.md#install-into-the-main-table)
+first.
+
 In `fib-table list --json`, `families: []` means both unicast families and an
 empty `allowed_*` list means every peer or group. `resolve_via_table` is `null`
 when recursive next-hop resolution is disabled. Each table row also carries

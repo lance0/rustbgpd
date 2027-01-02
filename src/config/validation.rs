@@ -4533,7 +4533,7 @@ fn validate_fib_tables(config: &Config) -> Result<(), ConfigError> {
             });
         }
         match table.table_id {
-            0 | 252 | 253 | 254 | 255 => {
+            0 | 252 | 253 | 255 => {
                 return Err(ConfigError::InvalidFibTable {
                     reason: format!(
                         "table_id {} is reserved; choose an explicit non-reserved table",
@@ -4543,6 +4543,7 @@ fn validate_fib_tables(config: &Config) -> Result<(), ConfigError> {
             }
             _ => {}
         }
+        validate_main_table(config, table)?;
         if table.metric == 0 {
             return Err(ConfigError::InvalidFibTable {
                 reason: format!(
@@ -4594,6 +4595,44 @@ fn validate_fib_tables(config: &Config) -> Result<(), ConfigError> {
 /// supports more, but 256 is a generous practical ceiling that keeps a
 /// misconfiguration from generating pathologically wide route messages.
 const FIB_MAX_MAXIMUM_PATHS: u32 = 256;
+
+/// The main table also holds the routes of the host itself. Name everything
+/// that is missing at once.
+fn validate_main_table(config: &Config, table: &super::FibTableConfig) -> Result<(), ConfigError> {
+    let reject = |reason| Err(ConfigError::InvalidFibTable { reason });
+    if !table.is_main() {
+        if table.allow_default_route {
+            return reject(format!(
+                "name {:?}: allow_default_route is only for the main table (table_id 254); \
+                 table {} installs a default route without it, and a policy can keep it out",
+                table.name, table.table_id
+            ));
+        }
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    if table.metric == 0 {
+        missing.push("a metric from 1 that no other program uses in this table");
+    }
+    if table.max_routes.is_none() {
+        missing.push("max_routes");
+    }
+    if table.allowed_neighbors.is_empty() && table.allowed_peer_groups.is_empty() {
+        missing.push("allowed_neighbors or allowed_peer_groups");
+    }
+    if config.global.install_blackhole_discard {
+        missing.push("install_blackhole_discard = false in [global]");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    reject(format!(
+        "name {:?}: table_id 254 is the main table, which also holds the routes of this host; \
+         it needs {}. To keep BGP routes apart, use an own table id such as 1000 with an ip rule",
+        table.name,
+        missing.join(", ")
+    ))
+}
 
 fn validate_fib_table_guardrails(
     config: &Config,

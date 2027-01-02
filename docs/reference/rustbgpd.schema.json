@@ -1174,9 +1174,13 @@
       ]
     },
     "FibTableConfig": {
-      "description": "Explicit opt-in for ordinary unicast kernel FIB export.\n\nADR-0061 keeps the general FIB path separate from EVPN L3VNI and\nRFC 7999 BLACKHOLE discard. The operator must name every Linux\nroute table rustbgpd may write to; the daemon never silently takes\nover `main`.",
+      "description": "Explicit opt-in for ordinary unicast kernel FIB export.\n\nADR-0061 keeps the general FIB path separate from EVPN L3VNI and\nRFC 7999 BLACKHOLE discard. The operator must name every Linux\nroute table rustbgpd may write to; the daemon writes to `main` only when\na block names table 254.",
       "type": "object",
       "properties": {
+        "allow_default_route": {
+          "description": "Only for the Linux main table (`table_id = 254`), where a default route\n(`0.0.0.0/0`, `::/0`, and the `/1` halves) from BGP stays out unless\nthis is true. Other tables install it without the setting, so setting\nit there is rejected.",
+          "type": "boolean"
+        },
         "allowed_neighbors": {
           "description": "Optional neighbor address allow-list. When this list or\n`allowed_peer_groups` is non-empty, only routes from peers that match at\nleast one of the two lists are installed.",
           "type": "array",
@@ -1295,7 +1299,7 @@
           }
         },
         "table_id": {
-          "description": "Linux route table id. Reserved tables are rejected at config\nvalidation time; use an explicit non-reserved table for the\nfirst general-FIB tranche.",
+          "description": "Linux route table id. 254 is the main table of the host and has extra\nrequirements: `max_routes`, `allowed_neighbors` or\n`allowed_peer_groups`, and no `install_blackhole_discard`. The other\nreserved ids (0, 252, 253, 255) are rejected.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1

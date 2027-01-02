@@ -85,7 +85,7 @@ event history was removed), is Superseded.
 | [0058](0058-evpn-gate-9-irb-l3vni.md) | EVPN Gate 9 — symmetric IRB, L3VNI, Type 5 dataplane | Accepted | 2026-05-10 | Active |
 | [0059](0059-evpn-aliasing-fdb-nexthop-groups.md) | EVPN aliasing dataplane via FDB nexthop groups | Accepted | 2026-05-12 | Active |
 | [0060](0060-rfc-7999-blackhole.md) | RFC 7999 BLACKHOLE receiver scoping and opt-in FIB discard | Accepted | 2026-05-13 | Active |
-| [0061](0061-opt-in-unicast-linux-fib-integration.md) | Opt-in unicast Linux FIB integration | Accepted | 2026-05-14 | Active |
+| [0061](0061-opt-in-unicast-linux-fib-integration.md) | Opt-in unicast Linux FIB integration | Accepted (the main table is possible since [0150](0150-bgp-routes-in-the-linux-main-table.md)) | 2026-05-14 | Active |
 | [0062](0062-tcp-ao-foundation.md) | TCP-AO foundation | Accepted | 2026-05-16 | Active |
 | [0063](0063-evpn-runtime-instance-mutation.md) | EVPN runtime instance mutation semantics | Accepted | 2026-05-17 | Active |
 | [0064](0064-grpc-authorization.md) | gRPC per-method authorization | Accepted | 2026-05-18 | Active |
@@ -175,6 +175,7 @@ event history was removed), is Superseded.
 | [0147](0147-management-servers-restart-in-place.md) | Management servers restart in place | Accepted | 2026-11-13 | Active |
 | [0148](0148-aspa-preference-parity.md) | Equal preference for ASPA Valid and Unknown | Accepted (supersedes part of ADR-0123; step opt-in since ADR-0149) | 2026-12-21 | Active |
 | [0149](0149-opt-in-validation-ranking.md) | Opt-in ranking by RPKI and ASPA validation state | Accepted (supersedes part of ADR-0034, ADR-0049 and ADR-0148) | 2026-12-29 | Active |
+| [0150](0150-bgp-routes-in-the-linux-main-table.md) | BGP routes in the Linux main table | Accepted (extends ADR-0061) | 2027-01-01 | Active |
 
 ## Supporting records
 

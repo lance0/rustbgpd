@@ -79,6 +79,7 @@ struct JsonFibTable {
     maximum_paths_ebgp: Option<u32>,
     maximum_paths_ibgp: Option<u32>,
     policy: Option<String>,
+    allow_default_route: bool,
     /// Per family of the table: does an `ip rule` look it up?
     lookup_rule: BTreeMap<&'static str, &'static str>,
 }
@@ -93,6 +94,14 @@ const FAMILIES: [(&str, &str, &str); 2] = [
     ("ipv4_unicast", "IPv4", "-4"),
     ("ipv6_unicast", "IPv6", "-6"),
 ];
+
+/// Linux table ids as `ip route` users know them.
+pub(crate) fn table_id_label(table_id: u32) -> String {
+    match table_id {
+        254 => "main (254)".to_string(),
+        id => id.to_string(),
+    }
+}
 
 /// The lookup-rule answer for each family of `table`.
 fn lookup_rules(
@@ -121,15 +130,16 @@ pub(crate) fn lookup_notes(resp: &ListFibTablesResponse) -> Vec<LookupNote<'_>> 
     for table in &resp.tables {
         for ((_, family, flag), rule) in lookup_rules(resp, table) {
             let id = table.table_id;
+            let label = table_id_label(id);
             let name = &table.name;
             let text = match rule {
                 FibLookupRule::Present => continue,
                 FibLookupRule::None => format!(
-                    "no ip rule looks up table {id} ({name}) for {family}, so traffic does not \
+                    "no ip rule looks up table {label} ({name}) for {family}, so traffic does not \
                      use its routes. Add one: ip {flag} rule add priority 1000 lookup {id}"
                 ),
                 FibLookupRule::Unspecified => format!(
-                    "unknown whether an ip rule looks up table {id} ({name}) for {family}: the \
+                    "unknown whether an ip rule looks up table {label} ({name}) for {family}: the \
                      daemon could not read the rules. Check: ip {flag} rule show"
                 ),
             };
@@ -176,6 +186,7 @@ impl JsonFibTable {
             maximum_paths_ebgp: t.maximum_paths_ebgp,
             maximum_paths_ibgp: t.maximum_paths_ibgp,
             policy: t.policy.clone(),
+            allow_default_route: t.allow_default_route,
             lookup_rule: lookup_rules(resp, t)
                 .map(|((name, ..), rule)| {
                     let rule = match rule {
@@ -207,7 +218,7 @@ fn render(resp: &ListFibTablesResponse, json: bool) -> Result<(), CliError> {
         return Ok(());
     }
     outln!(
-        "{:<16} {:<9} {:<8} {:<7} {:<11} {:<24} {:<10} POLICY",
+        "{:<16} {:<10} {:<8} {:<7} {:<11} {:<24} {:<10} POLICY",
         "NAME",
         "TABLE_ID",
         "PROTOCOL",
@@ -230,9 +241,9 @@ fn render(resp: &ListFibTablesResponse, json: bool) -> Result<(), CliError> {
             .resolve_via_table
             .map_or_else(|| "-".to_string(), |table| table.to_string());
         outln!(
-            "{:<16} {:<9} {:<8} {:<7} {:<11} {:<24} {:<10} {}",
+            "{:<16} {:<10} {:<8} {:<7} {:<11} {:<24} {:<10} {}",
             t.name,
-            t.table_id,
+            table_id_label(t.table_id),
             effective_fib_table_protocol(t.protocol),
             t.metric,
             resolve_via,
@@ -288,6 +299,7 @@ pub async fn set(
     maximum_paths: Option<u32>,
     maximum_paths_ebgp: Option<u32>,
     maximum_paths_ibgp: Option<u32>,
+    allow_default_route: bool,
     json: bool,
 ) -> Result<(), CliError> {
     let protocol = protocol
@@ -323,6 +335,7 @@ pub async fn set(
                 maximum_paths,
                 maximum_paths_ebgp,
                 maximum_paths_ibgp,
+                allow_default_route,
             }),
         }),
     )
@@ -420,6 +433,7 @@ mod tests {
             maximum_paths_ebgp: Some(4),
             maximum_paths_ibgp: Some(2),
             policy: Some("kernel-only".into()),
+            allow_default_route: false,
         };
         let mut response = ListFibTablesResponse {
             runtime_available: false,
@@ -433,7 +447,7 @@ mod tests {
                     "resolve_via_table":254,
                     "families":["ipv6_unicast","ipv4_unicast"], "allowed_peer_groups":["customers"],
                     "allowed_neighbors":["fe80::1%eth0"], "max_routes":u32::MAX, "maximum_paths":8,
-                    "maximum_paths_ebgp":4, "maximum_paths_ibgp":2, "policy":"kernel-only",
+                    "maximum_paths_ebgp":4, "maximum_paths_ibgp":2, "policy":"kernel-only", "allow_default_route":false,
                     "lookup_rule":{"ipv4_unicast":"unknown", "ipv6_unicast":"unknown"}}]
             })
         );
@@ -444,7 +458,7 @@ mod tests {
                 "runtime_available":false, "tables":[{"name":"", "table_id":0, "metric":0, "protocol":186,
                     "resolve_via_table":null,
                     "families":[], "allowed_peer_groups":[], "allowed_neighbors":[], "max_routes":null,
-                    "maximum_paths":null, "maximum_paths_ebgp":null, "maximum_paths_ibgp":null, "policy":null,
+                    "maximum_paths":null, "maximum_paths_ebgp":null, "maximum_paths_ibgp":null, "policy":null, "allow_default_route":false,
                     "lookup_rule":{"ipv4_unicast":"unknown", "ipv6_unicast":"unknown"}}]
             })
         );
@@ -529,6 +543,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             true,
         )
         .await
@@ -615,6 +630,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 true,
             )
             .await
@@ -650,6 +666,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 true,
             )
             .await
@@ -692,6 +709,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             true,
         )
         .await
@@ -726,6 +744,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             true,
         )
         .await
@@ -752,6 +771,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             true,
         )
         .await
@@ -795,6 +815,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             true,
         )
         .await

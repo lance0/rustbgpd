@@ -4149,17 +4149,18 @@ fn is_default_fib_protocol(protocol: &u8) -> bool {
 ///
 /// ADR-0061 keeps the general FIB path separate from EVPN L3VNI and
 /// RFC 7999 BLACKHOLE discard. The operator must name every Linux
-/// route table rustbgpd may write to; the daemon never silently takes
-/// over `main`.
+/// route table rustbgpd may write to; the daemon writes to `main` only when
+/// a block names table 254.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FibTableConfig {
     /// Operator-facing handle for status output and CLI/API filters.
     /// Unique across `[[fib_tables]]`.
     pub name: String,
-    /// Linux route table id. Reserved tables are rejected at config
-    /// validation time; use an explicit non-reserved table for the
-    /// first general-FIB tranche.
+    /// Linux route table id. 254 is the main table of the host and has extra
+    /// requirements: `max_routes`, `allowed_neighbors` or
+    /// `allowed_peer_groups`, and no `install_blackhole_discard`. The other
+    /// reserved ids (0, 252, 253, 255) are rejected.
     #[schemars(range(min = 1))]
     pub table_id: u32,
     /// Kernel route metric for daemon-owned rows. Linux treats zero as unset.
@@ -4243,6 +4244,22 @@ pub struct FibTableConfig {
     /// eligible route. Alpha, like the rest of `[[fib_tables]]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
+    /// Only for the Linux main table (`table_id = 254`), where a default route
+    /// (`0.0.0.0/0`, `::/0`, and the `/1` halves) from BGP stays out unless
+    /// this is true. Other tables install it without the setting, so setting
+    /// it there is rejected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_default_route: bool,
+}
+
+/// Linux `RT_TABLE_MAIN`: the table of the host's own routes.
+pub(crate) const MAIN_TABLE: u32 = 254;
+
+impl FibTableConfig {
+    /// Whether rows go to the table that holds the host's own routes.
+    pub(crate) fn is_main(&self) -> bool {
+        self.table_id == MAIN_TABLE
+    }
 }
 
 pub(crate) fn default_fib_families() -> Vec<String> {

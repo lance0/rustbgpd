@@ -4953,7 +4953,9 @@ has installed any routes.
 | `bgp_fib_routes_withdrawn_total` | Daemon-owned configured-table routes successfully removed from the kernel |
 | `bgp_fib_routes_unresolved` | Current desired Add/Replace rows held after Linux returned the family-specific route-level unreachable errno for an unscoped, same-family, non-link-local target, or `ENETDOWN` for a target with a scoped IPv6 link-local next hop on a down interface; one uncovered ECMP member can hold the whole route, and relevant route/link-up events plus the periodic reconcile trigger retries |
 | `bgp_fib_next_hop_lookup_failing` | 1 while the daemon cannot read the routing table in [`resolve_via_table`](configuration.md#resolving-a-next-hop-through-another-table). Installed routes keep their last gateway, also if that path is gone; new next hops stay `unresolved`. Alert when it stays 1 for a minute |
-| `bgp_fib_routes_rejected_total{reason="foreign_route_exists"}` | Desired route suppressed because a kernel row already exists at the same table / metric / prefix and is not daemon-owned |
+| `bgp_fib_routes_rejected_total{reason="foreign_route_exists"}` | Desired route suppressed because a kernel row already exists at the same table / metric / prefix and is not daemon-owned. In the `main` table a row for the prefix at any metric counts |
+| `bgp_fib_routes_rejected_total{reason="covers_neighbor_or_next_hop"}` | Only in the [`main` table](configuration.md#install-into-the-main-table): the route would take over the host's path to a neighbor or next hop |
+| `bgp_fib_routes_rejected_total{reason="default_route_not_allowed"}` | Only in the `main` table: a default route without `allow_default_route = true` |
 | `bgp_fib_routes_rejected_total{reason="owned_route_drifted"}` | A row rustbgpd previously owned was externally changed; rustbgpd released ownership and preserved the live kernel row |
 | `bgp_fib_routes_rejected_total{reason="next_hop_family_unsupported"}` | Desired route suppressed because the table family and BGP next-hop family do not match |
 | `bgp_fib_routes_rejected_total{reason="next_hop_unspecified"}` | Desired route suppressed because its next hop is unspecified: a route injected with next-hop self, or a `[[networks]]` prefix without `next_hop`, has no gateway to install |
@@ -7285,8 +7287,8 @@ for sampled projection rejections (`route_limit_exceeded`, `peer_not_allowed`, `
 `next_hop_family_unsupported`, `link_local_next_hop_scope_missing`, and
 `next_hop_unspecified`, capped at 128 example rows per table and reason;
 `rbgp rib fib` prints a `Sampling:` line with the total whenever rows are
-omitted). For the five filter reasons (`peer_not_allowed`, `policy_denied`,
-`next_hop_family_unsupported`, `link_local_next_hop_scope_missing`, and
+omitted). For the six filter reasons (`peer_not_allowed`, `policy_denied`,
+`default_route_not_allowed`, `next_hop_family_unsupported`, `link_local_next_hop_scope_missing`, and
 `next_hop_unspecified`), `bgp_fib_routes_rejected_total` counts every
 rejection. For `route_limit_exceeded` it counts sampled rejections during
 planning and each install refused for lack of space during the kernel update. When
@@ -7322,11 +7324,22 @@ totals can be missing for that pass and are corrected on the next pass.
 - `rejected` / `foreign_route_exists`: a kernel row already exists at the
   same table / metric / prefix but is not owned by this daemon instance.
   This includes same-protocol rows that do not match the
-  [ownership records](configuration.md#recovering-kernel-routes).
+  [ownership records](configuration.md#recovering-kernel-routes). In the `main`
+  table a row at any metric counts. After the reason, the output names that row,
+  for example `via 192.0.2.254 dev eth0 metric 100 proto dhcp`.
+- `rejected` / `covers_neighbor_or_next_hop`: only in the
+  [`main` table](configuration.md#install-into-the-main-table). The route is more
+  specific than the host's own route to the address shown, a neighbor or next
+  hop, and would take over that path.
+- `rejected` / `default_route_not_allowed`: a default route, or one of its `/1`
+  halves, for the `main` table without `allow_default_route = true`.
 - `rejected` / `owned_route_drifted`: rustbgpd had owned state for the row,
   but a live reconcile found that the kernel row no longer matched the recorded
   next hops or protocol. rustbgpd releases ownership and leaves the
   row in place; a later BGP withdraw will not delete the replacement.
+  The metric of the table is reserved for rustbgpd. Let the other program use
+  another one: Linux joins an IPv6 route that it appends at the same metric
+  to ours.
 - `rejected` / `next_hop_family_unsupported`: the configured table family and
   BGP next-hop family do not match.
 - `rejected` / `next_hop_unspecified`: the route's next hop is `0.0.0.0` or

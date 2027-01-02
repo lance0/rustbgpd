@@ -1500,7 +1500,8 @@ enum FibTableAction {
     Set {
         /// Table name (unique handle)
         name: String,
-        /// Linux route table id
+        /// Linux route table id. 254 is the main table of this host and needs
+        /// --max-routes and --allowed-neighbor or --allowed-peer-group.
         #[arg(long)]
         table_id: u32,
         /// Kernel route metric / priority for daemon-owned rows
@@ -1540,6 +1541,9 @@ enum FibTableAction {
         /// Per-class iBGP ECMP cap (overrides maximum_paths for iBGP).
         #[arg(long)]
         maximum_paths_ibgp: Option<u32>,
+        /// Main table (254) only: install a default route learned from BGP.
+        #[arg(long)]
+        allow_default_route: bool,
     },
     /// Delete a FIB table by name
     Delete {
@@ -6798,6 +6802,7 @@ async fn run_fib_table(cli: Cli, connection: connection::Connection) -> Result<(
                 maximum_paths,
                 maximum_paths_ebgp,
                 maximum_paths_ibgp,
+                allow_default_route,
             } => {
                 commands::fib_table::set(
                     connection,
@@ -6814,6 +6819,7 @@ async fn run_fib_table(cli: Cli, connection: connection::Connection) -> Result<(
                     maximum_paths,
                     maximum_paths_ebgp,
                     maximum_paths_ibgp,
+                    allow_default_route,
                     json,
                 )
                 .await

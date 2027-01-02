@@ -3749,7 +3749,8 @@ message FibRouteStatus {
   // Operator-facing reason code. Stable values include "owned",
   // "next_hop_family_unsupported", "peer_not_allowed",
   // "route_limit_exceeded", "foreign_route_exists", "owned_route_drifted",
-  // and "next_hop_unresolved"; failure values are prefixed diagnostics such as
+  // "default_route_not_allowed" and "covers_neighbor_or_next_hop" (both only
+  // in the main table), and "next_hop_unresolved"; failure values are prefixed diagnostics such as
   // "dump_failed:DETAIL", "install_failed:DETAIL",
   // "replace_failed:DETAIL", or "remove_failed:DETAIL". Treat text after
   // ':' as diagnostic detail.
@@ -3788,6 +3789,12 @@ message FibRouteStatus {
   // kernel rows (never 197, reserved for SRv6). Absent from an older daemon
   // means the default 186 (bgp).
   uint32 protocol = 18;
+  // What kept the route out. For "foreign_route_exists", the other program's
+  // route in the form of `ip route`, such as
+  // "via 192.0.2.1 dev eth0 metric 100 proto dhcp". For
+  // "covers_neighbor_or_next_hop", the address. For "owned_route_drifted",
+  // what to change. Empty for other reasons.
+  string detail = 19;
 }
 
 message ListFibRoutesResponse {
@@ -3803,7 +3810,8 @@ message ListFibRoutesResponse {
 message FibTableConfig {
   // Operator-facing handle, unique across the table set.
   string name = 1;
-  // Linux route table id (reserved ids are rejected at validation).
+  // Linux route table id. 254 is the main table, which requires max_routes
+  // and an allow-list. Other reserved ids are rejected at validation.
   uint32 table_id = 2;
   // Kernel route metric / priority for daemon-owned rows.
   uint32 metric = 3;
@@ -3830,6 +3838,9 @@ message FibTableConfig {
   // evaluated on the selected best route for each eligible table and prefix.
   // Permit installs the row; deny leaves it out. Absent means no policy filter.
   optional string policy = 12;
+  // Only for table_id 254, the Linux main table: install a default route
+  // learned from BGP. Rejected on other tables, which need no setting for it.
+  bool allow_default_route = 13;
   // Optional Linux routing table used to resolve a next hop that is not
   // directly connected. Absent disables recursive resolution. Values 1..=254
   // and 256..=4294967295 are accepted; 255 (local) is rejected. May equal

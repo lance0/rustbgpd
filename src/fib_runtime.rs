@@ -31,15 +31,17 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{
-    AcceptedConfigSnapshot, DEFAULT_FIB_PROTOCOL, FibTableConfig, keep_fib_maximum_paths,
+    AcceptedConfigSnapshot, DEFAULT_FIB_PROTOCOL, FibTableConfig, MAIN_TABLE,
+    keep_fib_maximum_paths,
 };
 use crate::confirm_journal::AtomicPublishError;
 use crate::fib::{
     FibDrop, FibDropSampling, FibIntent, FibIntentBuilder, FibKernelRoute, FibKernelSnapshot,
     FibNextHop, FibNextHopScope, FibOp, FibOwnedState, FibPlan, FibRoute, FibRouteKey,
-    FibRouteTarget, FibRouteValue, FibTableKey, MAX_MISSED_READS, MISSED_READ_PAUSE, PendingOp,
-    Replay, compute_fib_diff, fib_next_hop_installable, is_ipv6_link_local, ordered_lookup,
-    record_fib_success, resolve_in_flight,
+    FibRouteTarget, FibRouteValue, FibTableKey, ForeignRow, KeptOut, MAX_MISSED_READS,
+    MISSED_READ_PAUSE, PendingOp, Replay, compute_fib_diff, fib_next_hop_installable,
+    is_ipv6_link_local, ordered_lookup, prefix_of, prefix_range, record_fib_success,
+    resolve_in_flight,
 };
 use crate::fib_common::{fib_prefix_family, prefix_and_nexthop_same_family, table_allows_prefix};
 #[cfg(target_os = "linux")]
@@ -622,6 +624,11 @@ async fn run_loop<F>(
         Kernel(Option<KernelRouteEvent>),
     }
 
+    if config.tables.iter().any(FibTableConfig::is_main)
+        && let Err(error) = fib.hold_main(true)
+    {
+        error!(%error, "no BGP route can be installed in the main table");
+    }
     let mut unresolved = UnresolvedHolds::default();
     let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -793,6 +800,12 @@ async fn run_loop<F>(
                                 continue;
                             }
                         };
+                        if tables.iter().any(FibTableConfig::is_main)
+                            && let Err(error) = fib.hold_main(true)
+                        {
+                            let _ = reply.send(OwnedFibReplaceOutcome::RejectedNoEffect(error));
+                            continue;
+                        }
                         let old_policies = std::mem::replace(&mut config.policies, policies);
                         let pending=deltas.pending();
                         deltas.reset();
@@ -1009,7 +1022,7 @@ async fn run_loop<F>(
                 Notice::Kernel(None) => kernel_route_events = None,
                 Notice::Kernel(Some(event)) => {
                     let matching_holds = matching_unresolved_holds(&event, &unresolved);
-                    if !matching_holds.is_empty() || (kernel_route_drift_wakes(&event, &config.tables, &owned) && !deltas.confirmed_echo(&event, &mut fib)) {
+                    if !matching_holds.is_empty() || (kernel_route_drift_wakes(&event, &config.tables, &owned) && !deltas.confirmed_echo(&event, &mut fib)) || main_table_wakes(&event, &config.tables, &owned, &unresolved) {
                         held_retry_keys.extend(matching_holds);
                         debug!(
                             table_id = event.table_id,
@@ -1113,6 +1126,37 @@ fn kernel_route_drift_wakes(
             .oif
             .is_some_and(|oif| any_next_hop(&|nh| nh.scope.is_some_and(|s| s.ifindex == oif))),
     }
+}
+
+/// In the main table a row of another program at any metric decides whether
+/// ours may be there. Wake when one comes for a prefix that we installed, when
+/// one goes that kept our route out, and when the host's route to a contested
+/// address changes.
+fn main_table_wakes(
+    event: &KernelRouteEvent,
+    tables: &[FibTableConfig],
+    owned: &FibOwnedState,
+    unresolved: &UnresolvedHolds,
+) -> bool {
+    let Some(prefix) = event.prefix else {
+        return false;
+    };
+    event.table_id == MAIN_TABLE
+        && tables.iter().filter(|table| table.is_main()).any(|table| {
+            let key = FibRouteKey {
+                table_id: MAIN_TABLE,
+                metric: table.metric,
+                prefix,
+            };
+            let (first, last) = prefix_range(prefix);
+            let other = event.metric != table.metric;
+            other && unresolved.contested.range(first..=last).next().is_some()
+                || match event.kind {
+                    KernelRouteEventKind::New => other && owned.routes.contains_key(&key),
+                    KernelRouteEventKind::Del => unresolved.kept_out.contains_key(&key),
+                    KernelRouteEventKind::LinkUp => false,
+                }
+        })
 }
 
 /// Held routes whose next-hop may now be installable because of `event`:
@@ -1529,9 +1573,14 @@ where
     // deleted-to-empty FIB actor stays genuinely idle on timer ticks and
     // route events. (If routes are still owned, e.g. a withdraw is pending, we
     // must still reconcile to flush them.)
+    let uses_main = config.tables.iter().any(FibTableConfig::is_main);
+    // Without the hold, each write to the main table reports the error.
+    let _ = fib.hold_main(uses_main || owned.has_main_rows());
     if config.tables.is_empty() && owned.routes.is_empty() && owned.in_flight.is_empty() {
         unresolved.routes.clear();
         unresolved.resolution = resolution::Resolution::default();
+        unresolved.kept_out.clear();
+        unresolved.contested.clear();
         metrics.set_fib_routes_unresolved(0);
         status_tx.send_replace(Arc::default());
         return ReconcilePassOutcome::ReachedApply;
@@ -1543,10 +1592,11 @@ where
     let mut peer_group_churn = false;
     if !config.tables.is_empty() {
         let planning_deadline = tokio::time::Instant::now() + PLANNING_TIMEOUT;
-        let (peer_groups, first_peer_group_version) = if config
-            .tables
-            .iter()
-            .any(|table| config.uses_peer_groups(table))
+        let (peer_groups, first_peer_group_version) = if uses_main
+            || config
+                .tables
+                .iter()
+                .any(|table| config.uses_peer_groups(table))
         {
             match tokio::select! {
                 biased;
@@ -1587,6 +1637,11 @@ where
         };
         route_churn = page_churn;
         intent = builder.finish();
+        if uses_main {
+            // A dynamic neighbor always has a group and is not configured by
+            // address.
+            intent.protected = peer_groups.keys().map(|peer| peer.addr()).collect();
+        }
         let absent_prefixes: Vec<Prefix> = owned
             .routes
             .iter()
@@ -1709,6 +1764,10 @@ where
     // Exact answers can restore best paths missed during the page walk.
     // Do not turn an omitted page entry into a withdrawal hold.
     restart::retain_missing(owned, config, &intent);
+    if uses_main {
+        protect_addresses(config, &mut intent, owned);
+        unresolved.contested = contested_addresses(config, &intent, owned);
+    }
     let dump_tables = tables_to_dump(config, owned);
     fib.worker_progress().checkpoint();
     let (kernel, missing) = tokio::select! {
@@ -1748,6 +1807,7 @@ where
         );
     let mut plan = compute_fib_diff(&intent, owned, &kernel);
     warn_drifted(&plan.drops, &kernel);
+    warn_kept_out(&plan.drops, &mut unresolved.kept_out);
     drop(kernel);
     if !missing.is_empty() {
         // These withdrawals have no positive evidence yet. They still
@@ -1956,6 +2016,10 @@ where
             return ReconcilePassOutcome::ReachedApply;
         }
     }
+    // A failed withdrawal has its own row.
+    plan.drops.retain(|drop| {
+        !matches!(drop, FibDrop::KeptOut { route, .. } if outcome.failed_keys.contains(&route.key))
+    });
     let failures = outcome.failures;
     let previous = status_tx.borrow().clone();
     let statuses = FibStatusRows::reconcile(
@@ -1975,6 +2039,56 @@ where
         status_tx.send_replace(Arc::new(statuses));
     }
     ReconcilePassOutcome::ReachedApply
+}
+
+/// Add the addresses this daemon must keep reaching to those of the connected
+/// neighbors: configured neighbors, the neighbors that installed routes came
+/// from, and the next hops.
+fn protect_addresses(config: &FibRuntimeConfig, intent: &mut FibIntent, owned: &FibOwnedState) {
+    let addresses = &mut intent.protected;
+    addresses.extend(&config.policies.neighbors);
+    let mut last = None;
+    for route in intent.routes.values().chain(owned.routes.values()) {
+        // Neighboring prefixes mostly share the peer and the next hops.
+        let source = (route.peer, &route.target.next_hops);
+        if last == Some(source) {
+            continue;
+        }
+        last = Some(source);
+        addresses.insert(route.peer);
+        addresses.extend(
+            (route.target.next_hops.iter())
+                .filter(|hop| hop.scope.is_none())
+                .map(|hop| hop.addr),
+        );
+    }
+    addresses.retain(|addr| !addr.is_unspecified() && !is_ipv6_link_local(*addr));
+}
+
+/// The protected addresses that a route of ours in the main table would carry,
+/// whether it is there or kept out. A change of the host's own route to one of
+/// them decides about ours.
+fn contested_addresses(
+    config: &FibRuntimeConfig,
+    intent: &FibIntent,
+    owned: &FibOwnedState,
+) -> BTreeSet<IpAddr> {
+    let metrics = || (config.tables.iter()).filter_map(|t| t.is_main().then_some(t.metric));
+    let carried = |addr: IpAddr| {
+        (1..=if addr.is_ipv4() { 32 } else { 128 }).any(|len| {
+            metrics().any(|metric| {
+                let key = FibRouteKey {
+                    table_id: MAIN_TABLE,
+                    metric,
+                    prefix: prefix_of(addr, len),
+                };
+                intent.routes.contains_key(&key) || owned.routes.contains_key(&key)
+            })
+        })
+    };
+    (intent.protected.iter().copied())
+        .filter(|addr| carried(*addr))
+        .collect()
 }
 
 fn indexed_tables(config: &FibRuntimeConfig) -> BTreeMap<FibTableKey, &FibTableConfig> {
@@ -2166,6 +2280,10 @@ async fn reconcile_once<F>(
 struct UnresolvedHolds {
     resolution: resolution::Resolution,
     routes: BTreeMap<FibRouteKey, UnresolvedHold>,
+    /// Wanted routes that the last pass kept out, to report only changes.
+    kept_out: BTreeMap<FibRouteKey, KeptOut>,
+    /// See [`contested_addresses`].
+    contested: BTreeSet<IpAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2226,9 +2344,124 @@ fn warn_drifted(drops: &[FibDrop], kernel: &FibKernelSnapshot) {
         kernel_next_hop = %now.map(|row| hops(&row.target)).unwrap_or_default(),
         kernel_protocol = now.map(|row| row.protocol),
         routes = 1 + drifted.count(),
-        "another program changed a BGP route in Linux; leaving its route alone. \
-         To get ours back, delete the changed route"
+        "another program changed a BGP route in Linux or joined it; leaving the route alone. \
+         To get ours back, delete the changed route. This metric is reserved for rustbgpd: let \
+         the other program use another one"
     );
+}
+
+/// Report the routes that this pass keeps out and the previous one did not, or
+/// for another reason: one line for each kind. A changed row of ours has its
+/// own line in the pass that finds it, so the next pass says nothing.
+fn warn_kept_out(drops: &[FibDrop], known: &mut BTreeMap<FibRouteKey, KeptOut>) {
+    let now: BTreeMap<_, _> = drops
+        .iter()
+        .filter_map(|drop| match drop {
+            FibDrop::KeptOut { route, why } => Some((route.key, why.clone())),
+            FibDrop::OwnedRouteDrifted { route } => Some((route.key, at_our_metric(route.key))),
+            _ => None,
+        })
+        .collect();
+    let drifted = |key: &FibRouteKey, why: &KeptOut| {
+        known.get(key) == Some(&at_our_metric(*key))
+            && matches!(why, KeptOut::Foreign(row) if row.metric == key.metric)
+    };
+    let mut foreign = Vec::new();
+    let mut covers = Vec::new();
+    for (key, why) in &now {
+        if known.get(key) == Some(why) || *why == at_our_metric(*key) || drifted(key, why) {
+            continue;
+        }
+        match why {
+            KeptOut::Foreign(row) => foreign.push((key, row)),
+            KeptOut::CoversOwn(addr) => covers.push((key, addr)),
+        }
+    }
+    if let Some((key, row)) = foreign.first() {
+        warn!(
+            table_id = key.table_id,
+            metric = key.metric,
+            prefix = %key.prefix,
+            other = %describe_foreign_row(row, &mut BTreeMap::new()),
+            routes = foreign.len(),
+            "another program has a route for this prefix; the BGP route stays out of the table"
+        );
+    }
+    if let Some((key, addr)) = covers.first() {
+        warn!(
+            table_id = key.table_id,
+            metric = key.metric,
+            prefix = %key.prefix,
+            address = %addr,
+            routes = covers.len(),
+            "this BGP route would take over the path to a neighbor or next hop; it stays out of \
+             the main table"
+        );
+    }
+    *known = now;
+}
+
+/// Stands for the row that replaced or joined ours, until the next pass reads
+/// it as a row of another program.
+fn at_our_metric(key: FibRouteKey) -> KeptOut {
+    KeptOut::Foreign(ForeignRow {
+        next_hop: None,
+        metric: key.metric,
+        protocol: 0,
+        ifindex: None,
+        kind: "",
+    })
+}
+
+/// What to change when another program writes at the metric of a table.
+fn reserved_metric(metric: u32) -> String {
+    format!("metric {metric} is reserved for rustbgpd, use another one for that route")
+}
+
+/// The row as `ip route` shows it after the prefix. `devices` keeps the names
+/// that one pass already looked up.
+fn describe_foreign_row(row: &ForeignRow, devices: &mut BTreeMap<u32, String>) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    if !row.kind.is_empty() {
+        let _ = write!(text, "{} ", row.kind);
+    }
+    if let Some(next_hop) = row.next_hop {
+        let _ = write!(text, "via {next_hop} ");
+    }
+    if let Some(index) = row.ifindex {
+        let device = devices
+            .entry(index)
+            .or_insert_with(|| device_name(index).unwrap_or_else(|| format!("if{index}")));
+        let _ = write!(text, "dev {device} ");
+    }
+    let protocol = match row.protocol {
+        2 => "kernel",
+        3 => "boot",
+        4 => "static",
+        9 => "ra",
+        11 => "zebra",
+        12 => "bird",
+        16 => "dhcp",
+        186 => "bgp",
+        187 => "isis",
+        188 => "ospf",
+        _ => "",
+    };
+    let _ = write!(text, "metric {} proto ", row.metric);
+    if protocol.is_empty() {
+        let _ = write!(text, "{}", row.protocol);
+    } else {
+        text.push_str(protocol);
+    }
+    text
+}
+
+fn device_name(index: u32) -> Option<String> {
+    nix::net::if_::if_indextoname(index)
+        .ok()?
+        .into_string()
+        .ok()
 }
 
 /// A small update or a pass that a route event started can run several times a
@@ -2804,6 +3037,11 @@ where
     F: UnicastFib,
 {
     let mut snapshot = fib.dump(tables, DumpScope::Compare(owned, intent)).await?;
+    let main_metrics: Vec<u32> = (tables.iter())
+        .filter(|table| table.is_main())
+        .map(|table| table.metric)
+        .collect();
+    snapshot.settle_kept_out(&main_metrics, owned, intent);
     let unsettled = snapshot.unsettled_keys(owned, Some(intent));
     // When an alternate, held row or drift needs settlement before the
     // diff, include missing withdrawals in the same reads, never a second
@@ -2904,6 +3142,7 @@ fn tables_to_dump(config: &FibRuntimeConfig, owned: &FibOwnedState) -> Vec<FibTa
                 families: vec![family.to_string()],
                 allowed_peer_groups: Vec::new(),
                 policy: None,
+                allow_default_route: false,
                 allowed_neighbors: Vec::new(),
                 max_routes: None,
                 maximum_paths: None,
@@ -3395,6 +3634,7 @@ impl From<PersistedFibTableSignature> for FibTableConfig {
             // A filter edit must not orphan a receipt. Withdrawal scopes
             // describe the old table, never its admission rules.
             policy: None,
+            allow_default_route: false,
             max_routes: signature.max_routes,
             maximum_paths: signature.maximum_paths,
             maximum_paths_ebgp: signature.maximum_paths_ebgp,
@@ -4224,6 +4464,11 @@ fn drop_reason(drop: &FibDrop) -> &'static str {
         FibDrop::OwnedRouteDrifted { .. } => "owned_route_drifted",
         FibDrop::PeerNotAllowed { .. } => "peer_not_allowed",
         FibDrop::PolicyDenied { .. } => "policy_denied",
+        FibDrop::DefaultRouteNotAllowed { .. } => "default_route_not_allowed",
+        FibDrop::KeptOut { why, .. } => match why {
+            KeptOut::Foreign(_) => "foreign_route_exists",
+            KeptOut::CoversOwn(_) => "covers_neighbor_or_next_hop",
+        },
         FibDrop::RouteLimitExceeded { .. } => "route_limit_exceeded",
     }
 }
@@ -4252,12 +4497,15 @@ fn build_statuses<'a>(
         .iter()
         .filter_map(|drop| match drop {
             FibDrop::ForeignRouteExists { key } => Some(*key),
-            FibDrop::OwnedRouteDrifted { route } => Some(route.key),
+            FibDrop::OwnedRouteDrifted { route } | FibDrop::KeptOut { route, .. } => {
+                Some(route.key)
+            }
             FibDrop::NextHopFamilyUnsupported { .. }
             | FibDrop::LinkLocalNextHopScopeMissing { .. }
             | FibDrop::NextHopUnspecified { .. }
             | FibDrop::PeerNotAllowed { .. }
             | FibDrop::PolicyDenied { .. }
+            | FibDrop::DefaultRouteNotAllowed { .. }
             | FibDrop::RouteLimitExceeded { .. } => None,
         })
         .collect::<BTreeSet<_>>();
@@ -4268,11 +4516,13 @@ fn build_statuses<'a>(
     let drops = {
         let labels = Arc::clone(&table_labels);
         let mut drop_reasons = BTreeMap::new();
+        let mut devices = BTreeMap::new();
         plan.drops.iter().map(move |drop| {
             status_for_drop(
                 tables_by_key,
                 labels.as_ref(),
                 &mut drop_reasons,
+                &mut devices,
                 intent,
                 owned,
                 drop,
@@ -4482,6 +4732,7 @@ fn status_for_drop(
     tables_by_key: &BTreeMap<FibTableKey, &FibTableConfig>,
     table_labels: &BTreeMap<FibTableKey, FibStatusText>,
     drop_reasons: &mut BTreeMap<&'static str, FibStatusText>,
+    devices: &mut BTreeMap<u32, String>,
     intent: &FibIntent,
     owned: &FibOwnedState,
     drop: &FibDrop,
@@ -4559,21 +4810,52 @@ fn status_for_drop(
                         state: FibRuntimeState::Rejected,
                         reason,
                         sampling: None,
+                        detail: None,
                     },
                 )
             }
         }
+        FibDrop::KeptOut { route, why } => {
+            let table_name =
+                shared_table_name(&route.table_name, route.key.table_key(), table_labels);
+            let reason = shared_reason(drop_reasons, drop_reason(drop));
+            let mut status =
+                status_for_route_in(route, table_name, FibRuntimeState::Rejected, reason);
+            status.detail = Some(
+                match why {
+                    KeptOut::Foreign(row) if row.metric == route.key.metric => format!(
+                        "{}; {}",
+                        describe_foreign_row(row, devices),
+                        reserved_metric(row.metric)
+                    ),
+                    KeptOut::Foreign(row) => describe_foreign_row(row, devices),
+                    KeptOut::CoversOwn(addr) => addr.to_string(),
+                }
+                .into(),
+            );
+            status
+        }
         FibDrop::OwnedRouteDrifted { route } => {
             let table_name =
                 shared_table_name(&route.table_name, route.key.table_key(), table_labels);
-            status_for_route_in(
+            let mut status = status_for_route_in(
                 route,
                 table_name,
                 FibRuntimeState::Rejected,
                 shared_reason(drop_reasons, "owned_route_drifted"),
-            )
+            );
+            status.detail = Some(reserved_metric(route.key.metric).into());
+            status
         }
         FibDrop::PolicyDenied {
+            table_name,
+            table_key,
+            prefix,
+            peer,
+            peer_scope,
+            sampling,
+        }
+        | FibDrop::DefaultRouteNotAllowed {
             table_name,
             table_key,
             prefix,
@@ -4602,6 +4884,7 @@ fn status_for_drop(
                 state: FibRuntimeState::Rejected,
                 reason: shared_reason(drop_reasons, drop_reason(drop)),
                 sampling: filter_drop_sampling(sampling),
+                detail: None,
             },
         ),
         FibDrop::RouteLimitExceeded {
@@ -4625,6 +4908,7 @@ fn status_for_drop(
                 state: FibRuntimeState::Rejected,
                 reason: shared_reason(drop_reasons, "route_limit_exceeded"),
                 sampling: route_limit_sampling(drop),
+                detail: None,
             },
         ),
     }
@@ -4653,6 +4937,7 @@ fn status_for_next_hop_drop(
             state: FibRuntimeState::Rejected,
             reason,
             sampling: filter_drop_sampling(sampling),
+            detail: None,
         },
     )
 }
@@ -4748,6 +5033,7 @@ fn route_value(
         state,
         reason: reason.into(),
         sampling: None,
+        detail: None,
     }
 }
 
@@ -4830,6 +5116,12 @@ trait UnicastFib {
         op: &'a FibOp,
     ) -> Pin<Box<dyn Future<Output = Result<(), FibApplyError>> + Send + 'a>>;
 
+    /// Take or release the right to write to the main table of this network
+    /// namespace, which only one rustbgpd has at a time.
+    fn hold_main(&mut self, _wanted: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Called once after an apply request exceeded its deadline, before the
     /// pass stops issuing kernel ops. The backend may discard connection
     /// state whose pending reply can no longer be matched; the default
@@ -4862,7 +5154,15 @@ struct LinuxUnicastFib {
     requests: Option<crate::netlink_request::RequestSocket>,
     kernel_route_events: Option<mpsc::Receiver<KernelRouteEvent>>,
     route_dump_capability: RouteDumpCapability,
+    /// Held while this process may write to the main table.
+    main_hold: Option<std::os::unix::net::UnixListener>,
 }
+
+/// Name of the abstract socket that stands for the main table. Linux keeps
+/// these names per network namespace, like the table itself, and frees them
+/// with the process. Nothing is sent over it.
+#[cfg(target_os = "linux")]
+const MAIN_HOLD_NAME: &str = "rustbgpd-main-table";
 
 #[cfg(target_os = "linux")]
 impl LinuxUnicastFib {
@@ -4892,6 +5192,7 @@ impl LinuxUnicastFib {
             requests: Some(requests),
             kernel_route_events,
             route_dump_capability,
+            main_hold: None,
         })
     }
 
@@ -4936,6 +5237,7 @@ impl LinuxUnicastFib {
             requests,
             kernel_route_events: None,
             route_dump_capability,
+            main_hold: None,
         }
     }
 }
@@ -4956,6 +5258,29 @@ impl UnicastFib for LinuxUnicastFib {
 
     fn worker_progress(&self) -> &WorkerProgress {
         &self.progress
+    }
+
+    fn hold_main(&mut self, wanted: bool) -> Result<(), String> {
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+        if !wanted {
+            self.main_hold = None;
+        } else if self.main_hold.is_none() {
+            let hold = SocketAddr::from_abstract_name(MAIN_HOLD_NAME)
+                .and_then(|name| UnixListener::bind_addr(&name))
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AddrInUse {
+                        format!(
+                            "another rustbgpd writes to the main table (254) of this network \
+                             namespace; find it with: ss -xlp | grep {MAIN_HOLD_NAME}"
+                        )
+                    } else {
+                        format!("cannot reserve the main table (254): {error}")
+                    }
+                })?;
+            self.main_hold = Some(hold);
+        }
+        Ok(())
     }
 
     fn dump<'a>(
@@ -5007,6 +5332,9 @@ impl UnicastFib for LinuxUnicastFib {
         op: &'a FibOp,
     ) -> Pin<Box<dyn Future<Output = Result<(), FibApplyError>> + Send + 'a>> {
         Box::pin(async move {
+            if op_route(op).key.table_id == MAIN_TABLE {
+                self.hold_main(true).map_err(FibApplyError::Other)?;
+            }
             let (handle, _capability) = self.request_handle().map_err(FibApplyError::Other)?;
             let outcome = request_route_op(&handle, op).await;
             if outcome.retires_socket() {
@@ -5420,17 +5748,30 @@ fn ingest_route_with_previous(
     };
     let table_id = extract_table_id(msg);
     let metric = extract_metric(msg);
-    let Some(_table) = tables.iter().find(|table| {
-        table.table_id == table_id && table.metric == metric && table_allows_prefix(table, prefix)
-    }) else {
-        return;
-    };
-
     let key = FibRouteKey {
         table_id,
         metric,
         prefix,
     };
+    let configured = tables.iter().any(|table| {
+        table.table_id == table_id && table.metric == metric && table_allows_prefix(table, prefix)
+    });
+    let in_main = match scope {
+        DumpScope::Compare(owned, intent) if table_id == MAIN_TABLE => Some((owned, intent)),
+        _ => None,
+    };
+    let recorded = match scope {
+        DumpScope::Compare(owned, _) if configured => owned.routes.get(&key),
+        _ => None,
+    };
+    if let Some((owned, intent)) = in_main
+        && recorded.is_none()
+    {
+        observe_main_row(msg, prefix, metric, tables, owned, intent, snapshot);
+    }
+    if !configured {
+        return;
+    }
     let expected = match scope {
         DumpScope::Full => None,
         DumpScope::Retry(keys) => {
@@ -5439,7 +5780,7 @@ fn ingest_route_with_previous(
             }
             None
         }
-        DumpScope::Compare(owned, intent) => match owned.routes.get(&key) {
+        DumpScope::Compare(owned, intent) => match recorded {
             // Keep full evidence for alternate settlement, replace and delete.
             // Only a retained row can be suppressed by an exact match.
             Some(route)
@@ -5468,6 +5809,12 @@ fn ingest_route_with_previous(
             false,
         )
     });
+    // Our own rows are the usual case in the main table: no second decoding.
+    if let (Some((owned, intent)), Some(route)) = (in_main, recorded)
+        && (nexthop_object || route.protocol != protocol || route.target != target)
+    {
+        observe_main_row(msg, prefix, metric, tables, owned, intent, snapshot);
+    }
     // Dump targets always use their first canonical hop as representative.
     // Order and nexthop-object flags remain properties of each alias below.
     let target = match previous {
@@ -5479,6 +5826,68 @@ fn ingest_route_with_previous(
     };
     let row = FibKernelRoute { target, protocol };
     snapshot.observe(key, row, reordered, nexthop_object, expected);
+}
+
+/// Compare a row of the main table with what we want there, unless it is ours.
+#[cfg(target_os = "linux")]
+fn observe_main_row(
+    msg: &netlink_packet_route::route::RouteMessage,
+    prefix: Prefix,
+    metric: u32,
+    tables: &[FibTableConfig],
+    owned: &FibOwnedState,
+    intent: &FibIntent,
+    snapshot: &mut FibKernelSnapshot,
+) {
+    use netlink_packet_route::route::{RouteAttribute, RouteType};
+    let protocol = u8::from(msg.header.protocol);
+    let key = FibRouteKey {
+        table_id: MAIN_TABLE,
+        metric,
+        prefix,
+    };
+    let recorded = owned.routes.get(&key).into_iter();
+    let object = (msg.attributes.iter()).any(|attr| matches!(attr, RouteAttribute::NhId(_)));
+    if !object
+        && recorded.chain(owned.in_flight.get(&key)).any(|route| {
+            route.protocol == protocol
+                && extract_gateway_and_order(msg).is_some_and(|(target, _)| target == route.target)
+        })
+    {
+        return;
+    }
+    let (mut next_hop, mut ifindex) = (None, None);
+    for attr in &msg.attributes {
+        match attr {
+            RouteAttribute::Gateway(addr) => next_hop = route_address_ip(addr),
+            RouteAttribute::Via(via) => next_hop = route_via_ip(via),
+            RouteAttribute::Oif(index) => ifindex = Some(*index),
+            RouteAttribute::MultiPath(hops) => {
+                if let Some(hop) = hops.first() {
+                    next_hop = next_hop_gateway(hop).map(|hop| hop.addr);
+                    ifindex = Some(hop.interface_index);
+                }
+            }
+            _ => {}
+        }
+    }
+    let row = ForeignRow {
+        next_hop,
+        metric,
+        protocol,
+        ifindex,
+        kind: match msg.header.kind {
+            RouteType::BlackHole => "blackhole",
+            RouteType::Unreachable => "unreachable",
+            RouteType::Prohibit => "prohibit",
+            RouteType::Throw => "throw",
+            _ => "",
+        },
+    };
+    let metrics = (tables.iter())
+        .filter(|table| table.is_main() && table_allows_prefix(table, prefix))
+        .map(|table| table.metric);
+    snapshot.observe_foreign_main(prefix, &row, metrics, owned, intent);
 }
 
 #[cfg(target_os = "linux")]
@@ -6609,47 +7018,7 @@ mod tests {
     }
 
     fn rib_with_routes(routes: Vec<Route>) -> mpsc::Sender<RibUpdate> {
-        let (tx, mut rx) = mpsc::channel(8);
-        tokio::spawn(async move {
-            while let Some(update) = rx.recv().await {
-                match update {
-                    RibUpdate::QueryFibInstallCandidatesPage {
-                        max_paths, reply, ..
-                    } => {
-                        let _ = reply.send(Ok(rustbgpd_rib::FibInstallCandidatesPage {
-                            candidates: routes_to_candidates(&routes, max_paths),
-                            next_cursor: None,
-                            observed_version: rustbgpd_rib::RoutePageVersion::default(),
-                        }));
-                    }
-                    RibUpdate::QueryFibInstallCandidatesExact {
-                        prefixes,
-                        max_paths,
-                        reply,
-                        ..
-                    } => {
-                        let all = routes_to_candidates(&routes, max_paths);
-                        let aligned = prefixes
-                            .iter()
-                            .map(|prefix| all.iter().find(|c| c.best.prefix == *prefix).cloned())
-                            .collect();
-                        let _ = reply.send(Ok(rustbgpd_rib::ExactFibInstallCandidates {
-                            best_routes: [0; 2],
-                            candidates: aligned,
-                            observed_version: rustbgpd_rib::RoutePageVersion::default(),
-                        }));
-                    }
-                    RibUpdate::QueryDataplaneVersions { reply, .. } => {
-                        let _ = reply.send(Ok(rustbgpd_rib::DataplaneVersions {
-                            routes: rustbgpd_rib::RoutePageVersion::default(),
-                            peer_groups: rustbgpd_rib::RoutePageVersion::default(),
-                        }));
-                    }
-                    _ => {}
-                }
-            }
-        });
-        tx
+        rib_with_routes_and_peer_groups(routes, BTreeMap::new())
     }
 
     /// A fake RIB that replies to install-candidate queries with a fixed,
@@ -17174,6 +17543,8 @@ metric = 200
     fn unresolved_with(route: FibRoute) -> UnresolvedHolds {
         UnresolvedHolds {
             resolution: resolution::Resolution::default(),
+            kept_out: BTreeMap::new(),
+            contested: BTreeSet::new(),
             routes: BTreeMap::from([(
                 route.key,
                 UnresolvedHold {
@@ -17306,6 +17677,8 @@ metric = 200
         let (event_tx, mut event_rx) = broadcast::channel(16);
         let mut unresolved = UnresolvedHolds {
             resolution: resolution::Resolution::default(),
+            kept_out: BTreeMap::new(),
+            contested: BTreeSet::new(),
             routes: BTreeMap::from([
                 (
                     group_add.key,
@@ -19060,8 +19433,17 @@ metric = 200
                 protocol: 186,
             },
         );
+        let mut unresolved = UnresolvedHolds::default();
         for _ in 0..2 {
-            reconcile_for_test(vec![route(key.prefix, ours)], &mut fib, &mut owned).await;
+            reconcile_for_test_with_holds(
+                vec![route(key.prefix, ours)],
+                &mut fib,
+                &mut owned,
+                &mut unresolved,
+                HeldRetry::All,
+                &metrics(),
+            )
+            .await;
         }
         let warned: Vec<_> = crate::test_support::json_log_rows(&log)
             .into_iter()
@@ -19600,6 +19982,7 @@ metric = 200
                     state: FibRuntimeState::Installed,
                     reason: "owned".into(),
                     sampling: None,
+                    detail: None,
                 },
             )])));
 
@@ -19870,6 +20253,7 @@ metric = 200
                     state: FibRuntimeState::Installed,
                     reason: "owned".into(),
                     sampling: None,
+                    detail: None,
                 },
             )])));
 
@@ -23478,5 +23862,380 @@ metric = 200
         owned.recovery = Some(restart::released(&mut window, owned.recovery).await);
         reconcile_config_for_test(cfg.clone(), empty, &mut fib, &mut owned).await;
         assert!(fib.kernel.routes.is_empty() && load_owned_state(&cfg).routes.is_empty());
+    }
+
+    fn main_config(metric: u32) -> FibRuntimeConfig {
+        let mut config = config();
+        config.tables = vec![table(
+            "main",
+            MAIN_TABLE,
+            metric,
+            &["ipv4_unicast", "ipv6_unicast"],
+        )];
+        config.tables[0].max_routes = Some(100);
+        config.tables[0].protocol = 201;
+        config
+    }
+
+    /// The main table without the rows of our own protocol.
+    #[cfg(target_os = "linux")]
+    fn rows_of_others() -> String {
+        let show = |family| {
+            let args = [family, "-N", "-o", "route", "show", "table", "main"];
+            String::from_utf8(run("ip", &args).stdout).unwrap()
+        };
+        [show("-4"), show("-6")]
+            .concat()
+            .lines()
+            .filter(|row| !row.contains("proto 201"))
+            .flat_map(|row| [row, "\n"])
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ours_in_main() -> BTreeSet<String> {
+        let show = |family| {
+            run(
+                "ip",
+                &[
+                    family, "-o", "route", "show", "table", "main", "proto", "201",
+                ],
+            )
+        };
+        [show("-4"), show("-6")]
+            .iter()
+            .flat_map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|row| row.split_whitespace().next().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The prefixes that the status leaves to another program, each with its
+    /// route.
+    #[cfg(target_os = "linux")]
+    fn left_to_another(rows: &watch::Receiver<Arc<FibStatusRows>>) -> BTreeSet<String> {
+        let rows = rows.borrow();
+        (rows.iter())
+            .filter(|row| row.state == FibRuntimeState::Rejected)
+            .map(|row| {
+                assert_eq!(row.reason, "foreign_route_exists");
+                let detail = row.detail.as_deref().unwrap();
+                assert!(detail.contains("dev fib0 metric"), "{detail}");
+                row.prefix.to_string()
+            })
+            .collect()
+    }
+
+    /// Random changes by another program and by BGP against the real kernel.
+    /// After each pass: every row of the other program is as it left it, ours
+    /// is there exactly for the wanted prefixes that nobody else has, and the
+    /// status names each difference.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_general_unicast_fib_main_table_history_leaves_other_rows_alone() {
+        if !netns_gate() {
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("main-history");
+            setup_ipv6_unicast_netns(&ns);
+            run_inner_netns(
+                &ns,
+                "netns_general_unicast_fib_main_table_history_leaves_other_rows_alone",
+            );
+            return;
+        }
+        let mut fib = LinuxUnicastFib::connect(metrics()).unwrap();
+        let config = main_config(200);
+        let mut owned = FibOwnedState::default();
+        let (status, rows) = watch::channel(Arc::default());
+        let token = CancellationToken::new();
+        let prefixes: Vec<(Prefix, &str, &str)> = (0..6u16)
+            .map(|n| {
+                if n % 2 == 0 {
+                    let addr = Ipv4Addr::new(10, 9, u8::try_from(n).unwrap(), 0);
+                    (
+                        Prefix::V4(Ipv4Prefix::new(addr, 24)),
+                        "192.0.2.1",
+                        "192.0.2.9",
+                    )
+                } else {
+                    let addr = Ipv6Addr::new(0x2001, 0xdb8, 9, n, 0, 0, 0, 0);
+                    (
+                        Prefix::V6(Ipv6Prefix::new(addr, 64)),
+                        "2001:db8::1",
+                        "2001:db8::9",
+                    )
+                }
+            })
+            .collect();
+        let mut wanted = BTreeSet::new();
+        let mut theirs = BTreeSet::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for step in 0..60 {
+            let index = usize::try_from(random(6)).unwrap();
+            let (prefix, _, other) = prefixes[index];
+            let text = prefix.to_string();
+            let family = if other.contains(':') { "-6" } else { "-4" };
+            if random(2) == 0 {
+                if !wanted.remove(&index) {
+                    wanted.insert(index);
+                }
+            } else {
+                // Lower, higher, and what Linux takes when none is given.
+                let default = if family == "-6" { "1024" } else { "0" };
+                let metric = ["50", "900", default][usize::try_from(random(3)).unwrap()];
+                let known = theirs.remove(&(index, metric));
+                let verb = if known { "del" } else { "add" };
+                let row = [family, "route", verb, &text, "via", other, "metric", metric];
+                run("ip", &row);
+                if !known {
+                    theirs.insert((index, metric));
+                }
+            }
+            let before = rows_of_others();
+            let routes = wanted
+                .iter()
+                .map(|&index: &usize| route(prefixes[index].0, ip(prefixes[index].1)))
+                .collect();
+            reconcile_once(
+                &config,
+                &rib_with_routes(routes),
+                &mut fib,
+                &metrics(),
+                &status,
+                &mut owned,
+                &token,
+            )
+            .await;
+            assert_eq!(rows_of_others(), before, "step {step}");
+            let has_other = |index: usize| theirs.iter().any(|(other, _)| *other == index);
+            let expected: BTreeSet<String> = wanted
+                .iter()
+                .filter(|index| !has_other(**index))
+                .map(|index| prefixes[*index].0.to_string())
+                .collect();
+            assert_eq!(ours_in_main(), expected, "step {step}");
+            let kept: BTreeSet<String> = (wanted.iter())
+                .filter(|index| has_other(**index))
+                .map(|index| prefixes[*index].0.to_string())
+                .collect();
+            assert_eq!(left_to_another(&rows), kept, "step {step}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_general_unicast_fib_main_table_keeps_the_neighbor_reachable() {
+        if !netns_gate() {
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("main-neighbor");
+            setup_ipv6_unicast_netns(&ns);
+            run_inner_netns(
+                &ns,
+                "netns_general_unicast_fib_main_table_keeps_the_neighbor_reachable",
+            );
+            return;
+        }
+        let mut fib = LinuxUnicastFib::connect(metrics()).unwrap();
+        let mut config = main_config(200);
+        config.policies.neighbors = BTreeSet::from([ip("192.0.2.77")]);
+        let mut owned = FibOwnedState::default();
+        let (status, rows) = watch::channel(Arc::default());
+        let connected =
+            |third, len| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, third), len));
+        // The next hop is 192.0.2.1, the configured neighbor 192.0.2.77 and a
+        // connected dynamic neighbor 192.0.2.200, all in the connected
+        // 192.0.2.0/24.
+        let dynamic = BTreeMap::from([(ip("192.0.2.200"), "fabric".to_string())]);
+        let routes = || {
+            [
+                connected(0, 24),
+                connected(0, 25),
+                connected(64, 26),
+                connected(128, 25),
+                connected(192, 26),
+            ]
+            .map(|prefix| route(prefix, ip("192.0.2.1")))
+            .to_vec()
+        };
+        let pass = async |fib: &mut LinuxUnicastFib, owned: &mut FibOwnedState| {
+            reconcile_once(
+                &config,
+                &rib_with_routes_and_peer_groups(routes(), dynamic.clone()),
+                fib,
+                &metrics(),
+                &status,
+                owned,
+                &CancellationToken::new(),
+            )
+            .await;
+        };
+        pass(&mut fib, &mut owned).await;
+        assert_eq!(ours_in_main(), BTreeSet::new());
+        let reasons: BTreeMap<String, (String, String)> = rows
+            .borrow()
+            .iter()
+            .filter(|row| row.state == FibRuntimeState::Rejected)
+            .map(|row| {
+                let detail = row.detail.as_deref().unwrap_or_default().to_string();
+                (row.prefix.to_string(), (row.reason.to_string(), detail))
+            })
+            .collect();
+        let covers = |addr: &str| ("covers_neighbor_or_next_hop".to_string(), addr.to_string());
+        assert_eq!(
+            reasons,
+            BTreeMap::from([
+                (
+                    "192.0.2.0/24".to_string(),
+                    (
+                        "foreign_route_exists".to_string(),
+                        "dev fib0 metric 0 proto kernel".to_string()
+                    )
+                ),
+                ("192.0.2.0/25".to_string(), covers("192.0.2.1")),
+                ("192.0.2.64/26".to_string(), covers("192.0.2.77")),
+                ("192.0.2.128/25".to_string(), covers("192.0.2.200")),
+                ("192.0.2.192/26".to_string(), covers("192.0.2.200")),
+            ])
+        );
+
+        // A static route of the host to each address settles who carries it.
+        for host in ["192.0.2.1/32", "192.0.2.77/32", "192.0.2.200/32"] {
+            run("ip", &["route", "add", host, "dev", "fib0"]);
+        }
+        pass(&mut fib, &mut owned).await;
+        let all = [
+            "192.0.2.0/25",
+            "192.0.2.128/25",
+            "192.0.2.192/26",
+            "192.0.2.64/26",
+        ];
+        assert_eq!(ours_in_main(), all.map(str::to_string).into());
+        // And without it the routes leave again.
+        for host in ["192.0.2.77/32", "192.0.2.200/32"] {
+            run("ip", &["route", "del", host, "dev", "fib0"]);
+        }
+        pass(&mut fib, &mut owned).await;
+        let left: [&str; 0] = [];
+        assert_eq!(ours_in_main(), left.map(str::to_string).into());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_general_unicast_fib_main_table_has_one_writer() {
+        if !netns_gate() {
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("main-writer");
+            setup_unicast_netns(&ns);
+            run_inner_netns(&ns, "netns_general_unicast_fib_main_table_has_one_writer");
+            return;
+        }
+        let mut first = LinuxUnicastFib::connect(metrics()).unwrap();
+        let mut second = LinuxUnicastFib::connect(metrics()).unwrap();
+        first.hold_main(true).unwrap();
+        first.hold_main(true).unwrap();
+        let config = main_config(300);
+        let (status, rows) = watch::channel(Arc::default());
+        let pass = async |fib: &mut LinuxUnicastFib, owned: &mut FibOwnedState| {
+            reconcile_once(
+                &config,
+                &rib_with_routes(vec![route(v4(24), ip("192.0.2.1"))]),
+                fib,
+                &metrics(),
+                &status,
+                owned,
+                &CancellationToken::new(),
+            )
+            .await;
+        };
+        let mut owned = FibOwnedState::default();
+        pass(&mut second, &mut owned).await;
+        assert!(ours_in_main().is_empty() && owned.routes.is_empty());
+        let reason = rows.borrow()[0].reason.to_string();
+        assert!(
+            reason.contains("another rustbgpd writes to the main table"),
+            "{reason}"
+        );
+
+        first.hold_main(false).unwrap();
+        pass(&mut second, &mut owned).await;
+        assert_eq!(ours_in_main().len(), 1);
+        assert!(first.hold_main(true).is_err());
+    }
+
+    #[test]
+    fn main_table_wakes_only_for_our_prefixes() {
+        let config = main_config(200);
+        let ours = FibRouteKey {
+            table_id: MAIN_TABLE,
+            metric: 200,
+            prefix: v4(24),
+        };
+        let mut owned = FibOwnedState::default();
+        let mut holds = UnresolvedHolds::default();
+        let event = |kind, prefix, metric| KernelRouteEvent {
+            kind,
+            table_id: MAIN_TABLE,
+            metric,
+            prefix: Some(prefix),
+            oif: None,
+            on_link: false,
+            protocol: 4,
+            route_type: KernelRouteType::Unicast,
+        };
+        let new = event(KernelRouteEventKind::New, v4(24), 100);
+        let del = event(KernelRouteEventKind::Del, v4(24), 100);
+        assert!(!main_table_wakes(&new, &config.tables, &owned, &holds));
+        assert!(!main_table_wakes(&del, &config.tables, &owned, &holds));
+        owned.routes.insert(
+            ours,
+            FibRoute::new(
+                ours,
+                "main".to_string(),
+                FibRouteTarget::single(ip("192.0.2.1")),
+                ip("192.0.2.1"),
+                AspaContextId::DEFAULT,
+                RouteOrigin::Ebgp,
+                0,
+            ),
+        );
+        assert!(main_table_wakes(&new, &config.tables, &owned, &holds));
+        // Our own install.
+        let echo = event(KernelRouteEventKind::New, v4(24), 200);
+        assert!(!main_table_wakes(&echo, &config.tables, &owned, &holds));
+        holds
+            .kept_out
+            .insert(ours, KeptOut::CoversOwn(ip("192.0.2.1")));
+        assert!(main_table_wakes(&del, &config.tables, &owned, &holds));
+        let other = event(KernelRouteEventKind::Del, v4(25), 100);
+        assert!(!main_table_wakes(&other, &config.tables, &owned, &holds));
+        // The host's route to a neighbor that one of ours would carry.
+        holds.contested.insert(ip("192.0.2.77"));
+        let subnet = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
+        for kind in [KernelRouteEventKind::New, KernelRouteEventKind::Del] {
+            let host = event(kind, subnet, 0);
+            assert!(main_table_wakes(&host, &config.tables, &owned, &holds));
+            let elsewhere = event(kind, v4(25), 0);
+            assert!(!main_table_wakes(
+                &elsewhere,
+                &config.tables,
+                &owned,
+                &holds
+            ));
+        }
     }
 }

@@ -1134,6 +1134,7 @@ restart (ADR-0079). Changing the route protocol does not prevent this.
 
 #### Running unicast BGP beside FRR zebra
 
+This section is about a table of its own.
 On restart, zebra can remove `proto bgp` routes even in a separate
 table, without `bgpd` running. For the alpha Linux unicast FIB, give
 rustbgpd a free route protocol number. This is the setup for IPv4 and
@@ -1156,6 +1157,9 @@ example**, not a global assignment. Avoid 0 through 4 and 197 (SRv6).
 
 Keep the table, metric and prefixes separate from other writers. Linux
 can replace another writer's route at the same key regardless of protocol.
+The `main` table needs
+[protocol 186 and another metric](../reference/configuration.md#install-into-the-main-table)
+next to zebra instead.
 This setup covers zebra restart, not route redistribution, competing
 writers, EVPN, blackhole discards or SRv6. Check both families after
 a restart and see [FIB recovery and downgrade](../reference/configuration.md#fib_tables)
@@ -3167,12 +3171,16 @@ with `unsupported_version` and move an empty v6 receipt to
 See [which receipt
 version the daemon writes](../reference/configuration.md#changing-the-route-protocol).
 
-When preparing the **rollback file**, leave out `protocol` (even 186)
-and `policy` on every `[[fib_tables]]` entry. Version 0.90.4 rejects both
+When preparing the **rollback file**, leave out `protocol` (even 186),
+`policy`, `resolve_via_table` and `allow_default_route` on every
+`[[fib_tables]]` entry. Version 0.90.4 rejects them
 and may report only the first one. Removing `policy` can install routes
 the filter rejected. Restore the old restrictions if they still admit
 only the intended routes. Otherwise omit that table. Do not remove the
 filter from the running table as an intermediate step.
+
+Version 0.90.4 also rejects `table_id = 254`: omit that entry, or give it a
+table of its own.
 
 1. Write down every combination of `table_id`, `metric` and `protocol` used
    since the upgrade, also for tables you removed (protocol 186 if you never
