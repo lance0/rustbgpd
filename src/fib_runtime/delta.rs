@@ -41,9 +41,11 @@ struct Denied {
 pub(super) struct Queue {
     armed: bool,
     excluded: BTreeSet<Prefix>,
-    /// For each table with a policy, its installed and unresolved routes plus
-    /// those rejected for another reason. The policy rejected every other best
-    /// route, so nothing needs to remember which ones.
+    /// For each table with a policy or a limit, its installed and unresolved
+    /// routes plus those rejected for another reason than the policy. The
+    /// policy rejected every other best route, so nothing needs to remember
+    /// which ones. Some rejected routes do not count against the limit: a full
+    /// pass decides where the table looks full.
     accounted: BTreeMap<FibTableKey, usize>,
     dirty: BTreeSet<Prefix>,
     deadline: Option<tokio::time::Instant>,
@@ -82,10 +84,11 @@ impl Queue {
         if !complete
             || owned.receipt_pending
             || config.tables.is_empty()
-            || config
-                .tables
-                .iter()
-                .any(|table| table.max_routes.is_some() || config.uses_peer_groups(table))
+            || config.tables.iter().any(|table| {
+                // A limit decides together with the restart hold.
+                config.uses_peer_groups(table)
+                    || (table.max_routes.is_some() && owned.recovery.is_some())
+            })
             || !owned.in_flight.is_empty()
             || !unresolved.routes.is_empty()
             || rejections > delta_receipt::DELTA_CAPACITY
@@ -101,15 +104,11 @@ impl Queue {
         // without a best route would spoil the count below.
         let settled = owned.recovery.is_none();
         if settled {
-            let with_policy = config.tables.iter().filter(|table| table.policy.is_some());
-            self.accounted = with_policy
-                .map(|table| {
-                    let key = FibTableKey {
-                        table_id: table.table_id,
-                        metric: table.metric,
-                    };
-                    (key, 0)
-                })
+            self.accounted = config
+                .tables
+                .iter()
+                .filter(|table| table.policy.is_some() || table.max_routes.is_some())
+                .map(|table| (table_key(table), 0))
                 .collect();
         }
         for row in status.iter().take(rejections) {
@@ -175,6 +174,44 @@ impl Queue {
         }
     }
 
+    /// Take the keys that a batch will read out of the counts.
+    fn uncount(
+        &mut self,
+        dirty: &BTreeSet<Prefix>,
+        owned: &FibOwnedState,
+        unresolved: &UnresolvedHolds,
+    ) {
+        for (&table, count) in &mut self.accounted {
+            *count -= count_in(table, dirty, |key| {
+                owned.routes.contains_key(key) || unresolved.resolution.blocked.contains_key(key)
+            });
+        }
+    }
+
+    /// Count them as they will be after the batch. False asks for a full pass:
+    /// a table would exceed its limit.
+    fn count(
+        &mut self,
+        config: &FibRuntimeConfig,
+        dirty: &BTreeSet<Prefix>,
+        intent: &FibIntent,
+        unresolved: &UnresolvedHolds,
+    ) -> bool {
+        for (&table, count) in &mut self.accounted {
+            *count += count_in(table, dirty, |key| {
+                intent.routes.contains_key(key)
+                    || intent.retained_keys.contains(key)
+                    || unresolved.resolution.blocked.contains_key(key)
+            });
+        }
+        config.tables.iter().all(|table| {
+            let count = self.accounted.get(&table_key(table));
+            table
+                .max_routes
+                .is_none_or(|limit| count.is_some_and(|&count| count <= limit as usize))
+        })
+    }
+
     /// False transfers the entire batch to the next full pass. No further
     /// deltas may use the old proof, even if some writes were confirmed.
     #[expect(
@@ -208,11 +245,7 @@ impl Queue {
         // that the status reports.
         let mut answered: Vec<_> = held_keys(config, &dirty, owned).collect();
         answered.extend(blocked_keys(config, &dirty, unresolved));
-        for (&table, count) in &mut self.accounted {
-            *count -= count_in(table, &dirty, |key| {
-                owned.routes.contains_key(key) || unresolved.resolution.blocked.contains_key(key)
-            });
-        }
+        self.uncount(&dirty, owned, unresolved);
         let Some((intent, mut plan, mut denied)) = (tokio::select! {
             biased;
             () = shutdown.cancelled() => return false,
@@ -233,12 +266,8 @@ impl Queue {
                 .is_some_and(|row| owned.awaits_best(row))
         });
         answered.extend(blocked_keys(config, &dirty, unresolved));
-        for (&table, count) in &mut self.accounted {
-            *count += count_in(table, &dirty, |key| {
-                intent.routes.contains_key(key)
-                    || intent.retained_keys.contains(key)
-                    || unresolved.resolution.blocked.contains_key(key)
-            });
+        if !self.count(config, &dirty, &intent, unresolved) {
+            return false;
         }
         if plan.ops.is_empty() {
             metrics.set_fib_routes_unresolved(unresolved.resolution.blocked.len());
@@ -398,6 +427,9 @@ impl Queue {
             }
         }
         for (table, accounted) in &self.accounted {
+            if tables[table].policy.is_none() {
+                continue;
+            }
             let (examples, total) = shown.entry(*table).or_default();
             if let Some(best) = denied.best_routes {
                 let families = &tables[table].families;
@@ -421,6 +453,13 @@ impl Queue {
             }
         }
         Ok((!old().eq(&rows)).then_some(rows))
+    }
+}
+
+fn table_key(table: &super::FibTableConfig) -> FibTableKey {
+    FibTableKey {
+        table_id: table.table_id,
+        metric: table.metric,
     }
 }
 
@@ -575,10 +614,7 @@ async fn project(
 
 // An armed queue has a rejected prefix followed by sorted installed rows.
 // Borrow the published labels even for a one-key change on a large table.
-fn installed_in(
-    current: &FibStatusRows,
-    table: crate::fib::FibTableKey,
-) -> Option<&FibRuntimeStatus> {
+fn installed_in(current: &FibStatusRows, table: FibTableKey) -> Option<&FibRuntimeStatus> {
     let mut lo = 0;
     let mut hi = current.len();
     while lo < hi {

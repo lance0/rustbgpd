@@ -7395,9 +7395,11 @@ After a complete kernel read, rustbgpd can update just the prefixes whose
 install candidates changed. It uses a separate route and interface
 subscription to check that no kernel change intervened. A lost event, a busy
 or ambiguous key, an unconfirmed write or a configuration change requires a
-full pass. Route limits, peer-group filters and unresolved next hops also use
-full passes. So does a configured table that holds any route of another program
-with the same metric, and a table whose `policy` reads `peer.group`.
+full pass. Peer-group filters and unresolved next hops also use full passes.
+A table with `max_routes` uses them while it is over the limit, for a change
+that would exceed it, and during a restart hold. So does a configured table
+that holds any route of another program with the same metric, and a table whose
+`policy` reads `peer.group`.
 
 Otherwise, routes that `policy` rejects need no full pass, however many there
 are.

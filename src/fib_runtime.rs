@@ -6792,7 +6792,12 @@ mod tests {
                             .map(|prefix| all.iter().find(|c| c.best.prefix == *prefix).cloned())
                             .collect();
                         let _ = reply.send(Ok(rustbgpd_rib::ExactFibInstallCandidates {
-                            best_routes: [0; 2],
+                            best_routes: [
+                                all.iter()
+                                    .filter(|c| matches!(c.best.prefix, Prefix::V4(_)))
+                                    .count(),
+                                0,
+                            ],
                             candidates: aligned,
                             observed_version: rustbgpd_rib::RoutePageVersion::default(),
                         }));
