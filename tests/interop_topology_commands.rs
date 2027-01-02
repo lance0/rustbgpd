@@ -3294,3 +3294,42 @@ fn m83_capture_and_reload_receipts_cannot_become_no_ops() {
         script.display()
     );
 }
+
+#[test]
+fn vrf_neighbor_withdrawal_requires_two_successful_empty_route_dumps() {
+    let source = fs::read_to_string(interop_path("scripts/lab-vrf-neighbors.sh")).unwrap();
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            r#"
+set -euo pipefail
+eval "$ROUTES"
+eval "$NO_ROUTES"
+rb() { "$@"; }
+ip() {
+    local family=v4
+    if [[ $1 == -6 ]]; then family=v6; shift; fi
+    [[ $* == 'route show table 1001 proto bgp' ]] || return 2
+    if [[ $family == "$failed" ]]; then return 1; fi
+    if [[ $family == "$present" ]]; then echo 'a remaining route'; fi
+}
+failed=none present=none
+no_routes 1001
+for family in v4 v6; do
+    failed=$family present=none
+    if no_routes 1001; then exit 1; fi
+    failed=none present=$family
+    if no_routes 1001; then exit 1; fi
+done
+"#,
+        ])
+        .env("ROUTES", extract_shell_function(&source, "routes"))
+        .env("NO_ROUTES", extract_shell_function(&source, "no_routes"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
