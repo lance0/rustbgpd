@@ -5119,9 +5119,11 @@ export_policy_chain = ["own-only"]
   prefix. Two of your routers can announce one prefix to each other, and each
   keeps announcing its own route. `local_pref` and `med` do not turn this
   router into a backup that stays silent: it always announces. Neighbors with
-  Add-Path can get the received route as a further path.
-  `rbgp rib --prefix PREFIX --explain` shows `configured_network` as the
-  [reason](../how-to/explain.md#best-path-explain).
+  Add-Path can get the received route as a further path. When a received route
+  for the prefix competes, `rbgp rib --prefix PREFIX --explain` shows
+  `configured_network` as the
+  [reason](../how-to/explain.md#best-path-explain); with no competing route it
+  reports the configured route as the only path.
 - **Kernel routes.** A `[[fib_tables]]` table holds the best route, so a
   prefix in this list no longer uses a neighbor's route there. With `next_hop`,
   the table gets that next hop. Without it there is nothing to install: a
