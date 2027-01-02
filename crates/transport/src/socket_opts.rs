@@ -59,6 +59,13 @@ pub(crate) fn set_network_control(socket: &Socket, addr: SocketAddr) {
 /// VRF and receives only what arrives there.
 #[cfg(target_os = "linux")]
 pub(crate) fn bind_to_vrf_device(socket: &Socket, device: &str) -> io::Result<()> {
+    if device.is_empty() {
+        // Linux would take an empty name as "no device": the global table.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the name of the VRF device is empty",
+        ));
+    }
     socket.bind_device(Some(device.as_bytes())).map_err(|err| {
         io::Error::new(
             err.kind(),
