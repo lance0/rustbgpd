@@ -182,6 +182,10 @@ pub struct Config {
     /// default.
     #[serde(default)]
     pub srv6_locators: Vec<Srv6LocatorConfig>,
+    /// IPv4 and IPv6 prefixes this daemon originates itself. Empty by
+    /// default. Changes apply live, without touching a session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<NetworkConfig>,
     /// Optional rustbgpd-managed EVPN Linux netdev lifecycle
     /// (ADR-0091). Empty by default — existing deployments keep the
     /// operator-provisioned / observe-only contract. Configured rows opt
@@ -4331,6 +4335,32 @@ pub struct Srv6LocatorConfig {
     pub usid: bool,
 }
 
+/// Prefixes this daemon originates with the same attributes. ORIGIN is IGP and
+/// the AS path starts empty. The kernel route table is not consulted, and
+/// export policy applies as for every other route.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// IPv4 and IPv6 prefixes (`address/len`, no host bits). Each prefix may be
+    /// listed once; all entries together may list 4096.
+    #[schemars(length(min = 1, max = 4096))]
+    pub prefixes: Vec<String>,
+    /// Communities to attach, spelled as in a policy action: `65000:100`,
+    /// `NO_EXPORT`, `LC:65000:1:2`, `RT:65000:1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub communities: Vec<String>,
+    /// `LOCAL_PREF` for iBGP peers and for best-path selection here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_pref: Option<u32>,
+    /// MED. Absent sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub med: Option<u32>,
+    /// Next hop to announce. Absent means this daemon's own address on each
+    /// session. An IPv4 address is valid only when every prefix is IPv4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_hop: Option<String>,
+}
+
 /// One Ethernet Segment this PE participates in (Gate 8).
 ///
 /// Each entry produces:
@@ -4709,6 +4739,8 @@ pub enum ConfigError {
     InvalidVrf { reason: String },
     #[error("invalid SRv6 config: {reason}")]
     InvalidSrv6 { reason: String },
+    #[error("invalid networks: {reason}")]
+    InvalidNetworks { reason: String },
     #[error("invalid BFD config: {reason}")]
     InvalidBfd { reason: String },
     #[error("rpol policy file {path:?}: {reason}")]

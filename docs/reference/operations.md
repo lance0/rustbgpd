@@ -1011,6 +1011,8 @@ chains back if apply or persistence fails. `[policy.explain]` and
 `[[fib_tables]]` and `[[bfd_profiles]]`. Each neighbor uses them from its
 next session, so reset a neighbor to use them now. `[bmp]` can go alone or with
 [one kind of neighbor, group or policy change](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction).
+[`[[networks]]`](reload-matrix.md#networks) can go alone or with the same
+families as `[policy.explain]`, and applies at once.
 
 One confirmation covers the whole transaction. Peers can exchange routes before the
 daemon publishes the file or you confirm. Even if the daemon rolls back the
@@ -1035,8 +1037,9 @@ effective-impact view:
 
 - **Reload-applied changes** — `[[neighbors]]` deltas, neighbor sets,
   named policies, peer groups, global / per-neighbor policy chains, and
-  the hot-applied `[global]` flags `honor_graceful_shutdown` and
-  control-plane-only `honor_blackhole`. SIGHUP reconciles all of these.
+  `[[networks]]`, and the hot-applied `[global]` flags
+  `honor_graceful_shutdown` and control-plane-only `honor_blackhole`. SIGHUP
+  reconciles all of these.
   `[policy.explain]` and `[policy.reject_retention]` are listed here too, and
   apply at each neighbor's next session.
 - **Restart-required changes** — `[global]` ASN/router-id/cluster-id,
@@ -4181,8 +4184,9 @@ validation, local injection and route-refresh finish) shares that 30-second
 bound and reports `RIB route selection stalled`. Its readiness waits use the
 `route_selection` seam. Between startup unicast release batches the actor
 answers readiness on its ordinary lane using the last complete count.
-Source-peer removal, and an injection lease expiry batch withdrawing the
-expired owners' local routes, use changing-count checkpoints under
+Source-peer removal, an injection lease expiry batch withdrawing the
+expired owners' local routes, and a new `[[networks]]` list use
+changing-count checkpoints under
 `peer_teardown` and fail closed after the same bound with `RIB peer teardown
 stalled`. Readiness counts include completed changes across all Loc-RIB families;
 general queries and primary mutations remain queued until teardown completes.
@@ -7766,7 +7770,9 @@ has a different rule. Check retention with the neighbors you deploy.
   while the daemon is down, it can keep the old rule until End-of-RIB or
   the end of the restart window.
 - Routes and rules injected over the API are gone after the restart until their
-  controller adds them again. The neighbors keep them only until the daemon's
+  controller adds them again. Announce your own prefixes with
+  [`[[networks]]`](configuration.md#networks), which the daemon sends
+  before End-of-RIB. The neighbors keep them only until the daemon's
   End-of-RIB. To hold that back for the controller, set
   [`gr_eor_grace_time` and `gr_eor_replay_owners`](configuration.md#planned-restart-end-of-rib-grace-window).
 - Run it again to start a new 5 minutes. If that is refused or fails, the

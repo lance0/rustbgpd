@@ -1360,6 +1360,9 @@ impl Serialize for JsonRouteRef<'_> {
         if route.next_hop_unreachable.is_some() {
             len += 1;
         }
+        if route.configured {
+            len += 1;
+        }
 
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("prefix", &JsonRoutePrefix(route))?;
@@ -1422,6 +1425,9 @@ impl Serialize for JsonRouteRef<'_> {
         }
         if let Some(unreachable) = route.next_hop_unreachable {
             map.serialize_entry("next_hop_unreachable", &unreachable)?;
+        }
+        if route.configured {
+            map.serialize_entry("configured", &route.configured)?;
         }
         map.end()
     }
@@ -2474,6 +2480,11 @@ fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliErr
     }
     for c in &resp.candidates {
         let Some(r) = &c.route else { continue };
+        let source = if r.configured {
+            format!("{} config", r.peer_address)
+        } else {
+            r.peer_address.clone()
+        };
         if show_path_ids {
             let advert = if c.advertised_path_id == 0 {
                 "(filtered)".to_string()
@@ -2482,7 +2493,7 @@ fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliErr
             };
             outln!(
                 "{:<18} {:<18} {:<22} {:<26} {:<8} {:<10} {}",
-                r.peer_address,
+                source,
                 output::next_hop_display(&r.next_hop, r.next_hop_unreachable),
                 c.vs_best_reason,
                 c.vs_best_detail,
@@ -2493,7 +2504,7 @@ fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliErr
         } else {
             outln!(
                 "{:<18} {:<18} {:<22} {:<26} {:<8} {}",
-                r.peer_address,
+                source,
                 output::next_hop_display(&r.next_hop, r.next_hop_unreachable),
                 c.vs_best_reason,
                 c.vs_best_detail,
@@ -4262,6 +4273,7 @@ mod tests {
             lease_generation: None,
             lease_remaining_ms: None,
             next_hop_unreachable: None,
+            configured: false,
         }
     }
 
@@ -6226,6 +6238,16 @@ mod tests {
                 "remaining_ms": 9_500,
             })
         );
+    }
+
+    #[test]
+    fn route_json_marks_only_configured_routes() {
+        let mut route = route_for_json(u32::MAX, "");
+        let value = serde_json::to_value(JsonRouteRef(&route)).unwrap();
+        assert!(value.get("configured").is_none());
+        route.configured = true;
+        let value = serde_json::to_value(JsonRouteRef(&route)).unwrap();
+        assert_eq!(value["configured"], true);
     }
 
     #[test]

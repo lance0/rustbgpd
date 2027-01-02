@@ -1,6 +1,7 @@
 mod canonical;
 mod defaults;
 pub mod diagnostic;
+mod networks;
 mod parse;
 pub(crate) mod policy_equivalence;
 use policy_equivalence::retain_installed_policy;
@@ -24,6 +25,7 @@ pub use unnumbered::{
     interface_only_rebinds, unnumbered_settings_changed,
 };
 mod validation;
+pub use networks::NetworkDiff;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use srv6::validate_srv6_supported_on;
 #[allow(
@@ -2848,13 +2850,23 @@ const TRANSACTION_CATALOG_SECTIONS: [&str; 6] = [
     TRANSACTION_POLICY_LIVE_IMPACT_SECTION,
     TRANSACTION_INTERFACE_ONLY_SECTION,
 ];
-/// Diagnostic settings that a session reads when it establishes. They ride in
-/// the full candidate snapshot, so they combine with every family but FIB.
+/// Diagnostic settings that a session reads when it establishes.
 pub(crate) const TRANSACTION_NEXT_SESSION_SECTIONS: [&str; 2] =
     ["[policy.explain]", "[policy.reject_retention]"];
 /// Reload-applied BMP configuration. It rides the full candidate snapshot
 /// beside every transaction family except the targeted FIB executor.
 pub(crate) const TRANSACTION_BMP_SECTION: &str = "[bmp]";
+/// The peer manager hands the whole list to the RIB at the commit.
+pub(crate) const TRANSACTION_NETWORKS_SECTION: &str = "[[networks]]";
+
+/// Sections without an executor of their own: every executor that adopts the
+/// full candidate snapshot applies them too. The FIB one does not.
+pub(crate) fn rides_in_candidate_snapshot(section: &str) -> bool {
+    section == TRANSACTION_NETWORKS_SECTION
+        || section == TRANSACTION_BMP_SECTION
+        || TRANSACTION_NEXT_SESSION_SECTIONS.contains(&section)
+}
+
 /// The running config stays as it is, and the config file does not. What
 /// happens to the file follows this prefix.
 pub(crate) const TRANSACTION_CONFIG_FILE_SECTION: &str = "config file only: ";
@@ -3858,6 +3870,8 @@ pub struct ConfigDiff {
     /// `SRv6` VPN-edge sections.
     #[serde(skip)]
     pub srv6_runtime_change: Srv6RuntimeChangeClass,
+    /// Effect on the originated `[[networks]]`. Applies live.
+    pub networks: NetworkDiff,
     /// `[security.grpc]` (enforcement mode / principal roles) changed.
     /// The authorization context is built once per listener at startup,
     /// so edits are restart-required and must remain visible in `--diff`.
@@ -4505,6 +4519,7 @@ impl ConfigDiff {
             || self.evpn_runtime_change_class.is_reload_applied()
             || self.interface_only_neighbors_changed
             || self.srv6_runtime_change.is_live()
+            || !self.networks.is_empty()
             || self.policy_explain_changed
             || self.policy_reject_retention_changed
     }
@@ -6187,6 +6202,9 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             class.supported_sections.push(section.to_string());
         }
     }
+    if !diff.networks.is_empty() {
+        (class.supported_sections).push(TRANSACTION_NETWORKS_SECTION.to_string());
+    }
     // Every catalog executor stages the full snapshot, so neighbors that only
     // spell out their settings need no second executor next to it.
     if (class.supported_sections.iter()).any(|s| TRANSACTION_CATALOG_SECTIONS.contains(&s.as_str()))
@@ -6606,8 +6624,7 @@ pub(crate) fn neighbor_catalog_sections(sections: &[String], operation: &str) ->
             | TRANSACTION_POLICY_DEFINITIONS_SECTION
             | TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION => has_catalog = true,
             s if s == operation => has_operation = true,
-            s if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s) || s == TRANSACTION_BMP_SECTION => {
-            }
+            s if rides_in_candidate_snapshot(s) => {}
             _ => return false,
         }
     }
@@ -6757,7 +6774,7 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
     let mut has_static_neighbor = false;
     let mut has_catalog = false;
     let mut has_srv6 = false;
-    let mut has_full_snapshot_only = false;
+    let mut has_rider = false;
     for section in sections {
         match section.as_str() {
             TRANSACTION_FIB_SECTION => has_fib = true,
@@ -6769,14 +6786,7 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
             }
             section if TRANSACTION_CATALOG_SECTIONS.contains(&section) => has_catalog = true,
             section if TRANSACTION_SRV6_SECTIONS.contains(&section) => has_srv6 = true,
-            // The FIB executor adopts only the tables; every other one adopts
-            // the full candidate, which carries these settings.
-            section
-                if TRANSACTION_NEXT_SESSION_SECTIONS.contains(&section)
-                    || section == TRANSACTION_BMP_SECTION =>
-            {
-                has_full_snapshot_only = true;
-            }
+            section if rides_in_candidate_snapshot(section) => has_rider = true,
             _ => {
                 // `TRANSACTION_SESSION_RESHAPE_SECTION` is a family-neutral
                 // modifier: it can stem from catalog inheritance (peer-group
@@ -6787,7 +6797,7 @@ fn transaction_sections_are_one_family(sections: &[String]) -> bool {
             }
         }
     }
-    !(has_fib && has_full_snapshot_only)
+    !(has_fib && has_rider)
         && u8::from(has_fib)
             + u8::from(has_dynamic)
             + u8::from(has_static_neighbor)
@@ -6896,6 +6906,7 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "vrfs_changed": diff.srv6_runtime_change.vrfs.is_live() && diff.vrfs_changed,
             "srv6_changed": diff.srv6_runtime_change.srv6.is_live() && diff.srv6_changed,
             "srv6_locators_changed": diff.srv6_runtime_change.srv6_locators.is_live() && diff.srv6_locators_changed,
+            "networks": &diff.networks,
             "effective_neighbor_impact": &diff.effective_neighbor_impact,
         })
     };
@@ -7293,6 +7304,15 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
                 style.change_marker,
                 diff.srv6_runtime_change.reload_sections().join(", ")
             );
+        }
+        for (marker, prefixes) in [
+            (&style.add_marker, &diff.networks.added),
+            (&style.change_marker, &diff.networks.changed),
+            (&style.remove_marker, &diff.networks.removed),
+        ] {
+            for prefix in prefixes {
+                let _ = writeln!(out, "  {marker} {TRANSACTION_NETWORKS_SECTION} {prefix}");
+            }
         }
     }
 
@@ -7827,6 +7847,7 @@ pub fn diff_config_running(
         srv6_changed: srv6_changed[1],
         srv6_locators_changed: srv6_changed[2],
         srv6_runtime_change,
+        networks: networks::diff_networks(old, new),
         security_grpc_changed: old.security != new.security,
         inbound_admission_changed: old.inbound_admission != new.inbound_admission,
         flowspec_changed: old.flowspec != new.flowspec,

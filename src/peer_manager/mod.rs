@@ -1067,6 +1067,9 @@ pub struct PeerManager {
     /// Unlike a lost *retry* acknowledgement, this is not recoverable here.
     conditional_reconcile_fenced: bool,
     local_forwarding_state: Arc<crate::forwarding_state::ForwardingState>,
+    /// The `[[networks]]` the RIB was last told to originate. Startup
+    /// sends the first list before any session exists.
+    originated_prefixes: Vec<crate::config::NetworkConfig>,
     #[cfg(target_os = "linux")]
     srv6_plan: Option<watch::Sender<Arc<crate::config::ResolvedSrv6>>>,
     /// The daemon starts the FIB reconciler only if its startup config has
@@ -1350,6 +1353,7 @@ impl PeerManager {
                 vrfs: Vec::new(),
                 srv6: None,
                 srv6_locators: Vec::new(),
+                networks: Vec::new(),
                 bfd_profiles: Vec::new(),
                 apply_bum_enforcement: false,
                 inbound_admission: crate::config::InboundAdmissionConfig::default(),
@@ -1374,6 +1378,25 @@ impl PeerManager {
     ) -> Self {
         self.srv6_plan = Some(plan);
         self
+    }
+
+    /// Originate what the committed configuration lists. A reload and a
+    /// transaction commit both end here, and an undo is a commit of the earlier
+    /// configuration.
+    fn publish_networks(&mut self) {
+        if self.originated_prefixes == self.current_config.networks {
+            return;
+        }
+        let routes =
+            (self.current_config.resolve_networks()).expect("validated runtime own prefixes");
+        self.originated_prefixes
+            .clone_from(&self.current_config.networks);
+        if self
+            .defer_rib_update(None, RibUpdate::ReplaceConfiguredRoutes { routes })
+            .is_err()
+        {
+            warn!("RIB manager exited before the own prefixes were updated");
+        }
     }
 
     // Only the committed runtime snapshot drives forwarding. The accepted
@@ -2584,6 +2607,7 @@ impl PeerManager {
             tcp_ao_generation: rustbgpd_transport::TcpAoRotationGeneration::STARTUP,
             tcp_ao_rotation: rustbgpd_transport::TcpAoRotationStatus::default(),
             tcp_ao_desired_inventory: None,
+            originated_prefixes: current_config.networks.clone(),
             #[cfg(target_os = "linux")]
             srv6_plan: None,
             local_forwarding_state: Arc::new(crate::forwarding_state::ForwardingState::new(
@@ -3551,6 +3575,7 @@ impl PeerManager {
                     .publish_fib(&self.current_config.fib_tables);
                 #[cfg(target_os = "linux")]
                 self.publish_srv6_plan();
+                self.publish_networks();
                 if let Some(prior) = self.staged_policy_routes_prior.take() {
                     self.reap_retired_policy_routes(&prior);
                 }
@@ -4345,6 +4370,7 @@ impl PeerManager {
                             self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
                             #[cfg(target_os = "linux")]
                             self.publish_srv6_plan();
+                            self.publish_networks();
                         // #338: rebuild the live dynamic-neighbor accept-matcher so
                         // [[dynamic_neighbors]] edits applied via SIGHUP take effect
                         // (previously only `current_config` was swapped). The shared

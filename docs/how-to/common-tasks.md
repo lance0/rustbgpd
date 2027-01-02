@@ -1,6 +1,6 @@
 # Common tasks
 
-Find the procedure for an exchange member, a route reflector client, or a FlowSpec rule.
+Find the procedure for an exchange member, your own prefixes, a route reflector client, or a FlowSpec rule.
 
 > **Document class: CURRENT.**
 
@@ -11,6 +11,10 @@ Find the procedure for an exchange member, a route reflector client, or a FlowSp
 - [Diagnose an ASN, password, or timer mismatch](../reference/operations.md#debugging-a-session-that-wont-establish), [recover from a low prefix limit](../cookbook/peer-flap-triage.md#3-match-the-teardown-reason), or [trace a flap or cutover](../cookbook/peer-flap-triage.md#2-read-the-session-event-history).
 - [Start, check, or undo a drain](../reference/operations.md#rfc-8326-graceful-shutdown-community-planned-maintenance), [disable a member with a shutdown reason and bring it back](../reference/operations.md#enable--disable-a-peer), or [move or renumber a member](../cookbook/route-server.md#move-or-renumber-a-member).
 - [Verify path and next-hop transparency](../cookbook/route-server.md#verify), [page through received routes](../reference/operations.md#view-received-routes-from-a-peer), [ask the member to resend routes without a reset](../reference/operations.md#refresh-inbound-re-evaluate-import-policy), or [resend our exports](../reference/operations.md#refresh-outbound-re-send-a-peers-adj-rib-out).
+
+## Your own prefixes
+
+- [Announce them from the config file](../reference/configuration.md#networks), [change the list without a session reset](../reference/reload-matrix.md#networks), or [inject a route over the API](../reference/api.md#unicast-injection-contract).
 
 ## Exchange filters and routes
 

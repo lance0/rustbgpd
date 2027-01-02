@@ -18,8 +18,19 @@ use super::{
 use crate::PeerId;
 use crate::best_path::ValidationRanking;
 use crate::injection_lease::{InjectedKey, LeaseGeneration};
+use crate::route::CONFIGURED_PATH_ID;
 use crate::update::InjectOutcome;
 use crate::update::Rfc1997Export;
+
+/// [`route_type_message`], telling an own prefix of the configuration from an
+/// injected route.
+fn source_message(route_type: rustbgpd_policy::RouteType, configured: bool) -> &'static str {
+    if configured {
+        "best route is from [[networks]] in the configuration"
+    } else {
+        route_type_message(route_type)
+    }
+}
 
 /// The policy modification list describes the policy alone. Show the
 /// additional member copies and the resulting path on the export ladder.
@@ -1339,7 +1350,7 @@ impl RibManager {
                 Pass,
                 format!(
                     "{} (Loc-RIB best from {})",
-                    route_type_message(route_type(best.origin_type)),
+                    source_message(route_type(best.origin_type), best.is_configured()),
                     best.peer
                 ),
             );
@@ -1909,9 +1920,11 @@ impl RibManager {
 
         explain.decision = ExplainDecision::Advertise;
         if let Some(route_type) = explain.route_type {
+            let configured = explain.route_peer == Some(LOCAL_PEER)
+                && explain.route_path_id == Some(CONFIGURED_PATH_ID);
             explain.reasons.push(ExplainReason {
                 code: route_type_label(route_type),
-                message: route_type_message(route_type).to_string(),
+                message: source_message(route_type, configured).to_string(),
             });
         }
         if export_pol.is_some() {
@@ -2399,14 +2412,6 @@ impl RibManager {
         lease: Option<(&str, u32)>,
     ) -> Result<(InjectOutcome, Option<LeaseGeneration>), RibCommandError> {
         let prefix = route.prefix;
-        let mut route = route;
-        // Validate against the current VRP table, as session routes are on
-        // insert and as cache revalidation later does for the local
-        // Adj-RIB-In; otherwise a replacement would reset the origin state to
-        // NotFound until the next covering VRP change.
-        if let Some(table) = self.vrp_table.as_deref() {
-            route.validation_state = validate_route_rpki(&route, table, self.local_as);
-        }
         let key = InjectedKey::Unicast(prefix, route.path_id);
         let present = self
             .ribs
@@ -2433,6 +2438,48 @@ impl RibManager {
                 crate::injection_lease::log_generation_started(tag, *lease_seconds);
             }
         };
+        let (outcome, displaced) = self.store_local_route(route);
+        if outcome == InjectOutcome::Unchanged {
+            // A new generation or owner retags the row a page lists.
+            if self.injected_owners.get(&key) != previous_tag.as_ref() {
+                self.stamp_received_write(LOCAL_PEER);
+            }
+            debug!(%prefix, ?outcome, "injected local route");
+            log_started();
+            return Ok((outcome, generation));
+        }
+        debug!(%prefix, ?outcome, "injected local route");
+        let rib_len = self.ribs[&LOCAL_PEER].unicast_lens();
+        self.stamp_received_write(LOCAL_PEER);
+        crate::manager::helpers::set_rib_prefixes(
+            &self.metrics,
+            &LOCAL_PEER.to_string(),
+            crate::manager::helpers::UNICAST_FAMILIES,
+            rib_len,
+        );
+
+        let mut affected = HashSet::new();
+        affected.insert(prefix);
+        let changed = self.recompute_best(&affected);
+        self.distribute_changes(&changed, &affected);
+        self.defer_attr_gc(usize::from(displaced));
+        self.sync_attr_intern_gauge();
+        log_started();
+        Ok((outcome, generation))
+    }
+
+    /// Validate and store `route` in the local Adj-RIB-In. The caller checks
+    /// ownership first, and selects and distributes afterward. Returns the
+    /// outcome and whether the insert displaced a stored route.
+    fn store_local_route(&mut self, mut route: crate::route::Route) -> (InjectOutcome, bool) {
+        let prefix = route.prefix;
+        // Validate against the current VRP table, as session routes are on
+        // insert and as cache revalidation later does for the local
+        // Adj-RIB-In; otherwise a replacement would reset the origin state to
+        // NotFound until the next covering VRP change.
+        if let Some(table) = self.vrp_table.as_deref() {
+            route.validation_state = validate_route_rpki(&route, table, self.local_as);
+        }
         self.attr_intern.intern(&mut route.attributes);
         let rib = self
             .ribs
@@ -2451,39 +2498,62 @@ impl RibManager {
                     && old.link_local_next_hop == route.link_local_next_hop
                     && old.attributes == route.attributes =>
             {
-                InjectOutcome::Unchanged
+                return (InjectOutcome::Unchanged, false);
             }
             Some(_) => InjectOutcome::Replaced,
         };
-        if outcome == InjectOutcome::Unchanged {
-            // A new generation or owner retags the row a page lists.
-            if self.injected_owners.get(&key) != previous_tag.as_ref() {
-                self.stamp_received_write(LOCAL_PEER);
-            }
-            debug!(%prefix, ?outcome, "injected local route");
-            log_started();
-            return Ok((outcome, generation));
-        }
         let displaced = rib.insert(route);
-        debug!(%prefix, ?outcome, "injected local route");
-        let rib_len = rib.unicast_lens();
-        self.stamp_received_write(LOCAL_PEER);
         self.register_unicast_announcer(LOCAL_PEER, prefix);
-        crate::manager::helpers::set_rib_prefixes(
-            &self.metrics,
-            &LOCAL_PEER.to_string(),
-            crate::manager::helpers::UNICAST_FAMILIES,
-            rib_len,
-        );
+        (outcome, displaced)
+    }
 
+    /// Make the configured own prefixes exactly `routes`, each stored under
+    /// [`CONFIGURED_PATH_ID`]: withdraw those no longer listed, store new and
+    /// changed ones, then select and distribute once. Identical rows and every
+    /// injected row stay untouched.
+    pub(in crate::manager) fn replace_configured_routes(
+        &mut self,
+        routes: Vec<crate::route::Route>,
+    ) {
+        let wanted: HashSet<Prefix> = routes.iter().map(|route| route.prefix).collect();
         let mut affected = HashSet::new();
-        affected.insert(prefix);
-        let changed = self.recompute_best(&affected);
-        self.distribute_changes(&changed, &affected);
-        self.defer_attr_gc(usize::from(displaced));
-        self.sync_attr_intern_gauge();
-        log_started();
-        Ok((outcome, generation))
+        let mut retired = Vec::new();
+        for prefix in self.configured_prefixes.difference(&wanted) {
+            if self
+                .ribs
+                .get_mut(&LOCAL_PEER)
+                .is_some_and(|rib| rib.withdraw(prefix, CONFIGURED_PATH_ID))
+            {
+                affected.insert(*prefix);
+                retired.push(crate::manager::ExactExportKey::Unicast(
+                    *prefix,
+                    CONFIGURED_PATH_ID,
+                ));
+            }
+        }
+        let withdrawn = affected.len();
+        self.configured_prefixes = wanted;
+        for route in routes {
+            debug_assert!(route.is_configured());
+            let prefix = route.prefix;
+            if self.store_local_route(route).0 != InjectOutcome::Unchanged {
+                affected.insert(prefix);
+            }
+        }
+        if affected.is_empty() {
+            return;
+        }
+        tracing::info!(
+            configured = self.configured_prefixes.len(),
+            stored = affected.len() - withdrawn,
+            withdrawn,
+            "own prefixes updated from the configuration"
+        );
+        self.advance_all_route_pages_except_flowspec();
+        self.stamp_received_write(LOCAL_PEER);
+        let unicast_lens = self.ribs[&LOCAL_PEER].unicast_lens();
+        self.finish_local_unicast_changes(&affected, unicast_lens);
+        self.retire_exact_export_rejections(retired);
     }
 
     pub(in crate::manager) fn handle_withdraw_injected(
@@ -2532,7 +2602,7 @@ impl RibManager {
             self.stamp_received_write(LOCAL_PEER);
             let tag = self.forget_injected(&key);
             debug!(%prefix, "withdrawn injected route");
-            self.finish_local_unicast_withdrawals(&HashSet::from([prefix]), unicast_lens);
+            self.finish_local_unicast_changes(&HashSet::from([prefix]), unicast_lens);
             let _ = reply.send(Ok(crate::update::InjectedRemoval { removed: true, tag }));
             return true;
         }
@@ -2550,8 +2620,8 @@ impl RibManager {
     }
 
     /// Publish the local Adj-RIB-In size and select and distribute after
-    /// local unicast withdrawals.
-    pub(in crate::manager) fn finish_local_unicast_withdrawals(
+    /// local unicast changes.
+    pub(in crate::manager) fn finish_local_unicast_changes(
         &mut self,
         affected: &HashSet<Prefix>,
         unicast_lens: [usize; 2],
@@ -2562,14 +2632,14 @@ impl RibManager {
             crate::manager::helpers::UNICAST_FAMILIES,
             unicast_lens,
         );
-        let withdrawn = affected.len();
+        let touched = affected.len();
         let changed = self.recompute_best(affected);
         self.distribute_changes(&changed, affected);
         // Local distribution has already released its outbound copies.
         if unicast_lens == [0, 0] {
             self.gc_attr_intern();
         } else {
-            self.defer_attr_gc(withdrawn);
+            self.defer_attr_gc(touched);
         }
         self.sync_attr_intern_gauge();
     }

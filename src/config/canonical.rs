@@ -7,8 +7,9 @@ use super::{
     BfdProfileConfig, BmpConfig, Config, ConfigEpoch, DynamicNeighborConfig, EthernetSegmentConfig,
     EvpnCoreIsolationConfig, EvpnInstanceConfig, EvpnIpVrfConfig, FibTableConfig, FlowSpecConfig,
     Global, GnmiDialoutConfig, InboundAdmissionConfig, ManagedNetdevsConfig, MrtConfig,
-    NeighborList, PeerGroupConfig, PolicyConfig, PolicyExplainConfig, PolicyRejectRetentionConfig,
-    PolicyStatementConfig, RpkiConfig, SecurityConfig, Srv6Config, Srv6LocatorConfig, VrfConfig,
+    NeighborList, NetworkConfig, PeerGroupConfig, PolicyConfig, PolicyExplainConfig,
+    PolicyRejectRetentionConfig, PolicyStatementConfig, RpkiConfig, SecurityConfig, Srv6Config,
+    Srv6LocatorConfig, VrfConfig,
 };
 
 const STATEMENT_CHUNK_LEN: usize = 256;
@@ -488,6 +489,8 @@ struct CanonicalConfig<'a> {
     srv6: &'a Option<Srv6Config>,
     #[serde(skip_serializing_if = "slice_is_empty")]
     srv6_locators: &'a [Srv6LocatorConfig],
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    networks: &'a [NetworkConfig],
     #[serde(skip_serializing_if = "Option::is_none")]
     managed_netdevs: Option<&'a ManagedNetdevsConfig>,
     bfd_profiles: &'a [BfdProfileConfig],
@@ -523,6 +526,7 @@ impl<'a> CanonicalConfig<'a> {
             vrfs,
             srv6,
             srv6_locators,
+            networks,
             managed_netdevs,
             bfd_profiles,
             apply_bum_enforcement,
@@ -560,6 +564,7 @@ impl<'a> CanonicalConfig<'a> {
             vrfs,
             srv6,
             srv6_locators,
+            networks,
             managed_netdevs: optional_section(managed_netdevs, optional_sections),
             bfd_profiles,
             apply_bum_enforcement: *apply_bum_enforcement,

@@ -339,9 +339,12 @@ Notes:
   member. After the fix on the member, run `rbgp neighbor <member> refresh-out`
   on the route server: the routes that FRR dropped do not come back by
   themselves.
-- For `network` and `redistribute`, arrange route injection and withdrawal.
-  `rbgp rib add` originates a route without requiring a matching kernel
-  route. Export policy cannot originate one. GoBGP Zebra integration and
+- Plain `network` prefixes become
+  [`[[networks]]`](../reference/configuration.md#networks). The daemon
+  announces them without requiring a matching kernel route, while FRR by
+  default waits for one. Add those with a `route-map` by hand. For
+  `redistribute`, arrange route injection and withdrawal (`rbgp rib add`).
+  Export policy cannot originate a route. GoBGP Zebra integration and
   BIRD static or kernel protocols also need a separate migration plan.
 - Check each `next-hop-self` attachment. Ordinary eBGP rewrites the next
   hop by default. For iBGP, use `set next-hop self` in the appropriate

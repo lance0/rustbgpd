@@ -152,6 +152,13 @@
         "$ref": "#/$defs/Neighbor"
       }
     },
+    "networks": {
+      "description": "IPv4 and IPv6 prefixes this daemon originates itself. Empty by\ndefault. Changes apply live, without touching a session.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NetworkConfig"
+      }
+    },
     "peer_groups": {
       "description": "Named peer groups providing inherited defaults for neighbors.",
       "type": "object",
@@ -2983,6 +2990,57 @@
         }
       },
       "additionalProperties": false
+    },
+    "NetworkConfig": {
+      "description": "Prefixes this daemon originates with the same attributes. ORIGIN is IGP and\nthe AS path starts empty. The kernel route table is not consulted, and\nexport policy applies as for every other route.",
+      "type": "object",
+      "properties": {
+        "communities": {
+          "description": "Communities to attach, spelled as in a policy action: `65000:100`,\n`NO_EXPORT`, `LC:65000:1:2`, `RT:65000:1`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "local_pref": {
+          "description": "`LOCAL_PREF` for iBGP peers and for best-path selection here.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "med": {
+          "description": "MED. Absent sends none.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "next_hop": {
+          "description": "Next hop to announce. Absent means this daemon's own address on each\nsession. An IPv4 address is valid only when every prefix is IPv4.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prefixes": {
+          "description": "IPv4 and IPv6 prefixes (`address/len`, no host bits). Each prefix may be\nlisted once; all entries together may list 4096.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 4096,
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "prefixes"
+      ]
     },
     "NextHopOwnershipConfig": {
       "description": "ADR-0107 route-server `NEXT_HOP` ownership enforcement modes\n(RFC 7948 §4.8).\n\nOnly the strict pilot ships today. The broader `same_as` and\n`explicit_authorized` relationships RFC 7948 permits are deferred\nuntil a generation-consistent authoritative fleet inventory exists\n(ADR-0107 §1).",

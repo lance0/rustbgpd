@@ -369,11 +369,7 @@ fn frr_report_lists_skipped_stanzas_with_lines() {
             .iter()
             .any(|(l, s)| *l == Some(12) && s == "route-map UPSTREAM-OUT deny 20")
     );
-    assert!(
-        skips
-            .iter()
-            .any(|(l, s)| *l == Some(29) && s.starts_with("network 198.51.100.0/24"))
-    );
+    assert!(!skips.iter().any(|(l, _)| *l == Some(29)), "network");
     assert!(
         skips
             .iter()
@@ -903,7 +899,7 @@ fn refusals_explain_unsupported_instances_without_echoing_source_values() {
 
 #[test]
 fn frr_adjacent_top_level_policy_and_router_origination_are_reported() {
-    let source = "router bgp 64500\n neighbor 192.0.2.1 remote-as 64501\n network 192.0.2.0/24\n\
+    let source = "router bgp 64500\n neighbor 192.0.2.1 remote-as 64501\n network 192.0.2.0/24 route-map IN\n\
                   route-map OUT deny 10\n match ip address prefix-list BLOCK\n\
                   ip prefix-list BLOCK permit 192.0.2.0/24\n";
     let report = import_source(SourceFormat::Frr, "source", source)
@@ -913,7 +909,7 @@ fn frr_adjacent_top_level_policy_and_router_origination_are_reported() {
         report
             .skipped
             .iter()
-            .any(|s| s.line == Some(3) && s.guidance.contains("rbgp rib add"))
+            .any(|s| s.line == Some(3) && s.guidance.contains("[[networks]]"))
     );
     assert!(
         report
@@ -922,6 +918,69 @@ fn frr_adjacent_top_level_policy_and_router_origination_are_reported() {
             .any(|s| s.line == Some(6) && s.stanza.starts_with("ip prefix-list"))
     );
     assert!(!report.skipped.iter().any(|s| s.line == Some(5)));
+}
+
+#[test]
+fn frr_network_becomes_a_networks_entry() {
+    let source = |check: &str| {
+        format!(
+            "router bgp 64500\n bgp router-id 192.0.2.10\n{check} \
+             neighbor 192.0.2.1 remote-as 64500\n network 198.51.100.7/24\n \
+             address-family ipv4 unicast\n  network 203.0.113.0/24\n  \
+             network 198.51.100.0/24\n exit-address-family\n \
+             address-family ipv6 unicast\n  network 2001:db8:1::1/48\n exit-address-family\n"
+        )
+    };
+    // FRR's default ties the announcement to its routing table.
+    let imported = import_source(SourceFormat::Frr, "source", &source("")).unwrap();
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    let own = doc["networks"].as_array().unwrap();
+    assert_eq!(own.len(), 1);
+    assert_eq!(
+        own[0]["prefixes"],
+        toml::Value::from(vec!["198.51.100.0/24", "203.0.113.0/24", "2001:db8:1::/48"])
+    );
+    assert!(imported.report.skipped.is_empty(), "{:?}", imported.report);
+    assert_eq!(imported.report.warnings.len(), 1);
+    assert!(imported.report.warnings[0].contains("always announces"));
+
+    let unchecked = source(" no bgp network import-check\n");
+    let report = import_source(SourceFormat::Frr, "source", &unchecked)
+        .unwrap()
+        .report;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+
+    // The daemon refuses a longer list. The importer says so and keeps it all.
+    for (count, warned) in [(4096, false), (4097, true)] {
+        let networks: String = (0..count)
+            .map(|index| format!(" network 10.{}.{}.0/24\n", index / 256, index % 256))
+            .collect();
+        let source = format!(
+            "router bgp 64500\n bgp router-id 192.0.2.10\n no bgp network import-check\n \
+             neighbor 192.0.2.1 remote-as 64500\n{networks}"
+        );
+        let imported = import_source(SourceFormat::Frr, "source", &source).unwrap();
+        let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+        let kept = doc["networks"][0]["prefixes"].as_array().unwrap().len();
+        assert_eq!(kept, count);
+        let warnings = &imported.report.warnings;
+        assert_eq!(warnings.len(), usize::from(warned), "{warnings:?}");
+        assert!(warnings.iter().all(|text| text.contains("at most 4096")));
+    }
+
+    for line in [
+        "network 198.51.100.0/24 route-map TAG",
+        "network 198.51.100.0/24 label-index 7",
+        "network 2001:db8::/32",
+        "network 198.51.100.0/33",
+        "network 10.0.0.0",
+    ] {
+        let source = format!("router bgp 64500\n neighbor 192.0.2.1 remote-as 64501\n {line}\n");
+        let imported = import_source(SourceFormat::Frr, "source", &source).unwrap();
+        assert!(!imported.config_toml.contains("[[networks]]"), "{line}");
+        assert_eq!(imported.report.skipped.len(), 1, "{line}");
+        assert_eq!(imported.report.skipped[0].stanza, line);
+    }
 }
 
 #[test]

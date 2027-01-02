@@ -74,6 +74,7 @@ pub use config_service::{
     ConfigService, MAX_CONFIRM_ID_CHARS, MAX_CONFIRM_TIMEOUT_SECONDS, update_group_impact_to_proto,
 };
 pub use evpn_service::EvpnService;
+pub use injection_service::build_injected_route;
 pub use neighbor_service::NeighborService;
 pub use peer_group_service::PeerGroupService;
 pub use policy_service::PolicyService;

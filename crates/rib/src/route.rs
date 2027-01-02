@@ -530,6 +530,11 @@ pub struct Route {
     pub aspa_context: AspaContextId,
 }
 
+/// Path ID of a local route that the configuration originates. It keeps such
+/// a route apart from an injected one for the same prefix, so neither replaces
+/// or removes the other. Injection refuses it.
+pub const CONFIGURED_PATH_ID: u32 = u32::MAX;
+
 /// One equal-cost next-hop in a multipath/ECMP install candidate.
 ///
 /// Carries the global next-hop plus the IPv6 link-local next-hop and the
@@ -575,6 +580,13 @@ pub struct FibInstallCandidate {
 }
 
 impl Route {
+    /// Whether the configuration originates this route. Advertised rows carry
+    /// an outbound path ID instead, so they never say so.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.peer == PeerId::LOCAL && self.path_id == CONFIGURED_PATH_ID
+    }
+
     /// When the route was received, for a BMP header written at `now`, or the
     /// Unix epoch (zero in that header) if it cannot be told.
     pub(crate) fn receive_time(&self, now: SystemTime) -> SystemTime {

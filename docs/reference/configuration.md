@@ -5055,6 +5055,99 @@ comparison design.
 
 ---
 
+## `[[networks]]`
+
+The prefixes this daemon announces itself, for a network that runs its own AS.
+Without this section it announces only what it learns and what a controller
+injects, and [injected routes](api.md#unicast-injection-contract) are gone
+after a restart.
+
+This is what `network` does in FRR, with two differences. FRR by default
+announces such a prefix only while its routing table has a matching route; this
+daemon always announces it. FRR also prefers its own route to every other; here
+a neighbor's route for the same prefix can win, as explained below.
+
+```toml
+[[networks]]
+prefixes = ["192.0.2.0/24", "2001:db8::/32"]
+communities = ["65000:100"]
+
+[[networks]]
+prefixes = ["198.51.100.0/24"]
+next_hop = "192.0.2.1"
+med = 10
+
+# An eBGP neighbor needs an export policy (see ebgp_requires_policy). This one
+# announces the own prefixes and nothing else. Add an import policy to accept
+# the neighbor's routes.
+[policy.definitions.own-only]
+default_action = "deny"
+
+[[policy.definitions.own-only.statements]]
+action = "permit"
+match_route_type = "local"
+
+[[neighbors]]
+address = "203.0.113.1"
+remote_asn = 65010
+families = ["ipv4_unicast", "ipv6_unicast"]
+local_ipv6_nexthop = "2001:db8::1"
+export_policy_chain = ["own-only"]
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `prefixes` | yes | IPv4 and IPv6 prefixes, without host bits. List each prefix once. All entries together can hold 4,096. |
+| `communities` | no | [Communities](#community-formats) to attach: standard, extended and large, in one list. |
+| `local_pref` | no | `LOCAL_PREF`, for iBGP neighbors and for best-path selection here. |
+| `med` | no | MED. Without it, none is sent. |
+| `next_hop` | no | Next hop to announce. Without it, each neighbor gets this daemon's own address on its session, [chosen per family](api.md#next-hop-self). An IPv6 prefix needs an IPv6 address. |
+
+- **No route check.** The kernel needs no route to the prefixes. Keep a
+  covering route, for example a discard route, so that traffic to an unused
+  part does not loop back to an upstream.
+- **Policy applies.** Export policy, RFC 8212 and well-known communities such
+  as `NO_EXPORT` treat them like every other local route
+  (`match_route_type = "local"`). ORIGIN is IGP and the AS path is empty until
+  an eBGP session adds this AS. At a route server, which adds none, clients
+  would get an empty AS path, and GoBGP drops such a route.
+- **IPv6 next hop.** An IPv6 prefix over an IPv4 session needs
+  `local_ipv6_nexthop` on the neighbor, or `next_hop` here.
+- **A neighbor's route can win.** Own prefixes take part in
+  [best-path selection](operations.md#explain-best-path-selection) like every
+  other route: LOCAL_PREF first, 100 if you set none, and MED before the
+  preference for local routes. If a neighbor announces the same prefix and its route wins, the
+  daemon announces that one instead. An export policy that permits only
+  `local` routes, as above, then withdraws the prefix. Set `local_pref` higher
+  than any import policy does. If two of your routers announce a prefix to each
+  other, give it the same `local_pref` and `med` on both, and set a MED that
+  differs per upstream in export policy (`set_med`).
+- **Hidden prefixes.** A reload or a transaction applies policy before this
+  list. If it removes a prefix together with the rule that denied it to a
+  neighbor, that neighbor sees the prefix for a moment. Remove the prefix
+  first, and the rule with a second reload. Undoing a transaction that added
+  both has the same effect, so add the rule first and the prefix with a second
+  change.
+- **Changes are live.** A reload and a
+  [config transaction](operations.md#the-transactional-quartet-check-compare-commit-confirmed-rollback)
+  send only what was added, changed or removed, without touching a session.
+  Undo puts the earlier list back. See the [reload matrix](reload-matrix.md#networks).
+- **Restart.** The prefixes are in the table before the first session, so each
+  neighbor gets them ahead of End-of-RIB and keeps them through a
+  [graceful restart](#graceful-restart-rfc-4724). While the daemon waits for
+  returning neighbors, they wait too, like every other route.
+  [A lab with FRR](../../tests/interop/scripts/lab-networks-frr.sh) checks
+  this, reload, undo and injected routes.
+- **Next to injected routes.** A controller can inject the same prefix. Both
+  routes exist and best-path selection picks one; the injected one wins a tie.
+  Each side removes only its own: withdrawing the injected route brings the
+  configured one back, and removing the prefix here leaves the injected one.
+- **Where to see them.** `rbgp rib` and `rbgp rib received 0.0.0.0` show
+  `config` as the path ID, and JSON has `"configured": true`. A
+  `[[fib_tables]]` table installs one only if it has a `next_hop`.
+
+---
+
 ## `[flowspec]`
 
 Receive-side FlowSpec feasibility validation is an explicit, startup-only opt-in:
@@ -7306,8 +7399,8 @@ L2VPN/EVPN. VPNv4/VPNv6, labeled unicast, FlowSpec, BGP-LS and RT-Constrain
 routes are not dumped.
 
 For each unicast prefix the dump uses an RFC 8050 Add-Path record if any
-path has a nonzero ID. In that record, a path with no ID is written with
-ID 0. Otherwise the record omits IDs, even for a peer that sent ID 0.
+path has a nonzero ID, as every [own prefix](#networks) has (4294967295).
+In that record, a path with no ID is written with ID 0. Otherwise the record omits IDs, even for a peer that sent ID 0.
 The dump alone cannot distinguish those two cases or tell you whether a
 particular peer negotiated Add-Path.
 

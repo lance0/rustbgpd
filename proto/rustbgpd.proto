@@ -4004,6 +4004,10 @@ message Route {
   // when tracking is disabled and on advertised rows and pre-policy views,
   // whose state is not locally ranked. Older daemons omit it.
   optional bool next_hop_unreachable = 27;
+  // True for a route that `[[networks]]` in the configuration originates
+  // (source peer 0.0.0.0, path_id 4294967295). ListAdvertisedRoutes never sets
+  // it, as its rows carry the outbound path ID. An older server leaves it false.
+  bool configured = 28;
 }
 
 enum RouteEventType {
@@ -4845,7 +4849,8 @@ message AddPathRequest {
   repeated uint64 extended_communities = 9;
   // Format: "global_admin:local_data1:local_data2" (e.g. "65001:100:200").
   repeated string large_communities = 10;
-  // Add-Path path identifier (RFC 7911). 0 = default path.
+  // Add-Path path identifier (RFC 7911). 0 = default path. 4294967295 is
+  // reserved for `[[networks]]` in the configuration: INVALID_ARGUMENT.
   uint32 path_id = 11;
 }
 
@@ -4874,6 +4879,8 @@ message DeletePathRequest {
   uint32 prefix_length = 2;
   reserved 3;
   // Add-Path path identifier (RFC 7911). 0 = delete the default path.
+  // 4294967295 is reserved for `[[networks]]` in the configuration:
+  // INVALID_ARGUMENT, also with override_owner.
   uint32 path_id = 4;
   // When true, a key with no local route returns OK with outcome NOT_PRESENT
   // instead of NOT_FOUND, so a controller's withdraw is idempotent across

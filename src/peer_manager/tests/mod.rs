@@ -457,6 +457,7 @@ fn make_dynamic_manager_config() -> Config {
         vrfs: Vec::new(),
         srv6: None,
         srv6_locators: Vec::new(),
+        networks: Vec::new(),
         bfd_profiles: Vec::new(),
         apply_bum_enforcement: false,
         inbound_admission: crate::config::InboundAdmissionConfig::default(),
@@ -2315,6 +2316,7 @@ mod local_address;
 mod local_asn;
 mod max_prefix;
 mod metrics;
+mod networks;
 mod operator_read_wait;
 mod outbound_limit_delete;
 mod outbound_waits;

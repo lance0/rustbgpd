@@ -471,6 +471,7 @@ pub(crate) struct SighupReloadTrace {
     pub(crate) srv6_effects_pending: Vec<SighupEffect>,
     pub(crate) explain_snapshot_pending: bool,
     pub(crate) reject_retention_snapshot_pending: bool,
+    pub(crate) networks_snapshot_pending: bool,
     /// Schema paths observed on this attempt, without values or row indices.
     pub(crate) pending_restart_required_fields: BTreeSet<String>,
     /// Held BFD profiles whose last configured user this reload detaches.
@@ -2421,6 +2422,9 @@ pub(crate) async fn finalize_sighup_authority(
         if trace.reject_retention_snapshot_pending {
             trace.applied("policy.explain.sync", "[policy.reject_retention]");
         }
+        if trace.networks_snapshot_pending {
+            trace.applied("networks.apply", "[[networks]]");
+        }
     }
     let (adopted, adopted_rx) = oneshot::channel();
     if bridge_replace_tx
@@ -3482,6 +3486,9 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             if reject_retention_changed {
                 trace.plan("policy.explain.sync", "[policy.reject_retention]");
             }
+            if current.networks != new_config.networks {
+                trace.plan("networks.apply", "[[networks]]");
+            }
         }
         match &route {
             config::SighupReloadRoute::Rejected { reasons } => {
@@ -4042,6 +4049,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             trace.dynamic_limit_snapshot_pending = dynamic_neighbor_limit_changed;
             trace.dialout_targets_pending = current.gnmi_dialout != new_config.gnmi_dialout;
             trace.bmp_pending = bmp_pending;
+            trace.networks_snapshot_pending = current.networks != new_config.networks;
         }
         if policy_snapshot_changed {
             if let Some(trace) = &progress.trace {
@@ -5234,6 +5242,19 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         }
     }
 
+    // Last, so that a reload that stops earlier keeps originating what it did,
+    // and new own prefixes meet the new export policy. The RIB gets them when
+    // the peer manager adopts this snapshot.
+    if current.networks != new_config.networks {
+        working_config.networks.clone_from(&new_config.networks);
+        if let Some(trace) = &progress.trace {
+            trace
+                .lock()
+                .expect("SIGHUP trace poisoned")
+                .networks_snapshot_pending = true;
+        }
+    }
+
     info!("config reload complete");
     acknowledged_reload(
         working_config,
@@ -5582,6 +5603,7 @@ async fn reload_generation_route(
                     != new_config.global.dynamic_neighbor_limit;
                 trace.dialout_targets_pending = current.gnmi_dialout != new_config.gnmi_dialout;
                 trace.bmp_pending = bmp_pending;
+                trace.networks_snapshot_pending = current.networks != new_config.networks;
                 trace.explain_snapshot_pending =
                     current.policy.explain != new_config.policy.explain;
                 trace.reject_retention_snapshot_pending =
@@ -17109,6 +17131,42 @@ remote_asn = 65002
             returned.desired.inbound_admission.rate_per_minute, 6,
             "desired TOML must carry the edited rate"
         );
+    }
+
+    /// Alone and next to a neighbor edit, which takes another reload route.
+    #[tokio::test]
+    async fn reload_applies_networks_without_sessions() {
+        let own = |neighbors: &str, entry: &str| {
+            format!("{}\n{neighbors}\n[[networks]]\n{entry}\n", baseline_toml())
+        };
+        let peer = "[[neighbors]]\naddress = \"10.0.0.77\"\nremote_asn = 65077\n";
+        let one = own("", "prefixes = [\"192.0.2.0/24\"]");
+        let changed = own(
+            "",
+            "prefixes = [\"192.0.2.0/24\", \"2001:db8::/32\"]\nmed = 5",
+        );
+        let with_peer = own(peer, "prefixes = [\"198.51.100.0/24\"]");
+        for (from, to, touches_peers) in [
+            (baseline_toml(), one.as_str(), false),
+            (&one, &changed, false),
+            (&changed, baseline_toml(), false),
+            (&one, &with_peer, true),
+        ] {
+            let trace: SighupReloadTraceHandle = Arc::default();
+            let (mut outcomes, tags) = drive_reloads_traced(from, to, 1, Some(trace.clone())).await;
+            let returned = outcomes.pop().unwrap().expect("reload applies");
+            assert_eq!(!tags.is_empty(), touches_peers, "{tags:?}");
+            assert_eq!(returned.networks, returned.desired.networks);
+            assert!(!config::diff_config(&returned, &returned.desired).has_any_changes());
+            let trace = trace.lock().unwrap();
+            assert!(trace.networks_snapshot_pending);
+            assert!(
+                (trace.planned.iter()).any(|effect| effect.bucket == "networks.apply"),
+                "{:?}",
+                trace.planned
+            );
+            assert!(trace.pending_restart_required_fields.is_empty());
+        }
     }
 
     #[tokio::test]
