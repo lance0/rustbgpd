@@ -75,6 +75,9 @@
     TCP port with each peer first. The old daemon can dial a peer that
     previously connected to you, reject paths with your AS or send a
     site's own AS back to it.
+    Stop controllers from sending these fields before downgrading.
+    Unlike the TOML reader, 0.90.4 `AddNeighbor` and `SetPeerGroup` can
+    return success and discard all eight fields, including `passive = true`.
   - Omit `[global.next_hop_tracking]` from the rollback file. Reload
     alone does not stop tracking. Remove `rank_by_validation` from `[rpki]`
     (even `false`). Replace cache host names with `IPv4:port` or `[IPv6]:port`.
@@ -96,6 +99,11 @@
     vrf` and [verify SID and import
     removal](../docs/how-to/srv6-vpn-edge.md#check-readiness-and-recovery)
     before stopping. The old daemon cannot clean up.
+  - Check that peers no longer hold stale routes through forwarding paths
+    you removed. If you cannot check, wait out their GR and LLGR retention
+    before reconnecting. Keep `gr-loss-*.toml` in the state directory.
+    0.90.4 ignores these records and can signal preserved forwarding, even
+    for both VPN families after you removed the last VRF.
   - Run 0.90.4 `rustbgpd --check --strict` on the rollback file before
     stopping. Repeat to exit 0: each unknown field can stop it. Install only
     after stopping. Check [transaction
@@ -597,7 +605,9 @@
 - For [reflection](../docs/how-to/ribdiff.md#compare-vpn-and-evpn-reflection),
   parse `rbgp diff snapshot from-bgp` as `rbgp-ribsnap/3` (`capture` and hex
   `nlri` instead of `prefix`). Use `rbgp diff snapshots --family` with
-  `vpnv4`, `vpnv6` or `evpn`, not `diff advertised`.
+  `vpnv4`, `vpnv6` or `evpn`, not `diff advertised`. Keep the newer CLI
+  to compare these files after rollback. The 0.90.4 CLI rejects `capture`
+  and exits 2.
 - On snapshot exit 2 check for incomplete BMP captures or peers without
   unicast. Give `rbgp diff snapshot from-mrt` unicast-only `TABLE_DUMP_V2`.
   Unsupported RIB subtypes and unknown or empty AS segments reject the dump
