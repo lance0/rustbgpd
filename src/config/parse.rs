@@ -706,14 +706,14 @@ fn parse_modifications(
 }
 
 /// Classified community values parsed from config strings.
-struct CommunityValues {
-    standard: Vec<u32>,
-    extended: Vec<ExtendedCommunity>,
-    large: Vec<LargeCommunity>,
+pub(super) struct CommunityValues {
+    pub(super) standard: Vec<u32>,
+    pub(super) extended: Vec<ExtendedCommunity>,
+    pub(super) large: Vec<LargeCommunity>,
 }
 
 /// Parse community strings and classify into standard, extended, and large buckets.
-fn parse_community_values(strings: &[String]) -> Result<CommunityValues, ConfigError> {
+pub(super) fn parse_community_values(strings: &[String]) -> Result<CommunityValues, ConfigError> {
     let mut standard = Vec::new();
     let mut extended = Vec::new();
     let mut large = Vec::new();

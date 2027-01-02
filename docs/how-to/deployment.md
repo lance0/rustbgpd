@@ -2056,7 +2056,8 @@ A clean stop sends a Cease and, with Graceful Restart, writes
 keeps that file. A new pod starts with an empty `emptyDir`, so it does not
 announce a restart; use a persistent volume to keep the file across pods.
 Routes injected through the API are kept in memory only. After every restart,
-the controller must inject them again.
+the controller must inject them again. List prefixes that must always be
+announced in [`[[networks]]`](../reference/configuration.md#networks).
 
 Neighbors are configured with an address, and a new pod gets a new one. Give the
 daemon a fixed address, for example with `hostNetwork` on a pinned node. A

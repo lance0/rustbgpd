@@ -15579,7 +15579,11 @@ fn interface_only_sections_join_the_snapshot_staging_families() {
             ApplyFamily::DynamicNeighbors,
         ),
     ] {
-        let sections = [others, vec![section(TRANSACTION_BMP_SECTION)]].concat();
+        let sections = [
+            others,
+            vec![section(crate::config::TRANSACTION_BMP_SECTION)],
+        ]
+        .concat();
         assert_eq!(apply_family(&sections), Some(family), "{sections:?}");
     }
     assert_eq!(

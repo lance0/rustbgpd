@@ -1078,8 +1078,23 @@ fn parse_large_community(s: &str) -> Result<LargeCommunity, String> {
     Ok(LargeCommunity::new(global_admin, local_data1, local_data2))
 }
 
+/// Refuse the path ID that marks the routes of the configuration: only the
+/// configuration adds, changes or removes those.
+fn reject_configured_path_id(path_id: u32) -> Result<(), Status> {
+    if path_id == rustbgpd_rib::route::CONFIGURED_PATH_ID {
+        return Err(Status::invalid_argument(format!(
+            "path_id {path_id} is reserved for [[networks]] in the configuration"
+        )));
+    }
+    Ok(())
+}
+
 /// Build the local route an `AddPath` request describes.
-pub(crate) fn build_injected_route(req: proto::AddPathRequest) -> Result<Route, Status> {
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` naming the field that is not valid.
+pub fn build_injected_route(req: proto::AddPathRequest) -> Result<Route, Status> {
     let (prefix, next_hop_ip) =
         parse_prefix_and_nexthop(&req.prefix, req.prefix_length, &req.next_hop)?;
 
@@ -1294,6 +1309,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         }
         let req = request.get_ref();
         set_path_target(&request, &req.prefix, req.prefix_length, req.path_id);
+        reject_configured_path_id(req.path_id)?;
         let route = build_injected_route(request.into_inner())?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -1329,6 +1345,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         }
         let req = request.get_ref();
         set_path_target(&request, &req.prefix, req.prefix_length, req.path_id);
+        reject_configured_path_id(req.path_id)?;
         parse_delete_owner(&req.owner)?;
         if !req.owner.is_empty() || req.override_owner {
             set_request_summary(
@@ -1475,6 +1492,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
             .into_inner()
             .path
             .ok_or_else(|| Status::invalid_argument("path is required"))?;
+        reject_configured_path_id(path.path_id)?;
         let route = build_injected_route(path)?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -5049,6 +5067,51 @@ mod tests {
             let expected_body = stored.is_ipv4().then_some(stored);
             assert_eq!(body, expected_body, "{prefix} via {next_hop}");
         }
+    }
+
+    /// The configuration owns this path ID: no call may add, replace or delete
+    /// a row under it, and none reaches the RIB.
+    #[tokio::test]
+    async fn configured_path_id_is_refused_before_the_rib() {
+        let (svc, mut rx) = make_service_with_rx();
+        let path_id = rustbgpd_rib::route::CONFIGURED_PATH_ID;
+        let path = proto::AddPathRequest {
+            prefix: "192.0.2.0".into(),
+            prefix_length: 24,
+            next_hop: "0.0.0.0".into(),
+            path_id,
+            ..Default::default()
+        };
+        let mut errors = vec![svc.add_path(Request::new(path.clone())).await.unwrap_err()];
+        errors.push(
+            svc.add_leased_path(Request::new(proto::AddLeasedPathRequest {
+                path: Some(path),
+                lease: Some(proto::InjectionLease {
+                    owner: "ctl".into(),
+                    lease_seconds: 30,
+                }),
+            }))
+            .await
+            .unwrap_err(),
+        );
+        for override_owner in [false, true] {
+            errors.push(
+                svc.delete_path(Request::new(proto::DeletePathRequest {
+                    prefix: "192.0.2.0".into(),
+                    prefix_length: 24,
+                    path_id,
+                    override_owner,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err(),
+            );
+        }
+        for error in errors {
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(error.message().contains("networks"), "{error}");
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

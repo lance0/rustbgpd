@@ -1120,7 +1120,7 @@ or abort response. These receive limits do not raise the request limits.
 | `ConfirmConfigTransaction` | Confirm a pending confirmed transaction before its timer expires |
 | `AbortConfigTransaction` | Abort a pending confirmed transaction and roll back immediately |
 | `GetConfigTransactionStatus` | Return redacted confirmed-transaction lifecycle state |
-| `GetLastSighupReload` | Outside-v1, read-only latest process-local SIGHUP outcome, bounded typed effect receipt and names of fields observed to require a restart (`record.pending_restart_required_fields`); changed `[policy.explain]` and `[policy.reject_retention]` values need no restart and appear as applied `policy.explain.sync` operations (`rbgp config last-reload`); empty before the first settled reload; `failure_detail` is the load error when the config file itself did not load, as `path:line:column: message` that never quotes the file, with a quoted value shown as `"..."`; `started_monotonic_micros` stamps the reload's start on the daemon host's `CLOCK_MONOTONIC`, which `rbgp reload` uses to recognize the reload that followed its signal. A `complete` outcome also carries live RIB-side outbound `convergence` (`applied`, `converging` with pending peers and oldest age, or `converged` when no RIB outbound resync is pending; not confirmation that peers received the view) |
+| `GetLastSighupReload` | Outside-v1, read-only latest process-local SIGHUP outcome, bounded typed effect receipt and names of fields observed to require a restart (`record.pending_restart_required_fields`); changed `[policy.explain]` and `[policy.reject_retention]` values need no restart and appear as applied `policy.explain.sync` operations, a changed `[[networks]]` as `networks.apply` (`rbgp config last-reload`); empty before the first settled reload; `failure_detail` is the load error when the config file itself did not load, as `path:line:column: message` that never quotes the file, with a quoted value shown as `"..."`; `started_monotonic_micros` stamps the reload's start on the daemon host's `CLOCK_MONOTONIC`, which `rbgp reload` uses to recognize the reload that followed its signal. A `complete` outcome also carries live RIB-side outbound `convergence` (`applied`, `converging` with pending peers and oldest age, or `converged` when no RIB outbound resync is pending; not confirmation that peers received the view) |
 | `GetEffectiveConfig` | Return the effective running config as normalized TOML — defaults resolved, selected default-empty policy lists omitted, secrets redacted (`rbgp config effective`) |
 | `ListConfigHistory` | `sensitive_read`. List up to twenty config history rows, newest at index 0, with the timestamp, principal when recorded, normalized-TOML SHA-256, config-source SHA-256 over that digest and the accepted rpol/dataset roster, provenance status and one-line summary. Never returns config documents (`rbgp config history`). Payloads are `RECORDED`; snapshots above 10 MiB are `METADATA_ONLY` with `normalized_toml_bytes` and `metadata_only_reason`. Corrupt or duplicate-sequence rows are `UNREADABLE` with neither digests nor principal. Retired TOML files are ignored and retained. |
 | `PreviewConfigRollback` | Outside-v1 read-only rollback plan for a retained payload (`rbgp config diff --history N`). Requires index 1 or higher and the same source-provenance checks as rollback. Returns the unchanged redacted `ConfigTransactionPlanResponse`; missing, metadata-only, unreadable, and source-mismatched rows fail without mutation. Available at `sensitive_read` tier. |
@@ -5087,7 +5087,12 @@ Multicast and broadcast next hops are rejected.
 A next hop that is the address of an iBGP peer or route-server client is
 accepted, and that client gets the route too; see
 [known issues](known-issues.md#open-issues) for how to withhold it.
-`path_id` defaults to `0` (default path) when omitted.
+`path_id` defaults to `0` (default path) when omitted. `4294967295` is
+reserved for [`[[networks]]`](configuration.md#networks): an add or a
+delete with it is `INVALID_ARGUMENT`. An own prefix and an injected route for
+the same prefix are two routes, so neither call changes the configured one.
+Listings mark it with `configured: true`, except `ListAdvertisedRoutes`, whose
+rows carry the outbound path ID.
 
 **Repeating a call:** `AddPath`, `AddFlowSpec` and their leased forms report
 `CREATED`, `REPLACED` or `UNCHANGED`. `AddEvpnRoute` also replaces the route

@@ -2812,6 +2812,7 @@ impl Config {
         validate_next_hop_tracking(self)?;
         let resolved_srv6 = self.resolve_srv6()?;
         self.validate_srv6_supported(&resolved_srv6)?;
+        let _ = self.resolve_networks()?;
         validate_bfd(self)?;
         // Every named chain (global, group, neighbor) already went through
         // `resolve_chain_with_store` above, which charges the same node budget, so only
@@ -5912,7 +5913,8 @@ impl Config {
 pub(super) fn parse_condition_prefix(
     entry: &super::schema::ConditionPrefixConfig,
 ) -> Result<rustbgpd_policy::sets::PrefixSetEntry, String> {
-    let (addr, len) = parse_exact_unicast_prefix(&entry.prefix)?;
+    let (addr, len) = parse_exact_unicast_prefix(&entry.prefix)
+        .map_err(|reason| format!("condition {reason}"))?;
     let (prefix, max) = match addr {
         IpAddr::V4(addr) => (
             rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(addr, len)),
@@ -5937,21 +5939,21 @@ pub(super) fn parse_condition_prefix(
 pub(super) fn parse_exact_unicast_prefix(prefix: &str) -> Result<(IpAddr, u8), String> {
     let (addr, len) = prefix
         .split_once('/')
-        .ok_or_else(|| format!("condition prefix {prefix:?} is not in CIDR notation"))?;
+        .ok_or_else(|| format!("prefix {prefix:?} is not in CIDR notation"))?;
     let addr: IpAddr = addr
         .parse()
-        .map_err(|_| format!("condition prefix {prefix:?} has an invalid address"))?;
+        .map_err(|_| format!("prefix {prefix:?} has an invalid address"))?;
     let len: u8 = len
         .parse()
-        .map_err(|_| format!("condition prefix {prefix:?} has an invalid length"))?;
+        .map_err(|_| format!("prefix {prefix:?} has an invalid length"))?;
     let max = if addr.is_ipv4() { 32 } else { 128 };
     if len > max {
-        return Err(format!("condition prefix {prefix:?} length exceeds {max}"));
+        return Err(format!("prefix {prefix:?} length exceeds {max}"));
     }
     let key = effective_prefix(addr, len);
     if key.0 != addr {
         return Err(format!(
-            "condition prefix {prefix:?} has host bits set; use {}/{len}",
+            "prefix {prefix:?} has host bits set; use {}/{len}",
             key.0
         ));
     }

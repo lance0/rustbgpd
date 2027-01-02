@@ -10,6 +10,8 @@
 use std::collections::{HashMap, HashSet, hash_map};
 use std::net::IpAddr;
 
+use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix};
+
 use super::{
     FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model,
     Neighbor, RPOL_GUIDANCE, RemoteAsn, Skip,
@@ -148,6 +150,8 @@ struct ParseState {
     out_route_maps: Vec<(usize, String)>,
     /// `bgp route-reflector allow-outbound-policy`.
     allow_outbound_policy: bool,
+    /// Cleared by `no bgp network import-check`.
+    network_import_check: bool,
 }
 
 impl ParseState {
@@ -189,6 +193,7 @@ pub fn parse(input: &str) -> Model {
         touched: HashSet::new(),
         out_route_maps: Vec::new(),
         allow_outbound_policy: false,
+        network_import_check: true,
     };
 
     for (idx, raw) in input.lines().enumerate() {
@@ -382,8 +387,26 @@ pub fn parse(input: &str) -> Model {
 
     finalize_families(&mut model, &state);
     note_reflected_route_maps(&mut model, &state);
+    if state.network_import_check && !model.networks.is_empty() {
+        model.warnings.push(
+            "networks: FRR announces a `network` prefix only while its routing table has the \
+             same prefix; rustbgpd always announces it. Remove a prefix that must follow a route"
+                .to_owned(),
+        );
+    }
+    if model.networks.len() > MAX_NETWORK_PREFIXES {
+        model.warnings.push(format!(
+            "networks: the source lists {} `network` prefixes and rustbgpd accepts at most \
+             {MAX_NETWORK_PREFIXES}, so it refuses this config. All are kept in the output: \
+             remove or aggregate prefixes",
+            model.networks.len()
+        ));
+    }
     model
 }
+
+/// What the daemon accepts in all `[[networks]]` entries together.
+const MAX_NETWORK_PREFIXES: usize = 4096;
 
 /// By default FRR applies only the filtering of an outbound route-map to
 /// reflected routes, not its attribute changes.
@@ -799,13 +822,16 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
             return;
         }
         ["no", "bgp", "network", "import-check"] => {
-            skip(
-                model,
-                line,
-                text.to_owned(),
-                "injected routes do not require a matching kernel route; review origination separately",
-            );
+            state.network_import_check = false;
             return;
+        }
+        ["network", prefix] => {
+            if let Some(prefix) = network_prefix(af.copied().unwrap_or(Af::V4), prefix) {
+                if !model.networks.contains(&prefix) {
+                    model.networks.push(prefix);
+                }
+                return;
+            }
         }
         ["timers", "bgp", keepalive, hold] => {
             if let Ok(hold) = hold.parse::<u16>() {
@@ -821,12 +847,28 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
             model,
             line,
             text.to_owned(),
-            "originate routes with `rbgp rib add` or InjectionService; arrange withdrawals \
-             separately. Export policy does not originate routes",
+            "announce fixed prefixes with [[networks]], which can set communities, \
+             LOCAL_PREF, MED and next hop; for routes that come and go, use `rbgp rib add` and \
+             `rbgp rib delete`. Export policy does not originate routes",
         );
         return;
     }
     skip(model, line, text.to_owned(), bgp_guidance(&words));
+}
+
+/// A unicast `network` prefix. FRR clears the host bits.
+fn network_prefix(af: Af, prefix: &str) -> Option<String> {
+    let (address, len) = prefix.split_once('/')?;
+    let len: u8 = len.parse().ok()?;
+    match (af, address.parse().ok()?) {
+        (Af::V4, IpAddr::V4(address)) if len <= 32 => {
+            Some(format!("{}/{len}", Ipv4Prefix::new(address, len).addr))
+        }
+        (Af::V6, IpAddr::V6(address)) if len <= 128 => {
+            Some(format!("{}/{len}", Ipv6Prefix::new(address, len).addr))
+        }
+        _ => None,
+    }
 }
 
 /// Settings that ask for what rustbgpd always does. No report entry.

@@ -1414,6 +1414,28 @@ after the daemon pins the running values.
 See [Change a running VRF](../how-to/srv6-vpn-edge.md#change-a-running-vrf)
 for withdrawal order and how to check convergence.
 
+## `[[networks]]`
+
+| Section | Class | Notes |
+|---|---|---|
+| `[[networks]]` | live | The daemon announces added prefixes, sends changed attributes and withdraws removed prefixes, once the rest of the reload is in place. Sessions and [injected routes](api.md#unicast-injection-contract) stay as they are. Entry order and how prefixes are grouped make no difference. A reload that is rejected, or stops part way, keeps the running list; the next one retries. |
+
+A transaction can change the section alone or with any supported section
+except `[[fib_tables]]` and `[[bfd_profiles]]`. Abort, expiry and `rbgp config rollback`
+announce the earlier list again. Routes already sent cannot be recalled from
+other networks.
+
+`rbgp config diff` and `rbgp config plan` name each prefix:
+
+```text
+  + [[networks]] 2001:db8:1::/48
+  ~ [[networks]] 192.0.2.0/24
+  - [[networks]] 198.51.100.0/24
+```
+
+With `--json`, the same lists are in `reload_applied.networks`
+(`added`, `changed` and `removed`).
+
 ## `[[fib_tables]]` and FIB runtime
 
 | Section | Class | Notes |

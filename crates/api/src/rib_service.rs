@@ -3471,6 +3471,7 @@ pub(crate) fn route_to_proto(route: &Route, best: bool) -> proto::Route {
         lease_remaining_ms: None,
         // Known next-hop reachability, only on locally ranked rows.
         next_hop_unreachable: None,
+        configured: route.is_configured(),
     }
 }
 
@@ -12568,6 +12569,21 @@ mod tests {
         );
         assert_eq!(explicit.local_pref, 200);
         assert_eq!(explicit.local_pref_attr, Some(200));
+    }
+
+    /// Only a local row under the reserved path ID comes from the configuration;
+    /// a neighbor may use the same path ID.
+    #[test]
+    fn route_to_proto_marks_configured_routes() {
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
+        let mut route = test_route(prefix, vec![]);
+        route.path_id = rustbgpd_rib::route::CONFIGURED_PATH_ID;
+        assert!(!route_to_proto(&route, false).configured);
+        route.peer = PeerId::LOCAL;
+        route.origin_type = rustbgpd_rib::RouteOrigin::Local;
+        assert!(route_to_proto(&route, false).configured);
+        route.path_id = 0;
+        assert!(!route_to_proto(&route, false).configured);
     }
 
     #[test]

@@ -92,6 +92,8 @@ pub struct Skip {
 pub struct Model {
     pub local_asn: Option<u32>,
     pub multipath_relax: bool,
+    /// Canonical `address/length`, without duplicates.
+    pub networks: Vec<String>,
     pub router_id: Option<String>,
     pub cluster_id: Option<String>,
     /// FRR's instance-wide graceful restart mode and timers. The timers have no
@@ -1275,6 +1277,12 @@ fn default_notes(
         "Unlike the source default, rustbgpd compares MED across neighboring ASes. \
          Check best paths and import policy."
     }];
+    if !model.networks.is_empty() {
+        notes.push(
+            "The source always prefers its own `network` route; rustbgpd can prefer a neighbor's \
+             route for the same prefix. Set local_pref in [[networks]] above every import policy.",
+        );
+    }
     if model
         .groups
         .iter()
@@ -2078,6 +2086,14 @@ fn emit_toml(
          [security.grpc]\nenforcement = \"tier\"\n\n\
          [security.grpc.roles]\noperator = \"operator\"\n",
     );
+
+    if !model.networks.is_empty() {
+        out.push_str("\n[[networks]]\nprefixes = [\n");
+        for prefix in &model.networks {
+            let _ = writeln!(out, "    \"{prefix}\",");
+        }
+        out.push_str("]\n");
+    }
 
     for group in &model.groups {
         let _ = write!(out, "\n[peer_groups.\"{}\"]\n", toml_escape(&group.name));

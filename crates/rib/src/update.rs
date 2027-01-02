@@ -4135,6 +4135,13 @@ pub enum RibUpdate {
         /// Expired generations with their deadlines.
         leases: Vec<crate::injection_lease::ExpiredLease>,
     },
+    /// Make the own prefixes of the configuration exactly this list. Each
+    /// route is local and has [`crate::route::CONFIGURED_PATH_ID`]. Sent
+    /// before the first session and whenever a configuration takes effect.
+    ReplaceConfiguredRoutes {
+        /// The whole desired list; the configuration bounds its length.
+        routes: Vec<Route>,
+    },
     /// Query: one bounded page of a resumable route listing. Filtering
     /// and pagination run inside the RIB task with per-page bounded
     /// allocation. Continuations are mutation-fenced unless `live` is set:
@@ -5851,6 +5858,7 @@ impl RibUpdate {
             | Self::WithdrawInjected { .. }
             | Self::InjectLeasedRoute { .. }
             | Self::ExpireInjectionLeases { .. }
+            | Self::ReplaceConfiguredRoutes { .. }
             | Self::MarkReplayComplete { .. }
             | Self::InjectFlowSpec { .. }
             | Self::WithdrawFlowSpec { .. }

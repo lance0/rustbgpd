@@ -1038,7 +1038,8 @@ async fn persist_forwarding_loss(
 }
 
 /// Discovery can register a peer before the configured roster starts.
-/// Install outbound limits before handing the RIB to either producer.
+/// Install outbound limits and originate the own prefixes before handing the
+/// RIB to either producer, so every session finds them in its first table.
 async fn start_rib(
     rib: RibManager,
     tx: &mpsc::Sender<RibUpdate>,
@@ -1048,6 +1049,13 @@ async fn start_rib(
     if let Err(error) = reload::apply_outbound_prefix_limits(tx, config).await {
         task.abort();
         return Err(error);
+    }
+    if !config.networks.is_empty() {
+        let routes = (config.resolve_networks()).map_err(|error| error.to_string())?;
+        let update = RibUpdate::ReplaceConfiguredRoutes { routes };
+        if tx.send(update).await.is_err() {
+            return Err("RIB manager exited before the own prefixes were stored".to_string());
+        }
     }
     Ok(task)
 }
@@ -5139,6 +5147,7 @@ fn safe_sighup_target(bucket: &str, raw: &str, trace: &SighupReloadTrace) -> Str
             | "[[dynamic_neighbors]]"
             | "[[evpn_instances]]"
             | "[[fib_tables]]"
+            | "[[networks]]"
             | "[policy]"
             | "[policy] rpol_files"
             | "[policy.datasets]"
@@ -6009,7 +6018,7 @@ async fn run<T>(
     let mut rib_handle = match start_rib(rib_manager, &rib_tx, &config).await {
         Ok(task) => task,
         Err(error) => {
-            error!(%error, "failed to install configured outbound prefix maxima — exiting");
+            error!(%error, "failed to install configured outbound prefix maxima or own prefixes — exiting");
             exit_after_logs(1);
         }
     };
@@ -16827,6 +16836,7 @@ peer_group = "plain"
             vrfs: Vec::new(),
             srv6: None,
             srv6_locators: Vec::new(),
+            networks: Vec::new(),
             bfd_profiles: Vec::new(),
             apply_bum_enforcement: false,
             inbound_admission: crate::config::InboundAdmissionConfig::default(),

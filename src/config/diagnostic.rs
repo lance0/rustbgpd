@@ -321,6 +321,7 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
         | ConfigError::InvalidFibTable { .. }
         | ConfigError::InvalidVrf { .. }
         | ConfigError::InvalidSrv6 { .. }
+        | ConfigError::InvalidNetworks { .. }
         | ConfigError::InvalidBfd { .. }
         | ConfigError::InvalidRpolFile { .. } => None,
     }
@@ -1701,6 +1702,20 @@ route_server = true
             "got: {rendered}"
         );
         assert!(!rendered.contains("expected one of"), "got: {rendered}");
+    }
+
+    /// Other daemons call it `network`.
+    #[test]
+    fn singular_network_section_suggests_networks() {
+        let source = "[[network]]\nprefixes = [\"192.0.2.0/24\"]\n";
+        let err: ConfigError = toml::from_str::<super::super::Config>(source)
+            .unwrap_err()
+            .into();
+        let rendered = render_diagnostic(source, "config.toml", &err).unwrap();
+        assert!(
+            rendered.contains("unknown field `network`; did you mean `networks`?"),
+            "got: {rendered}"
+        );
     }
 
     #[test]

@@ -1799,6 +1799,9 @@ pub struct RibManager {
     injected_owners:
         HashMap<crate::injection_lease::InjectedKey, crate::injection_lease::InjectionTag>,
     owner_keys: HashMap<Arc<str>, HashSet<crate::injection_lease::InjectedKey>>,
+    /// Prefixes the configuration originates, each stored in the local
+    /// Adj-RIB-In under [`crate::route::CONFIGURED_PATH_ID`].
+    configured_prefixes: HashSet<Prefix>,
     /// Owner label values already used on the lease-expiry counter; at most
     /// [`crate::injection_lease::MAX_LIVE_OWNERS`], then `_other`.
     lease_metric_owners: HashSet<Arc<str>>,
@@ -4326,6 +4329,7 @@ impl RibManager {
             lease_metric_owners: HashSet::new(),
             injected_owners: HashMap::new(),
             owner_keys: HashMap::new(),
+            configured_prefixes: HashSet::new(),
             local_evpn_owners: HashMap::new(),
             test_panic_on_peer_up: test_panic_on_peer_up.then_some(()),
         }
@@ -7826,6 +7830,11 @@ impl RibManager {
             }
             RibUpdate::ExpireInjectionLeases { leases } => {
                 self.handle_expire_injection_leases(&leases);
+            }
+            RibUpdate::ReplaceConfiguredRoutes { routes } => {
+                self.with_peer_teardown_readiness(|manager| {
+                    manager.replace_configured_routes(routes);
+                });
             }
             RibUpdate::QueryRoutesPage {
                 accept_releasing: _,

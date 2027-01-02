@@ -57,15 +57,14 @@ use tracing::{error, info, warn};
 
 use crate::config::{
     AcceptedConfigSnapshot, Config, EffectiveNeighborImpactKind, EvpnActors, Neighbor,
-    TRANSACTION_BMP_SECTION, TRANSACTION_CONFIG_FILE_SECTION, TRANSACTION_DYNAMIC_SECTION,
-    TRANSACTION_FIB_SECTION, TRANSACTION_INTERFACE_ONLY_SECTION, TRANSACTION_NEIGHBOR_ADD_SECTION,
+    TRANSACTION_CONFIG_FILE_SECTION, TRANSACTION_DYNAMIC_SECTION, TRANSACTION_FIB_SECTION,
+    TRANSACTION_INTERFACE_ONLY_SECTION, TRANSACTION_NEIGHBOR_ADD_SECTION,
     TRANSACTION_NEIGHBOR_DELETE_SECTION, TRANSACTION_NEIGHBOR_MODIFY_SECTION,
-    TRANSACTION_NEXT_SESSION_SECTIONS, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
-    TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
-    TRANSACTION_POLICY_LIVE_IMPACT_SECTION, TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
-    TRANSACTION_SESSION_RESHAPE_SECTION, TRANSACTION_SRV6_SECTIONS, describe_neighbor_changes,
-    diff_config_running, diff_config_with, diff_neighbors, normalized_discard_path_attributes,
-    transaction_keeps_session,
+    TRANSACTION_PEER_GROUP_CATALOG_SECTION, TRANSACTION_POLICY_DEFINITIONS_SECTION,
+    TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION, TRANSACTION_POLICY_LIVE_IMPACT_SECTION,
+    TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION, TRANSACTION_SESSION_RESHAPE_SECTION,
+    TRANSACTION_SRV6_SECTIONS, describe_neighbor_changes, diff_config_running, diff_config_with,
+    diff_neighbors, normalized_discard_path_attributes, transaction_keeps_session,
 };
 use crate::fib_table_control::{
     FibTableControlDeps, FibTransactionReplaceOutcome, read_current_tables,
@@ -3679,7 +3678,16 @@ async fn commit_apply_family_inner(
                 progress,
             )
             .await?;
+            let networks = [crate::config::TRANSACTION_NETWORKS_SECTION.to_string()];
             let summary = crate::config::config_file_note(&supported_sections).or_else(|| {
+                if supported_sections == networks {
+                    let count: usize = (candidate.networks.iter())
+                        .map(|entry| entry.prefixes.len())
+                        .sum();
+                    return Some(format!(
+                        "Committed [[networks]] transaction. {count} prefix(es) configured.\n"
+                    ));
+                }
                 supported_sections
                     .iter()
                     .any(|s| s == crate::config::TRANSACTION_BFD_PROFILES_SECTION)
@@ -4032,11 +4040,10 @@ enum ApplyFamily {
 }
 
 fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
-    // Every full-snapshot executor also adopts the next-session settings, and
+    // Every full-snapshot executor also applies the riding sections, and
     // writes the config file.
-    let (next_session, others): (Vec<_>, Vec<_>) = (sections.iter().cloned()).partition(|s| {
-        TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str())
-            || s == TRANSACTION_BMP_SECTION
+    let (riders, others): (Vec<_>, Vec<_>) = (sections.iter().cloned()).partition(|s| {
+        crate::config::rides_in_candidate_snapshot(s)
             || s.starts_with(TRANSACTION_CONFIG_FILE_SECTION)
     });
     if crate::config::neighbor_catalog_sections(sections, TRANSACTION_NEIGHBOR_ADD_SECTION)
@@ -4045,7 +4052,7 @@ fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
         return Some(ApplyFamily::StaticNeighbors);
     }
     match others.as_slice() {
-        [] if !next_session.is_empty() => Some(ApplyFamily::CatalogSnapshot),
+        [] if !riders.is_empty() => Some(ApplyFamily::CatalogSnapshot),
         [section] if section == crate::config::TRANSACTION_BFD_PROFILES_SECTION => {
             Some(ApplyFamily::CatalogSnapshot)
         }
@@ -4304,8 +4311,7 @@ async fn commit_static_neighbors_locked(
                 && s != TRANSACTION_NEIGHBOR_DELETE_SECTION
                 && s != TRANSACTION_NEIGHBOR_MODIFY_SECTION
                 && s != TRANSACTION_SESSION_RESHAPE_SECTION
-                && !TRANSACTION_NEXT_SESSION_SECTIONS.contains(&s.as_str())
-                && s != TRANSACTION_BMP_SECTION
+                && !crate::config::rides_in_candidate_snapshot(s)
         })
     {
         let error = ConfigTransactionApplyError::Internal(

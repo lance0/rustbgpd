@@ -2105,6 +2105,7 @@ mod bounded_selection;
 mod client_row_work;
 mod conditional_advertisement;
 mod conditional_advertisement_export;
+mod configured_routes;
 mod cursor_presize;
 mod dataplane_paging;
 mod dataset_lookup;

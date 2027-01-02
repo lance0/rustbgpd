@@ -1577,7 +1577,9 @@ fn render_route_table_at(
     let rows: Vec<Row<'_>> = routes
         .iter()
         .map(|r| {
-            let path_id = if r.path_id > 0 {
+            let path_id = if r.configured {
+                "config".to_string()
+            } else if r.path_id > 0 {
                 r.path_id.to_string()
             } else {
                 String::new()
@@ -3204,6 +3206,17 @@ Neighbor    AS    State       Uptime   Rx Pfx Tx Pfx Description    Source      
                 "*> 10.0.1.0/24 192.0.2.1 65001   100   -  igp           -   rtbh-pop1 00:00:13\n",
             )
         );
+    }
+
+    #[test]
+    fn route_table_names_the_configuration_as_path_id() {
+        owo_colors::set_override(false);
+        let mut own = route_fixture(false, false);
+        own.path_id = u32::MAX;
+        own.configured = true;
+        assert!(render_route_table(&[own.clone()]).ends_with("igp    config\n"));
+        own.configured = false;
+        assert!(render_route_table(&[own]).ends_with("igp    4294967295\n"));
     }
 
     /// Load-bearing age proof: treating epoch zero as a real timestamp,

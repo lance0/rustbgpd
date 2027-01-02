@@ -87,6 +87,9 @@
   - Omit `protocol` (even 186), `policy` and `resolve_via_table` from
     `[[fib_tables]]`. If the table is unsafe without its filter, omit the
     whole table. The old daemon doesn't install routes that need the lookup.
+  - Remove `[[networks]]`. 0.90.4 cannot announce prefixes from the config:
+    inject them with `rbgp rib add` after every start, or announce them from
+    another router before you stop.
   - Remove `[srv6]`, `[[srv6_locators]]` and `[[vrfs]]`. After moving
     traffic, remove these sections from the **running version's** config
     too. Reload and wait until `rbgp vrf` lists no VRFs. Verify that

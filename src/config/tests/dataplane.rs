@@ -2284,11 +2284,12 @@ fn fib_tables_policy_refused_mixed_reload_names_the_order() {
     }
     // Each step alone is accepted.
     for (old, new) in [
-        (load(OTHER, None), load(&both, None)),
-        (load(&both, None), load(&both, Some("select-edge"))),
-        (load(&both, Some("other")), load(&both, None)),
-        (load(&both, None), load(OTHER, None)),
+        ((OTHER, None), (&*both, None)),
+        ((&both, None), (&both, Some("select-edge"))),
+        ((&both, Some("other")), (&both, None)),
+        ((&both, None), (OTHER, None)),
     ] {
+        let (old, new) = (load(old.0, old.1), load(new.0, new.1));
         let route = diff_config(&old, &new).sighup_route;
         assert!(
             !matches!(route, SighupReloadRoute::Rejected { .. }),
