@@ -652,7 +652,7 @@ the optional `vrf` field beside it. Address strings never contain the VRF.
 - **Requests.** `GetNeighborState`, `EnableNeighbor`, `DisableNeighbor`,
   `SoftResetIn`, `RefreshOutbound`, `ResetNeighbor` and `SetGracefulShutdown`
   act on the neighbor of that VRF. The `ListRoutes` family,
-  `ExplainAdvertisedRoute`, `ExplainBestPath` and `LookupBestPath` read its
+  `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath` and `ListFibRoutes` read its
   route table. Without `vrf` they mean the global table, and a neighbor in a VRF
   is never selected instead. A VRF without a route table is `NOT_FOUND`.
 - **Responses.** `NeighborConfig`, `SessionEvent`, `NotificationEvent` and
@@ -660,8 +660,8 @@ the optional `vrf` field beside it. Address strings never contain the VRF.
   table.
 - **Not covered.** `AddNeighbor` refuses `vrf`, `DeleteNeighbor` and
   `ReplayOutbound` have no such field, and a neighbor comparison inside a VRF is
-  refused. Route events, policy counters and export dispositions leave these
-  neighbors out.
+  refused. Route events, per-term policy hit counters and export dispositions
+  leave these neighbors out.
 
 ---
 
@@ -4501,6 +4501,13 @@ planning query fails, this RPC preserves the last successful status snapshot;
 use `bgp_dataplane_reconcile_planning_failures_total` and the matching
 structured warning for the current failure.
 
+`ListFibRoutesRequest.vrf` selects a plain VRF's writer, as in
+`rbgp rib --vrf blue fib`. Omit it for global tables. Page tokens cannot
+cross scopes. A VRF without an active writer returns `FAILED_PRECONDITION`.
+Check that `ListFibRoutesResponse.vrf` matches the requested name before
+using the rows: older daemons ignore the selector and return global data.
+The CLI refuses such a response.
+
 `ListFibRoutesRequest` supports optional filters for `table_name`, `state`,
 `reason`, exact `prefix` + `prefix_length`, and `peer_address`; filters compose
 with AND semantics. The prefix filter is an exact route-key match, not
@@ -6619,10 +6626,17 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 Daemon lifecycle, health checks, and metrics.
 
+`HealthResponse.vrf_routes` (alpha) lists the plain VRFs by name with their
+own best-route counts. A missing `VrfRouteCount.total_routes` means the VRF
+did not answer successfully within the shared deadline. This does not change
+`healthy` or the global count. `rbgp health --json` reports `vrf_routes` as a
+map from name to count (`null` if unavailable). Older daemons and daemons
+without plain VRFs omit the breakdown.
+
 | RPC | Description |
 |-----|-------------|
 | `CheckLiveness` | Empty authenticated request; `read` tier. A response means only the gRPC handler answered, without actor readiness or topology. Its one field, `incarnation`, is drawn at random at daemon start (the lease `incarnation`) and changes on every start. Outside the narrow v1 contract; older servers return `UNIMPLEMENTED`, or an `incarnation` of zero. |
-| `GetHealth` | Returns health status, uptime, active peers and `total_routes` (best routes across all Loc-RIB families, not just unicast); core actor probes are bounded by the same 200 ms deadline as HTTP `/readyz` |
+| `GetHealth` | Returns health status, uptime, active peers and `total_routes` (best routes across all families of the global Loc-RIB); core actor probes are bounded by the same 200 ms deadline as HTTP `/readyz` |
 | `GetMetrics` | Returns Prometheus metrics as text. Returns `INTERNAL` if the render thread cannot start; retry once resources are available. Returns `DEADLINE_EXCEEDED` when waiting for the shared one-at-a-time render slot plus the render itself exceeds 5 s; the render itself is not canceled |
 | `Shutdown` | Requests ordinary shutdown, sending a Cease to every neighbor, including peers `PrepareRestart` would have spared. `OK` acknowledges the request, not Cease delivery or process exit. The daemon logs the optional `reason` as text. |
 | `PrepareRestart` | Prepares the running daemon for one planned restart, for 5 minutes: the next SIGTERM or SIGINT closes eligible static neighbors (configured address, plain Graceful Restart, no negotiated EVPN family, and the daemon does not forward for a negotiated family) without a NOTIFICATION, so they keep the routes. Dynamic and interface-only neighbors still get a Cease. Returns for each neighbor what the stop would do, how long at most the neighbor keeps the routes, whether it is dynamic (`is_dynamic`), and whether the daemon forwards for a family of its session (`kernel_routes`). Both fields are optional; absence means the daemon does not report it. A [prepared stop](configuration.md#prepared-restart) can keep unicast FIB routes, but `kernel_routes` does not promise forwarding continuity. `cancel = true` ends the preparation. `FAILED_PRECONDITION` while the last start is not finished, the restart marker cannot be written to the state directory within 5 seconds, or the daemon is shutting down; `ABORTED` when a later call replaced this one. Outside the narrow v1 contract; servers before v0.90.1 return `UNIMPLEMENTED`. Servers through v0.90.4 lack the disk check. See [Planned restart](operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors) |
@@ -7512,6 +7526,7 @@ authentication and tier errors apply; the call has no per-VRF error status.
 | `reason` | Human-readable reason when `ready` is false; empty when ready. |
 | `announced_routes` | VPN routes currently announced for this VRF. This counts local routes submitted to the RIB, including routes awaiting confirmation after a timeout; it does not measure peer receipt. |
 | `imported_routes` | Remote VPN routes selected for import into this VRF, one winner per VRF prefix. |
+| `fib_installed_routes` | Installed unicast rows in the plain VRF's `[[fib_tables]]` snapshot. Absent on older daemons, for SRv6 VRFs and without an active writer. |
 | `installed_routes` | Imported SRv6-encapsulated routes currently installed in the VRF's Linux table. Local, connected, static and announced routes are not included. |
 | `waiting_routes` | Selected imports waiting to be installed, for example because the remote SRv6 SID has no route in the main table, a local route takes precedence, or the VRF or underlay source is unavailable. |
 | `rejected_routes` | Route-target matched candidates rejected during import, for example missing or invalid SRv6 service data or an unsupported behavior. |

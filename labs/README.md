@@ -16,3 +16,4 @@ lab's fault and explain phases.
 | `just lab quickstart` | `quickstart` | Guided RFC 8212 exercise using the existing two-node Compose demo. | none | none indexed |
 | `just lab rr` | `route-reflector` | Diagnose an unintended duplicate prefix announcement to a route reflector. | [route-reflector](../docs/cookbook/route-reflector.md) | [`m14-rr-frr`](../tests/interop/scripts/test-m14-rr-frr.sh) |
 | `just lab sonic` | `sonic-sidecar` | Run rustbgpd beside FRR on a SONiC virtual switch and follow an RTBH route to APPL_DB. | [sonic-sidecar](../docs/cookbook/sonic-sidecar.md) | none indexed |
+| `just lab vrf-edge` | `vrf-edge` | Shut down one customer session and check that another VRF keeps the same prefix. | [vrf-edge](../docs/cookbook/vrf-edge.md) | none indexed |

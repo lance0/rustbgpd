@@ -3149,6 +3149,10 @@ session reset. It logs one WARN and counts the session in
 `bgp_export_family_suppressed_total`, and `rustbgpd --check` warns about the
 neighbor, unless it is a route-server client or its export policy denies
 everything.
+For link-local eBGP this warning applies when neither `local_ipv6_nexthop`
+nor `link_local_next_hop = true` is set. The latter only offers capability
+77. If the other end does not offer it, `rbgp neighbor` and `rbgp doctor`
+report the withheld export once the session is Established.
 
 iBGP and route-server-client sessions keep the family and send the stored next
 hop, so they need an IPv6 address of their own only for next-hop self: export
@@ -8486,6 +8490,20 @@ metric = 200
 families = ["ipv4_unicast", "ipv6_unicast"]
 ```
 
+For a link-local session without negotiated Link-Local Next Hop, name a
+local IPv6 address the peer can reach on the same link. The interface
+selects the link, not which global address to advertise. For example:
+
+```toml
+[[neighbors]]
+address = "fe80::2"
+interface = "p31"
+remote_asn = 65031
+vrf = "blue"
+families = ["ipv6_unicast"]
+local_ipv6_nexthop = "2001:db8:31::1"
+```
+
 Create the VRF device first. rustbgpd never creates or changes it. If the
 device is missing, or has another table, the VRF waits and the log says why;
 the daemon looks again until it fits.
@@ -8508,8 +8526,14 @@ installs none. Each route it installs names its outgoing interface, which must
 be a member of the VRF. The entry cannot have a `policy`, a `resolve_via_table`
 or `allow_default_route`: a default route from a neighbor is installed.
 [`preferred_sources`](#preferred-source-address) should be addresses in the VRF,
-on its device or on a member interface. `rbgp rib fib` shows the global tables
-only, so look for a missing address in the log.
+on its device or on a member interface.
+
+`rbgp rib fib` shows global tables. Use `rbgp rib --vrf blue fib`
+for the VRF's installation decisions and `rbgp vrf` for `fib-installed-routes`.
+The separate `installed-routes` count is for imported SRv6 routes. Compare
+with `ip route show table 1001` and `ip -6 route show table 1001`.
+`rbgp health` and `rbgp doctor` show best routes separately for the global
+table and each plain VRF. These counts do not confirm installation.
 
 Routes never move between VRFs, or between a VRF and the global table. Policies,
 peer groups and validation tables are shared. The routes of a VRF come from its
@@ -8534,8 +8558,9 @@ holds for a VRF that was removed and comes back differently, also under another
 name: the reload is refused. A reload or transaction is also refused if it adds a
 VRF whose device exists with another table. A removed VRF keeps some memory until
 the restart. A configuration transaction takes the VRF and its neighbors in two
-steps: add the VRF first, remove it last. An SRv6 VRF that loses its SRv6 settings
-stops at once, and the next reload can add it as a VRF with neighbors.
+steps: add the VRF and its FIB entry first, remove them last. An SRv6 VRF
+that loses its SRv6 settings stops at once, and the next reload can add it as
+a VRF with neighbors.
 
 **Limits.** A neighbor in a VRF has the `ipv4_unicast` and `ipv6_unicast`
 families only. The daemon refuses these settings for it, also from its peer
@@ -8544,8 +8569,10 @@ vantage, and an interface without an address. Dynamic neighbors are always in
 the global table. A VRF cannot have both neighbors and SRv6 settings. BMP, MRT
 dumps and gNMI leave these neighbors out, also for a BMP collector that you add
 with a reload. `AddNeighbor` cannot add one. The metrics of a VRF's route
-installation are not shown. Route events, policy counters and export
-dispositions cover only the global table. `install_blackhole_discard` installs
+installation are not shown. Route events, per-term counters in
+`rbgp policy stats` and export dispositions cover only the global table.
+The Prometheus counter `bgp_policy_routes_total` does include VRF neighbors,
+identified by the `peer` label above. `install_blackhole_discard` installs
 no discard route in a VRF.
 
 ## `[[evpn_instances]]`
