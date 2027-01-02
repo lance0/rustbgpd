@@ -674,9 +674,9 @@
 - Accept `rbgp-json/1.9` for `--json --json-version 1` and `rbgp-json/2.1` for
   `--json --json-version 2`. Parse `page_version.epoch` as a decimal string on
   paged VPN, labeled and RTC lists (`--limit N`) and `evpn best`.
-- With next-hop tracking, accept `rbgp-rib/1.3` on `rbgp rib --json-lines` if
-  the first route has `next_hop_unreachable`, `1.2` otherwise (including empty
-  streams).
+- Accept `rbgp-rib/1.3` on every `rbgp rib --json-lines` stream. Routes can
+  have `next_hop_unreachable` (with next-hop tracking) and `configured` (from
+  `[[networks]]`).
 - Allow a leading column in `rbgp rib vpn`, `rib labeled`, `rib rtc` and `rib
   bgpls` with stale routes (`S` GR, `L` LLGR, blank fresh). Prefer JSON
   `stale` and `llgr_stale` (absent means false).

@@ -7,8 +7,9 @@
   the ordinary winner stays. A kernel route change starts a check at once, and
   a second check about 200 ms later confirms a loss; recovery takes about five
   seconds, to damp flaps. Changes log addresses; all down triggers a warning. `rbgp rib
-  --prefix PREFIX --explain` shows `next_hop_unreachable`. JSON-lines streams
-  with this field use `rbgp-rib/1.3`, others `1.2`.
+  --prefix PREFIX --explain` shows `next_hop_unreachable`. `rbgp rib
+  --json-lines` has this field too, and its header now always reads
+  `rbgp-rib/1.3`.
   `bgp_next_hop_tracking_watched` and `bgp_next_hop_tracking_unreachable`
   count hops. A failed kernel read or stopped reader sets
   `bgp_next_hop_tracking_degraded` to 1. Without a complete read for 10
