@@ -5192,9 +5192,10 @@ struct LinuxUnicastFib {
     route_dump_capability: RouteDumpCapability,
     /// Held while this process may write to the main table.
     main_hold: Option<std::os::unix::net::UnixListener>,
-    /// Tables that have or had preferred sources while this process runs, as
-    /// of the last full read. In other tables the source is left alone.
-    sources: Vec<FibTableConfig>,
+    /// The preferred source of each table and family, as of the last full
+    /// read. `None`: the setting is gone, and its source is being taken out of
+    /// the routes. Where there is no entry, the source is left alone.
+    sources: BTreeMap<(FibTableKey, bool), Option<IpAddr>>,
 }
 
 /// Name of the abstract socket that stands for the main table. Linux keeps
@@ -5232,7 +5233,7 @@ impl LinuxUnicastFib {
             kernel_route_events,
             route_dump_capability,
             main_hold: None,
-            sources: Vec::new(),
+            sources: BTreeMap::new(),
         })
     }
 
@@ -5278,7 +5279,7 @@ impl LinuxUnicastFib {
             kernel_route_events: None,
             route_dump_capability,
             main_hold: None,
-            sources: Vec::new(),
+            sources: BTreeMap::new(),
         }
     }
 }
@@ -5342,24 +5343,33 @@ impl UnicastFib for LinuxUnicastFib {
             };
             if matches!(scope, DumpScope::Compare(..)) {
                 self.sources = (tables.iter())
-                    .filter(|table| {
-                        !table.preferred_sources.is_empty() || {
-                            let id = (table.table_id, table.metric);
-                            (self.sources.iter()).any(|old| (old.table_id, old.metric) == id)
-                        }
+                    .flat_map(|table| [(table, true), (table, false)])
+                    .filter_map(|(table, v4)| {
+                        let key = FibTableKey {
+                            table_id: table.table_id,
+                            metric: table.metric,
+                        };
+                        let source = table.preferred_source(v4);
+                        (source.is_some() || self.sources.contains_key(&(key, v4)))
+                            .then_some(((key, v4), source))
                     })
-                    .cloned()
                     .collect();
             }
-            let sources = &self.sources;
+            let sources = &mut self.sources;
             let read = async {
                 let mut result = dump_configured_routes(&handle, tables, capability, scope).await;
                 if let Ok(snapshot) = &mut result {
-                    snapshot.wrong_source.retain(|key| {
-                        (sources.iter()).any(|table| {
-                            (table.table_id, table.metric) == (key.table_id, key.metric)
-                        })
-                    });
+                    (snapshot.wrong_source).retain(|key| sources.contains_key(&key.table_family()));
+                    if let DumpScope::Compare(owned, _) = scope {
+                        // Done once no row of ours has the old source. Beside
+                        // an alias the read doesn't tell.
+                        let left: BTreeSet<_> = (snapshot.wrong_source.iter())
+                            .chain(snapshot.aliases.keys())
+                            .filter(|key| owned.routes.contains_key(key))
+                            .map(|key| key.table_family())
+                            .collect();
+                        sources.retain(|key, source| source.is_some() || left.contains(key));
+                    }
                 }
                 if matches!(&result, Err(error) if error.retires_socket()) {
                     self.requests = None;
@@ -5397,9 +5407,7 @@ impl UnicastFib for LinuxUnicastFib {
             }
             let (handle, _capability) = self.request_handle().map_err(FibApplyError::Other)?;
             let key = op_route(op).key;
-            let source = (self.sources.iter())
-                .find(|table| table.table_id == key.table_id && table.metric == key.metric)
-                .and_then(|table| table.preferred_source(matches!(key.prefix, Prefix::V4(_))));
+            let source = self.sources.get(&key.table_family()).copied().flatten();
             let outcome = request_route_op(&handle, op, source).await;
             if outcome.retires_socket() {
                 self.requests = None;
@@ -5550,33 +5558,57 @@ fn next_hop_unresolved_for_raw_errno(route: &FibRoute, raw_errno: i32) -> bool {
     }
 }
 
-/// Whether an interface of this host has the address. An IPv6 address that
-/// Linux still checks for duplicates does not count: a route can't use it yet.
+/// Whether Linux takes the address as the source of a route. An IPv6 address
+/// must be on an interface, and not still be checked for duplicates.
 #[cfg(target_os = "linux")]
 fn address_on_host(addr: IpAddr) -> bool {
     use socket2::{Domain, Socket, Type};
-    // This also works for an absent address if the sysctl ip_nonlocal_bind is
-    // set. Then Linux refuses the routes one by one.
-    if std::net::UdpSocket::bind((addr, 0)).is_ok() {
-        return true;
-    }
+    let addr = match addr {
+        IpAddr::V4(addr) => addr,
+        IpAddr::V6(addr) => {
+            return std::fs::read_to_string("/proc/self/net/if_inet6")
+                .is_ok_and(|rows| ipv6_address_ready(&rows, addr));
+        }
+    };
     // Linux binds to an address in a VRF only on its interface.
-    let local = std::net::SocketAddr::new(addr, 0);
+    let local = std::net::SocketAddr::from((addr, 0));
     let bind_on = |interface: &str| {
-        let socket = Socket::new(Domain::for_address(local), Type::DGRAM, None)?;
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
         socket.bind_device(Some(interface.as_bytes()))?;
         socket.bind(&local.into())
     };
-    nix::ifaddrs::getifaddrs().is_ok_and(|mut interfaces| {
+    let on_interface = nix::ifaddrs::getifaddrs().is_ok_and(|mut interfaces| {
         interfaces.any(|interface| {
-            let found = interface.address.and_then(|address| {
-                let v4 = address.as_sockaddr_in().map(|v4| IpAddr::V4(v4.ip()));
-                v4.or_else(|| address.as_sockaddr_in6().map(|v6| IpAddr::V6(v6.ip())))
-            });
+            let found = interface
+                .address
+                .and_then(|found| found.as_sockaddr_in().map(nix::sys::socket::SockaddrIn::ip));
             found == Some(addr) && bind_on(&interface.interface_name).is_ok()
         })
+    });
+    // An address of a local route is on no interface. With this sysctl Linux
+    // binds to any address, so that the bind says nothing.
+    on_interface
+        || std::fs::read_to_string("/proc/sys/net/ipv4/ip_nonlocal_bind")
+            .is_ok_and(|value| value.trim() == "0")
+            && std::net::UdpSocket::bind(local).is_ok()
+}
+
+/// Look up an address in `/proc/net/if_inet6`. Each row has the address, the
+/// interface, the prefix length, the scope, the flags and the name.
+#[cfg(target_os = "linux")]
+fn ipv6_address_ready(rows: &str, addr: std::net::Ipv6Addr) -> bool {
+    const OPTIMISTIC: u8 = 0x04;
+    const TENTATIVE: u8 = 0x40;
+    let addr = format!("{:032x}", u128::from(addr));
+    rows.lines().any(|row| {
+        let mut fields = row.split_whitespace();
+        fields.next() == Some(&addr)
+            && (fields.nth(3))
+                .and_then(|flags| u8::from_str_radix(flags, 16).ok())
+                .is_some_and(|flags| flags & TENTATIVE == 0 || flags & OPTIMISTIC != 0)
     })
 }
+
 #[cfg(target_os = "linux")]
 async fn dump_configured_routes(
     handle: &rtnetlink::Handle,
@@ -5595,7 +5627,7 @@ async fn dump_configured_routes(
                         table_id: table.table_id,
                         metric: table.metric,
                     };
-                    snapshot.missing_sources.push((key, addr));
+                    snapshot.missing_sources.insert((key, addr.is_ipv4()), addr);
                     // No small updates: they would try each route.
                     snapshot.untracked = true;
                 }
@@ -24105,11 +24137,19 @@ metric = 200
             )
         };
         address("add");
+        // Another program replaces the source of an installed route.
+        let by_hand = |row: &str| {
+            let row = format!("{row} table 1000 metric 200 proto 186");
+            run("ip", &row.split(' ').collect::<Vec<_>>());
+        };
+        let v6_without = "-6 route replace 2001:db8:9::/48 via 2001:db8::1";
+        let v4_with = "route replace 203.0.113.0/24 via 192.0.2.1 src 203.0.113.7";
         let mut fib = LinuxUnicastFib::connect(metrics()).unwrap();
         let mut config = config();
         let families = ["ipv4_unicast", "ipv6_unicast"];
         config.tables = vec![table("edge", 1000, 200, &families)];
-        config.tables[0].preferred_sources = vec![ip("203.0.113.7"), ip("2001:db8:7::7")];
+        let both = vec![ip("203.0.113.7"), ip("2001:db8:7::7")];
+        config.tables[0].preferred_sources = both.clone();
         let mut owned = FibOwnedState::default();
         let (status, rows) = watch::channel(Arc::default());
         let token = CancellationToken::new();
@@ -24123,40 +24163,31 @@ metric = 200
             ("address gone", (0, 0)),
             ("address back", (2, 2)),
             ("no setting", (2, 0)),
+            // The pass that sees the routes without the source ends the work.
+            ("nothing left", (2, 0)),
+            ("by hand after that", (2, 1)),
+            ("setting again", (2, 2)),
+            ("only IPv6", (2, 1)),
+            ("nothing left for IPv4", (2, 1)),
+            ("by hand beside IPv6", (2, 2)),
             ("never set, by hand", (2, 1)),
         ] {
             match step {
                 "another program" => {
-                    run(
-                        "ip",
-                        &[
-                            "-6",
-                            "route",
-                            "replace",
-                            "2001:db8:9::/48",
-                            "via",
-                            "2001:db8::1",
-                            "table",
-                            "1000",
-                            "metric",
-                            "200",
-                            "proto",
-                            "186",
-                        ],
-                    );
+                    by_hand(v6_without);
                     assert_eq!(sources(), (2, 1), "{step}");
                 }
                 "address gone" => address("del"),
                 "address back" => address("add"),
                 "no setting" => config.tables[0].preferred_sources.clear(),
+                "setting again" => config.tables[0].preferred_sources = both.clone(),
+                "only IPv6" => config.tables[0].preferred_sources = vec![both[1]],
+                "by hand after that" | "by hand beside IPv6" => by_hand(v4_with),
                 "never set, by hand" => {
                     // A new process doesn't know the former setting.
                     fib = LinuxUnicastFib::connect(metrics()).unwrap();
-                    let row = "203.0.113.0/24 via 192.0.2.1 table 1000 metric 200 proto 186";
-                    let mut replace = vec!["route", "replace"];
-                    replace.extend(row.split(' '));
-                    replace.extend(["src", "203.0.113.7"]);
-                    run("ip", &replace);
+                    config.tables[0].preferred_sources.clear();
+                    by_hand(v6_without);
                 }
                 _ => {}
             }
@@ -24206,18 +24237,49 @@ metric = 200
             "addr add 198.51.100.7/24 dev lan",
             "addr add 2001:db8:7::7/64 dev lan nodad",
             "addr add 192.0.2.7/32 dev lo",
+            "route add local 198.18.0.0/24 dev lo",
         ] {
             run("ip", &args.split(' ').collect::<Vec<_>>());
         }
-        for (addr, expected) in [
-            ("203.0.113.7", true),
-            ("198.51.100.7", true),
-            ("2001:db8:7::7", true),
-            ("192.0.2.7", true),
-            ("203.0.113.8", false),
-            ("2001:db8:7::8", false),
+        // The test container shows /proc/sys read-only.
+        run("mount", &["-t", "proc", "proc", "/mnt"]);
+        // With the sysctl Linux binds to any address.
+        for nonlocal in ["0", "1"] {
+            for family in ["ipv4", "ipv6"] {
+                let path = format!("/mnt/sys/net/{family}/ip_nonlocal_bind");
+                std::fs::write(path, nonlocal).unwrap();
+            }
+            for (addr, expected) in [
+                ("203.0.113.7", true),
+                ("198.51.100.7", true),
+                ("2001:db8:7::7", true),
+                ("192.0.2.7", true),
+                ("198.18.0.7", nonlocal == "0"),
+                ("203.0.113.8", false),
+                ("2001:db8:7::8", false),
+            ] {
+                assert_eq!(address_on_host(ip(addr)), expected, "{addr} {nonlocal}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ipv6_address_under_duplicate_detection_is_not_ready() {
+        for (flags, ready) in [
+            ("00", true),
+            ("80", true),
+            ("40", false),
+            ("c8", false),
+            ("44", true),
         ] {
-            assert_eq!(address_on_host(ip(addr)), expected, "{addr}");
+            let rows = format!(
+                "00000000000000000000000000000001 01 80 10 80       lo\n\
+                 20010db8000700000000000000000007 02 40 00 {flags}     eth0\n"
+            );
+            let ready_at = |addr: &str| ipv6_address_ready(&rows, addr.parse().unwrap());
+            assert_eq!(ready_at("2001:db8:7::7"), ready, "{flags}");
+            assert!(ready_at("::1") && !ready_at("2001:db8:7::8"));
         }
     }
 

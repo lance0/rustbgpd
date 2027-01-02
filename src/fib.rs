@@ -374,6 +374,11 @@ impl FibRouteKey {
             metric: self.metric,
         }
     }
+
+    /// The table, and whether the prefix is IPv4.
+    pub(crate) fn table_family(self) -> (FibTableKey, bool) {
+        (self.table_key(), matches!(self.prefix, Prefix::V4(_)))
+    }
 }
 
 /// Value half of a [`FibRoute`] shared by routes with the same table, target,
@@ -1097,7 +1102,7 @@ pub(crate) struct FibKernelSnapshot {
     /// route by itself when the address goes.
     pub(crate) wrong_source: BTreeSet<FibRouteKey>,
     /// Preferred sources that are not on this host.
-    pub(crate) missing_sources: Vec<(FibTableKey, IpAddr)>,
+    pub(crate) missing_sources: BTreeMap<(FibTableKey, bool), IpAddr>,
 }
 
 impl FibKernelRoute {
@@ -1218,10 +1223,9 @@ impl FibKernelSnapshot {
                 }
             }
         }
-        for &(table, addr) in &self.missing_sources {
+        if !self.missing_sources.is_empty() {
             for key in owned.routes.keys().chain(intent.routes.keys()) {
-                if key.table_key() == table && matches!(key.prefix, Prefix::V4(_)) == addr.is_ipv4()
-                {
+                if let Some(&addr) = self.missing_sources.get(&key.table_family()) {
                     (self.kept_out.entry(*key)).or_insert(KeptOut::SourceMissing(addr));
                 }
             }
@@ -6178,7 +6182,7 @@ mod tests {
                 shown.wrong_source.insert(ours.key);
             }
             if missing {
-                (shown.missing_sources).push((ours.key.table_key(), ip("192.0.2.7")));
+                (shown.missing_sources).insert(ours.key.table_family(), ip("192.0.2.7"));
             }
             shown.settle_kept_out(&[], &owned, &intent);
             let plan = compute_fib_diff(&intent, &owned, &shown);
@@ -6192,7 +6196,8 @@ mod tests {
                 ..FibIntent::default()
             };
             let mut shown = FibKernelSnapshot::default();
-            (shown.missing_sources).push((other.key.table_key(), ip(addr)));
+            let addr = ip(addr);
+            (shown.missing_sources).insert((other.key.table_key(), addr.is_ipv4()), addr);
             shown.settle_kept_out(&[], &FibOwnedState::default(), &intent);
             let plan = compute_fib_diff(&intent, &FibOwnedState::default(), &shown);
             assert_eq!(plan.ops.len(), expected, "{addr}");
