@@ -3167,10 +3167,9 @@ Dynamic peers:
 - give way to a static neighbor at the same address. When a reload or a config
   transaction adds one, or a rollback puts one back, the dynamic session ends,
   its routes go, and the static neighbor starts with its own settings.
-  A transaction that only
-  [adds static neighbors with a new group, policy or set](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy)
-  is an exception when the new addresses are outside all dynamic ranges: they
-  must then be free. A runtime
+  If the dynamic peer appears between the plan and the apply of a transaction that
+  [adds static neighbors with a new group, policy or set](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy),
+  you may have to plan again. A runtime
   graceful-shutdown drain on the dynamic peer carries over. It belongs to that
   session, so undoing the change does not drain the router's next dynamic peer.
   A prefix-limit or crash latch on the dynamic peer ends, and undoing the change

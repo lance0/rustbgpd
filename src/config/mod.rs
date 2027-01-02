@@ -5983,7 +5983,8 @@ pub(crate) fn plan_transaction_peer_actions(
         let chains_moved = before.import_policy != after.import_policy
             || before.export_policy != after.export_policy;
         let inherited = before.peer_group != after.peer_group
-            || (after.peer_group.as_deref()).is_some_and(|name| groups.contains(name));
+            || (after.peer_group.as_deref()).is_some_and(|name| groups.contains(name))
+                && comparison.inherits_change(prior, old, candidate, new);
         let keeps = if chains_moved || inherited {
             let session_changed = before.transport_config != after.transport_config
                 || before.peer_group != after.peer_group;
@@ -9378,6 +9379,19 @@ impl NeighborComparison {
         matches!(self.compare(old, prior, new, next), Ok((_, _, true)))
     }
 
+    /// Whether the neighbor gets any of its change from its group or from
+    /// another shared setting. Its own overrides can mask all of it. The answer
+    /// is the same for the undo.
+    fn inherits_change(
+        &mut self,
+        old: &Config,
+        prior: &Neighbor,
+        new: &Config,
+        next: &Neighbor,
+    ) -> bool {
+        !(self.unchanged(old, prior, new, prior) && self.unchanged(old, next, new, next))
+    }
+
     fn compare(
         &mut self,
         old: &Config,
@@ -9529,6 +9543,7 @@ fn compute_effective_neighbor_impact(
             ));
         } else if let Some(name) = new_resolved.peer_group.as_deref()
             && pg_changed.contains(name)
+            && comparison.inherits_change(old, old_neighbor, new, new_neighbor)
         {
             reasons.push(format!("peer_group {name:?} changed"));
         }

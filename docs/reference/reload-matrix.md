@@ -277,9 +277,11 @@ own prefixes in [`[[networks]]`](#networks). It makes one file write, one
 history entry and, if requested, one confirmation deadline.
 
 - A neighbor whose only change is its resolved policy keeps its session. The
-  sections below say which other edits keep it. Combining edits does not change
-  that, except where one neighbor gets both kinds: a session reset then applies
-  both.
+  sections below say which other edits keep it. Two such edits of one neighbor
+  can still reset it: `gr_stale_routes_time` alone does not, but together with a
+  new import chain it does. The `Plan:` line of `rbgp config plan` counts the
+  sessions that will reset. If it is more than you expect, split the change.
+- A group edit does not reset a neighbor that overrides every changed setting.
 - `[[fib_tables]]`, `[[dynamic_neighbors]]`, unused `[[bfd_profiles]]` and the
   [SRv6 VPN edge](#srv6-vpn-edge) still need a transaction of their own. A plan
   that combines one of them with a neighbor, group or policy change is refused.
@@ -327,8 +329,11 @@ If the daemon cannot write the earlier file, because the disk is full or
 somebody edited the config file, nothing changes: `rbgp config status` shows
 `abort_failed` or `auto_revert_failed`, the new config keeps running and other
 config changes are refused. Free the disk, or put the file back as the
-transaction wrote it: the newest history entry
-[has that text](configuration.md#undo-an-edit-of-the-config-file). Then run
+transaction wrote it. The newest history entry usually has that text, but
+history is a best effort: the entry can be older, or hold only metadata.
+[Check it against the running config](configuration.md#undo-an-edit-of-the-config-file)
+first, and use your own copy if it differs. To have one, copy the config file
+right after each apply with a confirmation deadline. Then run
 `rbgp config abort ID` instead of a reload, which the pending transaction
 refuses. After `auto_revert_failed` no timer does this for you.
 
@@ -338,11 +343,14 @@ New static neighbors can bring the groups, named policies and neighbor sets
 they use. The plan lists the additions separately.
 
 - Two neighbors cannot have the same address and interface.
-- A new neighbor at the address of a live dynamic member replaces that member.
-  If every other part of the change is new, used by a new neighbor and outside
-  the dynamic ranges, the daemon instead checks that no dynamic member holds the
-  address or group name. If one appears after the plan, replan after
-  `FAILED_PRECONDITION`.
+- A new neighbor at the address of a live dynamic member replaces that member,
+  also if the member's range is gone. A member that an operator disabled is the
+  exception: enable it first.
+- If the change only adds neighbors with what they use, and their addresses and
+  group names are free, the daemon adds them without the combined path. If a
+  dynamic member takes such an address or group between the plan and the apply,
+  the reply can be `FAILED_PRECONDITION`. Plan again: the new plan uses the
+  combined path.
 
 Abort or expiry removes all additions. Names can disappear before the last
 session closes. Each session keeps its compiled policies until it closes.
