@@ -147,6 +147,7 @@ fn register_target(
         sendable_families: vec![FAMILY],
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: grouped,
         interpret_rfc1997: true,

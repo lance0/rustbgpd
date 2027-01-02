@@ -37,6 +37,7 @@ fn peer_up_with_families(
         sendable_families,
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,

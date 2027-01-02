@@ -1139,6 +1139,7 @@ mod planned_restart_first_session {
             sendable_families: families.to_vec(),
             is_ebgp: true,
             route_reflector_client: false,
+            sole_neighbor: false,
             orr_vantage: None,
             add_path_send_families: vec![],
             negotiated_orf_recv: orf_recv.to_vec(),

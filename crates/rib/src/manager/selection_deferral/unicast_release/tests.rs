@@ -405,6 +405,7 @@ fn a_late_release_join_that_lost_owed_rows_waits_for_its_resync() {
         sendable_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![],
         negotiated_orf_recv: vec![],

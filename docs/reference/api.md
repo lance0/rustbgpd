@@ -835,6 +835,7 @@ The protobuf enum names share the prefix `UPDATE_GROUP_COMPARISON_MEMBERSHIP_`:
 | `ORR_VANTAGE` | The peer has an ORR vantage. |
 | `ORF_INSTALLED` | ORF-receive was negotiated or a per-peer filter is installed; negotiation alone suffices. |
 | `CONDITIONAL_ADVERTISEMENT` | Conditional advertisements attached to the peer need per-peer state. |
+| `SOLE_NEIGHBOR` | The neighbor was the only possible one when its session was set up, and it keeps its own export table. |
 
 When several private-path reasons apply, the daemon reports the first one in the order shown, starting with `SLOW_PEER`.
 

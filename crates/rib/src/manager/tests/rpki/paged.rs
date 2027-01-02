@@ -892,6 +892,7 @@ fn vrp_delta_page_refreshes_overlapping_aspa_verdict() {
         sendable_families: ipv4_sendable(),
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![((Afi::Ipv4, Safi::Unicast), 8)],
         negotiated_orf_recv: vec![],

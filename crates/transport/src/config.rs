@@ -1023,6 +1023,10 @@ pub struct TransportConfig {
     pub local_forwarding_state: Option<ForwardingStateSource>,
     /// Whether this neighbor is a route reflector client (RFC 4456).
     pub route_reflector_client: bool,
+    /// No other neighbor was possible when this session task was created. Its
+    /// export stays private for the life of the task, reconnects included,
+    /// even after another neighbor joins.
+    pub sole_neighbor: bool,
     /// Optimal Route Reflection vantage point (RFC 9107): an IP address
     /// identifying this client's IGP location as a BGP-LS topology node.
     /// Only meaningful when `route_reflector_client` is set.
@@ -1310,6 +1314,7 @@ impl TransportConfig {
             gr_restart_until: None,
             local_forwarding_state: None,
             route_reflector_client: false,
+            sole_neighbor: false,
             orr_vantage: None,
             route_server_client: false,
             send_non_transitive_extended_communities: false,

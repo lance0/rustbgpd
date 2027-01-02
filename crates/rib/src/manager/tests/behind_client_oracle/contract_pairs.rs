@@ -164,6 +164,8 @@ fn config(pair: Pair) -> Config {
         proof_limit: None,
         paced_from: None,
         filler: false,
+        sole_client: None,
+        sole_again: false,
         credit: None,
         settle_ms: 0,
         contract: Some(pair),

@@ -76,6 +76,7 @@ fn srv6_unicast_eligibility_covers_incremental_export_multipath_and_recovery() {
             sendable_families: vec![FAMILY],
             is_ebgp: vantage.is_none(),
             route_reflector_client: vantage.is_some(),
+            sole_neighbor: false,
             orr_vantage: vantage,
             add_path_send_families: if add_path > 0 {
                 add_path_limits([FAMILY], add_path)
@@ -415,6 +416,7 @@ fn a_received_path_only_change_moves_the_best_route_without_an_update() {
             sendable_families: families,
             is_ebgp: vantage.is_none(),
             route_reflector_client: vantage.is_some(),
+            sole_neighbor: false,
             orr_vantage: vantage,
             add_path_send_families: if add_path > 0 {
                 add_path_limits([FAMILY], add_path)
@@ -748,6 +750,7 @@ fn apply(manager: &mut RibManager, channels: &mut Channels, op: &Op, received_at
                 sendable_families: vec![FAMILY],
                 is_ebgp: true,
                 route_reflector_client: false,
+                sole_neighbor: false,
                 orr_vantage: None,
                 add_path_send_families: vec![],
                 negotiated_orf_recv: if *orf { vec![FAMILY] } else { vec![] },

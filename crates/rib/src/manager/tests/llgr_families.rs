@@ -33,6 +33,7 @@ async fn llgr_target_peer_up(
         sendable_families: sendable,
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![],
         negotiated_orf_recv: Vec::new(),
@@ -1873,6 +1874,7 @@ async fn peer_up_registers_llgr_families_and_teardown_clears() {
             sendable_families: ipv4_sendable(),
             is_ebgp: true,
             route_reflector_client: false,
+            sole_neighbor: false,
             orr_vantage: None,
             per_client_best: false,
             interpret_rfc1997: true,
@@ -2114,6 +2116,7 @@ async fn llgr_ibgp_peer_up_with_policy(
         sendable_families: sendable,
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![],
         negotiated_orf_recv: vec![],
@@ -2565,6 +2568,7 @@ async fn stripped_llgr_stale_reannounces_both_transitions_in_every_family() {
             sendable_families: vec![family],
             is_ebgp: false,
             route_reflector_client: true,
+            sole_neighbor: false,
             orr_vantage: None,
             add_path_send_families: if add_path {
                 add_path_limits([family], 2)

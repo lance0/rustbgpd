@@ -4971,6 +4971,7 @@ A peer uses the per-peer export path when any of these conditions apply.
 | `orr_vantage` | The peer is bound to an ORR vantage (per-vantage bests, ADR-0095) |
 | `orf_installed` | The peer negotiated ORF-receive (peer-pushed outbound filters) |
 | `conditional_advertisement` | The neighbor has [conditional advertisements](#conditional-advertisements) attached (gate state is per definition) |
+| `sole_neighbor` | When rustbgpd set up this session, the neighbor was the only one and no dynamic range was configured, so there was nobody to share a table with. Adding others or changing its export policy doesn't move it into a group, and it can stay so after a reset or reconnect. Restarting rustbgpd, or removing the neighbor and adding it again, decides anew. |
 
 RT-Constrain negotiation alone does not prevent grouping: it is part of
 the group key. Add-Path send

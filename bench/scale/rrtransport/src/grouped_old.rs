@@ -104,6 +104,7 @@ fn source_up(ip: Ipv4Addr, asn: u32, outbound_tx: mpsc::Sender<OutboundRouteUpda
         sendable_families: vec![],
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,

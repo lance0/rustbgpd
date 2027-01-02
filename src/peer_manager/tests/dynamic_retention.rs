@@ -206,6 +206,7 @@ fn session(
             sendable_families: vec![FAMILY],
             is_ebgp: true,
             route_reflector_client: false,
+            sole_neighbor: false,
             orr_vantage: None,
             add_path_send_families: vec![],
             negotiated_orf_recv: if orf { vec![FAMILY] } else { vec![] },
@@ -3802,4 +3803,23 @@ async fn a_transaction_withdraws_what_an_ended_member_left_behind() {
         until_retention(&rib_tx, peer, |rows, _| rows == 0).await;
         rib_task.abort();
     }
+}
+
+#[tokio::test]
+async fn sole_neighbor_counts_ranges_and_retained_children() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let other = key(Ipv4Addr::LOCALHOST.into());
+    let ranges = std::mem::take(&mut mgr.dynamic_ranges);
+    assert!(!mgr.sole_neighbor(&other), "a configured range counts");
+    mgr.dynamic_ranges = ranges;
+    let configured = std::mem::take(&mut mgr.current_config.dynamic_neighbors);
+    assert!(!mgr.sole_neighbor(&other), "a range still in use counts");
+    mgr.current_config.dynamic_neighbors = configured;
+    retained_member(&mut mgr, &rib_tx, THEIRS).await;
+    mgr.dynamic_ranges.clear();
+    mgr.current_config.dynamic_neighbors.clear();
+    assert!(!mgr.sole_neighbor(&other), "the idle member still counts");
+    mgr.retained_dynamic.clear();
+    assert!(mgr.sole_neighbor(&other));
+    rib_task.abort();
 }

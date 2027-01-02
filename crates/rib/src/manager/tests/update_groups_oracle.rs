@@ -1522,6 +1522,7 @@ impl Oracle {
                 sendable_families,
                 is_ebgp,
                 route_reflector_client,
+                sole_neighbor: false,
                 orr_vantage: None,
                 add_path_send_families,
                 negotiated_orf_recv: features.negotiated_orf_recv,

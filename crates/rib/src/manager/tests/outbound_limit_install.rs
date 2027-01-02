@@ -483,6 +483,7 @@ fn session_up_with_paths(
         sendable_families: dual_stack_sendable(),
         is_ebgp: false,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,

@@ -376,6 +376,8 @@ impl World {
         };
         let config = Config {
             clients: [blank; CLIENTS],
+            sole_client: None,
+            sole_again: false,
             ibgp: setup.ibgp,
             non_clients: 0,
             small_pages: false,

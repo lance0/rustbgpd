@@ -126,6 +126,7 @@ async fn client_peer_up_for(
         sendable_families: vec![(afi, Safi::Unicast)],
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best,
         interpret_rfc1997: true,

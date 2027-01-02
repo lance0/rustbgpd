@@ -28,6 +28,7 @@ fn canceled_update_group_snapshot_does_not_invoke_builder() {
 
 fn test_snapshot_row(peer: PeerId) -> UpdateGroupPeerSnapshot {
     let input = UpdateGroupClassifierInput {
+        sole_neighbor: false,
         policy_fingerprint: None,
         policy_provenance: None,
         policy_requires_peer_context: false,
@@ -306,6 +307,7 @@ fn register_growth_peer(
         sendable_families: vec![(Afi::Ipv4, Safi::Unicast)],
         is_ebgp: false,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
@@ -565,6 +567,7 @@ fn comparison_verdicts_use_runtime_identity_and_preserve_sides() {
         (GroupMembership::OrrVantage, M::OrrVantage),
         (GroupMembership::OrfInstalled, M::OrfInstalled),
         (GroupMembership::SlowPeer, M::SlowPeer),
+        (GroupMembership::SoleNeighbor, M::SoleNeighbor),
         (
             GroupMembership::ConditionalAdvertisement,
             M::ConditionalAdvertisement,
@@ -4169,6 +4172,7 @@ fn register_pcb_member(
         sendable_families: vec![(Afi::Ipv4, Safi::Unicast)],
         is_ebgp: false,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
@@ -4624,6 +4628,7 @@ fn grouped_vpn_non_full_encoder_refusal_keeps_the_owed_withdrawal() {
         sendable_families: families.clone(),
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
@@ -4694,6 +4699,7 @@ fn capacity_one_vpn_member() -> (
         sendable_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)],
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
@@ -5989,6 +5995,7 @@ fn register_ungrouped_pcb_peer(
         sendable_families: vec![(Afi::Ipv4, Safi::Unicast)],
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: true,
         interpret_rfc1997: true,

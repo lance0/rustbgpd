@@ -2016,6 +2016,7 @@ impl RibManager {
             UpdateGroupClassification::ConditionalAdvertisement => {
                 return GroupMembership::ConditionalAdvertisement;
             }
+            UpdateGroupClassification::SoleNeighbor => return GroupMembership::SoleNeighbor,
             UpdateGroupClassification::Groupable(fingerprint) => fingerprint,
         };
 

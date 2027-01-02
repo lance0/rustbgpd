@@ -233,6 +233,7 @@ fn actor_peer_up(
         sendable_families: families.to_vec(),
         is_ebgp: false,
         route_reflector_client: true,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![],
         negotiated_orf_recv: vec![],

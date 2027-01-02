@@ -907,6 +907,7 @@ fn update_group_plan_keeps_same_address_neighbors_apart() {
         rustbgpd_rib::PeerId::allocate(endpoint("eth1")),
     ];
     let input = rustbgpd_rib::UpdateGroupClassifierInput {
+        sole_neighbor: false,
         policy_fingerprint: None,
         policy_provenance: None,
         policy_requires_peer_context: false,
@@ -1772,6 +1773,7 @@ fn graceful_session_with_one_route(peer: PeerId, addr: IpAddr) -> [RibUpdate; 4]
             sendable_families: vec![family],
             is_ebgp: true,
             route_reflector_client: false,
+            sole_neighbor: false,
             orr_vantage: None,
             add_path_send_families: vec![],
             negotiated_orf_recv: vec![],

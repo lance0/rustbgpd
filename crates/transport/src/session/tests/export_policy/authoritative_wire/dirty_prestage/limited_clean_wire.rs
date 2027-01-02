@@ -67,6 +67,7 @@ async fn member(tx: &mpsc::Sender<RibUpdate>, source: usize, afi: Afi) -> Member
         sendable_families: vec![(afi, Safi::Unicast)],
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,

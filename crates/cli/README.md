@@ -489,7 +489,7 @@ that field.
 | Field | Meaning |
 |---|---|
 | `primary_neighbor`, `comparison_neighbor` | The CLI echoes `ADDR` and `OTHER`, respectively, in their supplied spelling. These are not addresses returned or normalized by the API. |
-| `primary_membership`, `comparison_membership` | Live outbound membership of the corresponding peer. `grouped` means it uses shared staging (no group ID); a private path reports `policy_peer_context`, `add_path_send`, `per_client_best`, `orr_vantage`, `orf_installed`, `conditional_advertisement` or `slow_peer`. `unknown` means no live membership or an unspecified or unrecognized API value. Two `grouped` values alone do not imply a shared group; read `verdict`. |
+| `primary_membership`, `comparison_membership` | Live outbound membership of the corresponding peer. `grouped` means it uses shared staging (no group ID); a private path reports `policy_peer_context`, `add_path_send`, `per_client_best`, `orr_vantage`, `orf_installed`, `conditional_advertisement`, `sole_neighbor` or `slow_peer`. `unknown` means no live membership or an unspecified or unrecognized API value. Two `grouped` values alone do not imply a shared group; read `verdict`. |
 | `verdict` | Comparison outcome: `shared`, `separate`, `private`, or `unknown`. |
 | `differences` | Labels of the membership inputs that differ (`export_policy`, `session_kind`, `route_reflector_client`, `local_role`, `rfc1997_mode`, `negotiated_families`, `llgr_families`, `per_client_best`, or `unknown`). Omitted when the list is empty. |
 

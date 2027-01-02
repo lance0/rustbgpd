@@ -53,11 +53,16 @@ mod limited;
 mod own;
 mod restart_histories;
 mod small_pages;
+mod sole_first;
 mod wide;
 
 const RS_ASN: u32 = 65_000;
 /// Peers `0..CLIENTS` are the clients; the last two only supply routes.
 const CLIENTS: usize = 4;
+/// The client whose first session starts as the daemon's only neighbor.
+const SOLE_FIRST: usize = 0;
+/// The neighbor whose live session joins the sole first one.
+const SOLE_SECOND: usize = 1;
 const PEERS: usize = 6;
 const PREFIXES: u8 = 64;
 /// Distinct keys of every family other than IPv4 unicast.
@@ -192,6 +197,10 @@ impl Client {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches of one generated history"
+)]
 #[derive(Clone, Copy, Debug)]
 struct Config {
     clients: [Client; CLIENTS],
@@ -208,6 +217,12 @@ struct Config {
     paced_from: Option<usize>,
     /// Whether [`FILLER_PEER`] supplies its routes.
     filler: bool,
+    /// The first client's first session has `sole_neighbor` set and starts
+    /// before the other clients.
+    sole_client: Option<usize>,
+    /// The first client's later sessions have it too: the same session task
+    /// dials again and keeps its answer.
+    sole_again: bool,
     credit: Option<usize>,
     settle_ms: u64,
     contract: Option<contract_pairs::Pair>,
@@ -250,6 +265,8 @@ enum Op {
     Topology(bool),
     Attach(usize, bool),
     Limit(usize, u8),
+    /// Settle, then check that the sole first session is still private.
+    SoleCheck,
     Paged(small_pages::Op),
     Own(own::Op),
 }
@@ -916,6 +933,8 @@ struct Harness {
     /// Ended sessions that held more than a new outbound limit.
     outgrown: usize,
     own: own::State,
+    /// The session that started as the sole first session.
+    sole_session: Option<u64>,
 }
 
 impl Harness {
@@ -985,6 +1004,7 @@ impl Harness {
             paging: 0,
             outgrown: 0,
             own: own::State::default(),
+            sole_session: None,
         };
         harness.start_own().await;
         harness.install_limits(None).await.expect("no session yet");
@@ -994,6 +1014,9 @@ impl Harness {
             harness.fill().await;
         }
         for peer in (0..PEERS).rev() {
+            if peer < CLIENTS && config.sole_client.is_some_and(|first| peer != first) {
+                continue;
+            }
             harness.up(peer).await;
         }
         harness
@@ -1111,6 +1134,11 @@ impl Harness {
         self.restarted.remove(&peer);
         let session_id = self.next_session;
         self.next_session += 1;
+        let is_sole = self.config.sole_client == Some(peer)
+            && (self.sole_session.is_none() || self.config.sole_again);
+        if is_sole {
+            self.sole_session = Some(session_id);
+        }
         let client = self.config.clients.get(peer).copied();
         let families = client.map_or_else(|| Fam::ALL.to_vec(), |client| client.families());
         let enhanced = client.is_some_and(|client| client.enhanced);
@@ -1129,6 +1157,7 @@ impl Harness {
             sendable_families,
             is_ebgp,
             route_reflector_client,
+            sole_neighbor,
             per_client_best,
             add_path_send_families,
             orr_vantage,
@@ -1142,6 +1171,7 @@ impl Harness {
         *sendable_families = sendable.clone().map(|fam| fam.afi_safi()).collect();
         *is_ebgp = !self.config.ibgp;
         *route_reflector_client = self.config.ibgp && self.non_clients & (1 << peer) == 0;
+        *sole_neighbor = is_sole;
         if let Some(client) = client {
             *export_policy = policy(self.policies[peer]);
             *per_client_best = client.per_client_best;
@@ -1531,6 +1561,12 @@ impl Harness {
                     self.limits[client] = previous;
                 }
             }
+            Op::SoleCheck => {
+                // A client that never asked for a filtered family waits for it.
+                self.ask_for_the_rest().await;
+                self.settle().await?;
+                self.check_sole().await?;
+            }
         }
         Ok(())
     }
@@ -1634,6 +1670,7 @@ impl Harness {
         }
         self.ask_for_the_rest().await;
         self.settle().await?;
+        self.check_sole().await?;
         let open = self.check_usage().await?;
         let limits = std::mem::take(&mut self.limits);
         let limits6 = std::mem::take(&mut self.limits6);
@@ -1656,6 +1693,7 @@ impl Harness {
             self.up(client).await;
         }
         self.settle().await?;
+        self.check_sole().await?;
         if self.config.limited.on() {
             limited::note_wanted(&self.sessions);
         }
@@ -1759,6 +1797,8 @@ fn random_config(rng: &mut Rng) -> Config {
         credit: rng.pick(&[None, None, Some(16)]),
         settle_ms: rng.pick(&[0, 2500]),
         filler: false,
+        sole_client: None,
+        sole_again: false,
         contract: None,
         limited: limited::Setup::default(),
     }

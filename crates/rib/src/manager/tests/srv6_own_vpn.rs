@@ -130,6 +130,7 @@ fn register_peer_with(
         sendable_families: families,
         is_ebgp,
         route_reflector_client,
+        sole_neighbor: false,
         orr_vantage,
         per_client_best: false,
         interpret_rfc1997: true,

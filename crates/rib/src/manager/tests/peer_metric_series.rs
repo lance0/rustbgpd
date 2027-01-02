@@ -45,6 +45,7 @@ fn peer_up(
         sendable_families: ipv4_sendable(),
         is_ebgp: true,
         route_reflector_client: false,
+        sole_neighbor: false,
         orr_vantage: None,
         add_path_send_families: vec![],
         negotiated_orf_recv: vec![],

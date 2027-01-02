@@ -1892,6 +1892,7 @@ impl PeerSession {
                         sendable_families,
                         is_ebgp,
                         route_reflector_client: self.config.route_reflector_client,
+                        sole_neighbor: self.config.sole_neighbor,
                         orr_vantage: self.config.orr_vantage,
                         per_client_best: self.config.per_client_best,
                         interpret_rfc1997: self.config.interpret_rfc1997,

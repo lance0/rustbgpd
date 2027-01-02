@@ -732,3 +732,93 @@ async fn resolved_transport_config_matches_build_transport_config() {
          runtime-added peers from restart-built peers"
     );
 }
+
+#[test]
+fn sole_neighbor_counts_the_whole_startup_configuration() {
+    let mut mgr = test_peer_manager();
+    let first = Ipv4Addr::LOCALHOST.into();
+    let second = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let mut interface = config_neighbor(first, 65002);
+    interface.address.clear();
+    interface.interface = Some("eth0".to_string());
+    let learned = PeerKey::new(
+        "fe80::42".parse().unwrap(),
+        interface.interface.clone(),
+        None,
+    );
+    mgr.current_config.neighbors = vec![interface.clone()].into();
+    assert!(mgr.sole_neighbor(&learned));
+    assert!(!mgr.sole_neighbor(&key(second)));
+    // Both entries match the learned address, so only their number tells.
+    let mut addressed = config_neighbor(learned.address, 65003);
+    addressed.interface.clone_from(&interface.interface);
+    mgr.current_config.neighbors = vec![interface.clone(), addressed].into();
+    assert!(!mgr.sole_neighbor(&learned));
+    mgr.current_config.neighbors = vec![interface, config_neighbor(second, 65003)].into();
+    assert!(!mgr.sole_neighbor(&learned));
+    assert!(!mgr.sole_neighbor(&key(second)));
+    mgr.current_config.neighbors = vec![
+        config_neighbor(first, 65002),
+        config_neighbor(second, 65003),
+    ]
+    .into();
+    assert!(!mgr.sole_neighbor(&key(first)));
+    assert!(!mgr.sole_neighbor(&key(second)));
+}
+
+#[tokio::test]
+async fn spawned_sessions_carry_sole_neighbor_from_creation() {
+    use super::collision::{mock_open, read_bgp_message, send_bgp_message};
+
+    let (rib_tx, mut rib_rx) = mpsc::channel(128);
+    let mut mgr = test_peer_manager();
+    mgr.rib_tx = rib_tx;
+    let first = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let second = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    mgr.current_config.neighbors = vec![config_neighbor(first, 65002)].into();
+    let mut sockets = Vec::new();
+    // Add the second before publishing its configuration. The first
+    // session's value never goes into stored settings compared at reload.
+    for addr in [first, second] {
+        let listener = TcpListener::bind((addr, 0)).await.unwrap();
+        let (_resume_tx, pause) = oneshot::channel();
+        mgr.replacement_probe = Some((listener.local_addr().unwrap(), pause));
+        mgr.add_peer(make_config(addr, 65002)).await.unwrap();
+        let managed = &mgr.peers[&key(addr)];
+        assert!(!managed.transport_config.sole_neighbor);
+        let session = managed.session_id();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::new();
+            assert!(matches!(
+                read_bgp_message(&mut stream, &mut buf).await,
+                Message::Open(_)
+            ));
+            send_bgp_message(
+                &mut stream,
+                &Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2))),
+            )
+            .await;
+            send_bgp_message(&mut stream, &Message::Keepalive).await;
+            sockets.push(stream);
+            loop {
+                if let RibUpdate::PeerUp {
+                    session_id,
+                    sole_neighbor,
+                    ..
+                } = rib_rx.recv().await.unwrap()
+                    && session_id == session
+                {
+                    assert_eq!(sole_neighbor, addr == first);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("session registers");
+    }
+    assert!(
+        !mgr.sole_neighbor(&key(first)),
+        "a new session sees both neighbors"
+    );
+}

@@ -70,6 +70,7 @@ async fn advertised_flowspec_tracks_committed_policy_and_withdrawal() {
             sendable_families: families,
             is_ebgp: true,
             route_reflector_client: false,
+            sole_neighbor: false,
             orr_vantage: None,
             add_path_send_families: vec![],
             negotiated_orf_recv: vec![],
