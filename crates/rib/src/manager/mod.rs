@@ -6412,7 +6412,8 @@ impl RibManager {
                 .dirty_since
                 .get(&last)
                 .is_some_and(|episode| episode.reload_released);
-            let built = self.distribute_changes_without_stale_flush(recovery.then_some(last));
+            let built =
+                self.distribute_changes_without_stale_flush(recovery.then_some((last, evicted)));
             let still_dirty = self.dirty_peers.contains(&last);
             if built || !still_dirty {
                 self.grouped_resync_ran(last, built, fallback.filter(|_| !previously_counted));

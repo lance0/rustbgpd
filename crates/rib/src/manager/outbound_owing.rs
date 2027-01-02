@@ -129,6 +129,8 @@ use std::sync::Arc;
 use rustbgpd_wire::{Afi, EvpnRouteKey, Prefix, Safi, VpnRouteKey};
 use tracing::debug;
 
+mod private_resend;
+
 use super::RibManager;
 use super::distribution::OutboundCommitFailure;
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
@@ -998,6 +1000,7 @@ pub(super) struct PeerOwing {
     /// The forced walk still has pages to send. Once through, a capacity
     /// repair sends only differences, but the change log still owes `resend`.
     resend_pages: bool,
+    resync: Option<Box<private_resend::PrivateResync>>,
     /// The owed families in which the receiver may still hold what an
     /// earlier policy let through. A family leaves the set once the table was
     /// read under the policy of now and every change logged by then was sent:
@@ -1086,6 +1089,7 @@ impl PeerOwing {
             whole: 0,
             resend: 0,
             resend_pages: false,
+            resync: None,
             unsettled: 0,
             walk_again: 0,
             unsettled_since: None,
@@ -1607,6 +1611,17 @@ impl RibManager {
             }
         }
         owing.walk_again &= owing.unsettled;
+        if owing.unsettled == 0 {
+            owing.resync = None;
+        } else if let Some(job) = owing.resync.as_mut()
+            && job.done.is_some()
+            && (self.outbound_channel_full(peer) || !self.loc_rib.first_table_open(peer))
+        {
+            // The last page can have taken the final slot. A full writer
+            // gets no further page turn until it starts reading again. Once
+            // the pages are through, a restart hold can keep the rest back.
+            job.done = None;
+        }
         if owing.unsettled == 0
             && let Some(since) = owing.unsettled_since.take()
             && let Some(work) = self.source_departure.as_mut()
@@ -1911,7 +1926,7 @@ impl RibManager {
         {
             return None;
         }
-        self.private_pages_allowed(peer, &families, pending)
+        (self.owes_no_resync(peer) && self.private_pages_allowed(peer, &families, pending))
             .then_some(families)
     }
 
@@ -1924,7 +1939,7 @@ impl RibManager {
         pending: Option<&super::LiveSessionRecord>,
     ) -> bool {
         !families.is_empty()
-            && self.owes_no_resync(peer)
+            && !self.outbound_closing
             // Registration installs the credit entry of a waiting session.
             && (pending.is_some() || self.outbound_credit.contains_key(&peer))
             && !self.outbound_prefix_limits.contains_key(&peer)
@@ -1947,6 +1962,21 @@ impl RibManager {
         {
             return;
         }
+        if self.owes_no_resync(peer) && self.open_private_scan(peer) {
+            #[cfg(test)]
+            super::slice_timing::record_work("paged_private_reloads", 1);
+        } else {
+            self.note_paced_fallback(
+                PacedJob::ReloadBuild,
+                PacedFallbackCause::IneligibleShape,
+                peer,
+            );
+        }
+    }
+
+    /// A reload requires a clean client. A resync also visits what a dirty
+    /// client held when it lost its cursor.
+    fn open_private_scan(&mut self, peer: PeerId) -> bool {
         // What a regroup left behind can name rows without a route.
         let residue = self.pending_extra_withdraws.contains_key(&peer)
             || self.pending_group_admitted.contains_key(&peer)
@@ -1958,20 +1988,14 @@ impl RibManager {
         let Some(families) = self.first_table_families(peer).filter(|families| {
             !residue && !returns_to_group && self.private_pages_allowed(peer, families, None)
         }) else {
-            self.note_paced_fallback(
-                PacedJob::ReloadBuild,
-                PacedFallbackCause::IneligibleShape,
-                peer,
-            );
-            return;
+            return false;
         };
         for family in families {
             self.owe_whole_family(peer, family);
         }
         self.unsettle(peer);
         self.loc_rib.start_first_table_scan(peer, true);
-        #[cfg(test)]
-        super::slice_timing::record_work("paged_private_reloads", 1);
+        true
     }
 
     /// The policy of `peer` changed, and what it owes carries the difference.
@@ -3052,7 +3076,12 @@ impl RibManager {
             if family.is_unicast()
                 && owing.keyed_len(family) == 0
                 && self.loc_rib.first_table_open(peer)
-                && (at >= self.owed_rows[index].head() || !self.loc_rib.private_reload_open(peer))
+                && (at >= self.owed_rows[index].head()
+                    || !self.loc_rib.private_reload_open(peer)
+                    || owing
+                        .resync
+                        .as_ref()
+                        .is_some_and(|job| job.walks_old_rows()))
             {
                 // The log follows a first table: its next page is the next
                 // work. A reloaded client has its table, so it gets changes
@@ -3220,6 +3249,9 @@ impl RibManager {
             })
         {
             return false;
+        }
+        if owing.resync.as_ref().is_some_and(|job| job.old.is_some()) {
+            return self.take_old_page(peer);
         }
         if owing.resend_pages && !self.loc_rib.first_table_pages_left(peer) {
             let mut owing = self.take_owing(peer).expect("open first table");
@@ -4345,6 +4377,22 @@ impl RibManager {
         }
     }
 
+    /// As if new keys had pushed `peer`'s unicast cursor off the change log.
+    #[cfg(test)]
+    pub(super) fn lose_change_log(&mut self, peer: PeerId) -> bool {
+        let lost = OwedFamily::UNICAST.into_iter().find(|&family| {
+            self.owing(peer).is_some_and(|owing| {
+                let index = family.unicast_index();
+                self.live_cursor(peer, owing, index).is_some()
+            })
+        });
+        if let Some(family) = lost {
+            self.evict_owed_cursor(PacedJob::OwedRows, peer, family);
+            self.trim_owed_rows();
+        }
+        lost.is_some()
+    }
+
     fn evict_owed_cursor(&mut self, job: PacedJob, peer: PeerId, family: OwedFamily) {
         if self.outbound_channel_gone(peer) {
             self.owing_peers.remove(&peer);
@@ -4366,6 +4414,14 @@ impl RibManager {
         // A regrouped receiver must capture its group's table on the recovery tick.
         if self.grouped_member_of(peer).is_none() {
             let since = self.private_reload_since(peer);
+            if self
+                .owing(peer)
+                .and_then(|owing| owing.resync.as_ref())
+                .is_some_and(|job| job.recovering)
+            {
+                self.initial_member_replays
+                    .require_one_turn(peer, self.outbound_session_ids[&peer]);
+            }
             self.pass_on_resend(peer);
             self.owing_peers.remove(&peer);
             drop(self.take_owing(peer));
@@ -4820,7 +4876,11 @@ impl RibManager {
                 self.drop_gone_dirty_peer(peer);
                 continue;
             }
-            let evicted = self.owed_row_evicted.contains(&peer);
+            let evicted = self.owed_row_evicted.contains(&peer)
+                || self
+                    .owing(peer)
+                    .and_then(|owing| owing.resync.as_ref())
+                    .is_some_and(|job| job.recovering);
             let dirty = self.dirty_peers.contains(&peer);
             let refused = if evicted || dirty {
                 self.sent_close_flush(peer, evicted, dirty)

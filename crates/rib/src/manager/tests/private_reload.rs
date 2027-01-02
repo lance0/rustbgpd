@@ -4,6 +4,8 @@
 //! The tests set the poll budget to zero, so that a poll is one step, except
 //! where [`join_pages`] lets it read several pages.
 
+mod private_resend;
+
 use super::add_path_first_table::records;
 use super::orr_and_held_first_table::{
     CLUSTER_ID, ORR_FEED, PageSizeGuard, Reader, Rng, V4, V6, eor, flipped_square_topology,
@@ -171,6 +173,8 @@ struct Client {
     touched: BTreeSet<Prefix>,
     /// Whether the next read is the first after a stop.
     behind: bool,
+    /// What it held at the last forced resend and was not sent since.
+    resend: BTreeSet<Prefix>,
 }
 
 /// What a client was sent, its denied paths, and the paths that its role
@@ -259,6 +263,7 @@ impl World {
                 stopped: false,
                 touched: BTreeSet::new(),
                 behind: false,
+                resend: BTreeSet::new(),
             });
             world.connect(usize::from(number));
         }
@@ -286,6 +291,7 @@ impl World {
         let state = &mut self.clients[client];
         state.session += 1;
         state.touched.clear();
+        state.resend.clear();
         (state.output, state.wire, state.stopped) = (output, Reader::default(), false);
         let mut up = rr_client_peer_up(
             state.address,
@@ -655,6 +661,24 @@ impl World {
         result.try_recv().unwrap().unwrap();
     }
 
+    /// Send everything again, as `gshut` or `refresh-out` does.
+    fn resend(&mut self, client: usize, operator: bool) -> oneshot::Receiver<()> {
+        let peer = self.peer(client);
+        let (reply, mut accepted) = oneshot::channel();
+        let (done, completion) = oneshot::channel();
+        self.manager.handle_update(if operator {
+            RibUpdate::OperatorRefreshOutbound { peer, reply }
+        } else {
+            RibUpdate::RefreshPeerOutbound {
+                peer,
+                reply,
+                done: Some(done),
+            }
+        });
+        accepted.try_recv().unwrap().unwrap();
+        completion
+    }
+
     fn open(&self, client: usize) -> bool {
         self.manager.loc_rib.first_table_open(self.peer(client))
     }
@@ -683,6 +707,9 @@ impl World {
                     !update.announce.is_empty() || update.unicast_withdrawals().next().is_some(),
                 );
                 state.evpn += update.evpn_announce.len();
+                for route in update.announce.iter() {
+                    state.resend.remove(&route.prefix);
+                }
                 let (manager, touched) = (&self.manager, &state.touched);
                 state.wire.take(&update, &|family, wire| {
                     assert!(
@@ -1801,14 +1828,64 @@ fn hold_event(arms: &mut [World; 2], holds: &mut Rng, met: &mut BTreeMap<&'stati
     }
 }
 
+const RESENDS: [&str; 5] = [
+    "a resend amid the pages",
+    "a resend of a client behind",
+    "a lost log amid a reload",
+    "a lost log amid old rows",
+    "a lost log",
+];
+
+/// Clients are sent everything again, or lose the change log on both arms.
+fn resend_event(
+    arms: &mut [World; 2],
+    asked: &mut Rng,
+    waits: &mut Vec<oneshot::Receiver<()>>,
+    met: &mut BTreeMap<&'static str, usize>,
+) {
+    let client = asked.next(arms[0].clients.len());
+    let (event, count) = (asked.next(6), 1 + asked.next(2));
+    for _ in 0..asked.next(3) {
+        arms.iter_mut().for_each(World::step);
+    }
+    let peer = arms[0].peer(client);
+    let amid = arms[0].open(client);
+    let sweeps = arms[0].manager.reads_old_rows(peer);
+    let behind = arms[0].manager.dirty_peers.contains(&peer);
+    for world in arms {
+        world.finish_delivery();
+        match event {
+            0 | 1 => {
+                for _ in 0..count {
+                    let state = &mut world.clients[client];
+                    state.resend = state.wire.paths(&[V4, V6]).into_keys().collect();
+                    waits.push(world.resend(client, event == 0));
+                }
+                for (at, seen) in [amid, behind].into_iter().enumerate() {
+                    *met.entry(RESENDS[at]).or_default() += usize::from(seen && world.paged);
+                }
+            }
+            2 | 3 if world.manager.lose_change_log(peer) && world.paged => {
+                for (at, seen) in [amid, sweeps, true].into_iter().enumerate() {
+                    *met.entry(RESENDS[2 + at]).or_default() += usize::from(seen);
+                }
+            }
+            _ => {}
+        }
+        world.read();
+        world.assert_status_is_true();
+    }
+}
+
 /// One random history on both arms. `met` counts the events that came amid
 /// the pages of a reload. `beside_hold`: selection of IPv6 is held for
 /// restarting neighbors, which connect, collide and send End-of-RIB in between.
+/// `resends`: clients are also sent everything again and lose the change log.
 #[expect(
     clippy::too_many_lines,
     reason = "one random history with every event, on both arms"
 )]
-fn history(seed: u64, beside_hold: bool, met: &mut BTreeMap<&'static str, usize>) {
+fn history(seed: u64, beside_hold: bool, resends: bool, met: &mut BTreeMap<&'static str, usize>) {
     let kind = KINDS[usize::try_from(seed % 3).unwrap()];
     let mut rng = Rng::new(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
     let number = [1, 2, 3, 4][rng.next(4)];
@@ -1858,6 +1935,8 @@ fn history(seed: u64, beside_hold: bool, met: &mut BTreeMap<&'static str, usize>
     let (mut square, mut step, mut held) = (true, 2, false);
     let mut rest = 5;
     let mut slow = vec![false; clients];
+    let mut asked = Rng::new(seed.wrapping_mul(0xd6e8_feb8_6659_fd93));
+    let mut waits = Vec::new();
     for _ in 0..24 {
         for _ in 0..rng.next(4) {
             arms.iter_mut().for_each(World::step);
@@ -1870,6 +1949,9 @@ fn history(seed: u64, beside_hold: bool, met: &mut BTreeMap<&'static str, usize>
         }
         if beside_hold && holds.next(2) == 0 {
             hold_event(&mut arms, &mut holds, met);
+        }
+        if resends {
+            resend_event(&mut arms, &mut asked, &mut waits, met);
         }
         let client = rng.next(clients);
         let some: Vec<_> = (0..clients).filter(|_| rng.next(3) != 0).collect();
@@ -2017,6 +2099,18 @@ fn history(seed: u64, beside_hold: bool, met: &mut BTreeMap<&'static str, usize>
         }
     }
     arms[0].assert_same(&arms[1], &format!("seed {seed} {kind:?}"));
+    for (client, state) in arms[0].clients.iter().enumerate() {
+        let held = state.wire.paths(&[V4, V6]);
+        let old: Vec<_> = (state.resend.iter().filter(|p| held.contains_key(p))).collect();
+        assert!(
+            !resends || old.is_empty(),
+            "seed {seed} {kind:?}, client {client}: {old:?}"
+        );
+    }
+    for mut done in waits {
+        let ended = Err(oneshot::error::TryRecvError::Closed);
+        assert_eq!(done.try_recv(), ended, "seed {seed}: a slot is still held");
+    }
     if beside_hold {
         for client in 0..clients {
             let wire = &arms[0].clients[client].wire;
@@ -2046,10 +2140,26 @@ fn random_histories_match_one_turn_reloads() {
     // In 1760 a route leaves that was denied to a client before its first page.
     // In 2337 a grace period ends between the pages of a reload.
     for seed in (0..600).chain([1760, 2337]) {
-        history(seed, false, &mut met);
+        history(seed, false, false, &mut met);
     }
     for event in EVENTS {
         assert!(met[event] >= 20, "too few amid a reload: {met:?}");
+    }
+}
+
+/// The same with forced resends and lost change logs in between. A long run
+/// chooses the histories: `RESEND_FIRST=1000 RESEND_SEEDS=3000`.
+#[test]
+fn random_histories_with_resends_match_one_turn_resends() {
+    let _guard = PageSizeGuard::set(3, 12);
+    let mut met = BTreeMap::new();
+    let first = setting("RESEND_FIRST", 0);
+    let seeds = setting("RESEND_SEEDS", 200);
+    (first..first + seeds).for_each(|seed| history(seed, seed % 5 == 4, true, &mut met));
+    eprintln!("{met:?}");
+    for event in RESENDS {
+        let count = met.get(event).copied().unwrap_or(0);
+        assert!(count >= 20 || seeds < 200, "too few: {met:?}");
     }
 }
 
@@ -2061,7 +2171,7 @@ fn random_histories_beside_a_hold_match_one_turn_reloads() {
     let mut met = BTreeMap::new();
     let first = setting("HOLD_FIRST", 0);
     let seeds = setting("HOLD_SEEDS", 100);
-    (first..first + seeds).for_each(|seed| history(seed, true, &mut met));
+    (first..first + seeds).for_each(|seed| history(seed, true, false, &mut met));
     for event in AMID_HOLD {
         let count = met.get(event).copied().unwrap_or(0);
         assert!(count >= 20 || seeds < 100, "too few amid a reload: {met:?}");
