@@ -20,20 +20,25 @@ async fn a_neighbor_that_registers_during_a_pass_stops_additions_to_main() {
     let [there, new] = [v4(24), v4(25)].map(|prefix| route(prefix, ip("192.0.2.1")));
     let mut fib = FakeFib::default();
     let mut owned = FibOwnedState::default();
-    for (churn, wanted, expected) in [
-        (false, vec![&there], vec![there.prefix]),
-        (true, vec![&there, &new], vec![there.prefix]),
-        (true, vec![&new], vec![]),
-        (false, vec![&new], vec![new.prefix]),
+    // Nobody, before the kernel read, and during it.
+    for (registers, wanted, expected) in [
+        ("never", vec![&there], vec![there.prefix]),
+        ("before", vec![&there, &new], vec![there.prefix]),
+        ("during", vec![&there, &new], vec![there.prefix]),
+        ("before", vec![&new], vec![]),
+        ("during", vec![&new], vec![]),
+        ("never", vec![&new], vec![new.prefix]),
     ] {
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(registers == "before"));
+        fib.on_dump = (registers == "during").then(|| changed.clone());
         let rib = rib_with_changing_peer_groups(
             wanted.into_iter().cloned().collect(),
             BTreeMap::new(),
-            Arc::new(std::sync::atomic::AtomicBool::new(churn)),
+            changed,
         );
         reconcile_config_for_test(config.clone(), rib, &mut fib, &mut owned).await;
         let rows: Vec<_> = fib.kernel.routes.keys().map(|key| key.prefix).collect();
-        assert_eq!(rows, expected, "{churn}");
+        assert_eq!(rows, expected, "{registers}");
     }
 }
 
