@@ -120,8 +120,8 @@ struct BmpTarget {
 /// The open block inside `bfd`.
 enum BfdBlock {
     Profile(usize),
-    /// Reported once by its `peer` line, whose indentation is kept.
-    Peer(usize),
+    /// Reported once by its `peer` line.
+    Peer,
 }
 
 /// One peer or group's active address families in source order.
@@ -370,7 +370,7 @@ pub fn parse(input: &str) -> Model {
             if raw.starts_with(char::is_whitespace)
                 || keyword.is_some_and(|word| BFD_KEYWORDS.contains(&word))
             {
-                bfd_line(&mut model, line, raw, &mut bfd_block, &mut state);
+                bfd_line(&mut model, line, text, &mut bfd_block, &mut state);
                 continue;
             }
             in_bfd = false;
@@ -1638,19 +1638,14 @@ fn neighbor_line(
 fn bfd_line(
     model: &mut Model,
     line: usize,
-    raw: &str,
+    text: &str,
     block: &mut Option<BfdBlock>,
     state: &mut ParseState,
 ) {
-    let text = raw.trim();
-    let indent = raw.len() - raw.trim_start().len();
     let words: Vec<&str> = text.split_whitespace().collect();
     match words.as_slice() {
-        // Inside a `peer` block the line attaches a profile, it defines none.
-        ["profile", _] if matches!(*block, Some(BfdBlock::Peer(peer)) if indent > peer || indent == 0) =>
-        {
-            return;
-        }
+        // Until the peer's `exit` the line attaches a profile, it defines none.
+        ["profile", _] if matches!(block, Some(BfdBlock::Peer)) => return,
         ["profile", name] => {
             let position = model.bfd_profiles.iter().position(|p| p.name == *name);
             *block = Some(BfdBlock::Profile(position.unwrap_or_else(|| {
@@ -1662,7 +1657,7 @@ fn bfd_line(
             return;
         }
         ["peer", ..] => {
-            *block = Some(BfdBlock::Peer(indent));
+            *block = Some(BfdBlock::Peer);
             skip(
                 model,
                 line,
