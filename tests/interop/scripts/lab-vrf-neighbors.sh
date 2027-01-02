@@ -218,8 +218,23 @@ no_routes() {
   local out
   out=$(routes "$1") && [[ -z $out ]]
 }
-established() { # label count
-  [ "$(metric | grep '^bgp_peer_session_established{' | grep -F "peer=\"$1" | grep -c ' 1$')" = "$2" ]
+established() { # one peer label prefix per table, empty for global
+  local sessions prefix
+  sessions=$(metric | grep '^bgp_peer_session_established{' | grep ' 1$') || return 1
+  for prefix in "$@"; do
+    [[ $sessions == *"peer=\"${prefix}192.0.2.2\""* && $sessions == *"peer=\"${prefix}fd00:2::2\""* ]] || return 1
+  done
+}
+no_neighbors() {
+  local neighbors
+  neighbors=$(rbgp neighbor) && [[ $neighbors != *blue* ]]
+}
+no_blue() {
+  local vrfs
+  vrfs=$(rbgp vrf) && [[ $vrfs != *blue* ]] && no_neighbors
+}
+blue_up() { # address expected-port-pattern (ss: local peer)
+  rb ss -Htn state established | awk '$3 ~ /%vrf-blue:/ {print $3, $4}' | grep -F "$1" | grep -qE "$2"
 }
 wait_for 40 "three neighbors at one address fill three kernel tables" all_routes
 metric >"$ART/metrics.txt"
@@ -334,7 +349,9 @@ for _ in $(seq 1 40); do
   has_routes 1001 10.11.0.0/24 "$BLUE" || fail "the restart took the blue routes away"
   sleep 0.2
 done
-recovered() { established vrf=blue/ 2 && established vrf=red/ 2 && all_routes; }
+recovered() {
+  established '' vrf=blue/ vrf=red/ && all_routes
+}
 wait_for 40 "routes stay over a crash and the neighbors return" recovered
 if [ "${WITH_RELOADS:-0}" = 1 ]; then
   cp "$ART/rb.toml" "$ART/rb-all.toml"
@@ -355,7 +372,6 @@ import socket
 try: socket.create_connection(("192.0.2.1", 179), 3)
 except ConnectionRefusedError: raise SystemExit(0)
 raise SystemExit(1)'; }
-  no_blue() { ! rbgp vrf | grep -q blue && ! rbgp neighbor | grep -q blue; }
 
   before=$(moves vrf=blue)
   without blue; reload
@@ -421,9 +437,6 @@ exec(code)
 open(target, "w").write("".join(blocks))
 PY
   }
-  blue_up() { # address expected-port-pattern (ss: local peer)
-    rb ss -Htn state established | awk '{print $3, $4}' | grep -F "$1" | grep -qE "$2"
-  }
   f_bit() { vty 'show bgp neighbors 192.0.2.1 json' | tee "$ART/frr-neighbor.txt" | python3 -c '
 import json, sys
 info = next(iter(json.loads("{" + sys.stdin.read().split("{", 1)[1]).values()))["gracefulRestartInfo"]
@@ -444,7 +457,7 @@ print(info["ipv4Unicast"]["fBit"])'; }
   pass "a later stop leaves that record alone"
   run_daemon; wait_for 40 "it starts without blue" has_routes 100 10.10.0.0/24 "$GLOBAL"
   edit 'blocks = [b for b in blocks if not of(b, "fib_tables")]'; reload
-  wait_for 40 "blue returns without a kernel table" established vrf=blue/ 2
+  wait_for 40 "blue returns without a kernel table" established vrf=blue/
   no_routes 1001 || fail "a route in the table of blue"
   [ "$(f_bit)" = False ] || { vty 'show bgp neighbors 192.0.2.1 json' | grep -A12 gracefulRestartInfo; fail "F bit: $(f_bit)"; }
   pass "its OPEN does not claim that forwarding went on"
@@ -509,7 +522,6 @@ blocks.insert(first, "[peer_groups.customers]\nhold_time = 9\nimport_policy_chai
   own_only() { [ "$(rib --vrf blue -a ipv4_unicast)" = 10.11.0.0/24 ]; }
   wait_for 40 "the second step adds the neighbors with their group and policy" own_only
   rbgp config abort blue || fail "the abort"
-  no_neighbors() { ! rbgp neighbor | grep -q blue; }
   wait_for 20 "the abort removes the neighbors and keeps the VRF" no_neighbors
   rbgp vrf | grep -q blue || fail "the abort took the VRF"
   apply /art/step2.toml || fail "the second step again"
