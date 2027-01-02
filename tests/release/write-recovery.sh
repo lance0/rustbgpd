@@ -8,8 +8,13 @@ lab=tests/interop/stop-at-every-write
 uv pip install --offline --python 3.12 --target "$work" grpcio-tools==1.86.1 googleapis-common-protos==1.76.0
 # The interposer needs renames through libc. Keep the candidate's own daemon.
 target=$(realpath -m "${CARGO_TARGET_DIR:-target}/write-recovery")
-RUSTFLAGS="${RUSTFLAGS:-} --cfg rustix_use_libc" \
-    cargo build --locked --target-dir "$target" -p rustbgpd --bin rustbgpd
+# Cargo ignores RUSTFLAGS when CARGO_ENCODED_RUSTFLAGS is set, even empty.
+if [[ ${CARGO_ENCODED_RUSTFLAGS+x} == x ]]; then
+    export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}--cfg"$'\x1f'rustix_use_libc
+else
+    export RUSTFLAGS="${RUSTFLAGS:-} --cfg rustix_use_libc"
+fi
+cargo build --locked --target-dir "$target" -p rustbgpd --bin rustbgpd
 cc -Wall -Werror -shared -fPIC -pthread "$lab/io.c" -o "$work/io.so"
 docker run --rm --network none --name "$name" --init --user "$(id -u):$(id -g)" \
     -v "$work:/deps:ro" -v "$PWD/tests:/repo/tests:ro" -v "$PWD/proto:/repo/proto:ro" \

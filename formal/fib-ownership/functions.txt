@@ -1,9 +1,12 @@
-reviewed: 87770e9d99bf3fcb
+reviewed: 5f9acb5fa5f4fe09
 src/fib.rs resolve_in_flight cccd8b68a2a04932
 src/fib.rs FibKernelSnapshot::unsettled_keys 44215fa68819b8bd
+src/fib.rs FibKernelSnapshot::observe_foreign_main 1e506f1d09e1969e
+src/fib.rs FibKernelSnapshot::settle_kept_out 0ad24b1764e703df
 src/fib.rs FibKernelSnapshot::update_key c6752e45a1d96170
 src/fib.rs FibKernelSnapshot::contains_owned ec1acaf23c8f8894
 src/fib.rs FibKernelSnapshot::delete_conflict 5ad8519972725c2a
+src/fib.rs plan_unchanged 77b92aacd6acc3f0
 src/fib.rs compute_fib_diff 88383a22262f355f
 src/fib.rs plan_withdrawal e90b924076f58e7e
 src/fib.rs record_fib_success cefb704e240e3c05
@@ -41,3 +44,4 @@ src/fib_runtime/continuity.rs matches_echo c85e7b01514bbc67
 src/fib_runtime/delta_receipt.rs apply_loaded 8a828c0bad7f45a4
 src/fib_runtime/delta_receipt.rs Journal::stage 1431b182997bd497
 src/fib_runtime/delta_receipt.rs Journal::settled 46e657ff360c2611
+src/fib_runtime/continuity.rs outside_reservations ab90c4c51c36bf3e

@@ -2962,7 +2962,7 @@ tests:
       - series: 'bgp_next_hop_tracking_unreachable{instance="rr3:9179"}'
         values: "3x10"
     alert_rule_test:
-      - eval_time: 1m
+      - eval_time: 2m30s
         alertname: BgpNextHopTrackingDegraded
         exp_alerts: []
       - eval_time: 3m
