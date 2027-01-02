@@ -8,7 +8,7 @@ fn recursive_config() -> FibRuntimeConfig {
     cfg
 }
 
-fn cover(gateway: Option<IpAddr>) -> Cover {
+pub(super) fn cover(gateway: Option<IpAddr>) -> Cover {
     Cover {
         prefix_len: 24,
         metric: 10,
@@ -23,7 +23,10 @@ fn cover(gateway: Option<IpAddr>) -> Cover {
     }
 }
 
-fn round(table: u32, entries: impl IntoIterator<Item = (IpAddr, Option<Cover>)>) -> Snapshot {
+pub(super) fn round(
+    table: u32,
+    entries: impl IntoIterator<Item = (IpAddr, Option<Cover>)>,
+) -> Snapshot {
     Snapshot {
         routes: Arc::new(
             entries

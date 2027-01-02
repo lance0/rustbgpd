@@ -1172,9 +1172,10 @@ impl FibKernelSnapshot {
                 metric,
                 prefix,
             };
-            // At our own metric an owned key is drift, which the diff settles.
-            let owns = owned.routes.contains_key(&key) || owned.in_flight.contains_key(&key);
-            if owns && row.metric != metric || !owns && intent.routes.contains_key(&key) {
+            if owned.routes.contains_key(&key)
+                || owned.in_flight.contains_key(&key)
+                || intent.routes.contains_key(&key)
+            {
                 let why = self
                     .kept_out
                     .entry(key)
@@ -6035,7 +6036,7 @@ mod tests {
         for (owns, wants, theirs) in [false, true]
             .into_iter()
             .flat_map(|owns| [(owns, false), (owns, true)])
-            .flat_map(|(owns, wants)| [0, 100, 300].map(|metric| (owns, wants, metric)))
+            .flat_map(|(owns, wants)| [0, 100, 200, 300].map(|metric| (owns, wants, metric)))
         {
             let mut owned = FibOwnedState::default();
             let mut kernel = FibKernelSnapshot::default();

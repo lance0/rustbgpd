@@ -4164,7 +4164,10 @@ pub struct FibTableConfig {
     #[schemars(range(min = 1))]
     pub table_id: u32,
     /// Kernel route metric for daemon-owned rows. Linux treats zero as unset.
-    #[schemars(range(min = 1))]
+    // Validation refuses an omitted metric together with everything else that
+    // is missing.
+    #[serde(default)]
+    #[schemars(!default, range(min = 1))]
     pub metric: u32,
     /// Kernel route protocol number written on daemon-owned rows and used to
     /// recognize drift. Default 186 (`RTPROT_BGP`, or `proto bgp`).

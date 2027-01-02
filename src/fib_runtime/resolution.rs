@@ -30,6 +30,7 @@ mod linux {
     use std::collections::{BTreeSet, btree_map::Entry};
     use std::{
         collections::{HashMap, HashSet},
+        net::IpAddr,
         sync::Arc,
     };
     use tokio::sync::watch;
@@ -233,6 +234,12 @@ mod linux {
                     }
                 }
             }
+        }
+
+        /// The BGP next hops of all tracked routes, also of those that wait or
+        /// have no path.
+        pub(in crate::fib_runtime) fn next_hops(&self) -> impl Iterator<Item = IpAddr> + '_ {
+            self.index.users.keys().map(|key| key.addr)
         }
     }
 

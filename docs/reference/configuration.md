@@ -7924,10 +7924,11 @@ What rustbgpd does in `main` and not in other tables:
   them.
 - **A route that would take over the path to a neighbor or next hop stays out**
   (`covers_neighbor_or_next_hop`): one that covers its address and is more
-  specific than the host's own route to it. To use the prefix anyway, add a
-  static route to that address. A dynamic neighbor counts while it is connected.
-  After it disconnects, such a route from another neighbor can come in and keep
-  it away: deny the subnets of your `[[dynamic_neighbors]]` in the table policy.
+  specific than the host's own route to it. With `resolve_via_table` this holds
+  for the next hop from BGP and for the gateway that leads to it. To use the
+  prefix anyway, add a static route to that address. A dynamic neighbor counts
+  while it is connected. After it disconnects, such a route from another
+  neighbor can come in and keep it away: deny the subnets of your `[[dynamic_neighbors]]` in the table policy.
 - **Only one rustbgpd in a network namespace** can use `main`. A second one
   logs an error and installs nothing there. `sudo ss -xlp | grep rustbgpd-main-table`
   shows the first. Any local program, even without root, can take that name
