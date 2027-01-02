@@ -3948,6 +3948,8 @@ pub enum RibUpdate {
         four_octet_as: bool,
         /// Families for which the peer may send Add-Path paths.
         add_path_receive_families: Vec<(Afi, Safi)>,
+        /// Address families the session negotiated.
+        negotiated_families: Vec<(Afi, Safi)>,
     },
     /// Install or remove the live BMP event taps. A stream passed as `None`
     /// is disconnected and releases the framing it owned; the reply follows
@@ -3981,6 +3983,8 @@ pub enum RibUpdate {
         four_octet_as: bool,
         /// Families for which the peer may send Add-Path paths.
         add_path_receive_families: Vec<(Afi, Safi)>,
+        /// Address families the session negotiated.
+        negotiated_families: Vec<(Afi, Safi)>,
     },
     /// Stage policy identity before the matching `PeerUp`, or update an
     /// existing live session's retained identity. Only the current session
@@ -6235,6 +6239,8 @@ pub struct PeerBmpRibInPostContext {
     pub four_octet_as: bool,
     /// Families for which the peer may send Add-Path paths.
     pub add_path_receive_families: Vec<(Afi, Safi)>,
+    /// Address families the session negotiated.
+    pub negotiated_families: Vec<(Afi, Safi)>,
 }
 
 impl PeerBmpRibInPostContext {

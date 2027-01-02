@@ -57,6 +57,7 @@ impl PeerSession {
             connection_id: self.bmp_connection,
             four_octet_as: negotiated.four_octet_as,
             add_path_receive_families: self.add_path_receive_families.clone(),
+            negotiated_families: negotiated.negotiated_families.clone(),
         })
     }
 

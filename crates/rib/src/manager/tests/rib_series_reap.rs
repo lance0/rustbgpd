@@ -259,6 +259,7 @@ fn bmp_registration_seeds_after_a_reap_between_staging_and_peer_up() {
         connection_id: 2,
         four_octet_as: true,
         add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_families: vec![(Afi::Ipv4, Safi::Unicast)],
     });
     metrics.reap_rib_peer_series(&label);
     assert!(!series(&metrics, &label).contains(&reason("batch_over_limit")));

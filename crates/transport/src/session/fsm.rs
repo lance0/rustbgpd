@@ -1860,6 +1860,7 @@ impl PeerSession {
                                 .as_ref()
                                 .is_some_and(|n| n.four_octet_as),
                             add_path_receive_families: self.add_path_receive_families.clone(),
+                            negotiated_families: self.negotiated_families().to_vec(),
                         });
                     }
 

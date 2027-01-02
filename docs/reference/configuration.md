@@ -7102,9 +7102,10 @@ withdrawal or End-of-RIB has the time when the daemon made the message.
 
 **Collector-connect and Peer Up table sync.** On collector bootstrap
 completion, cached Peer Up messages are followed by a chunked table covering
-every live cached neighbor and its IPv4/IPv6 unicast and VPNv4/VPNv6 families,
-closed per neighbor and family with L=1 End-of-RIB markers; then live deltas
-continue. A Peer Up while connected requests the same table for that
+every live cached neighbor and the IPv4/IPv6 unicast and VPNv4/VPNv6 families
+that neighbor negotiated, closed per negotiated family with L=1 End-of-RIB
+markers; then live deltas continue. A family the session did not negotiate is
+skipped without an End-of-RIB. A Peer Up while connected requests the same table for that
 neighbor only. Without a collector monitoring `rib_in_pre`, the daemon does not
 mirror raw pre-policy UPDATEs. Live messages wait only while a part
 of a table (about 256 rows) is read and sent, then go out before the next part.
