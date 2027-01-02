@@ -4907,8 +4907,10 @@ clearing the alert does not prove that a particular route was removed.
 
 `BgpFibKernelFailures` fires while Linux refuses route changes, also when the
 daemon has no `CAP_NET_ADMIN` and no route yet. `BgpFibRoutesRejected` fires
-while BGP routes are missing from Linux because another program has the prefix
-or the table is at its limit. Both need 6 minutes, so a failure that the next
+while BGP routes are missing from Linux because another program has the prefix,
+the table is at its limit or Linux has no route to the next hop. List them with
+`rbgp rib fib --reason REASON`, where `REASON` is the alert's `reason` label.
+Both need 6 minutes, so a failure that the next
 pass repairs does not fire them. `/readyz` and `healthy` in `rbgp health` describe
 BGP only: both stay green in these cases. `rbgp health` adds a `Kernel tables`
 line if the daemon found at startup that no route can be installed. The line

@@ -623,9 +623,11 @@ groups:
       - alert: BgpFibRoutesRejected
         # Each pass counts a rejected route again, at least every 30 seconds.
         # `for` is longer than the window, as above. Routes that an allow-list
-        # leaves out are not a fault.
+        # leaves out are not a fault. A route whose next hop Linux cannot
+        # reach raises only the gauge.
         expr: >-
           sum by (instance, job, reason) (increase(bgp_fib_routes_rejected_total{reason=~"foreign_route_exists|owned_route_drifted|route_limit_exceeded|next_hop_family_unsupported|link_local_next_hop_scope_missing"}[5m])) > 0
+          or label_replace(sum by (instance, job) (bgp_fib_routes_unresolved), "reason", "next_hop_unresolved", "", "") > 0
         for: 6m
         labels:
           severity: warning
@@ -634,7 +636,8 @@ groups:
           description: >-
             owned_route_drifted or foreign_route_exists means another program
             has a route for the same prefix. route_limit_exceeded means the
-            table is at max_routes. Run rbgp rib fib --state rejected.
+            table is at max_routes. next_hop_unresolved means Linux has no
+            route to the next hop. Run rbgp rib fib --reason {{ $labels.reason }}.
 
       - alert: RpkiVrpTableEmpty
         # Series only exist once an RTR cache has delivered data, so

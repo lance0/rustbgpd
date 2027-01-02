@@ -1693,6 +1693,7 @@ fn fib_rejected_check(reason: &str, meaning: &str, rows: &ListFibRoutesResponse)
 }
 
 /// Tables that no traffic uses, and wanted routes that are not in Linux now.
+/// A failed route query ends the search but keeps the checks before it.
 async fn fib_table_checks(
     connection: &Connection,
     budget: Duration,
@@ -1728,10 +1729,19 @@ async fn fib_table_checks(
             page_size: 1,
             ..Default::default()
         };
-        let rows = rpc_with_timeout("ListFibRoutes", budget, client.list_fib_routes(request))
-            .await?
-            .into_inner();
-        checks.extend(fib_rejected_check(reason, meaning, &rows));
+        match rpc_with_timeout("ListFibRoutes", budget, client.list_fib_routes(request)).await {
+            Ok(rows) => checks.extend(fib_rejected_check(reason, meaning, &rows.into_inner())),
+            Err(error) => {
+                checks.push(collection_check(
+                    "fib_routes",
+                    "ListFibRoutes",
+                    false,
+                    &format!("BGP routes missing from Linux, from reason {reason} on"),
+                    &error,
+                ));
+                break;
+            }
+        }
     }
     Ok(checks)
 }
@@ -6797,7 +6807,7 @@ async fn run_with_deadlines(
                 Err(error) => {
                     let check = collection_check(
                         "fib",
-                        "ListFibTables or ListFibRoutes",
+                        "ListFibTables",
                         false,
                         "whether traffic uses the FIB tables, and BGP routes missing from Linux",
                         &error,
@@ -14604,6 +14614,49 @@ paths = ["x"]
             let detail = check["detail"].as_str().unwrap();
             assert!(detail.starts_with("1 BGP route(s)"), "{detail}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_route_query_keeps_the_fib_checks_before_it() {
+        use rustbgpd_api::proto as api;
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        *server.state.fib_table_response.lock().await = Some(api::ListFibTablesResponse {
+            tables: vec![api::FibTableConfig {
+                name: "edge".into(),
+                table_id: 1000,
+                families: vec!["ipv4_unicast".into()],
+                ..Default::default()
+            }],
+            runtime_available: true,
+            lookups: vec![api::FibTableLookup {
+                table_id: 1000,
+                ipv4: api::FibLookupRule::None.into(),
+                ipv6: api::FibLookupRule::None.into(),
+            }],
+        });
+        *server.state.fib_routes.lock().await = vec![api::FibRouteStatus {
+            reason: "route_limit_exceeded".into(),
+            state: api::FibRouteState::Rejected.into(),
+            ..Default::default()
+        }];
+        *server.state.fib_routes_fail_reason.lock().await = Some("owned_route_drifted".into());
+        let (code, manifest) =
+            run_doctor(&server.addr, &dir.path().join("bundle.tar.gz"), None).await;
+        assert_eq!(code, 0);
+        for name in [
+            "fib.table.edge.ipv4.lookup_rule",
+            "fib.route_limit_exceeded",
+            "collect.fib_routes",
+        ] {
+            assert_eq!(manifest_check(&manifest, name)["status"], "warn", "{name}");
+        }
+        let detail = manifest_check(&manifest, "collect.fib_routes")["detail"].clone();
+        assert!(
+            detail.as_str().unwrap().contains("owned_route_drifted"),
+            "{detail}"
+        );
+        let checks = manifest["checks"].as_array().unwrap();
+        assert!(checks.iter().all(|check| check["name"] != "collect.fib"));
     }
 
     #[tokio::test]
