@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 from threading import Thread
 import time
 
@@ -14,7 +15,7 @@ from power import snapshot
 
 
 class Lab:
-    boot = stopping = armed = hit = cleaned = recorded = False
+    boot = stopping = armed = hit = cleaned = recorded = unseen = False
     process = channel = failure = None
     ok = None
 
@@ -42,6 +43,7 @@ prometheus_addr = "127.0.0.1:0"
 
     def control(self, sock):
         published = False
+        stage = None
         handles = {}
         unlinked = {}
         with sock:
@@ -82,8 +84,13 @@ prometheus_addr = "127.0.0.1:0"
                     # adds a row, whose final directory sync ends that writer.
                     if not self.armed and path.parent == self.state / 'config-history' and op == 'rename':
                         published = result == b'+'
-                    if not self.armed and op == 'sync' and path == self.state / 'config-history' and published:
-                        self.recorded = result == b'+'
+                    if not self.armed and path.parent == self.state / 'config-history' and op in ('create', 'delete'):
+                        stage = path if op == 'create' else None
+                    if not self.armed and op == 'sync' and path == self.state / 'config-history':
+                        if published:
+                            self.recorded = result == b'+'
+                        elif stage and not stage.exists():
+                            self.unseen = True  # Its rename did not pass through the library.
                     sock.send(b'x' if self.hit and self.mode == 'after' else b'.')
                     if (active and op == 'sync' and len(self.events) > 1
                             and self.events[-2] in (('delete', Path('state/commit-confirm-v3-prior.cleanup')),
@@ -133,7 +140,10 @@ prometheus_addr = "127.0.0.1:0"
                 return s
         text = self.until(ready)
         if not clean and not self.boot:
-            self.until(lambda: self.recorded)
+            self.until(lambda: self.recorded or self.unseen)
+            if self.unseen:
+                sys.exit("the daemon renames files without libc: it was built without "
+                         "RUSTFLAGS='--cfg rustix_use_libc' (see README.md)")
         bound = next(json.loads(line)['fields'] for line in text.splitlines() if 'BGP listener bound' in line)
         self.port = int(bound['addr'].split(':')[-1])
         self.channel = grpc.insecure_channel(self.addr, options=[('grpc.default_authority', 'localhost'),

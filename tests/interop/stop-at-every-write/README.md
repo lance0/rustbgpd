@@ -1,13 +1,14 @@
 # Stop at every write
 
-Interrupt a daemon file operation, then start the ordinary binary on the same disk image.
+Interrupt a daemon file operation, then start the daemon without the fault library on the same disk image.
 Run in a disposable Linux x86-64 container with glibc, loopback only, a private writable
 scratch filesystem that supports hard links, and a non-root user. No published ports or
 kernel routing privileges are needed. Use Python 3.11 or newer, `grpcio-tools`,
 `googleapis-common-protos`, a C compiler and both binaries from the same build.
 
 ```sh
-cargo build --locked --profile ci --bin rustbgpd --bin rbgp
+RUSTFLAGS='--cfg rustix_use_libc' cargo build --locked --profile ci \
+    --target-dir target/write-recovery --bin rustbgpd --bin rbgp
 lab=tests/interop/stop-at-every-write/run.py
 python3 "$lab"                         # short selection across all cases
 python3 "$lab" --mode trace            # numbered control operations only
@@ -15,6 +16,11 @@ python3 "$lab" --all                   # every point; takes several minutes
 python3 "$lab" --all revert confirm    # just these cases
 python3 "$lab" --mode power --point 4 --samples 8 confirm
 ```
+
+The interposer sees only calls that go through libc. By default `rustix` calls the
+kernel directly, which hides the daemon's no-replace renames. The flag makes it use
+libc; the daemon's own code is the same. The separate target directory keeps the
+ordinary binaries. The driver stops at the first start if it misses a rename.
 
 `--bin DIR` changes the binary directory. `--library FILE` accepts a prebuilt `io.c`
 (`cc -shared -fPIC -pthread`); otherwise the driver builds it in scratch space.

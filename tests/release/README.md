@@ -104,7 +104,7 @@ The [release checklist](../../docs/project/release-checklist.md) still governs t
 | srv6-netns | Four namespace tests | Minutes plus build | Require the inner tests for SRv6 forwarding, VRF route observation and VRF replacement to pass. |
 | monitoring | Two instances, fault sequence and replay | 3–10 min | Query dashboards and check alert firing and recovery. Leave million-route timing to scale runs. |
 | host-and-network-trouble | All fault histories | 5–25 min | Check recovery from resource, link, storage and clock faults. |
-| stop-at-every-write | Default points in all cases | 1–5 min | Interrupt file operations and boot the ordinary daemon on each recovered image. |
+| stop-at-every-write | Default points in all cases | 1–5 min plus build | Interrupt file operations and boot the daemon without faults on each recovered image. Builds its own daemon in `target/write-recovery`, with file renames through libc. |
 | RTR TCP MD5 | Three cache cases | 1 min | Check authenticated cache sync and refusal without a matching key. |
 | library-crates | All wire feature combinations | 3–10 min | Compile an external MSRV consumer against unpacked packages. |
 | rrtransport smoke | Two sessions, 100 routes | 1–5 min | Match staged and decoded route sets in one update group. |
