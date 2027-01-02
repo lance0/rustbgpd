@@ -2026,7 +2026,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             summary.as_str(),
-            "version=1 chunk_count=1 candidate_bytes=3 expected_runtime_snapshot_token_present=true confirm_id_present=true outcome=applied"
+            "version=1 chunk_count=1 candidate_bytes=3 expected_runtime_snapshot_token_present=true client_request_id=stream-deploy comment_present=true confirm_id_present=true outcome=applied"
         );
         for secret in ["abc", token_text.as_str(), "streamed apply"] {
             assert!(!summary.as_str().contains(secret));
@@ -2081,7 +2081,7 @@ mod tests {
         let handle = observer.lock().unwrap().clone().unwrap();
         assert_eq!(
             handle.summary().unwrap().as_str(),
-            "version=0 chunk_count=0 candidate_bytes=0 expected_runtime_snapshot_token_present=false confirm_id_present=false outcome=executor_unavailable"
+            "version=0 chunk_count=0 candidate_bytes=0 expected_runtime_snapshot_token_present=false client_request_id= comment_present=false confirm_id_present=false outcome=executor_unavailable"
         );
         drop(held);
         let calls = Arc::new(AtomicUsize::new(0));

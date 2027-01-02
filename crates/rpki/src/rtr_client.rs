@@ -423,6 +423,8 @@ pub(crate) enum VrpUpdate {
 pub struct RtrClientConfig {
     /// TCP address of the RTR cache server.
     pub server_addr: SocketAddr,
+    /// Operator-configured cache label for logs; None uses `server_addr`.
+    cache_label: Option<String>,
     /// Seconds between Serial Query polls. Values below the RFC 8210 §6
     /// minimum of 1 second are raised to 1 second with a warning; no upper
     /// bound is applied to the configured value.
@@ -462,11 +464,19 @@ impl RtrClientConfig {
     pub const fn new(server_addr: SocketAddr) -> Self {
         Self {
             server_addr,
+            cache_label: None,
             refresh_interval: 3600,
             retry_interval: 600,
             expire_interval: 7200,
             max_expire_interval: None,
         }
+    }
+
+    /// Set the operator-configured name shown in RTR client logs.
+    #[must_use]
+    pub fn with_cache_label(mut self, label: impl Into<String>) -> Self {
+        self.cache_label = Some(label.into());
+        self
     }
 }
 
@@ -486,6 +496,8 @@ pub enum RecordLimitKind {
 /// reconnects on failure.
 pub struct RtrClient {
     config: RtrClientConfig,
+    /// Operator-configured cache label shown in logs.
+    cache_label: String,
     /// The cache epoch backing the currently held data, if any.
     epoch: Option<CacheEpoch>,
     enhanced_tx: CacheUpdateHandle,
@@ -573,11 +585,11 @@ pub(crate) async fn catch_panic<F: Future>(future: F) -> Option<F::Output> {
 /// with no delay. A retry above its maximum would, before any End of Data
 /// has lowered it, park the reconnect sleep at tokio's far-future deadline
 /// so the client never retried.
-fn configured_interval(server: SocketAddr, timer: &'static str, value: u64, max: u64) -> Duration {
+fn configured_interval(cache: &str, timer: &'static str, value: u64, max: u64) -> Duration {
     let bounded = value.clamp(REFRESH_RETRY_MIN_SECS, max);
     if bounded != value {
         warn!(
-            server = %server,
+            cache = %cache, server = %cache,
             timer,
             value,
             bounded,
@@ -595,7 +607,7 @@ fn configured_interval(server: SocketAddr, timer: &'static str, value: u64, max:
 /// cache can legally indicate, and a deadline the timer can represent. A
 /// non-zero value below the minimum is kept, as at End of Data: expiring
 /// early is safe.
-fn configured_expire(server: SocketAddr, timer: &'static str, value: u64) -> u64 {
+fn configured_expire(cache: &str, timer: &'static str, value: u64) -> u64 {
     let bounded = if value == 0 {
         EXPIRE_MIN_SECS
     } else {
@@ -603,7 +615,7 @@ fn configured_expire(server: SocketAddr, timer: &'static str, value: u64) -> u64
     };
     if bounded != value {
         warn!(
-            server = %server,
+            cache = %cache, server = %cache,
             timer,
             value,
             bounded,
@@ -627,21 +639,25 @@ impl RtrClient {
     #[must_use]
     pub fn new(mut config: RtrClientConfig, updates: CacheUpdateHandle) -> Self {
         let server = config.server_addr;
+        let cache_label = config
+            .cache_label
+            .clone()
+            .unwrap_or_else(|| server.to_string());
         config.max_expire_interval = config
             .max_expire_interval
-            .map(|max| configured_expire(server, "max_expire", max));
-        let expire = configured_expire(server, "expire", config.expire_interval);
+            .map(|max| configured_expire(&cache_label, "max_expire", max));
+        let expire = configured_expire(&cache_label, "expire", config.expire_interval);
         Self {
             // No refresh ceiling: refresh is first used after an End of
             // Data, which keeps it below the bounded expire.
             refresh_interval: configured_interval(
-                server,
+                &cache_label,
                 "refresh",
                 config.refresh_interval,
                 u64::MAX,
             ),
             retry_interval: configured_interval(
-                server,
+                &cache_label,
                 "retry",
                 config.retry_interval,
                 RETRY_MAX_SECS,
@@ -655,6 +671,7 @@ impl RtrClient {
             data_expires_at: None,
             enhanced_tx: updates,
             config,
+            cache_label,
             epoch: None,
             negotiated_version: crate::rtr_codec::RTR_VERSION_2,
             negotiation_complete: false,
@@ -672,6 +689,13 @@ impl RtrClient {
             dialer: None,
             last_peer: None,
         }
+    }
+
+    /// Address of the latest connection, or the configured label before the
+    /// first one.
+    fn server_label(&self) -> String {
+        self.last_peer
+            .map_or_else(|| self.cache_label.clone(), |peer| peer.to_string())
     }
 
     /// Cap the RPKI records this cache may hold at `max_records` and charge
@@ -867,7 +891,7 @@ impl RtrClient {
                 Some(Ok(())) => {}
                 Some(Err(e)) => {
                     warn!(
-                        server = %self.config.server_addr,
+                        cache = %self.cache_label, server = %self.server_label(),
                         error = %e,
                         "RTR connection failed"
                     );
@@ -891,7 +915,7 @@ impl RtrClient {
     /// delivered data never lacks a deadline.
     async fn restart_after_panic(&mut self) {
         error!(
-            server = %self.config.server_addr,
+            cache = %self.cache_label, server = %self.server_label(),
             "RTR client panicked; restarting its session with the held data retained"
         );
         if let Some(observer) = &self.restart_observer {
@@ -937,7 +961,7 @@ impl RtrClient {
     fn prepare_fresh_connection_attempt(&mut self) {
         if self.take_resync_request() {
             info!(
-                server = %self.config.server_addr,
+                cache = %self.cache_label, server = %self.server_label(),
                 "RTR resynchronization requested by the VRP manager; next query is a Reset Query"
             );
         }
@@ -977,7 +1001,7 @@ impl RtrClient {
         })
         .await;
         info!(
-            server = %self.config.server_addr,
+            cache = %self.cache_label, server = %self.server_label(),
             rtr_version = self.negotiated_version,
             "RTR connected"
         );
@@ -993,7 +1017,7 @@ impl RtrClient {
                 })
                 .await;
                 info!(
-                    server = %self.config.server_addr,
+                    cache = %self.cache_label, server = %self.server_label(),
                     error = %LoggableRtrError(&error),
                     "RTR v2 negotiation failed, falling back to v1 (no ASPA)"
                 );
@@ -1010,7 +1034,7 @@ impl RtrClient {
             }
 
             warn!(
-                server = %self.config.server_addr,
+                cache = %self.cache_label, server = %self.server_label(),
                 error = %LoggableRtrError(&error),
                 "RTR session ended"
             );
@@ -1109,14 +1133,14 @@ impl RtrClient {
                 })
                 .await;
                 info!(
-                    server = %self.config.server_addr,
+                    cache = %self.cache_label, server = %self.server_label(),
                     rtr_version = self.negotiated_version,
                     "RTR reconnected with fallback version"
                 );
                 if let Err(error) = self.run_session(&mut stream).await {
                     drop(stream);
                     warn!(
-                        server = %self.config.server_addr,
+                        cache = %self.cache_label, server = %self.server_label(),
                         error = %LoggableRtrError(&error),
                         "RTR session ended after v1 fallback"
                     );
@@ -1140,7 +1164,7 @@ impl RtrClient {
             }
             Err(error) => {
                 warn!(
-                    server = %self.config.server_addr,
+                    cache = %self.cache_label, server = %self.server_label(),
                     error = %error,
                     "RTR reconnection for v1 fallback failed"
                 );
@@ -1303,7 +1327,7 @@ impl RtrClient {
                 && parse_buf[1] == crate::rtr_codec::PDU_SERIAL_NOTIFY
             {
                 debug!(
-                    server = %self.config.server_addr,
+                    cache = %self.cache_label, server = %self.server_label(),
                     version = parse_buf[0],
                     "RTR Serial Notify before negotiation completed (ignored)"
                 );
@@ -1409,7 +1433,7 @@ impl RtrClient {
             let mut expire = self.bounded_timer("expire", u64::from(expire), EXPIRE_MAX_SECS);
             if expire < EXPIRE_MIN_SECS {
                 warn!(
-                    server = %self.config.server_addr,
+                    cache = %self.cache_label, server = %self.server_label(),
                     expire,
                     minimum = EXPIRE_MIN_SECS,
                     "RTR End of Data expire interval below the §6 minimum (using as-is: expiring early is safe)"
@@ -1419,7 +1443,7 @@ impl RtrClient {
                 && expire > max
             {
                 warn!(
-                    server = %self.config.server_addr,
+                    cache = %self.cache_label, server = %self.server_label(),
                     expire,
                     max_expire_interval = max,
                     "RTR End of Data expire interval above the configured max_expire_interval, clamped"
@@ -1434,7 +1458,7 @@ impl RtrClient {
             .max(Duration::from_secs(1));
         if self.refresh_interval >= expire_interval {
             warn!(
-                server = %self.config.server_addr,
+                cache = %self.cache_label, server = %self.server_label(),
                 refresh_secs = self.refresh_interval.as_secs(),
                 expire_secs = expire_interval.as_secs(),
                 "RTR refresh interval not below expire interval (§6), lowering refresh"
@@ -1443,7 +1467,7 @@ impl RtrClient {
         }
         if self.retry_interval >= expire_interval {
             warn!(
-                server = %self.config.server_addr,
+                cache = %self.cache_label, server = %self.server_label(),
                 retry_secs = self.retry_interval.as_secs(),
                 expire_secs = expire_interval.as_secs(),
                 "RTR retry interval not below expire interval (§6), lowering retry"
@@ -1491,7 +1515,7 @@ impl RtrClient {
     fn bounded_timer(&self, timer: &'static str, value: u64, max: u64) -> u64 {
         if value > max {
             warn!(
-                server = %self.config.server_addr,
+                cache = %self.cache_label, server = %self.server_label(),
                 timer,
                 value,
                 clamped = max,
@@ -1530,6 +1554,8 @@ impl RtrClient {
                 .fetch_until_end_of_data(stream, &mut read_buf, &mut parse_buf, next_query)
                 .await
             {
+                let cache_label = self.cache_label.clone();
+                let server_label = self.server_label();
                 if next_query == QueryKind::Serial
                     && error.refuses_response()
                     && error.disposition() != SessionEndDisposition::FlushAndDrop
@@ -1539,7 +1565,7 @@ impl RtrClient {
                 {
                     epoch.full_table_due = true;
                     warn!(
-                        server = %self.config.server_addr,
+                        cache = %cache_label, server = %server_label,
                         serial = epoch.serial,
                         "RTR incremental update refused; asking for a full table next and keeping the held data until then or its expiry"
                     );
@@ -1555,7 +1581,7 @@ impl RtrClient {
                 // connection).
                 Ok(_) if self.v2_reprobe_due() => {
                     info!(
-                        server = %self.config.server_addr,
+                        cache = %self.cache_label, server = %self.server_label(),
                         "RTR reconnecting to probe protocol v2 after a v1 fallback"
                     );
                     return Ok(());
@@ -1606,7 +1632,7 @@ impl RtrClient {
             return;
         }
         debug!(
-            server = %self.config.server_addr,
+            cache = %self.cache_label, server = %self.server_label(),
             code,
             text,
             "sending RTR error report before dropping session"
@@ -1623,7 +1649,7 @@ impl RtrClient {
             match pdu {
                 RtrPdu::SerialNotify { session_id, serial } => {
                     debug!(
-                        server = %self.config.server_addr,
+                        cache = %self.cache_label, server = %self.server_label(),
                         session_id,
                         serial,
                         "RTR Serial Notify received"
@@ -1642,7 +1668,7 @@ impl RtrClient {
                     // recent validated state — retain it (and its expiry)
                     // until the Reset Query's full table replaces it.
                     info!(
-                        server = %self.config.server_addr,
+                        cache = %self.cache_label, server = %self.server_label(),
                         "RTR cache reset received while idle, resynchronizing with Reset Query"
                     );
                     self.require_full_table();
@@ -1651,7 +1677,7 @@ impl RtrClient {
                 }
                 RtrPdu::ErrorReport { code, text, .. } => {
                     warn!(
-                        server = %self.config.server_addr,
+                        cache = %self.cache_label, server = %self.server_label(),
                         code,
                         text = %sanitized_error_text(&text),
                         "RTR error report received"
@@ -1660,7 +1686,7 @@ impl RtrClient {
                 }
                 _ => {
                     debug!(
-                        server = %self.config.server_addr,
+                        cache = %self.cache_label, server = %self.server_label(),
                         ?pdu,
                         "unexpected RTR PDU while idle (ignored)"
                     );
@@ -1693,7 +1719,7 @@ impl RtrClient {
                 // interval. A Serial Notify may bring the query forward.
                 let at = TokioInstant::now() + self.retry_interval;
                 info!(
-                    server = %self.config.server_addr,
+                    cache = %self.cache_label, server = %self.server_label(),
                     retry_interval = ?self.retry_interval,
                     "RTR resynchronization requested by the VRP manager; sending a Reset Query after the retry interval"
                 );
@@ -1718,7 +1744,7 @@ impl RtrClient {
                 }
                 () = refresh_sleep.as_mut() => {
                     debug!(
-                        server = %self.config.server_addr,
+                        cache = %self.cache_label, server = %self.server_label(),
                         interval = ?self.refresh_interval,
                         "RTR refresh timer fired, requesting update"
                     );
@@ -1861,7 +1887,7 @@ impl RtrClient {
                                 // produced is still the most recent
                                 // validated set and is retained.
                                 warn!(
-                                    server = %self.config.server_addr,
+                                    cache = %self.cache_label, server = %self.server_label(),
                                     expected = expected_session,
                                     got = session_id,
                                     "RTR Cache Response session mismatch — resynchronizing"
@@ -1958,7 +1984,7 @@ impl RtrClient {
                             };
                             if malformed {
                                 warn!(
-                                    server = %self.config.server_addr,
+                                    cache = %self.cache_label, server = %self.server_label(),
                                     customer_asn,
                                     announce = flags & 1 == 1,
                                     providers = provider_asns.len(),
@@ -2014,7 +2040,7 @@ impl RtrClient {
                                 // validated set is untouched by the
                                 // cache's confusion and is retained.
                                 warn!(
-                                    server = %self.config.server_addr,
+                                    cache = %self.cache_label, server = %self.server_label(),
                                     expected = pending_session,
                                     got = session_id,
                                     serial,
@@ -2042,7 +2068,7 @@ impl RtrClient {
                                 // the response cannot extend the held
                                 // table. Resynchronize from scratch.
                                 warn!(
-                                    server = %self.config.server_addr,
+                                    cache = %self.cache_label, server = %self.server_label(),
                                     session_id,
                                     serial,
                                     "RTR End of Data serial regression — resynchronizing"
@@ -2069,7 +2095,7 @@ impl RtrClient {
                             let version = self.negotiated_version;
                             if is_reset {
                                 info!(
-                                    server = %self.config.server_addr,
+                                    cache = %self.cache_label, server = %self.server_label(),
                                     serial,
                                     vrps = announced.len(),
                                     aspa_records = aspa_announced.len(),
@@ -2077,7 +2103,7 @@ impl RtrClient {
                                 );
                             } else {
                                 info!(
-                                    server = %self.config.server_addr,
+                                    cache = %self.cache_label, server = %self.server_label(),
                                     serial,
                                     vrps_announced = announced.len(),
                                     vrps_withdrawn = withdrawn.len(),
@@ -2088,7 +2114,7 @@ impl RtrClient {
                             }
                             if aspa_count > 0 {
                                 debug!(
-                                    server = %self.config.server_addr,
+                                    cache = %self.cache_label, server = %self.server_label(),
                                     "RTR v2 ASPA records received"
                                 );
                             }
@@ -2140,7 +2166,7 @@ impl RtrClient {
                             // Retain held data (and its expiry) until the
                             // Reset Query's full table replaces it.
                             info!(
-                                server = %self.config.server_addr,
+                                cache = %self.cache_label, server = %self.server_label(),
                                 "RTR cache reset received, resynchronizing with Reset Query"
                             );
                             restart!();
@@ -2150,13 +2176,13 @@ impl RtrClient {
                         }
                         RtrPdu::SerialNotify { .. } => {
                             debug!(
-                                server = %self.config.server_addr,
+                                cache = %self.cache_label, server = %self.server_label(),
                                 "RTR Serial Notify received during fetch (ignored)"
                             );
                         }
                         RtrPdu::ErrorReport { code, text, .. } => {
                             warn!(
-                                server = %self.config.server_addr,
+                                cache = %self.cache_label, server = %self.server_label(),
                                 code,
                                 text = %sanitized_error_text(&text),
                                 "RTR error report received"
@@ -2184,7 +2210,7 @@ impl RtrClient {
                         // BGPsec paths, so it carries nothing to apply.
                         RtrPdu::RouterKey { asn, .. } => {
                             debug!(
-                                server = %self.config.server_addr,
+                                cache = %self.cache_label, server = %self.server_label(),
                                 asn,
                                 "RTR Router Key PDU received (ignored: no BGPsec validation)"
                             );
@@ -2205,7 +2231,7 @@ impl RtrClient {
                         | RtrPdu::Aspa { .. } => {
                             if restarts > 0 {
                                 debug!(
-                                    server = %self.config.server_addr,
+                                    cache = %self.cache_label, server = %self.server_label(),
                                     ?pdu,
                                     "stale RTR payload PDU after in-transaction restart (ignored)"
                                 );
@@ -2217,7 +2243,7 @@ impl RtrClient {
                         }
                         _ => {
                             debug!(
-                                server = %self.config.server_addr,
+                                cache = %self.cache_label, server = %self.server_label(),
                                 ?pdu,
                                 "unexpected RTR PDU during fetch (ignored)"
                             );
@@ -2568,6 +2594,7 @@ mod tests {
     ) -> RtrClientConfig {
         RtrClientConfig {
             server_addr,
+            cache_label: None,
             refresh_interval: refresh,
             retry_interval: retry,
             expire_interval: expire,
@@ -9110,6 +9137,40 @@ mod tests {
         let failed = event_with_message(&events, "RTR connection failed");
         assert_eq!(field_value(failed, "error"), Some("refused"));
         assert_eq!(field_value(failed, "server"), Some("127.0.0.1:1"));
+    }
+
+    #[tokio::test]
+    async fn named_cache_logs_configured_name_and_connected_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let internal: SocketAddr = "[::1]:0".parse().unwrap();
+        let (vrp_tx, _vrp_rx) = updates(8);
+        let mut client = RtrClient::new(
+            test_config(internal, 60, 5, 3600).with_cache_label("cache.example:3323"),
+            vrp_tx,
+        )
+        .with_dialer(move |_| async move { TcpStream::connect(peer_addr).await });
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _guard = LogCapture(Arc::clone(&captured)).scoped();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        });
+        let _ = timeout(Duration::from_secs(10), client.connect_and_run())
+            .await
+            .expect("named cache connect stalled");
+        server.await.unwrap();
+        let events = captured.lock().unwrap().clone();
+        let connected = event_with_message(&events, "RTR connected");
+        assert_eq!(field_value(connected, "cache"), Some("cache.example:3323"));
+        let expected = peer_addr.to_string();
+        assert_eq!(field_value(connected, "server"), Some(expected.as_str()));
+        for event in &events {
+            assert!(
+                event.0.iter().all(|(_, value)| value != "[::1]:0"),
+                "internal key leaked into log event: {event:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -711,6 +711,7 @@ fn json_neighbor_detail(n: &crate::proto::NeighborState) -> JsonNeighborDetail {
                 count: row.count,
             })
             .collect(),
+        rtc_memberships_received: n.rtc_memberships_received,
         outbound_resync_pending: n.outbound_resync_pending,
         outbound_dirty_seconds: n.outbound_dirty_seconds,
         update_group_recovery_fallback: n.update_group_recovery_fallback.clone(),
@@ -1193,6 +1194,15 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     rows.field(0, "Prefixes Sent", prefixes_sent_label(n));
     if let Some(families) = sent_by_family_label(n) {
         rows.field(0, "Sent by Family", families);
+    }
+    if let Some(count) = n.rtc_memberships_received {
+        let none = "0 (no VPN or EVPN routes are sent: the neighbor asked for no route target, or import policy denied it)";
+        let count = Some(count).filter(|count| *count > 0);
+        rows.field(
+            0,
+            "Route Target Memberships",
+            count.map_or_else(|| none.to_string(), |count| count.to_string()),
+        );
     }
     if n.outbound_resync_pending == Some(true) {
         rows.field(
@@ -2756,6 +2766,7 @@ mod tests {
                 family: "family-value".to_string(),
                 count: 172,
             }],
+            rtc_memberships_received: Some(173),
             rib_status: crate::proto::NeighborRibStatus::Available.into(),
             updates_received: 106,
             updates_sent: 107,
@@ -3097,6 +3108,33 @@ mod tests {
         assert!(!human(&state).contains("Sent by Family"));
         let json = captured_neighbor_detail(&state);
         assert!(json.get("prefixes_sent_by_family").is_none());
+    }
+
+    /// A session that negotiated `rtc` and asked for nothing looks healthy but
+    /// is sent no VPN route.
+    #[test]
+    fn neighbor_detail_shows_missing_route_target_memberships() {
+        let mut state = crate::proto::NeighborState {
+            rtc_memberships_received: Some(0),
+            ..Default::default()
+        };
+        let line = |state: &crate::proto::NeighborState| {
+            let text = collapse_value_padding(render_neighbor_detail_human(state).as_bytes());
+            text.lines()
+                .find(|line| line.starts_with("Route Target Memberships"))
+                .map(ToOwned::to_owned)
+        };
+        assert_eq!(
+            line(&state).unwrap(),
+            "Route Target Memberships: 0 (no VPN or EVPN routes are sent: the neighbor asked for no \
+             route target, or import policy denied it)"
+        );
+        state.rtc_memberships_received = Some(3);
+        assert_eq!(line(&state).unwrap(), "Route Target Memberships: 3");
+        let json = captured_neighbor_detail(&state);
+        assert_eq!(json["rtc_memberships_received"], 3);
+        state.rtc_memberships_received = None;
+        assert_eq!(line(&state), None);
     }
 
     #[test]
@@ -3647,6 +3685,7 @@ Prefixes Received:           104
   IPv6 Unicast:              142
 Prefixes Sent:               105 (unicast only, pending outbound resync)
 Sent by Family:              family-value 172
+Route Target Memberships:    173
 Outbound Resync:             pending for 00:02:43
 Recovery Fallback:           update_group_recovery_fallback-value (resync withdraws conservatively)
 Updates Received:            106

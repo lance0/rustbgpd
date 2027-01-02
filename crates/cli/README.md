@@ -379,7 +379,9 @@ See [Partial neighbor listing](../../docs/reference/api.md#partial-neighbor-list
 
 `prefixes_received` counts every family, but `prefixes_sent` (`Tx Pfx`) only
 IPv4 and IPv6 unicast. Peer detail has `prefixes_sent_by_family`, and prints a
-`Sent by Family` line once another family has routes.
+`Sent by Family` line once another family has routes. For a session with
+route target constraint, it prints `Route Target Memberships`
+(`rtc_memberships_received`): at 0 the neighbor is sent no VPN or EVPN route.
 
 Neighbor addresses accept IPv4, IPv6, and scoped link-local IPv6 such as
 `fe80::1%eth0` or `fe80::1%7`. Omit the address to list neighbors; `list` is

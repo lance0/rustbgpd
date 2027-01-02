@@ -489,6 +489,7 @@ fn resolve_rpol_chain_ref(
     let Some(entry) = rpol.policies.get(base) else {
         return Err(ConfigError::UndefinedPolicy {
             name: reference.to_string(),
+            context: "chain".to_string(),
         });
     };
     if args.len() != entry.params {

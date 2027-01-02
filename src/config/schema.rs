@@ -4612,8 +4612,8 @@ pub enum ConfigError {
     InvalidInboundAdmissionConfig { reason: String },
     #[error("invalid RPKI config: {reason}")]
     InvalidRpkiConfig { reason: String },
-    #[error("undefined policy {name:?} referenced in chain")]
-    UndefinedPolicy { name: String },
+    #[error("undefined policy {name:?} referenced in {context}")]
+    UndefinedPolicy { name: String, context: String },
     #[error("{}", match context {
         Some(context) => format!("{context}: undefined peer_group {name:?}"),
         None => format!("undefined peer_group {name:?}"),

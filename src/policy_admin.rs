@@ -507,7 +507,7 @@ pub(crate) fn catalog_config_error(error: ConfigError) -> CatalogMutationError {
         {
             CatalogMutationError::not_found(format!("neighbor {value} not found"))
         }
-        ConfigError::UndefinedPolicy { name } => {
+        ConfigError::UndefinedPolicy { name, .. } => {
             CatalogMutationError::not_found(format!("policy {name} not found"))
         }
         ConfigError::UndefinedNeighborSet { name, .. } => {
@@ -1832,7 +1832,7 @@ conditional_advertisements = ["backup"]
         )
         .unwrap_err();
         assert!(
-            matches!(&error, ConfigError::UndefinedPolicy { name } if name == "backup-routes"),
+            matches!(&error, ConfigError::UndefinedPolicy { name, .. } if name == "backup-routes"),
             "{error}"
         );
     }

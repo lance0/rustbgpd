@@ -13,7 +13,7 @@
 
 /// Profile names accepted by `--init-config`. Kept in sync with
 /// [`profile_toml`] by the `every_listed_profile_resolves` test.
-pub const PROFILE_NAMES: &[&str] = &["lab", "edge", "route-server"];
+pub const PROFILE_NAMES: &[&str] = &["lab", "edge", "route-server", "route-reflector"];
 
 /// Return the curated starter TOML for `name`, or `None` for an unknown
 /// profile.
@@ -23,9 +23,14 @@ pub fn profile_toml(name: &str) -> Option<&'static str> {
         "lab" => Some(LAB),
         "edge" => Some(EDGE),
         "route-server" => Some(ROUTE_SERVER),
+        "route-reflector" => Some(ROUTE_REFLECTOR),
         _ => None,
     }
 }
+
+/// `route-reflector` — the shipped example itself: a unicast reflector with
+/// two clients, a range for the others, and the second reflector of the pair.
+const ROUTE_REFLECTOR: &str = include_str!("../../examples/route-reflector/config.toml");
 
 /// `lab` — a minimal single-box setup for experimenting locally: one
 /// eBGP neighbor, gRPC over a local Unix socket, runtime state under
@@ -333,12 +338,16 @@ mod tests {
                 "--init-config {name} must not need a [security.grpc.roles] block"
             );
 
-            let uds = config
-                .global
-                .telemetry
-                .grpc_uds
-                .as_ref()
-                .unwrap_or_else(|| panic!("--init-config {name} must declare grpc_uds"));
+            assert!(
+                toml.contains("local-operator"),
+                "--init-config {name} must explain the implicit local-operator rule"
+            );
+            let Some(uds) = config.global.telemetry.grpc_uds.as_ref() else {
+                // The example relies on the default socket, which is the same.
+                assert_eq!(*name, "route-reflector", "{name} must declare grpc_uds");
+                assert!(config.global.telemetry.grpc_tcp.is_none());
+                continue;
+            };
             assert!(
                 uds.enabled,
                 "--init-config {name} must enable its declared grpc_uds listener"
@@ -351,10 +360,6 @@ mod tests {
                 uds.mode & 0o077,
                 0,
                 "--init-config {name} grpc_uds must stay owner-only for the implicit grant"
-            );
-            assert!(
-                toml.contains("local-operator"),
-                "--init-config {name} must explain the implicit local-operator rule"
             );
         }
     }

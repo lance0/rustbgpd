@@ -411,6 +411,7 @@ impl From<AspaTableUpdate> for ValidationTableUpdate {
 
 type EndOfDataObserver = Box<dyn Fn(SocketAddr, Option<Instant>) + Send + Sync>;
 type RecordObserver = Box<dyn Fn(SocketAddr, Option<AcceptedCacheState>, bool) + Send + Sync>;
+type CacheLabeler = Box<dyn Fn(SocketAddr) -> (String, Option<SocketAddr>) + Send + Sync>;
 
 /// What the inventory channel adds to a data update: applied in the same
 /// commit as the data it describes.
@@ -467,6 +468,7 @@ pub struct VrpManager {
     record_observer: Option<RecordObserver>,
     fault_observer: Option<Box<dyn Fn() + Send + Sync>>,
     resync_observer: Option<Box<dyn Fn(SocketAddr, bool) + Send + Sync>>,
+    cache_labeler: Option<CacheLabeler>,
     /// Receivers for updates from RTR clients and inventory queries, and
     /// the per-cache inventory state.
     cache_inventory: CacheInventoryAttachment,
@@ -498,6 +500,7 @@ impl VrpManager {
             record_observer: None,
             fault_observer: None,
             resync_observer: None,
+            cache_labeler: None,
             cache_inventory,
             test_precommit_panic_on: None,
             #[cfg(test)]
@@ -626,7 +629,8 @@ impl VrpManager {
         let low =
             accepted.is_some() && crate::record_drop::large_drop(previous as u128, current as u128);
         if low && !state.record_drop {
-            warn!(%server, previous, current, "RPKI cache record count dropped");
+            let (cache, address) = self.log_fields(server);
+            warn!(%cache, server = %address, previous, current, "RPKI cache record count dropped");
         }
         let state = self
             .cache_inventory
@@ -679,6 +683,26 @@ impl VrpManager {
         }
     }
 
+    /// Log the configured name of a cache and the address of its latest
+    /// connection, if any, instead of the key that identifies it here.
+    #[must_use]
+    pub fn with_cache_labeler(
+        mut self,
+        labeler: impl Fn(SocketAddr) -> (String, Option<SocketAddr>) + Send + Sync + 'static,
+    ) -> Self {
+        self.cache_labeler = Some(Box::new(labeler));
+        self
+    }
+
+    fn log_fields(&self, server: SocketAddr) -> (String, String) {
+        let (cache, address) = match &self.cache_labeler {
+            Some(labeler) => labeler(server),
+            None => (server.to_string(), None),
+        };
+        let address = address.map_or_else(|| cache.clone(), |address| address.to_string());
+        (cache, address)
+    }
+
     /// Main event loop.
     ///
     /// Consumes `self` and runs until every [`CacheUpdateHandle`] clone is
@@ -725,8 +749,10 @@ impl VrpManager {
                         None => std::future::pending().await,
                     }
                 } => {
+                    let (cache, address) = self.log_fields(server);
                     warn!(
-                        %server,
+                        %cache,
+                        server = %address,
                         "data held for a cache awaiting resynchronization reached its expiry"
                     );
                     self.receive(EnhancedVrpUpdate::Expired { server }).await;
@@ -813,9 +839,15 @@ impl VrpManager {
     }
 
     fn record_fault(&self, what: &'static str, server: Option<SocketAddr>) {
+        let labels = server.map(|server| self.log_fields(server));
         error!(
             what,
-            server = server.map(tracing::field::display),
+            cache = labels
+                .as_ref()
+                .map(|(cache, _)| tracing::field::display(cache)),
+            server = labels
+                .as_ref()
+                .map(|(_, address)| tracing::field::display(address)),
             "VRP manager panicked handling a message; continuing with its state as before it"
         );
         self.notify_fault();
@@ -988,7 +1020,8 @@ impl VrpManager {
                     // delta's base is not the set held here. Dropping it
                     // releases its charge; the full table that is on its
                     // way replaces the set.
-                    warn!(%server, serial, "serial delta dropped: cache is awaiting resynchronization");
+                    let (cache, address) = self.log_fields(server);
+                    warn!(%cache, server = %address, serial, "serial delta dropped: cache is awaiting resynchronization");
                     return;
                 }
                 self.handle_accepted_update(
@@ -1028,8 +1061,10 @@ impl VrpManager {
         if TokioInstant::now() < expires_at {
             return false;
         }
+        let (cache, address) = self.log_fields(server);
         warn!(
-            %server,
+            %cache,
+            server = %address,
             update = kind,
             "cache update expired before it was applied; removing its data and requiring resync"
         );
@@ -1128,8 +1163,10 @@ impl VrpManager {
                 entries,
                 aspa_records,
             } => {
+                let (cache, address) = self.log_fields(server);
                 info!(
-                    %server,
+                    %cache,
+                    server = %address,
                     vrps = entries.len(),
                     aspa = aspa_records.len(),
                     "full table from cache"
@@ -1173,8 +1210,10 @@ impl VrpManager {
                 aspa_announced,
                 aspa_withdrawn,
             } => {
+                let (cache, address) = self.log_fields(server);
                 debug!(
-                    %server,
+                    %cache,
+                    server = %address,
                     vrps_announced = announced.len(),
                     vrps_withdrawn = withdrawn.len(),
                     aspa_announced = aspa_announced.len(),
@@ -1240,7 +1279,8 @@ impl VrpManager {
                 )
             }
             VrpUpdate::ServerDown { server } => {
-                info!(%server, "cache server down — removing entries");
+                let (cache, address) = self.log_fields(server);
+                info!(%cache, server = %address, "cache server down — removing entries");
                 // Only this cache's set leaves, so the delta is what it
                 // alone held: with two caches serving the same data, one
                 // of them expiring changes almost nothing. A cache that
@@ -1485,7 +1525,7 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug, Default)]
+    #[derive(Debug, Default, Clone)]
     struct CapturedFields(Vec<(String, String)>);
 
     impl tracing::field::Visit for CapturedFields {
@@ -2371,6 +2411,47 @@ mod tests {
         assert_eq!(
             update.table.authorized(65001, 65002),
             ProviderAuth::NotProviderPlus
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_logs_use_configured_name_and_connected_address() {
+        let (rib_tx, _rib_rx) = mpsc::channel(16);
+        let (attachment, _updates, _queries) = CacheInventoryAttachment::new([server1()]);
+        let mut mgr = VrpManager::new(attachment, rib_tx).with_cache_labeler(|_| {
+            (
+                "cache.example:3323".to_string(),
+                Some("172.30.108.20:3323".parse().unwrap()),
+            )
+        });
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Connected { server: server1() })
+            .await;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _guard = LogCapture(Arc::clone(&captured)).scoped();
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Full {
+            charge: test_charge(),
+            expires_at: far_expiry(),
+            server: server1(),
+            entries: vec![host(1)],
+            aspa_records: vec![],
+            version: 2,
+            session_id: 7,
+            serial: 11,
+            accepted_at: Instant::now(),
+        })
+        .await;
+        let events = captured.lock().unwrap().clone();
+        let full = events
+            .iter()
+            .find(|fields| field_value(fields, "message") == Some("full table from cache"))
+            .unwrap_or_else(|| panic!("missing full table log: {events:?}"));
+        assert_eq!(field_value(full, "cache"), Some("cache.example:3323"));
+        assert_eq!(field_value(full, "server"), Some("172.30.108.20:3323"));
+        assert!(
+            full.0
+                .iter()
+                .all(|(_, value)| value != &server1().to_string()),
+            "internal key leaked into log event: {full:?}"
         );
     }
 

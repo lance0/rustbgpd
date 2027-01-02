@@ -1511,7 +1511,7 @@ fn a_client_reads_the_reasons_of_a_confirm_window() {
     for text in [&printed, status.message()] {
         for part in [
             "candidate runtime config:1:",
-            "<line redacted, possibly sensitive>",
+            "families = <redacted>",
             "string values must be quoted",
         ] {
             assert!(text.contains(part), "{text}");

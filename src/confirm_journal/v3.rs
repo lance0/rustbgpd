@@ -92,6 +92,27 @@ impl LaunchIdentity {
         })
     }
 
+    /// Why this daemon would refuse a confirmed change although it can save a
+    /// direct one. A directory that it cannot write at all is a supported
+    /// setup without saved changes.
+    pub(crate) fn confirmed_change_refusal(&self) -> Option<String> {
+        let target = std::fs::canonicalize(&self.lexical_config).ok();
+        [Some(&self.lexical_config), target.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|config| {
+                let directory = std::fs::canonicalize(config.parent()?).ok()?;
+                let metadata = std::fs::metadata(&directory).ok()?;
+                rustix::fs::access(&directory, rustix::fs::Access::WRITE_OK).ok()?;
+                unsafe_directory(
+                    &directory,
+                    metadata.mode() & 0o7777,
+                    metadata.uid(),
+                    nix::unistd::geteuid().as_raw(),
+                )
+            })
+    }
+
     #[must_use]
     pub(crate) fn with_pending_directory(
         mut self,
@@ -1775,6 +1796,27 @@ mod tests {
         let inexact = Path::new(OsStr::from_bytes(b"/srv/\xff"));
         let inexact = unsafe_directory(inexact, 0o775, 1000, 1000).unwrap();
         assert!(!inexact.contains("chmod"), "{inexact}");
+    }
+
+    #[test]
+    fn a_config_directory_open_to_others_is_reported_before_a_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        fs::write(&config, "").unwrap();
+        let refusal = |mode| {
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let launch = LaunchIdentity::resolve(&config).unwrap();
+            launch.confirmed_change_refusal()
+        };
+        assert_eq!(refusal(0o755), None);
+        let reason = refusal(0o775).unwrap();
+        assert!(reason.contains("has mode 0775"), "{reason}");
+        assert!(reason.contains("run `chmod go-w "), "{reason}");
+        // Root can write everywhere, so only other users see it as read-only.
+        if !nix::unistd::geteuid().is_root() {
+            assert_eq!(refusal(0o555), None);
+        }
+        refusal(0o755);
     }
 
     #[test]

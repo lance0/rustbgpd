@@ -177,6 +177,43 @@ Preferred posture:
   cipher suites come from rustls with its aws-lc-rs provider, the default
   rustls crypto stack: one BoringSSL-derived C and assembly codebase for the
   whole workspace, built with a plain C compiler on the supported targets.
+- <a id="issue-certificates-with-openssl"></a>**Certificates from your own CA.** Every certificate must be X.509
+  version 3, which means that it has extensions. OpenSSL 3.0 writes version 1
+  when `openssl x509 -req` is given none, and drops the ones in the request
+  without `-copy_extensions copy`. The daemon and `rbgp` then refuse the file
+  with `is not X.509 version 3`. This works with OpenSSL 3.0 and 3.5:
+
+  ```sh
+  umask 077
+  # A CA of your own. Keep ca.key offline.
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc \
+    -keyout ca.key -out ca.crt -days 3650 -subj "/CN=rustbgpd management CA" \
+    -addext keyUsage=critical,keyCertSign,cRLSign
+
+  # The daemon. Name every DNS name and address that clients connect to.
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc \
+    -keyout server.key -out server.csr -subj "/CN=router.example" \
+    -addext subjectAltName=DNS:router.example,IP:192.0.2.1 \
+    -addext extendedKeyUsage=serverAuth
+  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -days 365 \
+    -copy_extensions copy -out server.crt
+
+  # One per client. The URI is the name for [security.grpc.roles].
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc \
+    -keyout operator.key -out operator.csr -subj "/CN=operator" \
+    -addext subjectAltName=URI:rustbgpd:operator \
+    -addext extendedKeyUsage=clientAuth
+  openssl x509 -req -in operator.csr -CA ca.crt -CAkey ca.key -days 365 \
+    -copy_extensions copy -out operator.crt
+
+  openssl x509 -in operator.crt -noout -text | grep Version   # Version: 3 (0x2)
+  ```
+
+  Give the daemon `server.crt`, `server.key` and, as `tls_client_ca_file`,
+  `ca.crt`; give the client `ca.crt`, `operator.crt` and `operator.key`. With
+  this `umask` only the user who ran the commands can read the files: make the
+  three files of the daemon readable by its user. Map the name to a role with
+  `"rustbgpd:operator" = "operator"` under `[security.grpc.roles]`.
 - Connect with `rbgp` using an explicit CA and client identity. The server-name
   override verifies the certificate's DNS name when connecting by IP; it does
   not disable verification. The equivalent `grpcurl` invocation is shown below:
@@ -551,6 +588,16 @@ symlink at a state-file path is replaced rather than followed. The general FIB
 receipt `fib-owned.json`, which selects the kernel routes the daemon may
 replace or delete, is read only when it is a regular file owned by the daemon
 user and not group- or world-writable.
+
+<a id="config-directory"></a>The directory of the config file needs the same care: whoever can write there
+can replace the config that the daemon loads at the next start or reload. If
+the daemon saves changes, the directory should belong to the daemon's user and
+not be group- or world-writable; `chmod go-w` is usually enough. A confirmed
+change (`--confirm-id`) is refused otherwise, because its rollback record lies
+there. Direct changes are still saved, so that existing setups keep working,
+and the daemon warns at startup. A directory that the daemon cannot write, for
+example one owned by root with mode `0755`, is fine too: then changes come only
+from the file and a reload.
 
 Use a separate `runtime_state_dir` for every concurrently running daemon.
 The directory is single-writer state for the marker, checkpoint, FIB receipt,

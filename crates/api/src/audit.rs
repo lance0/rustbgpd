@@ -228,12 +228,19 @@ pub(crate) fn stream_plan_config_transaction_summary(
 }
 
 /// Bounded summary for streaming config apply. Candidate bytes, comments,
-/// digests, plan tokens, and storage identifiers are intentionally absent.
+/// digests, plan tokens, and storage identifiers are intentionally absent;
+/// the request ID and comment presence match the unary summary.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one audit summary field set matches the unary apply summary"
+)]
 pub(crate) fn stream_apply_config_transaction_summary(
     version: u32,
     chunk_count: u64,
     candidate_bytes: u64,
     expected_runtime_snapshot_token_present: bool,
+    client_request_id: &str,
+    comment_present: bool,
     confirm_id_present: bool,
     outcome: &'static str,
 ) -> GrpcRequestSummary {
@@ -241,7 +248,8 @@ pub(crate) fn stream_apply_config_transaction_summary(
         CREDENTIAL_MASK_TABLE.contains(&"StreamApplyConfigTransactionRequest.candidate_chunk")
     );
     GrpcRequestSummary::new(format!(
-        "version={version} chunk_count={chunk_count} candidate_bytes={candidate_bytes} expected_runtime_snapshot_token_present={expected_runtime_snapshot_token_present} confirm_id_present={confirm_id_present} outcome={outcome}"
+        "version={version} chunk_count={chunk_count} candidate_bytes={candidate_bytes} expected_runtime_snapshot_token_present={expected_runtime_snapshot_token_present} client_request_id={} comment_present={comment_present} confirm_id_present={confirm_id_present} outcome={outcome}",
+        safe_summary_value(client_request_id)
     ))
 }
 
@@ -450,6 +458,40 @@ mod tests {
         assert!(!summary.as_str().contains("secret"));
         assert!(!summary.as_str().contains("ao-secret"));
         assert!(!summary.as_str().contains("maintenance"));
+    }
+
+    #[test]
+    fn stream_apply_summary_logs_bounded_request_id_and_comment_presence() {
+        let summary = stream_apply_config_transaction_summary(
+            1,
+            2,
+            10,
+            true,
+            "req\nforge\ranother",
+            true,
+            true,
+            "applied",
+        );
+        assert!(
+            summary
+                .as_str()
+                .contains("client_request_id=req_forge_another")
+        );
+        assert!(summary.as_str().contains("comment_present=true"));
+        assert!(summary.as_str().contains("confirm_id_present=true"));
+        assert!(!summary.as_str().contains('\n'));
+        let long = stream_apply_config_transaction_summary(
+            1,
+            0,
+            0,
+            false,
+            &"a".repeat(200),
+            false,
+            false,
+            "failed",
+        );
+        assert!(long.as_str().contains("client_request_id=aaaa"));
+        assert!(long.as_str().contains("... comment_present=false"));
     }
 
     #[test]

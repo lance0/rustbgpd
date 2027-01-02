@@ -1193,6 +1193,22 @@ impl TransportConfig {
         }
     }
 
+    /// Advice for an iBGP neighbor that refuses or drops a connection from
+    /// `source`, an address the system picked because none is configured. A
+    /// router that peers with this daemon's loopback answers nothing else.
+    pub(crate) fn source_hint(&self, source: IpAddr) -> Option<String> {
+        (self.local_address.is_none()
+            && self.link_local_interface().is_none()
+            && !self.peer.remote_asn_external
+            && self.peer.remote_asn == self.peer.local_asn)
+            .then(|| {
+                format!(
+                    "; connected from {source} because local_address is not set: if the \
+                     neighbor expects another address, such as a loopback, set local_address"
+                )
+            })
+    }
+
     /// Point a scoped link-local peer at interface index `ifindex`: the
     /// active-open destination and the scope used for inbound matching and
     /// next-hop provenance. No effect for any other peer.

@@ -230,7 +230,7 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
             name,
             &format!("peer group {name:?} is not defined"),
         ),
-        ConfigError::UndefinedPolicy { name } => {
+        ConfigError::UndefinedPolicy { name, .. } => {
             find_string_in_source(source, name, &format!("policy {name:?} is not defined"))
         }
         ConfigError::InvalidGrConfig { reason } => try_gr_field_span(source, reason),
@@ -338,13 +338,26 @@ fn grpc_error_span_and_label(source: &str, reason: &str) -> Option<(Range<usize>
     }
 }
 
+/// The most expected keys that an unknown key without a suggestion lists.
+const MAX_LISTED_FIELDS: usize = 12;
+
+/// Whether two keys have a word of at least four letters in common, such as
+/// `prefix_limit` and `max_prefixes`.
+fn shares_a_word(name: &str, candidate: &str) -> bool {
+    name.split(['_', '-']).filter(|a| a.len() >= 4).any(|a| {
+        candidate
+            .split('_')
+            .any(|b| b.len() >= 4 && (a.starts_with(b) || b.starts_with(a)))
+    })
+}
+
 /// For serde `deny_unknown_fields` messages ("unknown field `x`, expected
 /// one of `a`, `b`, ..."), rewrite the label as a did-you-mean suggestion.
 /// The candidate set is parsed out of serde's own expected-field list, which
 /// is generated from the schema structs — so it can never drift from the
 /// actual fields. Policy statement errors also point at the richer `.rpol`
-/// frontend, retaining serde's full list when no suggestion is close enough.
-/// Other errors with no suggestion return `None` to keep the original message.
+/// frontend. With no suggestion, a short list stays: `None` keeps the original
+/// message. A neighbor has more than a hundred settings, which nobody reads.
 fn unknown_field_label(source: &str, offset: usize, message: &str) -> Option<String> {
     let rest = message.strip_prefix("unknown field `")?;
     let (name, rest) = rest.split_once('`')?;
@@ -358,6 +371,7 @@ fn unknown_field_label(source: &str, offset: usize, message: &str) -> Option<Str
     let mut suggestions = rustbgpd_policy::rpol::closest_matches(name, candidates.clone(), 3);
     if suggestions.is_empty() {
         suggestions = candidates
+            .clone()
             .filter(|candidate| {
                 candidate
                     .strip_prefix(name)
@@ -366,6 +380,18 @@ fn unknown_field_label(source: &str, offset: usize, message: &str) -> Option<Str
             .take(3)
             .collect();
     }
+    if suggestions.is_empty() {
+        suggestions = candidates
+            .clone()
+            .filter(|candidate| shares_a_word(name, candidate))
+            .take(5)
+            .collect();
+    }
+    let table = || {
+        unknown_field_owner(source, offset)
+            .map(|t| format!(" in {t}"))
+            .unwrap_or_default()
+    };
     let mut label = if let Some((last, head)) = suggestions.split_last() {
         let alternatives = if head.is_empty() {
             format!("`{last}`")
@@ -377,12 +403,16 @@ fn unknown_field_label(source: &str, offset: usize, message: &str) -> Option<Str
                 .join(", ");
             format!("{head} or `{last}`")
         };
-        let table = unknown_field_owner(source, offset)
-            .map(|t| format!(" in {t}"))
-            .unwrap_or_default();
-        format!("unknown field `{name}`{table}; did you mean {alternatives}?")
-    } else if policy_statement {
-        message.to_string()
+        format!(
+            "unknown field `{name}`{}; did you mean {alternatives}?",
+            table()
+        )
+    } else if candidates.count() > MAX_LISTED_FIELDS {
+        format!(
+            "unknown field `{name}`{}, and no setting there has a similar name; \
+             see docs/reference/configuration.md",
+            table()
+        )
     } else {
         return None;
     };
@@ -622,6 +652,17 @@ pub(super) fn toml_error_summary(content: &str, error: &toml::de::Error) -> Stri
     }
 }
 
+/// The key of a setting whose value must stay hidden: a key of the schema, or
+/// the unknown key that the label names anyway. Any other text before a `=` can
+/// be a secret.
+fn shown_key<'a>(source: &str, line_start: usize, line: &'a str, label: &str) -> Option<&'a str> {
+    schema_key_on_line(source, line_start, line).or_else(|| {
+        let key = line.split_once('=')?.0.trim();
+        let named = label.strip_prefix("unknown field `")?.split('`').next()?;
+        (key == named && parse_im(&source[..line_start]).is_some()).then_some(key)
+    })
+}
+
 /// Render a source snippet with an underlined span, rustc-style.
 fn render_snippet(
     source: &str,
@@ -657,6 +698,27 @@ fn render_snippet(
             "{pad} | {}{} {label}",
             " ".repeat(col - 1),
             "^".repeat(underline_len),
+        );
+    } else if let Some(key) = shown_key(source, line_start, line_text, label) {
+        // The value stays hidden whatever the key is: `md5_pasword` holds a
+        // password, and a comment behind a value can too.
+        let indent = line_text.len() - line_text.trim_start().len();
+        let (at, carets) = if start < line_start + indent + key.len() {
+            (col - 1, underline_len.min(indent + key.len() + 1 - col))
+        } else {
+            (indent + key.len() + " = ".len(), 1)
+        };
+        let _ = writeln!(
+            out,
+            "{line_num} | {}{key} = <redacted>",
+            &line_text[..indent]
+        );
+        let _ = write!(
+            out,
+            "{pad} | {}{} {}",
+            " ".repeat(at),
+            "^".repeat(carets),
+            hide_quoted(&redact_label(label))
         );
     } else {
         // One caret: an underline would show the length of a value.
@@ -1168,11 +1230,8 @@ hold_time = 2
                 rendered.contains(&format!("--> config.toml:{line}:")),
                 "{field}: {rendered}"
             );
-            assert!(
-                rendered.contains("<line redacted, possibly sensitive>"),
-                "{field}: {rendered}"
-            );
-            assert!(rendered.contains("| ^"), "{field}: {rendered}");
+            assert!(rendered.contains(" = <redacted>\n"), "{field}: {rendered}");
+            assert!(rendered.contains(" ^ "), "{field}: {rendered}");
         }
     }
 
@@ -1335,7 +1394,7 @@ hold_time = 90
                 rendered.contains(&format!("--> config.toml:{line}:")),
                 "got: {rendered}"
             );
-            assert!(rendered.contains("| ^ "), "got: {rendered}");
+            assert!(rendered.contains(" ^ "), "got: {rendered}");
             assert!(rendered.contains(label), "got: {rendered}");
         }
     }
@@ -1381,6 +1440,47 @@ hold_time = 90
             assert!(!rendered.contains("s3cr3t-typo"), "got: {rendered}");
             assert!(rendered.contains("redacted"), "got: {rendered}");
             assert!(rendered.contains("--> config.toml:12:"), "got: {rendered}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_value_keeps_its_key_and_the_list_of_fields_stays_short() {
+        for (body, shown) in [
+            (
+                "md5_pasword = \"S3CR3T\"\n",
+                "12 | md5_pasword = <redacted>\n   | ^^^^^^^^^^^ unknown field `md5_pasword` \
+                 in [[neighbors]]; did you mean `md5_password`?",
+            ),
+            (
+                "  bogus_field = \"S3CR3T\" # S3CR3T\n",
+                "12 |   bogus_field = <redacted>\n   |   ^^^^^^^^^^^ unknown field `bogus_field` \
+                 in [[neighbors]], and no setting there has a similar name; \
+                 see docs/reference/configuration.md",
+            ),
+            (
+                "md5_password = 1234\n",
+                "12 | md5_password = <redacted>\n   |                ^ invalid type: \
+                 expected a string",
+            ),
+            (
+                "hold_time = \"S3CR3T\" # S3CR3T\n",
+                "12 | hold_time = <redacted>\n   |             ^ invalid type: expected u16",
+            ),
+            (
+                "prefix_limit_v4 = \"S3CR3T\"\n",
+                "`prefix_limit_v4` in [[neighbors]]; did you mean `max_prefixes`",
+            ),
+            // The right key in the wrong table.
+            (
+                "[policy]\nmd5_password = \"S3CR3T\"\n",
+                "13 | md5_password = <redacted>\n   | ^^^^^^^^^^^^ unknown field `md5_password`",
+            ),
+        ] {
+            let rendered = render_secret_test(body);
+            assert!(rendered.contains(shown), "{body}: {rendered}");
+            assert!(!rendered.contains("S3CR3T"), "{body}: {rendered}");
+            assert!(!rendered.contains("1234"), "{body}: {rendered}");
+            assert!(rendered.len() < 700, "{body}: {rendered}");
         }
     }
 
@@ -1567,8 +1667,8 @@ route_server_clint = true
 error: failed to parse config
    --> config.toml:13:1
    |
-13 | <line redacted, possibly sensitive>
-   | ^ unknown field `route_server_clint` in [[neighbors]]; \
+13 | route_server_clint = <redacted>
+   | ^^^^^^^^^^^^^^^^^^ unknown field `route_server_clint` in [[neighbors]]; \
 did you mean `route_server_client`?"
         );
     }
@@ -1677,8 +1777,10 @@ zzzqqqxxw = 1
             .into();
         let rendered = render_diagnostic(source, "config.toml", &err).unwrap();
         assert!(!rendered.contains("did you mean"), "got: {rendered}");
-        // Serde's own expected-field list is preserved as the fallback.
-        assert!(rendered.contains("expected"), "got: {rendered}");
+        assert!(
+            rendered.contains("no setting there has a similar name"),
+            "got: {rendered}"
+        );
     }
 
     #[test]
@@ -2039,7 +2141,11 @@ log_format = \"json\"
                 "neighbors = [{ address = \"10.0.0.2\", remote_asn = 65001, tcp_ao = { key = \"a\", send_id = 1, recv_id = 1 } }]\n",
                 "^ missing field `algorithm` in [[neighbors]].tcp_ao",
             ),
-            ("[zzzqqq]\nx = 1\n", "`"),
+            (
+                "[zzzqqq]\nx = 1\n",
+                "^ unknown field `zzzqqq`, and no setting there has a similar name; \
+                 see docs/reference/configuration.md",
+            ),
             (
                 "[[neighbors]]\ntcp_ao = { key = \"a\", key = \"b\" }\n",
                 "^ duplicate key `key` in [[neighbors]].tcp_ao",

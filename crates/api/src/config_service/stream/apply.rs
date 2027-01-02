@@ -22,6 +22,8 @@ struct ApplyAudit {
     chunk_count: u64,
     candidate_bytes: u64,
     expected_token_present: bool,
+    client_request_id: String,
+    comment_present: bool,
     confirm_id_present: bool,
     outcome: &'static str,
 }
@@ -34,6 +36,8 @@ impl ApplyAudit {
             chunk_count: 0,
             candidate_bytes: 0,
             expected_token_present: false,
+            client_request_id: String::new(),
+            comment_present: false,
             confirm_id_present: false,
             outcome: "admitted",
         };
@@ -48,6 +52,8 @@ impl ApplyAudit {
                 self.chunk_count,
                 self.candidate_bytes,
                 self.expected_token_present,
+                &self.client_request_id,
+                self.comment_present,
                 self.confirm_id_present,
                 self.outcome,
             ));
@@ -112,6 +118,8 @@ pub(crate) async fn stream_apply_config_transaction(
     let mut apply_request = metadata.request;
     audit.version = FRAME_VERSION;
     audit.expected_token_present = !apply_request.expected_runtime_snapshot_token.is_empty();
+    audit.client_request_id = apply_request.client_request_id.clone();
+    audit.comment_present = !apply_request.comment.is_empty();
     audit.confirm_id_present = !apply_request.confirm_id.is_empty();
     audit.outcome = "receiving";
     audit.publish();

@@ -186,6 +186,23 @@ async fn step(vrf: &mut Vrf, lab: &mut Lab, rib: &Rib) {
     vrf.report(result);
 }
 
+#[test]
+fn resolved_vrf_status_carries_configured_metadata() {
+    let vrfs = Vrf::resolve(plan(EDGE));
+    assert_eq!(vrfs.len(), 2);
+    let red = &vrfs[0].status;
+    assert_eq!(red.device, "red");
+    assert_eq!(red.export_route_targets, ["65001:10"]);
+    assert_eq!(red.import_route_targets, Vec::<String>::new());
+    assert_eq!(red.locator, "site");
+    assert_eq!(red.functions, [10]);
+    assert_eq!(red.sid_behavior, "dt46");
+    let blue = &vrfs[1].status;
+    assert_eq!(blue.device, "blue");
+    assert_eq!(blue.functions, [11, 12]);
+    assert_eq!(blue.sid_behavior, "per_family");
+}
+
 #[tokio::test]
 async fn import_identity_survives_unknown_read_and_blocks_table_reuse_until_clear() {
     let dir = tempfile::tempdir().unwrap();

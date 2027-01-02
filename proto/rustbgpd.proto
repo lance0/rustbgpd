@@ -1017,6 +1017,13 @@ message NeighborState {
   // While outbound_resync_pending is true, the neighbor can hold other routes.
   // Empty from an older daemon and while rib_status is not AVAILABLE.
   repeated FamilyRouteCount prefixes_sent_by_family = 72;
+  // Route target memberships (RFC 4684) received from this neighbor and
+  // accepted, which select the VPN and EVPN routes sent to it. Present,
+  // including zero, only while the session has negotiated "rtc". At zero the
+  // neighbor is sent no VPN or EVPN route: it asked for no route target, or
+  // import policy denied what it asked for.
+  // Absent from an older daemon and while rib_status is not AVAILABLE.
+  optional uint64 rtc_memberships_received = 73;
 }
 
 message FamilyRouteCount {
@@ -7156,4 +7163,17 @@ message VrfState {
   // Count of rejected candidates by stable reason token. Empty when none are
   // rejected.
   map<string, uint64> rejected_reasons = 13;
+  // Configured Linux VRF device name. The device can be missing.
+  string device = 14;
+  // Configured Route Targets attached to exported VPN routes.
+  repeated string export_route_targets = 15;
+  // Configured Route Targets matching imported VPN routes.
+  repeated string import_route_targets = 16;
+  // SID locator name, or empty when none is configured.
+  string locator = 17;
+  // Assigned 16-bit SID function numbers in behavior order: End.DT46, or
+  // End.DT4 then End.DT6 for per-family VRFs.
+  repeated uint32 functions = 18;
+  // SID behavior: `dt46` or `per_family`.
+  string sid_behavior = 19;
 }

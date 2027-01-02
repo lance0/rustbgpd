@@ -27,7 +27,10 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
-use crate::{PinnedRuntimeStateDirectory, config::ResolvedSrv6};
+use crate::{
+    PinnedRuntimeStateDirectory,
+    config::{ResolvedSrv6, ResolvedVrf, VrfSidBehavior},
+};
 use receipt::{Claim, Receipts};
 
 // Check names once before the first OPEN. Without records there is no
@@ -678,6 +681,31 @@ impl Fault {
     }
 }
 
+fn fill_vrf_metadata(status: &mut VrfState, vrf: &ResolvedVrf) {
+    status.device.clone_from(&vrf.device);
+    status.export_route_targets = vrf
+        .export_route_targets
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    status.import_route_targets = vrf
+        .import_route_targets
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    status.locator = vrf.locator.clone().unwrap_or_default();
+    status.functions = [vrf.functions.dt46, vrf.functions.dt4, vrf.functions.dt6]
+        .into_iter()
+        .flatten()
+        .map(u32::from)
+        .collect();
+    status.sid_behavior = match vrf.sid_behavior {
+        VrfSidBehavior::Dt46 => "dt46",
+        VrfSidBehavior::PerFamily => "per_family",
+    }
+    .to_string();
+}
+
 impl Vrf {
     // RD is part of a VPN key. Keep the old acknowledgements until every
     // new key has been accepted. An RT-only edit replaces attributes on
@@ -698,6 +726,12 @@ impl Vrf {
             self.status.rd = next.status.rd;
         }
         self.status.name = next.status.name;
+        self.status.device = next.status.device;
+        self.status.export_route_targets = next.status.export_route_targets;
+        self.status.import_route_targets = next.status.import_route_targets;
+        self.status.locator = next.status.locator;
+        self.status.functions = next.status.functions;
+        self.status.sid_behavior = next.status.sid_behavior;
         if self.targets != next.targets {
             self.republish = true;
             self.targets = next.targets;
@@ -794,17 +828,19 @@ impl Vrf {
                 .into_iter()
                 .filter_map(|(addr, behavior)| addr.map(|a| (a, behavior)))
                 .collect();
+                let mut status = VrfState {
+                    name: vrf.name.clone(),
+                    table_id: vrf.table_id,
+                    rd: rd.to_string(),
+                    sids: services.iter().map(|(sid, _)| sid.to_string()).collect(),
+                    ready: false,
+                    reason: "waiting for kernel readback".into(),
+                    announced_routes: 0,
+                    ..VrfState::default()
+                };
+                fill_vrf_metadata(&mut status, &vrf);
                 Self {
-                    status: VrfState {
-                        name: vrf.name,
-                        table_id: vrf.table_id,
-                        rd: rd.to_string(),
-                        sids: services.iter().map(|(sid, _)| sid.to_string()).collect(),
-                        ready: false,
-                        reason: "waiting for kernel readback".into(),
-                        announced_routes: 0,
-                        ..VrfState::default()
-                    },
+                    status,
                     device: vrf.device,
                     rd,
                     targets: vrf

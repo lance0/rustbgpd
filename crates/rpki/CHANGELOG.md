@@ -12,6 +12,11 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   `VRP_LIST_SCAN_BUDGET` rows, so a page can be empty and still have a `next`
   row to continue from.
 
+- **Added:** `RtrClientConfig::with_cache_label` and
+  `VrpManager::with_cache_labeler` set the configured name of a cache for log
+  lines. They now have it as `cache`. `server` is the address of the latest
+  connection, and for a client without a label it is unchanged.
+
 - **Fixed:** `RtrClient` sends a Reset Query when a dialer from `with_dialer`
   reaches another address than the connection before. It sent the held
   session ID and serial, which mean nothing to another cache. It also asks the

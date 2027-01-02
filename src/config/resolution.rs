@@ -342,7 +342,7 @@ impl Config {
     /// a FIB table policy only decides whether the selected best route is
     /// installed. The chain resolves against this config snapshot's compiled
     /// rpol registry and dataset bindings.
-    pub fn fib_policy(&self, name: &str) -> Result<PolicyChain, ConfigError> {
+    pub fn fib_policy(&self, table: &str, name: &str) -> Result<PolicyChain, ConfigError> {
         let invalid = |reason: String| ConfigError::InvalidPolicyEntry {
             reason: format!("FIB table policy {name:?}: {reason}"),
         };
@@ -368,6 +368,7 @@ impl Config {
             }
             return Err(ConfigError::UndefinedPolicy {
                 name: name.to_string(),
+                context: format!("fib_tables[{table}].policy"),
             });
         };
         if entry.params != 0 {
@@ -707,7 +708,7 @@ impl Config {
             let Some(name) = table.policy.as_deref() else {
                 continue;
             };
-            chain_budget_only(self.fib_policy(name).err())?;
+            chain_budget_only(self.fib_policy(&table.name, name).err())?;
         }
         for (name, group) in &self.peer_groups {
             if let Some(las) = group.local_asn

@@ -65,6 +65,7 @@ mod tests {
             rejected_routes: 1,
             waiting_reasons: BTreeMap::from([("sid_unreachable".to_string(), 1)]),
             rejected_reasons: BTreeMap::from([("missing_prefix_sid".to_string(), 1)]),
+            ..Default::default()
         }
     }
 

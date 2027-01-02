@@ -222,8 +222,15 @@ fn undefined_predicate_policies_are_rejected() {
     ] {
         let error = parse(&with_definition_line(old, new)).unwrap_err();
         assert!(
-            matches!(&error, ConfigError::UndefinedPolicy { name: got } if got == name),
+            matches!(&error, ConfigError::UndefinedPolicy { name: got, .. } if got == name),
             "{error:?}"
+        );
+        let field = old.split(' ').next().unwrap();
+        assert!(
+            error.to_string().ends_with(&format!(
+                "referenced in policy.conditional_advertisements.backup.{field}"
+            )),
+            "{error}"
         );
     }
 }

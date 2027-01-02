@@ -981,10 +981,17 @@ own import or export chain is refused as `mixed transaction families`: use
 SIGHUP, or change the policy, peer group, or global chain that it uses;
 combining that chain edit with a session-changing field such as `hold_time` on
 the same neighbor is committable and resets that session. The text of a refused
-plan names the neighbors and their changed fields. The transaction stages the
-candidate on disk first, so a config directory the daemon cannot write refuses
-the change before the peer is touched. It then rebuilds that peer, which resets
-its session, unless it can apply
+plan names the neighbors and their changed fields.
+
+An edit of an existing `[[neighbors]]` entry cannot be combined with changes of
+policies, neighbor sets, peer groups or global chains, even if the neighbor
+keeps its session. Use one transaction for each: add a group or policy before a
+neighbor uses it, and delete one after no neighbor uses it. SIGHUP can apply
+both from the config file in one reload.
+
+The transaction stages the candidate on disk first, so a config directory the
+daemon cannot write refuses the change before the peer is touched. It then
+rebuilds that peer, which resets its session, unless it can apply
 [the changed fields in place](reload-matrix.md#neighbor-fields-that-keep-the-session),
 and rolls back if apply or publication fails.
 
@@ -2465,11 +2472,10 @@ data expires as usual, the failure is logged, and the reason appears in
 later connection succeeds. An attempt still in progress when the retained data
 expires ends at that moment and is reported as canceled.
 
-Log lines about a host-name cache have an internal key such as `[::2]:0` in
-their `server` field: the number, in hexadecimal, is the position of the entry
-in `[[rpki.cache_servers]]`. Lines from its RTR session also carry the name, as
-`cache` in the `rtr` span. The `spawning RTR client for RPKI cache` line at
-startup shows both.
+Log lines about a cache have its configured address or name as `cache`, as in
+the metrics and `rbgp rpki caches`. Their `server` is the address of the latest
+connection, which for a host name can change; before the first connection it is
+the same as `cache`.
 
 A cache that sends more records than `max_records_per_cache` allows, or
 that would take all caches past `max_records_total`, is refused the same way:
@@ -2993,6 +2999,32 @@ limit in rustbgpd but gets one from PeeringDB or the general limit. A client
 whose IPv4 and IPv6 limits use different counting stages is therefore left out.
 Comments name every suggestion left out and why; the aggregate, other families
 and neighbors that are not route-server clients have no place in the file.
+
+### Memory is high
+
+`rbgp health` shows no memory use and the alert pack has no alert for it, so
+alert on the limit of the service or container. Compare the use with the routes
+before you restart anything: a restart ends every session and usually comes
+back to the same size.
+
+```bash
+systemctl show rustbgpd -p MemoryCurrent -p MemoryPeak -p MemoryMax
+rbgp metrics | grep -E '^(process_resident_memory_bytes|jemalloc_(allocated|resident)_bytes)'
+rbgp metrics | grep -E '^bgp_rib_(prefixes|loc_prefixes|attr_intern_global_size)'
+rbgp metrics | grep -E '^bgp_(rejected_routes_retained|peer_outbound_writer_bytes|update_group_residue_entries)'
+```
+
+| What you see | Meaning | Next step |
+|---|---|---|
+| `bgp_rib_prefixes` rose for one peer | It sends more routes than before | [Check its prefix limit](#prefix-limits-far-above-real-use); ask the peer, or lower the limit |
+| `bgp_rejected_routes_retained` is large | Rejected routes are kept so that `--rejected` can show them | Lower the [retention limit](configuration.md#rejected-route-retention-policyreject_retention) |
+| `bgp_peer_outbound_writer_bytes` stays high, or `bgp_update_group_residue_entries` keeps growing | A receiver reads slowly, and its updates wait here | [Find and isolate the slow peer](#slow-peers-detection-and-isolation) |
+| `jemalloc_allocated_bytes` is far below `jemalloc_resident_bytes` | Memory from an earlier peak, such as a reload or a full refresh, that the allocator has not returned | Nothing to fix; the next peak uses it again |
+| All of them are steady and the total fits the number of routes | The host is too small for the table | [Size the host](../how-to/size-a-host.md) |
+| `jemalloc_allocated_bytes` keeps rising while the route counts stay level | Possibly a fault in the daemon | Collect `rbgp doctor` twice, an hour apart, and [report it](../../SUPPORT.md) |
+
+After an unexpected restart, check `oom_kill` in the cgroup's `memory.events`
+or `journalctl -k`: the kernel stops the daemon without a message in its log.
 
 ### SRv6 service route is visible but cannot be selected
 
@@ -5377,7 +5409,7 @@ Key messages to watch for:
 | `periodic MRT dump failed` | ERROR | `error` gives the reason the scheduled dump failed. |
 | `on-demand MRT dump failed` | ERROR | `stage` identifies the failed step and `error` gives the reason. |
 | `session established` | INFO | BGP session reached Established |
-| `session down` | INFO | BGP session left Established |
+| `session down` | INFO | BGP session left Established. `cause` has the words of the session event in `rbgp events sessions`: a NOTIFICATION with its direction and code, a TCP or timer failure, or `closed without NOTIFICATION` when the other side closed the connection with none |
 | `graceful restart withheld: the import policy changed and the peer's routes were not all replayed under it` | INFO | The peer negotiated Graceful Restart, but its routes are withdrawn at this session loss, not kept as stale. `waiting` says what each family still owed. Without Enhanced Route Refresh the wait lasts up to five minutes after the refresh request. See [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart) |
 | `fast external failover: interface down, closing session without NOTIFICATION` | WARN | A session whose own connection runs over that interface stopped without waiting for its hold timer |
 | `fast external failover: interface down, purging routes retained from the lost connection` | WARN | A session's earlier connection had already failed and its routes were held under Graceful Restart; its interface is now down, so they are withdrawn |
@@ -5437,6 +5469,7 @@ Key messages to watch for:
 | `peer connects repeatedly; its further connections are logged at debug until the interval ends` | WARN | One neighbor, or one address in a dynamic range, opened more than ten connections in ten seconds. Check why its sessions do not stay up |
 | `IPv6 unicast negotiated but withheld from export for this session: no usable local IPv6 next hop; set local_ipv6_nexthop to export it` | WARN | Once per session, at establishment, for an eBGP session (not a route-server client) with no IPv6 next hop to advertise. Fields `peer`, `family`, `reason`; counted in `bgp_export_family_suppressed_total`. Set `local_ipv6_nexthop` and reload; no session reset is needed |
 | `local_ipv6_nexthop now provides an IPv6 next hop: exporting IPv6 unicast` | INFO | A reload supplied a next hop to a session that withheld IPv6 unicast. The session keeps running and receives its full IPv6 unicast table and End-of-RIB |
+| `the config directory is open to other users: direct changes are saved, but 'rbgp config apply --confirm-id' will be refused; 'rbgp doctor' has the details` | WARN | At startup. The daemon can write the directory of its config file, but another user owns it or can write there too, and could replace the config that the next start uses. `reason` names the directory and, where it is safe, the command that fixes it. See [security](security.md#config-directory) |
 | `gRPC TCP listener bound to a non-loopback address` | WARN | Security posture warning |
 | `changed general FIB routes` | INFO / DEBUG | Kernel routes that one pass or small update changed: one line per table and `family`, with the counts `installed`, `replaced`, `removed`, `released` and `refreshed`, and `elapsed_ms`. INFO at startup, after a table change, in the periodic 30-second pass however few the changes, and for work with at least 1,000 changes over all its lines; DEBUG for smaller work that a route event started. For single routes see [general FIB route status](#view-general-fib-route-status) |
 | `unnumbered: peer address learned` | INFO | Discovery saw a new Router Advertisement source on an interface-only neighbor's link (`interface`, `address`) |
@@ -5518,6 +5551,11 @@ records for a later outage.
 
 3. **Common causes:**
    - **TCP not reaching:** Firewall, wrong address, peer not listening on 179
+   - **Wrong source address (iBGP between loopbacks):** the other router
+     refuses or closes the connection because it comes from the address of the
+     outgoing interface. Until the session has been up once, `Last Error` names
+     that address: `connected from ADDRESS because local_address is not set`. Set `local_address` on the neighbor or group,
+     or `listen_addresses` for the whole daemon; `router_id` sets neither.
    - **Bad Peer AS (2/2):** Check `Last Error` in `rbgp neighbor 10.0.0.2`.
      If we **sent** the notification, compare the ASN in the peer's OPEN with
      our `remote_asn`. If we **received** it, ask the peer which ASN it

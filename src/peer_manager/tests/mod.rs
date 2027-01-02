@@ -250,6 +250,7 @@ pub(super) fn ungrouped_snapshot_response(
             advertised_families: Vec::new(),
             policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
             outbound: rustbgpd_rib::PeerOutboundState {
+                rtc_memberships: None,
                 update_group: String::new(),
                 effective_distribution_mode: rustbgpd_rib::EffectiveDistributionMode::Unknown,
                 selection_deferral: Vec::new(),

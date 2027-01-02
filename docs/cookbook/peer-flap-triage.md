@@ -60,9 +60,11 @@ The cause is one of:
 
 The row keeps the cause that ended that session. `Last Error` in
 `rbgp neighbor 10.0.0.2` holds one value and can be newer: a failed
-reconnect replaces it, while a clean close leaves the previous cause in
-place. The history is an in-memory ring shared by all peers (4096
-events), so a daemon restart clears it. Regular spacing at the hold time
+reconnect replaces it. An operator stop or reset on this side leaves the
+previous error in place, and so does a close before Established if that error
+is a NOTIFICATION. The history is an in-memory ring shared by all
+peers (4096 events), so a daemon restart clears it. The `session down` log
+line has the same words in its `cause` field. Regular spacing at the hold time
 (default 90 s) points at a keepalive path problem; irregular spacing
 points at the transport or the peer.
 

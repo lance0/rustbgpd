@@ -6391,7 +6391,26 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
          sets together, or run `rbgp config history`, find the same entry and retry the \
          rollback at its new index.\n"
     } else {
-        "Apply them one after the other, or edit the daemon's config file and run `rbgp reload`.\n"
+        let catalog_changed = !diff.peer_groups.added.is_empty()
+            || !diff.peer_groups.removed.is_empty()
+            || !diff.peer_groups.changed.is_empty()
+            || !diff.policy.definitions_added.is_empty()
+            || !diff.policy.definitions_removed.is_empty()
+            || !diff.policy.definitions_changed.is_empty()
+            || !diff.policy.neighbor_sets_added.is_empty()
+            || !diff.policy.neighbor_sets_removed.is_empty()
+            || !diff.policy.neighbor_sets_changed.is_empty()
+            || !diff.policy.conditional_advertisements_changed.is_empty()
+            || diff.policy.import_chain_changed
+            || diff.policy.export_chain_changed;
+        if !diff.neighbors.changed.is_empty() && catalog_changed {
+            "A change of an existing neighbor and a change of policies, neighbor sets, peer \
+             groups or global chains need one transaction each. Add a group or policy before \
+             a neighbor uses it, and delete one after no neighbor uses it. Or edit the \
+             daemon's config file and run `rbgp reload`.\n"
+        } else {
+            "Apply them one after the other, or edit the daemon's config file and run `rbgp reload`.\n"
+        }
     });
     note
 }

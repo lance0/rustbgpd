@@ -285,7 +285,7 @@ shape itself does not raise the tier.
 
 | RPC | Tier | Notes |
 |-----|------|-------|
-| `ListVrfs` | `sensitive_read` | Alpha read-only status for configured `[[vrfs]]`: name, table id, RD, assigned SRv6 SIDs (full addresses), readiness and reason, announced route count, imported/installed/waiting/rejected route counts, and waiting/rejected reason count maps. Discloses VRF and SID topology; no mutating surface. Outside the narrow v1 contract. |
+| `ListVrfs` | `sensitive_read` | Alpha read-only status for configured `[[vrfs]]`: name, table id, RD, device, export/import Route Targets, locator, assigned SID functions and behavior, assigned SRv6 SIDs (full addresses), readiness and reason, announced route count, imported/installed/waiting/rejected route counts, and waiting/rejected reason count maps. Discloses VRF and SID topology; no mutating surface. Outside the narrow v1 contract. |
 
 ### gnmi.gNMI (4 RPCs)
 

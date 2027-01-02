@@ -1,10 +1,9 @@
 use super::*;
 
-/// Load-bearing: storing raw I/O text leaks the sentinel, dropping the read
-/// cause loses the bounded value, and treating clean EOF as an error replaces
-/// the seeded diagnostic.
+/// Load-bearing: storing raw I/O text leaks the sentinel, and dropping the
+/// read cause or the clean EOF leaves an older error as the last one.
 #[tokio::test]
-async fn tcp_reader_error_is_bounded_but_clean_eof_is_not_an_error() {
+async fn tcp_reader_error_is_bounded_and_clean_eof_replaces_an_older_error() {
     let (mut failed, _rib_rx) = make_test_session_with_rib(65001, 65002);
     let (event_tx, mut event_rx) = mpsc::channel(1);
     failed.session_event_tx = Some(event_tx);
@@ -28,7 +27,78 @@ async fn tcp_reader_error_is_bounded_but_clean_eof_is_not_an_error() {
     let (mut eof, _rib_rx) = make_test_session_with_rib(65001, 65002);
     eof.last_error = "prior".to_string();
     eof.handle_tcp_read_result(Ok(0)).await;
-    assert_eq!(eof.last_error, "prior");
+    assert_eq!(eof.last_error, "closed without NOTIFICATION");
+    assert_ne!(eof.last_error_unix_ms, 0);
+
+    // Before Established it says less than the NOTIFICATION of an earlier try.
+    let refusal = "received NOTIFICATION 2/2 (Bad Peer AS)";
+    let (mut refused, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    refused.last_error = refusal.to_string();
+    refused.handle_tcp_read_result(Ok(0)).await;
+    assert_eq!(refused.last_error, refusal);
+
+    // The close that follows our own maintenance Cease is not a new error.
+    let (mut stopped, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    stopped.last_error = "prior".to_string();
+    stopped.record_notification_cause(
+        SessionNotificationDirection::Sent,
+        &rustbgpd_wire::NotificationMessage::new(
+            rustbgpd_wire::NotificationCode::Cease,
+            rustbgpd_wire::notification::cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+            Bytes::new(),
+        ),
+        None,
+    );
+    stopped.handle_tcp_read_result(Ok(0)).await;
+    assert_eq!(stopped.last_error, "prior");
+}
+
+/// An iBGP neighbor that peers with a loopback refuses or closes connections
+/// from the interface address the system picks. The error names both.
+#[tokio::test]
+async fn a_neighbor_that_ends_our_connection_shows_the_source_address() {
+    async fn errors(flaps: u64, change: impl Fn(&mut TransportConfig)) -> [String; 2] {
+        let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65001);
+        session.flap_count = flaps;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        session.config.remote_addr = listener.local_addr().unwrap();
+        change(&mut session.config);
+        session.test_install_stream(
+            TcpStream::connect(session.config.remote_addr)
+                .await
+                .unwrap(),
+        );
+        session.handle_tcp_read_result(Ok(0)).await;
+        let closed = session.last_error.clone();
+        drop(listener);
+        session.start_connect_attempt();
+        let refused = io::poll_connect(&mut session.connect_task).await;
+        let refused = refused.unwrap().unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        [closed, refused.to_string()]
+    }
+    for error in errors(0, |_| ()).await {
+        assert!(
+            error.contains("; connected from 127.0.0.1 because local_address is not set"),
+            "{error}"
+        );
+    }
+    // The configured address is no surprise, and eBGP rarely uses a loopback.
+    let configured = |config: &mut TransportConfig| {
+        config.local_address = Some("127.0.0.1".parse().unwrap());
+    };
+    let external = |config: &mut TransportConfig| config.peer.remote_asn = 65002;
+    // A session that was up before did not fail because of its address.
+    let worked = errors(1, |_| ()).await;
+    for error in [
+        errors(0, configured).await,
+        errors(0, external).await,
+        worked,
+    ]
+    .concat()
+    {
+        assert!(!error.contains("local_address"), "{error}");
+    }
 }
 
 /// Load-bearing: a local administrative stop deliberately leaves `last_error`

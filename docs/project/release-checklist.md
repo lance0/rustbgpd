@@ -449,7 +449,7 @@ omission.
 
 ```bash
 # Each built-in profile emits a starter config that passes the strict gate.
-for p in lab edge route-server; do
+for p in lab edge route-server route-reflector; do
   ./target/release/rustbgpd --init-config "$p" > "/tmp/init-$p.toml"
   ./target/release/rustbgpd --check --strict "/tmp/init-$p.toml"  # expect: config OK
 done

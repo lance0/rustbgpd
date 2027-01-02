@@ -451,6 +451,7 @@ pub(crate) struct SighupReloadTrace {
     pub(crate) dynamic_limit_snapshot_pending: bool,
     pub(crate) dialout_targets_pending: bool,
     pub(crate) bmp_pending: bool,
+    pub(crate) srv6_effects_pending: Vec<SighupEffect>,
     pub(crate) explain_snapshot_pending: bool,
     pub(crate) reject_retention_snapshot_pending: bool,
     /// Schema paths observed on this attempt, without values or row indices.
@@ -460,6 +461,62 @@ pub(crate) struct SighupReloadTrace {
     pub(crate) bfd_reload_again: config::BfdProfileUsers,
     pub(crate) planned: BTreeSet<SighupEffect>,
     pub(crate) applied: BTreeSet<SighupEffect>,
+}
+
+/// Named `SRv6` VPN-edge effects for the reload receipt. Rows compare by name;
+/// reordering a section is not a change.
+fn srv6_reload_effects(current: &Config, new: &Config) -> Vec<(&'static str, String)> {
+    use std::collections::BTreeMap;
+    let mut effects = Vec::new();
+    let old_vrfs: BTreeMap<&str, &config::VrfConfig> = current
+        .vrfs
+        .iter()
+        .map(|vrf| (vrf.name.as_str(), vrf))
+        .collect();
+    let new_vrfs: BTreeMap<&str, &config::VrfConfig> = new
+        .vrfs
+        .iter()
+        .map(|vrf| (vrf.name.as_str(), vrf))
+        .collect();
+    for (name, vrf) in &new_vrfs {
+        match old_vrfs.get(name) {
+            None => effects.push(("vrf.add", (*name).to_string())),
+            Some(old) if *old != *vrf => effects.push(("vrf.change", (*name).to_string())),
+            Some(_) => {}
+        }
+    }
+    for name in old_vrfs.keys().filter(|name| !new_vrfs.contains_key(*name)) {
+        effects.push(("vrf.delete", (*name).to_string()));
+    }
+    let old_locators: BTreeMap<&str, &config::Srv6LocatorConfig> = current
+        .srv6_locators
+        .iter()
+        .map(|locator| (locator.name.as_str(), locator))
+        .collect();
+    let new_locators: BTreeMap<&str, &config::Srv6LocatorConfig> = new
+        .srv6_locators
+        .iter()
+        .map(|locator| (locator.name.as_str(), locator))
+        .collect();
+    for (name, locator) in &new_locators {
+        match old_locators.get(name) {
+            None => effects.push(("srv6_locator.add", (*name).to_string())),
+            Some(old) if *old != *locator => {
+                effects.push(("srv6_locator.change", (*name).to_string()));
+            }
+            Some(_) => {}
+        }
+    }
+    for name in old_locators
+        .keys()
+        .filter(|name| !new_locators.contains_key(*name))
+    {
+        effects.push(("srv6_locator.delete", (*name).to_string()));
+    }
+    if current.srv6 != new.srv6 {
+        effects.push(("srv6.change", "[srv6]".to_string()));
+    }
+    effects
 }
 
 impl SighupReloadTrace {
@@ -2327,6 +2384,10 @@ pub(crate) async fn finalize_sighup_authority(
     operation.mark_sighup_accepted_effect();
     if let Some(trace) = trace {
         let mut trace = trace.lock().expect("SIGHUP trace poisoned");
+        let srv6_pending = std::mem::take(&mut trace.srv6_effects_pending);
+        for effect in srv6_pending {
+            trace.applied(effect.bucket, effect.target);
+        }
         if trace.dynamic_replacement_pending {
             trace.applied("dynamic_neighbors.replace", "[[dynamic_neighbors]]");
         }
@@ -3381,6 +3442,13 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             &route,
             config::SighupReloadRoute::Generation | config::SighupReloadRoute::Sequential { .. }
         ) {
+            for (bucket, target) in srv6_reload_effects(current, &new_config) {
+                trace.srv6_effects_pending.push(SighupEffect {
+                    bucket,
+                    target: target.clone(),
+                });
+                trace.plan(bucket, target);
+            }
             if dynamic_neighbor_limit_changed {
                 trace.plan("dynamic_neighbor_limit.apply", "[global]");
             }
@@ -17058,6 +17126,25 @@ remote_asn = 65002
                     .pending_restart_required_fields
                     .is_empty()
             );
+            let trace = trace.lock().unwrap();
+            let pending = trace.srv6_effects_pending.clone();
+            let planned = trace.planned.clone();
+            let has = |bucket: &str, target: &str| {
+                pending
+                    .iter()
+                    .any(|effect| effect.bucket == bucket && effect.target == target)
+                    && planned
+                        .iter()
+                        .any(|effect| effect.bucket == bucket && effect.target == target)
+            };
+            if expected_vrfs == 1 {
+                assert!(has("vrf.add", "red"), "{pending:?}");
+                assert!(has("srv6_locator.add", "loc1"), "{pending:?}");
+            } else {
+                assert!(has("vrf.delete", "red"), "{pending:?}");
+                assert!(has("srv6_locator.delete", "loc1"), "{pending:?}");
+            }
+            assert!(has("srv6.change", "[srv6]"), "{pending:?}");
             assert!(
                 !config::diff_config(&returned, &returned.desired).has_any_changes(),
                 "the live runtime snapshot adopts the whole first-enable/disable file"
@@ -17113,10 +17200,18 @@ remote_asn = 65002
             assert_eq!(class.supported_sections, Vec::<String>::new());
             assert_eq!(class.restart_required_sections, ["[[vrfs]]"]);
         }
-        let pending = &trace.lock().unwrap().pending_restart_required_fields;
+        let trace = trace.lock().unwrap();
+        let pending = &trace.pending_restart_required_fields;
         assert!(
             pending.iter().any(|field| field == "[[vrfs]]"),
             "missing [[vrfs]] in {pending:?}"
+        );
+        let applied = trace.srv6_effects_pending.clone();
+        assert!(
+            applied
+                .iter()
+                .any(|effect| effect.bucket == "vrf.change" && effect.target == "red"),
+            "live RD change must be listed by VRF name: {applied:?}"
         );
     }
 

@@ -2152,7 +2152,9 @@ fn fib_tables_policy_resolves_named_set_and_decides() {
     let dir = fib_policy_config_dir(FIB_POLICY_ALLOW, Some("select-edge"), "");
     let config = load_dir(&dir).expect("config with a decision-only policy loads");
     assert_eq!(config.fib_tables[0].policy.as_deref(), Some("select-edge"));
-    let chain = config.fib_policy("select-edge").expect("policy resolves");
+    let chain = config
+        .fib_policy("edge", "select-edge")
+        .expect("policy resolves");
     assert_eq!(
         chain.evaluate(&fib_prefix_ctx("10.1.0.0/16")).action,
         rustbgpd_policy::PolicyAction::Permit
@@ -2239,7 +2241,7 @@ policy takes(s: prefix-set) { term inside { if route.prefix in s { accept } } te
 
     let dir = fib_policy_config_dir(RPOL, Some("okay"), EXTRA);
     let config = load_dir(&dir).expect("named .rpol policy loads");
-    assert!(config.fib_policy("okay").is_ok());
+    assert!(config.fib_policy("edge", "okay").is_ok());
 
     for (name, needle) in [
         ("missing-fib", "not defined"),
@@ -2257,6 +2259,9 @@ policy takes(s: prefix-set) { term inside { if route.prefix in s { accept } } te
             error.contains(needle) && error.contains(name.split('(').next().unwrap()),
             "policy {name:?}: expected {needle:?} in error, got:\n{error}"
         );
+        if name == "missing-fib" {
+            assert!(error.contains("fib_tables[edge].policy"), "{error}");
+        }
     }
 
     // `rbgp config check` renders the same validation error with the policy line.

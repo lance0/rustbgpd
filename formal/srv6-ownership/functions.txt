@@ -1,4 +1,4 @@
-reviewed: e97f5109a20eb14e
+reviewed: 6e859e8b717cac1f
 src/srv6_edge.rs Owner::serve daead02ca8e6c30a
 src/srv6_edge.rs Owner::activate 3bc8d9750097b080
 src/srv6_edge.rs planned_stop d5022a95d053f466
@@ -65,7 +65,7 @@ src/srv6_edge.rs Linux::imports_clear 27b99d5e300a242a
 src/srv6_edge.rs Vrf::withdraw_lost 00d60f7d542f7f04
 src/srv6_edge.rs Vrf::withdraw_absent b207c7d75fedb039
 src/srv6_edge.rs Vrf::subscribe a33f1bf3f0acff4f
-src/srv6_edge.rs Vrf::retarget 814d310a337f4f49
+src/srv6_edge.rs Vrf::retarget cb9a2729ac2967c1
 src/srv6_edge/live.rs Active::hold_back 61d3193fe2af3c92
 src/srv6_edge/live.rs Vrf::overlaps bb4fab7cc5c81184
 src/srv6_edge/receipt.rs Receipts::unlink a698194302cdd1c1

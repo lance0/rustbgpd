@@ -1,7 +1,7 @@
-reviewed: a27c59d31a1ebae7
+reviewed: dffec3a7657ea22f
 crates/api/src/health_probe.rs DaemonGate::begin_prepare_restart 883be767128a92d1
 crates/api/src/health_probe.rs DaemonGate::prepare_restart da6d785540d8360d
-src/main.rs take_shutdown_preparation 40a8cbc3ba6e784c
+src/main.rs take_shutdown_preparation 14c35f1ca88cde8c
 src/main.rs renew_gr_restart_marker d21d07d20754a2b0
 crates/rib/src/manager/selection_deferral.rs SelectionDeferral::classify_session 7332afe96f79ad03
 crates/rib/src/manager/selection_deferral.rs SelectionDeferral::await_collision_failback_refresh 4687c43d88354cdb
