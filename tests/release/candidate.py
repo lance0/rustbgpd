@@ -364,8 +364,8 @@ OBSERVER_QUIET_FLOOR = 4 * 41 + 2 + 4 * 4 + 4 * 5 + 27
 # invalid_cases() in tests/interop/flowspec-histories/run.py has 111 entries.
 FLOW_SPEC_INVALID_FLOOR = 111
 SRV6_LABS = ("srv6-vpn-edge-frr", "srv6-vpn-edge-rr", "srv6-usid-frr", "srv6-packed")
-NETNS_TESTS = {"srv6": "srv6_inner", "vrf_routes": "vrf_routes_inner",
-               "replaced_vrf": "srv6_edge::tests::netns_replaced_vrf_inner"}
+NETNS_TESTS = {"srv6": ("srv6_inner", "forwarded_inner"), "vrf_routes": ("vrf_routes_inner",),
+               "replaced_vrf": ("srv6_edge::tests::netns_replaced_vrf_inner",)}
 NETNS_IMAGE = os.getenv("IMAGE_TAG") or "rustbgpd-netns-tests:latest"
 LABS = {
     "srv6-netns": (["bash", "crates/evpn-linux/tests/docker/run-netns-tests.sh"], r"^test {} \.\.\. ok$"),
@@ -457,9 +457,10 @@ def lab(root, name, folder, images):
         if name == "srv6-netns":
             env.update(SKIP_BUILD="1", IMAGE_TAG=NETNS_IMAGE)
             # Outer tests can return success without entering a namespace.
-            for selector, inner in NETNS_TESTS.items():
+            for selector, inners in NETNS_TESTS.items():
                 text = run(root / f"{name}-{selector}.log", [*command, selector], env=env, seconds=1800)
-                require(text, marker.format(inner), inner)
+                for inner in inners:
+                    require(text, marker.format(inner), inner)
             return "completed"
         if name == "clear-f":
             with comparison_work(root, name) as path:
@@ -485,6 +486,8 @@ def lab(root, name, folder, images):
         require_cases(text, "recovery", re.findall(marker, text, re.M), "write recovery scenarios")
     if name == "session-options":
         require_cases(text, "session", re.findall(r"^passed profile: (\S+)$", text, re.M), name)
+    if name == "reload-matrix":
+        require_cases(text, "reload", re.findall(r"^PASS (\S+) .+$", text, re.M), name)
     if name in ("host-and-network-trouble", "exchange-features"):
         inventory, success = ("fault", "end") if name == "host-and-network-trouble" else ("exchange", "PASS")
         passed = [f"{seed}:{case}" for seed, case in re.findall(rf"^{success} (\d+) (\S+) ", text, re.M)]

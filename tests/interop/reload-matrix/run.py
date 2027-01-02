@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import importlib
 from pathlib import Path
 import re
+import sys
 from tempfile import TemporaryDirectory
 import traceback
 
@@ -183,6 +184,7 @@ def main():
         work.append((None, Case('compound.range+timer', {}, dict(peer=dict(hold_time=45),
                      dynamic_neighbors=[dict(prefix='192.0.2.0/24', peer_group='edge')]), 'reject')))
     selected = [(m, c) for m, c in work if re.search(args.filter, c.name)]
+    print('reload cases:', *(c.name for _, c in selected), flush=True)
     # Serialize fixed-port fixtures together. Other daemons use private UDS paths
     # and ephemeral ports. Keep each lane in table order.
     def lane(items):
@@ -191,10 +193,11 @@ def main():
             try:
                 modes = exercise(module, case)
             except Exception:
-                print('FAIL', case.name, traceback.format_exc())
+                sys.stdout.write(f'FAIL {case.name} {traceback.format_exc()}\n')
                 tally['failed'] += 1
             else:
-                print('PASS', case.name, *modes)
+                # One write per row: the lanes share stdout and the release check reads rows.
+                sys.stdout.write(f"PASS {case.name} {' '.join(modes)}\n")
                 tally.update(['passed', *modes])
         return tally
     fixed, free = [], []

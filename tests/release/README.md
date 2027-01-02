@@ -101,7 +101,7 @@ The [release checklist](../../docs/project/release-checklist.md) still governs t
 | srv6-vpn-edge-rr | Two PEs and a reflector | Minutes | Check full encapsulation and bidirectional IPv4 and IPv6 traffic. |
 | srv6-usid-frr | Classic and uSID peers | Minutes | Decode service SIDs and verify forwarding and recovery. |
 | srv6-packed | Two locator layouts | Minutes | Verify packed transit, wrong functions and removal of the transit action. |
-| srv6-netns | Three namespace tests | Minutes plus build | Require the inner tests for SRv6 forwarding, VRF route observation and VRF replacement to pass. |
+| srv6-netns | Four namespace tests | Minutes plus build | Require the inner tests for SRv6 forwarding, VRF route observation and VRF replacement to pass. |
 | monitoring | Two instances, fault sequence and replay | 3–10 min | Query dashboards and check alert firing and recovery. Leave million-route timing to scale runs. |
 | host-and-network-trouble | All fault histories | 5–25 min | Check recovery from resource, link, storage and clock faults. |
 | stop-at-every-write | Default points in all cases | 1–5 min | Interrupt file operations and boot the ordinary daemon on each recovered image. |

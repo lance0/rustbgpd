@@ -1,4 +1,4 @@
-reviewed: 06b1c0fee5e56799
+reviewed: 451ff5d4f1695f83
 src/fib.rs resolve_in_flight cccd8b68a2a04932
 src/fib.rs FibKernelSnapshot::unsettled_keys 469d2bc96f7e6299
 src/fib.rs FibKernelSnapshot::update_key c6752e45a1d96170
@@ -8,6 +8,9 @@ src/fib.rs compute_fib_diff 2cd5a94222ad13b7
 src/fib.rs plan_withdrawal e90b924076f58e7e
 src/fib.rs record_fib_success cefb704e240e3c05
 src/fib_runtime.rs load_owned_state 287d874d57833356
+src/fib_runtime.rs PersistedFibTableSignature::same_table dffddcde314408ba
+src/config/defaults.rs keep_fib_maximum_paths bd13b3992311003e
+src/config/defaults.rs keep a52e76eef7a8f611
 src/fib_runtime.rs keep_churn_op f8b3d5545e428e69
 src/fib_runtime.rs record_unconfirmed_apply 7273a6970b6a956f
 src/fib_runtime.rs apply_with_deadline ef5227bc0e1db1ae
