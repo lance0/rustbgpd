@@ -202,6 +202,12 @@ pub(crate) fn neighbor_key(neighbor: &NeighborState) -> Option<String> {
     })
 }
 
+/// Whether [`neighbor_key`] names a neighbor in a VRF. An interface can have a
+/// name like `vrf=b0`, but never one with a slash.
+pub(crate) fn key_in_vrf(key: &str) -> bool {
+    key.starts_with("vrf=") && key.contains('/')
+}
+
 /// Orders addresses by value, so 192.0.2.9 comes before 192.0.2.10.
 fn address_order(neighbor: &NeighborState) -> Option<(Option<IpAddr>, &str, &str, Option<&str>)> {
     let config = neighbor.config.as_ref()?;
@@ -744,7 +750,7 @@ impl App {
     /// `None` while it has no learned address. Any other key is sent as is.
     pub(crate) fn request_peer(&self, key: &str) -> Option<String> {
         // The explorer reads the global table only.
-        if key.starts_with("vrf=") {
+        if key_in_vrf(key) {
             return None;
         }
         let interface_only = self.neighbors.iter().find(|neighbor| {
@@ -1205,6 +1211,8 @@ mod tests {
         assert_eq!(key("fe80::2", "b0"), "vrf=blue/fe80::2%b0");
         assert_eq!(key("fe80::2", "b1"), "vrf=blue/fe80::2%b1");
         assert_eq!(key("192.0.2.2", ""), "vrf=blue/192.0.2.2");
+        assert!(key_in_vrf(&key("192.0.2.2", "")));
+        assert!(!key_in_vrf("vrf=b0"), "a global neighbor on this interface");
     }
 
     /// An interface-only neighbor's UI key is its interface; RIB requests
