@@ -320,6 +320,8 @@ CONTROL_DRAINED_WITHDRAWALS = "update.withdraw.len()"
 SUPERSEDES_FIELD = "        supersedes: Option<"
 HARNESS_PATH_STATUS = "status: rustbgpd_rib::route::PathStatus::default(),"
 HARNESS_SUPERSEDES = re.compile(r"^[ \t]*supersedes: None,\n", re.M)
+SOLE_NEIGHBOR_FIELD = "        sole_neighbor: bool,\n"
+HARNESS_SOLE_NEIGHBOR = re.compile(r"^[ \t]*sole_neighbor: false,\n", re.M)
 ADD_PATH_SEND_MAX_FIELD = "        add_path_send_max: u32,\n"
 HARNESS_ADD_PATH_FAMILIES = re.compile(
     r"^(?P<indent>[ \t]*)add_path_send_families: Vec::new\(\),\n", re.M
@@ -414,7 +416,9 @@ def derive_control_api(tree: Path) -> None:
     its own vector, so the harness reads only that vector there. A control
     whose `PeerUp` predates the superseded-session field drops
     `supersedes: None`: `None` is the collision handling, the only one such a
-    control has. A control whose `PeerUp` still carries the scalar
+    control has. A control whose `PeerUp` predates the sole-neighbor field
+    drops `sole_neighbor: false`, the only behavior it has. A control whose
+    `PeerUp` still carries the scalar
     `add_path_send_max` field gets `add_path_send_max: 0`: the harness
     negotiates no Add-Path families there. A control whose routes predate
     `PathStatus` gets `is_llgr_stale: false`, the same default state.
@@ -451,6 +455,11 @@ def derive_control_api(tree: Path) -> None:
                     for source in (text, main)),
                 "a historical control cannot name a superseded session")
         text, main = HARNESS_SUPERSEDES.sub("", text), HARNESS_SUPERSEDES.sub("", main)
+    if SOLE_NEIGHBOR_FIELD not in update:
+        require(all(source.count("sole_neighbor") == len(HARNESS_SOLE_NEIGHBOR.findall(source))
+                    for source in (text, main)),
+                "a historical control cannot name a sole neighbor")
+        text, main = HARNESS_SOLE_NEIGHBOR.sub("", text), HARNESS_SOLE_NEIGHBOR.sub("", main)
     if ADD_PATH_SEND_MAX_FIELD in update:
         def add_scalar_limit(source: str) -> str:
             require("add_path_send_max" not in source,
