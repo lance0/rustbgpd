@@ -721,6 +721,7 @@ async fn run_loop<F>(
         #[cfg(target_os = "linux")]
         {
             lookup.sync(&config, &mut unresolved.resolution);
+            metrics.set_fib_next_hop_lookup_failing(lookup.failing());
             if !deltas.pending() {
                 unresolved
                     .resolution
@@ -6185,7 +6186,7 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("table 1000"), "{error}");
     }
-    fn config() -> FibRuntimeConfig {
+    pub(super) fn config() -> FibRuntimeConfig {
         FibRuntimeConfig {
             tables: vec![table("edge", 1000, 200, &["ipv4_unicast", "ipv6_unicast"])],
             owned_state_path: None,

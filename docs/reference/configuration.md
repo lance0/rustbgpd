@@ -7525,7 +7525,9 @@ first answer is outstanding joins them later. Two that share
 a gateway and interface are installed once, keeping the larger weight. The log
 has one warning for each kernel read in which next hops lose their path, with
 the number of next hops and routes. A failed kernel read
-keeps the last answer until a complete read succeeds.
+keeps the last answer until a complete read succeeds. Until then
+`bgp_fib_next_hop_lookup_failing` is 1 and `rbgp doctor` shows
+`fib.next_hop_lookup` in yellow.
 
 Each lookup reads the whole table, every half second or, when a read takes
 longer than about 0.2 seconds, after a pause of three times its duration (at

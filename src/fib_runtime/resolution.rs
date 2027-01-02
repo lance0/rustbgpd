@@ -101,6 +101,13 @@ mod linux {
                 .send_replace(Arc::new(index.users.keys().copied().collect()));
         }
 
+        /// The last kernel read failed: routes follow older answers, if any.
+        pub(in crate::fib_runtime) fn failing(&self) -> bool {
+            self.0
+                .as_ref()
+                .is_some_and(|sub| sub.updates.borrow().degraded)
+        }
+
         pub(in crate::fib_runtime) async fn next(&mut self) -> Option<Snapshot> {
             let Some(sub) = &mut self.0 else {
                 return std::future::pending().await;
@@ -427,5 +434,32 @@ mod linux {
                 }
             });
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_failing_lookup_is_reported_until_it_recovers_or_is_not_needed() {
+        let key = Key {
+            table: 254,
+            addr: "198.51.100.10".parse().unwrap(),
+        };
+        let mut resolution = Resolution::default();
+        resolution.index.users.insert(key, BTreeSet::new());
+        let (keys, _requests) = watch::channel(Arc::default());
+        let (published, updates) = watch::channel(Snapshot::default());
+        let mut source = Source(Some(Subscription {
+            own: Vec::new(),
+            keys,
+            updates,
+        }));
+        assert!(!source.failing());
+        published.send_modify(|last| last.degraded = true);
+        assert!(source.failing());
+        published.send_modify(|last| last.degraded = false);
+        assert!(!source.failing());
+        published.send_modify(|last| last.degraded = true);
+        resolution.index.users.clear();
+        source.sync(&crate::fib_runtime::tests::config(), &mut resolution);
+        assert!(!source.failing());
     }
 }

@@ -4948,6 +4948,7 @@ has installed any routes.
 | `bgp_fib_routes_installed_total` | Configured-table routes successfully installed or replaced in the Linux kernel |
 | `bgp_fib_routes_withdrawn_total` | Daemon-owned configured-table routes successfully removed from the kernel |
 | `bgp_fib_routes_unresolved` | Current desired Add/Replace rows held after Linux returned the family-specific route-level unreachable errno for an unscoped, same-family, non-link-local target, or `ENETDOWN` for a target with a scoped IPv6 link-local next hop on a down interface; one uncovered ECMP member can hold the whole route, and relevant route/link-up events plus the periodic reconcile trigger retries |
+| `bgp_fib_next_hop_lookup_failing` | 1 while the daemon cannot read the routing table in [`resolve_via_table`](configuration.md#resolving-a-next-hop-through-another-table). Installed routes keep their last gateway, also if that path is gone; new next hops stay `unresolved`. Alert when it stays 1 for a minute |
 | `bgp_fib_routes_rejected_total{reason="foreign_route_exists"}` | Desired route suppressed because a kernel row already exists at the same table / metric / prefix and is not daemon-owned |
 | `bgp_fib_routes_rejected_total{reason="owned_route_drifted"}` | A row rustbgpd previously owned was externally changed; rustbgpd released ownership and preserved the live kernel row |
 | `bgp_fib_routes_rejected_total{reason="next_hop_family_unsupported"}` | Desired route suppressed because the table family and BGP next-hop family do not match |
@@ -5817,6 +5818,10 @@ If the daemon cannot read the rules, the check says so and stays green.
 that lasts until you act, for example `fib.route_limit_exceeded` or
 `fib.foreign_route_exists`. It names the first such route. Routes that
 an allow-list leaves out are not reported.
+
+`fib.next_hop_lookup` is yellow while `bgp_fib_next_hop_lookup_failing` is 1:
+routes that use `resolve_via_table` follow the last gateways the daemon could
+read. The check goes away with the next complete read.
 
 `peer.<addr>.rfc8212_policy` is the ADR-0112 check. It is green for
 `not_required` — the compatibility default, so it never turns an existing
@@ -7295,8 +7300,9 @@ totals can be missing for that pass and are corrected on the next pass.
   `next_hop_no_route` means the selected table had no match, apart from routes
   that `[[fib_tables]]` installed itself. `next_hop_default_route` and
   `next_hop_non_unicast` identify a default or a non-forwarding route such as a
-  blackhole. `next_hop_unusable` means there was no usable
-  gateway or interface; `next_hop_too_many_members` means more than 256
+  blackhole or a local address. `next_hop_unusable` means there was no gateway
+  or interface that rustbgpd can copy, as in a route with MPLS or another
+  encapsulation; `next_hop_too_many_members` means more than 256
   distinct gateways. Check the BGP next hop shown here against `ip route
   show table TABLE`. After installation the row shows the kernel gateways.
 - `unresolved` / `next_hop_unresolved`: Linux returned the family-specific
