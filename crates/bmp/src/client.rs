@@ -336,7 +336,7 @@ impl BmpClient {
                 addr,
                 max_backoff,
                 &mut reconnect_shutdown,
-                TcpStream::connect,
+                connect_collector,
                 |error| self.record_error(error),
             )
             .await
@@ -686,6 +686,24 @@ async fn wait_reconnect_backoff(shutdown: &mut watch::Receiver<bool>, delay: Dur
         _ = shutdown.changed() => {}
         () = tokio::time::sleep(delay) => {}
     }
+}
+
+/// Connect to a collector so that the connection ends about two minutes after
+/// its host stops answering. Keepalive covers an idle connection, the user
+/// timeout one with messages in flight. The user timeout also ends a
+/// connection whose receive window stays full for that long.
+async fn connect_collector(addr: std::net::SocketAddr) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(addr).await?;
+    let socket = socket2::SockRef::from(&stream);
+    socket.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(60))
+            .with_interval(Duration::from_secs(15))
+            .with_retries(4),
+    )?;
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(Duration::from_secs(120)))?;
+    Ok(stream)
 }
 
 async fn wait_post_connect_retry(
@@ -1335,6 +1353,30 @@ mod tests {
     /// Load-bearing proof: treating every generation-channel close as daemon
     /// shutdown emits a Termination and exits instead of establishing the
     /// second TCP connection.
+    #[tokio::test]
+    async fn collector_sockets_notice_a_lost_host() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = connect_collector(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(15)
+        );
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 4);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            socket.tcp_user_timeout().unwrap(),
+            Some(Duration::from_secs(120))
+        );
+    }
+
     #[tokio::test]
     async fn generation_channel_close_reconnects_without_termination() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

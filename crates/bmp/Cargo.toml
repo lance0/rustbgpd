@@ -15,6 +15,7 @@ readme = "README.md"
 rustbgpd-telemetry.workspace = true
 rustbgpd-wire.workspace = true
 bytes.workspace = true
+socket2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

@@ -3358,6 +3358,7 @@ dependencies = [
  "bytes",
  "rustbgpd-telemetry",
  "rustbgpd-wire",
+ "socket2",
  "tokio",
  "tracing",
 ]

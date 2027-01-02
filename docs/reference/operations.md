@@ -2608,10 +2608,12 @@ established and `0` from startup or after a disconnect. `rbgp bmp` shows the
 same state for every configured collector together with its last error. The
 gauge series is removed when a live change removes the collector.
 
-A collector host that loses power or its network closes nothing, so it stays
-`1` until TCP gives up: about 15 minutes by Linux defaults while there is
-something to send, and without a limit while there is not. Monitor such a host
-itself too.
+A collector host that loses power or its network closes nothing. The daemon
+ends the connection once the host has not acknowledged anything for two
+minutes, so the gauge goes to `0` two to three minutes after the loss. The same
+limit applies to a collector that stops reading: when its receive window stays
+full for two minutes, the daemon disconnects it. It also disconnects a
+collector when one write blocks for five seconds.
 
 Each BMP client reconnects independently with backoff (default
 `reconnect_interval` = 30s). During disconnection, BMP events for that
