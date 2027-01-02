@@ -58,7 +58,7 @@ pub async fn render_text(metrics: &BgpMetrics) -> std::io::Result<String> {
 
 fn encode(metrics: &BgpMetrics) -> std::io::Result<String> {
     metrics.publish_render_window_maxima();
-    let families = metrics.registry().gather();
+    let families = metrics.gather();
     let mut buf = Vec::new();
     TextEncoder::new()
         .encode(&families, &mut buf)

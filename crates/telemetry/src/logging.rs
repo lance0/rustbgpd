@@ -310,10 +310,10 @@ impl PeerLevelHandle {
     }
 
     /// Retire one deleted neighbor without applying pending level changes.
-    pub fn remove_address(&self, address: std::net::IpAddr) {
-        let key = address.to_string();
+    /// `key` is the one its level was installed under.
+    pub fn remove(&self, key: &str) {
         let mut live = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let Some(old) = live.levels.remove(&key) else {
+        let Some(old) = live.levels.remove(key) else {
             return;
         };
         if live.max != Some(old) {
@@ -970,7 +970,7 @@ mod tests {
             <PeerLevelFilter as Filter<Registry>>::max_level_hint(&filter),
             Some(LevelFilter::DEBUG)
         );
-        handle.remove_address("10.0.0.9".parse().unwrap());
+        handle.remove("10.0.0.9");
         let filter = PeerLevelFilter(Arc::clone(&shared));
         assert_eq!(filter.max(), None);
         assert_eq!(

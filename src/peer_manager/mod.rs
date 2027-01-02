@@ -3218,7 +3218,7 @@ impl PeerManager {
                                             .iter()
                                             .any(|n| n.address.parse() == Ok(address)))
                                 {
-                                    levels.remove_address(address);
+                                    levels.remove(&address.to_string());
                                 }
                                 if let Some(limit) = limit {
                                     let _ = self.defer_rib_update(Some(label), limit);
