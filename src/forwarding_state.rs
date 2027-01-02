@@ -1,7 +1,7 @@
 //! Local dataplane responsibility and uncertain effects for outgoing GR/LLGR.
 
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use rustbgpd_transport::LocalForwardingState;
@@ -137,17 +137,31 @@ impl ForwardingState {
         self.record_loss(families, until);
     }
 
-    /// The last VRF was removed while the daemon runs. A neighbor that is down
-    /// missed the withdrawals. Waits for the disk, at most for its time limit.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn record_srv6_removal(&self) {
-        if !self.shutdown_families()[3] {
+    /// The last table, instance or VRF of these families was removed while the
+    /// daemon runs. A neighbor that is down missed the withdrawals. The owner of
+    /// the kernel routes waits for the disk, at most for its time limit, and the
+    /// role ends only after that.
+    pub(crate) async fn record_removal(self: &Arc<Self>, gone: [bool; 4]) {
+        let had = self.shutdown_families();
+        let lost: [bool; 4] = std::array::from_fn(|i| gone[i] && had[i]);
+        if !lost.contains(&true) {
             return;
         }
         // A neighbor that is down since before this start counts from there.
         let until = (Instant::now() + self.advertised_retention())
             .max(self.restart.as_ref().map_or_else(Instant::now, |r| r.until));
-        self.record_loss([false, false, false, true], until);
+        let state = Arc::clone(self);
+        // Off this worker: it syncs files.
+        let _ = tokio::task::spawn_blocking(move || state.record_loss(lost, until)).await;
+    }
+
+    /// The FIB actor withdrew all routes outside `tables`. Discard routes need
+    /// no table and stay.
+    pub(crate) async fn record_fib_removal(self: &Arc<Self>, tables: &[FibTableConfig]) {
+        let fib = fib_families(tables);
+        let gone = |afi| !self.blackhole && !fib.contains(&(afi, Safi::Unicast));
+        self.record_removal([gone(Afi::Ipv4), gone(Afi::Ipv6), false, false])
+            .await;
     }
 
     pub(crate) fn advertised_retention(&self) -> Duration {
@@ -265,6 +279,17 @@ impl ForwardingState {
         }
     }
 
+    /// Neighbors may keep our routes for an hour, and `log` gets each recorded loss.
+    #[cfg(test)]
+    pub(crate) fn with_loss_log(self, log: LossLog) -> Self {
+        self.advertise_retention(Duration::from_hours(1));
+        self.with_restart_loss(RestartLoss {
+            inherited: [None; 4],
+            until: Instant::now(),
+            writer: Box::new(log),
+        })
+    }
+
     /// Fault hook: panic while holding the roles write lock.
     #[cfg(all(test, debug_assertions))]
     pub(crate) fn panic_holding_roles_for_test(&self) {
@@ -275,6 +300,17 @@ impl ForwardingState {
     #[cfg(all(test, debug_assertions))]
     pub(crate) fn roles_poisoned_for_test(&self) -> bool {
         self.roles.is_poisoned()
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LossLog(pub(crate) Arc<std::sync::Mutex<Vec<[bool; 4]>>>);
+
+#[cfg(test)]
+impl RecoveryWriter for LossLog {
+    fn record(&self, families: [bool; 4], _: Instant) {
+        self.0.lock().unwrap().push(families);
     }
 }
 
@@ -398,7 +434,7 @@ mod tests {
 
     #[test]
     fn an_open_during_the_write_of_a_recovery_does_not_claim_the_family() {
-        use std::sync::{Arc, Mutex, mpsc};
+        use std::sync::{Mutex, mpsc};
         #[derive(Debug)]
         struct Slow(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
         impl RecoveryWriter for Slow {

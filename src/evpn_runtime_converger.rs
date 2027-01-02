@@ -1149,7 +1149,7 @@ impl EvpnRuntimeReloadApply {
             &link_drain_added,
             &self.metrics,
             begin_mutation,
-            self.forwarding_state.as_deref(),
+            self.forwarding_state.as_ref(),
         )
         .await
         .map(|mut response| {
@@ -3415,7 +3415,7 @@ async fn apply_evpn_runtime_candidate_locked<M>(
     link_drain_added: &BTreeSet<rustbgpd_wire::EthernetSegmentIdentifier>,
     metrics: &BgpMetrics,
     begin_mutation: M,
-    forwarding_state: Option<&crate::forwarding_state::ForwardingState>,
+    forwarding_state: Option<&Arc<crate::forwarding_state::ForwardingState>>,
 ) -> Result<proto::ApplyEvpnRuntimeResponse, GrpcEvpnRuntimeApplyError>
 where
     M: FnOnce(),
@@ -3646,11 +3646,8 @@ where
     }
 
     begin_mutation();
-    let mut forwarding_attempt = forwarding_state.map(|state| {
-        state.begin_evpn_attempt(
-            !candidate.instances().is_empty() || !candidate.ip_vrfs().is_empty(),
-        )
-    });
+    let installs = !candidate.instances().is_empty() || !candidate.ip_vrfs().is_empty();
+    let mut forwarding_attempt = forwarding_state.map(|state| state.begin_evpn_attempt(installs));
     if let Err(error) = converger.converge(&current, &candidate, &plan).await {
         // #268: a candidate the dispatch rejects as an unsupported *mixed*
         // composition may still converge as an ordered sequence of
@@ -3713,6 +3710,9 @@ where
         )));
     }
 
+    if let Some(state) = forwarding_state {
+        state.record_removal([false, false, !installs, false]).await;
+    }
     let mut coordinator = coordinator.lock().map_err(|_| {
         GrpcEvpnRuntimeApplyError::Internal("EVPN runtime coordinator lock poisoned".to_string())
     })?;
@@ -3759,7 +3759,7 @@ async fn apply_decomposed_evpn_runtime_steps(
     converger: &dyn DaemonEvpnRuntimeConverger,
     link_drain_added: &BTreeSet<rustbgpd_wire::EthernetSegmentIdentifier>,
     metrics: &BgpMetrics,
-    forwarding_state: Option<&crate::forwarding_state::ForwardingState>,
+    forwarding_state: Option<&Arc<crate::forwarding_state::ForwardingState>>,
 ) -> Result<proto::ApplyEvpnRuntimeResponse, GrpcEvpnRuntimeApplyError> {
     let lock_coordinator = || {
         coordinator.lock().map_err(|_| {
@@ -3807,11 +3807,10 @@ async fn apply_decomposed_evpn_runtime_steps(
         if !link_drain_added.is_empty() {
             let _ = converger.seed_link_drain(link_drain_added);
         }
-        let mut forwarding_attempt = forwarding_state.map(|state| {
-            state.begin_evpn_attempt(
-                !step.candidate.instances().is_empty() || !step.candidate.ip_vrfs().is_empty(),
-            )
-        });
+        let installs =
+            !step.candidate.instances().is_empty() || !step.candidate.ip_vrfs().is_empty();
+        let mut forwarding_attempt =
+            forwarding_state.map(|state| state.begin_evpn_attempt(installs));
         if let Err(error) = converger
             .converge(&step_current, &step.candidate, &step_plan)
             .await
@@ -3863,6 +3862,9 @@ async fn apply_decomposed_evpn_runtime_steps(
                 step.description,
                 error.message(),
             )));
+        }
+        if let Some(state) = forwarding_state {
+            state.record_removal([false, false, !installs, false]).await;
         }
         let report = {
             let mut coordinator = lock_coordinator()?;
