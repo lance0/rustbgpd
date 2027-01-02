@@ -1701,9 +1701,11 @@ plan=$(rbgp --json config plan /tmp/new-config.toml) || plan_rc=$?
 [ "$plan_rc" -eq 2 ] || exit 1
 RUNTIME_SNAPSHOT_TOKEN=$(jq -er 'select(.status == "committable")
   | .runtime_snapshot_token | strings | select(length > 0)' <<<"$plan") || exit 1
+PLAN_TOKEN=$(jq -er '.plan_token | strings | select(length > 0)' <<<"$plan") || exit 1
 # For an ordinary commit instead, omit the confirmation options below.
 rbgp config apply /tmp/new-config.toml \
   --expected-runtime-snapshot-token "$RUNTIME_SNAPSHOT_TOKEN" \
+  --plan-token "$PLAN_TOKEN" \
   --client-request-id deploy-2026-06-03-003 \
   --confirm-id deploy-2026-06-03-003 \
   --confirm-timeout 120
@@ -1839,8 +1841,8 @@ observations stay valid. Start a fresh list to retry the complete inventory.
 address. A nonzero `range.remote_asn` requires an exact match. For RR or ORR
 clients, set it to the local ASN. Zero or omission rejects the range.
 For other groups, zero (the default) admits any ASN except that a group with `route_server_client`
-or `as_override` enabled, `role`, `next_hop_ownership` or `remove_private_as` excludes the
-local ASN. An empty description means no description.
+or `as_override` enabled, `role`, `next_hop_ownership`, `remove_private_as` or `local_asn` excludes
+the local ASN. An empty description means no description.
 
 `ListNeighbors` and `GetNeighborState` set `is_dynamic` and, for a dynamic
 peer, include `accepted_dynamic_range` with the canonical prefix and peer group
@@ -1988,7 +1990,7 @@ name `config` are reserved. A missing intent, inner config, or mask returns
 must migrate the former top-level `config` object under `intent` and send a
 mask naming each selected supported override (empty only when none are selected).
 
-The bundled `rbgp neighbor add` command always sends `intent` with a present
+The bundled `rbgp neighbor ADDRESS add` command always sends `intent` with a present
 mask, even when no overrides are selected. It does not retry another payload.
 The daemon dials TCP port 179 unless `remote_port` names another.
 

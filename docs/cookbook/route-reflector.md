@@ -456,10 +456,12 @@ can still arrive, including the unreachable one.
 
 Time the gap from the Linux route deletion to installation on the client.
 This is not a zero-loss switch: the client uses the failed exit until then.
-The reflector groups kernel events for 25 ms and checks a loss again after
-200 ms. A brief loss can end before it switches. Missed events leave the
-500 ms poll to find the change; large tables and a recent switch can add
-more delay. Once it switches, the preferred next hop must stay up for
+The reflector groups kernel events for 25 ms. To confirm a loss, it uses
+a read that starts at least 200 ms after it first saw the loss. Other
+losses in that window can extend the hold to 400 ms. A brief loss can end
+before the reflector switches. Missed events leave the 500 ms poll to find
+the change; large tables and a recent switch can add more delay.
+Once it switches, the preferred next hop must stay up for
 about five seconds before the reflector favors it again. Measure the gap
 against your traffic loss budget before replacing the second reflector.
 

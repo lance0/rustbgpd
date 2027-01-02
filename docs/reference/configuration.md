@@ -285,8 +285,9 @@ is not group- or world-writable (`0755`, not `0775`). Direct changes are saved
 without that, with a warning at startup: the
 [rule is meant for every saved change](security.md#config-directory).
 `rbgp doctor` reports both as `config_dir.writable`. A directory that is mounted read-only for the
-daemon is fine: then only editing the file and `rbgp reload` change the config. Every accepted `rbgp neighbor
-add` / `delete`, policy or peer-group edit, dynamic-range change, gNMI `Set`,
+daemon is fine: then only editing the file and `rbgp reload` change the config.
+Every accepted `rbgp neighbor ADDRESS add` / `rbgp neighbor ADDRESS delete`,
+policy or peer-group edit, dynamic-range change, gNMI `Set`,
 and `rbgp config apply` is written back to the config file with a temp-file +
 rename, which creates `<config>.tmp` alongside it. Without a writable
 directory those RPCs are rejected with `FAILED_PRECONDITION` before they
@@ -792,7 +793,7 @@ ipv6 = ["2001:db8:1::/64"]
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `ipv4` | array of strings | no | `[]` | IPv4 CIDR ranges whose next hops are watched. Each entry must be an IPv4 `address/len` with a prefix length from 1 to 32; `/0` and wrong-family entries are rejected. |
-| `ipv6` | array of strings | no | `[]` | IPv6 CIDR ranges whose next hops are watched. Each entry must be an IPv6 `address/len` with a prefix length from 1 to 128; `/0` and wrong-family entries are rejected. |
+| `ipv6` | array of strings | no | `[]` | IPv6 CIDR ranges whose next hops are watched. Each entry must be an IPv6 `address/len` with a prefix length from 1 to 128; `/0`, IPv4-mapped, and wrong-family entries are rejected. |
 
 This setting is **restart-required**. SIGHUP keeps the running ranges and
 reports the edit; validation of the combined config still refuses a mixed edit
@@ -1345,7 +1346,7 @@ contradictory input. The read-side `NeighborConfig` always reports the effective
 canonical list; this is intentionally a read-only addition to the existing CLI
 neighbor-add surface.
 
-The bundled `rbgp neighbor add` command sends only the presence-aware wrapper,
+The bundled `rbgp neighbor ADDRESS add` command sends only the presence-aware wrapper,
 including an empty mask when every inheritable option is omitted. Its explicit
 `--no-route-server-client`, `--no-per-client-best`, `--no-strict-role`, and
 `--no-add-path` forms preserve false overrides; any Add-Path option selects the
@@ -5162,7 +5163,7 @@ export_policy_chain = ["own-only"]
 
 | Field | Required | Meaning |
 |---|---|---|
-| `prefixes` | yes | IPv4 and IPv6 prefixes, without host bits. List each prefix once. All entries together can hold 4,096. |
+| `prefixes` | yes | IPv4 and IPv6 prefixes, without host bits. At least one entry; list each prefix once. All entries together can hold 4,096. |
 | `communities` | no | [Communities](#community-formats) to attach: standard, extended and large, in one list. |
 | `local_pref` | no | `LOCAL_PREF` for iBGP neighbors, 100 if you set none. |
 | `med` | no | MED for the neighbors. Without it, none is sent. |
@@ -6295,7 +6296,7 @@ path = "/var/lib/rustbgpd/datasets/customers.list"
   serving and the candidate stays on disk. A failed refresh of an existing
   dataset of the same name and kind increments
   `bgp_policy_dataset_refresh_errors_total{dataset}` and records the reason
-  in `rbgp policy stats` (up to 512 bytes). A new dataset that fails to load
+  in `rbgp policy stats --direction both` (up to 512 bytes). A new dataset that fails to load
   has no counter or status. An accepted reload clears the error even with
   unchanged content; a refusal for another reason keeps it.
 - Adding, removing, or re-mapping a `[policy.datasets]` entry is
@@ -8209,9 +8210,9 @@ programs' routes at any metric.
 | `families` | string[] | no | `["ipv4_unicast", "ipv6_unicast"]` | Address families eligible for install. Only IPv4 and IPv6 unicast are accepted |
 | `allowed_peer_groups` | string[] | no | `[]` | Optional source peer-group allow-list. Entries must reference existing `[peer_groups.NAME]` blocks |
 | `allowed_neighbors` | string[] | no | `[]` | Optional source neighbor-address allow-list. Entries must parse as bare IPv4 or IPv6 addresses (a shared link-local address matches on every interface; use `allowed_peer_groups` for a per-neighbor limit) |
-| `policy` | string | no | unset | Alpha. Name of a decision-only `.rpol` policy on the selected best route. Omit to admit all otherwise eligible routes |
-| `allow_default_route` | bool | no | `false` | Only for the `main` table, where a default route from BGP stays out otherwise |
-| `preferred_sources` | string[] | no | `[]` | [Source address](#preferred-source-address) for connections that this host opens over the routes: at most one IPv4 and one IPv6 address |
+| `policy` | string | no | unset | Alpha. Bare name of a parameterless, decision-only `.rpol` policy on the selected best route. TOML policies and calls are rejected. Omit to admit all otherwise eligible routes |
+| `allow_default_route` | bool | no | `false` | Permit a BGP default route in `main`. Other tables accept default routes without this setting and reject `true` |
+| `preferred_sources` | string[] | no | `[]` | [Source address](#preferred-source-address) for connections that this host opens over the routes: at most one IPv4 and one IPv6 usable unicast address |
 | `max_routes` | u32 | no | unset | Positive [route limit](#fib-route-limits) shared by both families. Counts routes waiting for replay |
 | `maximum_paths` | u32 | no | `1` | Unicast multipath/ECMP: install up to N equal-cost next-hops per prefix as a kernel `RTA_MULTIPATH` route (ADR-0066). `1` (or unset) = single next-hop, today's behavior. Validated `>= 1`, capped at 256 |
 | `maximum_paths_ebgp` | u32 | no | unset | Per-class ECMP cap for **eBGP** groups (FRR's `maximum-paths`). Overrides `maximum_paths` for eBGP best routes; falls back to `maximum_paths` then `1`. Validated `>= 1`, capped at 256 |
@@ -8219,7 +8220,7 @@ programs' routes at any metric.
 
 **SIGHUP hot-reload** (when the FIB runtime is running): edits to
 `[[fib_tables]]` — adding or removing a table, or changing a table's
-`protocol`, `resolve_via_table`, `allowed_neighbors`, `allowed_peer_groups`, `policy`, `max_routes`, ECMP caps, or
+`table_id`, `metric`, `protocol`, `resolve_via_table`, `allowed_neighbors`, `allowed_peer_groups`, `policy`, `allow_default_route`, `preferred_sources`, `max_routes`, ECMP caps, or
 `families` — are applied to the running reconciler on SIGHUP **without a
 restart**, provided at least one table was present at startup (so the
 reconciler actor is alive). The reconciler swaps to the new desired set and
@@ -8437,7 +8438,8 @@ See the [reload matrix](reload-matrix.md#srv6-vpn-edge) for live edits.
 With no VRFs, kernel observation stops after owned leftovers are cleaned up.
 An SRv6 VRF needs a locator, an RD and at least one export Route Target. A VRF
 only for [BGP neighbors](#bgp-neighbors-in-a-vrf) has just `name`, `device` and
-`table_id`. Locators require `[srv6]`. Start VRF and locator names with an ASCII letter
+`table_id`. Locators require `[srv6]`, and a `[srv6]` block requires both
+`source_address` and `underlay_device`. Start VRF and locator names with an ASCII letter
 and use only ASCII letters, digits, `_` and `-`. Use Linux interface names
 for both devices (1–15 bytes, no `/` or NUL, not `.` or `..`).
 
@@ -10002,7 +10004,7 @@ quoting it:
 | `cluster_id` must be a valid IPv4 address | `invalid route reflector config: invalid cluster_id` |
 | `runtime_state_dir` must not be empty, must be absolute, and must not contain `..` components | `invalid global.runtime_state_dir ...: must not be empty` / `must be absolute` / `must not contain '..' components` |
 | `[[fib_tables]].name` must be unique and match the identifier rule | `invalid FIB table config: duplicate name` / `invalid FIB table config: name ...: must match` |
-| `[[fib_tables]].table_id` must be unique and must not be `0`, `252`, `253`, or `255` | `invalid FIB table config: duplicate table_id` / `table_id ... is reserved` |
+| `[[fib_tables]].table_id` must be unique and must not be `0`, `252`, `253`, or `255`; `254` is the main table and has extra requirements | `invalid FIB table config: duplicate table_id` / `table_id ... is reserved` |
 | `[[fib_tables]].metric` must be 1 through 4294967295 | `Linux treats metric 0 as unset` |
 | `[[fib_tables]].protocol` must be 5 through 255 except 197 | `Linux reserves 0 to 4` / `protocol 197 is reserved for SRv6 edge` |
 | `[[fib_tables]].resolve_via_table` must be 1 through 254 or 256 through 4294967295, not 255 | `resolve_via_table ... must be in 1..=254 or 256..=4294967295; 255 (local) is reserved` |
