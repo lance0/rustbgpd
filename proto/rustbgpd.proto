@@ -375,8 +375,8 @@ message ConfigTransactionPlanResponse {
   // Sections v1 knows how to commit atomically once the matching executor PRs
   // are present. Empty when status is NOOP. May be non-empty when REJECTED — a
   // supported section can coexist with an unsupported or restart-required one
-  // (or a second supported family), and any such mix rejects the whole
-  // single-family transaction.
+  // (or a family that needs its own transaction), and any such mix rejects the
+  // whole transaction.
   repeated string supported_sections = 4;
   // Hot-reloadable sections v1 deliberately refuses to commit yet.
   repeated string unsupported_sections = 5;

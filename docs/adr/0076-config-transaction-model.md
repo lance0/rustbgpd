@@ -421,3 +421,53 @@ running config does not fail for the same reason. The bridge no longer rejects a
 document because of a file, so the second staging attempt of the previous
 amendment is removed. If a file disappears between the check and the write, the
 edit stays in the file and the next start refuses it.
+
+## Amendment (2027-01-01): one generation for neighbors, groups and policy
+
+Each executor above owns one kind of change, so a candidate that edits existing
+neighbors and moves policies was refused. Operators had to split one change into
+several commits, each with its own file write and deadline, and no confirmation
+covered the whole.
+
+Such a candidate now runs as one generation in the peer manager, the executor
+that SIGHUP already uses. The planner picks it only where no single-family
+executor applies. A single-family candidate takes the same path
+and gives the same answer as before.
+
+- **The file is renamed inside the generation.** The coordinator writes and
+  syncs the temporary file first. The peer manager then changes the sessions and
+  waits for the rename and the directory sync. A refused rename is undone by the
+  same unwind as a failed session step, so there is one way back. Readiness,
+  BFD and link changes, ended sessions, neighbor lists and event subscriptions
+  are served during the wait, and exports are not held. Other requests to the
+  peer manager, `GetEffectiveConfig` among them, wait until the change ends.
+- **The wait has a deadline of 300 seconds.** After it, or if the coordinator is
+  gone, the file is unknown. Nothing is restored over it: the daemon stops as
+  for every unknown outcome, and the next start reads the file or the revert
+  journal.
+- **Fewer edits are applied in place than in a reload.** A transaction must be
+  able to take an edit back exactly. It rebuilds the session for every setting
+  for which the plan reports a reset, so the plan and the effect agree.
+- **Tightened outbound maxima hold from the start**, loosened ones after the
+  file is in place, as in a reload.
+- **An undo, by abort or expiry, is the same generation with the earlier
+  config.** A history rollback is a forward change instead: if it fails, it is
+  taken back to the running config. An undo does not fail
+  because a session cannot take an edit in place, has no Route Refresh, or its
+  interface is missing: it rebuilds or adds the neighbor. An operator's enable,
+  disable or drain during the confirmation window stays.
+- **An undo never goes back to the candidate**, as the amendment of 2026-11-17
+  says for a policy restore. If a neighbor does not start again or the rename
+  is refused once the undo has changed something, the daemon fences with
+  `KnownDivergence` and exits 70, and the restart boot-reverts from the
+  journal. So does an auto-revert that the peer manager refuses before its
+  first step, because no timer comes after it. If the earlier file cannot be
+  written at all, nothing has changed: the transaction stays pending with the
+  failed status, also after the timer. A fence would not help there, because
+  the boot revert has to write the same file.
+
+FIB tables, dynamic ranges, BFD profiles, BMP collectors, the SRv6 VPN edge and
+the keys of the listener have owners outside the generation, so it takes none of
+them. BMP collectors still go with a neighbor, group or policy change that a
+single-family executor applies. BFD members and the keys of the listener need
+SIGHUP even alone.

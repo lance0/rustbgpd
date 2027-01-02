@@ -1155,10 +1155,8 @@ applies or every past ID.
 - **Confirm or abort:** with nothing pending, both return `FAILED_PRECONDITION`.
   Use a fresh `confirm_id` per deployment so a delayed call cannot settle a
   later change.
-- **Rollback:** a successful write can move the history indexes. To undo a
-  [one-step addition](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy)
-  after confirmation, delete only the neighbors first. Find the target
-  entry again before retrying the rollback.
+- **Rollback:** a successful write can move the history indexes. Find the target
+  entry again before each rollback.
 
 After a restart, `GetConfigTransactionStatus` starts at `NONE` with an empty
 `confirm_id` whether the daemon confirmed the change or reverted it at boot.
@@ -1299,7 +1297,8 @@ state-changing apply future or restores the token.
   (`[[fib_tables]]`, `[[dynamic_neighbors]]`, static neighbor add/delete/modify,
   [`[[bfd_profiles]]`](reload-matrix.md#bfd_profiles) alone (add profiles or
   edit or remove unused ones),
-  static additions with their new peer groups, policies and neighbor sets,
+  static and interface-only neighbor edits
+  [together with peer groups and policy](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction),
   catalog-only `[policy]` / `[peer_groups]` changes with no effective impact on
   static neighbors or dynamic ranges, pure live policy-chain impact for
   static neighbors or accepted dynamic peers, and peer-group/session
@@ -1312,9 +1311,8 @@ state-changing apply future or restores the token.
   as `config file only: drop <section>`; the commit writes the file and changes
   nothing else.
 - `unsupported_sections`: hot-reloadable sections v1 refuses until an atomic
-  executor exists. Mixed policy/session effective impact and edits to an
-  existing dynamic range's `peer_group` or `remote_asn` report
-  `effective neighbor inheritance impact`. An MD5 or GTSM change that the
+  executor exists. Edits to an existing dynamic range's `peer_group` or
+  `remote_asn` report `effective neighbor inheritance impact`. An MD5 or GTSM change that the
   running listener must follow, including a static neighbor added or removed
   with either, reports `listener MD5/GTSM authentication (apply
   via SIGHUP reload)`. A static neighbor added at the address of a dynamic peer
@@ -1334,11 +1332,10 @@ gracefully reset post-persist).
 The planner is intentionally stricter than SIGHUP: "reload-applied" does not
 mean "transaction-committable" unless the section appears in
 `supported_sections`. Check the plan status for the whole candidate.
-For [new static neighbors with their group and policy](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy),
+For [changes of neighbors, peer groups and policy](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction),
 the plan lists each section and `ApplyConfigTransaction` commits them together.
-Other unsupported combinations, including mixed policy/session changes to
-existing members, return `REJECTED` without mutation. Later versions may
-support more combinations. Plan against the daemon that will apply the change.
+Other combinations return `REJECTED` without mutation. Later versions may
+support more of them. Plan against the daemon that will apply the change.
 
 Native plan/apply/rollback admit a full-snapshot family with external
 `.rpol` main/import files or `[policy.datasets]` snapshots declared only when
@@ -1614,8 +1611,8 @@ and rebuilds the session for any other, then rolls back on apply or persistence
 failure. A plan that rebuilds a session lists `effective neighbor session
 reshape` in `supported_sections`.
 
-For the exception that combines new static neighbors and their catalog,
-see [one-step additions and rollback](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
+Neighbor edits can go together with peer-group and policy edits; see
+[Neighbors, groups and policy in one transaction](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction).
 
 Policies and peer groups can share one catalog-only transaction, along with
 `neighbor_sets` and global named policy-chain assignments. These are full-snapshot commits:

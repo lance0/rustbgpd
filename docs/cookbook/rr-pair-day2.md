@@ -66,7 +66,6 @@ and [use different groups](route-reflector.md#failure-modes).
 
 To create a group, policy or neighbor set with its new static clients,
 use [one config transaction](../reference/reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
-The addresses must be outside all dynamic ranges.
 
 With `rbgp neighbor <address> add`, an address inside a range is refused with
 `FAILED_PRECONDITION` when the range's peer group sets `md5_password` or
@@ -196,10 +195,8 @@ has passed, check status again for the rollback outcome.
 
 `rbgp config plan` exits `2` when committable (`0` noop, `3` rejected, `1`
 error), so capture the exit code under `set -e`. Changing only a neighbor's own
-policy chain is refused as `mixed transaction families` (edit the policy
-definition, peer group, or global chain, or use SIGHUP; combining it with a
-session setting like `hold_time` on that neighbor commits and resets the
-session). If the timer expires unconfirmed — or the daemon restarts inside the
+policy chain keeps its session; combining it with a session setting like
+`hold_time` on that neighbor resets it. If the timer expires unconfirmed — or the daemon restarts inside the
 window — the pre-commit config is re-applied; SIGHUP and other mutators stay
 fenced until settled. Full rules and failure states:
 [`operations.md`](../reference/operations.md#the-transactional-quartet-check-compare-commit-confirmed-rollback).

@@ -644,11 +644,11 @@ kept (`retain_pre_policy`), or asks the peer to resend them. This is decided
 for each address family. An Established session is reset only if one of its
 families needs a resend and the peer did not negotiate Route Refresh. `rbgp
 config abort` and `rbgp config status` name each reset peer, and the rollback
-logs a warning with them. A policy restore that fails partway is not undone
-back to the candidate: the daemon fences and exits 70, and the restart
-boot-reverts from the retained journal (see the [settlement watchdog
-guide](../how-to/settlement-watchdog.md)). Check the abort error and daemon
-log to tell a failed restore from a failure to clear the journal locator.
+logs a warning with them. A restore of policy, or of neighbors, groups and
+policy together, that fails partway is not undone back to the candidate: the
+daemon fences and exits 70, and the restart boot-reverts from the retained
+journal (see the [settlement watchdog guide](../how-to/settlement-watchdog.md)).
+Check the abort error and daemon log to tell a failed restore from a failure to clear the journal locator.
 A confirmed apply that itself fails without proof of a terminal outcome (lost
 persistence acknowledgement, post-persist finalization failure, or compound
 rollback failure) likewise retains the journal and blocks all config mutations
@@ -663,7 +663,10 @@ revert refuses to start if a policy or dataset file changed or is gone, until
 you put back the earlier file.
 
 The timer runs once. After `auto_revert_failed` the daemon does not retry on its
-own.
+own. A common cause is a config file that somebody edited inside the window, or
+a full disk: the new config keeps running and other config changes are refused.
+Put the file back as the transaction wrote it, or free the disk, and run
+`rbgp config abort ID`.
 
 A neighbor the transaction deleted comes back from an abort or timer rollback
 with the runtime state it had when it was deleted: a runtime
@@ -977,41 +980,33 @@ is then refused before it changes anything.
 For a static-neighbor edit, change the neighbor in the candidate file (for
 example `hold_time`, `max_prefixes`, or ORF receive), run
 `config plan`, then apply with the returned token. Changing only a neighbor's
-own import or export chain is refused as `mixed transaction families`: use
-SIGHUP, or change the policy, peer group, or global chain that it uses;
-combining that chain edit with a session-changing field such as `hold_time` on
-the same neighbor is committable and resets that session. The text of a refused
-plan names the neighbors and their changed fields.
-
-An edit of an existing `[[neighbors]]` entry cannot be combined with changes of
-policies, neighbor sets, peer groups or global chains, even if the neighbor
-keeps its session. Use one transaction for each: add a group or policy before a
-neighbor uses it, and delete one after no neighbor uses it. SIGHUP can apply
-both from the config file in one reload.
-
-The transaction stages the candidate on disk first, so a config directory the
-daemon cannot write refuses the change before the peer is touched. It then
-rebuilds that peer, which resets its session, unless it can apply
+own import or export chain keeps its session; combining that chain edit with a
+session-changing field such as `hold_time` on the same neighbor resets it. The
+text of a refused plan names the neighbors and their changed fields. The
+transaction stages the candidate on disk first, so a config directory the daemon
+cannot write refuses the change before the peer is touched. It then rebuilds
+that peer, which resets its session, unless it can apply
 [the changed fields in place](reload-matrix.md#neighbor-fields-that-keep-the-session),
 and rolls back if apply or publication fails.
 
 The live API returns redacted text / JSON diff buckets and never exports the
 daemon's full config snapshot. Transaction apply is intentionally narrower than
-SIGHUP. You can commit one runtime family at a time (`[[fib_tables]]`,
-`[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify,
-the [SRv6 VPN edge](reload-matrix.md#srv6-vpn-edge),
-[adding profiles or editing or removing unused BFD profiles](reload-matrix.md#bfd_profiles), or
-catalog-only policy/neighbor-set/peer-group/global-chain edits). It can also
-commit policy/neighbor-set/peer-group/global-chain edits that only move existing
-static neighbors' or accepted dynamic peers' resolved import/export policy
-chains; the executor re-applies those chains to live sessions and rolls them
-back if apply or persistence fails. `[policy.explain]` and
+SIGHUP. Edits of static `[[neighbors]]`, peer groups, named policies, neighbor
+sets and global chains
+[can go together](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction).
+These families need a transaction of their own (`[[fib_tables]]`,
+`[[dynamic_neighbors]]`, the [SRv6 VPN edge](reload-matrix.md#srv6-vpn-edge),
+and [adding profiles or editing or removing unused BFD profiles](reload-matrix.md#bfd_profiles)).
+Policy, neighbor-set, peer-group and global-chain edits that only move the
+resolved import/export policy chains of existing static neighbors or accepted
+dynamic peers reach the live sessions without a reset. The daemon puts the old
+chains back if apply or persistence fails. `[policy.explain]` and
 `[policy.reject_retention]` can go alone or with any family except
 `[[fib_tables]]` and `[[bfd_profiles]]`. Each neighbor uses them from its
-next session, so reset a neighbor to use them now.
+next session, so reset a neighbor to use them now. `[bmp]` can go alone or with
+[one kind of neighbor, group or policy change](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction).
 
-You can also [add static neighbors with their new group and policy](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
-One confirmation covers the additions. Peers can exchange routes before the
+One confirmation covers the whole transaction. Peers can exchange routes before the
 daemon publishes the file or you confirm. Even if the daemon rolls back the
 change, other routers may already have selected or advertised those routes.
 
@@ -1026,9 +1021,9 @@ rollback, and live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist so they
 re-accept under the committed config on reconnect (ADR-0086). Until a
 transaction is published, the daemon drops connections that would create a new
-dynamic peer; the peer connects again later. Mixed-family
-candidates, dynamic-range peer-group reassignments, mixed policy/session
-effective impact, and unsupported sections are rejected without mutation.
+dynamic peer; the peer connects again later. Other combinations of
+families, dynamic-range peer-group reassignments and unsupported sections are
+rejected without mutation.
 Output is grouped into two actionable sections plus a per-neighbor
 effective-impact view:
 

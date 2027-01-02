@@ -170,8 +170,8 @@ Transaction and validation behavior:
   `neighbor-address` key does not carry the interface identity rustbgpd needs to
   identify those peers safely.
 - A static neighbor's `peer-group` must exist in the candidate. You can
-  create a group and add the static neighbors that use it in one Set
-  under the [one-step addition rules](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy).
+  create a group and add the static neighbors that use it in one Set; see
+  [what one transaction can combine](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction).
   Creating a group and a dynamic range together still fails.
 
 ### `Set` peer-group scope
@@ -222,8 +222,8 @@ Transaction and validation behavior:
   `SetResponse` has no field for this, so only the daemon log names the session.
 - If a candidate peer-group edit would affect a dynamic-neighbor range in a
   way that the transaction model cannot safely reshape (for example a range
-  peer-group reassignment, or mixed policy/session impact), the transaction
-  is rejected by the native planner rather than silently drifting.
+  peer-group reassignment), the transaction is rejected by the native planner
+  rather than silently drifting.
 - OpenConfig peer-group leaves without a native inherited config model remain
   unsupported, including `config/peer-as`, `config/local-as`,
   `config/peer-type`, `config/send-community-type`, and `config/description`.
@@ -259,8 +259,8 @@ Transaction and validation behavior:
   peer groups are rejected for dynamic ranges.
 - Dynamic range changes use the existing `[[dynamic_neighbors]]` full-set
   transaction family. Creating a peer group and dynamic range in the same Set
-  may still be rejected as a mixed-family candidate; create the peer group
-  first, then apply the dynamic range.
+  is rejected as `mixed transaction families`; create the peer group first, then
+  apply the dynamic range.
 - Dynamic-neighbor state paths and native-only fields such as range
   `description` or explicit `remote_asn` are not supported by OpenConfig Set.
 
