@@ -10,6 +10,7 @@
   --prefix PREFIX --explain` shows `next_hop_unreachable`. JSON-lines streams
   with this field use `rbgp-rib/1.3`, others `1.2`.
   `bgp_next_hop_tracking_watched` and `bgp_next_hop_tracking_unreachable`
-  count hops. A failed kernel read or stopped reader restores ordinary ranking
-  and sets `bgp_next_hop_tracking_degraded` to 1. After a minute
-  `BgpNextHopTrackingDegraded` fires.
+  count hops. A failed kernel read or stopped reader sets
+  `bgp_next_hop_tracking_degraded` to 1. Without a complete read for 10
+  seconds ordinary ranking returns. `BgpNextHopTrackingDegraded` fires if the
+  gauge stays 1 for a minute.

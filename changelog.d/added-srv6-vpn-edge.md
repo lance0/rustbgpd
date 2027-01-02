@@ -12,6 +12,6 @@
   targets, SID behavior, locators and the shared source address by reload or
   confirmed transaction. Plan, apply and logs name VRFs that lose traffic. For
   disjoint SIDs the old endpoints stay at least 10 seconds after local RIB
-  acceptance. Undo takes effect at once. VRF removal records VPN forwarding
+  acceptance; an undo in that time takes effect at once. VRF removal records VPN forwarding
   loss across restarts for GR and LLGR. Keep `srv6-v1-*` and `srv6-encap-v1-*`
   in `runtime_state_dir` after a crash to identify owned SIDs and tunnels.
