@@ -515,9 +515,8 @@ fn validate_passive(
     }
 }
 
-fn parse_usable_unicast_local_address(value: &str) -> Result<IpAddr, String> {
-    let addr = value.parse::<IpAddr>().map_err(|error| error.to_string())?;
-    let usable = match addr {
+fn is_usable_unicast_local_address(addr: IpAddr) -> bool {
+    match addr {
         IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_multicast() && v4 != Ipv4Addr::BROADCAST,
         IpAddr::V6(v6) => {
             !v6.is_unspecified()
@@ -525,8 +524,12 @@ fn parse_usable_unicast_local_address(value: &str) -> Result<IpAddr, String> {
                 && v6.to_ipv4_mapped().is_none()
                 && !is_ipv6_link_local_addr(&v6)
         }
-    };
-    if !usable {
+    }
+}
+
+fn parse_usable_unicast_local_address(value: &str) -> Result<IpAddr, String> {
+    let addr = value.parse::<IpAddr>().map_err(|error| error.to_string())?;
+    if !is_usable_unicast_local_address(addr) {
         return Err(format!(
             "address {addr} is not a usable unicast local address"
         ));
@@ -4599,10 +4602,7 @@ const FIB_MAX_MAXIMUM_PATHS: u32 = 256;
 
 fn validate_preferred_sources(table: &super::FibTableConfig) -> Result<(), ConfigError> {
     for (i, addr) in table.preferred_sources.iter().enumerate() {
-        let problem = if addr.is_unspecified()
-            || addr.is_multicast()
-            || matches!(addr, IpAddr::V6(addr) if addr.is_unicast_link_local())
-        {
+        let problem = if !is_usable_unicast_local_address(*addr) {
             "not usable as a source"
         } else if table.preferred_source(addr.is_ipv4()) != Some(*addr)
             || table.preferred_sources[..i].contains(addr)

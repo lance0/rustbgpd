@@ -529,6 +529,8 @@ fn preferred_sources_take_one_address_per_family() {
         (r#""203.0.113.7", "203.0.113.7""#, "the second one"),
         (r#""0.0.0.0""#, "not usable as a source"),
         (r#""fe80::1""#, "not usable as a source"),
+        (r#""255.255.255.255""#, "not usable as a source"),
+        (r#""::ffff:203.0.113.7""#, "not usable as a source"),
     ] {
         let error = with(list).unwrap_err().to_string();
         assert!(error.contains(reason), "{list}: {error}");
