@@ -6793,6 +6793,86 @@ fn frr_bfd_reports_what_has_no_setting_once() {
 }
 
 #[test]
+fn frr_bfd_block_without_indentation_reads_every_option() {
+    for option in [
+        "echo-mode",
+        "echo transmit-interval 50",
+        "passive-mode",
+        "minimum-ttl 250",
+        "no log-session-changes",
+        "authentication key-chain k",
+    ] {
+        let source = format!(
+            "{}bfd\nprofile p\n{option}\ndetect-multiplier 7\nexit\nprofile q\n\
+             detect-multiplier 9\nexit\nexit\n",
+            one_peer(
+                SourceFormat::Frr,
+                " neighbor 192.0.2.2 bfd profile q\n exit\n"
+            )
+        );
+        let (doc, _, report) = import_frr(&source);
+        let multiplier = |index: usize| doc["bfd_profiles"][index]["multiplier"].as_integer();
+        assert_eq!(
+            (multiplier(0), multiplier(1)),
+            (Some(7), Some(9)),
+            "{option}"
+        );
+        let stanzas: Vec<&str> = report.skipped.iter().map(|s| s.stanza.as_str()).collect();
+        assert_eq!(stanzas, [option]);
+    }
+}
+
+#[test]
+fn frr_shut_down_profile_named_frr_default_stays_with_its_own_neighbors() {
+    let source = one_peer(
+        SourceFormat::Frr,
+        " neighbor 192.0.2.2 bfd\n\
+         neighbor 192.0.2.3 remote-as 65001\n\
+         neighbor 192.0.2.3 bfd profile frr-default\n\
+         neighbor 192.0.2.4 remote-as 65001\n\
+         neighbor 192.0.2.4 bfd profile nosuch\nexit\n",
+    ) + "bfd\n profile frr-default\n  shutdown\n exit\nexit\n";
+    let (doc, _, _) = import_frr(&source);
+    let enabled: Vec<Option<bool>> = doc["neighbors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|neighbor| {
+            neighbor["bfd"]
+                .get("enabled")
+                .and_then(toml::Value::as_bool)
+        })
+        .collect();
+    assert_eq!(enabled, [None, Some(false), None]);
+}
+
+/// `profile` inside a `peer` block attaches one; what follows is the peer's.
+#[test]
+fn frr_bfd_peer_options_do_not_change_a_profile() {
+    let source = one_peer(
+        SourceFormat::Frr,
+        " neighbor 192.0.2.2 bfd profile p\n exit\n",
+    ) + "bfd\n profile p\n  detect-multiplier 5\n exit\n !\n peer 192.0.2.9\n  \
+         profile p\n  detect-multiplier 9\n exit\n !\n peer 192.0.2.8\n  profile nosuch\n !\n \
+         profile q\n  detect-multiplier 7\n exit\nexit\n";
+    let flat: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| *line != "profile nosuch")
+        .collect();
+    let (doc, _, _) = import_frr(&source);
+    let profiles: Vec<_> = doc["bfd_profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap(), p["multiplier"].as_integer()))
+        .collect();
+    assert_eq!(profiles, [("p", Some(5)), ("q", Some(7))]);
+    let flat = import_frr(&flat.join("\n")).0;
+    assert_eq!(flat["bfd_profiles"][0]["multiplier"].as_integer(), Some(5));
+}
+
+#[test]
 fn frr_rpki_caches_translate() {
     let peer = one_peer(SourceFormat::Frr, " exit\n");
     let source = format!(

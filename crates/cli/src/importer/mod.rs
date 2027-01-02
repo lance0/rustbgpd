@@ -328,27 +328,26 @@ pub struct RpkiCache {
     pub expire_interval: Option<u64>,
 }
 
-/// Format an RPKI cache or BMP endpoint. RPKI accepts host names; BMP callers
-/// reject names before emitting because its config requires a numeric address.
+/// Format an RPKI cache endpoint, or `None` if `rustbgpd --check` refuses the
+/// host. The daemon's rule is `validate_dns_hostname` in `src/rpki_address.rs`;
+/// `rpki_host_names_match_rustbgpd_check` compares the two.
 pub(crate) fn host_port(host: &str, port: u16) -> Option<String> {
     let host = host.trim().trim_matches('"');
-    if host.is_empty() || port == 0 {
-        return None;
-    }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(match ip {
-            IpAddr::V4(ip) => format!("{ip}:{port}"),
-            IpAddr::V6(ip) => format!("[{ip}]:{port}"),
+        return Some(std::net::SocketAddr::new(ip, port).to_string());
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let valid = name.len() <= 253
+        && !name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         });
-    }
-    if host.contains(':')
-        || host
-            .chars()
-            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
-    {
-        return None;
-    }
-    Some(format!("{host}:{port}"))
+    valid.then(|| format!("{host}:{port}"))
 }
 
 #[derive(Debug, Default)]

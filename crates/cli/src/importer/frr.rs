@@ -53,6 +53,7 @@ const POLICY_LINE_TOP: &[&str] = &[
     "ip as-path access-list",
 ];
 
+/// First words of the lines inside FRR's `bfd` block.
 const BFD_KEYWORDS: &[&str] = &[
     "profile",
     "peer",
@@ -60,6 +61,13 @@ const BFD_KEYWORDS: &[&str] = &[
     "receive-interval",
     "transmit-interval",
     "shutdown",
+    "echo",
+    "echo-interval",
+    "echo-mode",
+    "passive-mode",
+    "minimum-ttl",
+    "log-session-changes",
+    "authentication",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,8 +120,8 @@ struct BmpTarget {
 /// The open block inside `bfd`.
 enum BfdBlock {
     Profile(usize),
-    /// Reported once by its `peer` line.
-    Peer,
+    /// Reported once by its `peer` line, whose indentation is kept.
+    Peer(usize),
 }
 
 /// One peer or group's active address families in source order.
@@ -362,7 +370,7 @@ pub fn parse(input: &str) -> Model {
             if raw.starts_with(char::is_whitespace)
                 || keyword.is_some_and(|word| BFD_KEYWORDS.contains(&word))
             {
-                bfd_line(&mut model, line, text, &mut bfd_block, &mut state);
+                bfd_line(&mut model, line, raw, &mut bfd_block, &mut state);
                 continue;
             }
             in_bfd = false;
@@ -1630,12 +1638,19 @@ fn neighbor_line(
 fn bfd_line(
     model: &mut Model,
     line: usize,
-    text: &str,
+    raw: &str,
     block: &mut Option<BfdBlock>,
     state: &mut ParseState,
 ) {
+    let text = raw.trim();
+    let indent = raw.len() - raw.trim_start().len();
     let words: Vec<&str> = text.split_whitespace().collect();
     match words.as_slice() {
+        // Inside a `peer` block the line attaches a profile, it defines none.
+        ["profile", _] if matches!(*block, Some(BfdBlock::Peer(peer)) if indent > peer || indent == 0) =>
+        {
+            return;
+        }
         ["profile", name] => {
             let position = model.bfd_profiles.iter().position(|p| p.name == *name);
             *block = Some(BfdBlock::Profile(position.unwrap_or_else(|| {
@@ -1647,7 +1662,7 @@ fn bfd_line(
             return;
         }
         ["peer", ..] => {
-            *block = Some(BfdBlock::Peer);
+            *block = Some(BfdBlock::Peer(indent));
             skip(
                 model,
                 line,
@@ -1780,6 +1795,10 @@ fn finalize_bfd(model: &mut Model, state: &ParseState) {
         let mut note = |text: String| notes.entry(text).or_default().push(address.clone());
 
         let named = keys().find_map(|key| state.bfd.get(key)?.clone());
+        // Not by the resolved name: the source may define `frr-default` too.
+        let shutdown = named
+            .as_ref()
+            .is_some_and(|name| state.bfd_shutdown.contains(name));
         let profile = match named {
             Some(name) if model.bfd_profiles.iter().any(|p| p.name == name) => name,
             Some(name) => {
@@ -1791,7 +1810,6 @@ fn finalize_bfd(model: &mut Model, state: &ParseState) {
             }
             None => frr_default_bfd(model),
         };
-        let shutdown = state.bfd_shutdown.contains(&profile);
         if shutdown {
             note(format!(
                 "profile {profile:?} is shut down in FRR; emitted bfd with enabled = false"

@@ -745,3 +745,54 @@ fn new_import_mappings_pass_strict_check() {
         "rustbgpd --check --strict rejected the import\nstdout:\n{stdout}\nstderr:\n{stderr}\nconfig:\n{config}"
     );
 }
+
+/// The importer maps an RPKI cache host exactly when the daemon accepts it.
+#[test]
+fn rpki_host_names_match_rustbgpd_check() {
+    let long_label = format!("{}.example.net", "a".repeat(64));
+    let longest_label = format!("{}.example.net", "a".repeat(63));
+    let long_name = format!("{}example.net", "a.".repeat(122));
+    let bgp = "router bgp 65000\n bgp router-id 192.0.2.10\n neighbor 192.0.2.2 remote-as 65001\n\
+               exit\n!\n";
+    let base = import_source(SourceFormat::Frr, "frr.conf", bgp).expect("import");
+    for host in [
+        "rtr.example.net",
+        "rtr.example.net.",
+        "rtr-1",
+        "3com.example.net",
+        "192.0.2.1",
+        "2001:db8::1",
+        &longest_label,
+        "rtr_cache.example.net",
+        "rtr..example.net",
+        ".example.net",
+        "rtr.example.net..",
+        "-rtr.example.net",
+        "rtr-.example.net",
+        "192.0.2",
+        "192.0.2.256",
+        &long_label,
+        &long_name,
+    ] {
+        let source = format!("{bgp}rpki\n rpki cache tcp {host} 3323 preference 1\nexit\n");
+        let imported = import_source(SourceFormat::Frr, "frr.conf", &source).expect("import");
+        let mapped = imported.config_toml.contains("[[rpki.cache_servers]]");
+        let reported = imported
+            .report
+            .skipped
+            .iter()
+            .any(|skip| skip.stanza.contains("rpki cache tcp"));
+        assert_ne!(mapped, reported, "{host}");
+
+        let address = match host.parse::<std::net::Ipv6Addr>() {
+            Ok(_) => format!("[{host}]:3323"),
+            Err(_) => format!("{host}:3323"),
+        };
+        let config = format!(
+            "{}\n[[rpki.cache_servers]]\naddress = \"{address}\"\n",
+            base.config_toml
+        );
+        let (code, _, stderr) = run_check(&config);
+        assert_eq!(mapped, code == Some(0), "{host}: {stderr}");
+    }
+}
