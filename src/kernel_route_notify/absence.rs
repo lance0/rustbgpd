@@ -38,7 +38,10 @@ impl Retry {
         self.ready()?;
         let socket = subscribe().map_err(|e| self.defer(&e))?;
         let answer = read.await?;
-        finish(&socket, watched).map_err(|e| self.defer(&e))?;
+        let quiet = finish(&socket, watched);
+        #[cfg(test)]
+        let quiet = tests::ignore_other_programs(quiet);
+        quiet.map_err(|e| self.defer(&e))?;
         self.waiting = None;
         Ok(answer)
     }
@@ -111,6 +114,20 @@ fn check_datagram(mut bytes: &[u8], watched: &impl Fn(u32) -> bool) -> io::Resul
 mod tests {
     use super::*;
     use netlink_packet_route::route::{RouteAttribute, RouteMessage};
+
+    /// A unit test shares the main table of its host with other programs, also
+    /// if its own kernel is a mock. They can add routes at any time. A network
+    /// namespace belongs to one test, so there the answer counts.
+    pub(super) fn ignore_other_programs(quiet: io::Result<()>) -> io::Result<()> {
+        quiet.or_else(|error| {
+            let busy = error.to_string() == "table 254 changed during dump";
+            if busy && std::env::var_os("EVPN_LINUX_NETNS").is_none() {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+    }
 
     fn wire(payload: NetlinkPayload<RouteNetlinkMessage>) -> Vec<u8> {
         let mut message =

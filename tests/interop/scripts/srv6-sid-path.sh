@@ -89,6 +89,10 @@ sid_path_settles() { # label predicate...
   record_timing "sid-path-$label" "ms=$(( $(now_ms) - start ))"
 }
 
+frr_has_our_routes() {
+  both_wait && baseline_frr_vpn_present && baseline_frr_routes_present
+}
+
 sid_path_phase() {
   local both=("$FROM_CUSTOMER -4 10.20.20.1" "$FROM_CUSTOMER -6 fd10:20::1")
   local native=("$FROM_CUSTOMER -6 $FRR_RED_SID")
@@ -134,6 +138,10 @@ sid_path_phase() {
   # Without rules, the VRF table decides.
   sid_rules del
   sid_path_settles rules-removed-again both_wait
+  # FRR 10.7.1 can keep a VRF's copy of a stale VPN route after the crashes above.
+  frr /usr/lib/frr/frrinit.sh stop || fail "FRR did not stop"
+  start_frr
+  timed_wait 45000 "FRR learns our routes again" frr_has_our_routes
   install_rb_config "$CFG_PARTS/pre-srv6.toml" "$CFG_PARTS/srv6.toml" "$CFG_PARTS/red.toml"
   reload_expect sid-path-remove-waiting 30 complete
   wait_for 30 "waiting blue VRF removed" blue_assets_absent

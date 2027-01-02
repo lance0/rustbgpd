@@ -809,22 +809,25 @@ impl Vrf {
         rib: &Rib,
         claimed_by_other: impl Fn(RouteDistinguisher) -> bool,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + RIB_ACK_TIMEOUT;
-        self.settle_earlier(deadline).await?;
-        if claimed_by_other(self.rd) {
-            // Another table now owns the current RD. A rolled-back plan that
-            // returns it must publish the surviving snapshot again.
-            self.republish = true;
-            while let Some(&prefix) = self.announced.first() {
-                self.withdraw(rib, self.rd, prefix, deadline).await?;
-            }
-        }
+        let current = claimed_by_other(self.rd);
+        // Another table now owns the current RD. A rolled-back plan that
+        // returns it must publish the surviving snapshot again.
+        self.republish |= current;
         let conflicts: Vec<_> = self
             .retiring
             .keys()
             .copied()
             .filter(|rd| claimed_by_other(*rd))
             .collect();
+        if conflicts.is_empty() && (!current || self.announced.is_empty()) {
+            // Nothing to withdraw, so an open command does not hold the edit.
+            return Ok(());
+        }
+        let deadline = Instant::now() + RIB_ACK_TIMEOUT;
+        self.settle_earlier(deadline).await?;
+        while current && let Some(&prefix) = self.announced.first() {
+            self.withdraw(rib, self.rd, prefix, deadline).await?;
+        }
         for rd in conflicts {
             self.retire_rd(rib, rd, deadline).await?;
         }
@@ -1081,28 +1084,29 @@ impl Vrf {
         rib: &Rib,
     ) -> Result<(), String> {
         self.subscribe(kernel).await?;
-        // Leave the change unseen: reconcile announces new prefixes later.
-        let VrfPrefixes::Known(have) = self.observer.as_ref().expect("subscribed").borrow().clone()
-        else {
-            return Ok(());
-        };
-        self.withdraw_absent(rib, &have, Instant::now() + RIB_ACK_TIMEOUT)
+        self.withdraw_absent(rib, Instant::now() + RIB_ACK_TIMEOUT)
             .await
     }
 
-    async fn withdraw_absent(
-        &mut self,
-        rib: &Rib,
-        have: &BTreeSet<Prefix>,
-        deadline: Instant,
-    ) -> Result<(), String> {
+    /// Whether the newest snapshot shows that `prefix` has gone. Leave a change
+    /// unseen: reconcile announces new prefixes later.
+    fn absent(&self, prefix: Prefix) -> bool {
+        let observer = self.observer.as_ref().expect("subscribed");
+        matches!(&*observer.borrow(), VrfPrefixes::Known(have) if !have.contains(&prefix))
+    }
+
+    async fn withdraw_absent(&mut self, rib: &Rib, deadline: Instant) -> Result<(), String> {
         self.settle_earlier(deadline).await?;
         let obsolete: Vec<_> = std::iter::once((&self.rd, &self.announced))
             .chain(&self.retiring)
-            .flat_map(|(&rd, keys)| keys.difference(have).map(move |&prefix| (rd, prefix)))
+            .flat_map(|(&rd, keys)| keys.iter().map(move |&prefix| (rd, prefix)))
+            .filter(|&(_, prefix)| self.absent(prefix))
             .collect();
         for (rd, prefix) in obsolete {
-            self.withdraw(rib, rd, prefix, deadline).await?;
+            // It can return while an earlier withdrawal waits for its answer.
+            if self.absent(prefix) {
+                self.withdraw(rib, rd, prefix, deadline).await?;
+            }
         }
         Ok(())
     }
@@ -1218,7 +1222,7 @@ impl Vrf {
             });
             self.settle(deadline).await?;
         }
-        self.withdraw_absent(rib, &want, deadline).await?;
+        self.withdraw_absent(rib, deadline).await?;
         self.retire_keys(rib, deadline).await
     }
 
