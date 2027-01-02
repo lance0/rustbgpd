@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::SystemTime;
+use std::time::Instant;
 
 use rustbgpd_wire::{EvpnRouteKey, VpnPrefix, VpnRouteKey};
 
@@ -145,15 +145,18 @@ fn vpn_install_time_keeps_noops_and_refreshes_replacements() {
     let (key, v6_key) = (vpn_key(2), vpn_key(3));
     let r0 = vpn_row(2, 0);
     loc.insert_vpn(r0.clone());
+    let sentinel = Instant::now()
+        .checked_sub(std::time::Duration::from_secs(60))
+        .expect("an instant before now");
     loc.vpn_routes
         .lookup_mut(&mut loc.vpn_bodies, &key)
         .unwrap()
-        .1 = SystemTime::UNIX_EPOCH;
+        .1 = sentinel;
     assert!(!loc.recompute_vpn(key, std::iter::once(&r0)));
-    assert_eq!(loc.vpn_install_time(&key), Some(SystemTime::UNIX_EPOCH));
+    assert_eq!(loc.vpn_install_time(&key), Some(sentinel));
     let r1 = vpn_row(2, 1);
     assert!(loc.recompute_vpn(key, std::iter::once(&r1)));
-    assert_ne!(loc.vpn_install_time(&key), Some(SystemTime::UNIX_EPOCH));
+    assert_ne!(loc.vpn_install_time(&key), Some(sentinel));
     assert!(loc.remove_vpn(&key));
     assert!(loc.vpn_install_time(&key).is_none());
     assert_eq!(loc.vpn_bodies.slot_count(), 1);

@@ -3,7 +3,7 @@
 //! install-time timestamps.
 
 use crate::test_support::peer_v4;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use rustbgpd_bmp::{BmpDumpCursor, BmpEvent, BmpPathStatus, tlv as bmp_tlv};
 use rustbgpd_wire::{COMMUNITY_LLGR_STALE, UpdateMessage};
@@ -110,7 +110,7 @@ fn assert_no_event(bmp_rx: &mut mpsc::Receiver<BmpEvent>) {
 async fn drive_loc_rib_dump_from(
     tx: &mpsc::Sender<RibUpdate>,
     mut cursor: Option<BmpDumpCursor>,
-    started_at: SystemTime,
+    started_at: Instant,
 ) -> (
     Vec<(bytes::Bytes, SystemTime, Option<BmpPathStatus>)>,
     usize,
@@ -408,7 +408,7 @@ async fn received_llgr_stale_best_has_consistent_loc_rib_status() {
         assert_eq!(status.reason, None);
     }
 
-    let (messages, _) = drive_loc_rib_dump_from(&tx, None, SystemTime::now()).await;
+    let (messages, _) = drive_loc_rib_dump_from(&tx, None, Instant::now()).await;
     assert_eq!(messages.len(), 2 + crate::bmp_sync::LOC_RIB_FAMILIES.len());
     for (is_vpn, (pdu, _, status)) in [false, true].into_iter().zip(&messages[..2]) {
         let parsed = decode_pdu(pdu);
@@ -527,7 +527,7 @@ fn monitored_bests() -> (RibManager, mpsc::Receiver<BmpEvent>, Route, VpnRibRout
 }
 
 fn dump_bests(manager: &RibManager) -> Vec<(bytes::Bytes, SystemTime, Option<BmpPathStatus>)> {
-    let started_at = SystemTime::now();
+    let started_at = Instant::now();
     let mut messages = Vec::new();
     let mut cursor = None;
     loop {
@@ -824,7 +824,8 @@ async fn query_bmp_loc_rib_dump_streams_routes_then_eor_per_family() {
     // Let the routes age so install-time and dump-time are separable.
     tokio::time::sleep(Duration::from_millis(1200)).await;
 
-    let dump_started = SystemTime::now();
+    let dump_wall = SystemTime::now();
+    let dump_started = Instant::now();
     let (messages, requests) = drive_loc_rib_dump_from(&tx, None, dump_started).await;
     // Two resumable requests: the unicast phase, then the VPN phase
     // closing with the End-of-RIB markers.
@@ -842,7 +843,7 @@ async fn query_bmp_loc_rib_dump_streams_routes_then_eor_per_family() {
         assert_eq!(status.reason, None);
         let parsed = decode_pdu(pdu);
         assert!(
-            *timestamp < dump_started - Duration::from_millis(900),
+            *timestamp < dump_wall - Duration::from_millis(900),
             "dump timestamp must be the route install time, not the dump time"
         );
         if let Some(mp) = parsed.attributes.iter().find_map(|a| match a {
@@ -896,13 +897,11 @@ async fn query_bmp_loc_rib_dump_streams_routes_then_eor_per_family() {
     handle.await.unwrap();
 }
 
-/// LAN-193: dump timestamps are the STORED wall-clock Loc-RIB install
-/// time — byte-identical to the live tap's emission timestamp for the
-/// same install — not a reconstruction from the monotonic clock at
-/// dump time (which skews if NTP steps the wall clock between install
-/// and dump).
+/// Loc-RIB timestamps project the stored monotonic install instant into
+/// current wall-clock time: both live and dump emissions stay real wall
+/// timestamps near the install, not monotonic instants or dump times.
 #[tokio::test]
-async fn dump_timestamps_equal_stored_install_time() {
+async fn dump_timestamps_project_install_instants_to_real_time() {
     let (tx, rx) = mpsc::channel(64);
     let (bmp_tx, mut bmp_rx) = mpsc::channel(64);
     let manager =
@@ -939,11 +938,10 @@ async fn dump_timestamps_equal_stored_install_time() {
     .unwrap();
     let (_, vpn_live_ts, _) = recv_loc_rib_rm(&mut bmp_rx).await;
 
-    // Let wall time move on so an "== now at dump time" implementation
-    // could not accidentally pass.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let (messages, _) = drive_loc_rib_dump_from(&tx, None, SystemTime::now()).await;
+    // Let wall time move on so a dump-time timestamp would be visibly later.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let dump_wall = SystemTime::now();
+    let (messages, _) = drive_loc_rib_dump_from(&tx, None, Instant::now()).await;
     let (route_msgs, _) = messages.split_at(2);
     for (pdu, timestamp, _) in route_msgs {
         let parsed = decode_pdu(pdu);
@@ -952,15 +950,72 @@ async fn dump_timestamps_equal_stored_install_time() {
             .iter()
             .any(|a| matches!(a, PathAttribute::MpReachNlri(mp) if !mp.vpn_announced.is_empty()));
         let expected = if is_vpn { vpn_live_ts } else { unicast_live_ts };
-        assert_eq!(
-            *timestamp, expected,
-            "dump timestamp must be the exact stored install stamp the live \
-             emission carried, not a monotonic-clock reconstruction"
+        let difference = if *timestamp >= expected {
+            timestamp.duration_since(expected).unwrap()
+        } else {
+            expected.duration_since(*timestamp).unwrap()
+        };
+        assert!(
+            difference < Duration::from_secs(1),
+            "dump and live timestamps project the same install instant"
         );
+        for stamp in [*timestamp, expected] {
+            let age = dump_wall
+                .duration_since(stamp)
+                .expect("install timestamp predates the dump");
+            assert!(
+                age >= Duration::from_millis(900) && age < Duration::from_secs(10),
+                "timestamp must be the install's real wall time, not dump time or a monotonic instant: age {age:?}"
+            );
+        }
     }
 
     drop(tx);
     handle.await.unwrap();
+}
+
+/// The connection start and the installs are read from one clock. A route of
+/// the same instant is a row of the table: its live change can have passed
+/// before the collector connected. A later one comes only as a live change.
+#[test]
+fn loc_rib_dump_has_the_routes_of_the_instant_it_starts_in() {
+    let (mut manager, _bmp, route, vpn) = monitored_bests();
+    let prefix = route.prefix;
+    manager.loc_rib.recompute(prefix, std::iter::once(&route));
+    manager.loc_rib.insert_vpn(vpn.clone());
+    let unicast = manager.loc_rib.install_time(&prefix).unwrap();
+    let vpn = manager.loc_rib.vpn_install_time(&vpn.nlri.key()).unwrap();
+    assert!(unicast < vpn, "the VPN route is installed second");
+    let tick = Duration::from_nanos(1);
+    let rows = |started_at: Instant| {
+        let (mut cursor, mut rows) = (None, 0);
+        loop {
+            let chunk = loc_rib_chunk(&manager, cursor.take(), started_at);
+            rows += chunk.messages.len();
+            cursor = chunk.next;
+            if cursor.is_none() {
+                return rows - crate::bmp_sync::LOC_RIB_FAMILIES.len();
+            }
+        }
+    };
+    assert_eq!(rows(unicast.checked_sub(tick).unwrap()), 0);
+    assert_eq!(rows(unicast), 1);
+    assert_eq!(rows(vpn.checked_sub(tick).unwrap()), 1);
+    assert_eq!(rows(vpn), 2);
+}
+
+/// A corrected wall clock moves the reported install time with it.
+#[test]
+fn install_wall_time_follows_a_clock_that_was_set_back() {
+    let installed = Instant::now();
+    let now = installed + Duration::from_secs(5);
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_123);
+    for wall in [wall, wall.checked_sub(Duration::from_hours(1)).unwrap()] {
+        assert_eq!(
+            crate::loc_rib::install_wall_time(installed, (now, wall)),
+            wall.checked_sub(Duration::from_secs(5)).unwrap()
+        );
+    }
 }
 
 /// A table larger than one chunk streams to completion across multiple
@@ -1018,7 +1073,7 @@ async fn loc_rib_dump_chunks_stream_complete_table() {
     .unwrap();
     barrier_rx.await.unwrap();
 
-    let (messages, requests) = drive_loc_rib_dump_from(&tx, None, SystemTime::now()).await;
+    let (messages, requests) = drive_loc_rib_dump_from(&tx, None, Instant::now()).await;
     // Three bounded unicast chunks (256 + 256 + 88), then the VPN
     // phase closing the dump with the four EoR markers.
     assert_eq!(requests, 4, "dump streams across multiple chunk requests");
@@ -1106,7 +1161,7 @@ async fn loc_rib_dump_interleaves_live_commands_between_chunks() {
 
     // First chunk by hand (the forwarder's opening request), with a
     // resume cursor that holds the keys still to come.
-    let dump_started = SystemTime::now();
+    let dump_started = Instant::now();
     let (reply, chunk_rx) = oneshot::channel();
     tx.send(RibUpdate::QueryBmpLocRibDump {
         cursor: None,
@@ -1257,7 +1312,7 @@ async fn loc_rib_dump_excludes_routes_admitted_after_dump_start() {
 
     // Generation start: the instant the BMP manager begins holding
     // live deltas back. Everything installed above precedes it.
-    let dump_started = SystemTime::now();
+    let dump_started = Instant::now();
     let (reply, chunk_rx) = oneshot::channel();
     tx.send(RibUpdate::QueryBmpLocRibDump {
         cursor: None,
@@ -2119,7 +2174,9 @@ fn loc_rib_vpn_dump_keys_are_collected_once_per_dump() {
         route.nlri.prefix = VpnPrefix::v4(Ipv4Addr::from(0x0A00_0000 + i), 32).unwrap();
         manager.loc_rib.insert_vpn(route);
     }
-    let started_at = SystemTime::now() + Duration::from_secs(1);
+    let started_at = Instant::now()
+        .checked_add(Duration::from_secs(1))
+        .expect("an instant after now");
     let ((), work) = crate::manager::grouped_move_work::measured(|| {
         let mut cursor = None;
         loop {
@@ -2145,7 +2202,9 @@ fn vpn_dump_key_pages_bound_passes_on_40k_routes() {
         route.nlri.prefix = VpnPrefix::v4(Ipv4Addr::from(0x0A00_0000 + i), 32).unwrap();
         manager.loc_rib.insert_vpn(route);
     }
-    let started_at = SystemTime::now() + Duration::from_secs(1);
+    let started_at = Instant::now()
+        .checked_add(Duration::from_secs(1))
+        .expect("an instant after now");
     let ((), work) = crate::manager::grouped_move_work::measured(|| {
         let mut cursor = None;
         loop {
@@ -3964,7 +4023,7 @@ fn install_bests(manager: &mut RibManager, routes: std::ops::Range<u32>) {
 fn loc_rib_chunk(
     manager: &RibManager,
     cursor: Option<BmpDumpCursor>,
-    started_at: SystemTime,
+    started_at: Instant,
 ) -> rustbgpd_bmp::BmpDumpChunk {
     let (reply, mut reply_rx) = oneshot::channel();
     manager.handle_query_bmp_loc_rib_dump(cursor, started_at, reply);
@@ -3977,7 +4036,9 @@ fn loc_rib_chunk(
 fn loc_rib_dump_reads_each_key_once_at_any_table_size() {
     for routes in [1_000_u32, 10_000, 100_000] {
         let manager = loc_rib_with(routes);
-        let started_at = SystemTime::now() + Duration::from_secs(1);
+        let started_at = Instant::now()
+            .checked_add(Duration::from_secs(1))
+            .expect("an instant after now");
         let (mut cursor, mut rows, mut reads, mut most) = (None, 0, 0, 0);
         loop {
             let (chunk, work) = crate::manager::grouped_move_work::measured(|| {
@@ -4006,7 +4067,7 @@ fn loc_rib_dump_survives_a_table_that_splits_and_grows() {
     for (before, added) in [(split - 300, 600), (split + 300, 4 * split)] {
         for chunks_first in [1, 3] {
             let mut manager = loc_rib_with(before);
-            let started_at = SystemTime::now();
+            let started_at = Instant::now();
             let (mut cursor, mut sent, mut chunks) = (None, Vec::new(), 0);
             loop {
                 let chunk = loc_rib_chunk(&manager, cursor.take(), started_at);

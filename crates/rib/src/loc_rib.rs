@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use rustbgpd_wire::{Afi, AsPath, EvpnRouteKey, Prefix, Safi};
 #[cfg(test)]
@@ -244,7 +244,7 @@ impl RegistrationScan {
 
     fn before_write(
         &mut self,
-        routes: &ShardedMap<Prefix, (Route, SystemTime)>,
+        routes: &ShardedMap<Prefix, (Route, Instant)>,
         prefix: Prefix,
         previous: Option<&Route>,
     ) {
@@ -397,15 +397,31 @@ enum OrderedIndexMode {
 
 // The advertised layout checks cover the shared index and EVPN body.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-const _: () = assert!(size_of::<Option<(VpnRibRoute, SystemTime)>>() == 160);
+const _: () = assert!(size_of::<Option<(VpnRibRoute, Instant)>>() == 160);
+
+/// Both clocks, read together for [`install_wall_time`].
+pub(crate) fn read_clocks() -> (Instant, SystemTime) {
+    (Instant::now(), SystemTime::now())
+}
+
+/// The time of an install on the current wall clock, for the RFC 9069
+/// per-peer header. One reading of the clocks keeps the order of installs.
+#[must_use]
+pub(crate) fn install_wall_time(
+    installed_at: Instant,
+    (now, wall_now): (Instant, SystemTime),
+) -> SystemTime {
+    wall_now
+        .checked_sub(now.saturating_duration_since(installed_at))
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
 
 /// The local RIB storing the best route per prefix.
 pub struct LocRib {
-    /// Best route per prefix, paired with its wall-clock install time —
-    /// captured when the best last changed. The RFC 9069 BMP dump path
-    /// reads the stored stamp (not a reconstruction from the monotonic
-    /// clock), so an NTP step between install and dump cannot skew the
-    /// per-peer header timestamp (LAN-193).
+    /// Best route per prefix, paired with its monotonic install instant —
+    /// captured when the best last changed. Monotonic ordering keeps the
+    /// RFC 9069 BMP dump's connection-start boundary immune to wall-clock
+    /// steps; emission projects the instant into real wall time.
     ///
     /// Deliberately NOT slab-backed (LAN-335): this map keeps its route
     /// bodies inline. Both compact-storage candidates were measured and
@@ -414,7 +430,7 @@ pub struct LocRib {
     /// `loc_rib_recompute/1` by ~14% (extra indirection + a second probe
     /// per hit) for only ~4 MiB of the ~19 MiB the Adj-RIB slab conversion
     /// saved at the 2p×100k profile shape.
-    routes: ShardedMap<Prefix, (Route, SystemTime)>,
+    routes: ShardedMap<Prefix, (Route, Instant)>,
     registration_scans: Option<Box<RegistrationScans>>,
     /// Compact ordered prefix index for resumable listings and release walks.
     /// The lookup-hot best-path table stays hash-backed; this second index
@@ -450,9 +466,9 @@ pub struct LocRib {
     /// Selected VPN routes keyed by RD+prefix identity alone: Loc-RIB best
     /// selection collapses Add-Path path IDs — the winning route's own
     /// `path_id` records which received path won. Paired with the
-    /// wall-clock install time, like `routes`.
+    /// monotonic install instant, like `routes`.
     vpn_routes: RouteIndex,
-    vpn_bodies: RouteSlab<(VpnRibRoute, SystemTime)>,
+    vpn_bodies: RouteSlab<(VpnRibRoute, Instant)>,
     /// Labeled-unicast Loc-RIB: best route per prefix identity, collapsing
     /// Add-Path path IDs like `vpn_routes` — the winning route's own
     /// `path_id` records which received path won. Deliberately separate from
@@ -629,7 +645,7 @@ impl LocRib {
                 }
                 let was_absent = self
                     .routes
-                    .insert(prefix, (new_best, SystemTime::now()))
+                    .insert(prefix, (new_best, Instant::now()))
                     .is_none();
                 let v6 = matches!(prefix, Prefix::V6(_));
                 track(&mut self.second_family.unicast, v6, was_absent, false);
@@ -1247,7 +1263,7 @@ impl LocRib {
     }
 
     fn take_ordered_replay_page(
-        routes: &ShardedMap<Prefix, (Route, SystemTime)>,
+        routes: &ShardedMap<Prefix, (Route, Instant)>,
         scan: &mut RegistrationScan,
         table: &crate::adj_rib_out::AdjRibOut,
         buckets: bool,
@@ -1521,7 +1537,7 @@ impl LocRib {
     }
 
     fn take_scan_page(
-        routes: &ShardedMap<Prefix, (Route, SystemTime)>,
+        routes: &ShardedMap<Prefix, (Route, Instant)>,
         scan: &mut RegistrationScan,
         skip_queued: bool,
         discover: bool,
@@ -1951,20 +1967,19 @@ impl LocRib {
         }
     }
 
-    /// Look up the best route for a prefix together with its
-    /// wall-clock Loc-RIB install time (RFC 9069 per-peer header
-    /// timestamp for the BMP dump path).
+    /// Look up the best route for a prefix together with its monotonic
+    /// Loc-RIB install instant (projected to wall time at BMP emission).
     #[must_use]
-    pub fn get_with_install_time(&self, prefix: &Prefix) -> Option<(&Route, SystemTime)> {
+    pub fn get_with_install_time(&self, prefix: &Prefix) -> Option<(&Route, Instant)> {
         self.routes
             .get(prefix)
             .map(|(route, installed_at)| (route, *installed_at))
     }
 
-    /// Wall-clock install time of the current best for `prefix`,
+    /// Monotonic install instant of the current best for `prefix`,
     /// captured when the best last changed.
     #[must_use]
-    pub fn install_time(&self, prefix: &Prefix) -> Option<SystemTime> {
+    pub fn install_time(&self, prefix: &Prefix) -> Option<Instant> {
         self.routes
             .get(prefix)
             .map(|(_, installed_at)| *installed_at)
@@ -2292,12 +2307,7 @@ impl LocRib {
         let v6 = matches!(key.prefix, rustbgpd_wire::VpnPrefix::V6 { .. });
         let added = self
             .vpn_routes
-            .insert_route(
-                &mut self.vpn_bodies,
-                &key,
-                (route, SystemTime::now()),
-                |_| (),
-            )
+            .insert_route(&mut self.vpn_bodies, &key, (route, Instant::now()), |_| ())
             .is_none();
         track(&mut self.second_family.vpn, v6, added, false);
     }
@@ -2340,23 +2350,22 @@ impl LocRib {
         self.get_vpn_with_install_time(key).map(|(route, _)| route)
     }
 
-    /// Look up the selected VPN route together with its wall-clock
-    /// Loc-RIB install time (RFC 9069 per-peer header timestamp for
-    /// the BMP dump path).
+    /// Look up the selected VPN route together with its monotonic
+    /// Loc-RIB install instant (projected to wall time at BMP emission).
     #[must_use]
     pub fn get_vpn_with_install_time(
         &self,
         key: &rustbgpd_wire::VpnRouteKey,
-    ) -> Option<(&VpnRibRoute, SystemTime)> {
+    ) -> Option<(&VpnRibRoute, Instant)> {
         self.vpn_routes
             .lookup(&self.vpn_bodies, key)
             .map(|(_, (route, installed_at))| (route, *installed_at))
     }
 
-    /// Wall-clock install time of the current selected VPN route for
+    /// Monotonic install instant of the current selected VPN route for
     /// `key`, captured when the selection last changed.
     #[must_use]
-    pub fn vpn_install_time(&self, key: &rustbgpd_wire::VpnRouteKey) -> Option<SystemTime> {
+    pub fn vpn_install_time(&self, key: &rustbgpd_wire::VpnRouteKey) -> Option<Instant> {
         self.get_vpn_with_install_time(key).map(|(_, time)| time)
     }
 
