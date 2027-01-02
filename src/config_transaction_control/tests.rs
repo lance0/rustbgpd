@@ -70,7 +70,7 @@ fn fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
 }
 
 #[test]
-fn srv6_apply_summary_names_machine_check_and_vrf_command() {
+fn srv6_apply_summary_names_the_vrf_command() {
     let summary = super::srv6_apply_summary(2, 1);
     assert!(
         summary.contains("2 VRF(s), 1 locator(s) configured."),

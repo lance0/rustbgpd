@@ -3605,6 +3605,12 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if !matches!(route, config::SighupReloadRoute::Rejected { .. })
+        && let Some(error) = crate::vrf_runtime::wrong_device_table(current, &new_config).await
+    {
+        return generation_step_rejected("vrf.preflight", error);
+    }
     if !matches!(route, config::SighupReloadRoute::Rejected { .. })
         && let Some(internal_tx) = peer_mgr_internal_tx
         && unnumbered_preflight_needed(current, &new_config)

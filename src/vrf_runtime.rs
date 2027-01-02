@@ -332,7 +332,7 @@ impl VrfRuntimes {
         let (name, entry) = vrfs.running.get_key_value(config.name.as_str())?;
         if entry.config != *config || entry.tables != tables {
             return Some(Err(
-                "it ran before with another device or table; restart to change it".to_string(),
+                "it ran before with another device, table or [[fib_tables]] entry; restart to change it".to_string(),
             ));
         }
         let (name, table, lanes) = (name.clone(), entry.table(), entry.rib.lanes());
@@ -666,6 +666,35 @@ fn listen_error(error: &std::io::Error) -> String {
             .to_string();
     }
     error.to_string()
+}
+
+/// Why `candidate` must not open a VRF that `current` does not have: its device
+/// uses another table. The VRF could not work, and would keep the wrong table
+/// until a restart. A missing device or a failed query is no reason.
+#[cfg(target_os = "linux")]
+pub(crate) async fn wrong_device_table(
+    current: &crate::config::Config,
+    candidate: &crate::config::Config,
+) -> Option<String> {
+    let mut kernel = None;
+    for vrf in candidate.plain_vrfs() {
+        if current.plain_vrf(&vrf.name).is_some() {
+            continue;
+        }
+        if kernel.is_none() {
+            kernel = rustbgpd_evpn_linux::linux::srv6::Routes::connect().ok();
+        }
+        let found = kernel.as_mut()?.vrf_device_table(&vrf.device).await;
+        if let Ok(Some(table)) = found
+            && table != vrf.table_id
+        {
+            return Some(format!(
+                "VRF {:?}: device {} uses table {table}, not {}",
+                vrf.name, vrf.device, vrf.table_id
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
