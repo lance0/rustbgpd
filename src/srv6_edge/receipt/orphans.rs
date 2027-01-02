@@ -414,40 +414,16 @@ pub(in crate::srv6_edge) async fn drain_unbound(
     }
     let links = kernel.vrf_links().await?;
     let mut rows = kernel.encap_snapshot(table).await?;
-    let reserved = |rows: &[Route]| {
-        rows.iter().any(|row| {
-            matches!(
-                row,
-                Route::Encap {
-                    metric: SID_METRIC,
-                    ..
-                }
-            )
-        })
-    };
     let identity = resolve_identity(table, &links, &saved);
-    if !matches!(identity, Identity::Proven(_)) && !reserved(&rows) {
-        // No index to check the stamps with. Require the same quiet rereads
-        // as recovery before declaring the reserved metric empty.
-        let mut guard = crate::kernel_route_notify::absence::Retry::default();
-        for _ in 1..crate::fib::MAX_MISSED_READS {
-            tokio::time::sleep(crate::fib::MISSED_READ_PAUSE).await;
-            rows = guard
-                .read(|id| id == table, kernel.encap_snapshot(table))
-                .await?;
-            if reserved(&rows) {
-                break;
-            }
-        }
-        if !reserved(&rows) {
-            return forget_book(kernel, &book);
-        }
+    if !matches!(identity, Identity::Proven(_))
+        && no_reserved_rows(kernel, table, &mut rows).await?
+    {
+        return forget_book(kernel, &book);
     }
     match identity {
         Identity::Proven(index) => book.vrf_index = index,
-        Identity::MatchOnly(index) => {
-            book.vrf_index = index;
-            if !book.matches_any(&rows)? {
+        Identity::OneOf(indexes) => {
+            if !bind_to_rows(&mut book, &rows, &indexes)? {
                 return Err("no matching import receipt for the current VRF".into());
             }
         }
@@ -461,6 +437,55 @@ pub(in crate::srv6_edge) async fn drain_unbound(
         BookOutcome::Clean => Ok(()),
         BookOutcome::Retained => Err("import receipt changed during drain".into()),
     }
+}
+
+// Without one sure index the stamps cannot be checked. Require the same quiet
+// rereads as recovery before declaring the reserved metric empty.
+async fn no_reserved_rows(
+    kernel: &mut impl EncapCleanup,
+    table: u32,
+    rows: &mut Vec<Route>,
+) -> Result<bool, String> {
+    let reserved = |rows: &[Route]| {
+        rows.iter().any(|row| {
+            matches!(
+                row,
+                Route::Encap {
+                    metric: SID_METRIC,
+                    ..
+                }
+            )
+        })
+    };
+    let mut guard = crate::kernel_route_notify::absence::Retry::default();
+    for _ in 1..crate::fib::MAX_MISSED_READS {
+        if reserved(rows) {
+            break;
+        }
+        tokio::time::sleep(crate::fib::MISSED_READ_PAUSE).await;
+        *rows = guard
+            .read(|id| id == table, kernel.encap_snapshot(table))
+            .await?;
+    }
+    Ok(!reserved(rows))
+}
+
+// A stamp covers the interface index, so a kernel row that matches one tells
+// which of the indexes the book belongs to.
+fn bind_to_rows(
+    book: &mut EncapBook,
+    rows: &[Route],
+    indexes: &BTreeSet<u32>,
+) -> Result<bool, String> {
+    let mut found = None;
+    for &index in indexes {
+        book.vrf_index = index;
+        if book.matches_any(rows)? && found.replace(index).is_some() {
+            return Err("import receipts match more than one VRF interface".into());
+        }
+    }
+    book.vrf_index = found.unwrap_or_default();
+    Ok(found.is_some())
 }
 
 enum BookOutcome {
@@ -479,8 +504,10 @@ async fn cleanup_encap_books<'a>(
     let mut unresolved = BTreeSet::new();
     for &table in books {
         let result = match resolve_identity(table, links, &identities) {
-            Identity::Proven(vrf_index) => process_book(kernel, table, vrf_index, true).await,
-            Identity::MatchOnly(vrf_index) => process_book(kernel, table, vrf_index, false).await,
+            Identity::Proven(index) => {
+                process_book(kernel, table, &BTreeSet::from([index]), true).await
+            }
+            Identity::OneOf(indexes) => process_book(kernel, table, &indexes, false).await,
             Identity::Conflict(reason) => retain_or_forget_empty_book(kernel, table, &reason),
         };
         match result {
@@ -495,7 +522,8 @@ async fn cleanup_encap_books<'a>(
 
 enum Identity {
     Proven(u32),
-    MatchOnly(u32),
+    /// Only a matching kernel row tells which one.
+    OneOf(BTreeSet<u32>),
     Conflict(String),
 }
 
@@ -513,20 +541,15 @@ fn resolve_identity(
             ));
         }
     };
-    let saved = match identities.get(&table) {
-        None => None,
-        Some(indexes) if indexes.len() == 1 => indexes.iter().next().copied(),
-        Some(_) => {
-            return Identity::Conflict(format!(
-                "SRv6 receipts for table {table} disagree on the VRF interface"
-            ));
-        }
-    };
-    match (live, saved) {
+    match (live, identities.get(&table)) {
         // The stamps carry the recorded index, also after the interface was
         // deleted and created again. Only rows matching a stamp are removed.
-        (_, Some(recorded)) => Identity::Proven(recorded),
-        (Some(current), None) => Identity::MatchOnly(current),
+        (_, Some(recorded)) => match recorded.first() {
+            Some(&index) if recorded.len() == 1 => Identity::Proven(index),
+            // A crash while the SIDs of a deleted interface still retired.
+            _ => Identity::OneOf(recorded.clone()),
+        },
+        (Some(current), None) => Identity::OneOf(BTreeSet::from([current])),
         (None, None) => Identity::Conflict(format!(
             "no VRF interface or receipt identity for table {table}"
         )),
@@ -536,12 +559,13 @@ fn resolve_identity(
 async fn process_book(
     kernel: &mut impl CleanupKernel,
     table: u32,
-    vrf_index: u32,
+    indexes: &BTreeSet<u32>,
     proven: bool,
 ) -> Result<BookOutcome, String> {
     let opened = {
         let receipts = kernel.receipts();
-        EncapBook::open_existing(receipts, table, vrf_index)
+        let first = indexes.first().copied().unwrap_or_default();
+        EncapBook::open_existing(receipts, table, first)
     };
     let mut book = match opened {
         Ok(Some(book)) => book,
@@ -558,13 +582,18 @@ async fn process_book(
     if !book.has_slots() {
         return forget_book(kernel, &book).map(|()| BookOutcome::Clean);
     }
-    let rows = kernel
+    let mut rows = kernel
         .encap_snapshot(table)
         .await
         .map_err(|error| format!("snapshot failed: {error}"))?;
     if !proven {
-        match book.matches_any(&rows) {
+        match bind_to_rows(&mut book, &rows, indexes) {
             Ok(true) => {}
+            Ok(false)
+                if indexes.len() > 1 && no_reserved_rows(kernel, table, &mut rows).await? =>
+            {
+                return forget_book(kernel, &book).map(|()| BookOutcome::Clean);
+            }
             Ok(false) => {
                 warn!(
                     table,
@@ -579,7 +608,8 @@ async fn process_book(
         .recover(rows, false, kernel)
         .await
         .map_err(|error| format!("recover receipt: {error}"))?;
-    delete_owned_book(kernel, book, table, vrf_index, owned, None).await
+    let index = book.vrf_index;
+    delete_owned_book(kernel, book, table, index, owned, None).await
 }
 
 async fn delete_owned_book(
@@ -889,6 +919,41 @@ sid_behavior = "per_family"
             assert_eq!(fake.lookups, rows.len());
             assert_eq!(fake.snapshots, if device { 2 } else { 3 });
             assert!(!has_orphans(&fake.receipts, &empty).unwrap());
+        }
+    }
+
+    // The old SIDs of a VRF whose interface was created again still retired
+    // when the daemon stopped. The imports belong to the new interface.
+    #[tokio::test(start_paused = true)]
+    async fn orphans_of_two_interfaces_follow_the_index_that_matches_a_row() {
+        let old = "fd00:1:2:a::".parse().unwrap();
+        // No stamp covers this one.
+        let foreign = encap_row(9);
+        for (rows, freed) in [
+            (vec![encap_row(1)], true),
+            (vec![], true),
+            (vec![foreign], false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let receipts = Receipts::new(directory(&dir)).unwrap();
+            let config = Arc::new(imported_plan());
+            receipt_sid(&receipts, old, Behavior::Dt46, 10, 3);
+            receipt_sid(&receipts, red_sid(), Behavior::Dt46, 10, 9);
+            receipt_encap(&receipts, 9, &[encap_row(1)]);
+            let mut fake = Fake::new(receipts, Fake::links_with(&[(10, 9)]));
+            for sid in [old, red_sid()] {
+                let local = Route::local(sid, Behavior::Dt46, 10, 7, SID_METRIC);
+                fake.locals.push(local);
+            }
+            fake.env.insert(10, rows.clone());
+            let mut pending = Orphans::discover(&fake.receipts, &config).unwrap();
+            super::cleanup_with(&mut fake, &config, &mut pending)
+                .await
+                .unwrap();
+            let free = pending.available(&config);
+            assert_eq!(free.vrfs.iter().any(|v| v.table_id == 10), freed);
+            assert_eq!(fake.deleted_encap, if freed { rows } else { vec![] });
+            assert_eq!(fake.deleted_local.len(), usize::from(freed));
         }
     }
 
@@ -1558,5 +1623,61 @@ sid_behavior = "per_family"
         rows.clear();
         pending.append_status(&mut rows, "");
         assert_eq!(rows, []);
+    }
+    // Cut power after every durable name, kernel add, kernel delete and
+    // unlink. Both the confirmed candidate and the timer's rollback must
+    // be recoverable from the same disk image, including partial DT4/DT6.
+    #[tokio::test(start_paused = true)]
+    async fn locator_crash_at_each_write_recovers_either_committed_plan() {
+        let original = plan(EDGE);
+        let candidate = plan(&EDGE.replace("fd00:1:1::", "fd00:1:2::"));
+        let services = |p: &ResolvedSrv6| {
+            let s = p.vrfs[1].sids;
+            [
+                (s.dt4.unwrap(), Behavior::Dt4),
+                (s.dt6.unwrap(), Behavior::Dt6),
+            ]
+        };
+        let old = services(&original);
+        let new = services(&candidate);
+        let row = |(sid, action)| Route::local(sid, action, 11, 7, SID_METRIC);
+        for cut in 0..=8 {
+            for target in [&original, &candidate] {
+                let dir = tempfile::tempdir().unwrap();
+                let receipts = Receipts::new(directory(&dir)).unwrap();
+                let mut fake = Fake::new(receipts, Fake::links_with(&[(11, 3)]));
+                for (i, service) in old.into_iter().rev().enumerate() {
+                    if cut < 6 + i * 2 {
+                        receipt_sid(&fake.receipts, service.0, service.1, 11, 3);
+                    }
+                    if cut < 5 + i * 2 {
+                        fake.locals.push(row(service));
+                    }
+                }
+                for (i, service) in new.into_iter().enumerate() {
+                    if cut > i * 2 {
+                        receipt_sid(&fake.receipts, service.0, service.1, 11, 3);
+                    }
+                    if cut >= 2 + i * 2 {
+                        fake.locals.push(row(service));
+                    }
+                }
+                let keep = services(target).map(row);
+                let expected: Vec<_> = fake
+                    .locals
+                    .iter()
+                    .copied()
+                    .filter(|r| keep.contains(r))
+                    .collect();
+                cleanup_with(&mut fake, target).await.unwrap();
+                assert_eq!(fake.locals, expected, "cut {cut}");
+                assert!(!has_orphans(&fake.receipts, target).unwrap());
+                for (sid, action) in services(target) {
+                    if fake.locals.contains(&row((sid, action))) {
+                        assert!(fake.receipts.open(sid, action, 11, None).unwrap().is_some());
+                    }
+                }
+            }
+        }
     }
 }

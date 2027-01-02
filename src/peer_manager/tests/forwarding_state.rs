@@ -412,3 +412,39 @@ async fn vpn_open_keeps_forwarding_clear_after_first_live_vrf_and_last_removal()
         expected(false)
     );
 }
+
+// Reload, transaction, abort and timer rollback publish through one function.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn publishing_an_edge_plan_logs_the_vrfs_that_lose_traffic() {
+    let mut mgr = dynamic_test_manager();
+    let edge: Config = toml::from_str(include_str!(
+        "../../../tests/interop/configs/rustbgpd-srv6-vpn-edge.toml"
+    ))
+    .unwrap();
+    mgr.current_config.srv6 = edge.srv6;
+    mgr.current_config.srv6_locators = edge.srv6_locators;
+    mgr.current_config.vrfs = edge.vrfs;
+    let running = mgr.current_config.resolve_srv6().unwrap();
+    let (tx, _rx) = tokio::sync::watch::channel(Arc::new(running));
+    let mut mgr = mgr.with_srv6_plan(tx);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = log.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let _guard = crate::test_support::capture_logs(subscriber);
+    let name = mgr.current_config.vrfs[0].name.clone();
+    let device = std::mem::replace(&mut mgr.current_config.vrfs[0].device, "moved".into());
+    mgr.publish_srv6_plan();
+    mgr.publish_srv6_plan();
+    mgr.current_config.vrfs[0].device = device;
+    mgr.publish_srv6_plan();
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("loses traffic"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines.iter().all(|line| line.contains(&name)), "{text}");
+}

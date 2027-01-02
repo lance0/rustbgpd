@@ -365,7 +365,8 @@ OBSERVER_QUIET_FLOOR = 4 * 41 + 2 + 4 * 4 + 4 * 5 + 27
 FLOW_SPEC_INVALID_FLOOR = 111
 SRV6_LABS = ("srv6-vpn-edge-frr", "srv6-vpn-edge-rr", "srv6-usid-frr", "srv6-packed")
 NETNS_TESTS = {"srv6": ("srv6_inner", "forwarded_inner"), "vrf_routes": ("vrf_routes_inner",),
-               "replaced_vrf": ("srv6_edge::tests::netns_replaced_vrf_inner",)}
+               "replaced_vrf": ("srv6_edge::tests::netns_replaced_vrf_inner",),
+               "locator_change": ("srv6_edge::imports::tests::netns_locator_change_inner",)}
 NETNS_IMAGE = os.getenv("IMAGE_TAG") or "rustbgpd-netns-tests:latest"
 LABS = {
     "srv6-netns": (["bash", "crates/evpn-linux/tests/docker/run-netns-tests.sh"], r"^test {} \.\.\. ok$"),

@@ -87,3 +87,14 @@ accept Device
 seed keep-index Clean
 seed stamp NoTakeover
 seed recorded-index NothingStuck
+
+accept Generation
+seed receipt-before-add KernelReceipt
+seed readback PublishedVerified
+seed ack-before-delete OldKeptUntilSafe
+seed grace-before-delete OldKeptUntilSafe
+seed one-old AtMostOneOld
+seed serialize KnownSids
+seed free-address PublishedVerified
+seed lost-gives-way NothingStuck
+seed former-holds-only-itself NothingStuck

@@ -3650,7 +3650,7 @@ async fn commit_apply_family_inner(
             ))
         }
         ApplyFamily::Srv6 => {
-            sessions.dynamic_bounce = commit_candidate_snapshot_locked(
+            let (dynamic_bounce, traffic_loss) = commit_candidate_snapshot_locked(
                 &deps.peer_mgr_tx,
                 peer_mgr_internal_tx,
                 config_tx,
@@ -3660,15 +3660,17 @@ async fn commit_apply_family_inner(
                 progress,
             )
             .await?;
+            sessions.dynamic_bounce = dynamic_bounce;
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
                 supported_sections,
-                srv6_apply_summary(candidate.vrfs.len(), candidate.srv6_locators.len()),
+                srv6_apply_summary(candidate.vrfs.len(), candidate.srv6_locators.len())
+                    + &traffic_loss,
                 Some(update_group_impact),
             ))
         }
         ApplyFamily::CatalogSnapshot => {
-            sessions.dynamic_bounce = commit_candidate_snapshot_locked(
+            let (dynamic_bounce, _) = commit_candidate_snapshot_locked(
                 &deps.peer_mgr_tx,
                 peer_mgr_internal_tx,
                 config_tx,
@@ -3679,6 +3681,7 @@ async fn commit_apply_family_inner(
             )
             .await?;
             let networks = [crate::config::TRANSACTION_NETWORKS_SECTION.to_string()];
+            sessions.dynamic_bounce = dynamic_bounce;
             let summary = crate::config::config_file_note(&supported_sections).or_else(|| {
                 if supported_sections == networks {
                     let count: usize = (candidate.networks.iter())
@@ -4197,7 +4200,7 @@ async fn commit_candidate_snapshot_locked(
     candidate: &Config,
     scope: TransactionConfigScope,
     progress: &RuntimeConfigMutationProgress,
-) -> Result<DynamicPeerBounceOutcome, ApplyFailure> {
+) -> Result<(DynamicPeerBounceOutcome, String), ApplyFailure> {
     let permit = reserve_persist_permit(config_tx, progress).await?;
     progress.begin_mutation();
     #[cfg(debug_assertions)]
@@ -4210,6 +4213,9 @@ async fn commit_candidate_snapshot_locked(
         stage_preloaded_config_snapshot(peer_mgr_internal_tx, Box::new(candidate.clone()), scope)
             .await?;
     let groups = changed_dynamic_groups(rollback.previous(), candidate);
+    let traffic_loss =
+        crate::config::srv6_traffic_loss_lines_for_configs(rollback.previous(), candidate)
+            .join("\n");
     progress.begin_settling();
     if let Err(failure) = staged.commit().await {
         if failure.fence_reason.is_some() {
@@ -4220,7 +4226,10 @@ async fn commit_candidate_snapshot_locked(
     // LAN-277 window (a): the candidate is durable on disk from here on — a
     // finalization failure must not be reported as a clean no-commit failure.
     commit_config_snapshot_stage(peer_mgr_tx).await?;
-    Ok(send_bounce_dynamic_range_peers(peer_mgr_tx, Vec::new(), Vec::new(), groups).await)
+    Ok((
+        send_bounce_dynamic_range_peers(peer_mgr_tx, Vec::new(), Vec::new(), groups).await,
+        traffic_loss,
+    ))
 }
 
 /// `[[dynamic_neighbors]]` commits replace the range set through the staged

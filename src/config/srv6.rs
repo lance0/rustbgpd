@@ -1,7 +1,7 @@
 //! Parsing and validation for the alpha `[[vrfs]]`, `[srv6]` and
 //! `[[srv6_locators]]` settings, plus the pure SID function assignment.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::Ipv6Addr;
 
 use rustbgpd_evpn::RouteTarget;
@@ -783,83 +783,6 @@ fn locators_semantically_equal(left: &[Srv6LocatorConfig], right: &[Srv6LocatorC
     left == right
 }
 
-struct Srv6Projection {
-    vrfs: Vec<VrfConfig>,
-    srv6: Option<Srv6Config>,
-    srv6_locators: Vec<Srv6LocatorConfig>,
-    change: Srv6RuntimeChangeClass,
-}
-
-fn pin_retained_vrfs(
-    current_vrfs: &[VrfConfig],
-    candidate_vrfs: &[VrfConfig],
-) -> (Vec<VrfConfig>, HashSet<usize>) {
-    let old_by_table: HashMap<u32, usize> = current_vrfs
-        .iter()
-        .enumerate()
-        .map(|(index, vrf)| (vrf.table_id, index))
-        .collect();
-    let mut pinned = candidate_vrfs.to_vec();
-    let mut retained_old = HashSet::new();
-
-    for candidate in &mut pinned {
-        let Some(&old_index) = old_by_table.get(&candidate.table_id) else {
-            continue;
-        };
-        let old = &current_vrfs[old_index];
-        if candidate.device != old.device {
-            candidate.device.clone_from(&old.device);
-        }
-        if candidate.locator != old.locator {
-            candidate.locator.clone_from(&old.locator);
-        }
-        if candidate.sid_behavior != old.sid_behavior {
-            candidate.sid_behavior = old.sid_behavior;
-        }
-        retained_old.insert(old_index);
-    }
-    (pinned, retained_old)
-}
-
-fn pin_retained_locators(
-    current_vrfs: &[VrfConfig],
-    retained_old: &HashSet<usize>,
-    current_locators: &[Srv6LocatorConfig],
-    candidate_locators: &[Srv6LocatorConfig],
-) -> Vec<Srv6LocatorConfig> {
-    let retained_locators: HashSet<&str> = retained_old
-        .iter()
-        .filter_map(|&index| current_vrfs[index].locator.as_deref())
-        .collect();
-    let old_locators: HashMap<&str, &Srv6LocatorConfig> = current_locators
-        .iter()
-        .map(|locator| (locator.name.as_str(), locator))
-        .collect();
-    let candidate_by_name: HashMap<&str, &Srv6LocatorConfig> = candidate_locators
-        .iter()
-        .map(|locator| (locator.name.as_str(), locator))
-        .collect();
-    let mut pinned = Vec::new();
-    for old_locator in current_locators {
-        let name = old_locator.name.as_str();
-        if let Some(candidate) = candidate_by_name.get(name) {
-            if retained_locators.contains(name) {
-                pinned.push(old_locator.clone());
-            } else {
-                pinned.push((*candidate).clone());
-            }
-        } else if retained_locators.contains(name) {
-            pinned.push(old_locator.clone());
-        }
-    }
-    for candidate in candidate_locators {
-        if !old_locators.contains_key(candidate.name.as_str()) {
-            pinned.push(candidate.clone());
-        }
-    }
-    pinned
-}
-
 fn pin_global_srv6(
     current_srv6: Option<&Srv6Config>,
     candidate_srv6: Option<&Srv6Config>,
@@ -875,9 +798,11 @@ fn pin_global_srv6(
     match (current_srv6, candidate_srv6) {
         (Some(old), Some(candidate)) => {
             let mut pinned = candidate.clone();
-            pinned.source_address.clone_from(&old.source_address);
+            // The underlay device is the only SRv6 global field that waits
+            // for a restart while a VRF table is retained. Device, locator,
+            // SID behavior and source address changes hot-apply.
             pinned.underlay_device.clone_from(&old.underlay_device);
-            let live = old.encapsulation != pinned.encapsulation;
+            let live = pinned != *old;
             let restart = pinned != *candidate;
             (Some(pinned), live, restart)
         }
@@ -886,38 +811,9 @@ fn pin_global_srv6(
     }
 }
 
-fn project_srv6_runtime(
-    current_vrfs: &[VrfConfig],
-    current_srv6: Option<&Srv6Config>,
-    current_locators: &[Srv6LocatorConfig],
-    candidate_vrfs: &[VrfConfig],
-    candidate_srv6: Option<&Srv6Config>,
-    candidate_locators: &[Srv6LocatorConfig],
-) -> Srv6Projection {
-    let (pinned_vrfs, retained_old) = pin_retained_vrfs(current_vrfs, candidate_vrfs);
-    let pinned_locators = pin_retained_locators(
-        current_vrfs,
-        &retained_old,
-        current_locators,
-        candidate_locators,
-    );
-    let (pinned_srv6, srv6_live, srv6_restart) =
-        pin_global_srv6(current_srv6, candidate_srv6, !retained_old.is_empty());
-    let vrfs_live = !vrfs_semantically_equal(&pinned_vrfs, current_vrfs);
-    let vrfs_restart = !vrfs_semantically_equal(&pinned_vrfs, candidate_vrfs);
-    let locators_live = !locators_semantically_equal(&pinned_locators, current_locators);
-    let locators_restart = !locators_semantically_equal(&pinned_locators, candidate_locators);
-    Srv6Projection {
-        vrfs: pinned_vrfs,
-        srv6: pinned_srv6,
-        srv6_locators: pinned_locators,
-        change: Srv6RuntimeChangeClass {
-            vrfs: change_class(vrfs_live, vrfs_restart),
-            srv6: change_class(srv6_live, srv6_restart),
-            srv6_locators: change_class(locators_live, locators_restart),
-        },
-    }
-}
+/// Project the candidate `SRv6` sections onto the running configuration.
+/// Device, locator, SID behavior and source address edits hot-apply; only
+/// `underlay_device` stays pinned while a VRF table is retained.
 pub(crate) fn pin_srv6_runtime_fields(
     new_config: &mut Config,
     current: &Config,
@@ -928,18 +824,17 @@ pub(crate) fn pin_srv6_runtime_fields(
     {
         return Srv6RuntimeChangeClass::default();
     }
-    let projection = project_srv6_runtime(
-        &current.vrfs,
-        current.srv6.as_ref(),
-        &current.srv6_locators,
-        &new_config.vrfs,
-        new_config.srv6.as_ref(),
-        &new_config.srv6_locators,
-    );
-    new_config.vrfs = projection.vrfs;
-    new_config.srv6 = projection.srv6;
-    new_config.srv6_locators = projection.srv6_locators;
-    projection.change
+    let tables: std::collections::HashSet<_> = current.vrfs.iter().map(|v| v.table_id).collect();
+    let retained = new_config.vrfs.iter().any(|v| tables.contains(&v.table_id));
+    let (pinned, live, restart) =
+        pin_global_srv6(current.srv6.as_ref(), new_config.srv6.as_ref(), retained);
+    new_config.srv6 = pinned;
+    let [vrfs, _, locators] = srv6_sections_changed(current, new_config);
+    Srv6RuntimeChangeClass {
+        vrfs: change_class(vrfs, false),
+        srv6: change_class(live, restart),
+        srv6_locators: change_class(locators, false),
+    }
 }
 
 /// Whether the three sections differ semantically (row order has no effect).
@@ -949,4 +844,86 @@ pub(crate) fn srv6_sections_changed(old: &Config, new: &Config) -> [bool; 3] {
         old.srv6 != new.srv6,
         !locators_semantically_equal(&old.srv6_locators, &new.srv6_locators),
     ]
+}
+
+#[path = "srv6_continuity.rs"]
+mod continuity;
+
+fn srv6_behavior_name(behavior: VrfSidBehavior) -> &'static str {
+    match behavior {
+        VrfSidBehavior::Dt46 => "dt46",
+        VrfSidBehavior::PerFamily => "per_family",
+    }
+}
+
+fn srv6_source_label(address: Option<Ipv6Addr>) -> String {
+    match address {
+        Some(address) => format!("\"{address}\""),
+        None => "none".to_string(),
+    }
+}
+
+/// User-facing lines naming every retained `SRv6` VRF that loses traffic when
+/// `old` is replaced by `new` because its device, SID behavior or source
+/// address changes. Locator and SID changes that can coexist stay continuous.
+pub(crate) fn srv6_traffic_loss_lines(old: &ResolvedSrv6, new: &ResolvedSrv6) -> Vec<String> {
+    let continuous = old.continuous_tables(new);
+    let source_changed = old.source_address != new.source_address;
+    let by_table: HashMap<_, _> = new.vrfs.iter().map(|v| (v.table_id, v)).collect();
+    let mut old_vrfs: Vec<&ResolvedVrf> = old.vrfs.iter().collect();
+    old_vrfs.sort_by_key(|vrf| vrf.table_id);
+    let mut lines = Vec::new();
+    for old_vrf in old_vrfs {
+        let Some(new_vrf) = by_table.get(&old_vrf.table_id) else {
+            continue;
+        };
+        if continuous.contains(&old_vrf.table_id) {
+            continue;
+        }
+        let mut causes = Vec::new();
+        if old_vrf.device != new_vrf.device {
+            causes.push(format!(
+                "device {:?} -> {:?}",
+                old_vrf.device, new_vrf.device
+            ));
+        }
+        if old_vrf.sid_behavior != new_vrf.sid_behavior {
+            causes.push(format!(
+                "sid_behavior {} -> {}",
+                srv6_behavior_name(old_vrf.sid_behavior),
+                srv6_behavior_name(new_vrf.sid_behavior)
+            ));
+        }
+        if source_changed {
+            causes.push(format!(
+                "source_address {} -> {}",
+                srv6_source_label(old.source_address),
+                srv6_source_label(new.source_address)
+            ));
+        }
+        let cause = if causes.is_empty() {
+            "binding cannot stay active across the change".to_string()
+        } else {
+            causes.join("; ")
+        };
+        lines.push(format!(
+            "SRv6 VRF {:?} (table {}) loses traffic: {cause}.",
+            old_vrf.name, old_vrf.table_id
+        ));
+    }
+    lines
+}
+
+/// The same lines for two configs, or empty when either side does not resolve.
+pub(crate) fn srv6_traffic_loss_lines_for_configs(old: &Config, new: &Config) -> Vec<String> {
+    if old.vrfs.is_empty()
+        || new.vrfs.is_empty()
+        || (old.vrfs == new.vrfs && old.srv6 == new.srv6 && old.srv6_locators == new.srv6_locators)
+    {
+        return Vec::new();
+    }
+    let (Ok(old), Ok(new)) = (old.resolve_srv6(), new.resolve_srv6()) else {
+        return Vec::new();
+    };
+    srv6_traffic_loss_lines(&old, &new)
 }

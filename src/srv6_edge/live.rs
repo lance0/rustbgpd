@@ -1,11 +1,13 @@
 //! Reconcile the last committed plan. Retained bindings keep their kernel
 //! and RIB ownership; removed bindings surrender it before any new claim.
 use super::{Linux, Rib, Route, SidMonitor, Vrf, VrfState, imports::Imports};
-use crate::config::{ResolvedSrv6, ResolvedVrf};
-use std::collections::BTreeMap;
+use crate::config::{ResolvedSrv6, ResolvedVrf, VrfSids};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 pub(super) struct Active {
     pub kernel: Linux,
@@ -38,13 +40,37 @@ impl Vrf {
         row.announced_routes = self.announced_count();
     }
 
-    // A binding in removal still owns its table and SIDs, not its RD: the
-    // RIB has acknowledged every withdrawal by then.
+    // A binding in removal still owns its SIDs and, until the published ones
+    // have gone, its table. It does not own its RD: the RIB has acknowledged
+    // every withdrawal by then.
     fn overlaps(&self, next: &ResolvedVrf) -> bool {
-        let sids = [next.sids.dt46, next.sids.dt4, next.sids.dt6];
-        self.status.table_id == next.table_id
-            || self.services.iter().any(|s| sids.contains(&Some(s.0)))
+        (self.status.table_id == next.table_id && !self.services.is_empty())
+            || self
+                .owned_sids()
+                .any(|sid| next.sids.addresses().any(|s| s == sid))
     }
+
+    fn only_former(&self) -> bool {
+        self.services.is_empty()
+    }
+}
+
+// A route whose SID belongs to this router is not imported. That holds for
+// each SID until it is removed, not only for those of the plan.
+pub(super) fn with_owned_locators<'a>(
+    plan: &'a ResolvedSrv6,
+    vrfs: impl Iterator<Item = &'a Vrf>,
+) -> Cow<'a, ResolvedSrv6> {
+    let mut all = Cow::Borrowed(plan);
+    if plan.vrfs.iter().any(|v| !v.import_route_targets.is_empty()) {
+        let mut prefixes: BTreeSet<_> = plan.locators.iter().map(|l| l.prefix).collect();
+        for set in vrfs.flat_map(Vrf::sets) {
+            if prefixes.insert(set.locator.prefix) {
+                all.to_mut().locators.push(set.locator.clone());
+            }
+        }
+    }
+    all
 }
 
 fn imports_into(plan: &ResolvedSrv6, table: u32) -> bool {
@@ -84,11 +110,10 @@ impl Active {
     }
 
     fn monitor(kernel: &Linux, vrfs: &[Vrf]) -> SidMonitor {
-        SidMonitor::new(
-            kernel
-                .feed
-                .local_sid_events(vrfs.iter().flat_map(|v| v.services.iter().map(|s| s.0))),
-        )
+        let sets = vrfs
+            .iter()
+            .flat_map(|v| std::iter::once(v).chain(v.wanted.as_deref()));
+        SidMonitor::new(kernel.feed.local_sid_events(sets.flat_map(Vrf::owned_sids)))
     }
 
     pub async fn apply_plan(
@@ -122,15 +147,29 @@ impl Active {
         rib: &Rib,
         stop: &CancellationToken,
     ) -> Result<(), String> {
+        let plan = with_owned_locators(plan, self.vrfs.iter().chain(&self.retired));
         Imports::reconfigure(
             &mut self.imports,
-            plan,
+            &plan,
             rib,
             &mut self.kernel,
             stop,
             &self.vrfs,
         )
         .await
+    }
+
+    // Compare the next plan with the SIDs that are really published. An
+    // earlier edit can still be waiting for its own.
+    fn retained(&self, next: &ResolvedSrv6) -> BTreeMap<u32, bool> {
+        let published: BTreeMap<_, _> = self
+            .vrfs
+            .iter()
+            .map(|v| (v.status.table_id, v.published_sids()))
+            .collect();
+        retained_tables(&self.plan, next, |v| {
+            published.get(&v.table_id).copied().unwrap_or(v.sids)
+        })
     }
 
     pub async fn change(
@@ -141,7 +180,16 @@ impl Active {
     ) -> Result<(), String> {
         // A rapid remove + add can coalesce into one watch value. Never
         // carry a receipt across a change of device, underlay or SID.
-        let retained = retained_tables(&self.plan, plan);
+        let retained = self.retained(plan);
+        for table in self.plan.continuous_tables(plan) {
+            if !retained.contains_key(&table)
+                && let Some(v) = self.vrfs.iter().find(|v| v.status.table_id == table)
+            {
+                // The plan output compared the two configurations. It cannot
+                // know that the SIDs of the earlier one were never published.
+                warn!(vrf=%v.status.name, table, "SRv6 VRF loses traffic: the new SIDs need an address that it still announces");
+            }
+        }
         let mut kept = (*self.plan).clone();
         kept.vrfs.retain(|v| retained.contains_key(&v.table_id));
         // Imports switched off on a retained VRF drain with the removals.
@@ -153,8 +201,7 @@ impl Active {
         let mut errors = Vec::new();
         let mut refused = false;
         if kept.vrfs != self.plan.vrfs {
-            let mut ids: std::collections::BTreeSet<_> =
-                kept.vrfs.iter().map(|v| v.table_id).collect();
+            let mut ids: BTreeSet<_> = kept.vrfs.iter().map(|v| v.table_id).collect();
             for vrf in &mut self.vrfs {
                 if !ids.contains(&vrf.status.table_id)
                     && let Err(error) = vrf.withdraw_all(rib).await
@@ -188,16 +235,7 @@ impl Active {
             );
             self.monitor = Self::monitor(&self.kernel, &self.vrfs);
         }
-        // Retry old and new retirements only after all withdrawals.
-        for i in (0..self.retired.len()).rev() {
-            let vrf = &mut self.retired[i];
-            match vrf.drain(&mut self.kernel, rib).await {
-                Ok(()) => {
-                    self.retired.swap_remove(i);
-                }
-                Err(error) => errors.push(format!("{}: {error}", vrf.status.name)),
-            }
-        }
+        self.drain_retired(plan, rib, &mut errors).await;
         let mut next = (**plan).clone();
         if !errors.is_empty() {
             // Without the withdrawal, or under another source, nothing of the
@@ -229,21 +267,60 @@ impl Active {
             .collect();
         self.vrfs = Vrf::resolve(next.clone())
             .into_iter()
-            .map(|next| {
-                if let Some(mut current) = old.remove(&next.status.table_id) {
-                    current.retarget(next);
+            .map(|next| match old.remove(&next.status.table_id) {
+                Some(mut current) => {
+                    // A binding that is still being removed stays as it is.
+                    // A new locator can have the name of the one it uses.
+                    if retained.contains_key(&current.status.table_id) {
+                        current.retarget(next);
+                    }
                     current
-                } else {
-                    next
                 }
+                None => next,
             })
             .collect();
+        self.take_over_former();
         self.plan = Arc::new(next);
         self.monitor = Self::monitor(&self.kernel, &self.vrfs);
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors.join("; "))
+        }
+    }
+
+    // Retry old and new retirements, only after all withdrawals.
+    async fn drain_retired(&mut self, plan: &ResolvedSrv6, rib: &Rib, errors: &mut Vec<String>) {
+        let configured = |table| plan.vrfs.iter().any(|v| v.table_id == table);
+        for i in (0..self.retired.len()).rev() {
+            let vrf = &mut self.retired[i];
+            let drained = async {
+                vrf.drain_published(&mut self.kernel, rib).await?;
+                // Former SIDs do not hold the table.
+                vrf.services.clear();
+                vrf.remove_former(&mut self.kernel).await
+            };
+            match drained.await {
+                Ok(()) => {
+                    self.retired.swap_remove(i);
+                }
+                // The next VRF on this table takes these over.
+                Err(_) if vrf.only_former() && configured(vrf.status.table_id) => {}
+                Err(error) => errors.push(format!("{}: {error}", vrf.status.name)),
+            }
+        }
+    }
+
+    // A VRF also removes the former SIDs that an earlier one left on its table.
+    fn take_over_former(&mut self) {
+        for v in &mut self.vrfs {
+            let table = v.status.table_id;
+            let left = |r: &mut Vrf| r.status.table_id == table && r.only_former();
+            for old in self.retired.extract_if(.., left) {
+                for set in old.former {
+                    v.add_former(set);
+                }
+            }
         }
     }
 
@@ -317,7 +394,7 @@ impl Active {
             .underlay_device
             .as_deref()
             .expect("validated underlay");
-        let retained = pending.map(|next| retained_tables(&self.plan, next));
+        let retained = pending.map(|next| self.retained(next));
         let live = |id| retained.as_ref().is_none_or(|ids| ids.contains_key(&id));
         let kernel = &mut self.kernel;
         kernel.quiet = !self.monitor.refresh();
@@ -335,10 +412,12 @@ impl Active {
                 .await
                 .map_err(|e| e.to_string());
         }
+        let mut released = false;
         for vrf in self.vrfs.iter_mut().filter(|v| live(v.status.table_id)) {
             if shutdown.is_cancelled() {
                 break;
             }
+            let before: Vec<_> = vrf.sets().map(|s| s.locator.prefix).collect();
             let result = if retained
                 .as_ref()
                 .and_then(|tables| tables.get(&vrf.status.table_id))
@@ -348,13 +427,22 @@ impl Active {
             } else {
                 vrf.reconcile(kernel, underlay, rib, shutdown).await
             };
+            released |= before
+                .iter()
+                .any(|prefix| vrf.sets().all(|s| s.locator.prefix != *prefix));
             vrf.report(result);
+        }
+        if released && self.imports.is_some() {
+            let plan = Arc::clone(&self.plan);
+            self.reconfigure_imports(&plan, rib, shutdown).await?;
         }
         if let Some(imports) = self.imports.as_mut() {
             // A table whose imports are being removed is not live, even if
             // its VRF stays. Installing a route again would undo the drain.
             let live = |id| live(id) && pending.is_none_or(|next| imports_into(next, id));
-            imports.tick(kernel, &mut self.vrfs, shutdown, live).await?;
+            imports
+                .tick(&mut self.kernel, &mut self.vrfs, shutdown, live)
+                .await?;
         }
         Ok(())
     }
@@ -364,12 +452,13 @@ impl Active {
 // Match by table, not position, against the plan still owning those bindings.
 // A retained binding always withdraws what the kernel lost. The value permits
 // new announcements only while the RD, export attributes and SID layout agree.
-pub(super) fn retained_tables(current: &ResolvedSrv6, next: &ResolvedSrv6) -> BTreeMap<u32, bool> {
-    if current.source_address != next.source_address
-        || current.underlay_device != next.underlay_device
-    {
-        return BTreeMap::new();
-    }
+// `published` gives the SIDs that are really announced.
+pub(super) fn retained_tables(
+    current: &ResolvedSrv6,
+    next: &ResolvedSrv6,
+    published: impl Fn(&ResolvedVrf) -> VrfSids,
+) -> BTreeMap<u32, bool> {
+    let continuous = current.continuous_tables_from(next, published);
     let layout = |plan: &ResolvedSrv6, v: &ResolvedVrf| {
         plan.locators
             .iter()
@@ -382,9 +471,10 @@ pub(super) fn retained_tables(current: &ResolvedSrv6, next: &ResolvedSrv6) -> BT
         .iter()
         .filter_map(|v| {
             let n = wanted.get(&v.table_id)?;
-            (v.device == n.device && v.sids == n.sids).then_some((
+            continuous.contains(&v.table_id).then_some((
                 v.table_id,
-                v.rd == n.rd
+                v.sids == n.sids
+                    && v.rd == n.rd
                     && v.export_route_targets == n.export_route_targets
                     && layout(current, v) == layout(next, n),
             ))

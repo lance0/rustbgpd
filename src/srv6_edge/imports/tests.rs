@@ -1,6 +1,8 @@
 use super::super::{
+    CancellationToken,
+    live::{Active, with_owned_locators},
     receipt::Receipts,
-    tests::{EDGE, directory, plan},
+    tests::{EDGE, Lab, NETNS_RED, directory, forwarding, in_netns, ip, plan, step},
 };
 use super::*;
 use rustbgpd_rib::{AttrSet, PeerId, RibUpdate, RouteOrigin, VpnRibRoute};
@@ -15,7 +17,11 @@ fn service() -> Ipv6Addr {
     "fd00:2:2:1::".parse().unwrap()
 }
 fn fixture() -> ResolvedSrv6 {
-    plan(&EDGE.replace(
+    fixture_at(1)
+}
+fn fixture_at(site: u8) -> ResolvedSrv6 {
+    let edge = EDGE.replace("fd00:1:1::", &format!("fd00:1:{site}::"));
+    plan(&edge.replace(
         "export_route_targets = [\"65001:10\"]",
         "export_route_targets = [\"65001:10\"]\nimport_route_targets = [\"65001:11\"]",
     ))
@@ -1279,7 +1285,7 @@ async fn failed_import_removal_does_not_block_a_retained_withdrawal() {
         .await
         .unwrap_err();
     let imports = current.as_mut().unwrap();
-    let kept = super::super::live::retained_tables(&old, &next);
+    let kept = super::super::live::retained_tables(&old, &next, |v| v.sids);
     for table in imports.tables.values_mut() {
         table.draining = !kept.contains_key(&table.id);
     }
@@ -2105,7 +2111,6 @@ fn an_incomplete_import_slot_is_free_and_keeps_the_complete_ones() {
 
 #[tokio::test]
 async fn a_stuck_import_removal_stays_paused_and_lets_other_edits_through() {
-    use crate::srv6_edge::{CancellationToken, live::Active, tests::directory};
     // Blue leaves the plan, or only its imports are switched off.
     for remove in [true, false] {
         let dir = tempfile::tempdir().unwrap();
@@ -2445,4 +2450,283 @@ async fn a_route_with_an_unreachable_sid_leaves_covering_imports_alone() {
     }
     assert_eq!(t.entries[&good].waiting, Some("sid_hidden_by_vrf"));
     assert_eq!(t.counts.installed_routes, 2);
+}
+
+// One import has a SID of another router, one a SID under the next locator
+// and one a SID under the first locator.
+#[tokio::test(start_paused = true)]
+async fn imports_keep_forwarding_through_a_complete_locator_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let local_rib = lab.rib();
+    let (rib, routes, _pages, _changes) = fake_rib();
+    let at = |site: u8| {
+        let mut plan = fixture_at(site);
+        plan.vrfs.truncate(1);
+        plan
+    };
+    let (first, second) = (at(1), at(2));
+    let with_sid = |n: u8, sid: &str| {
+        let mut route = row_with(n, "65001:100", "65001:11");
+        let (attr, label) = PathAttribute::srv6_l3_service(
+            sid.parse().unwrap(),
+            20,
+            Srv6SidStructure::with_transposition(32, 16, 16, 0, 16, 48),
+        )
+        .unwrap();
+        route.nlri.labels = vec![label];
+        let mut attributes = route.attributes.to_vec();
+        *attributes.last_mut().unwrap() = attr;
+        route.attributes = AttrSet::new(attributes);
+        route
+    };
+    *routes.lock().unwrap() = vec![
+        row_with(1, "65001:100", "65001:11"),
+        with_sid(2, "fd00:1:2:99::"),
+        with_sid(3, "fd00:1:1:99::"),
+    ];
+    let mut host = MockHost::new(&dir);
+    let mut vrf = Vrf::resolve(first.clone()).remove(0);
+    step(&mut vrf, &mut lab, &local_rib).await;
+    let mut current = Imports::start_with(&first, &rib, &mut host).await.unwrap();
+    let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+    bind(table, &host.kernel.receipts, lab.vrf_index);
+    let obstacle = Route::local(
+        second.vrfs[0].sids.dt46.unwrap(),
+        rustbgpd_evpn_linux::linux::srv6::Behavior::Dt4,
+        90,
+        7,
+        SID_METRIC,
+    );
+    let (mut ready, mut imported) = (Vec::new(), Vec::new());
+    // Before the edit, blocked, with both sets, with the new set only.
+    for phase in 0..4 {
+        match phase {
+            1 => {
+                lab.rows.push(obstacle);
+                vrf.retarget(Vrf::resolve(second.clone()).remove(0));
+            }
+            2 => lab.rows.retain(|row| *row != obstacle),
+            3 => tokio::time::advance(std::time::Duration::from_secs(10)).await,
+            _ => (),
+        }
+        step(&mut vrf, &mut lab, &local_rib).await;
+        ready.push(vrf.status.ready);
+        let plan = if phase == 0 { &first } else { &second };
+        let plan = with_owned_locators(plan, std::iter::once(&vrf)).into_owned();
+        Imports::reconfigure_with(&mut current, &plan, &rib, &mut host, None, &[])
+            .await
+            .unwrap();
+        settle(current.as_mut().unwrap(), &rib).await;
+        let table = current.as_mut().unwrap().tables.get_mut(&10).unwrap();
+        flush_table(table, &mut host.kernel, &vrf).await;
+        let mut now: Vec<_> = host
+            .kernel
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Route::Encap {
+                    prefix: IpAddr::V4(addr),
+                    ..
+                } => Some(addr.octets()[2]),
+                _ => None,
+            })
+            .collect();
+        now.sort_unstable();
+        imported.push(now);
+    }
+    assert_eq!(ready, [true, false, true, true]);
+    assert_eq!(imported, [vec![1, 2], vec![1], vec![1], vec![1, 3]]);
+    // The tunnel to the other router was written once.
+    assert_eq!(host.kernel.log, ["add", "add", "delete", "add"]);
+}
+
+// The old locator counts as ours until its SIDs have gone. Then the owner
+// admits routes with a SID under it, without another edit.
+#[tokio::test(start_paused = true)]
+async fn the_owner_releases_an_old_locator_after_the_grace_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let local_rib = lab.rib();
+    let (rib, _routes, _pages, _changes) = fake_rib();
+    let at = |site: u8| {
+        let mut plan = fixture_at(site);
+        plan.vrfs.truncate(1);
+        Arc::new(plan)
+    };
+    let (first, second) = (at(1), at(2));
+    let mut vrf = Vrf::resolve((*first).clone()).remove(0);
+    step(&mut vrf, &mut lab, &local_rib).await;
+    let kernel = Linux::connect(&directory(&dir)).await.unwrap();
+    let mut active = Active::new(kernel, vec![vrf], first.clone(), &rib)
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    active.change(&second, &rib, &stop).await.unwrap();
+    step(&mut active.vrfs[0], &mut lab, &local_rib).await;
+    let ours = |active: &Active| active.imports.as_ref().unwrap().import_key.locators.clone();
+    let [old, new] = [&first, &second].map(|plan| plan.locators[0].prefix);
+    assert_eq!(ours(&active), [old, new]);
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    let _sid_events = active.control_sid_events();
+    active.probe(&rib, &stop, None).await.unwrap();
+    assert_eq!(ours(&active), [new], "{}", active.vrfs[0].status.reason);
+}
+
+// Red leaves, but its import receipt is stuck. Blue joins under a new locator
+// with the same name. Only red still has a SID under the old one.
+#[tokio::test]
+async fn a_stuck_removal_keeps_its_locator_when_another_gets_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rib, _, _, _) = fake_rib();
+    let mut first = make_plan("\"65001:11\"", "\"65001:12\"", false, false);
+    let mut next = first.clone();
+    first.vrfs.truncate(1);
+    let first = Arc::new(first);
+    let site = fixture_at(2);
+    next.locators.clone_from(&site.locators);
+    next.vrfs.remove(0);
+    next.vrfs[0].sids = site.vrfs[1].sids;
+    let [old, new] = [&first, &next].map(|plan| plan.locators[0].prefix);
+    let kernel = Linux::connect(&directory(&dir)).await.unwrap();
+    let held = dir.path().join("held");
+    drop(EncapBook::open(&kernel.receipts, 10, 3).unwrap());
+    std::fs::hard_link(dir.path().join(kernel.receipts.encap_name(10)), &held).unwrap();
+    let vrfs = Vrf::resolve((*first).clone());
+    let mut active = Active::new(kernel, vrfs, first, &rib).await.unwrap();
+    let stop = CancellationToken::new();
+    for name in ["blue", "green", "gray"] {
+        next.vrfs[0].name = name.into();
+        let next = Arc::new(next.clone());
+        let error = active.change(&next, &rib, &stop).await.unwrap_err();
+        assert!(error.contains("table 10"), "{error}");
+        assert_eq!(active.vrfs[0].status.name, name);
+        let imports = active.imports.as_ref().unwrap();
+        assert!(imports.import_key.locators.contains(&old));
+        assert!(imports.import_key.locators.contains(&new));
+        assert_eq!(active.vrfs.len(), 2);
+    }
+    std::fs::remove_file(held).unwrap();
+    active.change(&Arc::new(next), &rib, &stop).await.unwrap();
+    assert_eq!(active.vrfs.len(), 1);
+}
+
+// Run in the netns test container with `EVPN_LINUX_NETNS=1`.
+#[test]
+fn netns_locator_change_keeps_imports_and_announcements() {
+    in_netns("srv6_edge::imports::tests::netns_locator_change_inner");
+}
+
+// One local prefix and one import, through a change, an undo within the
+// grace time, and a new VRF interface while another change is blocked.
+#[tokio::test]
+#[ignore = "invoked by netns_locator_change_keeps_imports_and_announcements inside its namespace"]
+#[expect(clippy::too_many_lines, reason = "one history in one namespace")]
+async fn netns_locator_change_inner() {
+    use rustbgpd_evpn_linux::linux::srv6::LocalState::{Exact, Missing};
+    const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+    const LOCAL: &str = "ip link add lan type dummy
+        ip link set lan master red
+        ip link set lan up
+        ip addr add 192.0.2.1/24 dev lan";
+    ip(NETNS_RED);
+    ip("ip -6 route add fd00:2:2::/48 via fd00:111::2 dev uplink");
+    ip(LOCAL);
+    let at = |site: u8| {
+        let mut plan = fixture_at(site);
+        plan.vrfs.truncate(1);
+        Arc::new(plan)
+    };
+    let sid = |site: u8| at(site).vrfs[0].sids.dt46.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = directory(&dir);
+    let mut kernel = super::super::Linux::connect(&pinned).await.unwrap();
+    let (rib, mut commands) = mpsc::channel(8);
+    let announced = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&announced);
+    tokio::spawn(async move {
+        let (changes, _) = broadcast::channel(8);
+        while let Some(command) = commands.recv().await {
+            match command {
+                RibUpdate::SubscribeVpnChanges { reply } => drop(reply.send(changes.subscribe())),
+                RibUpdate::QueryVpnBestPage { reply, .. } => {
+                    drop(reply.send((vec![row(1)], None)));
+                }
+                RibUpdate::QueryVpnBest { keys, reply } => {
+                    let known = keys.contains(&row(1).nlri.key());
+                    drop(reply.send(known.then(|| row(1)).into_iter().collect()));
+                }
+                RibUpdate::InjectVpn { route, reply } => {
+                    log.lock().unwrap().push(Some(route.sid));
+                    drop(reply.send(Ok(())));
+                }
+                RibUpdate::WithdrawVpn { reply, .. } => {
+                    log.lock().unwrap().push(None);
+                    drop(reply.send(Ok(())));
+                }
+                _ => panic!("unexpected RIB command"),
+            }
+        }
+    });
+    let (plans, watched) = tokio::sync::watch::channel(at(1));
+    let mut owner = super::super::spawn(watched, false, &forwarding(), &rib, &pinned);
+    // Wait for the SID and for readiness with the import in place.
+    let mut reach = async |site: u8, limit: u32| {
+        let done = owner.status.wait_for(|rows| {
+            rows.iter()
+                .any(|v| v.ready && v.installed_routes == 1 && v.sids == [sid(site).to_string()])
+        });
+        let done = tokio::time::timeout(SECOND * limit, done).await.is_ok();
+        assert!(done, "site {site}: {:?}", *owner.status.borrow());
+        assert_eq!(announced.lock().unwrap().last(), Some(&Some(sid(site))));
+    };
+    let mut state = async |site: u8| {
+        let dev = std::fs::read_to_string("/sys/class/net/uplink/ifindex").unwrap();
+        let dt46 = rustbgpd_evpn_linux::linux::srv6::Behavior::Dt46;
+        let route = Route::local(sid(site), dt46, 10, dev.trim().parse().unwrap(), SID_METRIC);
+        let imports = kernel.io.encap_snapshot(10).await.unwrap().rows().count();
+        (kernel.io.local_state(&route).await.unwrap(), imports)
+    };
+    reach(1, 20).await;
+    plans.send_replace(at(2));
+    let changed = Instant::now();
+    reach(2, 5).await;
+    while state(1).await == (Exact, 1) {
+        assert!(changed.elapsed() < SECOND * 20, "the first SID stays");
+        tokio::time::sleep(SECOND / 10).await;
+    }
+    assert!(changed.elapsed() >= SECOND * 10);
+    assert_eq!(state(1).await, (Missing, 1));
+    assert_eq!(state(2).await, (Exact, 1));
+    // An undo does not wait for the grace time.
+    plans.send_replace(at(3));
+    reach(3, 5).await;
+    plans.send_replace(at(2));
+    reach(2, 5).await;
+    assert_eq!(state(3).await, (Exact, 1));
+    assert!(!announced.lock().unwrap().contains(&None));
+    // Another route has the next SID. The interface is created again.
+    let blocked = format!("blackhole {}/128", sid(4));
+    ip(&format!("ip -6 route add {blocked}"));
+    plans.send_replace(at(4));
+    tokio::time::sleep(SECOND * 13).await;
+    assert_eq!(state(2).await, (Exact, 1));
+    assert_eq!(announced.lock().unwrap().last(), Some(&Some(sid(2))));
+    ip("ip link delete lan; ip link delete red
+        ip link add red type vrf table 10; ip link set red up");
+    ip(LOCAL);
+    tokio::time::sleep(SECOND * 3).await;
+    ip(&format!("ip -6 route del {blocked}"));
+    reach(4, 60).await;
+    drop((reach, state));
+    assert!(owner.withdraw().await);
+    assert!(owner.cleanup(true).await);
+    assert_eq!(
+        kernel.io.encap_snapshot(10).await.unwrap().rows().count(),
+        0
+    );
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        assert_eq!(entry.metadata().unwrap().len(), 0, "{entry:?}");
+    }
 }

@@ -1406,17 +1406,17 @@ On Linux, `[srv6]`, `[[srv6_locators]]` and `[[vrfs]]` form one transaction
 family. SIGHUP can also combine live and restart-only edits. The running
 configuration keeps the old values for the latter; reloading the same file
 still reports the pending restart. A restart reads the whole file.
-A new VRF that names a locator with a pending edit uses the running
-prefix until restart. The complete file must validate both before and
+The complete file must validate both before and
 after the daemon pins the running values.
 
 | Change | When it takes effect |
 |---|---|
 | `[[vrfs]]` add or remove a `table_id` (including the first or last VRF), change `name`, `rd`, `import_route_targets` or `export_route_targets` | Live, without resetting BGP sessions. The Linux device must already exist for forwarding. |
 | `[srv6]` `encapsulation` | Live. |
-| `[[srv6_locators]]` add, remove or change `name`, `prefix`, `block_len` or `usid` | Restart if a retained table uses the old locator. Otherwise live. |
-| `[[vrfs]]` `device`, `sid_behavior` or `locator` on a retained `table_id` | Restart. These identify the existing SID or its kernel binding. |
-| `[srv6]` `source_address` or `underlay_device` | Restart while retaining a table. Otherwise live. |
+| `[[srv6_locators]]` add, remove or change `name`, `prefix`, `block_len` or `usid`; `[[vrfs]]` `locator`, or `sid_behavior` on other addresses | Live. Install new SIDs before advertising. Delay removal of old SIDs for 10 seconds after local RIB acceptance. This does not protect against external deletion. Another generation of the same VRF waits, an undo does not. Slow peers or selection holds can outlast this interval. |
+| `[[vrfs]]` `device`, or `sid_behavior` at the same address | Live, with a traffic interruption on the affected table. Plan and apply name it. |
+| `[srv6]` `source_address` | Live, with a traffic interruption on all retained tables. Plan and apply name them. |
+| `[srv6]` `underlay_device` | Restart while retaining a table. Otherwise live. |
 | Transfer a running table between SRv6 and either FIB or EVPN in one reload | Refused. Release it first and verify cleanup before reuse. |
 
 See [Change a running VRF](../how-to/srv6-vpn-edge.md#change-a-running-vrf)

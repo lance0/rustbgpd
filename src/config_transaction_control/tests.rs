@@ -15673,6 +15673,158 @@ fn srv6_sections_use_the_full_snapshot_executor_as_one_family() {
     );
 }
 
+fn srv6_transaction_toml(
+    device: &str,
+    source: &str,
+    behavior: &str,
+    locator_prefix: &str,
+) -> String {
+    base_toml(&format!(
+        r#"
+[srv6]
+source_address = "{source}"
+underlay_device = "lo"
+encapsulation = "reduced"
+
+[[srv6_locators]]
+name = "loc1"
+prefix = "{locator_prefix}"
+block_len = 32
+usid = false
+
+[[vrfs]]
+name = "red"
+device = "{device}"
+table_id = 4200
+rd = "65001:4200"
+export_route_targets = ["65001:4200"]
+locator = "loc1"
+sid_behavior = "{behavior}"
+"#
+    ))
+}
+
+fn srv6_transaction_sections() -> Vec<String> {
+    vec![
+        crate::config::TRANSACTION_VRF_SECTION.to_string(),
+        crate::config::TRANSACTION_SRV6_SECTION.to_string(),
+        crate::config::TRANSACTION_SRV6_LOCATOR_SECTION.to_string(),
+    ]
+}
+
+fn srv6_live_plan() -> RuntimeConfigTransactionPlan {
+    plan(
+        RuntimeConfigTransactionStatus::Committable,
+        srv6_transaction_sections(),
+    )
+}
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn apply_commits_srv6_live_bindings_with_traffic_loss_note() {
+    let previous_toml = srv6_transaction_toml("vrf-red", "fd00:111::1", "dt46", "fd00:1:1::/48");
+    let candidate_toml =
+        srv6_transaction_toml("vrf-blue", "fd00:222::2", "per_family", "fd00:2:2::/48");
+    let snapshot_toml = Arc::new(Mutex::new(previous_toml));
+    let internal_tx = spawn_typed_transaction_manager(snapshot_toml.clone(), srv6_live_plan());
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        srv6_live_plan(),
+        snapshot_toml.clone(),
+        peers,
+    ));
+    let observed = Arc::new(Mutex::new(None));
+    let (config_tx, config_rx) = mpsc::channel(1);
+    let bridge = tokio::spawn(staged_transaction_bridge(
+        config_rx,
+        Ok(()),
+        Some(ConfigPersistCommitOutcome::PublishedDurable),
+        observed.clone(),
+    ));
+
+    let response = apply_config_transaction_with_internal(
+        deps(None, peer_tx, Some(config_tx), Vec::new()),
+        plain_transaction_request(candidate_toml.clone()),
+        internal_tx,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        response.status,
+        proto::ConfigTransactionPlanStatus::Committable as i32
+    );
+    assert_eq!(response.committed_sections, srv6_transaction_sections());
+    assert!(
+        response
+            .human_text
+            .contains("Committed SRv6 VPN-edge runtime config transaction."),
+        "{}",
+        response.human_text
+    );
+    let traffic = "SRv6 VRF \"red\" (table 4200) loses traffic: device \"vrf-red\" -> \"vrf-blue\"; sid_behavior dt46 -> per_family; source_address \"fd00:111::1\" -> \"fd00:222::2\".";
+    assert!(
+        response.human_text.contains(traffic),
+        "{}",
+        response.human_text
+    );
+    assert_snapshot_matches_config(&snapshot_toml.lock().await, &candidate_toml);
+    bridge.await.unwrap();
+    assert_eq!(
+        *observed.lock().await,
+        Some(StagedBridgeObservation::Committed)
+    );
+}
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn failed_srv6_transaction_commit_restores_the_previous_snapshot() {
+    let previous_toml = srv6_transaction_toml("vrf-red", "fd00:111::1", "dt46", "fd00:1:1::/48");
+    let candidate_toml =
+        srv6_transaction_toml("vrf-blue", "fd00:222::2", "per_family", "fd00:2:2::/48");
+    let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+    let internal_tx = spawn_typed_transaction_manager(snapshot_toml.clone(), srv6_live_plan());
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        srv6_live_plan(),
+        snapshot_toml.clone(),
+        peers,
+    ));
+    let observed = Arc::new(Mutex::new(None));
+    let (config_tx, config_rx) = mpsc::channel(1);
+    let bridge = tokio::spawn(staged_transaction_bridge(
+        config_rx,
+        Ok(()),
+        Some(ConfigPersistCommitOutcome::NotPublished(
+            "rename refused".to_string(),
+        )),
+        observed.clone(),
+    ));
+
+    let error = apply_config_transaction_with_internal(
+        deps(None, peer_tx, Some(config_tx), Vec::new()),
+        plain_transaction_request(candidate_toml),
+        internal_tx,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(error, ConfigTransactionApplyError::FailedPrecondition(ref message) if message == "rename refused"),
+        "{error:?}"
+    );
+    assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
+    bridge.await.unwrap();
+    assert_eq!(
+        *observed.lock().await,
+        Some(StagedBridgeObservation::Committed)
+    );
+}
+
 /// ADR-0142: a policy-only edit of an interface-only neighbor yields a
 /// live-policy target that names its interface (the peer manager applies it
 /// to the bound peer), not an internal error or a dropped target.

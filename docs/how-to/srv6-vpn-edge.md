@@ -205,8 +205,8 @@ usid = true
 Table 10 uses `fd00:1:2:3:a::/128` for DT46. Route the node prefix to the
 PE. A transit router at node 9 in this block can shift the destination
 `fd00:1:2:9:3:a::` to that service address. The PE must receive the exact
-address, including the function and trailing zeros. Changing an active
-locator requires a restart.
+address, including the function and trailing zeros. See
+[Change a running VRF](#change-a-running-vrf) before changing a locator.
 
 The SIDs are announced with endpoint behaviors 18 (End.DT6), 19 (End.DT4)
 and 20 (End.DT46), not with the NEXT-CSID values 62 to 64. Imported routes
@@ -325,6 +325,56 @@ another table removes one binding and adds another. To change the prefixes
 advertised, change the connected or static routes in that Linux table.
 The daemon does not move BGP sessions into the VRF.
 
+Plan and apply name each retained VRF that loses traffic during a change.
+The daemon also logs it when the change takes effect, for a reload, a
+transaction, an abort and the confirmation timer alike. Both compare the
+two configurations. If an earlier change still waits for its SIDs, the VRF
+announces older ones that the plan does not know. An edit that needs one of
+those addresses interrupts the VRF although the plan did not name it; the
+daemon logs `SRv6 VRF loses traffic` then. The warning covers both
+directions of a change, including an undo:
+
+- A new VRF device or a different behavior at the same SID requires a
+  withdrawal. The daemon drains imports and local SIDs before it binds
+  the table again. Linux cannot run two strict VRFs on one table, or
+  two endpoint actions at the same address. To avoid the latter conflict,
+  change the locator at the same time so the addresses are disjoint.
+- Changing `source_address` interrupts every retained table. Set up the
+  new address and underlay routes first. Coordinate the namespace tunnel
+  source with the change. The daemon does not set it. A source mismatch
+  prevents imports from forwarding. The shared `underlay_device` still
+  requires a restart while any table stays configured.
+- For a new locator, route **both** prefixes to this PE before reloading.
+  Keep the old route until peers have switched. On the same table, device
+  and source, disjoint SIDs install and pass kernel readback before the
+  daemon replaces the VPN routes. A layout change that preserves the SIDs
+  and actions updates the advertisements in place.
+
+The daemon keeps the old SIDs for at least **10 seconds** after the
+local RIB accepts all replacements and any withdrawals for the old RD.
+This is not a peer acknowledgment. A slow peer or a selection hold can
+take longer, so packets to the old SID can still be lost. The interval
+only delays the daemon's own removal: if something else deletes the old
+SID, the daemon adds it again only until the local RIB has accepted the
+replacements. If the daemon cannot restore a SID still in use, it reports
+`retiring SID still in use` without withdrawing the replacement. Traffic
+to the missing SID can be lost. Only one extra SID generation can coexist per table.
+Another locator change during that interval waits; the latest committed
+plan wins. Other VRFs do not wait. Two changes take effect at once: an
+undo publishes the old SIDs again, which are still installed, and a
+change that gives an old address another behavior removes the old SID
+early. An abort or timer rollback uses the same path. After a crash the
+daemon recovers from the saved configuration and ownership records, not
+the remaining grace time.
+
+If a new SID cannot be installed, the old SIDs and their announcements stay
+and the reason in `rbgp vrf` starts with `replacement SID pending`. Until
+then the VRF does not announce new prefixes, but it withdraws those that
+have gone. If the old SIDs never worked or were lost, the new ones are used
+as soon as they pass readback. If an old SID cannot be removed, the reason
+names it as `former SID` and the daemon retries every second. Routes keep
+forwarding, and only a VRF that needs the same address waits.
+
 - A new VRF advertises only after its SIDs pass readback. A new RD gets
   new announcements before the old keys are withdrawn. If another VRF
   takes the same RD, the previous owner withdraws first. An export RT
@@ -335,7 +385,9 @@ The daemon does not move BGP sessions into the VRF.
   device. The daemon waits for the local RIB to accept withdrawals, then
   removes imports and SIDs before allowing a new binding to claim them.
   If a removal cannot finish, the daemon retries it. Meanwhile only a VRF
-  that needs the same table or SID waits; other edits take effect.
+  that needs the same table or SID waits; other edits take effect. The whole
+  change waits if the local RIB refuses or does not answer a withdrawal that
+  it needs, or if it also changes `source_address`.
   A full peer queue can delay the withdrawal past SID removal. BGP has no
   withdrawal acknowledgement. A neighbor still using an old
   SID can lose packets until it processes the withdrawal.
