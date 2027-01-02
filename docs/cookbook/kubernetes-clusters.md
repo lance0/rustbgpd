@@ -67,7 +67,7 @@ ip -6 rule add pref 100 lookup 1000
 
 The hash policy spreads the connections of one client over several nodes; by default, they all use one. The rules make Linux look in table 1000 first. rustbgpd needs `CAP_NET_ADMIN` to write routes. With systemd, install the [dataplane drop-in](../how-to/deployment.md#kernel-dataplane-opt-in-privilege-drop-in). If the daemon started without any `[[fib_tables]]` block, restart it to add the first one.
 
-Check the file with `rustbgpd --check --strict` and start the daemon. Once the cluster side is ready, look at the result:
+Check the file with `rustbgpd --check --strict rustbgpd-tor.toml` and start the daemon. Once the cluster side is ready, look at the result:
 
 ```sh
 rbgp neighbor              # sessions and prefix counts
@@ -94,7 +94,8 @@ local_ipv6_nexthop = "fd00:250::11"
 prefix = "10.244.0.0/16"
 le = 32
 action = "permit"
-# Repeat for fd00:10:244::/56, 198.51.100.0/24 and 2001:db8:100::/64.
+# Repeat for 198.51.100.0/24 (le = 32), and for fd00:10:244::/56 and
+# 2001:db8:100::/64 with le = 128.
 ```
 
 ## Cluster configuration

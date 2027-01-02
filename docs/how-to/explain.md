@@ -28,7 +28,7 @@ catalog.
 | Which of a member's routes were filtered, and why? | `rbgp rib received <peer> --rejected` |
 | What would this candidate policy do to the live RIB? | `rbgp policy test <file> --policy <name> --direction import` |
 | Which routes would this export-policy change add, drop, or alter for a peer? | `rbgp policy compare <file> --neighbor <addr> --policy <name> --replace <member>` |
-| Which policy terms are actually firing? | `rbgp policy stats --direction both` |
+| Which policy terms are actually firing? (add `--all` to show zero-hit chains and terms) | `rbgp policy stats --direction both` |
 | What would this config change touch? | `rbgp config diff <candidate.toml>` |
 
 For operators coming from FRR/BIRD, the
@@ -410,8 +410,8 @@ The route-server starter rejects this documentation prefix even before
 the first RTR transfer:
 
 ```text
-Prefix                 PathId   Reason             Detail                       Next Hop           RPKI       ASPA       AS Path
------------------------------------------------------------------------------------------------------------------------------------
+Prefix                 PathId   Reason             Detail                                   Next Hop           RPKI       ASPA       AS Path
+--------------------------------------------------------------------------------------------------------------------------------------------
 203.0.113.0/24         0        policy_reject      reject-special-purpose:reject-non-global 198.51.100.2       not_found  unknown    64501
 ```
 

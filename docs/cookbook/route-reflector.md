@@ -281,7 +281,8 @@ If you start with an FRR, BIRD or GoBGP configuration, follow the
 The importer carries over the cluster ID, the clients and, from FRR, the
 VPN, labeled unicast and EVPN families. Read its report, and check that
 each client has `route_reflector_client = true` while the session to the
-other RR does not. Set `listen_addresses`. Add RTC and Add-Path by hand
+other RR does not. Check the imported `local_address` values (or set
+`listen_addresses` if you also need a loopback source for BFD). Add RTC and Add-Path by hand
 where needed.
 
 Check these differences before copying the old policy:
@@ -476,9 +477,10 @@ path where applicable, and delivery through that exit.
 **Sessions stay Active or work only when the client connects first.**
 Compare the remote log's unknown peer address with the expected loopback.
 With wildcard listeners, the kernel can pick a transit interface as the
-outgoing source. Correct the source on the initiating router rather than
-adding the transit address as a second neighbor. Changing
-[`listen_addresses`](../reference/configuration.md#global) requires a restart.
+outgoing source. Set `local_address` on the neighbor or peer group (or
+[`listen_addresses`](../reference/configuration.md#global), which also
+sets the BFD source and requires a restart) rather than adding the transit
+address as a second neighbor.
 
 **A client is not grouped (`rbgp neighbor <address>` prints a reason, not
 `group:N`).** Grouping is purely an optimization — semantics are

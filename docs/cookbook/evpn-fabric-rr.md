@@ -56,7 +56,7 @@ asn = 65000
 router_id = "10.0.0.100"
 listen_port = 179
 cluster_id = "10.0.0.100"
-ebgp_requires_policy = false
+ebgp_requires_policy = true
 
 [global.telemetry]
 prometheus_addr = "127.0.0.1:9179"
@@ -75,6 +75,7 @@ address = "10.0.0.1"
 remote_asn = 65000
 description = "vtep-leaf-01"
 hold_time = 180
+max_prefixes_l2vpn_evpn = 100000
 families = ["l2vpn_evpn"]
 route_reflector_client = true
 
@@ -83,6 +84,7 @@ address = "10.0.0.2"
 remote_asn = 65000
 description = "vtep-leaf-02"
 hold_time = 180
+max_prefixes_l2vpn_evpn = 100000
 families = ["l2vpn_evpn"]
 route_reflector_client = true
 
@@ -91,6 +93,7 @@ address = "10.0.0.3"
 remote_asn = 65000
 description = "vtep-leaf-03"
 hold_time = 180
+max_prefixes_l2vpn_evpn = 100000
 families = ["l2vpn_evpn"]
 route_reflector_client = true
 ```

@@ -188,8 +188,10 @@ Action 1 filtering is only credible if members can see it working:
   support-ticket workflow is in [explain.md](../how-to/explain.md). The
   import direction needs `[policy.explain] enabled = true` on the daemon
   (opt-in; the MANRS example leaves it off, and without it the query
-  answers `cache_disabled`). Enable it, reload, and let the member
-  session re-establish. `rbgp rib received <member> --rejected` needs no
+  exits nonzero with a cache-disabled error and `cache_disabled` in
+  `--json`). Enable it, reload, and reset the member session
+  (`rbgp neighbor <member> reset`); a reload applies `[policy.explain]`
+  only to sessions started after it. `rbgp rib received <member> --rejected` needs no
   switch.
 
 ## Copyable example
