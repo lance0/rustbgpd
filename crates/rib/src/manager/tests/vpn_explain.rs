@@ -173,3 +173,45 @@ fn vpn_best_path_explain_separates_v6_rds_and_preserves_link_local() {
     assert_eq!(best.next_hop, a.next_hop);
     assert_eq!(best.link_local_next_hop, a.link_local_next_hop);
 }
+
+#[test]
+fn vpn_best_path_explain_keeps_the_frozen_winner_until_selection_resumes() {
+    let mut m = manager();
+    let old = Ipv4Addr::new(192, 0, 2, 1);
+    let new = Ipv4Addr::new(192, 0, 2, 2);
+    let _old_rx = register_peer(&mut m, old);
+    let _new_rx = register_peer(&mut m, new);
+    let frozen = vpn_route(old, 7, 100, 100);
+    announce(&mut m, old, vec![frozen.clone()]);
+
+    let family = frozen.afi_safi();
+    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 3));
+    m = m.with_selection_deferral(crate::SelectionDeferralConfig {
+        timeout: Duration::from_secs(60),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: waiter.into(),
+            families: vec![family],
+        }],
+    });
+    arm_selection_waiter(&mut m, waiter, &[family]);
+    let better = vpn_route(new, 7, 200, 300);
+    let first = vpn_route(new, 8, 300, 200);
+    announce(&mut m, new, vec![better, first.clone()]);
+    let held = explain(&mut m, &frozen).unwrap();
+    assert_eq!(held.best.unwrap().peer, peer_v4(old));
+    assert!(held.candidates.is_empty());
+    assert!(held.best_reason.is_none());
+    assert!(explain(&mut m, &first).is_none());
+
+    m.handle_vpn_routes_received(peer_v4(old), vec![], vec![frozen.key()]);
+    let held = explain(&mut m, &frozen).unwrap();
+    assert_eq!(held.best.unwrap().peer, peer_v4(old));
+    assert!(held.candidates.is_empty());
+
+    m.expire_selection_deferral();
+    for route in [&frozen, &first] {
+        let released = explain(&mut m, route).unwrap();
+        assert_eq!(released.best.unwrap().peer, peer_v4(new));
+        assert!(released.candidates.is_empty());
+    }
+}

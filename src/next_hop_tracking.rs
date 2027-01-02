@@ -84,7 +84,11 @@ impl Hold {
                     let own = local.filter(|c| c.kind == RouteType::Local);
                     let down = self.stable.down.contains(&addr);
                     let at = self.changed.get(&addr).copied().unwrap_or_default();
-                    let verdict = match (at, down, self.pending.contains_key(&addr)) {
+                    // A failed read restarts loss confirmation without replacing
+                    // the last complete observation shown here.
+                    let observed_down =
+                        own.is_none() && !main.is_some_and(|c| usable(c, usage.min_len));
+                    let verdict = match (at, down, observed_down != down) {
                         (0, _, _) => ("unknown", "pending"),
                         (_, true, true) => ("unreachable", "recovery_pending"),
                         (_, false, true) => ("reachable", "loss_pending"),
@@ -509,7 +513,7 @@ mod tests {
                 "loss_pending",
             ),
             (
-                now + Duration::from_millis(1) + LOSS_HOLD,
+                now + Duration::from_millis(1) + 2 * LOSS_HOLD,
                 None,
                 "unreachable",
                 "no_route",
@@ -525,6 +529,24 @@ mod tests {
             let row = read(&hold);
             assert_eq!((row.state.as_str(), row.reason.as_str()), (state, reason));
             assert_ne!(row.changed_at, 0);
+            if reason == "loss_pending" {
+                let failed = Snapshot {
+                    degraded: true,
+                    ..Snapshot::default()
+                };
+                assert!(!hold.observe(&wanted, &failed, now));
+                let retained = read(&hold);
+                assert_eq!(retained, row);
+                // The last loss is still visible, but a fresh pair of reads
+                // must confirm it after the failure.
+                let next = Snapshot {
+                    started: Some(time + LOSS_HOLD),
+                    completed: Some(time + LOSS_HOLD),
+                    ..snapshot
+                };
+                assert!(hold.observe(&wanted, &next, now));
+                assert_eq!(read(&hold).reason, "loss_pending");
+            }
         }
     }
 

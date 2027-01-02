@@ -7,3 +7,5 @@
   configured-network, RPKI, or ASPA step. The response and CLI JSON carry
   `route_distinguisher`; a destination RT-Constrain filter remains the
   existing export explain's `rt_membership` rung.
+  During restart selection deferral, the explanation shows only the frozen
+  VPN best path, or `NOT_FOUND` if none was selected.
