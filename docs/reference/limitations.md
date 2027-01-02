@@ -104,6 +104,13 @@ out of alpha.
 - Unlike BIRD and FRR, rustbgpd does not compare IGP costs by default;
   use [optimal route reflection](../cookbook/route-reflector.md#optional-per-client-optimal-paths-orr-rfc-9107)
   for client-specific cost comparisons, not to detect failed exits.
+- Linux [next-hop tracking](configuration.md#next-hop-tracking) measures
+  the reflector's routes, not the client's. The 200 ms loss hold is not a
+  failover deadline. A missing notification, a slow table read, or the
+  one-second spacing between selection walks can delay the alternate.
+  A route that returns must stay up for about five seconds. When the
+  reflector's own uplink fails and its IGP needs longer than the hold,
+  routes leave healthy exits for that time.
 - Transparent route-server export preserves the accepted unicast next hop
   unless policy rewrites it. [Link-local scope](rfc-notes.md#link-local-next-hop-capability--draft-ietf-idr-linklocal-capability-06)
   can prevent export to another interface.

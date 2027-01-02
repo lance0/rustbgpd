@@ -41,7 +41,7 @@ pub(in crate::manager) struct Tracking {
     answers: watch::Receiver<NextHopVerdicts>,
     version: Option<RoutePageVersion>,
     census: Option<Census>,
-    pub(in crate::manager) poll_at: Instant,
+    poll_at: Instant,
     scan_after: Instant,
     walk_after: Instant,
 }
@@ -52,7 +52,18 @@ impl Tracking {
     }
 
     pub(super) fn due(&self) -> bool {
-        self.census.is_some() || self.poll_at <= Instant::now()
+        self.census.is_some()
+            || self.poll_at <= Instant::now()
+            || self.answers.has_changed().unwrap_or(false)
+    }
+
+    // Wake the idle actor on publication. The ordinary timer still drives
+    // discovery, deferred admission and expiry, even after the sender exits.
+    pub(in crate::manager) async fn wake(&mut self) {
+        tokio::select! {
+            () = tokio::time::sleep_until(self.poll_at) => {}
+            Ok(()) = self.answers.changed() => self.poll_at = Instant::now(),
+        }
     }
 
     fn page(&mut self, manager: &RibManager) {
@@ -91,9 +102,12 @@ impl Tracking {
 
     fn poll(&mut self, manager: &RibManager) -> Option<RibUpdate> {
         let now = Instant::now();
-        if now < self.poll_at {
+        if now < self.poll_at && !self.answers.has_changed().unwrap_or(false) {
             return None;
         }
+        // Consume the wake even if fenced. Admission below always reads the
+        // latest value, and the ordinary poll retries without a busy loop.
+        self.answers.mark_unchanged();
         self.poll_at = now + POLL;
         if self.census.is_none()
             && now >= self.scan_after

@@ -647,8 +647,11 @@ async fn next_hop_census_latest_only_spacing_and_expiry_even_when_the_source_sto
         completed: Some(Instant::now()),
         down: Arc::new([addr].into()),
     };
+    // A fresh publication wakes an idle actor ahead of its census timer.
+    let sent = Instant::now();
     answers.send_replace(lose(a));
-    advance(Duration::from_millis(250)).await;
+    m.next_hop_tracking.as_mut().unwrap().wake().await;
+    assert_eq!(Instant::now(), sent);
     assert!(m.advance_validation_walk());
     assert!(m.validation_walk.is_some());
     for i in 0..10_000 {
@@ -669,7 +672,16 @@ async fn next_hop_census_latest_only_spacing_and_expiry_even_when_the_source_sto
     advance(Duration::from_secs(1)).await;
     while m.advance_validation_walk() {}
     assert_eq!(winner(&m), b);
-    advance(NEXT_HOP_EXPIRY.checked_sub(Duration::from_secs(1)).unwrap()).await;
+    // A closed sender must not keep the actor runnable.
+    let idle = Instant::now();
+    m.next_hop_tracking.as_mut().unwrap().wake().await;
+    assert_eq!(idle.elapsed(), Duration::from_millis(250));
+    advance(
+        NEXT_HOP_EXPIRY
+            .checked_sub(idle.elapsed() + Duration::from_secs(1))
+            .unwrap(),
+    )
+    .await;
     while m.advance_validation_walk() {}
     assert_eq!(
         winner(&m),
@@ -683,7 +695,7 @@ async fn next_hop_census_latest_only_spacing_and_expiry_even_when_the_source_sto
 #[tokio::test(start_paused = true)]
 async fn next_hop_ipv4_mapped_exits_follow_the_ipv4_range() {
     use crate::manager::NextHopVerdicts;
-    use tokio::time::{Instant, advance};
+    use tokio::time::Instant;
     let (m, _tx, _) = setup_orr_pacing_manager(&[], &[], 64);
     let (inventory, requested) = tokio::sync::watch::channel(Arc::default());
     let (answers, observed) = tokio::sync::watch::channel(NextHopVerdicts::default());
@@ -706,7 +718,7 @@ async fn next_hop_ipv4_mapped_exits_follow_the_ipv4_range() {
         completed: Some(Instant::now()),
         down: Arc::new([IpAddr::V4(ORR_SRC_X)].into()),
     });
-    advance(Duration::from_millis(250)).await;
+    // A busy actor also sees a publication before its next timer tick.
     while m.advance_validation_walk() {}
     assert_eq!(
         m.loc_rib.get_vpn(&keys[0]).unwrap().peer,

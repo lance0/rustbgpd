@@ -70,6 +70,8 @@ pub struct Cover {
 pub struct Snapshot {
     /// Missing key: not yet read. Present with no cover: confirmed absence.
     pub routes: Arc<HashMap<Key, Option<Cover>>>,
+    /// Every row was still in the kernel's table at this time or later.
+    pub started: Option<Instant>,
     pub completed: Option<Instant>,
     pub degraded: bool,
 }
@@ -84,6 +86,8 @@ impl Snapshot {
     }
 }
 
+mod events;
+
 type Requests = Arc<HashSet<Key>>;
 type Matches = BTreeMap<Key, Option<Cover>>;
 
@@ -91,36 +95,56 @@ type Matches = BTreeMap<Key, Option<Cover>>;
 /// covers to accept and how long to trust an old answer.
 #[must_use]
 pub fn spawn(ignore: Ignore) -> (watch::Sender<Requests>, watch::Receiver<Snapshot>) {
+    spawn_reader(ignore, false)
+}
+
+pub(crate) fn spawn_tracking() -> (watch::Sender<Requests>, watch::Receiver<Snapshot>) {
+    spawn_reader(Ignore::default(), true)
+}
+
+fn spawn_reader(
+    ignore: Ignore,
+    tracking: bool,
+) -> (watch::Sender<Requests>, watch::Receiver<Snapshot>) {
     let (keys, mut requested) = watch::channel(Requests::default());
     let (published, updates) = watch::channel(Snapshot::default());
     tokio::spawn(async move {
         // Together below the ten seconds after which a consumer may drop an
         // answer.
-        let (pause, longest_pause) = (Duration::from_millis(500), Duration::from_secs(4));
         let limit = Duration::from_secs(5);
-        let mut timer = tokio::time::interval(pause);
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut schedule = events::Schedule::new();
+        let mut active = false;
         let mut socket = None;
         loop {
             tokio::select! {
                 biased;
                 () = published.closed() => break,
                 changed = requested.changed() => if changed.is_err() { break; },
-                _ = timer.tick() => {}
+                () = schedule.wait(), if active => {}
+            }
+            if tracking && active {
+                tokio::select! {
+                    () = published.closed() => break,
+                    () = schedule.before_read() => {}
+                }
             }
             let keys = requested.borrow_and_update().clone();
             if keys.is_empty() {
+                active = false;
+                schedule = events::Schedule::new();
                 socket = None;
                 published.send_if_modified(Snapshot::clear);
                 continue;
             }
+            if tracking && !active {
+                schedule.watch();
+            }
+            active = true;
             let started = Instant::now();
             let result = tokio::time::timeout(limit, read(&mut socket, &keys, &ignore))
                 .await
                 .unwrap_or_else(|_| Err("kernel next-hop lookup timed out".to_owned()));
-            // Reading a full table takes about a second of one core: rest for
-            // three times as long.
-            timer.reset_after((started.elapsed() * 3).clamp(pause, longest_pause));
+            schedule.completed(started.elapsed(), tracking);
             match result {
                 Ok(routes) => {
                     if published.borrow().degraded {
@@ -128,6 +152,7 @@ pub fn spawn(ignore: Ignore) -> (watch::Sender<Requests>, watch::Receiver<Snapsh
                     }
                     published.send_replace(Snapshot {
                         routes: Arc::new(routes),
+                        started: Some(started),
                         completed: Some(Instant::now()),
                         degraded: false,
                     });

@@ -71,6 +71,17 @@ pub(crate) const RTNLGRP_IPV4_ROUTE: u32 = 7;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const RTNLGRP_IPV6_ROUTE: u32 = 11;
 
+/// IPv4 routes can leave with their interface without an `RTM_DELROUTE`.
+#[cfg(target_os = "linux")]
+pub(crate) fn subscribe_routes_and_links(
+    socket: &mut rtnetlink::sys::Socket,
+) -> std::io::Result<()> {
+    socket.bind_auto()?;
+    socket.add_membership(RTNLGRP_IPV4_ROUTE)?;
+    socket.add_membership(RTNLGRP_IPV6_ROUTE)?;
+    socket.add_membership(RTNLGRP_LINK)
+}
+
 /// Kind of `RTM_*ROUTE` / `RTM_NEWLINK` notification we received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KernelRouteEventKind {
