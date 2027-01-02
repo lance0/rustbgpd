@@ -1248,14 +1248,16 @@ impl FibKernelSnapshot {
     }
 
     /// Families with a row of ours that this read doesn't show with the right
-    /// source. Linux can leave a row out, and beside an alias the source is not
-    /// compared.
+    /// source. Linux can leave a row out, also beside a foreign one, and beside
+    /// an alias the source is not compared.
     pub(crate) fn sources_unsure(&self, owned: &FibOwnedState) -> BTreeSet<(FibTableKey, bool)> {
         (owned.routes.iter())
             .filter(|(key, route)| {
                 self.wrong_source.contains(key)
                     || self.aliases.contains_key(key)
-                    || !(self.routes.contains_key(key) || route.confirmed())
+                    || !(route.confirmed()
+                        || (self.routes.get(key))
+                            .is_some_and(|first| self.contains_owned(first, route)))
             })
             .map(|(key, _)| key.table_family())
             .collect()
@@ -6208,7 +6210,18 @@ mod tests {
         let row = kernel("203.0.113.1", ours.protocol);
         let mut shown = FibKernelSnapshot::default();
         assert_eq!(shown.sources_unsure(&owned), family);
+        // Foreign rows alone: another next hop, protocol or a nexthop object.
+        for foreign in [
+            kernel("203.0.113.2", ours.protocol),
+            kernel("203.0.113.1", ours.protocol + 1),
+        ] {
+            shown.routes.insert(ours.key, foreign);
+            assert_eq!(shown.sources_unsure(&owned), family);
+        }
         shown.routes.insert(ours.key, row.clone());
+        shown.nexthop_object_rows.insert((ours.key, 0));
+        assert_eq!(shown.sources_unsure(&owned), family);
+        shown.nexthop_object_rows.clear();
         assert_eq!(shown.sources_unsure(&owned), BTreeSet::new());
         shown.aliases.insert(ours.key, vec![row]);
         assert_eq!(shown.sources_unsure(&owned), family);
