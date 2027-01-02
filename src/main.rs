@@ -5973,9 +5973,16 @@ async fn run<T>(
                 .is_ok()
         }));
     #[cfg(target_os = "linux")]
-    if config.global.next_hop_tracking.enabled() {
-        rib_manager = next_hop_tracking::attach(rib_manager, config.next_hop_ranges(), &metrics);
-    }
+    let tracker = if config.global.next_hop_tracking.enabled() {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        rib_manager =
+            next_hop_tracking::attach(rib_manager, config.next_hop_ranges(), &metrics, rx);
+        Some(tx)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let tracker = None;
     // GetPolicyStats reads the RIB's published export roster (ADR-0136)
     // instead of queueing on the RIB.
     let export_roster = rib_manager.export_roster();
@@ -7500,6 +7507,7 @@ async fn run<T>(
         // the same startup result channel as listener failures.
         fib_route_snapshot: rustbgpd_api::rib_service::FibRouteSnapshotReader::default(),
         next_hop_tracking_enabled: config.global.next_hop_tracking.enabled(),
+        next_hops: tracker.or_else(|| fib_runtime_handle.as_ref().map(|h| h.next_hops.clone())),
         fib_table_control: Some(fib_table_control::make_owned_fib_table_control_fn(
             fib_table_control::FibTableControlDeps {
                 local_forwarding_state: Some(local_forwarding_state.clone()),

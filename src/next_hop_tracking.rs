@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netlink_packet_route::route::{RouteProtocol, RouteType};
+use rustbgpd_api::rib_service::NextHopQuery;
 use rustbgpd_rib::RibManager;
 use rustbgpd_rib::manager::{NEXT_HOP_EXPIRY, NextHopVerdicts};
 use rustbgpd_telemetry::{BgpMetrics, NextHopTrackingGauges};
@@ -19,7 +20,7 @@ use crate::kernel_next_hop::{self, Cover, Key, Snapshot};
 const LOSS_HOLD: Duration = Duration::from_millis(200);
 /// Longer than the loss, so an exit that flaps moves its routes once.
 const RECOVERY_HOLD: Duration = Duration::from_millis(4_900);
-type Inventory = Arc<HashMap<IpAddr, u8>>;
+type Inventory = Arc<std::collections::BTreeMap<IpAddr, rustbgpd_rib::manager::NextHopUsage>>;
 
 const MAIN: u32 = 254;
 /// Linux looks here first. An own address has no main-table route in IPv4.
@@ -36,15 +37,28 @@ fn reachable(snapshot: &Snapshot, addr: IpAddr, min_len: u8) -> bool {
 }
 
 fn usable(cover: &Cover, min_len: u8) -> bool {
-    cover.kind == RouteType::Unicast
-        && cover.protocol != RouteProtocol::Bgp
-        && cover.prefix_len >= min_len
-        && cover.live
+    rejection(cover, min_len).is_none()
+}
+
+fn rejection(cover: &Cover, min_len: u8) -> Option<&'static str> {
+    if cover.kind != RouteType::Unicast {
+        Some("non_unicast")
+    } else if cover.protocol == RouteProtocol::Bgp {
+        Some("bgp_cover")
+    } else if cover.prefix_len < min_len {
+        Some("too_broad")
+    } else if !cover.live {
+        Some("no_live_leg")
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
 struct Hold {
     stable: NextHopVerdicts,
+    last: Snapshot,
+    changed: HashMap<IpAddr, u64>,
     // Each entry is the first complete observation opposite to the installed
     // bit. Only a later confirming round can commit the change.
     pending: HashMap<IpAddr, Instant>,
@@ -52,8 +66,55 @@ struct Hold {
 }
 
 impl Hold {
+    fn read(&self, wanted: &Inventory, query: NextHopQuery) {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let exact = query.address;
+        let start = query.after.map_or_else(
+            || exact.map_or(Unbounded, Included),
+            |(addr, _)| Excluded(addr),
+        );
+        query.answer(
+            wanted
+                .range((start, exact.map_or(Unbounded, Included)))
+                .map(|(&addr, usage)| {
+                    let [main, local] =
+                        keys(addr).map(|k| self.last.routes.get(&k).and_then(Option::as_ref));
+                    let own = local.filter(|c| c.kind == RouteType::Local);
+                    let down = self.stable.down.contains(&addr);
+                    let at = self.changed.get(&addr).copied().unwrap_or_default();
+                    let verdict = match (at, down, self.pending.contains_key(&addr)) {
+                        (0, _, _) => ("unknown", "pending"),
+                        (_, true, true) => ("unreachable", "recovery_pending"),
+                        (_, false, true) => ("reachable", "loss_pending"),
+                        (_, true, false) => (
+                            "unreachable",
+                            main.and_then(|c| rejection(c, usage.min_len))
+                                .unwrap_or("no_route"),
+                        ),
+                        _ if own.is_some() => ("reachable", "local"),
+                        _ => ("reachable", "underlay"),
+                    };
+                    kernel_next_hop::entry(
+                        addr,
+                        None,
+                        if at == 0 { None } else { own.or(main) },
+                        verdict,
+                        at,
+                        usage.paths,
+                        usage
+                            .prefixes
+                            .iter()
+                            .take(if exact.is_some() { 8 } else { 0 })
+                            .map(ToString::to_string)
+                            .collect(),
+                    )
+                }),
+        );
+    }
+
     fn retain(&mut self, wanted: &Inventory) {
         self.pending.retain(|addr, _| wanted.contains_key(addr));
+        self.changed.retain(|addr, _| wanted.contains_key(addr));
         if self
             .stable
             .down
@@ -100,8 +161,16 @@ impl Hold {
         // At start and after an expired answer nothing is known yet: take what
         // Linux has now. An address that joins later waits like the rest.
         let first = self.stable.completed.is_none();
-        for (&addr, &len) in wanted.as_ref() {
-            if reachable(snapshot, addr, len) == self.stable.down.contains(&addr) {
+        let now = kernel_next_hop::now_secs();
+        for (&addr, usage) in wanted.as_ref() {
+            let changed = self.changed.entry(addr).or_insert(now);
+            if keys(addr)
+                .iter()
+                .any(|k| self.last.routes.get(k) != snapshot.routes.get(k))
+            {
+                *changed = now;
+            }
+            if reachable(snapshot, addr, usage.min_len) == self.stable.down.contains(&addr) {
                 self.pending.entry(addr).or_insert(at);
             } else {
                 self.pending.remove(&addr);
@@ -137,6 +206,7 @@ impl Hold {
                 }
                 return true;
             }
+            self.changed.insert(*addr, now);
             let down = Arc::make_mut(&mut self.stable.down);
             if lost {
                 down.insert(*addr);
@@ -145,6 +215,7 @@ impl Hold {
             }
             false
         });
+        self.last = snapshot.clone();
         self.stable.completed = Some(at);
         true
     }
@@ -156,6 +227,7 @@ async fn run(
     requests: watch::Sender<Arc<HashSet<Key>>>,
     mut snapshots: watch::Receiver<Snapshot>,
     gauges: NextHopTrackingGauges,
+    mut reads: tokio::sync::mpsc::Receiver<NextHopQuery>,
 ) {
     let mut wanted = Inventory::default();
     let mut since = Instant::now();
@@ -168,7 +240,7 @@ async fn run(
             changed = inventory.changed() => {
                 if changed.is_err() { return; }
                 let next = inventory.borrow_and_update().clone();
-                if next == wanted { continue; }
+                if next.keys().eq(wanted.keys()) { wanted = next; continue; }
                 since = Instant::now();
                 let was_all_down = hold.all_down(&wanted);
                 wanted = next;
@@ -223,6 +295,7 @@ async fn run(
                     );
                 }
             }
+            Some(query) = reads.recv() => hold.read(&wanted, query),
         }
     }
 }
@@ -263,7 +336,12 @@ fn log_changes(before: &HashSet<IpAddr>, after: &HashSet<IpAddr>, watched: usize
 /// # Panics
 /// If called twice for the same metrics registry (a daemon wiring error).
 #[must_use]
-pub fn attach(manager: RibManager, ranges: Vec<Prefix>, metrics: &BgpMetrics) -> RibManager {
+pub fn attach(
+    manager: RibManager,
+    ranges: Vec<Prefix>,
+    metrics: &BgpMetrics,
+    reads: tokio::sync::mpsc::Receiver<NextHopQuery>,
+) -> RibManager {
     if ranges.is_empty() {
         return manager;
     }
@@ -271,7 +349,7 @@ pub fn attach(manager: RibManager, ranges: Vec<Prefix>, metrics: &BgpMetrics) ->
     let (inventory, watched) = watch::channel(Inventory::default());
     let (answers, latest) = watch::channel(NextHopVerdicts::default());
     let (requests, snapshots) = kernel_next_hop::spawn_tracking();
-    tokio::spawn(run(watched, answers, requests, snapshots, gauges));
+    tokio::spawn(run(watched, answers, requests, snapshots, gauges, reads));
     manager.with_next_hop_tracking(ranges, inventory, latest)
 }
 
@@ -282,6 +360,115 @@ mod histories;
 mod tests {
     use super::*;
     use crate::kernel_next_hop::Member;
+
+    fn watched_addresses(addrs: &[IpAddr], min_len: u8) -> Inventory {
+        Arc::new(
+            addrs
+                .iter()
+                .map(|&addr| {
+                    (
+                        addr,
+                        rustbgpd_rib::manager::NextHopUsage {
+                            min_len,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn grouped_loss_stays_pending_until_a_read_starts_after_both_holds() {
+        let exits = ["192.0.2.1", "192.0.2.2"].map(|s| s.parse().unwrap());
+        let wanted = watched_addresses(&exits, 24);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut hold = Hold::default();
+        for (began, ended, losses, reasons) in [
+            (0, 0, 0, ["underlay", "underlay"]),
+            (1, 1, 1, ["loss_pending", "underlay"]),
+            (200, 201, 2, ["loss_pending"; 2]),
+            (400, 401, 2, ["loss_pending"; 2]),
+            (401, 402, 2, ["no_route"; 2]),
+        ] {
+            let mut routes = HashMap::new();
+            for (i, addr) in exits.into_iter().enumerate() {
+                routes.extend(
+                    keys(addr).map(|key| (key, (key.table == MAIN && i >= losses).then(route))),
+                );
+            }
+            let snapshot = Snapshot {
+                routes: Arc::new(routes),
+                started: Some(at(began)),
+                completed: Some(at(ended)),
+                degraded: false,
+            };
+            assert!(hold.observe(&wanted, &snapshot, start));
+            let (reply, mut rx) = tokio::sync::oneshot::channel();
+            hold.read(
+                &wanted,
+                NextHopQuery {
+                    address: None,
+                    after: None,
+                    reply,
+                },
+            );
+            let rows = rx.try_recv().unwrap();
+            assert_eq!(
+                rows.iter().map(|r| r.reason.as_str()).collect::<Vec<_>>(),
+                reasons,
+                "read at {began}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_hop_view_follows_confirmation_not_a_single_loss() {
+        let addr = "192.0.2.5".parse().unwrap();
+        let wanted = watched_addresses(&[addr], 24);
+        let read = |hold: &Hold| {
+            let (reply, mut rx) = tokio::sync::oneshot::channel();
+            hold.read(
+                &wanted,
+                NextHopQuery {
+                    address: Some(addr),
+                    after: None,
+                    reply,
+                },
+            );
+            rx.try_recv().unwrap().pop().unwrap()
+        };
+        let now = Instant::now();
+        let mut hold = Hold::default();
+        assert_eq!(read(&hold).state, "unknown");
+        for (time, cover, state, reason) in [
+            (now, Some(route()), "reachable", "underlay"),
+            (
+                now + Duration::from_millis(1),
+                None,
+                "reachable",
+                "loss_pending",
+            ),
+            (
+                now + Duration::from_millis(1) + LOSS_HOLD,
+                None,
+                "unreachable",
+                "no_route",
+            ),
+        ] {
+            let snapshot = Snapshot {
+                routes: seen(addr, cover),
+                started: Some(time),
+                completed: Some(time),
+                degraded: false,
+            };
+            assert!(hold.observe(&wanted, &snapshot, now));
+            let row = read(&hold);
+            assert_eq!((row.state.as_str(), row.reason.as_str()), (state, reason));
+            assert_ne!(row.changed_at, 0);
+        }
+    }
 
     pub(super) fn route() -> Cover {
         Cover {
@@ -347,7 +534,7 @@ mod tests {
     #[test]
     fn loss_requires_two_hundred_ms_and_recovery_about_five_seconds() {
         let addr = "192.0.2.1".parse().unwrap();
-        let wanted = Arc::new(HashMap::from([(addr, 24)]));
+        let wanted = watched_addresses(&[addr], 24);
         let start = Instant::now();
         let mut hold = Hold::default();
         let read = |ms, up: bool| Snapshot {
@@ -407,7 +594,7 @@ mod tests {
         assert!(hold.stable.down.contains(&addr));
         // An address that joins later waits for its loss.
         let late = "192.0.2.2".parse().unwrap();
-        let both = Arc::new(HashMap::from([(addr, 24), (late, 24)]));
+        let both = watched_addresses(&[addr, late], 24);
         for ms in [42_500, 42_699, 42_700] {
             let mut read = read(ms, false);
             Arc::make_mut(&mut read.routes).extend(keys(late).map(|key| (key, None)));
@@ -421,7 +608,7 @@ mod tests {
     #[test]
     fn a_slow_read_that_began_within_the_hold_confirms_no_loss() {
         let addr = "192.0.2.1".parse().unwrap();
-        let wanted = Arc::new(HashMap::from([(addr, 24)]));
+        let wanted = watched_addresses(&[addr], 24);
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut hold = Hold::default();
@@ -452,8 +639,16 @@ mod tests {
         let (requests, mut wanted) = watch::channel(Arc::default());
         let (source, snapshots) = watch::channel(Snapshot::default());
         let gauges = BgpMetrics::new().register_next_hop_tracking();
-        let owner = tokio::spawn(run(watched, answers, requests, snapshots, gauges.clone()));
-        inventory.send_replace(Arc::new(HashMap::from([(addr, 24)])));
+        let (reads, queries) = tokio::sync::mpsc::channel(1);
+        let owner = tokio::spawn(run(
+            watched,
+            answers,
+            requests,
+            snapshots,
+            gauges.clone(),
+            queries,
+        ));
+        inventory.send_replace(watched_addresses(&[addr], 24));
         wanted.changed().await.unwrap();
         latest.changed().await.unwrap();
         let read = |up: bool| {
@@ -471,6 +666,30 @@ mod tests {
             read(false);
             latest.changed().await.unwrap();
             tokio::time::advance(Duration::from_millis(199)).await;
+            // A census changes counts during the loss, without another kernel request,
+            // an early verdict, or moving the original confirmation deadline.
+            let mut updated = watched_addresses(&[addr], 24);
+            Arc::get_mut(&mut updated)
+                .unwrap()
+                .get_mut(&addr)
+                .unwrap()
+                .paths = 17;
+            inventory.send_replace(updated);
+            let (reply, result) = tokio::sync::oneshot::channel();
+            reads
+                .send(NextHopQuery {
+                    address: Some(addr),
+                    after: None,
+                    reply,
+                })
+                .await
+                .unwrap();
+            let row = result.await.unwrap().pop().unwrap();
+            assert_eq!(
+                (row.state.as_str(), row.reason.as_str(), row.routes),
+                ("reachable", "loss_pending", 17)
+            );
+            assert!(!latest.has_changed().unwrap());
             assert!(!wanted.has_changed().unwrap());
             assert!(latest.borrow().down.is_empty());
             if restored {
@@ -507,8 +726,15 @@ mod tests {
         let (source, snapshots) = watch::channel(Snapshot::default());
         let metrics = BgpMetrics::new();
         let gauges = metrics.register_next_hop_tracking();
-        let owner = tokio::spawn(run(watched, answers, requests, snapshots, gauges.clone()));
-        inventory.send_replace(Arc::new(HashMap::from([(addr, 64)])));
+        let owner = tokio::spawn(run(
+            watched,
+            answers,
+            requests,
+            snapshots,
+            gauges.clone(),
+            tokio::sync::mpsc::channel(1).1,
+        ));
+        inventory.send_replace(watched_addresses(&[addr], 64));
         wanted.changed().await.unwrap();
         assert_eq!(wanted.borrow().as_ref(), &HashSet::from(keys(addr)));
         latest.changed().await.unwrap();
@@ -547,20 +773,20 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let [a, b, c] = ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map(|ip| ip.parse().unwrap());
-        let watch_only = |addrs: &[IpAddr]| {
-            Arc::new(
-                addrs
-                    .iter()
-                    .map(|&addr| (addr, 24))
-                    .collect::<HashMap<_, _>>(),
-            )
-        };
+        let watch_only = |addrs: &[IpAddr]| watched_addresses(addrs, 24);
         let (inventory, watched) = watch::channel(Inventory::default());
         let (answers, mut latest) = watch::channel(NextHopVerdicts::default());
         let (requests, _wanted) = watch::channel(Arc::default());
         let (source, snapshots) = watch::channel(Snapshot::default());
         let gauges = BgpMetrics::new().register_next_hop_tracking();
-        let owner = tokio::spawn(run(watched, answers, requests, snapshots, gauges));
+        let owner = tokio::spawn(run(
+            watched,
+            answers,
+            requests,
+            snapshots,
+            gauges,
+            tokio::sync::mpsc::channel(1).1,
+        ));
         inventory.send_replace(watch_only(&[a, b, c]));
         latest.changed().await.unwrap();
         let mut routes = HashMap::new();

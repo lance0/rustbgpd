@@ -639,8 +639,11 @@ async fn next_hop_census_latest_only_spacing_and_expiry_even_when_the_source_sto
     receive_vpn(&mut m, ORR_SRC_X, vec![vpn_route]);
     while m.advance_validation_walk() {}
     let inventory = requested.borrow_and_update().clone();
-    assert_eq!(inventory[&a], 32);
-    assert_eq!(inventory[&vpn], 64);
+    assert_eq!(inventory[&a].min_len, 32);
+    assert_eq!(inventory[&vpn].min_len, 64);
+    assert_eq!(inventory[&a].paths, 1);
+    assert_eq!(inventory[&a].prefixes, [prefix]);
+    assert_eq!(inventory[&vpn].paths, 1);
     let winner = |m: &RibManager| m.loc_rib.get(&prefix).unwrap().next_hop;
     assert_eq!(winner(&m), a);
     let lose = |addr| NextHopVerdicts {
@@ -713,7 +716,7 @@ async fn next_hop_ipv4_mapped_exits_follow_the_ipv4_range() {
         receive_vpn(&mut m, source, vec![row]);
     }
     while m.advance_validation_walk() {}
-    assert_eq!(requested.borrow().get(&IpAddr::V4(ORR_SRC_X)), Some(&24));
+    assert_eq!(requested.borrow()[&IpAddr::V4(ORR_SRC_X)].min_len, 24);
     answers.send_replace(NextHopVerdicts {
         completed: Some(Instant::now()),
         down: Arc::new([IpAddr::V4(ORR_SRC_X)].into()),

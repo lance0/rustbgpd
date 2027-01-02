@@ -444,8 +444,11 @@ for the whole `/24` can hide the loss of either `/32`. See
 for the Linux route requirements and limits of this alpha feature.
 
 Withdraw just `10.239.0.111/32` from the IGP, leaving both BGP sessions
-up. For a shared prefix, check `rbgp rib --prefix 100.64.0.1/32 --explain`
-on each reflector. For an ORR client, add `--explain-peer 10.0.0.13`
+up. On each reflector, run `rbgp nexthop 10.239.0.111` to see the last
+kernel answer and how many paths use that exit. During `loss_pending`,
+the reflector still ranks the exit as reachable. Once it reports
+`unreachable`, check `rbgp rib --prefix 100.64.0.1/32 --explain` for a
+shared prefix. For an ORR client, add `--explain-peer 10.0.0.13`
 with the client's address. Expect `next_hop_unreachable` and the reachable
 exit even if it has lower `LOCAL_PREF` or a higher cost from the client's
 vantage. Check the client's active route too. With Add-Path, both paths
@@ -559,7 +562,11 @@ loop, check `bgp_rr_loop_detected_total` on the receiving router.
 **The preferred next hop disappears from the IGP but BGP stays up.**
 Without next-hop tracking, both reflectors can keep advertising only
 the unreachable `LOCAL_PREF` 200 path instead of the reachable 150 path.
-With tracking enabled, check `bgp_next_hop_tracking_watched`,
+With tracking enabled, compare `rbgp nexthop --unreachable` on both
+reflectors. If the exit is missing from that list, run `rbgp nexthop ADDR`
+without the filter to check for a pending loss or an unexpected covering
+route. See [Next-hop state](../how-to/explain.md#next-hop-state).
+Check `bgp_next_hop_tracking_watched`,
 `bgp_next_hop_tracking_unreachable` and `bgp_next_hop_tracking_degraded`
 on each reflector. See
 [Prepare for the failure of an exit](#prepare-for-the-failure-of-an-exit).

@@ -4,7 +4,7 @@
 
 mod next_hops;
 pub(super) use next_hops::Tracking;
-pub use next_hops::{NEXT_HOP_EXPIRY, NextHopVerdicts};
+pub use next_hops::{NEXT_HOP_EXPIRY, NextHopUsage, NextHopVerdicts};
 
 use std::collections::HashSet;
 use std::collections::hash_set::IntoIter;

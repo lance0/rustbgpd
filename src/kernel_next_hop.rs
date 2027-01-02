@@ -26,6 +26,40 @@ pub struct Key {
     pub addr: IpAddr,
 }
 
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(crate) fn entry(
+    addr: IpAddr,
+    table_id: Option<u32>,
+    cover: Option<&Cover>,
+    (state, reason): (&str, &str),
+    changed_at: u64,
+    routes: u64,
+    prefixes: Vec<String>,
+) -> rustbgpd_api::proto::NextHopEntry {
+    rustbgpd_api::proto::NextHopEntry {
+        address: addr.to_string(),
+        table_id,
+        state: state.into(),
+        reason: reason.into(),
+        metric: cover.map(|c| c.metric),
+        via: cover
+            .into_iter()
+            .flat_map(|c| &c.members)
+            .take(8)
+            .map(|m| format!("{} ifindex {}", m.gateway.unwrap_or(addr), m.ifindex))
+            .collect(),
+        changed_at,
+        routes,
+        prefixes,
+    }
+}
+
 /// Routes of this daemon at one key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OwnRows {

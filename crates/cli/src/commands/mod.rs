@@ -12,6 +12,7 @@ pub mod flowspec;
 pub mod global;
 pub mod neighbor;
 pub mod neighbor_set;
+pub mod nexthop;
 pub mod orr;
 pub mod peer_group;
 pub mod policy;

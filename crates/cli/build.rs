@@ -10,6 +10,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let well_known_include = protoc_bin_vendored::include_path()?;
     tonic_prost_build::configure()
         .build_server(false)
+        .type_attribute(
+            ".rustbgpd.v1.ListNextHopsResponse",
+            "#[derive(serde::Serialize)]",
+        )
+        .field_attribute(
+            ".rustbgpd.v1.ListNextHopsResponse.next_page_token",
+            "#[serde(skip)]",
+        )
+        .type_attribute(".rustbgpd.v1.NextHopEntry", "#[derive(serde::Serialize)]")
         .build_client(true)
         // Match the API's pointer-sized optional views.
         .boxed(".rustbgpd.v1.VpnRouteEntry.prefix_sid")

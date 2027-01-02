@@ -244,6 +244,7 @@ pub struct FibRuntimeHandle {
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
     cmd_tx: mpsc::Sender<FibRuntimeCommand>,
+    pub(crate) next_hops: mpsc::Sender<rustbgpd_api::rib_service::NextHopQuery>,
     pub(crate) progress: watch::Receiver<WorkerProgressState>,
     // Set only on entry to the drain. A timeout before that has no count.
     drain_remaining: Arc<OnceLock<DrainProgress>>,
@@ -566,6 +567,7 @@ where
     let task_keep = keep.clone();
     let task_shutdown = shutdown.clone();
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (next_hops, reads) = mpsc::channel(8);
     let progress = fib.worker_progress().subscribe();
     let drain_remaining = Arc::new(OnceLock::new());
     let task_remaining = Arc::clone(&drain_remaining);
@@ -580,6 +582,7 @@ where
             status_tx,
             event_tx,
             cmd_rx,
+            reads,
             task_shutdown,
             &task_remaining,
             forwarding_state,
@@ -595,6 +598,7 @@ where
         shutdown,
         task,
         cmd_tx,
+        next_hops,
         progress,
         drain_remaining,
     }
@@ -615,6 +619,7 @@ async fn run_loop<F>(
     status_tx: watch::Sender<Arc<FibStatusRows>>,
     event_tx: broadcast::Sender<FibRuntimeEvent>,
     mut cmd_rx: mpsc::Receiver<FibRuntimeCommand>,
+    mut reads: mpsc::Receiver<rustbgpd_api::rib_service::NextHopQuery>,
     shutdown: CancellationToken,
     drain_remaining: &OnceLock<DrainProgress>,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
@@ -1046,6 +1051,12 @@ async fn run_loop<F>(
                         deltas.enqueue(None, &mut window);
                     }
                 }
+            },
+            Some(query) = reads.recv() => {
+                #[cfg(target_os = "linux")]
+                unresolved.resolution.index.read(query);
+                #[cfg(not(target_os = "linux"))]
+                query.answer(std::iter::empty());
             }
         }
     }

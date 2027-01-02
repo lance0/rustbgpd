@@ -24,6 +24,7 @@ catalog.
 |----------|---------|
 | Why was this path selected as best? | `rbgp rib --prefix <cidr> --explain` |
 | Why did/didn't this prefix go to that peer? | `rbgp rib --prefix <cidr> advertised <peer> --explain`, or the same answer as `rbgp policy explain --neighbor <peer> --prefix <cidr> --direction export` |
+| Which next hop is down, and how many routes depend on it? | `rbgp nexthop [<addr>] [--unreachable]` (add `--json` for scripting) |
 | What did import policy decide for this prefix from that peer? (opt-in: `[policy.explain] enabled = true`) | `rbgp policy explain --neighbor <peer> --prefix <cidr> --direction import` |
 | Which of a member's routes were filtered, and why? | `rbgp rib received <peer> --rejected` |
 | What would this candidate policy do to the live RIB? | `rbgp policy test <file> --policy <name> --direction import` |
@@ -139,6 +140,31 @@ has no known cost to that next hop and therefore ranks it last. A non-ORR peer,
 an unresolved vantage, or an explanation without `--explain-peer` retains
 the ordinary global Loc-RIB ladder.
 Details: [OPERATIONS.md](../reference/operations.md#explain-a-best-path-decision).
+
+## Next-hop state
+
+With `[global.next_hop_tracking]`, or a `[[fib_tables]]` entry with
+`resolve_via_table`, run `rbgp nexthop [ADDR] [--unreachable]` to see next-hop
+state before comparing path ranks. A tracked row has no `table_id` and counts
+observed candidate paths across unicast and VPN; a recursive-resolver row has
+its resolver `table_id` and counts dependent projected routes in that table.
+Tracking and FIB programming cannot be enabled together. A forwarding router
+can show the same address in several resolver tables.
+
+If a route moved, run `rbgp nexthop ADDR` on the reflector for the losing
+next hop. Compare the gateway, interface index and metric with the Linux
+route. `loss_pending` means the kernel no longer shows a usable route but
+selection still treats the exit as reachable. A confirming read must start
+at least 200 ms after the loss was seen. Losses seen within 200 ms of one
+another can extend the hold to 400 ms. `recovery_pending` means the route
+is back but the exit still ranks as unreachable for about five seconds.
+
+`--unreachable` keeps only entries in
+state `unreachable`; `--json` follows every page and prints `tracking_enabled`
+and `entries`. With tracking off, the command prints
+`Next-hop tracking: disabled` and still lists recursive-resolver entries.
+Passing `ADDR` also prints up to eight dependent prefixes per entry. See
+[List next-hop state](../reference/api.md#list-next-hop-state).
 
 <a id="export-explain--the-full-gate-ladder-from-the-real-export-body"></a>
 ## Export explain

@@ -68,7 +68,7 @@ pub(crate) use slice_timing::record_work;
 mod source_departure;
 mod update_groups;
 mod vrp_validation;
-pub use vrp_validation::{NEXT_HOP_EXPIRY, NextHopVerdicts};
+pub use vrp_validation::{NEXT_HOP_EXPIRY, NextHopUsage, NextHopVerdicts};
 
 /// The address whose route decides, if any. A VPN-IPv6 route over an IPv4
 /// core carries its IPv4 next hop as an IPv4-mapped address (RFC 4659

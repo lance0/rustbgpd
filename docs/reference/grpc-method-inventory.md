@@ -175,7 +175,7 @@ shape itself does not raise the tier.
 | `SetNeighborPeerGroup` | `mutating` | Single-neighbor reassignment. |
 | `ClearNeighborPeerGroup` | `mutating` | Single-neighbor. |
 
-### RibService (24 RPCs)
+### RibService (25 RPCs)
 
 | RPC | Tier | Notes |
 |-----|------|-------|
@@ -203,6 +203,7 @@ shape itself does not raise the tier.
 | `ListOrrTopologyNodes` | `sensitive_read` | Scoped RR-only RFC 9107 ORR topology nodes from the BGP-LS Adj-RIB-In union: bounded, live-walk pages; discloses IGP node identity (AS, router-IDs). |
 | `ListOrrTopologyLinks` | `sensitive_read` | Scoped RR-only RFC 9107 ORR topology links: bounded, live-walk pages; discloses IGP adjacencies, link addresses, and metrics (the SPF input). |
 | `ListOrrStatus` | `sensitive_read` | RFC 9107 ORR per-vantage status — discloses configured vantage IPs (IGP locations), their resolved topology nodes, and the peers bound to them. |
+| `ListNextHops` | `sensitive_read` | Outside-v1 read of next-hop tracker and recursive-resolver state: address, origin table, reachability with reason, via gateways/interfaces, metric, last change, dependent route counts, and (for one exact address) up to eight prefixes. |
 
 ### BfdService (1 RPC)
 
@@ -307,10 +308,10 @@ shape itself does not raise the tier.
 | Tier | Count | % |
 |------|------:|--:|
 | `read` | 1 | 0.7% |
-| `sensitive_read` | 78 | 56.9% |
-| `mutating` | 21 | 15.3% |
-| `operator_only` | 37 | 27.0% |
-| **Total** | **137** | **100%** |
+| `sensitive_read` | 79 | 57.2% |
+| `mutating` | 21 | 15.2% |
+| `operator_only` | 37 | 26.8% |
+| **Total** | **138** | **100%** |
 
 (Counts include `SetGracefulShutdown` as one `NeighborService` RPC. The total
 includes the four `gnmi.gNMI` RPCs; the remainder are native `rustbgpd.v1`
