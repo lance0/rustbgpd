@@ -85,7 +85,7 @@ caches across runs.
 | `fdb_nhg`    | `netns_fdb_nhg`                                         | ADR-0059 FDB nexthop group install / update / teardown            |
 | `fdb_nhg_roundtrip` | `round_trip_install_and_remove_fdb_nhg`          | FDB-NHG member + group + FDB-row install, dump, and teardown      |
 | `fdb_nhg_cve` | `cve_guard_blocks_install_when_learning_enabled`        | CVE-2025-39851 nolearning readiness guard for FDB-NHG installs   |
-| `fib_runtime` | `fib_runtime::tests::netns_general_unicast_fib_*` | ADR-0061 route ownership, multipath, and next-hop recovery |
+| `fib_runtime` | `fib_runtime::tests::netns_*`, `main_protection::netns_*`, `recursive::netns_*` | ADR-0061 route ownership, multipath, next-hop recovery, recursive next hops, and the main table |
 | `link_carrier` | `link_carrier_monitor_tracks_veth_carrier_transitions` | RTNLGRP_LINK carrier transitions |
 | `ac_gate` | `linux_dataplane_set_ac_port_state_round_trip` | AC-gate port state and flood-flag preservation |
 | `nexthop_raw` | `netns_nexthop_raw` | all five raw nexthop socket tests |

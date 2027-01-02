@@ -174,8 +174,10 @@ DOCKERFILE="$SCRIPT_DIR/Dockerfile"
 TEST_BIN="netns_bum_filter"
 EXACT_FILTER=1
 SELECTOR="${1:-all}"
-# Module-path filter for `-p rustbgpd` daemon netns tests (fib/bfd);
-# empty means the default `netns_*` evpn-linux integration binary.
+# Module-path filters, separated by spaces, for `-p rustbgpd` daemon netns
+# tests (fib/bfd); empty means the default `netns_*` evpn-linux integration
+# binary. scripts/test_check_netns_selector_receipt.py fails if a daemon test
+# that needs this container matches none of them.
 RUSTBGPD_TEST_FILTER=""
 # Integration-test binary under `-p rustbgpd` that drives the real daemon
 # and `rbgp` binaries.
@@ -187,7 +189,7 @@ case "${1:-all}" in
     fdb_nhg)    TEST_BIN="netns_fdb_nhg"; FILTER="" ;;
     fdb_nhg_roundtrip)  TEST_BIN="netns_fdb_nhg"; FILTER="round_trip_install_and_remove_fdb_nhg" ;;
     fdb_nhg_cve)        TEST_BIN="netns_fdb_nhg"; FILTER="cve_guard_blocks_install_when_learning_enabled" ;;
-    fib_runtime)        FILTER=""; RUSTBGPD_TEST_FILTER="fib_runtime::tests::netns_general_unicast_fib_" ;;
+    fib_runtime)        FILTER=""; RUSTBGPD_TEST_FILTER="fib_runtime::tests::netns_ fib_runtime::tests::main_protection::netns_ fib_runtime::tests::recursive::netns_" ;;
     blackhole_discard)  FILTER=""; RUSTBGPD_TEST_FILTER="blackhole::tests::netns_blackhole_discard_" ;;
     bfd_runtime)        FILTER=""; RUSTBGPD_TEST_FILTER="bfd_runtime::tests::netns::" ;;
     bfd_runtime_ipv4)   FILTER="bfd_runtime::tests::netns::session_reaches_up_and_detects_down"; RUSTBGPD_TEST_FILTER="$FILTER" ;;
@@ -358,11 +360,9 @@ if [ -n "$RUSTBGPD_TEST_BIN" ]; then
 elif [ "$SELECTOR" = replaced_vrf ] || [ "$SELECTOR" = locator_change ]; then
     TEST_ARGS=(cargo test --locked -p rustbgpd --bin rustbgpd -- --test-threads=1 --nocapture --exact "$FILTER")
 elif [ -n "$RUSTBGPD_TEST_FILTER" ]; then
-    # Single-quote the filter inside the `sh -c` program so it reaches
-    # `cargo test` verbatim even if it ever gains whitespace / shell
-    # metacharacters (today it is a plain module path).
+    # A test runs if it matches one of the filters.
     TEST_ARGS=(
-        sh -c "cargo test -p rustbgpd '${RUSTBGPD_TEST_FILTER}' -- --test-threads=1 --nocapture"
+        sh -c "cargo test -p rustbgpd -- --test-threads=1 --nocapture ${RUSTBGPD_TEST_FILTER}"
     )
 else
     TEST_ARGS=(

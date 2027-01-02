@@ -991,7 +991,7 @@ async fn netns_recursive_main_table_gives_way_during_group_changes() {
     let hops = ["198.51.100.10", "2001:db8:2::1"].map(ip);
     let gateways = [["192.0.2.1", "192.0.2.3"], ["2001:db8::1", "2001:db8::3"]];
     let prefixes: [(Prefix, usize); 4] = [(v4(24), 0), (v6(64), 1), (v4(25), 0), (v6(65), 1)];
-    let (mut gave_way, mut stayed) = (0, 0);
+    let (mut gave_way, mut stayed, mut kept_old_gateway) = (0, 0, 0);
     for seed in first.parse::<u64>().unwrap()..end.parse().unwrap() {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut random = |bound: usize| {
@@ -1021,8 +1021,8 @@ async fn netns_recursive_main_table_gives_way_during_group_changes() {
         };
         let mut others = BTreeSet::new();
         for step in 0..40 {
-            let mut churn = step > 1 && random(2) == 0;
-            match if step < 2 { step } else { 2 + random(5) } {
+            let mut churn = step > 3 && random(2) == 0;
+            match if step < 4 { step } else { 4 + random(5) } {
                 0 => {}
                 // The neighbor leaves the group, and another program installs
                 // one of the prefixes before the pass reads the kernel.
@@ -1030,9 +1030,12 @@ async fn netns_recursive_main_table_gives_way_during_group_changes() {
                     (member, churn) = (false, true);
                     others = toggle(0, "50");
                 }
-                2 => member = !member,
-                3 => gateway = [None, Some(0), Some(1)][random(3)],
-                4 => {
+                // It comes back, and then the next hop moves during a change.
+                2 => member = true,
+                3 => (gateway, churn) = (Some(1), true),
+                4 => member = !member,
+                5 => gateway = [None, Some(0), Some(1)][random(3)],
+                6 => {
                     let index = random(4);
                     wanted[index] = !wanted[index];
                 }
@@ -1056,7 +1059,7 @@ async fn netns_recursive_main_table_gives_way_during_group_changes() {
             let peer = route(v4(24), hops[0]).peer;
             let group = if member { "transit" } else { "other" };
             let churning = Arc::new(std::sync::atomic::AtomicBool::new(churn));
-            let (before, foreign) = (ours_in_main(), rows_of_others());
+            let (before, foreign) = (our_gateways_in_main(), rows_of_others());
             assert!(
                 reconcile_once_with_events(
                     &cfg,
@@ -1077,11 +1080,11 @@ async fn netns_recursive_main_table_gives_way_during_group_changes() {
                  wanted {wanted:?} others {others:?}"
             );
             assert_eq!(rows_of_others(), foreign, "{at}");
-            let now = ours_in_main();
+            let now = our_gateways_in_main();
             for (index, (prefix, v6)) in prefixes.iter().enumerate() {
                 let name = prefix.to_string();
                 let other = others.iter().any(|(theirs, _)| *theirs == index);
-                let was = before.contains(&name);
+                let was = before.contains_key(&name);
                 // While groups change nothing is added. A row goes if the next
                 // hop of a route that still belongs here has no path.
                 let passes = if churn {
@@ -1090,18 +1093,17 @@ async fn netns_recursive_main_table_gives_way_during_group_changes() {
                     member && gateway.is_some()
                 };
                 let expected = !other && wanted[index] && passes;
-                assert_eq!(now.contains(&name), expected, "{name}, {at}");
+                assert_eq!(now.contains_key(&name), expected, "{name}, {at}");
                 if churn {
                     gave_way += usize::from(was && other);
                     stayed += usize::from(expected && !member);
+                    if expected {
+                        assert_eq!(now[&name], before[&name], "{name}, {at}");
+                        let moved = gateway.is_some_and(|n| now[&name] != gateways[*v6][n]);
+                        kept_old_gateway += usize::from(moved);
+                    }
                 } else if expected {
-                    let key = FibRouteKey {
-                        table_id: MAIN_TABLE,
-                        metric: 200,
-                        prefix: *prefix,
-                    };
-                    let via = ip(gateways[*v6][gateway.unwrap()]);
-                    assert_eq!(owned.routes[&key].target.primary(), via, "{name}, {at}");
+                    assert_eq!(now[&name], gateways[*v6][gateway.unwrap()], "{name}, {at}");
                 }
             }
         }
@@ -1121,6 +1123,6 @@ async fn netns_recursive_main_table_gives_way_during_group_changes() {
         .await;
         assert_eq!(ours_in_main(), BTreeSet::new());
     }
-    assert!(gave_way > 0 && stayed > 0, "{gave_way} {stayed}");
-    println!("gave way {gave_way}, stayed {stayed}");
+    assert!(gave_way > 0 && stayed > 0 && kept_old_gateway > 0);
+    println!("gave way {gave_way}, stayed {stayed}, old gateway {kept_old_gateway}");
 }
