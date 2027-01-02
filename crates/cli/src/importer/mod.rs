@@ -877,6 +877,17 @@ fn finish(
                 neighbor.address
             ));
             neighbor.options.as_override = Some(false);
+        } else if overrides
+            && format == SourceFormat::Frr
+            && let Some(las) = (neighbor.local_asn).or_else(|| group.and_then(|g| g.local_asn))
+        {
+            // The FRR parser leaves out a local-as equal to the global AS.
+            model.warnings.push(format!(
+                "neighbor {}: as-override with local-as {las}: FRR puts the router bgp AS \
+                 {local_asn} in place of the neighbor's AS, rustbgpd puts {las}. Check what \
+                 receivers expect, such as origin validation",
+                neighbor.address
+            ));
         }
         if neighbor
             .route_reflector_client

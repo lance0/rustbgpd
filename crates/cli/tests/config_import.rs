@@ -7081,3 +7081,102 @@ fn as_override_translates_except_on_ibgp() {
         }
     }
 }
+
+#[test]
+fn frr_allowas_in_that_differs_between_families_warns() {
+    // Lines of the IPv4 block, lines of the IPv6 block, and the warning.
+    for (ipv4, ipv6, expected) in [
+        (
+            "neighbor 192.0.2.2 allowas-in 1",
+            "neighbor 192.0.2.2 allowas-in",
+            Some("3 for ipv6_unicast, 1 for ipv4_unicast; rustbgpd applies allow_own_as = 3"),
+        ),
+        (
+            "neighbor SITES allowas-in 1",
+            "neighbor SITES allowas-in 4",
+            Some("4 for ipv6_unicast, 1 for ipv4_unicast; rustbgpd applies allow_own_as = 4"),
+        ),
+        // The neighbor's own number replaces the group's in that family only.
+        (
+            "neighbor SITES allowas-in 5",
+            "neighbor SITES allowas-in 5\n  neighbor 192.0.2.2 allowas-in 2",
+            Some("2 for ipv6_unicast, 5 for ipv4_unicast; rustbgpd applies allow_own_as = 2"),
+        ),
+        (
+            "neighbor 192.0.2.2 allowas-in 2",
+            "neighbor 192.0.2.2 allowas-in 2",
+            None,
+        ),
+        (
+            "neighbor SITES allowas-in 2",
+            "neighbor SITES allowas-in 6\n  neighbor 192.0.2.2 allowas-in 2",
+            None,
+        ),
+    ] {
+        let source = format!(
+            "router bgp 65001\n bgp router-id 192.0.2.1\n neighbor SITES peer-group\n \
+             neighbor SITES remote-as 65002\n neighbor 192.0.2.2 peer-group SITES\n \
+             address-family ipv4 unicast\n  {ipv4}\n exit-address-family\n \
+             address-family ipv6 unicast\n  neighbor SITES activate\n  {ipv6}\n \
+             exit-address-family\n!\n"
+        );
+        let report = import_source(SourceFormat::Frr, "frr.conf", &source)
+            .expect("translates")
+            .report;
+        let warned: Vec<_> = (report.warnings.iter())
+            .filter(|warning| warning.contains("allowas-in"))
+            .collect();
+        assert_eq!(warned.len(), usize::from(expected.is_some()), "{warned:?}");
+        if let Some(expected) = expected {
+            assert!(
+                warned[0].starts_with(&format!("neighbor 192.0.2.2: allowas-in is {expected}")),
+                "{warned:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frr_as_override_with_another_local_as_warns() {
+    let all = "neighbor SITES local-as 65009\n neighbor SITES as-override";
+    for (settings, expected) in [
+        (
+            "neighbor 192.0.2.2 local-as 65009 no-prepend replace-as\n neighbor 192.0.2.2 as-override",
+            Some(65009),
+        ),
+        (all, Some(65009)),
+        (
+            "neighbor SITES local-as 65009\n neighbor 192.0.2.2 local-as 65008\n \
+             neighbor SITES as-override",
+            Some(65008),
+        ),
+        ("neighbor SITES local-as 65009", None),
+        ("neighbor SITES as-override", None),
+        // The same AS as `router bgp`: both put in 65001.
+        (
+            "neighbor SITES local-as 65001\n neighbor SITES as-override",
+            None,
+        ),
+    ] {
+        let source = format!(
+            "router bgp 65001\n bgp router-id 192.0.2.1\n neighbor SITES peer-group\n \
+             neighbor SITES remote-as 65002\n neighbor 192.0.2.2 peer-group SITES\n {settings}\n!\n"
+        );
+        let report = import_source(SourceFormat::Frr, "frr.conf", &source)
+            .expect("translates")
+            .report;
+        let warned: Vec<_> = (report.warnings.iter())
+            .filter(|warning| warning.contains("as-override"))
+            .collect();
+        assert_eq!(warned.len(), usize::from(expected.is_some()), "{warned:?}");
+        if let Some(asn) = expected {
+            assert!(
+                warned[0].starts_with(&format!(
+                    "neighbor 192.0.2.2: as-override with local-as {asn}: FRR puts the router bgp \
+                     AS 65001 in place of the neighbor's AS, rustbgpd puts {asn}."
+                )),
+                "{warned:?}"
+            );
+        }
+    }
+}

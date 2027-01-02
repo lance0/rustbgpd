@@ -9,4 +9,6 @@
 - Put our AS in place of the neighbor's in exported paths with
   [`as_override`](../docs/reference/configuration.md#as-override-on-export-as_override),
   so that a provider can connect sites that share an AS. eBGP only. The
-  importer translates FRR `as-override` and GoBGP `replace-peer-as`.
+  importer translates FRR `as-override` and GoBGP `replace-peer-as`. It
+  warns about FRR settings that differ: an `allowas-in` number per family, and
+  `as-override` together with `local-as`.
