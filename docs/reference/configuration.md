@@ -3144,9 +3144,10 @@ Dynamic peers:
 - give way to a static neighbor at the same address. When a reload or a config
   transaction adds one, or a rollback puts one back, the dynamic session ends,
   its routes go, and the static neighbor starts with its own settings.
-  [Adding a static neighbor with a new group, policy or set](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy)
-  in one transaction is an exception: the new address must be free and
-  outside all dynamic ranges. A runtime
+  A transaction that only
+  [adds static neighbors with a new group, policy or set](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy)
+  is an exception when the new addresses are outside all dynamic ranges: they
+  must then be free. A runtime
   graceful-shutdown drain on the dynamic peer carries over. It belongs to that
   session, so undoing the change does not drain the router's next dynamic peer.
   A prefix-limit or crash latch on the dynamic peer ends, and undoing the change
@@ -7885,12 +7886,9 @@ accepted tables, or restart rustbgpd if the reconciler cannot apply them.
 **Config transactions** (ADR-0076): `ConfigService.PlanConfigTransaction` can
 validate a complete candidate TOML and return an optimistic runtime snapshot
 token. `ApplyConfigTransaction` supports
-[adding static neighbors with their new groups, policies and neighbor sets](reload-matrix.md#adding-static-neighbors-with-their-group-and-policy)
-in one transaction. It also supports these changes separately:
-full-set `[[fib_tables]]`, full-set `[[dynamic_neighbors]]`, static
-`[[neighbors]]` add/delete/modify, catalog-only
-policy/neighbor-set/peer-group/global-chain changes, or pure live policy-chain
-impact for static neighbors and accepted dynamic peers. Peer-group/session
+[changes of neighbors, peer groups, named policies, neighbor sets and global chains](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction)
+in one transaction. Full-set `[[fib_tables]]` and full-set
+`[[dynamic_neighbors]]` changes each need their own. Peer-group/session
 reshape impact is also committable — for example a peer-group `hold_time` edit
 or a static neighbor peer-group reassignment that requires the affected
 sessions to be rebuilt. Static members are reconfigured in place with captured
@@ -7904,9 +7902,8 @@ and rolls runtime state back if apply or persistence fails. Live policy-chain
 impact uses Route Refresh to re-evaluate already-received routes, so every
 impacted Established peer must have negotiated Route Refresh, or keep all its
 routes under [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy),
-or the transaction is rejected and rolled back. Dynamic-range peer-group reassignments and mixed
-policy/session effective-impact candidates remain rejected until dedicated
-executors exist.
+or the transaction is rejected and rolled back. Dynamic-range peer-group
+reassignments remain rejected until a dedicated executor exists.
 When either the running or candidate config references external `.rpol` graphs
 or `[policy.datasets]` snapshots, full-candidate native transactions remain
 available only while those sources are byte-identical to the accepted snapshot

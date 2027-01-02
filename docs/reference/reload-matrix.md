@@ -259,49 +259,88 @@ transaction leaves the session on the policy it runs and
 peer-group RPC, or a reload that changes only policy, still updates it.
 A transaction refuses a change to `peer_group` or `remote_asn` on an existing
 dynamic range. Use SIGHUP instead. The new settings apply to future connections.
-Transactions also refuse mixed policy/session effective-impact candidates,
-even though SIGHUP can reconcile some of those changes.
+Changes to neighbors, peer groups and policy can go together; see
+[Neighbors, groups and policy in one transaction](#neighbors-groups-and-policy-in-one-transaction).
+
+### Neighbors, groups and policy in one transaction
+
+One transaction can add, change and delete static and interface-only neighbors
+together with peer groups, named policies, neighbor sets and global chains. It
+makes one file write, one history entry and, if requested, one confirmation
+deadline.
+
+- A neighbor whose only change is its resolved policy keeps its session. The
+  sections below say which other edits keep it. Combining edits does not change
+  that, except where one neighbor gets both kinds: a session reset then applies
+  both.
+- `[[fib_tables]]`, `[[dynamic_neighbors]]`, unused `[[bfd_profiles]]` and the
+  [SRv6 VPN edge](#srv6-vpn-edge) still need a transaction of their own. A plan
+  that combines one of them with a neighbor, group or policy change is refused.
+- `[bmp]` can go with one kind of change, for example with added neighbors. It
+  cannot go with a mix that needs this combined path, for example a changed
+  neighbor and a new policy. The plan then reports `mixed transaction families`.
+- No transaction changes which neighbors use BFD, even alone. Use SIGHUP.
+- `[policy.explain]` and `[policy.reject_retention]` combine with neighbors,
+  groups and policy.
+- The running config must not already refer to the name of a new group, policy
+  or neighbor set.
+- A change that the running listener must follow needs SIGHUP instead. This
+  includes adding or deleting a neighbor with `md5_password` or `ttl_security`.
+  Other edits of such a neighbor are fine.
+- The usual BFD and restart restrictions apply.
+
+The daemon writes and syncs the new file next to the old one, changes the
+sessions, and then renames the file. Until that rename, the lower of the old and
+new `max_prefixes_out` limits applies. If a step or the rename fails, the daemon
+takes back every step and the reply says so. If it cannot learn within five
+minutes whether the new file is in place, it stops with exit status 70 instead
+of guessing; see the
+[settlement contract](../how-to/settlement-watchdog.md).
+
+Neighbors can exchange routes under their new policies before the daemon
+renames the file or you confirm. A concurrent read may show a part of the
+change. Use the change's reply to judge success. Even a successful undo cannot
+recall routes already sent. During a combined change, `rbgp config effective`
+gets its answer after the rename. During a change of one kind, it can show the
+new config before the file is in place.
+
+A history rollback is a new change to an older config. If it fails, the daemon
+takes back its steps and the running config stays, as for any other change.
+
+Abort and expiry use the same path in the other direction. A neighbor that this
+undo brings back keeps what an operator did to it during the confirmation
+window, such as `rbgp neighbor ADDR disable`.
+
+An abort or expiry never goes back to the change that it removes. If it fails
+after its first step, for example because a neighbor does not start again, the
+daemon stops with exit status 70 and its next start restores the earlier config.
+The log has the reason after `config transaction could not settle`.
+
+If the daemon cannot write the earlier file, because the disk is full or
+somebody edited the config file, nothing changes: `rbgp config status` shows
+`abort_failed` or `auto_revert_failed`, the new config keeps running and other
+config changes are refused. Free the disk, or put the file back as the
+transaction wrote it: the newest history entry
+[has that text](configuration.md#undo-an-edit-of-the-config-file). Then run
+`rbgp config abort ID` instead of a reload, which the pending transaction
+refuses. After `auto_revert_failed` no timer does this for you.
 
 ### Adding static neighbors with their group and policy
 
-One transaction can add numbered static neighbors with the new groups,
-named policies and neighbor sets they use. The plan lists the additions
-separately. They share one file write, one history entry and, if requested,
-one confirmation deadline.
+New static neighbors can bring the groups, named policies and neighbor sets
+they use. The plan lists the additions separately.
 
-- Use each addition in at least one new neighbor, directly or by inheritance.
-  A member's own chain or inline policy overrides the group's policy in that
-  direction. A policy or set hidden by all the overrides counts as unused.
-- Leave existing members, catalog entries and global chains unchanged.
-  Existing config must not already reference the new names. Keep changes to
-  conditional advertisements and route flap dampening separate. You can
-  include `[policy.explain]` and `[policy.reject_retention]`.
-- Use addresses outside all dynamic ranges and free across all links. For
-  example, you cannot add `fe80::1` on two interfaces in this transaction.
-  Live or retained dynamic members can still hold an address or group name
-  after their range disappears. The daemon checks again before staging. If
-  a group name or address became occupied, replan after `FAILED_PRECONDITION`.
-- The usual listener, BFD and restart restrictions still apply.
-
-New neighbors can establish sessions and exchange routes under their final
-policies before the daemon publishes the config file. A concurrent read may
-show the new groups and policies before all neighbors appear. Use the change's
-reply to judge success. Even a successful undo cannot recall routes already
-sent. Check recovery advice if the daemon cannot complete the undo.
+- Two neighbors cannot have the same address and interface.
+- A new neighbor at the address of a live dynamic member replaces that member.
+  If every other part of the change is new, used by a new neighbor and outside
+  the dynamic ranges, the daemon instead checks that no dynamic member holds the
+  address or group name. If one appears after the plan, replan after
+  `FAILED_PRECONDITION`.
 
 Abort or expiry removes all additions. Names can disappear before the last
 session closes. Each session keeps its compiled policies until it closes.
-A history rollback is a new request: it can add the neighbors and their
-catalog again, but cannot delete both together. In that direction
-`rbgp config diff --history N` and `rbgp config rollback N` report
-`mixed transaction families` without changing anything.
-
-After confirmation, remove the additions in two steps:
-
-1. Delete only the neighbors. That write adds a history row.
-2. Run `rbgp config history` again. Preview and retry the rollback at the
-   target's new index. If the target fell outside the last 20 entries,
-   remove the unused groups, policies and sets in a second transaction.
+After confirmation, one transaction or a history rollback can delete the
+neighbors with their groups, policies and sets.
 
 ### Neighbor fields that keep the session
 
@@ -322,10 +361,8 @@ the group step and reports `session_reset` for the override.
 
 This also applies when you send back the output of `rbgp config effective`.
 It spells out many defaults and inherited values. Replace every `<redacted>`
-placeholder with the real secret before submitting the file. A peer-group edit
-that leaves the settings of these neighbors alone can go into the same
-transaction. An edit that also changes their policies cannot (`mixed
-transaction families`): send it first, or use SIGHUP.
+placeholder with the real secret before submitting the file. Peer-group and
+policy edits can go into the same transaction.
 
 A transaction that changes only these fields of a static `[[neighbors]]` entry
 applies them in place, as SIGHUP does, and the session stays up:
@@ -362,11 +399,10 @@ dynamic ranges separately. Only eligible members at apply time reset.
 To change such a field without a reset, edit the config file and send
 SIGHUP.
 
-A transaction refuses a direct edit of a neighbor's import or export policy or
-chain (`mixed transaction families`). Edit the policy definition instead, or use
-SIGHUP. If the same edit also changes a setting that rebuilds the neighbor, such
-as `hold_time`, the transaction accepts both and the rebuilt neighbor takes the
-new chain.
+A direct edit of a neighbor's import or export policy or chain also keeps the
+session, like an edit of the policy that it names. If the same edit changes a
+setting that rebuilds the neighbor, such as `hold_time`, the rebuilt neighbor
+takes the new chain.
 
 ### Which dynamic members are reset
 

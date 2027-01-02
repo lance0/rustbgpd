@@ -692,7 +692,9 @@ detached), with a few semantics of its own:
   candidate still running. The machine status can still show
   `abort_failed` or `auto_revert_failed` while the owner fences; its human
   advice then says supervised recovery is required and a retry or confirm
-  will not help.
+  will not help. The same holds for the undo of a transaction that changes
+  [neighbors, groups and policy together](../reference/reload-matrix.md#neighbors-groups-and-policy-in-one-transaction),
+  for example if a neighbor does not start again.
 - **A commit-confirmed rollback waits for a busy RIB.** When it changes a
   conditional advertisement and the RIB queue stays full, an abort, gNMI
   cancel or auto-revert waits for room, for up to the 30-minute settlement
