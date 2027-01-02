@@ -1375,6 +1375,8 @@ pub struct ServeConfig {
     /// received and best route rows report the stored next-hop reachability
     /// bit; advertised rows omit it.
     pub next_hop_tracking_enabled: bool,
+    /// Read lane for the configured next-hop owner.
+    pub next_hops: Option<crate::rib_service::NextHopReader>,
     /// Daemon hook for gNMI Set. `None` keeps gNMI Set closed with
     /// `UNIMPLEMENTED`.
     pub gnmi_set: Option<GnmiSetFn>,
@@ -2056,6 +2058,7 @@ async fn run_listener(
                 fib_route_snapshot,
                 fib_table_control,
                 next_hop_tracking_enabled,
+                config.next_hops,
                 gnmi_set,
                 config_transaction_apply,
                 config_transaction_confirm,
@@ -2134,6 +2137,7 @@ async fn run_listener(
                 fib_route_snapshot,
                 fib_table_control,
                 next_hop_tracking_enabled,
+                config.next_hops,
                 gnmi_set,
                 config_transaction_apply,
                 config_transaction_confirm,
@@ -2219,6 +2223,7 @@ async fn run_tcp_listener(
     fib_route_snapshot: crate::rib_service::FibRouteSnapshotReader,
     fib_table_control: Option<crate::rib_service::FibTableControlFn>,
     next_hop_tracking_enabled: bool,
+    next_hops: Option<crate::rib_service::NextHopReader>,
     gnmi_set: Option<GnmiSetFn>,
     config_transaction_apply: Option<ConfigTransactionApplyFn>,
     config_transaction_confirm: Option<ConfigTransactionConfirmFn>,
@@ -2343,7 +2348,7 @@ async fn run_tcp_listener(
             fib_route_snapshot.clone(),
         )
         .with_fib_table_control(max_tier, fib_table_control.clone())
-        .with_next_hop_tracking_enabled(next_hop_tracking_enabled)
+        .with_next_hop_tracking_enabled(next_hop_tracking_enabled, next_hops)
         .with_known_peer_queries(known_peers.clone())
         .with_injection_leases(Arc::clone(&injection_leases)),
         interceptor.clone(),
@@ -2580,6 +2585,7 @@ async fn run_uds_listener(
     fib_route_snapshot: crate::rib_service::FibRouteSnapshotReader,
     fib_table_control: Option<crate::rib_service::FibTableControlFn>,
     next_hop_tracking_enabled: bool,
+    next_hops: Option<crate::rib_service::NextHopReader>,
     gnmi_set: Option<GnmiSetFn>,
     config_transaction_apply: Option<ConfigTransactionApplyFn>,
     config_transaction_confirm: Option<ConfigTransactionConfirmFn>,
@@ -2651,7 +2657,7 @@ async fn run_uds_listener(
             fib_route_snapshot.clone(),
         )
         .with_fib_table_control(max_tier, fib_table_control.clone())
-        .with_next_hop_tracking_enabled(next_hop_tracking_enabled)
+        .with_next_hop_tracking_enabled(next_hop_tracking_enabled, next_hops)
         .with_known_peer_queries(known_peers.clone())
         .with_injection_leases(Arc::clone(&injection_leases)),
         interceptor.clone(),

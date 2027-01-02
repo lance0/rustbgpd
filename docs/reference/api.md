@@ -135,7 +135,7 @@ code 1. Set the channel's default authority to a host name:
 | `NeighborService` | `AddNeighbor`, `DeleteNeighbor`, `ListNeighbors`, `GetNeighborState`, `EnableNeighbor`, `DisableNeighbor`, `SoftResetIn`, `RefreshOutbound`, `ReplayOutbound`, `ResetNeighbor`, `SetGracefulShutdown`, `AddDynamicNeighbor`, `DeleteDynamicNeighbor`, `ListDynamicNeighbors` | Peer lifecycle, inbound soft reset, single-peer outbound re-advertisement, administrative session reset, RFC 8326 graceful-shutdown toggle, and dynamic-neighbor CRUD — `AddDynamicNeighbor` / `DeleteDynamicNeighbor` add and remove `[[dynamic_neighbors]]` prefix ranges at runtime (queued to the config file), `ListDynamicNeighbors` for visibility |
 | `PolicyService` | `ListPolicies`, `GetPolicy`, `SetPolicy`, `DeletePolicy`, `ListNeighborSets`, `GetNeighborSet`, `SetNeighborSet`, `DeleteNeighborSet`, `GetGlobalPolicyChains`, `GetNeighborPolicyChains`, `SetGlobalImportChain`, `SetGlobalExportChain`, `ClearGlobalImportChain`, `ClearGlobalExportChain`, `SetNeighborImportChain`, `SetNeighborExportChain`, `ClearNeighborImportChain`, `ClearNeighborExportChain`, `ExplainImportPolicy`, `ListRejectedRoutes`, `ListPrePolicyRoutes`, `TestPolicy`, `ComparePolicy`, `GetPolicyStats`, `GetValidationPolicyPosture`, `ListConditionalAdvertisements` | Named policy CRUD, neighbor sets, global/per-neighbor chain attachment, import-policy diagnostics, read-only candidate-policy dry runs, live counters, bounded invalid-validation disposition posture, and conditional-advertisement state |
 | `PeerGroupService` | `ListPeerGroups`, `GetPeerGroup`, `SetPeerGroup`, `DeletePeerGroup`, `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` | Peer-group CRUD and neighbor membership assignment |
-| `RibService` | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListFlowSpecRoutes`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `SetFibTable`, `DeleteFibTable`, `ListRouteEvents` | Query-only RIB route surfaces (incl. EVPN, BGP-LS, VPNv4/v6, RT-Constrain, and labeled-unicast), the RFC 9107 ORR / BGP-LS topology read surface (`ListOrrTopologyNodes` / `ListOrrTopologyLinks` / `ListOrrStatus`), BLACKHOLE discard status, paginated FIB status, runtime FIB-table CRUD, exact explain plus outside-v1 global LPM, and recent route-event history; live route streaming is owned by `EventService.WatchEvents` |
+| `RibService` | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListFlowSpecRoutes`, `ListNextHops`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `SetFibTable`, `DeleteFibTable`, `ListRouteEvents` | Query-only RIB route surfaces (incl. EVPN, BGP-LS, VPNv4/v6, RT-Constrain, and labeled-unicast), the RFC 9107 ORR / BGP-LS topology read surface (`ListOrrTopologyNodes` / `ListOrrTopologyLinks` / `ListOrrStatus`), BLACKHOLE discard status, paginated FIB status, runtime FIB-table CRUD, exact explain plus outside-v1 global LPM, and recent route-event history; live route streaming is owned by `EventService.WatchEvents` |
 | `BfdService` | `GetBfdSessions` | BFD session inspection (single-hop and multihop) for configured static neighbors, interface-only bindings and dynamic-range sessions |
 | `BmpService` | `ListCollectors` | Configured BMP collectors with connection state and last error |
 | `RpkiService` | `ValidateRouteOrigin`, `ListCaches`, `ListVrps`, `LookupAspa`, `VerifyAsPath` | Bounded point validation, configured RTR-cache accepted-epoch inventory, and paged effective VRP table listing, plus the outside-v1 ASPA diagnostics: a bounded merged-provider lookup for one customer ASN and a literal AS_PATH verification with an explicit local role and neighbor ASN |
@@ -165,7 +165,7 @@ tier.
 | `NeighborService` | — | `ListNeighbors`, `GetNeighborState`, `ListDynamicNeighbors` | `AddNeighbor`, `DeleteNeighbor`, `EnableNeighbor`, `DisableNeighbor`, `SoftResetIn`, `RefreshOutbound`, `ReplayOutbound`, `ResetNeighbor`, `AddDynamicNeighbor`, `DeleteDynamicNeighbor` | `SetGracefulShutdown` |
 | `PolicyService` | — | `ListPolicies`, `GetPolicy`, `ListNeighborSets`, `GetNeighborSet`, `GetGlobalPolicyChains`, `GetNeighborPolicyChains`, `ExplainImportPolicy`, `ListRejectedRoutes`, `ListPrePolicyRoutes`, `TestPolicy`, `ComparePolicy`, `GetPolicyStats`, `GetValidationPolicyPosture`, `ListConditionalAdvertisements` | `DeletePolicy`, `DeleteNeighborSet`, `SetNeighborImportChain`, `SetNeighborExportChain`, `ClearNeighborImportChain`, `ClearNeighborExportChain` | `SetPolicy`, `SetNeighborSet`, `SetGlobalImportChain`, `SetGlobalExportChain`, `ClearGlobalImportChain`, `ClearGlobalExportChain` |
 | `PeerGroupService` | — | `ListPeerGroups`, `GetPeerGroup` | `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` | `SetPeerGroup`, `DeletePeerGroup` |
-| `RibService` | — | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `ListRouteEvents`, `ListFlowSpecRoutes`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus` | `SetFibTable`, `DeleteFibTable` | — |
+| `RibService` | — | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListNextHops`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `ListRouteEvents`, `ListFlowSpecRoutes`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus` | `SetFibTable`, `DeleteFibTable` | — |
 | `BfdService` | — | `GetBfdSessions` | — | — |
 | `BmpService` | — | `ListCollectors` | — | — |
 | `RpkiService` | — | `ValidateRouteOrigin`, `LookupAspa`, `VerifyAsPath`, `ListCaches`, `ListVrps` | — | — |
@@ -2817,6 +2817,7 @@ route changes through `EventService.WatchEvents`.
 | `ExplainAdvertisedRoute` | Dry-run export decision for one prefix (or, with `rd`, one VPN identity) to one peer: the gate ladder in live evaluation order (`best_route`, split horizon, RFC 4456 reflection, family, RFC 9494 LLGR, RFC 5291 ORF, RFC 4684 RT membership for VPN identities, the stop-only `no_advertise` / `no_export` / `rs_control` rungs, ADR-0137 conditional advertisement immediately before export policy (`conditional_advertisement_suppressed` / `conditional_advertisement_eval_error`), export-policy rejection with per-term attribution or nonempty Permit with `chain_default_permit`, then for Add-Path send the stop-only `add_path_send_max` check on the policy-compacted rank, RFC 9234 OTC, Adj-RIB-Out diff), produced by a dry run of the live staging body. `deny_validation` carries the deciding export term's `rpki_<state>` / `aspa_<state>` codes on a `policy_denied` stop, with the same semantics as [export read-back](#export-read-back); it is empty otherwise. The rung set and order vary by selection shape; see the [explain how-to](../how-to/explain.md). With Add-Path send negotiated for the requested VPN or labeled family, this single-path explanation returns `FAILED_PRECONDITION`. For negotiated unicast Add-Path send, optional `source { peer_address, path_id }` selects one exact Adj-RIB-In candidate. |
 | `ExplainBestPath` | Show all candidates for a prefix with decisive comparison reasons; optional `peer_address` field scopes to that peer's Add-Path send view |
 | `LookupBestPath` | Outside-v1 global-only LPM: bounded ancestor probes return the closest installed Loc-RIB winner plus every alternative for that one matched prefix from one actor turn; old daemons fail with `UNIMPLEMENTED` |
+| `ListNextHops` | Outside-v1 read of tracker and recursive-resolver next-hop state; exact address or paged list, optional unreachable-only filter, bounded pages |
 | `ListFlowSpecRoutes` | FlowSpec selected Loc-RIB, local-intent reconciliation, or per-peer committed advertised Adj-RIB-Out within the scoped controller contract; remote received-candidate diagnostics remain alpha |
 | `ListReceivedEvpnRoutes` | Bounded accepted post-policy EVPN Adj-RIB-In for one source neighbor, filterable by type / RD |
 | `ListAdvertisedEvpnRoutes` | Bounded committed EVPN Adj-RIB-Out for one destination neighbor, filterable by type / RD |
@@ -4544,6 +4545,55 @@ surfaced rows: `total_count` does not include suppressed rows. See [FIB route st
 difference between a foreign route and one that changed under rustbgpd.
 The daemon releases ownership of a changed route and does not delete the
 replacement on a later withdrawal.
+
+### List next-hop state
+
+```bash
+grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
+  -d '{"address":"192.0.2.1"}' \
+  localhost:50051 rustbgpd.v1.RibService/ListNextHops
+
+rbgp nexthop                       # every known next hop
+rbgp nexthop 192.0.2.1 --json      # one address and example prefixes
+rbgp nexthop --unreachable         # only entries in state unreachable
+```
+
+`ListNextHops` is a `sensitive_read` outside v1. A reflector with tracking
+enabled reports one row per watched address. With tracking off,
+`tracking_enabled` is false and the daemon lists only recursive FIB lookups,
+one row per address and resolver table. These modes are mutually exclusive.
+Pages cover up to 128 rows before filtering. An empty filtered page can still
+carry `next_page_token`. Counts and examples reflect the latest census, not
+a frozen snapshot across pages.
+
+`ListNextHopsRequest` fields:
+
+| Field | Value |
+|---|---|
+| `address` | Exact next-hop IP address; empty lists every known entry. Non-empty invalid addresses return `INVALID_ARGUMENT`. With one exact address the response fills `prefixes`, up to eight dependent prefixes, for each matching row. |
+| `unreachable` | When true, return only rows whose `state` is `unreachable`; when false, return every state. |
+| `page_token` | Opaque continuation from `next_page_token`; binds address and `unreachable` and returns `INVALID_ARGUMENT` when malformed or changed. Continue while `next_page_token` is nonempty, even after an empty filtered page. |
+
+`ListNextHopsResponse` carries `tracking_enabled`, `entries` and
+`next_page_token`. `NextHopEntry` fields:
+
+| Field | Value |
+|---|---|
+| `address` | Next-hop IP address. |
+| `table_id` | Resolver table id; absent for a tracker row. |
+| `state` | Tracker rows carry the stable verdict `reachable`, `unreachable`, or `unknown` (including before or after expiry); resolver rows carry the current recursive cover usability, not final install. |
+| `reason` | Short cause for the state, or empty. |
+| `metric` | Resolved metric when known; absent otherwise. |
+| `via` | Up to eight kernel legs formatted `<gateway-or-address> ifindex <N>`; may be empty for a usable cover without copyable legs. |
+| `changed_at` | Unix seconds of the last observed state or cover change; `0` when unknown. |
+| `routes` | Tracker rows: observed candidate paths across unicast and VPN. Resolver rows: dependent projected routes for that table. |
+| `prefixes` | Up to eight dependent prefix examples (IP prefix text, no RD) when `address` is exact; empty for an all-addresses list. |
+
+`rbgp nexthop` follows every page. `--json` prints an object with
+`tracking_enabled` and `entries`, with every entry field named as above and
+`table_id`/`metric` as `null` when absent. Human output prints a
+`Next-hop tracking: disabled` line when tracking is off and still lists
+resolver entries. `--unreachable` requests only unreachable rows.
 
 ---
 

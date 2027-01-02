@@ -2140,6 +2140,24 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help (see more with '\''--help'\'')]' \
 && ret=0
 ;;
+(nexthop)
+_arguments "${_arguments_options[@]}" : \
+'-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
+'--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
+'--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
+'--tls-ca=[PEM CA bundle used to verify an HTTPS server (required for HTTPS)]:FILE:_files' \
+'--tls-cert=[PEM client certificate chain for mTLS (requires --tls-key)]:FILE:_files' \
+'--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
+'--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
+'--unreachable[Show only unreachable next hops]' \
+'-j[Output in JSON format]' \
+'--json[Output in JSON format]' \
+'--no-color[Disable colored output]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'::address -- Next-hop address (omit to list every known next hop):_default' \
+&& ret=0
+;;
 (diff)
 _arguments "${_arguments_options[@]}" : \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -5289,6 +5307,10 @@ esac
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(nexthop)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (diff)
 _arguments "${_arguments_options[@]}" : \
 ":: :_rbgp__subcmd__help__subcmd__diff_commands" \
@@ -5860,6 +5882,7 @@ _rbgp_commands() {
 'rib:Query and manage the RIB' \
 'topology:Show the RFC 9107 ORR topology graph derived from BGP-LS' \
 'orr:Show RFC 9107 ORR per-vantage status (resolution, SPF reach, peers)' \
+'nexthop:Show next-hop state from tracking and recursive resolution' \
 'diff:Compare live RIB views against an external snapshot (read-only)' \
 'flowspec:Manage FlowSpec routes' \
 'evpn:List, explain, inject, and withdraw EVPN routes; inspect VTEP state' \
@@ -6947,6 +6970,7 @@ _rbgp__subcmd__help_commands() {
 'rib:Query and manage the RIB' \
 'topology:Show the RFC 9107 ORR topology graph derived from BGP-LS' \
 'orr:Show RFC 9107 ORR per-vantage status (resolution, SPF reach, peers)' \
+'nexthop:Show next-hop state from tracking and recursive resolution' \
 'diff:Compare live RIB views against an external snapshot (read-only)' \
 'flowspec:Manage FlowSpec routes' \
 'evpn:List, explain, inject, and withdraw EVPN routes; inspect VTEP state' \
@@ -7535,6 +7559,11 @@ _rbgp__subcmd__help__subcmd__neighbor-set__subcmd__set_commands() {
     local commands; commands=()
     _describe -t commands 'rbgp help neighbor-set set commands' commands "$@"
 }
+(( $+functions[_rbgp__subcmd__help__subcmd__nexthop_commands] )) ||
+_rbgp__subcmd__help__subcmd__nexthop_commands() {
+    local commands; commands=()
+    _describe -t commands 'rbgp help nexthop commands' commands "$@"
+}
 (( $+functions[_rbgp__subcmd__help__subcmd__orr_commands] )) ||
 _rbgp__subcmd__help__subcmd__orr_commands() {
     local commands; commands=()
@@ -8094,6 +8123,11 @@ _rbgp__subcmd__neighbor-set__subcmd__list_commands() {
 _rbgp__subcmd__neighbor-set__subcmd__set_commands() {
     local commands; commands=()
     _describe -t commands 'rbgp neighbor-set set commands' commands "$@"
+}
+(( $+functions[_rbgp__subcmd__nexthop_commands] )) ||
+_rbgp__subcmd__nexthop_commands() {
+    local commands; commands=()
+    _describe -t commands 'rbgp nexthop commands' commands "$@"
 }
 (( $+functions[_rbgp__subcmd__orr_commands] )) ||
 _rbgp__subcmd__orr_commands() {

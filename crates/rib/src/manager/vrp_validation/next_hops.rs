@@ -1,6 +1,6 @@
 //! A complete address census, not per-path observer bookkeeping. Changes
 //! behind the cursor dirty the next pass; they never restart the current one.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,16 +28,27 @@ pub struct NextHopVerdicts {
     pub down: Arc<HashSet<IpAddr>>,
 }
 
+/// A live address in the latest paged candidate census.
+#[derive(Default)]
+pub struct NextHopUsage {
+    /// Most specific configured watch range.
+    pub min_len: u8,
+    /// Candidate paths, not distinct best routes.
+    pub paths: u64,
+    /// Up to eight example destinations.
+    pub prefixes: Vec<Prefix>,
+}
+
 #[derive(Default)]
 struct Census {
     unicast: Discovery<IpAddr>,
     vpn: Discovery<IpAddr>,
-    found: HashMap<IpAddr, u8>,
+    found: BTreeMap<IpAddr, NextHopUsage>,
 }
 
 pub(in crate::manager) struct Tracking {
     ranges: FamilyPrefixMap<u8>,
-    inventory: watch::Sender<Arc<HashMap<IpAddr, u8>>>,
+    inventory: watch::Sender<Arc<BTreeMap<IpAddr, NextHopUsage>>>,
     answers: watch::Receiver<NextHopVerdicts>,
     version: Option<RoutePageVersion>,
     census: Option<Census>,
@@ -70,27 +81,41 @@ impl Tracking {
         let Some(census) = &mut self.census else {
             return;
         };
-        let scan = if census.unicast.pending() {
+        // Count slots before discovery coalesces equal keys within a page.
+        let mut record = |addr, prefix: Prefix| {
+            let usage = match census.found.entry(addr) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let host = match addr {
+                        IpAddr::V4(ip) => Prefix::V4(Ipv4Prefix::new(ip, 32)),
+                        IpAddr::V6(ip) => Prefix::V6(Ipv6Prefix::new(ip, 128)),
+                    };
+                    let min_len = *self.ranges.cover(&host).last()?;
+                    e.insert(NextHopUsage {
+                        min_len,
+                        ..Default::default()
+                    })
+                }
+            };
+            usage.paths += 1;
+            if usage.prefixes.len() < 8 && !usage.prefixes.contains(&prefix) {
+                usage.prefixes.push(prefix);
+            }
+            None
+        };
+        if census.unicast.pending() {
             census.unicast.mismatches(manager, |rib, slot| {
                 let r = rib.unicast_slot(slot)?;
-                trackable_next_hop(r.origin_type, r.next_hop)
+                record(trackable_next_hop(r.origin_type, r.next_hop)?, r.prefix)
             });
-            &mut census.unicast
         } else {
             census.vpn.mismatches(manager, |rib, slot| {
                 let r = rib.vpn_slot(slot)?;
-                trackable_next_hop(r.origin_type, r.next_hop)
+                record(
+                    trackable_next_hop(r.origin_type, r.next_hop)?,
+                    r.inner_prefix(),
+                )
             });
-            &mut census.vpn
-        };
-        for addr in scan.ready.by_ref() {
-            let host = match addr {
-                IpAddr::V4(ip) => Prefix::V4(Ipv4Prefix::new(ip, 32)),
-                IpAddr::V6(ip) => Prefix::V6(Ipv6Prefix::new(ip, 128)),
-            };
-            if let Some(&len) = self.ranges.cover(&host).last() {
-                census.found.insert(addr, len);
-            }
         }
         if !census.unicast.pending() && !census.vpn.pending() {
             self.inventory
@@ -162,7 +187,7 @@ impl RibManager {
     pub fn with_next_hop_tracking(
         mut self,
         ranges: Vec<Prefix>,
-        inventory: watch::Sender<Arc<HashMap<IpAddr, u8>>>,
+        inventory: watch::Sender<Arc<BTreeMap<IpAddr, NextHopUsage>>>,
         answers: watch::Receiver<NextHopVerdicts>,
     ) -> Self {
         let now = Instant::now();

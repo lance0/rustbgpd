@@ -2866,6 +2866,8 @@ service RibService {
   // this finds the closest installed Loc-RIB ancestor and fails loudly as
   // UNIMPLEMENTED on older daemons.
   rpc LookupBestPath(LookupBestPathRequest) returns (ExplainBestPathResponse);
+  // Outside v1. Continue even after an empty filtered page if a token is set.
+  rpc ListNextHops(ListNextHopsRequest) returns (ListNextHopsResponse);
   rpc ListBlackholeDiscards(ListBlackholeDiscardsRequest) returns (ListBlackholeDiscardsResponse);
   rpc ListFibRoutes(ListFibRoutesRequest) returns (ListFibRoutesResponse);
   // Runtime CRUD for `[[fib_tables]]` (ADR-0061). Hot-applies through the FIB
@@ -3544,6 +3546,30 @@ message ExplainAdvertisedRouteResponse {
   // both checks block admission. Absent if neither blocks admission or the
   // daemon predates this field.
   ExportGateStep prefix_admission = 23;
+}
+
+message ListNextHopsRequest {
+  string address = 1;
+  bool unreachable = 2;
+  string page_token = 3;
+}
+
+message NextHopEntry {
+  string address = 1;
+  optional uint32 table_id = 2; // Recursive lookup table; absent for tracking.
+  string state = 3;
+  string reason = 4;
+  optional uint32 metric = 5;
+  repeated string via = 6;
+  uint64 changed_at = 7; // Unix seconds; zero if not observed yet.
+  uint64 routes = 8;
+  repeated string prefixes = 9; // Up to eight examples for an exact address.
+}
+
+message ListNextHopsResponse {
+  bool tracking_enabled = 1;
+  repeated NextHopEntry entries = 2;
+  string next_page_token = 3;
 }
 
 message ExplainBestPathRequest {

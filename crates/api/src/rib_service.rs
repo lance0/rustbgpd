@@ -39,6 +39,29 @@ use rustbgpd_wire::{
     RpkiValidation, bgpls::BgpLsNlriType,
 };
 
+/// A reflector tracks next hops or a forwarding router resolves them, never both.
+pub type NextHopReader = mpsc::Sender<NextHopQuery>;
+
+/// One seek in the owning actor's ordered address index.
+pub struct NextHopQuery {
+    /// Exact address, or list the index.
+    pub address: Option<IpAddr>,
+    /// Exclusive cursor within the selected index.
+    pub after: Option<(IpAddr, u32)>,
+    /// Reply channel consumed by [`Self::answer`].
+    pub reply: tokio::sync::oneshot::Sender<Vec<proto::NextHopEntry>>,
+}
+
+const HOP_PAGE: usize = 128;
+impl NextHopQuery {
+    /// Return at most one page and a lookahead, even for a sparse filter.
+    pub fn answer(self, rows: impl Iterator<Item = proto::NextHopEntry>) {
+        if !self.reply.is_closed() {
+            let _ = self.reply.send(rows.take(HOP_PAGE + 1).collect());
+        }
+    }
+}
+
 /// Live snapshot provider for daemon-owned BLACKHOLE discard status.
 pub type BlackholeDiscardSnapshotFn =
     std::sync::Arc<dyn Fn() -> Vec<proto::BlackholeDiscard> + Send + Sync + 'static>;
@@ -524,6 +547,7 @@ pub struct RibService {
     /// locally ranked received/best rows and best-path explain rows report
     /// the stored next-hop reachability bit; advertised rows omit it.
     next_hop_tracking_enabled: bool,
+    next_hops: Option<NextHopReader>,
 }
 
 impl RibService {
@@ -549,6 +573,7 @@ impl RibService {
             known_peers: None,
             injection_leases: None,
             next_hop_tracking_enabled: false,
+            next_hops: None,
         }
     }
 
@@ -567,6 +592,7 @@ impl RibService {
             known_peers: None,
             injection_leases: None,
             next_hop_tracking_enabled: false,
+            next_hops: None,
         }
     }
 
@@ -615,7 +641,12 @@ impl RibService {
     /// when `[global.next_hop_tracking]` is enabled at startup. Best-path
     /// explain uses the same bit; advertised rows omit it.
     #[must_use]
-    pub(crate) fn with_next_hop_tracking_enabled(mut self, enabled: bool) -> Self {
+    pub(crate) fn with_next_hop_tracking_enabled(
+        mut self,
+        enabled: bool,
+        reader: Option<NextHopReader>,
+    ) -> Self {
+        self.next_hops = reader;
         self.next_hop_tracking_enabled = enabled;
         self
     }
@@ -3712,6 +3743,56 @@ impl proto::rib_service_server::RibService for RibService {
         Ok(Response::new(response))
     }
 
+    async fn list_next_hops(
+        &self,
+        request: Request<proto::ListNextHopsRequest>,
+    ) -> Result<Response<proto::ListNextHopsResponse>, Status> {
+        let r = request.into_inner();
+        let address = (!r.address.is_empty())
+            .then(|| r.address.parse::<IpAddr>())
+            .transpose()
+            .map_err(|_| Status::invalid_argument("invalid next-hop address"))?;
+        let invalid = || Status::invalid_argument("invalid next-hop page token");
+        let after = if r.page_token.is_empty() {
+            None
+        } else {
+            type Cursor = ((IpAddr, u32), Option<IpAddr>, bool);
+            let (after, filter, unreachable): Cursor = verified_page_token_payload(&r.page_token)
+                .and_then(|s| serde_json::from_str(s).ok())
+                .ok_or_else(invalid)?;
+            if (filter, unreachable) != (address, r.unreachable) {
+                return Err(invalid());
+            }
+            Some(after)
+        };
+        let mut result = proto::ListNextHopsResponse {
+            tracking_enabled: self.next_hop_tracking_enabled,
+            ..Default::default()
+        };
+        if let Some(tx) = &self.next_hops {
+            let read = crate::actor_read::rib_read(tx, |reply| NextHopQuery {
+                address,
+                after,
+                reply,
+            });
+            let mut rows = tokio::time::timeout(crate::actor_read::PEER_MANAGER_READ_TIMEOUT, read)
+                .await
+                .map_err(|_| Status::deadline_exceeded("next-hop read timed out"))??;
+            if rows.len() > HOP_PAGE {
+                rows.pop();
+                let last = &rows[HOP_PAGE - 1];
+                let key = (&last.address, last.table_id.unwrap_or_default());
+                result.next_page_token =
+                    sign_page_token(&serde_json::json!([key, address, r.unreachable]).to_string());
+            }
+            if r.unreachable {
+                rows.retain(|row| row.state == "unreachable");
+            }
+            result.entries = rows;
+        }
+        Ok(Response::new(result))
+    }
+
     async fn explain_best_path(
         &self,
         request: Request<proto::ExplainBestPathRequest>,
@@ -5517,6 +5598,74 @@ mod tests {
 
     use super::*;
     use proto::rib_service_server::RibService as _;
+
+    #[tokio::test]
+    async fn next_hops_cross_empty_filtered_page() {
+        let (track, mut a) = mpsc::channel(1);
+        let service = make_service().with_next_hop_tracking_enabled(true, Some(track));
+        let make = |i: u32| proto::NextHopEntry {
+            address: Ipv4Addr::from(i).to_string(),
+            state: if i <= 128 { "reachable" } else { "unreachable" }.into(),
+            ..Default::default()
+        };
+        let actor = tokio::spawn(async move {
+            let q = a.recv().await.unwrap();
+            q.answer((1..=200).map(make));
+            let q = a.recv().await.unwrap();
+            assert_eq!(q.after, Some((IpAddr::V4(Ipv4Addr::from(128)), 0)));
+            q.answer((129..=200).map(make));
+        });
+        let mut r = proto::ListNextHopsRequest {
+            unreachable: true,
+            ..Default::default()
+        };
+        for count in [0, 72] {
+            let page = service
+                .list_next_hops(Request::new(r.clone()))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(page.tracking_enabled);
+            assert_eq!(page.entries.len(), count);
+            r.page_token = page.next_page_token;
+            assert_eq!(r.page_token.is_empty(), count == 72);
+            if count == 0 {
+                let mut changed = r.clone();
+                changed.unreachable = false;
+                assert_eq!(
+                    service
+                        .list_next_hops(Request::new(changed))
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::InvalidArgument
+                );
+            }
+        }
+        actor.await.unwrap();
+        for (address, token) in [("bad", ""), ("", "not a token")] {
+            let request = proto::ListNextHopsRequest {
+                address: address.into(),
+                page_token: token.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                service
+                    .list_next_hops(Request::new(request))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+        let off = make_service()
+            .list_next_hops(Request::new(proto::ListNextHopsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!off.tracking_enabled);
+        assert_eq!(off.entries, []);
+    }
 
     fn make_service() -> RibService {
         let (tx, _rx) = mpsc::channel(16);

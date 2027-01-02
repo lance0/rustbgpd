@@ -273,7 +273,14 @@ impl Bed {
         let metrics = BgpMetrics::new();
         let gauges = metrics.register_next_hop_tracking();
         tokio::spawn(reader(Arc::clone(&kernel), keys, found));
-        tokio::spawn(run(watched, answers, requests, snapshots, gauges.clone()));
+        tokio::spawn(run(
+            watched,
+            answers,
+            requests,
+            snapshots,
+            gauges.clone(),
+            tokio::sync::mpsc::channel(1).1,
+        ));
         let (tx, rx) = mpsc::channel(64);
         let (queries, query_rx) = mpsc::channel(1);
         let range = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 239, 0, 0), 24));

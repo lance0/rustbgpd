@@ -1958,6 +1958,7 @@ mod tests {
             ".list_orr_topology_nodes(",
             ".list_orr_topology_links(",
             ".list_orr_status(",
+            ".list_next_hops(",
             ".list_conditional_advertisements(",
             ".list_rejected_routes(",
             ".list_pre_policy_routes(",
@@ -1979,6 +1980,12 @@ mod tests {
                 2,
             ),
             ("commands/orr.rs", include_str!("commands/orr.rs"), 1, 1),
+            (
+                "commands/nexthop.rs",
+                include_str!("commands/nexthop.rs"),
+                1,
+                1,
+            ),
             (
                 "commands/conditional_advertisement.rs",
                 include_str!("commands/conditional_advertisement.rs"),
@@ -2012,8 +2019,8 @@ mod tests {
             total_ctors += ctors;
             total_rpcs += rpcs;
         }
-        assert_eq!(total_ctors, 31, "inventoried constructor sites");
-        assert_eq!(total_rpcs, 36, "inventoried listing RPC invocations");
+        assert_eq!(total_ctors, 32, "inventoried constructor sites");
+        assert_eq!(total_rpcs, 37, "inventoried listing RPC invocations");
     }
 
     // `deny(deprecated)` at the crate roots refuses to compile a call to a

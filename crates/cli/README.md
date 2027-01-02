@@ -130,6 +130,7 @@ existing definition. Existing bare commands such as `rbgp neighbor` and
 
 ```bash
 rbgp global       # ASN, router ID, listen port, TCP-AO support
+rbgp nexthop [ADDR] [--unreachable] # tracked and recursive next-hop state
 rbgp health       # core-actor readiness and operational counts
 rbgp health --liveness # authenticated gRPC responsiveness only
 rbgp doctor       # triage checks + redacted support bundle (tar.gz)
@@ -387,6 +388,19 @@ this is `last_error`. It is `null` while connected, before any failure, and
 when the daemon ended the connection, for example to send its tables again.
 `bmp` is unversioned JSON and `--json-version` does not apply. A daemon that
 predates `BmpService.ListCollectors` returns `UNIMPLEMENTED`.
+
+In `nexthop`, each row is one origin for one address: a tracker row has no
+`table_id` and counts observed candidate paths across unicast and VPN; a
+recursive-resolver row has its table id and counts dependent projected routes
+for that table. Tracking and FIB programming are mutually exclusive.
+`--unreachable` returns only
+entries in state `unreachable`. When next-hop tracking is off the human output
+prints `Next-hop tracking: disabled` and still lists resolver entries. With an
+exact address, up to eight dependent prefixes print below each row. `--json`
+prints `tracking_enabled` and `entries`, with `table_id` and `metric` as
+`null` when absent; it follows every page. `nexthop` is unversioned JSON and
+`--json-version` does not apply. A daemon that predates
+`RibService.ListNextHops` returns `UNIMPLEMENTED`.
 
 When the RIB takes more than two seconds or is unavailable, `neighbor`
 (alias `summary`) and peer detail still show managed sessions. `Tx Pfx` shows
@@ -898,7 +912,7 @@ The CLI can decode up to 64 MiB **per response**, not per walk, for unicast,
 FlowSpec, EVPN, VPN, labeled, RTC, BGP-LS, topology, pre-policy and rejected
 routes. The same limit applies to policy and neighbor catalogs, peer groups,
 BFD sessions, restart reports, FIB tables, config diffs and plan or apply
-receipts, `rib blackholes`, `rib fib` without `--limit` and `orr`.
+receipts, `rib blackholes`, `rib fib` without `--limit`, `nexthop` and `orr`.
 `config history` and `config last-reload` keep the 4 MiB default.
 `config effective` allows 384 MiB of TOML plus 6 bytes of protobuf framing.
 If a reply exceeds its limit, a change may already have taken effect. Check

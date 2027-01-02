@@ -211,7 +211,7 @@ pub(crate) async fn rib_summary_read<T>(
     }
 }
 
-async fn rib_read<T, C>(
+pub(crate) async fn rib_read<T, C>(
     tx: &mpsc::Sender<C>,
     build: impl FnOnce(oneshot::Sender<T>) -> C,
 ) -> Result<T, Status> {

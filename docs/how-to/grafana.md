@@ -265,7 +265,9 @@ shutdown latch, which `BgpSessionNotEstablished` deliberately skips;
 tracking](../reference/configuration.md#next-hop-tracking) is enabled.
 Selection falls back to ordinary ranking, so a known-down exit can keep traffic
 until the reader recovers. Check the daemon log and whether the daemon can read
-the Linux main routing table.
+the Linux main routing table. Run `rbgp nexthop ADDR` for the exit named by
+`rbgp rib --prefix PREFIX --explain`. After the last complete answer expires,
+the tracker reports `unknown`, not a confirmed recovery.
 
 The loss alerts use a 10-minute counter-increase window and clear after
 the last increment ages out:

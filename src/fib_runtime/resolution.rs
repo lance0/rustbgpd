@@ -38,7 +38,10 @@ mod linux {
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub(in crate::fib_runtime) struct Index {
         inputs: BTreeMap<FibRouteKey, (u32, FibRouteTarget)>,
-        users: HashMap<Key, BTreeSet<FibRouteKey>>,
+        // Address first for exact reads across tables. Kernel cover ranges
+        // and the pending work queue must keep Key's table-first order.
+        users: BTreeMap<(IpAddr, u32), BTreeSet<FibRouteKey>>,
+        changed_at: HashMap<Key, u64>,
         answers: Arc<HashMap<Key, Option<Cover>>>,
         changed: bool,
         // A full pass can change which kernel routes are ours.
@@ -65,6 +68,11 @@ mod linux {
             resolution: &mut Resolution,
         ) {
             let index = &mut resolution.index;
+            if index.changed {
+                index
+                    .changed_at
+                    .retain(|k, _| index.users.contains_key(&(k.addr, k.table)));
+            }
             if index.users.is_empty() {
                 self.0 = None;
                 if !index.answers.is_empty() {
@@ -93,13 +101,20 @@ mod linux {
             });
             let current = sub.keys.borrow();
             if current.len() == index.users.len()
-                && current.iter().all(|k| index.users.contains_key(k))
+                && current
+                    .iter()
+                    .all(|k| index.users.contains_key(&(k.addr, k.table)))
             {
                 return;
             }
             drop(current);
-            sub.keys
-                .send_replace(Arc::new(index.users.keys().copied().collect()));
+            sub.keys.send_replace(Arc::new(
+                index
+                    .users
+                    .keys()
+                    .map(|&(addr, table)| Key { table, addr })
+                    .collect(),
+            ));
         }
 
         /// The last kernel read failed: routes follow older answers, if any.
@@ -153,15 +168,21 @@ mod linux {
                 return;
             }
             let previous = std::mem::replace(&mut self.index.answers, snapshot.routes);
+            let now = kernel_next_hop::now_secs();
             let mut lost = Vec::new();
             let mut found = Vec::new();
-            for (key, users) in &self.index.users {
-                let answer = self.index.answers.get(key);
-                let before = previous.get(key);
+            for (&(addr, table), users) in &self.index.users {
+                let key = Key { table, addr };
+                let answer = self.index.answers.get(&key);
+                let before = previous.get(&key);
+                if answer.is_some() {
+                    self.index.changed_at.entry(key).or_insert(now);
+                }
                 if answer == before {
                     continue;
                 }
-                self.index.pending.insert(*key);
+                self.index.changed_at.insert(key, now);
+                self.index.pending.insert(key);
                 match (
                     before.map(|c| usable(c.as_ref())),
                     answer.map(|c| usable(c.as_ref())),
@@ -222,7 +243,7 @@ mod linux {
                 };
                 for &key in index
                     .users
-                    .get(&next)
+                    .get(&(next.addr, next.table))
                     .into_iter()
                     .flat_map(|users| users.range((start, Unbounded)))
                 {
@@ -239,11 +260,48 @@ mod linux {
         /// The BGP next hops of all tracked routes, also of those that wait or
         /// have no path.
         pub(in crate::fib_runtime) fn next_hops(&self) -> impl Iterator<Item = IpAddr> + '_ {
-            self.index.users.keys().map(|key| key.addr)
+            self.index.users.keys().map(|key| key.0)
         }
     }
 
     impl Index {
+        pub(in crate::fib_runtime) fn read(&self, query: rustbgpd_api::rib_service::NextHopQuery) {
+            use std::ops::Bound::{Excluded, Included, Unbounded};
+            let exact = query.address;
+            let start = query.after.map_or_else(
+                || exact.map_or(Unbounded, |addr| Included((addr, 0))),
+                Excluded,
+            );
+            let end = exact.map_or(Unbounded, |addr| Included((addr, u32::MAX)));
+            query.answer(
+                self.users
+                    .range((start, end))
+                    .map(|(&(addr, table), users)| {
+                        let key = Key { table, addr };
+                        let answer = self.answers.get(&key);
+                        let state = match answer.map(|c| usable(c.as_ref())) {
+                            None => ("unknown", PENDING),
+                            Some(Ok(_)) => ("reachable", "resolved"),
+                            Some(Err(reason)) => ("unreachable", reason),
+                        };
+                        let prefixes = if exact.is_some() {
+                            users.iter().take(8).map(|k| k.prefix.to_string()).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        kernel_next_hop::entry(
+                            key.addr,
+                            Some(key.table),
+                            answer.and_then(Option::as_ref),
+                            state,
+                            self.changed_at.get(&key).copied().unwrap_or_default(),
+                            users.len() as u64,
+                            prefixes,
+                        )
+                    }),
+            );
+        }
+
         pub(in crate::fib_runtime) fn recheck_own_rows(&mut self) {
             self.changed = true;
             self.own_changed = true;
@@ -252,10 +310,7 @@ mod linux {
         fn forget(&mut self, key: FibRouteKey) {
             if let Some((table, target)) = self.inputs.remove(&key) {
                 for hop in &target.next_hops {
-                    let lookup = Key {
-                        table,
-                        addr: hop.addr,
-                    };
+                    let lookup = (hop.addr, table);
                     if let Some(users) = self.users.get_mut(&lookup) {
                         users.remove(&key);
                         if users.is_empty() {
@@ -270,10 +325,7 @@ mod linux {
         fn track(&mut self, key: FibRouteKey, table: u32, target: &FibRouteTarget) {
             for hop in &target.next_hops {
                 if !is_ipv6_link_local(hop.addr) {
-                    let lookup = Key {
-                        table,
-                        addr: hop.addr,
-                    };
+                    let lookup = (hop.addr, table);
                     let users = self.users.entry(lookup).or_default();
                     self.changed |= users.is_empty();
                     users.insert(key);
@@ -504,7 +556,10 @@ mod linux {
             addr: "198.51.100.10".parse().unwrap(),
         };
         let mut resolution = Resolution::default();
-        resolution.index.users.insert(key, BTreeSet::new());
+        resolution
+            .index
+            .users
+            .insert((key.addr, key.table), BTreeSet::new());
         let (keys, _requests) = watch::channel(Arc::default());
         let (published, updates) = watch::channel(Snapshot::default());
         let mut source = Source(Some(Subscription {
@@ -525,6 +580,58 @@ mod linux {
             &mut resolution,
         );
         assert!(!source.failing());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn next_hop_view_counts_blocked_routes_and_keeps_table_identity() {
+        use crate::test_support::{fib_route_key, ip};
+        let mut resolution = Resolution::default();
+        let addr = ip("203.0.113.1");
+        for n in 0..17 {
+            let prefix = Prefix::V4(rustbgpd_wire::Ipv4Prefix::new([192, 0, 2, n].into(), 32));
+            resolution
+                .index
+                .track(fib_route_key(prefix), 42, &FibRouteTarget::single(addr));
+        }
+        let key = Key { table: 42, addr };
+        resolution.update(Snapshot {
+            routes: Arc::new(HashMap::from([(key, None)])),
+            started: None,
+            completed: Some(tokio::time::Instant::now()),
+            degraded: false,
+        });
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        resolution
+            .index
+            .read(rustbgpd_api::rib_service::NextHopQuery {
+                address: Some(addr),
+                after: None,
+                reply,
+            });
+        let row = rx.try_recv().unwrap().pop().unwrap();
+        assert_eq!(
+            (row.table_id, row.routes, row.prefixes.len()),
+            (Some(42), 17, 8)
+        );
+        assert_eq!(row.reason, "next_hop_no_route");
+        assert_eq!(row.state, "unreachable");
+        // Continue within one address, not into another table's next address.
+        for (ip, table) in [(addr, 99), (ip("203.0.113.2"), 43)] {
+            resolution.index.users.insert((ip, table), BTreeSet::new());
+        }
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        resolution
+            .index
+            .read(rustbgpd_api::rib_service::NextHopQuery {
+                address: Some(addr),
+                after: Some((addr, 42)),
+                reply,
+            });
+        let rows = rx.try_recv().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].table_id, Some(99));
+        assert_eq!(rows[0].state, "unknown");
     }
 
     /// Linux can refuse the replacement after a change of `protocol`. The old

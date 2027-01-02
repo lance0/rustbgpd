@@ -431,6 +431,8 @@ pub(crate) struct MockState {
     pub(crate) orr_link_page_requests: Mutex<Vec<server_proto::ListOrrTopologyLinksRequest>>,
     pub(crate) orr_link_pages: Mutex<Vec<server_proto::ListOrrTopologyLinksResponse>>,
     pub(crate) last_list_orr_status: Mutex<Option<server_proto::ListOrrStatusRequest>>,
+    pub(crate) next_hop_requests: Mutex<Vec<server_proto::ListNextHopsRequest>>,
+    pub(crate) next_hop_pages: Mutex<Vec<server_proto::ListNextHopsResponse>>,
     // Policy / neighbor-set / chain captures used by the policy.rs +
     // neighbor_set.rs CLI tests.
     pub(crate) last_set_policy: Mutex<Option<server_proto::SetPolicyRequest>>,
@@ -3034,6 +3036,23 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
             .cloned()
             .map(Response::new)
             .ok_or_else(|| Status::invalid_argument("unexpected topology link page request"))
+    }
+
+    async fn list_next_hops(
+        &self,
+        request: Request<server_proto::ListNextHopsRequest>,
+    ) -> Result<Response<server_proto::ListNextHopsResponse>, Status> {
+        let mut requests = self.state.next_hop_requests.lock().await;
+        requests.push(request.into_inner());
+        let pages = self.state.next_hop_pages.lock().await;
+        if pages.is_empty() {
+            return Ok(Response::new(server_proto::ListNextHopsResponse::default()));
+        }
+        pages
+            .get(requests.len() - 1)
+            .cloned()
+            .map(Response::new)
+            .ok_or_else(|| Status::invalid_argument("unexpected next-hop page request"))
     }
 
     async fn list_orr_status(

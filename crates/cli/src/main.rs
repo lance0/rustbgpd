@@ -563,6 +563,16 @@ enum Command {
     /// Show RFC 9107 ORR per-vantage status (resolution, SPF reach, peers)
     Orr,
 
+    /// Show next-hop state from tracking and recursive resolution
+    Nexthop {
+        /// Next-hop address (omit to list every known next hop)
+        address: Option<String>,
+
+        /// Show only unreachable next hops
+        #[arg(long)]
+        unreachable: bool,
+    },
+
     /// Compare live RIB views against an external snapshot (read-only)
     Diff {
         #[command(subcommand)]
@@ -3725,6 +3735,7 @@ const SCOPED_GLOBALS: &[(&str, ScopedGlobal)] = &[
         "json_version",
         ScopedGlobal::Except(&[
             "bmp",
+            "nexthop",
             "completions",
             "config diff",
             "config check",
@@ -3854,7 +3865,7 @@ const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Inspect",
         &[
-            "global", "neighbor", "bfd", "bmp", "rpki", "topology", "orr",
+            "global", "neighbor", "bfd", "bmp", "rpki", "topology", "orr", "nexthop",
         ],
     ),
     ("Routes", &["rib", "flowspec", "evpn", "vrf", "diff"]),
@@ -5248,6 +5259,7 @@ fn validate_json_version(cli: &Cli) -> Result<(), CliError> {
         | Command::PrepareRestart { .. }
         | Command::MrtDump
         | Command::Bmp
+        | Command::Nexthop { .. }
         | Command::Metrics
         | Command::Top { .. }
         | Command::Completions { .. }
@@ -7322,6 +7334,10 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             TopologyAction::Links => commands::topology::links(connection, json).await,
         },
         Command::Orr => commands::orr::status(connection, json).await,
+        Command::Nexthop {
+            address,
+            unreachable,
+        } => commands::nexthop::list(connection, address.as_deref(), unreachable, json).await,
         Command::Watch { address, family } => {
             let family_val = resolve_family(&family, &[])?;
             commands::watch::run(connection, address, family_val, json).await

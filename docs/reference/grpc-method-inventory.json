@@ -6,10 +6,10 @@
   "additional_protos": [
     "proto/github.com/openconfig/gnmi/proto/gnmi/gnmi.proto"
   ],
-  "method_count": 137,
+  "method_count": 138,
   "tier_counts": {
     "read": 1,
-    "sensitive_read": 78,
+    "sensitive_read": 79,
     "mutating": 21,
     "operator_only": 37
   },
@@ -102,6 +102,7 @@
     { "service": "rustbgpd.v1.RibService", "method": "ListOrrTopologyNodes", "path": "/rustbgpd.v1.RibService/ListOrrTopologyNodes", "tier": "sensitive_read" },
     { "service": "rustbgpd.v1.RibService", "method": "ListOrrTopologyLinks", "path": "/rustbgpd.v1.RibService/ListOrrTopologyLinks", "tier": "sensitive_read" },
     { "service": "rustbgpd.v1.RibService", "method": "ListOrrStatus", "path": "/rustbgpd.v1.RibService/ListOrrStatus", "tier": "sensitive_read" },
+    { "service": "rustbgpd.v1.RibService", "method": "ListNextHops", "path": "/rustbgpd.v1.RibService/ListNextHops", "tier": "sensitive_read" },
     { "service": "rustbgpd.v1.BfdService", "method": "GetBfdSessions", "path": "/rustbgpd.v1.BfdService/GetBfdSessions", "tier": "sensitive_read" },
     { "service": "rustbgpd.v1.BmpService", "method": "ListCollectors", "path": "/rustbgpd.v1.BmpService/ListCollectors", "tier": "sensitive_read" },
     { "service": "rustbgpd.v1.RpkiService", "method": "ValidateRouteOrigin", "path": "/rustbgpd.v1.RpkiService/ValidateRouteOrigin", "tier": "sensitive_read" },
