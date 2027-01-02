@@ -3,9 +3,9 @@
 > **Document class: REFERENCE.**
 
 This reference documents rustbgpd's gRPC API.
-rustbgpd exposes thirteen native `rustbgpd.v1` gRPC services (Global, Config,
-Neighbor, Policy, PeerGroup, Rib, BFD, RPKI, Event, Injection, Control, Evpn,
-Vrf) plus the
+rustbgpd exposes fourteen native `rustbgpd.v1` gRPC services (Global, Config,
+Neighbor, Policy, PeerGroup, Rib, BFD, BMP, RPKI, Event, Injection, Control,
+Evpn, Vrf) plus the
 `gnmi.gNMI` OpenConfig service over one or more configured listeners. The
 gNMI surface is telemetry (`Capabilities` / `Get` / `Subscribe`) plus an
 `operator_only` `Set` subset — transaction-backed create/update/delete for static
@@ -137,6 +137,7 @@ code 1. Set the channel's default authority to a host name:
 | `PeerGroupService` | `ListPeerGroups`, `GetPeerGroup`, `SetPeerGroup`, `DeletePeerGroup`, `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` | Peer-group CRUD and neighbor membership assignment |
 | `RibService` | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListFlowSpecRoutes`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `SetFibTable`, `DeleteFibTable`, `ListRouteEvents` | Query-only RIB route surfaces (incl. EVPN, BGP-LS, VPNv4/v6, RT-Constrain, and labeled-unicast), the RFC 9107 ORR / BGP-LS topology read surface (`ListOrrTopologyNodes` / `ListOrrTopologyLinks` / `ListOrrStatus`), BLACKHOLE discard status, paginated FIB status, runtime FIB-table CRUD, exact explain plus outside-v1 global LPM, and recent route-event history; live route streaming is owned by `EventService.WatchEvents` |
 | `BfdService` | `GetBfdSessions` | BFD session inspection (single-hop and multihop) for configured static neighbors, interface-only bindings and dynamic-range sessions |
+| `BmpService` | `ListCollectors` | Configured BMP collectors with connection state and last error |
 | `RpkiService` | `ValidateRouteOrigin`, `ListCaches`, `ListVrps`, `LookupAspa`, `VerifyAsPath` | Bounded point validation, configured RTR-cache accepted-epoch inventory, and paged effective VRP table listing, plus the outside-v1 ASPA diagnostics: a bounded merged-provider lookup for one customer ASN and a literal AS_PATH verification with an explicit local role and neighbor ASN |
 | `EventService` | `WatchEvents`, `ListEvpnEvents`, `ListSessionEvents`, `ListPolicyEvents` | Unified live stream for route, session lifecycle, BGP NOTIFICATION metadata, policy mutation, EVPN route events, BFD session events, and FIB / BLACKHOLE dataplane status-row summary events, with `stream_lagged` warnings for bounded-source backpressure; plus bounded after-the-fact EVPN, session-lifecycle, and policy-mutation history. Per-MAC EVPN dataplane categories remain follow-up work |
 | `InjectionService` | `AddPath`, `DeletePath`, `ListPathExportDispositions`, `BatchListPathExportDispositions`, `ListFlowSpecExportDispositions`, `BatchListFlowSpecExportDispositions`, `AddFlowSpec`, `DeleteFlowSpec`, `AddLeasedPath`, `AddLeasedFlowSpec`, `RenewLease`, `ListInjectionLeases`, `ListLeasedKeys`, `IssueMutationWindow`, `AddGuardedFlowSpec`, `DeleteGuardedFlowSpec`, `RenewGuardedLease`, `MarkReplayComplete`, `AddEvpnRoute`, `DeleteEvpnRoute` | Programmatic route, FlowSpec, and EVPN injection, with optional owner leases, guarded FlowSpec mutations and a controller replay-complete signal |
@@ -166,6 +167,7 @@ tier.
 | `PeerGroupService` | — | `ListPeerGroups`, `GetPeerGroup` | `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` | `SetPeerGroup`, `DeletePeerGroup` |
 | `RibService` | — | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `ListRouteEvents`, `ListFlowSpecRoutes`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus` | `SetFibTable`, `DeleteFibTable` | — |
 | `BfdService` | — | `GetBfdSessions` | — | — |
+| `BmpService` | — | `ListCollectors` | — | — |
 | `RpkiService` | — | `ValidateRouteOrigin`, `LookupAspa`, `VerifyAsPath`, `ListCaches`, `ListVrps` | — | — |
 | `EventService` | — | `WatchEvents`, `ListEvpnEvents`, `ListSessionEvents`, `ListPolicyEvents` | — | — |
 | `InjectionService` | — | `ListPathExportDispositions`, `BatchListPathExportDispositions`, `ListFlowSpecExportDispositions`, `BatchListFlowSpecExportDispositions`, `ListInjectionLeases`, `ListLeasedKeys` | — | `AddPath`, `DeletePath`, `AddFlowSpec`, `DeleteFlowSpec`, `AddLeasedPath`, `AddLeasedFlowSpec`, `RenewLease`, `IssueMutationWindow`, `AddGuardedFlowSpec`, `DeleteGuardedFlowSpec`, `RenewGuardedLease`, `MarkReplayComplete`, `AddEvpnRoute`, `DeleteEvpnRoute` |
@@ -361,6 +363,7 @@ for `grpc_authz` logs and the related Prometheus metrics live in
 | `EvpnService` | `GetEvpnRuntime`, `ListEvpnInstances`, `ListEvpnNexthops`, `ListEthernetSegments`, `ListIpVrfs`, `ListManagedNetdevs`, `GetIpVrf`, `ListDuplicateMacQuarantines` | `ClearDuplicateMacQuarantine`, `SetEthernetSegmentDrain`, `ApplyEvpnRuntime` |
 | `VrfService` | `ListVrfs` | None |
 | `BfdService` | `GetBfdSessions` | None |
+| `BmpService` | `ListCollectors` | None |
 | `RpkiService` | `ValidateRouteOrigin`, `ListCaches`, `ListVrps`, `LookupAspa`, `VerifyAsPath` | None |
 | `gnmi.gNMI` | `Capabilities`, `Get`, `Subscribe` | `Set` (operator-only; transaction-backed OpenConfig subset — static numbered-neighbor `neighbor-address`/`peer-as`/`description`/`peer-group` create/update/delete, peer-group catalog entries, dynamic-neighbor prefixes, and the commit-confirmed extension via ADR-0076; unsupported paths return `UNIMPLEMENTED`) |
 | `InjectionService` | `ListInjectionLeases`, `ListLeasedKeys`, `ListPathExportDispositions`, `BatchListPathExportDispositions`, `ListFlowSpecExportDispositions`, `BatchListFlowSpecExportDispositions` | `AddPath`, `DeletePath`, `AddFlowSpec`, `DeleteFlowSpec`, `AddLeasedPath`, `AddLeasedFlowSpec`, `RenewLease`, `IssueMutationWindow`, `AddGuardedFlowSpec`, `DeleteGuardedFlowSpec`, `RenewGuardedLease`, `MarkReplayComplete`, `AddEvpnRoute`, `DeleteEvpnRoute` |
@@ -7212,6 +7215,28 @@ separate RPC.
 An administratively disabled neighbor runs no BFD session and has no row here;
 enabling it starts BFD when BFD is configured for it. A disabled interface-only
 neighbor stays silent when it learns its first address.
+
+---
+
+## BmpService
+
+`ListCollectors` is a `sensitive_read`, outside-v1 read of the configured BMP
+collectors. Rows follow the configured collector order and use the same
+`address` text as the `collector` label on the BMP Prometheus metrics.
+`connected` is true while the daemon has an established BMP connection to that
+collector. `last_error` (field 3) says why the last attempt failed or the last
+connection ended. It is absent while connected, before any failure, and when
+the daemon ended the connection, for example to send its tables again. An
+accepted live change lists its collectors at once, as not connected, even
+while the change waits for the RIB. The snapshot does not wait on a collector
+or on the BMP manager actor.
+
+```bash
+rbgp bmp
+
+grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
+  -d '{}' localhost:50051 rustbgpd.v1.BmpService/ListCollectors
+```
 
 ---
 

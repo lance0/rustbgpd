@@ -2603,6 +2603,16 @@ availability, policy matchability, or a startup gate.
 
 ### BMP collector unreachable
 
+`bmp_collector_connected{collector}` is `1` while a collector connection is
+established and `0` from startup or after a disconnect. `rbgp bmp` shows the
+same state for every configured collector together with its last error. The
+gauge series is removed when a live change removes the collector.
+
+A collector host that loses power or its network closes nothing, so it stays
+`1` until TCP gives up: about 15 minutes by Linux defaults while there is
+something to send, and without a limit while there is not. Monitor such a host
+itself too.
+
 Each BMP client reconnects independently with backoff (default
 `reconnect_interval` = 30s). During disconnection, BMP events for that
 collector are dropped. No routing state is affected — BMP is purely
@@ -4478,6 +4488,7 @@ and the daemon logs are the durable record.
 | `bmp_stream_diverged{peer}` | 1 while Peer Up is pending or a dropped Route Monitoring event requires a Peer Down/Peer Up reset. Clears when Peer Up is queued or the session ends. Removed when the peer is deleted |
 | `bmp_switch_pending` | 1 from the moment a SIGHUP or config transaction accepts a changed BMP collector set until the background switch applies the newest settings to the RIB, BGP sessions and BMP manager; 0 at startup and once settled. Exported on every instance. A reload or transaction reports configuration success while it is 1; `rbgp doctor` reports the same state as `bmp.switch_pending` |
 | `bmp_loc_rib_source_drops_total{event,reason}` | Loc-RIB source losses across all collectors. `route_monitoring` with `encode_error` counts each live or dump announcement that could not be encoded. A withdrawal replaces it, but the selected route still counts in statistics. A failed live handoff (`channel_full` or `channel_closed`) invalidates Loc-RIB collector connections so they can restart with a fresh dump. A `stats` loss skips one periodic report only. |
+| `bmp_collector_connected{collector}` | Whether a BMP connection to this configured collector is established: `1` connected, `0` not connected. Present from startup for every configured collector and removed when a live change removes it. `rbgp bmp` shows the same state with the last error |
 | `bmp_collector_drops_total{collector,phase,reason}` | A queue or table dump failure on one collector. `phase="fan_out"` with `channel_full` or `channel_closed` closes that connection without BMP Termination. The client retries after one second. `phase="rib_in_post_dump"` covers both Adj-RIB-In tables and closes the connection on failure. `phase="loc_rib_dump"` suspends that view until reconnect, except that `live_buffer_full` closes the connection. On reconnect the daemon replays Peer Up and rebuilds the configured [tables](#bmp-collector-unreachable). Live changes can arrive before End-of-RIB |
 | `bmp_control_event_drops_total{collector,kind,reason}` | Collector lifecycle transitions that failed to reach the BMP manager. `kind` is `collector_connected`, `collector_bootstrap_complete`, or `collector_disconnected`; `reason` is `channel_full`, `channel_closed`, or (for the connected and bootstrap kinds only) `channel_timeout`. Any increase means manager state may not match the collector connection lifecycle |
 | `bmp_replay_attempts_total{collector}` | Peer Up cache replay attempts on a collector's initial connection and each reconnect, including attempts with an empty cache |
@@ -4514,7 +4525,9 @@ fires `BmpSourceDrops`, `BmpLocRibSourceDrops`, `BmpCollectorDrops`, and
 `BmpControlEventDrops` on any 10-minute increase of the corresponding loss
 counters. `BmpStreamDiverged` fires when the new gauge remains 1 for five
 minutes, identifying a repair that has not completed rather than a historical
-drop that already recovered.
+drop that already recovered. `BmpCollectorDisconnected` fires when
+`bmp_collector_connected{collector}` stays 0 for five minutes; removing the
+collector removes the series and resolves the alert.
 
 ### MRT
 

@@ -3199,6 +3199,38 @@ tests:
         alertname: BmpLocRibSourceDrops
         exp_alerts: []
 
+  # ── BmpCollectorDisconnected ──────────────────────────────
+  # A collector that never connects stays 0 and fires after five minutes; a
+  # connected collector stays silent; removing the series resolves the alert.
+  - interval: 1m
+    input_series:
+      - series: 'bmp_collector_connected{collector="192.0.2.10:11019", instance="edge1:9179"}'
+        values: "0x8"
+      - series: 'bmp_collector_connected{collector="192.0.2.11:11019", instance="edge1:9179"}'
+        values: "1x8"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BmpCollectorDisconnected
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: BmpCollectorDisconnected
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              collector: 192.0.2.10:11019
+              instance: edge1:9179
+            exp_annotations:
+              summary: BMP collector 192.0.2.10:11019 is disconnected
+              description: >-
+                rustbgpd on edge1:9179 has had no BMP connection to collector
+                192.0.2.10:11019 for 5 minutes. Run rbgp bmp for the daemon's
+                connection state and last connection error, and check the
+                collector and the path to it. BGP sessions and routing are
+                unaffected; BMP monitoring is missing for this collector.
+      - eval_time: 21m
+        alertname: BmpCollectorDisconnected
+        exp_alerts: []
+
   # ── BmpCollectorDrops ─────────────────────────────────────
   # Per-collector identity is the listener socket address; phase/reason are
   # the bounded vocabularies from the BMP manager. The reset-then-increment

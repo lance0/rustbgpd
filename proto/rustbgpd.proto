@@ -2927,6 +2927,33 @@ service BfdService {
 }
 
 // ---------------------------------------------------------------------------
+// BmpService — BMP collector connection diagnostics (outside narrow v1)
+// ---------------------------------------------------------------------------
+
+service BmpService {
+  // List configured BMP collectors with connection state and the reason of
+  // the last failed attempt or lost connection.
+  rpc ListCollectors(ListBmpCollectorsRequest) returns (ListBmpCollectorsResponse);
+}
+
+message ListBmpCollectorsRequest {}
+
+message BmpCollectorState {
+  // Configured collector socket address in canonical form, the same
+  // collector label the BMP Prometheus metrics use.
+  string address = 1;
+  // Whether a BMP connection to this collector is established.
+  bool connected = 2;
+  // Why the last attempt failed or the last connection ended. Absent while
+  // connected, before any failure, and when the daemon ended the connection.
+  optional string last_error = 3;
+}
+
+message ListBmpCollectorsResponse {
+  repeated BmpCollectorState collectors = 1;
+}
+
+// ---------------------------------------------------------------------------
 // RpkiService — bounded RPKI validation diagnostics (outside narrow v1)
 // ---------------------------------------------------------------------------
 

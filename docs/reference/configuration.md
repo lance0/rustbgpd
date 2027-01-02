@@ -6883,11 +6883,13 @@ reply does not change afterward. Check `bmp_switch_pending` for the
 current state (1 while switching, 0 once installed). This reports
 local setup, not whether the remote collector is reachable.
 A stalled connection may close before it can receive Termination.
-Run `journalctl -u rustbgpd -f` and look for `connected to BMP collector`
-with the right address. That confirms a TCP connection, not delivery.
-On the collector, check for Initiation, Peer Up for established peers
-and Route Monitoring when a matching update arrives. `rbgp doctor`
-tests TCP from the CLI host only, not the daemon's connection.
+`rbgp bmp` lists each configured collector with its daemon-side connection
+state and last error. `bmp_collector_connected{collector}` is `1` while
+connected and `0` while not. Run `journalctl -u rustbgpd -f`
+and look for `connected to BMP collector` with the right address. That confirms
+a TCP connection, not delivery. On the collector, check for Initiation, Peer Up
+for established peers and Route Monitoring when a matching update arrives.
+`rbgp doctor` tests TCP from the CLI host only, not the daemon's connection.
 
 Optional. Configures BMP (BGP Monitoring Protocol, RFC 7854 + RFC 8671 +
 RFC 9069) export to external collectors. rustbgpd acts as a BMP client, initiating TCP

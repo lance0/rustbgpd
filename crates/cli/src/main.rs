@@ -470,6 +470,9 @@ enum Command {
         action: Option<BfdAction>,
     },
 
+    /// Show configured BMP collectors and their connection state
+    Bmp,
+
     /// Inspect RPKI caches and validate origins or AS paths
     Rpki {
         #[command(subcommand)]
@@ -3720,6 +3723,7 @@ const SCOPED_GLOBALS: &[(&str, ScopedGlobal)] = &[
     (
         "json_version",
         ScopedGlobal::Except(&[
+            "bmp",
             "completions",
             "config diff",
             "config check",
@@ -3848,7 +3852,9 @@ fn scope_globals(mut command: clap::Command, completions: bool) -> clap::Command
 const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Inspect",
-        &["global", "neighbor", "bfd", "rpki", "topology", "orr"],
+        &[
+            "global", "neighbor", "bfd", "bmp", "rpki", "topology", "orr",
+        ],
     ),
     ("Routes", &["rib", "flowspec", "evpn", "vrf", "diff"]),
     ("Policy", &["policy", "neighbor-set"]),
@@ -5240,6 +5246,7 @@ fn validate_json_version(cli: &Cli) -> Result<(), CliError> {
         | Command::Doctor { .. }
         | Command::PrepareRestart { .. }
         | Command::MrtDump
+        | Command::Bmp
         | Command::Metrics
         | Command::Top { .. }
         | Command::Completions { .. }
@@ -7278,6 +7285,8 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             }
             None => commands::bfd::list(connection, json).await,
         },
+
+        Command::Bmp => commands::bmp::list(connection, json).await,
 
         Command::Rpki { action } => match action {
             RpkiAction::Caches => commands::rpki::caches(connection, json).await,

@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::codec;
+use crate::status::BmpClientStatusGuard;
 use crate::types::{BmpClientConfig, BmpControlEvent};
 
 /// Write timeout for BMP collector TCP writes.
@@ -43,6 +44,7 @@ pub struct BmpClient {
     metrics: BgpMetrics,
     reconnect_shutdown: Option<watch::Receiver<bool>>,
     termination_reason: Option<Arc<AtomicU16>>,
+    status: Option<BmpClientStatusGuard>,
 }
 
 impl BmpClient {
@@ -64,6 +66,7 @@ impl BmpClient {
         backoff: &mut Duration,
         max_backoff: Duration,
     ) -> bool {
+        self.record_disconnected();
         self.notify_disconnected(
             self.config.collector_id,
             self.config.collector_addr,
@@ -109,11 +112,7 @@ impl BmpClient {
                 mpsc::error::TrySendError::Full(_) => "channel_full",
                 mpsc::error::TrySendError::Closed(_) => "channel_closed",
             };
-            self.metrics.record_bmp_control_event_drop(
-                &collector_addr.to_string(),
-                "collector_disconnected",
-                reason,
-            );
+            self.record_control_drop("collector_disconnected", reason);
         }
     }
 
@@ -207,6 +206,7 @@ impl BmpClient {
         W: AsyncWrite + Unpin,
     {
         if let Err(error) = Self::write_all_with_timeout(stream, message).await {
+            self.record_error(&error);
             warn!(collector = %self.config.collector_addr, %error, "failed to send BMP Initiation");
             return if self
                 .wait_post_connect_retry_or_terminate(stream, false, shutdown, backoff, max_backoff)
@@ -225,6 +225,7 @@ impl BmpClient {
         W: AsyncWrite + Unpin,
     {
         if let Err(error) = Self::write_all_with_timeout(stream, message).await {
+            self.record_error(&error);
             warn!(collector = %self.config.collector_addr, %error, "BMP write failed, reconnecting");
             return PostConnectWriteOutcome::Retry;
         }
@@ -248,6 +249,44 @@ impl BmpClient {
             metrics,
             reconnect_shutdown: None,
             termination_reason: None,
+            status: None,
+        }
+    }
+
+    /// Own this client generation's collector status row.
+    #[must_use]
+    pub fn with_collector_status(mut self, status: BmpClientStatusGuard) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    fn record_error(&self, error: impl std::fmt::Display) {
+        if let Some(status) = &self.status {
+            status.failed(error);
+        }
+    }
+
+    fn record_connected(&self) {
+        if let Some(status) = &self.status {
+            status.connected();
+        }
+    }
+
+    fn record_disconnected(&self) {
+        if let Some(status) = &self.status {
+            status.disconnected();
+        }
+    }
+
+    fn record_control_drop(&self, kind: &str, reason: &str) {
+        if let Some(status) = &self.status {
+            status.record_control_drop(kind, reason);
+        } else {
+            self.metrics.record_bmp_control_event_drop(
+                &self.config.collector_addr.to_string(),
+                kind,
+                reason,
+            );
         }
     }
 
@@ -293,11 +332,12 @@ impl BmpClient {
             .unwrap_or(fallback_shutdown_rx);
 
         'reconnect: loop {
-            let Some(mut stream) = connect_with_reconnect_shutdown(
+            let Some(mut stream) = connect_with_reconnect_shutdown_observed(
                 addr,
                 max_backoff,
                 &mut reconnect_shutdown,
                 TcpStream::connect,
+                |error| self.record_error(error),
             )
             .await
             else {
@@ -338,11 +378,8 @@ impl BmpClient {
                 Ok(Ok(())) => match tokio::time::timeout(CONTROL_TIMEOUT, bootstrap_rx).await {
                     Ok(Ok(bootstrap)) => bootstrap,
                     Ok(Err(_)) => {
-                        self.metrics.record_bmp_control_event_drop(
-                            &addr.to_string(),
-                            "collector_connected",
-                            "channel_closed",
-                        );
+                        self.record_control_drop("collector_connected", "channel_closed");
+                        self.record_error("BMP manager dropped bootstrap acknowledgement");
                         warn!(collector = %addr, "BMP manager dropped bootstrap acknowledgement");
                         if self
                             .wait_post_connect_retry_or_terminate(
@@ -359,11 +396,8 @@ impl BmpClient {
                         continue;
                     }
                     Err(_) => {
-                        self.metrics.record_bmp_control_event_drop(
-                            &addr.to_string(),
-                            "collector_connected",
-                            "channel_timeout",
-                        );
+                        self.record_control_drop("collector_connected", "channel_timeout");
+                        self.record_error("BMP manager bootstrap acknowledgement timed out");
                         warn!(collector = %addr, "BMP manager bootstrap acknowledgement timed out");
                         if self
                             .wait_post_connect_retry_or_terminate(
@@ -381,11 +415,8 @@ impl BmpClient {
                     }
                 },
                 Ok(Err(_)) => {
-                    self.metrics.record_bmp_control_event_drop(
-                        &addr.to_string(),
-                        "collector_connected",
-                        "channel_closed",
-                    );
+                    self.record_control_drop("collector_connected", "channel_closed");
+                    self.record_error("BMP control channel closed");
                     if self
                         .wait_post_connect_retry_or_terminate(
                             &mut stream,
@@ -401,11 +432,8 @@ impl BmpClient {
                     continue;
                 }
                 Err(_) => {
-                    self.metrics.record_bmp_control_event_drop(
-                        &addr.to_string(),
-                        "collector_connected",
-                        "channel_timeout",
-                    );
+                    self.record_control_drop("collector_connected", "channel_timeout");
+                    self.record_error("BMP control channel send timed out");
                     warn!(collector = %addr, "BMP control channel send timed out");
                     if self
                         .wait_post_connect_retry_or_terminate(
@@ -422,6 +450,9 @@ impl BmpClient {
                     continue;
                 }
             };
+            // Only now does the collector get messages. Before, a collector that
+            // never gets this far would look connected on every attempt.
+            self.record_connected();
             for message in bootstrap.messages {
                 if Self::generation_closed(&rx, &reconnect_shutdown) {
                     if self
@@ -441,6 +472,7 @@ impl BmpClient {
                     continue 'reconnect;
                 }
                 if let Err(e) = Self::write_all_with_timeout(&mut stream, &message).await {
+                    self.record_error(&e);
                     warn!(collector = %addr, error = %e, "failed to write BMP bootstrap");
                     if self
                         .close_generation_and_retry(
@@ -491,11 +523,7 @@ impl BmpClient {
                     post_connect_backoff = Duration::from_secs(1).min(max_backoff);
                 }
                 Ok(Err(_)) => {
-                    self.metrics.record_bmp_control_event_drop(
-                        &addr.to_string(),
-                        "collector_bootstrap_complete",
-                        "channel_closed",
-                    );
+                    self.record_control_drop("collector_bootstrap_complete", "channel_closed");
                     if self
                         .close_generation_and_retry(
                             rx,
@@ -513,11 +541,7 @@ impl BmpClient {
                     continue;
                 }
                 Err(_) => {
-                    self.metrics.record_bmp_control_event_drop(
-                        &addr.to_string(),
-                        "collector_bootstrap_complete",
-                        "channel_timeout",
-                    );
+                    self.record_control_drop("collector_bootstrap_complete", "channel_timeout");
                     if self
                         .close_generation_and_retry(
                             rx,
@@ -544,7 +568,14 @@ impl BmpClient {
                 let event = tokio::select! {
                     biased;
                     read = stream.read(&mut discard) => match read {
-                        Ok(0) | Err(_) => Err(()),
+                        Ok(0) => {
+                            self.record_error("collector closed the connection");
+                            Err(())
+                        }
+                        Err(error) => {
+                            self.record_error(error);
+                            Err(())
+                        }
                         Ok(_) => match rx.try_recv() {
                             Ok(message) => Ok(Some(message)),
                             Err(mpsc::error::TryRecvError::Disconnected) => Ok(None),
@@ -666,11 +697,26 @@ async fn wait_post_connect_retry(
     *backoff = backoff.saturating_mul(2).min(max_backoff);
 }
 
+#[cfg(test)]
 async fn connect_with_reconnect_shutdown<F, Fut>(
     addr: std::net::SocketAddr,
     max_backoff: Duration,
     shutdown: &mut watch::Receiver<bool>,
+    connect: F,
+) -> Option<TcpStream>
+where
+    F: FnMut(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<TcpStream>>,
+{
+    connect_with_reconnect_shutdown_observed(addr, max_backoff, shutdown, connect, |_| {}).await
+}
+
+async fn connect_with_reconnect_shutdown_observed<F, Fut>(
+    addr: std::net::SocketAddr,
+    max_backoff: Duration,
+    shutdown: &mut watch::Receiver<bool>,
     mut connect: F,
+    mut on_error: impl FnMut(&std::io::Error),
 ) -> Option<TcpStream>
 where
     F: FnMut(std::net::SocketAddr) -> Fut,
@@ -701,6 +747,7 @@ where
                 return Some(stream);
             }
             Err(e) => {
+                on_error(&e);
                 if logged_failure {
                     debug!(collector = %addr, error = %e, backoff_secs = backoff.as_secs(), "BMP connect failed");
                 } else {
@@ -734,9 +781,40 @@ mod tests {
     use std::task::{Context, Poll};
 
     use super::*;
+    use crate::BmpCollectorStatusHandle;
     use crate::types::BmpVersion;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+
+    fn collector_gauge(metrics: &BgpMetrics, addr: std::net::SocketAddr) -> Option<f64> {
+        metrics
+            .registry()
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "bmp_collector_connected")
+            .and_then(|mut family| {
+                family
+                    .take_metric()
+                    .into_iter()
+                    .find(|metric| {
+                        metric.get_label().iter().any(|label| {
+                            label.name() == "collector" && label.value() == addr.to_string()
+                        })
+                    })
+                    .map(|metric| metric.get_gauge().get_value())
+            })
+    }
+
+    fn status_handle_with_guard(
+        metrics: &BgpMetrics,
+        id: usize,
+        addr: std::net::SocketAddr,
+    ) -> (BmpCollectorStatusHandle, crate::BmpClientStatusGuard) {
+        let handle = BmpCollectorStatusHandle::new(metrics.clone());
+        handle.replace_collectors([(Some(id), addr.to_string())]);
+        let guard = handle.claim_client(id, &addr.to_string()).unwrap();
+        (handle, guard)
+    }
 
     fn control_drop_count(metrics: &BgpMetrics, kind: &str, reason: &str) -> f64 {
         metrics
@@ -2354,5 +2432,139 @@ mod tests {
             Some(BmpControlEvent::CollectorDisconnected { generation: 25, .. })
         ));
         drop(sender);
+    }
+
+    /// A live write failure clears connected and records the error in both
+    /// the snapshot row and the gauge together.
+    #[tokio::test]
+    async fn write_failure_updates_status_and_gauge_together() {
+        let addr = "192.0.2.1:11019".parse().unwrap();
+        let metrics = BgpMetrics::new();
+        let (handle, guard) = status_handle_with_guard(&metrics, 0, addr);
+        guard.connected();
+        assert_eq!(collector_gauge(&metrics, addr), Some(1.0));
+        let (control_tx, _control_rx) = mpsc::channel::<BmpControlEvent>(4);
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 0,
+                collector_addr: addr,
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".into(),
+            "test".into(),
+            control_tx,
+            metrics.clone(),
+        )
+        .with_collector_status(guard);
+        let outcome = client
+            .send_live_or_retry(&mut BrokenWriter, b"payload")
+            .await;
+        assert_eq!(outcome, PostConnectWriteOutcome::Retry);
+        let row = &handle.snapshot()[0];
+        assert!(!row.connected);
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("injected initiation failure")
+        );
+        assert_eq!(collector_gauge(&metrics, addr), Some(0.0));
+    }
+
+    /// A full control channel cannot stop a connection close from clearing
+    /// the client-owned status row and gauge; the control-drop counter is
+    /// recorded while the guard still owns the row.
+    #[tokio::test]
+    async fn full_control_channel_still_publishes_disconnect_and_records_drop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_stream = TcpStream::connect(addr).await.unwrap();
+        let (_server_stream, _) = listener.accept().await.unwrap();
+        let metrics = BgpMetrics::new();
+        let (handle, guard) = status_handle_with_guard(&metrics, 0, addr);
+        guard.connected();
+        let (control_tx, _control_rx) = mpsc::channel::<BmpControlEvent>(1);
+        control_tx.try_send(BmpControlEvent::Shutdown).unwrap();
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 0,
+                collector_addr: addr,
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".into(),
+            "test".into(),
+            control_tx,
+            metrics.clone(),
+        )
+        .with_collector_status(guard);
+        let (_sender, receiver) = mpsc::channel::<Bytes>(1);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(true);
+        let mut backoff = Duration::from_secs(1);
+        let done = client
+            .close_generation_and_retry(
+                receiver,
+                client_stream,
+                false,
+                1,
+                &mut shutdown_rx,
+                &mut backoff,
+                Duration::from_secs(1),
+            )
+            .await;
+        assert!(done);
+        assert!(!handle.snapshot()[0].connected);
+        assert_eq!(collector_gauge(&metrics, addr), Some(0.0));
+        assert_eq!(
+            control_drop_count(&metrics, "collector_disconnected", "channel_full"),
+            1.0
+        );
+    }
+
+    /// A bootstrap acknowledgement timeout leaves a disconnected row with its
+    /// error; a later successful connection clears it and sets the gauge.
+    #[tokio::test]
+    async fn bootstrap_timeout_records_error_until_a_connection_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let metrics = BgpMetrics::new();
+        let (handle, guard) = status_handle_with_guard(&metrics, 0, addr);
+        let (control_tx, _control_rx) = mpsc::channel::<BmpControlEvent>(1);
+        control_tx.try_send(BmpControlEvent::Shutdown).unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 0,
+                collector_addr: addr,
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".into(),
+            "test".into(),
+            control_tx,
+            metrics.clone(),
+        )
+        .with_collector_status(guard)
+        .with_reconnect_shutdown(shutdown_rx);
+        let run = tokio::spawn(client.run());
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 64];
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        // The manager has not accepted the connection, so nothing is sent.
+        for _ in 0..120 {
+            assert!(!handle.snapshot()[0].connected);
+            assert_eq!(collector_gauge(&metrics, addr), Some(0.0));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let row = &handle.snapshot()[0];
+        assert!(!row.connected, "timeout must clear connected");
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("BMP control channel send timed out")
+        );
+        assert_eq!(collector_gauge(&metrics, addr), Some(0.0));
+        run.abort();
     }
 }

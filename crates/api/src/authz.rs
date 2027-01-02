@@ -712,6 +712,12 @@ pub const METHODS: &[GrpcMethodAuthz] = &[
         AuthTier::SensitiveRead,
     ),
     method(
+        "rustbgpd.v1.BmpService",
+        "ListCollectors",
+        "/rustbgpd.v1.BmpService/ListCollectors",
+        AuthTier::SensitiveRead,
+    ),
+    method(
         "rustbgpd.v1.RpkiService",
         "ValidateRouteOrigin",
         "/rustbgpd.v1.RpkiService/ValidateRouteOrigin",
@@ -1045,7 +1051,7 @@ mod tests {
     const STABLE_SURFACE_JSON: &str =
         include_str!("../../../docs/reference/v1-stable-surface.json");
     const READ_TOTAL: &str = "| `read` | 1 | 0.7% |";
-    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 77 | 56.6% |";
+    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 78 | 56.9% |";
     const AUTHZ_SOURCE_PATH: &str = "crates/api/src/authz.rs";
     const PRIMARY_PROTO_PATH: &str = "proto/rustbgpd.proto";
     const ADDITIONAL_PROTO_PATHS: &[&str] =
@@ -1285,7 +1291,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
 
         assert_eq!(matrix_methods, proto_methods);
-        assert_eq!(METHODS.len(), 136);
+        assert_eq!(METHODS.len(), 137);
     }
 
     #[test]
@@ -1342,7 +1348,7 @@ mod tests {
     #[test]
     fn method_matrix_tier_counts_match_inventory() {
         assert_eq!(method_count_by_tier(AuthTier::Read), 1);
-        assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 77);
+        assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 78);
         assert_eq!(method_count_by_tier(AuthTier::Mutating), 21);
         assert_eq!(method_count_by_tier(AuthTier::OperatorOnly), 37);
     }
@@ -1579,7 +1585,7 @@ mod tests {
 
     #[test]
     fn markdown_totals_rejects_stale_percentage() {
-        let stale = INVENTORY_MD.replace(SENSITIVE_TOTAL, "| `sensitive_read` | 77 | 57.0% |");
+        let stale = INVENTORY_MD.replace(SENSITIVE_TOTAL, "| `sensitive_read` | 78 | 57.0% |");
         assert_eq!(
             verify_markdown_totals(&stale, &fixture_totals(), METHODS.len()),
             Err("percentage mismatch")

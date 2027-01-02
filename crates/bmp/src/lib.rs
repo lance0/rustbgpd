@@ -15,11 +15,13 @@
 pub mod client;
 pub mod codec;
 pub mod manager;
+pub mod status;
 pub mod tlv;
 pub mod types;
 
 pub use client::BmpClient;
 pub use manager::BmpManager;
+pub use status::{BmpClientStatusGuard, BmpCollectorStatus, BmpCollectorStatusHandle};
 pub use types::{
     BmpClientConfig, BmpCollectorBootstrap, BmpCollectorSpec, BmpControlEvent, BmpDumpChunk,
     BmpDumpCursor, BmpDumpRequest, BmpEvent, BmpLocRibConfig, BmpMonitorFilter, BmpPathStatus,

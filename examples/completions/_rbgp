@@ -1029,6 +1029,22 @@ esac
     ;;
 esac
 ;;
+(bmp)
+_arguments "${_arguments_options[@]}" : \
+'-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
+'--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
+'--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
+'--tls-ca=[PEM CA bundle used to verify an HTTPS server (required for HTTPS)]:FILE:_files' \
+'--tls-cert=[PEM client certificate chain for mTLS (requires --tls-key)]:FILE:_files' \
+'--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
+'--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
+'-j[Output in JSON format]' \
+'--json[Output in JSON format]' \
+'--no-color[Disable colored output]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
 (rpki)
 _arguments "${_arguments_options[@]}" : \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -5085,6 +5101,10 @@ _arguments "${_arguments_options[@]}" : \
     ;;
 esac
 ;;
+(bmp)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (rpki)
 _arguments "${_arguments_options[@]}" : \
 ":: :_rbgp__subcmd__help__subcmd__rpki_commands" \
@@ -5835,6 +5855,7 @@ _rbgp_commands() {
 'neighbor:Manage BGP neighbors' \
 'summary:Manage BGP neighbors' \
 'bfd:Inspect single-hop and multihop BFD sessions' \
+'bmp:Show configured BMP collectors and their connection state' \
 'rpki:Inspect RPKI caches and validate origins or AS paths' \
 'rib:Query and manage the RIB' \
 'topology:Show the RFC 9107 ORR topology graph derived from BGP-LS' \
@@ -5894,6 +5915,11 @@ _rbgp__subcmd__bfd__subcmd__help__subcmd__show_commands() {
 _rbgp__subcmd__bfd__subcmd__show_commands() {
     local commands; commands=()
     _describe -t commands 'rbgp bfd show commands' commands "$@"
+}
+(( $+functions[_rbgp__subcmd__bmp_commands] )) ||
+_rbgp__subcmd__bmp_commands() {
+    local commands; commands=()
+    _describe -t commands 'rbgp bmp commands' commands "$@"
 }
 (( $+functions[_rbgp__subcmd__completions_commands] )) ||
 _rbgp__subcmd__completions_commands() {
@@ -6916,6 +6942,7 @@ _rbgp__subcmd__help_commands() {
 'reload:Reload the config file (SIGHUP) and wait for the reload'\''s outcome' \
 'neighbor:Manage BGP neighbors' \
 'bfd:Inspect single-hop and multihop BFD sessions' \
+'bmp:Show configured BMP collectors and their connection state' \
 'rpki:Inspect RPKI caches and validate origins or AS paths' \
 'rib:Query and manage the RIB' \
 'topology:Show the RFC 9107 ORR topology graph derived from BGP-LS' \
@@ -6956,6 +6983,11 @@ _rbgp__subcmd__help__subcmd__bfd_commands() {
 _rbgp__subcmd__help__subcmd__bfd__subcmd__show_commands() {
     local commands; commands=()
     _describe -t commands 'rbgp help bfd show commands' commands "$@"
+}
+(( $+functions[_rbgp__subcmd__help__subcmd__bmp_commands] )) ||
+_rbgp__subcmd__help__subcmd__bmp_commands() {
+    local commands; commands=()
+    _describe -t commands 'rbgp help bmp commands' commands "$@"
 }
 (( $+functions[_rbgp__subcmd__help__subcmd__completions_commands] )) ||
 _rbgp__subcmd__help__subcmd__completions_commands() {
