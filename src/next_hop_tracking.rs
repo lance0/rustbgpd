@@ -18,6 +18,8 @@ use crate::kernel_next_hop::{self, Cover, Key, Snapshot};
 
 // Do not move clients for a delete/add pair during IGP convergence.
 const LOSS_HOLD: Duration = Duration::from_millis(200);
+/// Later losses can extend the hold of the first one to this, not further.
+const LOSS_GROUP: Duration = Duration::from_millis(600);
 /// Longer than the loss, so an exit that flaps moves its routes once.
 const RECOVERY_HOLD: Duration = Duration::from_millis(4_900);
 type Inventory = Arc<std::collections::BTreeMap<IpAddr, rustbgpd_rib::manager::NextHopUsage>>;
@@ -177,9 +179,10 @@ impl Hold {
             }
         }
         // A routing daemon that stops or starts changes its routes one by one,
-        // and a read can fall in between. What changes within one loss hold
-        // counts together, or routes would move to an exit for a moment only
-        // because its own change was read later.
+        // and a read can fall in between. Losses that wait at the same time
+        // and returns within one loss hold count together, or routes would
+        // move to an exit for a moment only because its own change was read
+        // later. The RIB walks at most once a second, so that moment is long.
         let down = Arc::clone(&self.stable.down);
         let [mut losses, mut returns] = [BTreeSet::new(), BTreeSet::new()];
         for (addr, &seen) in &self.pending {
@@ -189,15 +192,19 @@ impl Hold {
                 losses.insert(seen);
             }
         }
+        let losses = losses
+            .first()
+            .zip(losses.last())
+            .map(|(&first, &last)| (last + LOSS_HOLD).min(first + LOSS_GROUP));
         self.pending.retain(|addr, &mut seen| {
             let lost = !down.contains(addr);
-            let (group, hold) = if lost {
-                (&losses, LOSS_HOLD)
+            let deadline = if lost {
+                // The limit never shortens the hold of a late one.
+                losses.unwrap_or(seen).max(seen + LOSS_HOLD)
             } else {
-                (&returns, RECOVERY_HOLD)
+                let newest = returns.range(..=seen + LOSS_HOLD).next_back();
+                *newest.unwrap_or(&seen) + RECOVERY_HOLD
             };
-            let newest = group.range(..=seen + LOSS_HOLD).next_back();
-            let deadline = *newest.unwrap_or(&seen) + hold;
             // The start of the read counts: a slow one may have passed this
             // route long before it ended.
             if !first && started < deadline {
@@ -421,6 +428,57 @@ mod tests {
                 "read at {began}"
             );
         }
+    }
+
+    #[test]
+    fn losses_that_overlap_count_together_but_wait_six_hundred_ms_at_most() {
+        let exits = ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map(|s| s.parse().unwrap());
+        let wanted = watched_addresses(&exits, 24);
+        let start = Instant::now();
+        // Each read: its time, then which exits it misses and which are down.
+        let check = |reads: &[(u64, [u8; 3], [u8; 3])]| {
+            let mut hold = Hold::default();
+            for &(ms, missing, down) in reads {
+                let at = start + Duration::from_millis(ms);
+                let mut routes = HashMap::new();
+                for (addr, missing) in exits.into_iter().zip(missing) {
+                    routes.extend(seen(addr, (missing == 0).then(route)).as_ref().clone());
+                }
+                let snapshot = Snapshot {
+                    routes: Arc::new(routes),
+                    started: Some(at),
+                    completed: Some(at),
+                    degraded: false,
+                };
+                assert!(hold.observe(&wanted, &snapshot, start));
+                let now = exits.map(|addr| u8::from(hold.stable.down.contains(&addr)));
+                assert_eq!(now, down, "read at {ms}");
+            }
+            hold.confirm.map(|at| at - start)
+        };
+        // The second loss joins the first, and the third joins both.
+        let confirm = check(&[
+            (0, [0, 0, 0], [0, 0, 0]),
+            (1_000, [1, 0, 0], [0, 0, 0]),
+            (1_150, [1, 1, 0], [0, 0, 0]),
+            (1_300, [1, 1, 1], [0, 0, 0]),
+            (1_400, [1, 1, 1], [0, 0, 0]),
+            (1_499, [1, 1, 1], [0, 0, 0]),
+            (1_500, [1, 1, 1], [1, 1, 1]),
+        ]);
+        assert_eq!(confirm, None);
+        // The other two flap in turn. They hold the first exit for 600 ms at
+        // most, and a late loss still needs its own 200 ms.
+        let confirm = check(&[
+            (0, [0, 0, 0], [0, 0, 0]),
+            (1_000, [1, 0, 0], [0, 0, 0]),
+            (1_150, [1, 1, 0], [0, 0, 0]),
+            (1_300, [1, 0, 1], [0, 0, 0]),
+            (1_450, [1, 1, 0], [0, 0, 0]),
+            (1_599, [1, 1, 0], [0, 0, 0]),
+            (1_600, [1, 1, 0], [1, 0, 0]),
+        ]);
+        assert_eq!(confirm, Some(Duration::from_millis(1_650)));
     }
 
     #[test]
