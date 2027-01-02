@@ -832,11 +832,13 @@ labels or SIDs.
 Linux route, link and nexthop object notifications wake the reader. It groups
 changes for 25 ms, then reads the local and main tables. A notification alone
 never changes a path. The reader checks again 200 ms after it first sees a
-loss. If the route is back by then, clients see no switch. Losses first seen
-within 200 ms of each other count together, so one that others follow can
-take about 400 ms. A next hop that returns after a confirmed loss must stay up for about five seconds before its
-routes move back. Another observed loss starts that wait over; a failed read
-does not. Neither hold is configurable.
+loss. If the route is back by then, clients see no switch. Each further loss
+seen during that wait extends it, so that routes do not move to an exit that
+is already lost. All of them then count together, about 600 ms after the
+first loss at the latest. A next hop that returns after a confirmed loss must
+stay up for about five seconds before its routes move back. Another observed
+loss starts that wait over; a failed read does not. Neither hold is
+configurable.
 
 The loss hold covers a route that is replaced in two steps, not an IGP that
 has to find another path. When the reflector itself loses an uplink, Linux

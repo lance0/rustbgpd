@@ -505,7 +505,7 @@ async fn history(seed: u64) -> [u64; 3] {
     [lost, held, waited]
 }
 
-/// Peer 3 is preferred and uses link 1. Peer 2 is the backup on link 2.
+/// Peer 3 is preferred and uses link 1, then peer 2 on link 2, and so on.
 async fn two_exits(up: bool) -> Bed {
     let bed = Bed::new(|n| n != 1 || up).await;
     bed.receive(3, 0, hop(1), false).await;
@@ -524,12 +524,15 @@ async fn watch(bed: &Bed, millis: u64) -> Vec<(u128, u64)> {
         if unicast != vpn {
             continue; // between the two turns of a walk
         }
-        let peer = [2, 3].into_iter().find(|&p| unicast == Some(source(p)));
-        let peer = peer.expect("one of the two exits");
+        let peer = (0..4).find(|&p| unicast == Some(source(p)));
+        let peer = peer.expect("one of the exits");
         if last.replace(peer).is_some_and(|last| last != peer) {
             moves.push((start.elapsed().as_millis(), peer));
-            // The gauge says what selection does.
-            assert_eq!(bed.gauges.unreachable.get(), i64::from(peer == 2));
+            // The gauge says what selection does: every better exit is down.
+            assert_eq!(
+                bed.gauges.unreachable.get(),
+                3 - i64::try_from(peer).unwrap()
+            );
         }
     }
     moves
@@ -571,6 +574,25 @@ async fn a_lost_notification_only_costs_the_wait_for_the_next_poll() {
             matches!(moves[..], [(at, 2)] if (200..=limit).contains(&at)),
             "{deaf} {moves:?}"
         );
+    }
+}
+
+/// The reads follow the events here, so the first exit could be confirmed by a
+/// read that already misses the other two.
+#[tokio::test(start_paused = true)]
+async fn exits_lost_one_by_one_move_their_routes_once() {
+    for gap in [60, 120, 150, 180] {
+        let bed = Bed::new(|_| true).await;
+        for peer in 0..4 {
+            bed.receive(peer, 0, hop(4 - peer), false).await;
+        }
+        assert_eq!(watch(&bed, 5_000).await, []);
+        let mut moves = vec![];
+        for (n, wait) in [(1, gap), (2, gap), (3, 5_000)] {
+            bed.flip(n);
+            moves.extend(watch(&bed, wait).await);
+        }
+        assert!(matches!(moves[..], [(_, 0)]), "{gap}: {moves:?}");
     }
 }
 
