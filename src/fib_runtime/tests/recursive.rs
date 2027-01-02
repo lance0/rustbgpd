@@ -877,3 +877,168 @@ async fn netns_recursive_own_cover_and_exact_links() {
     handle.shutdown().await;
     assert_eq!(route_show(2001, "198.51.100.0/24").trim(), "");
 }
+
+/// Groups, next hops and the routes of other programs change, often while a
+/// pass reads the RIB. Such a pass keeps our rows in the main table without a
+/// new lookup, but a row of another program must still take ours out.
+/// `MAIN_TABLE_SEEDS=FIRST..END` selects the histories.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one history: the change, the pass, and what must be there"
+)]
+#[tokio::test]
+async fn netns_recursive_main_table_gives_way_during_group_changes() {
+    if !netns_gate() {
+        return;
+    }
+    if !is_inner_netns() {
+        let ns = NetnsFixture::create("main-groups");
+        setup_ipv6_unicast_netns(&ns);
+        run_inner_netns(
+            &ns,
+            "recursive::netns_recursive_main_table_gives_way_during_group_changes",
+        );
+        return;
+    }
+    let seeds = std::env::var("MAIN_TABLE_SEEDS").unwrap_or_else(|_| "0..4".to_string());
+    let (first, end) = seeds.split_once("..").unwrap();
+    let mut cfg = main_config(200);
+    cfg.tables[0].resolve_via_table = Some(254);
+    cfg.tables[0].allowed_peer_groups = vec!["transit".to_string()];
+    let hops = ["198.51.100.10", "2001:db8:2::1"].map(ip);
+    let gateways = [["192.0.2.1", "192.0.2.3"], ["2001:db8::1", "2001:db8::3"]];
+    let prefixes: [(Prefix, usize); 4] = [(v4(24), 0), (v6(64), 1), (v4(25), 0), (v6(65), 1)];
+    let (mut gave_way, mut stayed) = (0, 0);
+    for seed in first.parse::<u64>().unwrap()..end.parse().unwrap() {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut random = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 32).unwrap() % bound
+        };
+        let mut fib = LinuxUnicastFib::connect(metrics()).unwrap();
+        let mut owned = FibOwnedState::default();
+        let mut holds = UnresolvedHolds::default();
+        let (status, _) = watch::channel(Arc::default());
+        let (mut wanted, mut member, mut gateway) = ([true; 4], true, Some(0));
+        let mut theirs = BTreeSet::new();
+        let mut toggle = |index: usize, metric: &'static str| {
+            let (prefix, v6) = prefixes[index];
+            let (family, via) = [("-4", "192.0.2.9"), ("-6", "2001:db8::9")][v6];
+            let known = theirs.remove(&(index, metric));
+            let verb = if known { "del" } else { "add" };
+            let prefix = prefix.to_string();
+            let row = [family, "route", verb, &prefix, "via", via, "metric", metric];
+            run("ip", &row);
+            if !known {
+                theirs.insert((index, metric));
+            }
+            theirs.clone()
+        };
+        let mut others = BTreeSet::new();
+        for step in 0..40 {
+            let mut churn = step > 1 && random(2) == 0;
+            match if step < 2 { step } else { 2 + random(5) } {
+                0 => {}
+                // The neighbor leaves the group, and another program installs
+                // one of the prefixes before the pass reads the kernel.
+                1 => {
+                    (member, churn) = (false, true);
+                    others = toggle(0, "50");
+                }
+                2 => member = !member,
+                3 => gateway = [None, Some(0), Some(1)][random(3)],
+                4 => {
+                    let index = random(4);
+                    wanted[index] = !wanted[index];
+                }
+                _ => others = toggle(random(4), ["50", "900"][random(2)]),
+            }
+            holds.resolution.update(round(
+                254,
+                [0, 1].map(|family| {
+                    let found = gateway.map(|n: usize| {
+                        let mut cover = cover(Some(ip(gateways[family][n])));
+                        cover.members[0].ifindex = ifindex("fib0");
+                        cover
+                    });
+                    (hops[family], found)
+                }),
+            ));
+            let routes: Vec<_> = (0..4)
+                .filter(|index| wanted[*index])
+                .map(|index| route(prefixes[index].0, hops[prefixes[index].1]))
+                .collect();
+            let peer = route(v4(24), hops[0]).peer;
+            let group = if member { "transit" } else { "other" };
+            let churning = Arc::new(std::sync::atomic::AtomicBool::new(churn));
+            let (before, foreign) = (ours_in_main(), rows_of_others());
+            assert!(
+                reconcile_once_with_events(
+                    &cfg,
+                    &rib_with_peer_group_churn(routes, peer, group, churning),
+                    &mut fib,
+                    &metrics(),
+                    &status,
+                    &broadcast::channel(1).0,
+                    &mut owned,
+                    &mut holds,
+                    HeldRetry::All,
+                    &CancellationToken::new(),
+                )
+                .await
+            );
+            let at = format!(
+                "seed {seed} step {step}: churn {churn} member {member} gateway {gateway:?} \
+                 wanted {wanted:?} others {others:?}"
+            );
+            assert_eq!(rows_of_others(), foreign, "{at}");
+            let now = ours_in_main();
+            for (index, (prefix, v6)) in prefixes.iter().enumerate() {
+                let name = prefix.to_string();
+                let other = others.iter().any(|(theirs, _)| *theirs == index);
+                let was = before.contains(&name);
+                // While groups change nothing is added. A row goes if the next
+                // hop of a route that still belongs here has no path.
+                let passes = if churn {
+                    was && !(member && gateway.is_none())
+                } else {
+                    member && gateway.is_some()
+                };
+                let expected = !other && wanted[index] && passes;
+                assert_eq!(now.contains(&name), expected, "{name}, {at}");
+                if churn {
+                    gave_way += usize::from(was && other);
+                    stayed += usize::from(expected && !member);
+                } else if expected {
+                    let key = FibRouteKey {
+                        table_id: MAIN_TABLE,
+                        metric: 200,
+                        prefix: *prefix,
+                    };
+                    let via = ip(gateways[*v6][gateway.unwrap()]);
+                    assert_eq!(owned.routes[&key].target.primary(), via, "{name}, {at}");
+                }
+            }
+        }
+        // Leave an empty table to the next history.
+        for (index, metric) in others {
+            toggle(index, metric);
+        }
+        reconcile_once(
+            &cfg,
+            &rib_with_routes(Vec::new()),
+            &mut fib,
+            &metrics(),
+            &status,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(ours_in_main(), BTreeSet::new());
+    }
+    assert!(gave_way > 0 && stayed > 0, "{gave_way} {stayed}");
+    println!("gave way {gave_way}, stayed {stayed}");
+}
