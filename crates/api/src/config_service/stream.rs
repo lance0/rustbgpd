@@ -1365,6 +1365,7 @@ mod tests {
                 human_text: "candidate differs\n".to_string(),
                 diff_json: "{}".to_string(),
             },
+            generation: false,
             supported_sections: vec!["[[neighbors]]".to_string()],
             unsupported_sections: Vec::new(),
             restart_required_sections: Vec::new(),

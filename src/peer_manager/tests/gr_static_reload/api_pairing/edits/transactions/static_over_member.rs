@@ -8,7 +8,7 @@ use crate::peer_manager::generation::ReloadGenerationOutcome;
 use crate::peer_manager::tests::collision::expect_cease;
 
 #[derive(Clone, Copy, Debug)]
-enum Undo {
+pub(super) enum Undo {
     Abort,
     Expiry,
     RefusedSave,
@@ -84,7 +84,7 @@ async fn expire(daemon: &mut Daemon) {
 }
 
 /// Apply `next`, run `during` while it can still be undone, then undo it.
-async fn undone<T>(
+pub(super) async fn undone<T>(
     daemon: &mut Daemon,
     next: &Config,
     undo: Undo,
@@ -995,13 +995,10 @@ async fn a_member_disabled_after_dynamic_accept_stays_disabled() {
     }
 }
 
-/// Unlike a plain static add, an add with a private catalog must not
-/// displace even a member whose accepting range has since gone away.
+/// An add with a private catalog does not displace even a member whose
+/// accepting range has since gone away. Every other mix takes one generation,
+/// which displaces a member as a plain static add does.
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one daemon walks through every refused and accepted candidate"
-)]
 async fn new_neighbor_catalog_leaves_the_accepted_member_alone() {
     use RuntimeConfigTransactionStatus as Status;
     let mut before = range_config("permit-all");
@@ -1044,23 +1041,20 @@ admin_down = true
         &shadowed,
     ] {
         let plan = daemon.plan(next).await;
-        assert_eq!(plan.status, Status::Rejected, "{plan:?}");
-        assert!(
-            plan.unsupported_sections
-                .iter()
-                .any(|s| s == "mixed transaction families")
-        );
-        let response = daemon.apply(next, "", async { true }).await.unwrap();
-        assert_eq!(
-            response.status,
-            proto::ConfigTransactionPlanStatus::Rejected as i32
-        );
+        assert_eq!(plan.status, Status::Committable, "{plan:?}");
+        assert!(plan.generation, "{plan:?}");
+        assert!(plan.unsupported_sections.is_empty(), "{plan:?}");
+    }
+    for next in [&unused, &shadowed] {
+        daemon.apply(next, "mix", async { true }).await.unwrap();
+        assert_eq!(daemon.plan(next).await.status, Status::Noop);
+        daemon.abort("mix").await.unwrap();
         assert_eq!(daemon.plan(&before).await.status, Status::Noop);
     }
     before.dynamic_neighbors.clear();
     daemon.commit(&before).await;
     occupied.dynamic_neighbors.clear();
-    assert_eq!(daemon.plan(&occupied).await.status, Status::Rejected);
+    assert!(daemon.plan(&occupied).await.generation);
     let dynamic = outside.clone();
     outside.dynamic_neighbors.clear();
     let mut fib = outside.clone();
@@ -1071,11 +1065,10 @@ admin_down = true
     for next in [&dynamic, &fib, &restart] {
         let plan = daemon.plan(next).await;
         assert_eq!(plan.status, Status::Rejected, "{plan:?}");
-        assert!(
-            plan.unsupported_sections
-                .iter()
-                .any(|s| s == "mixed transaction families")
-        );
+        assert!(!plan.generation, "{plan:?}");
+        let mixed = (plan.unsupported_sections.iter()).any(|s| s == "mixed transaction families");
+        // One generation would take the others, but for the restart.
+        assert_eq!(mixed, next == &dynamic, "{plan:?}");
     }
     assert!(
         daemon
@@ -1093,6 +1086,7 @@ admin_down = true
     for next in [&outside, &explain, &retention] {
         let plan = daemon.plan(next).await;
         assert_eq!(plan.status, Status::Committable, "{plan:?}");
+        assert!(!plan.generation, "{plan:?}");
         let trial = daemon
             .apply(next, "customer", async { true })
             .await
@@ -1103,7 +1097,8 @@ admin_down = true
         );
         assert_eq!(trial.committed_sections, plan.supported_sections);
         assert_eq!(daemon.plan(next).await.status, Status::Noop);
-        assert_eq!(daemon.plan(&before).await.status, Status::Rejected);
+        // The way back is the generation's, for a history rollback.
+        assert!(daemon.plan(&before).await.generation);
         daemon.abort("customer").await.unwrap();
         assert_eq!(daemon.plan(&before).await.status, Status::Noop);
     }

@@ -740,6 +740,10 @@ pub struct RuntimeConfigTransactionPlan {
     pub committed_candidate: Option<RuntimeConfigTransactionCandidate>,
     pub diff: RuntimeConfigDiff,
     pub supported_sections: Vec<String>,
+    /// The sections take more than one single-family executor, so the peer
+    /// manager applies the candidate as one generation. Not surfaced through
+    /// the public API.
+    pub generation: bool,
     pub unsupported_sections: Vec<String>,
     pub restart_required_sections: Vec<String>,
     pub human_text: String,

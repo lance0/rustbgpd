@@ -4187,7 +4187,7 @@ families = ["ipv4_unicast"]
 }
 
 #[test]
-fn new_neighbor_catalog_history_readds_but_cannot_delete_the_bundle() {
+fn new_neighbor_catalog_history_readds_and_deletes_the_bundle() {
     let policy = new_customer(61);
     let lab = &policy.lab;
     let _daemon = lab.spawn("daemon.stderr.log");
@@ -4267,27 +4267,12 @@ fn new_neighbor_catalog_history_readds_but_cannot_delete_the_bundle() {
         restored["entries"][3]["sha256"],
         original["entries"][0]["sha256"]
     );
-    let file = std::fs::read(&lab.config_path).unwrap();
-    check_new_neighbor_rollback_refusal(lab);
-    assert_eq!(std::fs::read(&lab.config_path).unwrap(), file);
-    assert_eq!(lab.effective(), added);
-    assert_eq!(
-        rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]),
-        restored
-    );
-    lab.assert_no_v3_authority("refused rollback");
-
-    // Deleting the neighbor moves the target entry down by one.
-    let delete = rbgp(&lab.grpc_addr, &["neighbor", "127.9.5.61", "delete"]);
-    assert!(delete.status.success(), "{delete:?}");
-    let history = lab.history_with(5);
-    assert_eq!(
-        history["entries"][4]["sha256"],
-        original["entries"][0]["sha256"]
-    );
-    let retry = rbgp_json(&lab.grpc_addr, &["--json", "config", "rollback", "4"]);
-    assert_eq!(retry["status"], "committable");
+    // One generation deletes the neighbor with its group and policy.
+    let deleted = rbgp_json(&lab.grpc_addr, &["--json", "config", "rollback", "3"]);
+    assert_eq!(deleted["status"], "committable", "{deleted}");
     assert_eq!(lab.effective(), before);
+    lab.assert_no_v3_authority("rollback");
+    lab.history_with(5);
 }
 
 #[test]
@@ -4321,7 +4306,7 @@ fn new_neighbor_catalog_first_route_expiry_and_confirm() {
 }
 
 #[test]
-fn new_neighbor_catalog_rejects_unused_groups_and_duplicate_addresses() {
+fn new_neighbor_catalog_takes_unused_groups_and_rejects_duplicate_addresses() {
     let policy = new_customer(62);
     let lab = &policy.lab;
     let _daemon = lab.spawn("daemon.stderr.log");
@@ -4333,21 +4318,9 @@ fn new_neighbor_catalog_rejects_unused_groups_and_duplicate_addresses() {
         format!("{candidate}\n[peer_groups.spare]\n"),
     )
     .unwrap();
-    let refused = rbgp(
-        &lab.grpc_addr,
-        &[
-            "--json",
-            "config",
-            "plan",
-            lab.candidate_path.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
-    let reply: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
-    let text = reply["human_text"].as_str().unwrap();
-    assert!(text.contains("outside dynamic ranges"), "{text}");
-    assert!(text.contains("Remove unused groups"), "{text}");
-    assert!(text.contains("directly or by inheritance"), "{text}");
+    let path = lab.candidate_path.to_str().unwrap();
+    let plan = rbgp_json(&lab.grpc_addr, &["--json", "config", "plan", path]);
+    assert_eq!(plan["status"], "committable", "{plan}");
 
     std::fs::write(
         &lab.candidate_path,
@@ -4367,25 +4340,51 @@ fn new_neighbor_catalog_rejects_unused_groups_and_duplicate_addresses() {
     assert_eq!(std::fs::read(&lab.config_path).unwrap(), original);
 }
 
-fn check_new_neighbor_rollback_refusal(lab: &Lab) {
-    for args in [&["diff", "--history", "3"][..], &["rollback", "3"]] {
-        let refused = rbgp(&lab.grpc_addr, &[&["--json", "config"][..], args].concat());
-        assert_eq!(refused.status.code(), Some(3), "{refused:?}");
-        let reply: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
-        assert_eq!(reply["status"], "rejected");
-        let text = reply["human_text"].as_str().unwrap();
-        assert!(text.contains("mixed transaction families"), "{text}");
-        assert!(text.contains("Delete only the neighbors first"), "{text}");
-        assert!(
-            text.contains("retry the rollback at its new index"),
-            "{text}"
-        );
-        if args[0] == "diff" {
-            assert_eq!(
-                reply["unsupported_sections"],
-                serde_json::json!(["mixed transaction families"])
+/// A neighbor does not start again while an abort or the timer undoes a change
+/// of neighbors and policy. The daemon does not go back to the change, and it
+/// does not stay between the two: it stops, and its next start has the earlier
+/// config.
+#[test]
+fn an_undo_that_fails_at_a_neighbor_is_finished_by_the_restart() {
+    for (case, timeout) in [(65, "600"), (66, "3")] {
+        let policy = PolicyLab::new(case);
+        let lab = &policy.lab;
+        let other = format!("127.9.5.{case}");
+        for (path, hold) in [(&lab.config_path, 90), (&lab.candidate_path, 45)] {
+            let with_other = std::fs::read_to_string(path).unwrap().replace(
+                "\n[policy]\n",
+                &format!(
+                    "\n[[neighbors]]\naddress = \"{other}\"\nremote_asn = 64602\n\
+                     hold_time = {hold}\n\n[policy]\n"
+                ),
             );
+            assert!(with_other.contains(&other));
+            std::fs::write(path, with_other).unwrap();
         }
+        // The change rebuilds the neighbor once, and the undo fails to.
+        let fault = format!("{other},1");
+        let fault = (
+            "RUSTBGPD_TEST_SIGHUP_RECONFIGURE_FAILURE_PEER",
+            Path::new(&fault),
+        );
+        let mut daemon = lab.spawn_with_env("first.stderr.log", &[fault]);
+        let before = lab.effective();
+        let applied = policy.apply(timeout);
+        assert!(applied.status.success(), "{applied:?}");
+        assert_ne!(lab.effective(), before);
+        if timeout == "600" {
+            let abort = rbgp(&lab.grpc_addr, &["config", "abort", "policy"]);
+            assert!(!abort.status.success(), "{abort:?}");
+        }
+        let exit = daemon.wait_for_exit();
+        let log = daemon.stderr();
+        assert_eq!(exit.code(), Some(70), "{log}");
+        assert!(log.contains("not completely back"), "{log}");
+
+        let daemon = lab.spawn("second.stderr.log");
+        assert!(daemon.stderr().contains("commit-confirm boot revert"));
+        assert_eq!(lab.effective(), before);
+        lab.assert_no_v3_authority("boot revert");
     }
 }
 

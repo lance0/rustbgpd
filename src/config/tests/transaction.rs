@@ -1541,8 +1541,8 @@ fn transaction_v1_rejects_dynamic_neighbor_limit_only_edit() {
     );
 }
 
-/// A direct chain edit alone is refused. With a setting that rebuilds the
-/// neighbor, one rebuild applies both, as `reload-matrix.md` says.
+/// A direct chain edit alone takes a generation. With a setting that rebuilds
+/// the neighbor, one rebuild applies both, as `reload-matrix.md` says.
 #[test]
 fn transaction_v1_takes_a_chain_edit_only_with_a_rebuild() {
     let mut old = parse(valid_toml()).unwrap();
@@ -1552,9 +1552,13 @@ fn transaction_v1_takes_a_chain_edit_only_with_a_rebuild() {
     );
     let mut new = old.clone();
     new.neighbors[0].import_policy_chain = vec!["deny-all".to_string()];
-    let class = classify_config_transaction_v1(&diff_config(&old, &new));
+    let mut diff = diff_config(&old, &new);
+    let mut class = classify_config_transaction_v1(&diff);
     assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
-    let note = mixed_transaction_note(&diff_config(&old, &new), &class.unsupported_sections);
+    let note = mixed_transaction_note(&diff, &class.unsupported_sections);
+    assert!(class.admit_generation(&diff) && class.is_committable());
+    diff.expect_transaction_resets();
+    assert_eq!(diff.session_reset_entries(), 0);
     let neighbor = &old.neighbors[0].address;
     assert!(
         note.contains(&format!(
@@ -1562,7 +1566,6 @@ fn transaction_v1_takes_a_chain_edit_only_with_a_rebuild() {
         )),
         "{note}"
     );
-    assert!(note.contains("cannot change a neighbor's own policy or chain alone"));
     assert!(note.contains("run `rbgp reload`"), "{note}");
 
     new.neighbors[0].hold_time = Some(61);
@@ -1570,27 +1573,34 @@ fn transaction_v1_takes_a_chain_edit_only_with_a_rebuild() {
     assert!(class.is_committable(), "{class:?}");
 }
 
+/// The policy and session of a neighbor with a password can change together. A
+/// new neighbor with one needs the listener, alone or with other edits.
 #[test]
-fn mixed_existing_neighbor_and_catalog_note_names_parts_and_order() {
-    let old = parse(valid_toml()).unwrap();
-    let mut new = old.clone();
-    new.neighbors[0].description = Some("changed description".to_string());
-    new.policy.definitions.insert(
+fn transaction_v1_edits_but_does_not_add_a_neighbor_with_a_password() {
+    let mut old = parse(valid_toml()).unwrap();
+    old.neighbors[0].md5_password = Some("secret".into());
+    old.policy.definitions.insert(
         "deny-all".to_string(),
         toml::from_str("default_action = \"deny\"").unwrap(),
     );
+    let mut new = old.clone();
+    new.neighbors[0].import_policy_chain = vec!["deny-all".to_string()];
     let diff = diff_config(&old, &new);
-    let class = classify_config_transaction_v1(&diff);
-    assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
-    let note = mixed_transaction_note(&diff, &class.unsupported_sections);
-    assert!(
-        note.contains(
-            "A change of an existing neighbor and a change of policies, neighbor sets, peer \
-             groups or global chains need one transaction each. Add a group or policy before \
-             a neighbor uses it, and delete one after no neighbor uses it."
-        ),
-        "{note}"
-    );
+    let mut class = classify_config_transaction_v1(&diff);
+    assert!(class.admit_generation(&diff) && class.is_committable());
+
+    let mut added = test_neighbor("10.0.0.77", 65077);
+    added.md5_password = Some("secret".into());
+    for mut new in [old.clone(), new] {
+        new.neighbors.push(added.clone());
+        let diff = diff_config(&old, &new);
+        let mut class = classify_config_transaction_v1(&diff);
+        class.admit_generation(&diff);
+        assert!(!class.is_committable(), "{class:?}");
+        let listener = "listener MD5/GTSM authentication (apply via SIGHUP reload)";
+        let reasons = &class.unsupported_sections;
+        assert!(reasons.iter().any(|reason| reason == listener), "{class:?}");
+    }
 }
 
 /// The diagnostic settings need no daemon restart, so a transaction commits
@@ -1627,6 +1637,7 @@ fn transaction_v1_commits_next_session_settings() {
     new.policy.explain.cache_size += 1;
     let class = classify_config_transaction_v1(&diff_config(&old, &new));
     assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
+    assert!(!class.clone().admit_generation(&diff_config(&old, &new)));
     for port in 0..12 {
         (new.neighbors).push(test_neighbor(&format!("10.0.1.{port}"), 65078));
     }

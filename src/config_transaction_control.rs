@@ -4,8 +4,10 @@
 //! binary-only state: the FIB reconciler command channel, config persistence,
 //! peer-manager validation, and the runtime-config lock shared with SIGHUP.
 
+mod generation;
 mod live_policy_impact;
 
+use generation::commit_generation_locked;
 use live_policy_impact::commit_live_policy_impact_locked;
 #[cfg(test)]
 use live_policy_impact::{resolve_live_policy_targets, rollback_live_policy_and_snapshot};
@@ -305,6 +307,9 @@ impl From<GnmiSetError> for OwnedGnmiSetError {
 struct RuntimeConfigMutationProgress {
     operation: Option<OwnedRuntimeConfigOperation>,
     principal: Option<Arc<str>>,
+    /// The confirmation timer runs this undo. It fires once and has no caller,
+    /// so nobody tries again.
+    timer_undo: bool,
 }
 
 impl RuntimeConfigMutationProgress {
@@ -312,7 +317,7 @@ impl RuntimeConfigMutationProgress {
     fn owned(operation: &OwnedRuntimeConfigOperation) -> Self {
         Self {
             operation: Some(operation.clone()),
-            principal: None,
+            ..Self::default()
         }
     }
 
@@ -375,6 +380,7 @@ impl ConfigTransactionController {
             let mut progress = RuntimeConfigMutationProgress {
                 operation: None,
                 principal: context.principal().cloned(),
+                timer_undo: false,
             };
             let Some((watchdog, daemon_gate)) = self.settlement.clone() else {
                 return body(self, progress).await;
@@ -934,6 +940,7 @@ impl ConfigTransactionController {
             let mut progress = RuntimeConfigMutationProgress {
                 operation: None,
                 principal: context.request_context().principal().cloned(),
+                timer_undo: false,
             };
             let Some((watchdog, daemon_gate)) = self.settlement.clone() else {
                 let result = self
@@ -2400,6 +2407,7 @@ impl ConfigTransactionController {
                 }
                 // No caller: never attribute a timeout to the original committer.
                 progress.principal = Some(Arc::from(""));
+                progress.timer_undo = true;
                 progress.begin_settling();
                 match controller
                     .rollback_pending_locked(&pending, &progress)
@@ -3219,13 +3227,6 @@ async fn apply_config_transaction_locked_with_preloaded(
         RuntimeConfigTransactionStatus::Committable => {}
     }
 
-    let Some(family) = apply_family(&plan.supported_sections) else {
-        return Ok((
-            rejected_response(plan.runtime_snapshot_token),
-            SessionReport::default(),
-        ));
-    };
-
     let peer_mgr_internal_tx = peer_mgr_internal_tx.ok_or_else(|| {
         ConfigTransactionApplyError::Unavailable(
             "typed config transaction staging is unavailable".to_string(),
@@ -3241,8 +3242,8 @@ async fn apply_config_transaction_locked_with_preloaded(
             )
         })?
         .into_inner();
-    let candidate = if typed_plan {
-        *candidate
+    let (plan, candidate) = if typed_plan {
+        (plan, *candidate)
     } else {
         let typed = before_pre_effect_deadline(
             progress.pre_effect_deadline(),
@@ -3271,7 +3272,20 @@ async fn apply_config_transaction_locked_with_preloaded(
             )
             .into());
         }
-        *typed.candidate
+        // A binding learned between the two plans can turn the same text into a
+        // combined change, so the later plan picks the executor.
+        (typed.plan, *typed.candidate)
+    };
+    let family = if plan.generation {
+        Some(ApplyFamily::Generation)
+    } else {
+        apply_family(&plan.supported_sections)
+    };
+    let Some(family) = family else {
+        return Ok((
+            rejected_response(plan.runtime_snapshot_token),
+            SessionReport::default(),
+        ));
     };
     let config_tx = deps.config_tx.clone().ok_or_else(|| {
         ConfigTransactionApplyError::FailedPrecondition(
@@ -3284,8 +3298,11 @@ async fn apply_config_transaction_locked_with_preloaded(
     // key); the apply path can't recompute a key-consistent token itself.
     let post_commit_runtime_snapshot_token = plan.post_commit_runtime_snapshot_token;
     let update_group_impact = rustbgpd_api::update_group_impact_to_proto(plan.update_group_impact);
-    let authoritative_candidate =
-        (family == ApplyFamily::LivePolicyImpact).then(|| Box::new(candidate.clone()));
+    let moves_policies = matches!(
+        family,
+        ApplyFamily::LivePolicyImpact | ApplyFamily::Generation
+    );
+    let authoritative_candidate = moves_policies.then(|| Box::new(candidate.clone()));
     progress.begin_mutation();
     let publication = dispatch_configured_owner_publication(
         &deps.peer_mgr_tx,
@@ -3345,7 +3362,7 @@ async fn apply_config_transaction_locked_with_preloaded(
             return Err(error);
         }
     };
-    if family == ApplyFamily::LivePolicyImpact {
+    if moves_policies {
         // The candidate is already durable and live here: a re-plan failure
         // must not read as a clean no-effect error, which would drop a
         // confirmed apply's revert authority (ADR-0127: finalization of a
@@ -3460,6 +3477,26 @@ async fn commit_apply_family(
     // inactive prepared transaction here, the family commit below persists,
     // and activation follows the acknowledgement.
     let prepared = prepare_outbound_prefix_limit_transaction(deps, &candidate).await?;
+    // A generation's sessions run the candidate before the file does. Until
+    // then the tighter of both maxima holds, as in a reload.
+    let staged = family == ApplyFamily::Generation;
+    if staged && let (Some(rib_tx), Some(txn)) = (deps.rib_tx.as_ref(), prepared) {
+        match crate::reload::stage_outbound_prefix_limits(rib_tx, txn).await {
+            Ok(()) => {}
+            Err(Some(error)) => {
+                let _ = crate::reload::finish_outbound_prefix_limits(rib_tx, txn, false).await;
+                return Err(ConfigTransactionApplyError::FailedPrecondition(error).into());
+            }
+            Err(None) => {
+                return Err(ApplyFailure::fenced(
+                    ConfigTransactionApplyError::Internal(
+                        "RIB manager dropped the outbound prefix-limit stage".to_string(),
+                    ),
+                    RuntimeConfigFenceReason::AcknowledgementLost,
+                ));
+            }
+        }
+    }
     // Boxed: the family commit owns the whole candidate `Config` across its
     // awaits, and inlining it here would widen every enclosing transaction
     // future by that snapshot.
@@ -3477,7 +3514,7 @@ async fn commit_apply_family(
         progress,
     ))
     .await;
-    finish_outbound_prefix_limit_transaction(deps, prepared, &committed).await?;
+    finish_outbound_prefix_limit_transaction(deps, prepared, staged, &committed).await?;
     committed
 }
 
@@ -3522,11 +3559,17 @@ async fn prepare_outbound_prefix_limit_transaction(
 async fn finish_outbound_prefix_limit_transaction(
     deps: &FibTableControlDeps,
     prepared: Option<u64>,
+    staged: bool,
     committed: &Result<(proto::ConfigTransactionApplyResponse, SessionReport), ApplyFailure>,
 ) -> Result<(), ApplyFailure> {
     let (Some(rib_tx), Some(txn)) = (deps.rib_tx.as_ref(), prepared) else {
         return Ok(());
     };
+    // Sessions can still run the candidate. Keep the tighter maxima until the
+    // daemon stops.
+    if staged && (committed.as_ref().err()).is_some_and(|e| e.fence_reason.is_some()) {
+        return Ok(());
+    }
     let activate = committed.as_ref().is_ok_and(|(response, _)| {
         response.status == i32::from(proto::ConfigTransactionPlanStatus::Committable)
     });
@@ -3535,6 +3578,13 @@ async fn finish_outbound_prefix_limit_transaction(
         Err(error) if activate => Err(ApplyFailure::fenced(
             ConfigTransactionApplyError::Internal(format!(
                 "persisted configuration was committed but its outbound prefix maxima could not be activated: {error}"
+            )),
+            RuntimeConfigFenceReason::KnownDivergence,
+        )),
+        // The tighter maxima may still hold.
+        Err(error) if staged => Err(ApplyFailure::fenced(
+            ConfigTransactionApplyError::Internal(format!(
+                "the transaction was undone but its outbound prefix maxima were not: {error}"
             )),
             RuntimeConfigFenceReason::KnownDivergence,
         )),
@@ -3691,6 +3741,25 @@ async fn commit_apply_family_inner(
             .await?;
             let message = peer_session_reshape_commit_message(&commit);
             sessions.dynamic_bounce = commit.dynamic_bounce;
+            Ok(committable_response(
+                post_commit_runtime_snapshot_token,
+                supported_sections,
+                message,
+                Some(update_group_impact),
+            ))
+        }
+        ApplyFamily::Generation => {
+            let (message, report) = Box::pin(commit_generation_locked(
+                &deps.peer_mgr_tx,
+                peer_mgr_internal_tx,
+                config_tx,
+                candidate_toml,
+                &candidate,
+                scope,
+                progress,
+            ))
+            .await?;
+            sessions = report;
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
                 supported_sections,
@@ -3957,6 +4026,9 @@ enum ApplyFamily {
     PeerSessionReshape,
     StaticNeighbors,
     Srv6,
+    /// A mix of neighbors, peer groups and policy, which the peer manager
+    /// applies as one generation.
+    Generation,
 }
 
 fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
@@ -4683,40 +4755,7 @@ fn resolve_peer_session_reshape_targets(
             )));
         }
         if impact.is_dynamic_range {
-            let Some((addr, prefix_len)) = crate::config::effective_prefix_str(&impact.address)
-            else {
-                return Err(ConfigTransactionApplyError::Internal(format!(
-                    "peer-session reshape impact references invalid dynamic range {}",
-                    impact.address
-                )));
-            };
-            let Some(range) = candidate.dynamic_neighbors.iter().find(|range| {
-                crate::config::effective_prefix_str(&range.prefix) == Some((addr, prefix_len))
-            }) else {
-                return Err(ConfigTransactionApplyError::Internal(format!(
-                    "peer-session reshape impact references dynamic range {} absent from the candidate",
-                    impact.address
-                )));
-            };
-            let target = DynamicRangeTarget {
-                addr,
-                prefix_len,
-                peer_group: range.peer_group.clone(),
-            };
-            let previous_discard = previous
-                .peer_groups
-                .get(&range.peer_group)
-                .and_then(|group| {
-                    normalized_discard_path_attributes(group.discard_path_attributes.as_ref())
-                });
-            let candidate_discard =
-                candidate
-                    .peer_groups
-                    .get(&range.peer_group)
-                    .and_then(|group| {
-                        normalized_discard_path_attributes(group.discard_path_attributes.as_ref())
-                    });
-            let purge_routes = previous_discard != candidate_discard;
+            let (target, purge_routes) = dynamic_bounce_target(previous, candidate, impact)?;
             targets.dynamic_bounce_ranges.push(target.clone());
             if purge_routes {
                 targets.dynamic_purge_ranges.push(target);
@@ -4743,6 +4782,43 @@ fn resolve_peer_session_reshape_targets(
             .push(crate::reload::build_peer_mgr_config(&resolved));
     }
     Ok(targets)
+}
+
+/// The range of a session reshape whose live members are reset, and whether
+/// their routes go as well.
+fn dynamic_bounce_target(
+    previous: &Config,
+    candidate: &Config,
+    impact: &crate::config::EffectiveNeighborImpact,
+) -> Result<(DynamicRangeTarget, bool), ConfigTransactionApplyError> {
+    let Some((addr, prefix_len)) = crate::config::effective_prefix_str(&impact.address) else {
+        return Err(ConfigTransactionApplyError::Internal(format!(
+            "peer-session reshape impact references invalid dynamic range {}",
+            impact.address
+        )));
+    };
+    let Some(range) = candidate.dynamic_neighbors.iter().find(|range| {
+        crate::config::effective_prefix_str(&range.prefix) == Some((addr, prefix_len))
+    }) else {
+        return Err(ConfigTransactionApplyError::Internal(format!(
+            "peer-session reshape impact references dynamic range {} absent from the candidate",
+            impact.address
+        )));
+    };
+    let purge_routes = {
+        let [before, after] = [previous, candidate].map(|config| {
+            config.peer_groups.get(&range.peer_group).and_then(|group| {
+                normalized_discard_path_attributes(group.discard_path_attributes.as_ref())
+            })
+        });
+        before != after
+    };
+    let target = DynamicRangeTarget {
+        addr,
+        prefix_len,
+        peer_group: range.peer_group.clone(),
+    };
+    Ok((target, purge_routes))
 }
 
 async fn send_apply_peer_reshape_snapshot(

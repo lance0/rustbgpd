@@ -10,8 +10,14 @@ import tomllib
 from google.protobuf.field_mask_pb2 import FieldMask
 import rustbgpd_pb2 as pb
 
-CASES = ('reload', 'apply', 'mixed_new_neighbor', 'stream', 'start', 'confirm', 'expiry', 'abort', 'revert', 'rollback', 'api')
+CASES = ('reload', 'apply', 'mixed_new_neighbor', 'mixed_existing_neighbor', 'stream', 'start', 'confirm', 'expiry', 'abort', 'revert', 'rollback', 'api')
 PEER = '[[neighbors]]\naddress = "127.0.0.12"\nremote_asn = 64512\nadmin_down = true\n'
+CUSTOMER = '''peer_group = "customer"
+[peer_groups.customer]
+import_policy_chain = ["customer-in"]
+[policy.definitions.customer-in]
+default_action = "deny"
+'''
 
 
 def status(d):
@@ -49,12 +55,12 @@ def setup(d):
     d.locator = d.root / 'config.toml.commit-confirm-locator.json'
     d.text = d.old.decode() + PEER
     if d.name == 'mixed_new_neighbor':
-        d.text += '''peer_group = "customer"
-[peer_groups.customer]
-import_policy_chain = ["customer-in"]
-[policy.definitions.customer-in]
-default_action = "deny"
-'''
+        d.text += CUSTOMER
+    if d.name == 'mixed_existing_neighbor':
+        apply(d, d.text + CUSTOMER)
+        d.old = d.prior = d.path.read_bytes()
+        d.text = (d.text + CUSTOMER).replace('"deny"', '"permit"').replace('admin_down = true\n', 'admin_down = true\nhold_time = 45\n')
+        d.text += PEER.replace('127.0.0.12', '127.0.0.13')
     if d.name == 'reload':
         d.path.write_text(d.text)
     if d.name in ('confirm', 'abort', 'expiry', 'revert'):
@@ -83,7 +89,7 @@ def act(d):
     cfg = d.service('Config')
     if d.name == 'reload':
         reload_config(d)
-    elif d.name in ('apply', 'mixed_new_neighbor'):
+    elif d.name in ('apply', 'mixed_new_neighbor', 'mixed_existing_neighbor'):
         apply(d, d.text)
     elif d.name == 'stream':
         data = d.text.encode()
@@ -119,6 +125,10 @@ def add_peer(d):
 
 
 def live(d):
+    if d.name == 'mixed_existing_neighbor':
+        rows = d.service('Neighbor').ListNeighbors(pb.ListNeighborsRequest(), timeout=3).neighbors
+        policies = d.service('Policy').ListPolicies(pb.ListPoliciesRequest(), timeout=3).policies
+        assert (len(rows), policies[0].definition.default_action) == ((2, 'permit') if d.ok else (1, 'deny')), (d.ok, rows)
     if d.ok and d.name in ('start', 'abort', 'confirm', 'expiry'):
         actual = status(d).status
         if d.mode == 'error' and actual == pb.CONFIG_TRANSACTION_CONFIRMATION_STATUS_AUTO_REVERT_FAILED:
@@ -131,9 +141,30 @@ def live(d):
         assert bool(rows) == (d.ok != (d.name == 'rollback')), (d.ok, rows)
 
 
+def check_existing(d, raw, peers):
+    """One neighbor edited, one added and the policy of both changed, or nothing."""
+    new = len(peers) == 2
+    if d.mode in ('before', 'after') and d.events[-1] == ('rename', Path('config.toml')):
+        assert new == (d.mode == 'after'), (d.mode, raw)
+    assert d.ok in (None, new), (d.ok, raw)
+    assert new or raw == d.old, raw
+    assert [p.get('hold_time') for p in peers] == ([45, None] if new else [None]), peers
+    policies = d.service('Policy').ListPolicies(pb.ListPoliciesRequest(), timeout=3).policies
+    assert [(p.name, p.definition.default_action) for p in policies] == [('customer-in', 'permit' if new else 'deny')]
+    rows = d.service('Neighbor').ListNeighbors(pb.ListNeighborsRequest(), timeout=3).neighbors
+    assert len(rows) == len(peers), rows
+    assert len(d.history['entries']) == (3 if new else 2), d.history
+    assert d.history['entries'][0]['sha256'] == hashlib.sha256(raw).hexdigest(), d.history
+    assert not d.locator.exists()
+    assert status(d).status == pb.CONFIG_TRANSACTION_CONFIRMATION_STATUS_NONE
+
+
 def check(d):
     raw = d.path.read_bytes()
     peers = tomllib.loads(raw.decode()).get('neighbors', [])
+    if d.name == 'mixed_existing_neighbor':
+        check_existing(d, raw, peers)
+        return
     new = bool(peers)
     if d.name == 'mixed_new_neighbor':
         if d.mode in ('before', 'after') and d.events[-1] == ('rename', Path('config.toml')):

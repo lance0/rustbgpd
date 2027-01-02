@@ -1600,3 +1600,44 @@ default_action = "permit""#,
         );
     }
 }
+
+/// One generation takes a chain edit with a neighbor. Each of these sections
+/// has an owner outside it, so the plan refuses the mix and names the reason.
+#[test]
+fn transaction_refuses_a_generation_with_a_section_it_does_not_own() {
+    let policy = "\n[policy.definitions.deny-all]\ndefault_action = \"deny\"\n";
+    let fib = "[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 20\n\
+               families = [\"ipv4_unicast\"]\n";
+    let base = format!("{}{policy}\n{fib}", supported_srv6_config(""));
+    let old = parse(&base).unwrap();
+    let vrf = supported_vrf_toml("red", "vrf-red", 4200, "");
+    let range = "[peer_groups.edge]\n[[dynamic_neighbors]]\nprefix = \"10.9.0.0/16\"\n\
+                 peer_group = \"edge\"\nremote_asn = 65009\n";
+    let bmp = "[bmp]\n[[bmp.collectors]]\naddress = \"192.0.2.20:5000\"\n";
+    for (section, text) in [
+        ("none", ""),
+        ("[[vrfs]]", vrf.as_str()),
+        ("[[fib_tables]]", ""),
+        ("[[dynamic_neighbors]]", range),
+        ("[bmp]", bmp),
+    ] {
+        let mut new = parse(&format!("{base}\n{text}")).unwrap();
+        if section == "[[fib_tables]]" {
+            new.fib_tables[0].metric += 1;
+        }
+        new.neighbors[0].import_policy_chain = vec!["deny-all".to_string()];
+        let diff = diff_config(&old, &new);
+        let mut class = classify_config_transaction_v1(&diff);
+        let admitted = class.admit_generation(&diff);
+        assert_eq!(admitted, section == "none", "{section}: {class:?}");
+        if !admitted {
+            assert!(
+                (class.unsupported_sections.iter())
+                    .any(|reason| reason == "mixed transaction families"),
+                "{section}: {class:?}"
+            );
+            let note = crate::config::mixed_transaction_note(&diff, &class.unsupported_sections);
+            assert!(note.contains("Every other section needs its own"), "{note}");
+        }
+    }
+}

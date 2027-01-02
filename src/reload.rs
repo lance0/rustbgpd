@@ -158,6 +158,23 @@ async fn dispatch_limit_finish(
     .await
 }
 
+/// Hold the tighter of the running and the prepared maxima until
+/// [`finish_outbound_prefix_limits`]. `Err(None)` is a lost acknowledgement.
+pub(crate) async fn stage_outbound_prefix_limits(
+    rib_tx: &mpsc::Sender<rustbgpd_rib::RibUpdate>,
+    txn: u64,
+) -> Result<(), Option<String>> {
+    match dispatch_rib_step(rib_tx, |reply| {
+        rustbgpd_rib::RibUpdate::StageOutboundPrefixLimits { txn, reply }
+    })
+    .await
+    {
+        ReloadDispatch::Replied(result) => result.map_err(Some),
+        ReloadDispatch::NotAccepted(_) => Err(Some("RIB manager unavailable".to_string())),
+        ReloadDispatch::AcknowledgementLost => Err(None),
+    }
+}
+
 /// Activate (or discard) a prepared outbound prefix-limit transaction.
 pub(crate) async fn finish_outbound_prefix_limits(
     rib_tx: &mpsc::Sender<rustbgpd_rib::RibUpdate>,
