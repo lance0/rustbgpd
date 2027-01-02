@@ -8525,9 +8525,11 @@ there.
 
 A `[[fib_tables]]` entry with `vrf` takes the table from the VRF, so it has no
 `table_id`. Without such an entry rustbgpd exchanges routes in the VRF but
-installs none. Each route it installs names its outgoing interface, which must
-be a member of the VRF. The entry cannot have a `policy`, a `resolve_via_table`
-or `allow_default_route`: a default route from a neighbor is installed.
+installs none. Each route it installs names its outgoing interface: the one that
+connects the gateway in the table of the VRF. That is a member of the VRF, unless
+you added a link route to another interface to that table. The entry cannot have
+a `policy`, a `resolve_via_table` or `allow_default_route`: a default route from
+a neighbor is installed.
 [`preferred_sources`](#preferred-source-address) should be addresses in the VRF,
 on its device or on a member interface.
 

@@ -5478,7 +5478,16 @@ impl UnicastFib for LinuxUnicastFib {
             let source = self.sources.get(&key.table_family()).copied().flatten();
             let interfaces = match (&self.vrf_device, op) {
                 (Some(device), FibOp::Add(route) | FibOp::Replace { desired: route, .. }) => {
-                    vrf_next_hop_interfaces(&handle, device, route).await?
+                    match vrf_next_hop_interfaces(&handle, device, route).await {
+                        Ok(Some(interfaces)) => interfaces,
+                        Ok(None) => return Err(FibApplyError::Unresolved),
+                        Err(error) => {
+                            if error.retires_socket() {
+                                self.requests = None;
+                            }
+                            return Err(FibApplyError::Other(error.to_string()));
+                        }
+                    }
                 }
                 _ => Vec::new(),
             };
@@ -5531,16 +5540,16 @@ async fn apply_linux_op(handle: &rtnetlink::Handle, op: &FibOp) -> Result<(), Fi
 /// Linux looks for a gateway that the VRF's table does not reach in the main
 /// table too, and would install the route through an interface outside the VRF.
 /// So ask which table answers, accept a directly connected gateway in the
-/// route's own table alone, and name its interface in the route. Any other
-/// answer is [`FibApplyError::Unresolved`]: the route waits for the gateway.
+/// route's own table alone, and name its interface in the route. `None` for any
+/// other answer: the route waits for the gateway.
 #[cfg(target_os = "linux")]
 async fn vrf_next_hop_interfaces(
     handle: &rtnetlink::Handle,
     device: &str,
     route: &FibRoute,
-) -> Result<Vec<u32>, FibApplyError> {
+) -> Result<Option<Vec<u32>>, DumpError> {
     let Ok(vrf) = nix::net::if_::if_nametoindex(device) else {
-        return Err(FibApplyError::Unresolved);
+        return Ok(None);
     };
     let mut interfaces = Vec::with_capacity(route.target.next_hops.len());
     for next_hop in &route.target.next_hops {
@@ -5550,13 +5559,14 @@ async fn vrf_next_hop_interfaces(
             Some(scope) if is_ipv6_link_local(next_hop.addr) => scope.ifindex,
             _ => vrf,
         };
-        interfaces.push(
-            connected_gateway_interface(handle, asked, route.key.table_id, next_hop.addr)
-                .await?
-                .ok_or(FibApplyError::Unresolved)?,
-        );
+        let table = route.key.table_id;
+        let found = connected_gateway_interface(handle, asked, table, next_hop.addr).await?;
+        let Some(interface) = found else {
+            return Ok(None);
+        };
+        interfaces.push(interface);
     }
-    Ok(interfaces)
+    Ok(Some(interfaces))
 }
 
 /// The interface that connects `gateway` in `table`, asked as the device
@@ -5568,7 +5578,7 @@ async fn connected_gateway_interface(
     asked: u32,
     table: u32,
     gateway: IpAddr,
-) -> Result<Option<u32>, FibApplyError> {
+) -> Result<Option<u32>, DumpError> {
     use netlink_packet_route::route::RouteFlags;
 
     let mut flags = RouteFlags::FibMatch;
@@ -5576,9 +5586,7 @@ async fn connected_gateway_interface(
         // Without it, IPv4 replies always name the main table.
         flags |= RouteFlags::LookupTable;
     }
-    let found = lookup_route(handle, gateway, Some(asked), flags)
-        .await
-        .map_err(|error| FibApplyError::Other(error.to_string()))?;
+    let found = lookup_route(handle, gateway, asked, flags).await?;
     Ok(found.and_then(|found| connected_interface(&found, table)))
 }
 
@@ -5741,34 +5749,65 @@ fn next_hop_unresolved_for_raw_errno(route: &FibRoute, raw_errno: i32) -> bool {
     }
 }
 
-/// Whether Linux takes the address as the source of a route in this table. An
-/// IPv4 address must be local for Linux, in the global table or in the VRF of
-/// this table. An IPv6 address must be on an interface, in the table of a VRF on
-/// one in that VRF, and not still be checked for duplicates.
+/// Linux keeps the own addresses outside VRFs in this table.
 #[cfg(target_os = "linux")]
-async fn address_on_host(
-    handle: &rtnetlink::Handle,
-    addr: IpAddr,
-    table_id: u32,
-) -> Result<bool, DumpError> {
-    use netlink_packet_route::route::{RouteFlags, RouteType};
+const LOCAL_TABLE: u32 = 255;
 
-    let is_local = |asked| async move {
-        let found = lookup_route(handle, addr, asked, RouteFlags::empty()).await?;
-        Ok::<_, DumpError>(found.is_some_and(|route| route.header.kind == RouteType::Local))
-    };
-    if addr.is_ipv4() && is_local(None).await? {
-        return Ok(true);
-    }
-    let vrf = vrf_of_table(handle, table_id).await?;
-    match (addr, vrf) {
-        (IpAddr::V4(_), Some((device, _))) => is_local(Some(device)).await,
-        (IpAddr::V4(_), None) => Ok(false),
-        (IpAddr::V6(addr), vrf) => {
-            let counts = |name: &str| (vrf.as_ref()).is_none_or(|(_, names)| names.contains(name));
-            Ok(std::fs::read_to_string("/proc/self/net/if_inet6")
-                .is_ok_and(|rows| ipv6_address_ready(&rows, addr, counts)))
+/// The IPv4 preferred sources, and for each the longest route that a dump has
+/// shown to it in its own table and in the local table. Linux takes a source
+/// that is local in one of the two. It looks there directly, so rules for
+/// policy routing don't count, as they would if we asked for a route.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LocalSources(BTreeMap<(u32, std::net::Ipv4Addr), Option<LongestRoute>>);
+
+/// Prefix length, then the lower metric, and whether the route is local.
+#[cfg(target_os = "linux")]
+type LongestRoute = ((u8, std::cmp::Reverse<u32>), bool);
+
+#[cfg(target_os = "linux")]
+impl LocalSources {
+    fn of(tables: &[FibTableConfig]) -> Self {
+        let mut longest = BTreeMap::new();
+        for table in tables {
+            for addr in &table.preferred_sources {
+                if let IpAddr::V4(addr) = addr {
+                    longest.insert((LOCAL_TABLE, *addr), None);
+                    // Linux looks in the local table for the main table too.
+                    if table.table_id != MAIN_TABLE {
+                        longest.insert((table.table_id, *addr), None);
+                    }
+                }
+            }
         }
+        Self(longest)
+    }
+
+    fn observe(&mut self, route: &netlink_packet_route::route::RouteMessage) {
+        if self.0.is_empty() || route.header.tos != 0 {
+            return;
+        }
+        let Some(Prefix::V4(prefix)) = extract_prefix(route) else {
+            return;
+        };
+        let table = extract_table_id(route);
+        for ((of_table, addr), longest) in &mut self.0 {
+            if *of_table != table || Ipv4Prefix::new(*addr, prefix.len) != prefix {
+                continue;
+            }
+            let rank = (prefix.len, std::cmp::Reverse(extract_metric(route)));
+            if longest.is_none_or(|(known, _)| rank > known) {
+                let local = route.header.kind == netlink_packet_route::route::RouteType::Local;
+                *longest = Some((rank, local));
+            }
+        }
+    }
+
+    /// Whether Linux takes `addr` as the source of a route in `table`.
+    fn has(&self, table: u32, addr: std::net::Ipv4Addr) -> bool {
+        [table, LOCAL_TABLE]
+            .iter()
+            .any(|table| matches!(self.0.get(&(*table, addr)), Some(Some((_, true)))))
     }
 }
 
@@ -5778,7 +5817,7 @@ async fn address_on_host(
 async fn lookup_route(
     handle: &rtnetlink::Handle,
     addr: IpAddr,
-    asked: Option<u32>,
+    asked: u32,
     flags: netlink_packet_route::route::RouteFlags,
 ) -> Result<Option<netlink_packet_route::route::RouteMessage>, DumpError> {
     use netlink_packet_route::RouteNetlinkMessage;
@@ -5788,11 +5827,9 @@ async fn lookup_route(
     let failed = |error: &dyn std::fmt::Display| format!("look up the route to {addr}: {error}");
     let mut query = rtnetlink::RouteMessageBuilder::<IpAddr>::new()
         .destination_prefix(addr, if addr.is_ipv4() { 32 } else { 128 })
-        .map_err(|error| DumpError::NotSent(failed(&error)))?;
-    if let Some(device) = asked {
-        query = query.output_interface(device);
-    }
-    let mut query = query.build();
+        .map_err(|error| DumpError::NotSent(failed(&error)))?
+        .output_interface(asked)
+        .build();
     // The request socket checks headers strictly: a lookup leaves these empty.
     query.header.table = 0;
     query.header.protocol = RouteProtocol::Unspec;
@@ -5827,19 +5864,14 @@ async fn lookup_route(
     }
 }
 
-/// The VRF device of a table, and the names of the interfaces in that VRF with
-/// the device itself. `None` for a table without a VRF.
+/// The names of the interfaces in each VRF with its device, by the VRF's table.
 #[cfg(target_os = "linux")]
-async fn vrf_of_table(
+async fn vrf_interfaces(
     handle: &rtnetlink::Handle,
-    table_id: u32,
-) -> Result<Option<(u32, BTreeSet<String>)>, DumpError> {
+) -> Result<BTreeMap<u32, BTreeSet<String>>, DumpError> {
     use netlink_packet_route::RouteNetlinkMessage;
     use netlink_packet_route::link::{InfoData, InfoVrf, LinkAttribute, LinkInfo, LinkMessage};
 
-    if table_id == MAIN_TABLE {
-        return Ok(None);
-    }
     let mut links = Vec::new();
     let dump = crate::netlink_request::collect_dump_message(
         handle,
@@ -5852,21 +5884,26 @@ async fn vrf_of_table(
             let RouteNetlinkMessage::NewLink(link) = message else {
                 return;
             };
-            let (mut name, mut controller, mut owns_table) = (String::new(), None, false);
+            let (mut name, mut controller, mut table) = (String::new(), None, None);
             for attribute in &link.attributes {
                 match attribute {
                     LinkAttribute::IfName(own) => name.clone_from(own),
                     LinkAttribute::Controller(index) => controller = Some(*index),
                     LinkAttribute::LinkInfo(infos) => {
-                        owns_table = infos.iter().any(|info| {
-                            matches!(info, LinkInfo::Data(InfoData::Vrf(items))
-                                if items.contains(&InfoVrf::TableId(table_id)))
+                        table = infos.iter().find_map(|info| match info {
+                            LinkInfo::Data(InfoData::Vrf(items)) => {
+                                items.iter().find_map(|item| match item {
+                                    InfoVrf::TableId(id) => Some(*id),
+                                    _ => None,
+                                })
+                            }
+                            _ => None,
                         });
                     }
                     _ => {}
                 }
             }
-            links.push((link.header.index, name, controller, owns_table));
+            links.push((link.header.index, name, controller, table));
         },
     );
     match tokio::time::timeout(NETLINK_DUMP_REQUEST_TIMEOUT, dump).await {
@@ -5877,14 +5914,31 @@ async fn vrf_of_table(
             )));
         }
     }
-    let Some(device) = (links.iter()).find_map(|link| link.3.then_some(link.0)) else {
-        return Ok(None);
-    };
-    let inside = (links.into_iter())
-        .filter(|(index, _, controller, _)| *index == device || *controller == Some(device))
-        .map(|(_, name, ..)| name)
+    let tables: BTreeMap<u32, u32> = (links.iter())
+        .filter_map(|(index, _, _, table)| Some((*index, (*table)?)))
         .collect();
-    Ok(Some((device, inside)))
+    let mut inside: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for (index, name, controller, _) in links {
+        if let Some(table) =
+            (tables.get(&index)).or_else(|| controller.and_then(|index| tables.get(&index)))
+        {
+            inside.entry(*table).or_default().insert(name);
+        }
+    }
+    Ok(inside)
+}
+
+/// Whether an IPv6 preferred source of `table` is on an interface, for the table
+/// of a VRF on one in that VRF.
+#[cfg(target_os = "linux")]
+fn ipv6_source_on_host(
+    addr: std::net::Ipv6Addr,
+    table: u32,
+    vrfs: &BTreeMap<u32, BTreeSet<String>>,
+) -> bool {
+    let counts = |name: &str| (vrfs.get(&table)).is_none_or(|names| names.contains(name));
+    std::fs::read_to_string("/proc/self/net/if_inet6")
+        .is_ok_and(|rows| ipv6_address_ready(&rows, addr, counts))
 }
 
 /// Look up an address in `/proc/net/if_inet6`. Each row has the address, the
@@ -5915,20 +5969,9 @@ async fn dump_configured_routes(
     use rtnetlink::RouteMessageBuilder;
 
     let mut snapshot = FibKernelSnapshot::default();
+    let mut local = LocalSources::default();
     if matches!(scope, DumpScope::Compare(..)) {
-        for table in tables {
-            for &addr in &table.preferred_sources {
-                if !address_on_host(handle, addr, table.table_id).await? {
-                    let key = FibTableKey {
-                        table_id: table.table_id,
-                        metric: table.metric,
-                    };
-                    snapshot.missing_sources.insert((key, addr.is_ipv4()), addr);
-                    // No small updates: they would try each route.
-                    snapshot.untracked = true;
-                }
-            }
-        }
+        local = LocalSources::of(tables);
     }
 
     match route_dump_plan(tables, capability) {
@@ -5943,10 +5986,22 @@ async fn dump_configured_routes(
                     RouteMessageBuilder::<std::net::Ipv6Addr>::new().build(),
                 ),
             ] {
-                dump_route_query(handle, family, query, tables, &mut snapshot, scope).await?;
+                dump_route_query(
+                    handle,
+                    family,
+                    query,
+                    tables,
+                    &mut snapshot,
+                    &mut local,
+                    scope,
+                )
+                .await?;
             }
         }
-        RouteDumpPlan::KernelTables(table_ids) => {
+        RouteDumpPlan::KernelTables(mut table_ids) => {
+            if !local.0.is_empty() {
+                table_ids.push(LOCAL_TABLE);
+            }
             for table_id in table_ids {
                 let query = kernel_table_filtered_route_query(table_id);
                 dump_route_query(
@@ -5955,6 +6010,7 @@ async fn dump_configured_routes(
                     query,
                     tables,
                     &mut snapshot,
+                    &mut local,
                     scope,
                 )
                 .await?;
@@ -5962,6 +6018,33 @@ async fn dump_configured_routes(
         }
     }
 
+    if matches!(scope, DumpScope::Compare(..)) {
+        let can_be_in_a_vrf = |table: &FibTableConfig| {
+            table.table_id != MAIN_TABLE && table.preferred_source(false).is_some()
+        };
+        let vrfs = if tables.iter().any(can_be_in_a_vrf) {
+            vrf_interfaces(handle).await?
+        } else {
+            BTreeMap::new()
+        };
+        for table in tables {
+            for &addr in &table.preferred_sources {
+                let found = match addr {
+                    IpAddr::V4(addr) => local.has(table.table_id, addr),
+                    IpAddr::V6(addr) => ipv6_source_on_host(addr, table.table_id, &vrfs),
+                };
+                if !found {
+                    let key = FibTableKey {
+                        table_id: table.table_id,
+                        metric: table.metric,
+                    };
+                    snapshot.missing_sources.insert((key, addr.is_ipv4()), addr);
+                    // No small updates: they would try each route.
+                    snapshot.untracked = true;
+                }
+            }
+        }
+    }
     Ok(snapshot)
 }
 
@@ -5974,6 +6057,7 @@ async fn dump_route_query(
     query: netlink_packet_route::route::RouteMessage,
     tables: &[FibTableConfig],
     snapshot: &mut FibKernelSnapshot,
+    local: &mut LocalSources,
     scope: DumpScope<'_>,
 ) -> Result<(), DumpError> {
     use futures::StreamExt;
@@ -5991,6 +6075,7 @@ async fn dump_route_query(
             if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(message)) =
                 response.payload
             {
+                local.observe(&message);
                 ingest_route_with_previous(&message, tables, snapshot, &mut previous, scope);
             }
         }
@@ -7941,6 +8026,21 @@ mod tests {
             fib.requests.is_none(),
             "a lost reply must retire the request socket"
         );
+
+        // In a VRF the gateway lookup comes first. Nothing was changed yet.
+        let (connection, handle, _messages) =
+            rtnetlink::new_connection().expect("open NETLINK_ROUTE");
+        let driver = tokio::spawn(std::future::pending::<()>());
+        let requests = crate::netlink_request::RequestSocket::from_parts(handle, driver);
+        fib.requests = Some(requests);
+        // Any device will do: the request ends before Linux sees it.
+        fib.vrf_device = Some("lo".to_string());
+        let mut apply = fib.apply(&op);
+        poll_once(apply.as_mut()).await;
+        drop(connection);
+        let result = apply.await;
+        assert!(matches!(result, Err(FibApplyError::Other(_))), "{result:?}");
+        assert!(fib.requests.is_none(), "the lookup lost its reply");
     }
 
     #[cfg(target_os = "linux")]
@@ -24952,18 +25052,9 @@ metric = 200
         }
     }
 
-    /// Linux itself decides which source address a route can have.
+    /// Addresses in the VRF `red` with table 1000, and outside it.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn netns_general_unicast_fib_finds_a_source_in_a_vrf() {
-        if !netns_gate() {
-            return;
-        }
-        if !is_inner_netns() {
-            let ns = NetnsFixture::create("source-vrf");
-            run_inner_netns(&ns, "netns_general_unicast_fib_finds_a_source_in_a_vrf");
-            return;
-        }
+    fn set_up_sources_of_a_vrf() {
         for args in [
             "link add red type vrf table 1000",
             "link set red up",
@@ -24992,9 +25083,35 @@ metric = 200
             "addr add 192.0.2.99/32 dev lo",
             "addr add 2001:db8:99::7/128 dev red nodad",
             "addr add 2001:db8:99::7/128 dev lo nodad",
+            "route add local 198.18.3.0/24 dev lo table 1001",
+            "route add 198.18.3.128/25 dev wan table 1001",
+            // Rules ahead of the local table: one shows the addresses of the
+            // VRF to all, one hides those outside it.
+            "rule add pref 300 lookup local",
+            "rule del pref 0",
+            "rule add pref 100 lookup 1000",
+            "rule add pref 200 lookup 1003",
+            "route add unreachable default table 1003",
         ] {
             run("ip", &args.split(' ').collect::<Vec<_>>());
         }
+    }
+
+    /// Linux itself decides which source address a route can have.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn netns_general_unicast_fib_finds_a_source_in_a_vrf() {
+        use crate::netlink_request::RequestSocket;
+
+        if !netns_gate() {
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("source-vrf");
+            run_inner_netns(&ns, "netns_general_unicast_fib_finds_a_source_in_a_vrf");
+            return;
+        }
+        set_up_sources_of_a_vrf();
         // The test container shows /proc/sys read-only.
         run("mount", &["-t", "proc", "proc", "/mnt"]);
         let set = |name: &str, value: &str| {
@@ -25010,10 +25127,21 @@ metric = 200
             .enable_all()
             .build()
             .unwrap();
-        let (requests, _) = runtime
-            .block_on(async { crate::netlink_request::RequestSocket::connect("test", true) })
-            .unwrap();
-        let handle = requests.handle();
+        // With one dump per table, and with the full dumps of older kernels.
+        let sockets = [true, false].map(|strict| {
+            runtime
+                .block_on(async { RequestSocket::connect("test", strict) })
+                .unwrap()
+        });
+        let (owned, intent) = (FibOwnedState::default(), FibIntent::default());
+        let on_host = |addr: &str, table_id: u32, requests: &RequestSocket, capability| {
+            let mut table = table("edge", table_id, 200, &["ipv4_unicast", "ipv6_unicast"]);
+            table.preferred_sources = vec![ip(addr)];
+            let scope = DumpScope::Compare(&owned, &intent);
+            let tables = [table];
+            let read = dump_configured_routes(requests.handle(), &tables, capability, scope);
+            runtime.block_on(read).unwrap().missing_sources.is_empty()
+        };
         // With the sysctl Linux binds to any address.
         for nonlocal in ["0", "1"] {
             set("ipv4/ip_nonlocal_bind", nonlocal);
@@ -25032,6 +25160,8 @@ metric = 200
                 ("198.18.0.7", Some(true), true),
                 ("198.18.1.7", Some(true), true),
                 ("127.0.0.2", Some(true), true),
+                ("198.18.3.7", Some(true), false),
+                ("198.18.3.200", Some(false), false),
                 ("203.0.113.8", Some(false), false),
                 ("198.51.100.255", Some(false), false),
                 ("2001:db8:7::7", Some(false), true),
@@ -25055,11 +25185,12 @@ metric = 200
                     let taken = Command::new("ip").args(row).status().unwrap().success();
                     let at = format!("{addr} table {table} {nonlocal}");
                     assert!(expected.is_none_or(|expected| expected == taken), "{at}");
-                    let found = runtime.block_on(address_on_host(handle, ip(addr), table));
                     // Outside a VRF the route can also leave through an
                     // interface in one, so that an IPv6 address there counts.
                     let counts = taken || addr == "2001:db8:7::7";
-                    assert_eq!(found.unwrap(), counts, "{at}");
+                    for (requests, capability) in &sockets {
+                        assert_eq!(on_host(addr, table, requests, *capability), counts, "{at}");
+                    }
                 }
             }
         }
