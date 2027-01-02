@@ -202,6 +202,9 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
+          # GCC 10 calls a glibc function for its atomics on arm64, which musl
+          # does not have. jemalloc then finds no atomics and does not build.
+          CFLAGS_aarch64_unknown_linux_musl: -mno-outline-atomics
         run: cargo build --locked -p rustbgpd -p rustbgpctl -p rs-config-render -p birdwatcher-adapter --release --features rustbgpd/jemalloc --target ${{ matrix.target }}
 
       - name: Package binaries
