@@ -281,6 +281,8 @@ pub struct SessionNotificationEvent {
     pub peer_addr: IpAddr,
     /// Scope captured before the session can retire.
     pub peer_interface: Option<String>,
+    /// The VRF of the neighbor; none for the global table.
+    pub vrf: Option<Arc<str>>,
     /// Whether the NOTIFICATION was sent or received.
     pub direction: SessionNotificationDirection,
     /// BGP NOTIFICATION error code.
@@ -663,7 +665,8 @@ impl SessionNotificationReceiver {
 /// The `peer` span a session runs in. An interface-only neighbor also
 /// records `peer = interface:<name>`, its stable label, so a per-neighbor
 /// log level keyed by that label applies whatever address the neighbor
-/// binds; for other neighbors the field stays empty and is not logged.
+/// binds. So does a neighbor in a VRF, whose address another table can have
+/// too. For other neighbors the field stays empty and is not logged.
 #[must_use]
 pub fn peer_session_span(config: &TransportConfig) -> tracing::Span {
     let span = tracing::info_span!(
@@ -673,7 +676,7 @@ pub fn peer_session_span(config: &TransportConfig) -> tracing::Span {
         peer_group = %config.peer_group.as_deref().unwrap_or_default(),
         peer = tracing::field::Empty,
     );
-    if config.interface_only {
+    if config.interface_only || config.vrf.is_some() {
         span.record("peer", tracing::field::display(config.peer_label()));
     }
     span

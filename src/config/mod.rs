@@ -5371,6 +5371,7 @@ pub(crate) fn md5_listener_key_for_neighbor(
         peer,
         prefix_len: if peer.is_ipv4() { 32 } else { 128 },
         password: password.clone(),
+        vrf: neighbor.transport_config.vrf.clone(),
     })
 }
 
@@ -5393,6 +5394,7 @@ pub(crate) fn md5_listener_key_for_dynamic_range(
         peer,
         prefix_len,
         password: password.as_str().into(),
+        vrf: None,
     })
 }
 
@@ -5408,6 +5410,7 @@ pub(crate) fn ttl_security_listener_policy_for_neighbor(
         peer,
         prefix_len: if peer.is_ipv4() { 32 } else { 128 },
         hops: neighbor.transport_config.ttl_security_hops,
+        vrf: neighbor.transport_config.vrf.clone(),
     }
 }
 
@@ -5426,6 +5429,7 @@ pub(crate) fn ttl_security_listener_policy_for_dynamic_range(
             .ttl_security
             .unwrap_or(false)
             .then(|| group.ttl_security_hops.unwrap_or(std::num::NonZeroU8::MIN)),
+        vrf: None,
     })
 }
 
@@ -5472,14 +5476,14 @@ pub(crate) fn listener_inbound_auth_bearing(
     inventory: &ListenerInboundInventory,
 ) -> ListenerInboundInventory {
     let mut md5_keys = inventory.0.clone();
-    md5_keys.sort_by_key(|key| (key.peer, key.prefix_len));
+    md5_keys.sort_by_key(|key| (key.vrf.clone(), key.peer, key.prefix_len));
     let mut ttl_security: Vec<_> = inventory
         .1
         .iter()
         .filter(|policy| policy.hops.is_some())
         .cloned()
         .collect();
-    ttl_security.sort_by_key(|policy| (policy.peer, policy.prefix_len));
+    ttl_security.sort_by_key(|policy| (policy.vrf.clone(), policy.peer, policy.prefix_len));
     (md5_keys, ttl_security)
 }
 
@@ -5500,12 +5504,13 @@ pub(crate) fn listener_inbound_auth_edited(
             .1
             .iter()
             .filter(|policy| policy.owner == Static)
-            .map(|policy| (policy.peer, policy.prefix_len))
+            .map(|policy| (policy.vrf.clone(), policy.peer, policy.prefix_len))
             .collect::<std::collections::HashSet<_>>()
     };
     let (old_hosts, new_hosts) = (static_hosts(old), static_hosts(new));
-    let whole_neighbor =
-        |selector: &(IpAddr, u8)| old_hosts.contains(selector) != new_hosts.contains(selector);
+    let whole_neighbor = |selector: &(Option<Arc<str>>, IpAddr, u8)| {
+        old_hosts.contains(selector) != new_hosts.contains(selector)
+    };
     let (old_bearing, new_bearing) = (
         listener_inbound_auth_bearing(old),
         listener_inbound_auth_bearing(new),
@@ -5520,7 +5525,7 @@ pub(crate) fn listener_inbound_auth_edited(
                 .iter()
                 .filter(|key| !old_bearing.0.contains(key)),
         )
-        .any(|key| !whole_neighbor(&(key.peer, key.prefix_len)));
+        .any(|key| !whole_neighbor(&(key.vrf.clone(), key.peer, key.prefix_len)));
     let gtsm_edited = old_bearing
         .1
         .iter()
@@ -5531,7 +5536,10 @@ pub(crate) fn listener_inbound_auth_edited(
                 .iter()
                 .filter(|policy| !old_bearing.1.contains(policy)),
         )
-        .any(|policy| policy.owner != Static || !whole_neighbor(&(policy.peer, policy.prefix_len)));
+        .any(|policy| {
+            policy.owner != Static
+                || !whole_neighbor(&(policy.vrf.clone(), policy.peer, policy.prefix_len))
+        });
     md5_edited || gtsm_edited
 }
 
@@ -5551,10 +5559,9 @@ pub(crate) fn listener_inbound_auth_staged(
             .0
             .iter()
             .filter(|key| {
-                !candidate
-                    .0
-                    .iter()
-                    .any(|kept| (kept.peer, kept.prefix_len) == (key.peer, key.prefix_len))
+                !candidate.0.iter().any(|kept| {
+                    (&kept.vrf, kept.peer, kept.prefix_len) == (&key.vrf, key.peer, key.prefix_len)
+                })
             })
             .cloned(),
     );
@@ -5564,8 +5571,8 @@ pub(crate) fn listener_inbound_auth_staged(
             .iter()
             .filter(|policy| {
                 !candidate.1.iter().any(|kept| {
-                    (kept.owner, kept.peer, kept.prefix_len)
-                        == (policy.owner, policy.peer, policy.prefix_len)
+                    (&kept.vrf, kept.owner, kept.peer, kept.prefix_len)
+                        == (&policy.vrf, policy.owner, policy.peer, policy.prefix_len)
                 })
             })
             .cloned(),

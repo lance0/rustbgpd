@@ -283,6 +283,7 @@ mod inbound_auth {
                 peer,
                 prefix_len,
                 password: password.into(),
+                vrf: None,
             }],
             ..ListenerSocketOptions::default()
         }
@@ -373,6 +374,7 @@ mod inbound_auth {
                 peer: "127.0.0.1".parse().unwrap(),
                 prefix_len: 32,
                 hops: Some(std::num::NonZeroU8::MIN),
+                vrf: None,
             }],
             ..ListenerSocketOptions::default()
         };
@@ -403,6 +405,7 @@ mod inbound_auth {
                 peer: "127.0.0.1".parse().unwrap(),
                 prefix_len: 32,
                 hops: std::num::NonZeroU8::new(9),
+                vrf: None,
             }],
             ..ListenerSocketOptions::default()
         };
@@ -433,12 +436,14 @@ mod inbound_auth {
                     peer: "127.0.0.0".parse().unwrap(),
                     prefix_len: 8,
                     hops: Some(std::num::NonZeroU8::MIN),
+                    vrf: None,
                 },
                 TtlSecurityListenerPolicy {
                     owner: TcpAoListenerOwnerKind::Static,
                     peer: "127.0.0.1".parse().unwrap(),
                     prefix_len: 32,
                     hops: None,
+                    vrf: None,
                 },
             ],
             ..ListenerSocketOptions::default()
@@ -490,6 +495,7 @@ mod inbound_auth {
                     peer,
                     prefix_len: 32,
                     password: "new-secret".into(),
+                    vrf: None,
                 }],
                 Vec::new(),
                 move || {
@@ -548,6 +554,7 @@ mod inbound_auth {
                     peer: "127.0.0.1".parse().unwrap(),
                     prefix_len: 32,
                     hops: Some(std::num::NonZeroU8::MIN),
+                    vrf: None,
                 }],
                 || {},
             )
@@ -575,11 +582,13 @@ mod inbound_auth {
                     peer: "::1".parse().unwrap(),
                     prefix_len: 128,
                     password: v6_password.into(),
+                    vrf: None,
                 },
                 Md5ListenerKey {
                     peer: "127.0.0.1".parse().unwrap(),
                     prefix_len: 32,
                     password: v4_password.into(),
+                    vrf: None,
                 },
             ],
             ..ListenerSocketOptions::default()
@@ -619,6 +628,7 @@ mod inbound_auth {
                 peer: "::1".parse().unwrap(),
                 prefix_len: 128,
                 hops: Some(std::num::NonZeroU8::MIN),
+                vrf: None,
             }],
             ..ListenerSocketOptions::default()
         };
@@ -763,11 +773,13 @@ mod inbound_auth {
                     peer: "::1".parse().unwrap(),
                     prefix_len: 128,
                     password: "v6-old".into(),
+                    vrf: None,
                 },
                 Md5ListenerKey {
                     peer: "127.0.0.1".parse().unwrap(),
                     prefix_len: 32,
                     password: "v4-secret".into(),
+                    vrf: None,
                 },
             ],
             ..ListenerSocketOptions::default()
@@ -781,11 +793,13 @@ mod inbound_auth {
                         peer: "::1".parse().unwrap(),
                         prefix_len: 128,
                         password: "v6-new".into(),
+                        vrf: None,
                     },
                     Md5ListenerKey {
                         peer: "127.0.0.1".parse().unwrap(),
                         prefix_len: 32,
                         password: "v4-secret".into(),
+                        vrf: None,
                     },
                 ],
                 Vec::new(),
@@ -899,6 +913,7 @@ mod inbound_auth {
                 peer: selector_peer,
                 prefix_len,
                 hops: Some(std::num::NonZeroU8::MIN),
+                vrf: None,
             }],
             ..ListenerSocketOptions::default()
         };
@@ -1065,6 +1080,7 @@ mod inbound_auth {
                 peer: "127.0.0.1".parse().unwrap(),
                 prefix_len: 32,
                 hops: Some(std::num::NonZeroU8::MIN),
+                vrf: None,
             }],
             ..ListenerSocketOptions::default()
         };

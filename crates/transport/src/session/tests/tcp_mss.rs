@@ -62,3 +62,39 @@ fn active_open_installs_tcp_mss_clamp_before_connect() {
         "clamp must be set before connect"
     );
 }
+
+/// A source address that only exists in the VRF binds only after the device,
+/// so the order is checked at the local bind as well as at connect.
+#[cfg(target_os = "linux")]
+#[test]
+fn active_open_in_a_vrf_is_bound_to_the_device_before_anything_else() {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let open = |device: &str| {
+        let peer = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+        let mut config = TransportConfig::new(peer, "192.0.2.2:179".parse().unwrap());
+        config.vrf = Some("blue".into());
+        config.vrf_device = Some(device.into());
+        // Not a local address: fails at bind unless the device failed first.
+        config.local_address = (device != "lo").then(|| "192.0.2.77".parse().unwrap());
+        let mut at_connect = None;
+        let error = super::io::prepare_active_socket_for_test(
+            Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap(),
+            &config,
+            "vrf=blue/192.0.2.2",
+            |_, _, _, _, _| Ok(()),
+            |socket, _| {
+                at_connect = socket.device()?;
+                Err(std::io::Error::other("stop before connect"))
+            },
+        )
+        .err()
+        .unwrap();
+        (at_connect, error.to_string())
+    };
+
+    assert_eq!(open("lo").0.as_deref(), Some(&b"lo"[..]));
+    let (at_connect, error) = open("no-such-vrf");
+    assert_eq!(at_connect, None, "must not dial through the global table");
+    assert!(error.contains("no-such-vrf"), "{error}");
+}

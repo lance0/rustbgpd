@@ -1500,6 +1500,10 @@ where
     ) -> std::io::Result<()>,
     C: FnOnce(&socket2::Socket, &socket2::SockAddr) -> std::io::Result<()>,
 {
+    // Before bind(): the kernel looks for the local address in the VRF too.
+    if let Some(device) = &config.vrf_device {
+        crate::socket_opts::bind_to_vrf_device(&socket, device)?;
+    }
     if let Some(local_address) = config.local_address {
         if local_address.is_ipv4() != config.remote_addr.is_ipv4() {
             return Err(std::io::Error::new(

@@ -389,6 +389,7 @@ fn session_event_source_notification_channel_full_records_one_drop() {
     let (tx, _rx) = mpsc::channel(1);
     tx.try_send(SessionNotificationEvent {
         session_id: 1,
+        vrf: None,
         peer_interface: None,
         role: SessionRole::Primary,
         peer_addr: "192.0.2.1".parse().unwrap(),

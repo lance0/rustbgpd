@@ -3950,6 +3950,7 @@ impl PeerSession {
             role: self.event_role(),
             peer_addr: self.peer_ip,
             peer_interface: self.config.peer_interface.clone(),
+            vrf: self.config.vrf.clone(),
             direction,
             code: notification.code.as_u8(),
             subcode: notification.subcode,

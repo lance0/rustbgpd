@@ -360,6 +360,7 @@ async fn notification_event_reason_includes_bounded_failure_cause() {
     assert!(mgr.session_event_history.is_empty());
     mgr.publish_notification_event(rustbgpd_transport::SessionNotificationEvent {
         session_id: 1,
+        vrf: None,
         peer_addr: addr,
         peer_interface: None,
         role: rustbgpd_transport::SessionRole::Primary,
@@ -412,6 +413,7 @@ async fn notification_event_uses_scoped_peer_label_for_interface_scoped_peer() {
     let mut events = mgr.session_events_tx.subscribe();
     mgr.publish_notification_event(rustbgpd_transport::SessionNotificationEvent {
         session_id: 7,
+        vrf: None,
         peer_addr: addr,
         peer_interface: Some("eth0".into()),
         role: rustbgpd_transport::SessionRole::Primary,
@@ -457,6 +459,7 @@ async fn delayed_notification_does_not_move_to_a_surviving_peer() {
     let mut events = mgr.session_events_tx.subscribe();
     mgr.publish_notification_event(rustbgpd_transport::SessionNotificationEvent {
         session_id: 7,
+        vrf: None,
         peer_addr: addr,
         peer_interface: Some("eth0".into()),
         role: rustbgpd_transport::SessionRole::Primary,

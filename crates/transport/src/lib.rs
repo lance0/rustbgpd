@@ -80,7 +80,7 @@ pub use link::{InterfaceAddress, LinkDown, LinkDownCause, LinkSnapshot, LinkStat
 pub use listener::{
     AcceptedConnection, BgpListener, LearnedTtlSecuritySelector, ListenerSocketOptions,
     Md5ListenerKey, TcpAoListenerGeneration, TcpAoListenerHandle, TcpAoListenerKey,
-    TcpAoListenerOwnerKind, TtlSecurityListenerPolicy,
+    TcpAoListenerOwnerKind, TtlSecurityListenerPolicy, VrfListeners,
 };
 // ADR-0073: import-decision explain types crossing into the api +
 // binary layers (PeerManagerCommand reply, PolicyService mapping).
