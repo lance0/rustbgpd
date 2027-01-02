@@ -430,10 +430,16 @@ async fn post_policy_bmp_staging_precedes_peer_up_with_session_framing() {
                 session_id,
                 four_octet_as,
                 add_path_receive_families,
+                negotiated_families,
                 ..
             } => {
                 assert!(!saw_peer_up, "framing must be staged before PeerUp");
-                staged = Some((session_id, four_octet_as, add_path_receive_families));
+                staged = Some((
+                    session_id,
+                    four_octet_as,
+                    add_path_receive_families,
+                    negotiated_families,
+                ));
             }
             RibUpdate::PeerUp { session_id, .. } => {
                 saw_peer_up = true;
@@ -442,10 +448,12 @@ async fn post_policy_bmp_staging_precedes_peer_up_with_session_framing() {
             _ => {}
         }
     }
-    let (session_id, four_octet_as, families) = staged.expect("post-policy framing staged");
+    let (session_id, four_octet_as, families, negotiated_families) =
+        staged.expect("post-policy framing staged");
     assert_eq!(session_id, session.session_identity.id);
     assert_eq!(four_octet_as, expected_four_octet_as);
     assert_eq!(families, session.add_path_receive_families);
+    assert_eq!(negotiated_families, session.negotiated_families());
     assert!(saw_peer_up, "PeerUp follows the staged framing");
 }
 
@@ -2135,12 +2143,14 @@ async fn live_bmp_filter_change_keeps_stream_and_stages_post_context() {
             session_id,
             connection_id,
             four_octet_as,
+            negotiated_families,
             ..
         } = update
         {
             assert_eq!(session_id, session.session_identity.id);
             assert_eq!(connection_id, session.bmp_connection);
             assert!(four_octet_as);
+            assert_eq!(negotiated_families, session.negotiated_families());
             saw_context = true;
         }
     }

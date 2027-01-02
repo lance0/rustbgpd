@@ -1073,7 +1073,8 @@ impl RibManager {
     /// One bounded chunk of a per-neighbor post-policy Adj-RIB-In table
     /// dump. Every chunk emits at most [`BMP_DUMP_CHUNK_SIZE`] route
     /// monitoring or End-of-RIB PDUs for the frozen neighbor list, with
-    /// the peer's negotiated AS4 and Add-Path framing.
+    /// the peer's negotiated AS4 and Add-Path framing. Families the session
+    /// did not negotiate are skipped, including their End-of-RIB markers.
     #[expect(
         clippy::too_many_lines,
         reason = "one chunk walks four scoped families with per-family cursors and EoR markers"
@@ -1157,6 +1158,14 @@ impl RibManager {
                 });
                 return;
             };
+            if !context.negotiated_families.contains(&(afi, safi)) {
+                state.family += 1;
+                state.after = None;
+                state.emit_eor = false;
+                state.incomplete = false;
+                state.vpn_page = None;
+                continue;
+            }
             if state.emit_eor {
                 let Some(pdu) = crate::bmp_sync::synthesize_end_of_rib(afi, safi) else {
                     return;

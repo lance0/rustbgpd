@@ -3227,15 +3227,23 @@ fn bmp_in_post_framing_survives_collision_failback() {
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
         .with_bmp_in_post_tx(tap);
     let peer = PeerId::from_addr("192.0.2.1".parse().unwrap());
+    let negotiated = vec![
+        (Afi::Ipv4, Safi::Unicast),
+        (Afi::Ipv6, Safi::Unicast),
+        (Afi::Ipv4, Safi::MplsVpn),
+        (Afi::Ipv6, Safi::MplsVpn),
+    ];
     let first = PeerBmpRibInPostContext {
         connection_id: 11,
         four_octet_as: false,
         add_path_receive_families: vec![(Afi::Ipv6, Safi::Unicast)],
+        negotiated_families: negotiated.clone(),
     };
     let second = PeerBmpRibInPostContext {
         connection_id: 12,
         four_octet_as: true,
         add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_families: negotiated,
     };
     for (session_id, context) in [(1, &first), (2, &second)] {
         manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
@@ -3244,6 +3252,7 @@ fn bmp_in_post_framing_survives_collision_failback() {
             connection_id: context.connection_id,
             four_octet_as: context.four_octet_as,
             add_path_receive_families: context.add_path_receive_families.clone(),
+            negotiated_families: context.negotiated_families.clone(),
         });
     }
     let (first_tx, _first_rx) = mpsc::channel(64);

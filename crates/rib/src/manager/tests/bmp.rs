@@ -10,6 +10,13 @@ use rustbgpd_wire::{COMMUNITY_LLGR_STALE, UpdateMessage};
 
 use super::*;
 
+const ALL_BMP_FAMILIES: [(Afi, Safi); 4] = [
+    (Afi::Ipv4, Safi::Unicast),
+    (Afi::Ipv6, Safi::Unicast),
+    (Afi::Ipv4, Safi::MplsVpn),
+    (Afi::Ipv6, Safi::MplsVpn),
+];
+
 /// Decode a synthesized Loc-RIB PDU with the fabricated-OPEN session
 /// parameters (4-octet ASN, no Add-Path).
 pub(super) fn decode_pdu(pdu: &bytes::Bytes) -> rustbgpd_wire::ParsedUpdate {
@@ -1621,6 +1628,7 @@ fn post_dump_manager() -> (RibManager, mpsc::Receiver<BmpEvent>, PeerId) {
         connection_id: 1,
         four_octet_as: true,
         add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)],
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     });
     manager.handle_update(registering_peer_up(peer, 1));
     manager.ribs.insert(peer, AdjRibIn::new(peer));
@@ -1732,6 +1740,150 @@ fn post_dump_streams_scoped_families_with_path_ids_and_eor() {
     ];
     expected.sort_by_key(|&(afi, safi)| (format!("{afi:?}"), format!("{safi:?}")));
     assert_eq!(eor_families, expected);
+}
+
+fn post_dump_eor_families(messages: &[rustbgpd_bmp::BmpPostDumpMessage]) -> Vec<(Afi, Safi)> {
+    messages
+        .iter()
+        .filter(|message| message.end_of_rib)
+        .filter_map(|message| {
+            let parsed = decode_post_pdu(&message.update_pdu, true, true);
+            if let Some(family) = parsed.end_of_rib_family() {
+                Some(family)
+            } else if parsed.announced.is_empty()
+                && parsed.withdrawn.is_empty()
+                && parsed.attributes.is_empty()
+            {
+                Some((Afi::Ipv4, Safi::Unicast))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn post_dump_emits_eor_only_for_negotiated_families() {
+    let (mut manager, _bmp_rx, peer) = post_dump_manager();
+    let rib = manager.ribs.get_mut(&peer).unwrap();
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 10, 0, 0), 24));
+    let mut route = crate::test_support::make_route_with_path_id(prefix, 7);
+    route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    rib.insert(route);
+    let prefix_v6 = Prefix::V6(Ipv6Prefix::new("2001:db8:10::".parse().unwrap(), 64));
+    let mut route_v6 = crate::test_support::make_route_with_path_id(prefix_v6, 8);
+    route_v6.next_hop = "2001:db8::1".parse().unwrap();
+    rib.insert(route_v6);
+    let mut vpn = make_vpn_rib_route(Ipv4Addr::new(192, 0, 2, 1), 9, 1042, 100);
+    vpn.path_id = 11;
+    rib.insert_vpn(vpn);
+
+    // Live enable stages a narrower family set through the RIB update path,
+    // not by mutating the framing map directly. Retained IPv6 and VPN rows
+    // must stay out of the dump and its End-of-RIB closure.
+    manager.handle_update(RibUpdate::SetLiveBmpContext {
+        peer,
+        session_id: 1,
+        connection_id: 1,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)],
+        negotiated_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    });
+    let context = manager.bmp_in_post_peers.get(&peer).unwrap();
+    assert_eq!(
+        context.negotiated_families,
+        vec![(Afi::Ipv4, Safi::Unicast)]
+    );
+
+    let (messages, _) = drive_post_dump(&manager, &[peer.to_raw()]);
+    let announced: Vec<_> = messages
+        .iter()
+        .filter(|message| !message.end_of_rib)
+        .filter_map(|message| {
+            let parsed = decode_post_pdu(&message.update_pdu, true, true);
+            (parsed.announced.len() == 1).then(|| parsed.announced[0].prefix)
+        })
+        .collect();
+    assert_eq!(announced, vec![prefix_v4_host(prefix)]);
+    assert_eq!(
+        post_dump_eor_families(&messages),
+        vec![(Afi::Ipv4, Safi::Unicast)]
+    );
+}
+
+fn prefix_v4_host(prefix: Prefix) -> Ipv4Prefix {
+    match prefix {
+        Prefix::V4(prefix) => prefix,
+        Prefix::V6(_) => panic!("expected IPv4 prefix"),
+    }
+}
+
+/// A re-established session with fewer negotiated families publishes only
+/// the new session's End-of-RIB markers, even while older retained rows for
+/// an unnegotiated family remain stored.
+#[test]
+fn post_dump_reestablishment_uses_the_new_session_families_and_skips_retained_rows() {
+    let (mut manager, _bmp_rx, peer) = post_dump_manager();
+    let rib = manager.ribs.get_mut(&peer).unwrap();
+    let prefix_v4 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 20, 0, 0), 24));
+    let mut route_v4 = crate::test_support::make_route_with_path_id(prefix_v4, 7);
+    route_v4.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    rib.insert(route_v4);
+    let prefix_v6 = Prefix::V6(Ipv6Prefix::new("2001:db8:20::".parse().unwrap(), 64));
+    let mut route_v6 = crate::test_support::make_route_with_path_id(prefix_v6, 8);
+    route_v6.next_hop = "2001:db8::1".parse().unwrap();
+    rib.insert(route_v6);
+    let mut vpn = make_vpn_rib_route(Ipv4Addr::new(192, 0, 2, 1), 9, 1042, 100);
+    vpn.path_id = 11;
+    rib.insert_vpn(vpn);
+
+    let (messages, _) = drive_post_dump(&manager, &[peer.to_raw()]);
+    assert_eq!(post_dump_eor_families(&messages).len(), 4);
+
+    manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+        peer,
+        session_id: 2,
+        connection_id: 2,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    });
+    manager.handle_update(registering_peer_up(peer, 2));
+    let context = manager.bmp_in_post_peers.get(&peer).unwrap();
+    assert_eq!(context.connection_id, 2);
+    assert_eq!(
+        context.negotiated_families,
+        vec![(Afi::Ipv4, Safi::Unicast)]
+    );
+    // Rows retained for the peer, including unnegotiated families, stay out
+    // of the new session's dump.
+    let rib = manager
+        .ribs
+        .entry(peer)
+        .or_insert_with(|| AdjRibIn::new(peer));
+    let mut route_v4 = crate::test_support::make_route_with_path_id(prefix_v4, 7);
+    route_v4.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    rib.insert(route_v4);
+    let mut route_v6 = crate::test_support::make_route_with_path_id(prefix_v6, 8);
+    route_v6.next_hop = "2001:db8::1".parse().unwrap();
+    rib.insert(route_v6);
+    let mut vpn = make_vpn_rib_route(Ipv4Addr::new(192, 0, 2, 1), 9, 1042, 100);
+    vpn.path_id = 11;
+    rib.insert_vpn(vpn);
+    let (messages, _) = drive_post_dump(&manager, &[peer.to_raw()]);
+    assert_eq!(
+        post_dump_eor_families(&messages),
+        vec![(Afi::Ipv4, Safi::Unicast)]
+    );
+    let announced: Vec<_> = messages
+        .iter()
+        .filter(|message| !message.end_of_rib)
+        .filter_map(|message| {
+            let parsed = decode_post_pdu(&message.update_pdu, true, true);
+            (parsed.announced.len() == 1).then(|| parsed.announced[0].prefix)
+        })
+        .collect();
+    assert_eq!(announced, vec![prefix_v4_host(prefix_v4)]);
 }
 
 #[test]
@@ -1919,6 +2071,7 @@ fn post_dump_waits_for_rib_session_registration_before_starting() {
         connection_id: 2,
         four_octet_as: true,
         add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     });
     let (reply, mut reply_rx) = oneshot::channel();
     manager.handle_query_bmp_in_post_dump(&[peer.to_raw()], &[2], None, reply);
@@ -2036,6 +2189,7 @@ async fn post_live_unicast_and_policy_withdrawal_emit_post_policy_attributes() {
         connection_id: 1,
         four_octet_as: true,
         add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     })
     .await
     .unwrap();
@@ -2461,6 +2615,7 @@ fn model_stage_and_up(
         connection_id: session_id,
         four_octet_as: true,
         add_path_receive_families: MODEL_SCOPED.to_vec(),
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     });
     manager.handle_update(registering_peer_up(peer, session_id));
     active.insert(peer.to_raw());
@@ -3069,6 +3224,7 @@ fn post_llgr_sweep_over_channel_capacity_signals_one_loss_and_builds_no_pdu() {
         connection_id: 1,
         four_octet_as: true,
         add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     });
     manager.handle_update(registering_peer_up(peer, 1));
     let rib = manager
@@ -3135,6 +3291,7 @@ fn post_routes_a_restart_ends_before_registration_stay_out_of_the_new_view() {
                 connection_id: session_id,
                 four_octet_as: true,
                 add_path_receive_families: families.clone(),
+                negotiated_families: ALL_BMP_FAMILIES.to_vec(),
             });
             manager.handle_update(registering_peer_up(peer, session_id));
         };
@@ -3226,6 +3383,7 @@ fn post_restart_without_add_path_keeps_the_fresh_route() {
             connection_id: session_id,
             four_octet_as: true,
             add_path_receive_families: add_path,
+            negotiated_families: ALL_BMP_FAMILIES.to_vec(),
         });
         manager.handle_update(registering_peer_up(peer, session_id));
     };
@@ -3398,6 +3556,7 @@ async fn set_bmp_sources_swaps_live_taps_and_orders_generations() {
         connection_id: 11,
         four_octet_as: true,
         add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     })
     .await
     .unwrap();
@@ -3502,6 +3661,7 @@ fn live_bmp_context_streams_established_peer_and_ignores_unknown_session() {
         connection_id,
         four_octet_as: true,
         add_path_receive_families: families,
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     };
     manager.handle_update(RibUpdate::SetLiveBmpContext {
         peer,
@@ -3509,6 +3669,7 @@ fn live_bmp_context_streams_established_peer_and_ignores_unknown_session() {
         connection_id: 21,
         four_octet_as: true,
         add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     });
     assert_eq!(
         manager.bmp_in_post_peers.get(&peer),
@@ -3537,6 +3698,7 @@ fn live_bmp_context_streams_established_peer_and_ignores_unknown_session() {
         connection_id: 99,
         four_octet_as: false,
         add_path_receive_families: Vec::new(),
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     });
     assert_eq!(
         manager.bmp_in_post_peers.get(&peer),
@@ -3572,6 +3734,7 @@ fn live_bmp_context_updates_displaced_session_without_replacing_successor() {
             connection_id,
             four_octet_as: true,
             add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+            negotiated_families: ALL_BMP_FAMILIES.to_vec(),
         });
     };
     set_live(&mut manager, 1, 21);
@@ -3636,6 +3799,7 @@ fn removing_post_bmp_source_releases_framing_and_reenable_needs_live_context() {
         connection_id: 21,
         four_octet_as: true,
         add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     });
     let peer2 = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
     manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
@@ -3644,6 +3808,7 @@ fn removing_post_bmp_source_releases_framing_and_reenable_needs_live_context() {
         connection_id: 6,
         four_octet_as: true,
         add_path_receive_families: Vec::new(),
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     });
     assert!(manager.bmp_in_post_peers.contains_key(&peer));
     assert!(
@@ -3671,6 +3836,7 @@ fn removing_post_bmp_source_releases_framing_and_reenable_needs_live_context() {
         connection_id: 23,
         four_octet_as: true,
         add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     });
     manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
         peer: peer2,
@@ -3678,6 +3844,7 @@ fn removing_post_bmp_source_releases_framing_and_reenable_needs_live_context() {
         connection_id: 7,
         four_octet_as: true,
         add_path_receive_families: Vec::new(),
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     });
     manager.handle_update(registering_peer_up(peer2, 6));
     assert!(manager.bmp_in_post_peers.is_empty());
@@ -3716,6 +3883,7 @@ fn removing_post_bmp_source_releases_framing_and_reenable_needs_live_context() {
         connection_id: 22,
         four_octet_as: true,
         add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_families: ALL_BMP_FAMILIES.to_vec(),
     });
     manager.emit_bmp_in_post_changes(peer, &[(prefix, 7)], &[]);
     let Ok(BmpEvent::RibInPostRouteMonitoring { connection_id, .. }) = resumed.try_recv() else {

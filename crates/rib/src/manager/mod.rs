@@ -7675,6 +7675,7 @@ impl RibManager {
                 connection_id,
                 four_octet_as,
                 add_path_receive_families,
+                negotiated_families,
             } => {
                 // A late staging message after post-policy monitoring was
                 // disabled must not resurrect framing for a session.
@@ -7685,6 +7686,7 @@ impl RibManager {
                             connection_id,
                             four_octet_as,
                             add_path_receive_families,
+                            negotiated_families,
                         },
                     );
                 }
@@ -7703,6 +7705,7 @@ impl RibManager {
                 connection_id,
                 four_octet_as,
                 add_path_receive_families,
+                negotiated_families,
             } => self.handle_set_live_bmp_context(
                 peer,
                 session_id,
@@ -7710,6 +7713,7 @@ impl RibManager {
                     connection_id,
                     four_octet_as,
                     add_path_receive_families,
+                    negotiated_families,
                 },
             ),
             RibUpdate::SetPeerWithheldFamilies {
