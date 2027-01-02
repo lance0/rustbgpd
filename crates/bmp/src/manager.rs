@@ -51,8 +51,8 @@ struct PendingClient {
 enum ClientEvent {
     /// Client task for this stable collector id has returned.
     Exited(usize),
-    /// The aggregate retirement grace for this epoch elapsed.
-    RetireDeadline(u64),
+    /// The time that this retiring client had to finish is over.
+    RetireDeadline(usize),
 }
 
 /// One ordered change to the live set. Retirement precedes producer changes.
@@ -159,6 +159,16 @@ struct ActiveDump {
     /// superseded.
     task: tokio::task::JoinHandle<()>,
     rows: SharedPostRows,
+}
+
+impl ActiveDump {
+    /// Abort the task and drop the messages it still holds. From then on it
+    /// writes no buffer depth, so the caller can reset or remove that gauge.
+    fn release(self) -> tokio::task::JoinHandle<()> {
+        self.task.abort();
+        lock_rows(&self.rows).live.clear();
+        self.task
+    }
 }
 
 /// Sent by a dump forwarder when it finishes (complete or aborted) so
@@ -397,12 +407,11 @@ pub struct BmpManager {
     next_collector_id: usize,
     /// Spawned live clients by stable collector id, active or retiring.
     clients: std::collections::HashMap<usize, ManagedClient>,
-    /// Retiring client ids in retirement order.
-    retiring: std::collections::VecDeque<usize>,
-    /// Installed collectors whose clients wait behind retiring clients.
+    /// Retiring clients and their addresses in retirement order.
+    retiring: std::collections::VecDeque<(usize, SocketAddr)>,
+    /// Installed collectors whose clients wait behind a retiring client of the
+    /// same address.
     pending_starts: std::collections::VecDeque<PendingClient>,
-    /// Epoch of the current retirement aggregate deadline.
-    retire_epoch: u64,
     /// Completion events from spawned clients and retirement deadlines.
     client_event_tx: mpsc::UnboundedSender<ClientEvent>,
     client_event_rx: mpsc::UnboundedReceiver<ClientEvent>,
@@ -525,7 +534,6 @@ impl BmpManager {
             clients: std::collections::HashMap::new(),
             retiring: std::collections::VecDeque::new(),
             pending_starts: std::collections::VecDeque::new(),
-            retire_epoch: 0,
             client_event_tx,
             client_event_rx,
             metrics,
@@ -778,8 +786,6 @@ impl BmpManager {
             .iter()
             .map(|collector| collector.addr_label.clone())
             .collect();
-        let had_retiring = !self.retiring.is_empty();
-        let mut retired_with_client = false;
         for collector in &old {
             let id = collector.id;
             if let Some(client) = self.clients.get(&id) {
@@ -787,8 +793,12 @@ impl BmpManager {
                 // the client.
                 client.reason.store(4, Ordering::SeqCst);
                 let _ = client.stop.send(true);
-                self.retiring.push_back(id);
-                retired_with_client = true;
+                self.retiring.push_back((id, collector.addr));
+                let events = self.client_event_tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(BMP_CLIENT_STOP_DEADLINE).await;
+                    let _ = events.send(ClientEvent::RetireDeadline(id));
+                });
             } else {
                 self.pending_starts.retain(|pending| pending.id != id);
             }
@@ -799,12 +809,12 @@ impl BmpManager {
             collector.generation.fetch_add(1, Ordering::SeqCst);
             let was_connected = collector.phase.generation().is_some();
             collector.phase = CollectorPhase::Disconnected;
+            if let Some(dump) = self.active_dumps.remove(&id) {
+                tasks.push(dump.release());
+            }
             if was_connected && collector.filter.loc_rib && self.loc_rib.is_some() {
                 self.metrics
                     .clear_bmp_loc_rib_dump_live_buffer(&collector.addr_label);
-            }
-            if let Some(dump) = self.active_dumps.remove(&id) {
-                tasks.push(dump.task);
             }
             if let Some(dump) = self.active_post_dumps.remove(&id) {
                 tasks.push(dump.task);
@@ -822,7 +832,7 @@ impl BmpManager {
         self.collectors = new_collectors;
         self.pending_starts.extend(new_pending);
         if self.collectors.is_empty() {
-            tasks.extend(self.active_dumps.drain().map(|(_, dump)| dump.task));
+            tasks.extend(self.active_dumps.drain().map(|(_, dump)| dump.release()));
             tasks.extend(self.active_post_dumps.drain().map(|(_, dump)| dump.task));
             self.clear_disabled_collector_state();
         }
@@ -833,11 +843,7 @@ impl BmpManager {
             let _ = task.await;
         }
 
-        if self.retiring.is_empty() {
-            self.start_pending_clients();
-        } else if retired_with_client && !had_retiring {
-            self.arm_retire_deadline();
-        }
+        self.start_pending_clients();
         let _ = ack.send(());
     }
 
@@ -852,26 +858,18 @@ impl BmpManager {
         self.loc_rib_suppressed.clear();
     }
 
-    fn arm_retire_deadline(&mut self) {
-        self.retire_epoch = self.retire_epoch.wrapping_add(1);
-        let epoch = self.retire_epoch;
-        let events = self.client_event_tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(BMP_CLIENT_STOP_DEADLINE).await;
-            let _ = events.send(ClientEvent::RetireDeadline(epoch));
-        });
-    }
-
+    /// Start every waiting client whose address no retiring client still uses.
     fn start_pending_clients(&mut self) {
-        if !self.retiring.is_empty() {
-            return;
-        }
-        while let Some(pending) = self.pending_starts.pop_front() {
+        for pending in std::mem::take(&mut self.pending_starts) {
             if !self
                 .collectors
                 .iter()
                 .any(|collector| collector.id == pending.id)
             {
+                continue;
+            }
+            if (self.retiring.iter()).any(|&(_, addr)| addr == pending.addr) {
+                self.pending_starts.push_back(pending);
                 continue;
             }
             self.spawn_live_client(pending);
@@ -926,34 +924,26 @@ impl BmpManager {
                 if let Some(client) = self.clients.remove(&id) {
                     let _ = client.handle.await;
                 }
-                if let Some(pos) = self.retiring.iter().position(|&retiring| retiring == id) {
-                    self.retiring.remove(pos);
-                    debug!(collector_id = id, "BMP collector client retired");
-                }
-                if self.retiring.is_empty() {
-                    self.start_pending_clients();
-                }
+                self.retiring.retain(|&(retiring, _)| retiring != id);
+                self.start_pending_clients();
             }
-            ClientEvent::RetireDeadline(epoch) => {
-                if epoch != self.retire_epoch || self.retiring.is_empty() {
+            ClientEvent::RetireDeadline(id) => {
+                let Some(pos) = self
+                    .retiring
+                    .iter()
+                    .position(|&(retiring, _)| retiring == id)
+                else {
                     return;
-                }
-                let ids: Vec<usize> = self.retiring.drain(..).collect();
-                let mut handles = Vec::with_capacity(ids.len());
-                for id in ids {
-                    if let Some(client) = self.clients.remove(&id) {
-                        client.handle.abort();
-                        handles.push(client.handle);
-                    }
-                }
-                let aborted = handles.len();
-                for handle in handles {
-                    let _ = handle.await;
+                };
+                self.retiring.remove(pos);
+                if let Some(client) = self.clients.remove(&id) {
+                    client.handle.abort();
+                    let _ = client.handle.await;
                 }
                 warn!(
-                    aborted,
+                    collector_id = id,
                     timeout_ms = BMP_CLIENT_STOP_DEADLINE.as_millis(),
-                    "BMP clients did not retire before the aggregate deadline; aborted remaining tasks"
+                    "BMP client did not retire before the deadline; aborted its task"
                 );
                 self.start_pending_clients();
             }
@@ -963,7 +953,8 @@ impl BmpManager {
     /// Ask every active client to stop with daemon-shutdown reason 0.
     /// Retiring collectors keep their administrative-close reason.
     fn signal_clients_shutdown(&mut self) {
-        let retiring: std::collections::HashSet<usize> = self.retiring.iter().copied().collect();
+        let retiring: std::collections::HashSet<usize> =
+            self.retiring.iter().map(|&(id, _)| id).collect();
         for (&id, client) in &self.clients {
             if retiring.contains(&id) {
                 continue;
@@ -1200,7 +1191,7 @@ impl BmpManager {
                 .is_some_and(|dump| Some(dump.generation) != current_generation)
                 && let Some(stale) = self.active_dumps.remove(&collector_id)
             {
-                tasks.push(stale.task);
+                tasks.push(stale.release());
             }
             let collector = &mut self.collectors[idx];
             let addr = collector.addr;
@@ -1262,7 +1253,7 @@ impl BmpManager {
                 CollectorPhase::Active { .. } => {
                     let dump = self.active_dumps.remove(&collector_id).unwrap();
                     let len = lock_rows(&dump.rows).live.len();
-                    tasks.push(dump.task);
+                    tasks.push(dump.release());
                     len
                 }
                 CollectorPhase::Disconnected => unreachable!("validated connected phase"),
@@ -1803,6 +1794,11 @@ impl BmpManager {
     /// have observed cancellation. Awaiting is load-bearing: a task that is
     /// merely told to abort can still enqueue one final row after Peer Down.
     async fn fence_and_abort_dumps(&mut self) {
+        let mut tasks: Vec<_> = self
+            .active_dumps
+            .drain()
+            .map(|(_, dump)| dump.release())
+            .collect();
         for collector in &self.collectors {
             collector.generation.fetch_add(1, Ordering::SeqCst);
             if collector.phase.loc_rib_peer_up() {
@@ -1810,12 +1806,6 @@ impl BmpManager {
                     .clear_bmp_loc_rib_dump_live_buffer(&collector.addr.to_string());
             }
         }
-        let tasks: Vec<_> = self
-            .active_dumps
-            .drain()
-            .map(|(_, dump)| dump.task)
-            .collect();
-        let mut tasks = tasks;
         tasks.extend(self.active_post_dumps.drain().map(|(_, dump)| dump.task));
         for task in &tasks {
             task.abort();
@@ -1828,7 +1818,7 @@ impl BmpManager {
     fn cancel_dump(&mut self, collector_id: usize) {
         self.cancel_post_dump(collector_id);
         if let Some(dump) = self.active_dumps.remove(&collector_id) {
-            dump.task.abort();
+            dump.release();
             debug!(
                 collector_id,
                 "cancelled stale Loc-RIB dump from superseded collector connection"
@@ -2115,6 +2105,7 @@ impl BmpManager {
             collector_tx: tx,
             generation: Arc::clone(&collector.generation),
             dump_generation: generation,
+            depth: None,
         };
         let rows = shared_rows(buffered);
         let task = tokio::spawn(flush_held_post(
@@ -2347,9 +2338,9 @@ impl BmpManager {
         let collector_addr = collector.addr;
         let addr_label = collector.addr.to_string();
         let generation = Arc::clone(&collector.generation);
-        self.metrics.clear_bmp_loc_rib_dump_live_buffer(&addr_label);
         let buffered = std::mem::take(&mut lock_rows(&dump.rows).live);
         if let DumpOutcome::Failed(failure) = done.outcome {
+            self.metrics.clear_bmp_loc_rib_dump_live_buffer(&addr_label);
             self.loc_rib_suppressed.insert(done.collector_id);
             // The discarded held-back live messages are real drops too:
             // count them alongside what the failure itself lost.
@@ -2377,6 +2368,7 @@ impl BmpManager {
             collector_tx: tx.clone(),
             generation,
             dump_generation: done.generation,
+            depth: Some((self.metrics.clone(), addr_label)),
         };
         let rows = shared_rows(buffered);
         let task = tokio::spawn(flush_held_post(
@@ -2451,6 +2443,7 @@ impl BmpManager {
                 cfg,
                 version,
                 addr_label,
+                metrics: self.metrics.clone(),
                 generation: generation_fence,
                 dump_generation: generation,
                 started_at,
@@ -2544,17 +2537,17 @@ impl BmpManager {
             }
             collector.generation.fetch_add(1, Ordering::SeqCst);
             collector.phase = CollectorPhase::Disconnected;
-            if collector.filter.loc_rib && self.loc_rib.is_some() {
-                self.metrics
-                    .clear_bmp_loc_rib_dump_live_buffer(&collector.addr_label);
-            }
             if self
                 .active_dumps
                 .get(&collector_id)
                 .is_some_and(|dump| dump.generation == generation)
                 && let Some(dump) = self.active_dumps.remove(&collector_id)
             {
-                tasks.push(dump.task);
+                tasks.push(dump.release());
+            }
+            if collector.filter.loc_rib && self.loc_rib.is_some() {
+                self.metrics
+                    .clear_bmp_loc_rib_dump_live_buffer(&collector.addr_label);
             }
             if let Some(dump) = self.active_post_dumps.remove(&collector_id) {
                 tasks.push(dump.task);
@@ -2589,6 +2582,7 @@ struct DumpForwarder {
     cfg: BmpLocRibConfig,
     version: BmpVersion,
     addr_label: String,
+    metrics: BgpMetrics,
     /// Live connection generation of the collector (shared with the
     /// manager, which bumps it on every connect/disconnect).
     generation: Arc<AtomicU64>,
@@ -2703,7 +2697,9 @@ async fn stream_loc_rib_dump(f: DumpForwarder) -> Option<DumpOutcome> {
         if let Some(next) = chunk.next {
             // The next chunk can only have newer rows than these changes.
             // Those behind the last chunk go out after its End-of-RIB.
-            if let Err(failure) = send_held_post(&f.collector_tx, &f.rows).await {
+            if let Err(failure) =
+                send_held_post(&f.collector_tx, &f.rows, Some((&f.metrics, &f.addr_label))).await
+            {
                 return (!f.superseded()).then_some(DumpOutcome::Failed(failure));
             }
             cursor = Some(next);
@@ -2796,10 +2792,12 @@ async fn send_post_row(
 }
 
 /// Queue the live messages held so far. Later ones wait for the next call, so
-/// steady changes cannot stop a table.
+/// steady changes cannot stop a table. `depth` is the Loc-RIB buffer gauge and
+/// its collector label.
 async fn send_held_post(
     collector_tx: &mpsc::Sender<Bytes>,
     rows: &SharedPostRows,
+    depth: Option<(&BgpMetrics, &str)>,
 ) -> Result<(), DumpFailure> {
     let held = lock_rows(rows).live.len();
     for _ in 0..held {
@@ -2809,6 +2807,9 @@ async fn send_held_post(
             break;
         };
         permit.send(row);
+        if let Some((metrics, collector)) = depth {
+            metrics.observe_bmp_loc_rib_dump_live_buffer(collector, rows.live.len());
+        }
     }
     Ok(())
 }
@@ -2942,7 +2943,7 @@ async fn stream_table(f: &PostDumpForwarder, source: &TableSource<'_>) -> Option
         for markers in [false, true] {
             if markers {
                 let started = tokio::time::Instant::now();
-                if let Err(failure) = send_held_post(&f.collector_tx, &f.rows).await {
+                if let Err(failure) = send_held_post(&f.collector_tx, &f.rows, None).await {
                     return (!f.superseded()).then_some(DumpOutcome::Failed(failure));
                 }
                 if let Some((_, deadline)) = &mut refused {
@@ -3008,8 +3009,9 @@ async fn flush_held_post(
     if f.superseded() {
         return;
     }
+    let depth = (f.depth.as_ref()).map(|(metrics, label)| (metrics, label.as_str()));
     // The manager counts the messages that stay behind.
-    let outcome = match send_held_post(&f.collector_tx, &rows).await {
+    let outcome = match send_held_post(&f.collector_tx, &rows, depth).await {
         Ok(()) => DumpOutcome::Complete,
         Err(DumpFailure::ChannelClosed) => DumpOutcome::Failed(DumpFailure::FlushClosed(0)),
         Err(_) => DumpOutcome::Failed(DumpFailure::FlushTimeout(0)),
@@ -3036,6 +3038,8 @@ struct FlushForwarder {
     /// contract as [`DumpForwarder::generation`].
     generation: Arc<AtomicU64>,
     dump_generation: u64,
+    /// The Loc-RIB buffer gauge and its collector label.
+    depth: Option<(BgpMetrics, String)>,
 }
 
 impl FlushForwarder {
@@ -3143,6 +3147,12 @@ mod tests {
         }
     }
 
+    async fn wait_until_received_requests(requests: &mpsc::Receiver<BmpDumpRequest>) {
+        while requests.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }
+
     fn held_rows(row: Bytes, count: usize) -> SharedPostRows {
         shared_rows(vec![(LOC_RIB_NEIGHBOR, row); count].into())
     }
@@ -3158,6 +3168,7 @@ mod tests {
             cfg: loc_rib_config(),
             version: BmpVersion::V3,
             addr_label: collector_addr(0).to_string(),
+            metrics: BgpMetrics::new(),
             generation: Arc::new(AtomicU64::new(1)),
             dump_generation: 1,
             started_at: std::time::SystemTime::now(),
@@ -4145,7 +4156,10 @@ mod tests {
             generation,
             outcome: DumpOutcome::Complete,
         });
+        assert_live_buffer_gauges(&metrics, addr, 1, 1);
+        let flushed = manager.dump_done_rx.recv().await.unwrap();
         assert_live_buffer_gauges(&metrics, addr, 0, 1);
+        manager.handle_dump_done(&flushed);
     }
 
     #[test]
@@ -5303,6 +5317,12 @@ mod tests {
                 let change = rows.recv().await.expect("the connection stays");
                 assert_eq!(change[48], 0xC0 + chunk);
             }
+            if chunk + 1 < CHUNKS {
+                // The next request follows the last change of this chunk.
+                wait_until_received_requests(&dump_rx).await;
+                let peak = i64::try_from(CHANGES).unwrap();
+                assert_live_buffer_gauges(&metrics, collector_addr(0), 0, peak);
+            }
         }
         assert_eq!(metric_family_sum(&metrics, "bmp_collector_drops_total"), 0);
         drop(event_tx);
@@ -6450,6 +6470,7 @@ mod tests {
             collector_tx,
             generation: Arc::new(AtomicU64::new(1)),
             dump_generation: 1,
+            depth: None,
         };
         assert!(!flush.superseded());
         flush.generation.fetch_add(1, Ordering::SeqCst);
@@ -6464,6 +6485,7 @@ mod tests {
             collector_tx,
             generation: Arc::new(AtomicU64::new(1)),
             dump_generation: 1,
+            depth: None,
         };
         let rows =
             shared_rows([(0, Bytes::from_static(b"a")), (0, Bytes::from_static(b"b"))].into());
@@ -6598,6 +6620,7 @@ mod tests {
             collector_tx,
             generation: Arc::new(AtomicU64::new(2)),
             dump_generation: 1,
+            depth: None,
         };
         let task = tokio::spawn(flush_held_post(
             forwarder,
@@ -7490,6 +7513,7 @@ mod tests {
                     collector_tx,
                     generation: Arc::new(AtomicU64::new(1)),
                     dump_generation: 1,
+                    depth: None,
                 };
                 let (done_tx, _done_rx) = mpsc::channel(1);
                 tokio::spawn(flush_held_post(flush, held_rows(row, 20), done_tx, 0))

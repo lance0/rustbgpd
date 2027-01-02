@@ -2147,6 +2147,200 @@ async fn live_bmp_filter_change_keeps_stream_and_stages_post_context() {
     assert!(saw_context, "post enable must stage live RIB context");
 }
 
+/// A session in its run loop whose RIB mailbox is full before its `PeerUp` is
+/// sent, or after it, then with one place only.
+async fn run_behind_a_full_rib(
+    peer_up_held: bool,
+) -> (
+    mpsc::Sender<PeerCommand>,
+    mpsc::Receiver<RibUpdate>,
+    TcpStream,
+    mpsc::Sender<BmpEvent>,
+    tokio::task::JoinHandle<Result<(), TransportError>>,
+) {
+    use super::pre_established::{plain_open, to_open_confirm};
+
+    let (mut session, _, _) = make_test_session_with_rib_and_bmp(65001, 65002);
+    session.config.bmp_rib_in_pre = false;
+    let (commands, rx) = mpsc::channel(8);
+    session.commands = rx;
+    let (rib_tx, mut rib) = mpsc::channel(16);
+    session.rib_tx = rib_tx.clone();
+    let remote = to_open_confirm(&mut session, plain_open()).await;
+    let fill = |rib_tx: &mpsc::Sender<RibUpdate>| {
+        while rib_tx
+            .try_send(RibUpdate::PeerDown {
+                peer: PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))),
+                session_id: 99,
+            })
+            .is_ok()
+        {}
+    };
+    if peer_up_held {
+        fill(&rib_tx);
+    }
+    session.drive_fsm(Event::KeepaliveReceived).await;
+    assert_eq!(session.fsm.state(), SessionState::Established);
+    assert_eq!(!session.rib_backlog.is_empty(), peer_up_held);
+    if !peer_up_held {
+        let (rib_tx, one_place) = mpsc::channel(1);
+        fill(&rib_tx);
+        session.rib_tx = rib_tx;
+        rib = one_place;
+    }
+    let bmp = session.bmp_tx.clone().unwrap();
+    let task = tokio::spawn(async move { session.run().await });
+    (commands, rib, remote, bmp, task)
+}
+
+async fn switch_to_accepted_routes(
+    commands: &mpsc::Sender<PeerCommand>,
+    bmp: &mpsc::Sender<BmpEvent>,
+) -> oneshot::Receiver<Result<(), PeerCommandError>> {
+    let (reply, answer) = oneshot::channel();
+    commands
+        .send(PeerCommand::SetBmpViews {
+            tx: Some(bmp.clone()),
+            filter: rustbgpd_bmp::BmpMonitorFilter {
+                rib_in_pre: false,
+                rib_in_post: true,
+                rib_out_post: false,
+                loc_rib: false,
+            },
+            reply,
+        })
+        .await
+        .unwrap();
+    answer
+}
+
+async fn query_state(commands: &mpsc::Sender<PeerCommand>) -> PeerSessionState {
+    let (reply, answer) = oneshot::channel();
+    commands
+        .send(PeerCommand::QueryState { reply })
+        .await
+        .unwrap();
+    answer.await.unwrap()
+}
+
+/// A full RIB mailbox delays a switch to accepted routes, not the peer's
+/// KEEPALIVEs: monitoring does not end a BGP session.
+#[tokio::test]
+async fn a_bmp_switch_behind_a_full_rib_still_reads_keepalives() {
+    use tokio::io::AsyncWriteExt;
+
+    let (commands, mut rib, mut remote, bmp, task) = run_behind_a_full_rib(false).await;
+    let mut answer = switch_to_accepted_routes(&commands, &bmp).await;
+    let before = query_state(&commands).await.messages_received;
+    let keepalive = rustbgpd_wire::encode_message(&Message::Keepalive).unwrap();
+    for n in 1..=3 {
+        remote.write_all(&keepalive).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while query_state(&commands).await.messages_received < before + n {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the switch stopped the peer's input");
+    }
+    assert!(
+        answer.try_recv().is_err(),
+        "the RIB cannot frame routes yet"
+    );
+
+    // One free place is enough, and the switch is answered after it.
+    while !matches!(
+        rib.recv().await.unwrap(),
+        RibUpdate::SetLiveBmpContext { .. }
+    ) {}
+    assert_eq!(answer.await.unwrap(), Ok(()));
+    commands.send(PeerCommand::Shutdown).await.unwrap();
+    while rib.recv().await.is_some() {}
+    task.await.unwrap().unwrap();
+}
+
+/// The switch follows a `PeerUp` that the session still holds, and a later
+/// switch or the end of the session answers it without a place in the mailbox.
+#[tokio::test]
+async fn a_waiting_bmp_switch_keeps_session_order_and_ends_with_the_session() {
+    let (commands, mut rib, _remote, bmp, task) = run_behind_a_full_rib(true).await;
+    let replaced = switch_to_accepted_routes(&commands, &bmp).await;
+    let answer = switch_to_accepted_routes(&commands, &bmp).await;
+    assert_eq!(replaced.await.unwrap(), Ok(()));
+    let mut peer_up = false;
+    loop {
+        match rib.recv().await.unwrap() {
+            RibUpdate::PeerUp { .. } => peer_up = true,
+            RibUpdate::SetLiveBmpContext { .. } => break,
+            _ => {}
+        }
+        // One place at a time, so the two senders take turns.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(peer_up, "the context came before its session");
+    assert_eq!(answer.await.unwrap(), Ok(()));
+    commands.send(PeerCommand::Shutdown).await.unwrap();
+    while rib.recv().await.is_some() {}
+    task.await.unwrap().unwrap();
+
+    let (commands, mut rib, _remote, bmp, task) = run_behind_a_full_rib(false).await;
+    let answer = switch_to_accepted_routes(&commands, &bmp).await;
+    commands.send(PeerCommand::disable(None)).await.unwrap();
+    assert_eq!(answer.await.unwrap(), Ok(()));
+    commands.send(PeerCommand::Shutdown).await.unwrap();
+    while let Some(update) = rib.recv().await {
+        assert!(!matches!(update, RibUpdate::SetLiveBmpContext { .. }));
+    }
+    task.await.unwrap().unwrap();
+}
+
+/// A switch that still waits at shutdown, or that a later one turns off again,
+/// gives up its place: the session end gets the first free one.
+#[tokio::test]
+async fn a_waiting_bmp_switch_leaves_the_free_place_to_the_session_end() {
+    for turned_off in [false, true] {
+        let (commands, mut rib, _remote, bmp, task) = run_behind_a_full_rib(false).await;
+        let mut answer = switch_to_accepted_routes(&commands, &bmp).await;
+        // The second answer proves that the run loop waited in between.
+        query_state(&commands).await;
+        query_state(&commands).await;
+        assert!(answer.try_recv().is_err());
+        if turned_off {
+            let (reply, off) = oneshot::channel();
+            commands
+                .send(PeerCommand::SetBmpViews {
+                    tx: None,
+                    filter: rustbgpd_bmp::BmpMonitorFilter::default(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            assert_eq!(off.await.unwrap(), Ok(()));
+            assert_eq!(answer.try_recv(), Ok(Ok(())));
+        }
+        commands.send(PeerCommand::Shutdown).await.unwrap();
+        while commands.capacity() < commands.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+        let filler = rib.recv().await.unwrap();
+        assert!(matches!(filler, RibUpdate::PeerDown { session_id: 99, .. }));
+        let next = tokio::time::timeout(Duration::from_secs(5), rib.recv())
+            .await
+            .expect("the switch holds the place that the session end needs")
+            .unwrap();
+        assert!(
+            matches!(next, RibUpdate::PeerDown { session_id, .. } if session_id != 99),
+            "another message came before the session end"
+        );
+        task.await.unwrap().unwrap();
+        if !turned_off {
+            assert_eq!(answer.await.unwrap(), Ok(()));
+        }
+    }
+}
+
 #[tokio::test]
 async fn live_bmp_disable_then_enable_closes_and_reopens_stream() {
     let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);

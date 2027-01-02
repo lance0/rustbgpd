@@ -401,7 +401,7 @@ async fn live_replacement_waits_for_retiring_client_and_never_reuses_ids() {
     assert!(*stop_rx.borrow());
     assert_eq!(
         manager.retiring,
-        std::collections::VecDeque::from(vec![0usize])
+        std::collections::VecDeque::from(vec![(0usize, addr)])
     );
 
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -430,6 +430,63 @@ async fn live_replacement_waits_for_retiring_client_and_never_reuses_ids() {
     );
     drop(updates_tx);
     drop(event_tx);
+}
+
+/// A removed collector that does not finish holds back only a new client of
+/// its own address, and only until its own deadline.
+#[tokio::test(start_paused = true)]
+async fn a_slow_retiring_client_delays_only_its_own_address() {
+    let (_event_tx, event_rx) = mpsc::channel(8);
+    let (control_tx, control_rx) = mpsc::channel(8);
+    let (_updates_tx, updates_rx) = mpsc::channel(8);
+    let mut manager = BmpManager::new(event_rx, control_rx, Vec::new(), BgpMetrics::new())
+        .with_live_collectors(control_tx, updates_rx);
+    let slow = SocketAddr::from(([127, 0, 0, 1], 9));
+    let other = SocketAddr::from(([127, 0, 0, 1], 10));
+    manager.collectors.push(Collector {
+        id: 0,
+        addr: slow,
+        addr_label: slow.to_string(),
+        filter: BmpMonitorFilter::default(),
+        version: BmpVersion::V3,
+        spec: Some(live_spec(slow, BmpVersion::V3, "old")),
+        phase: CollectorPhase::Disconnected,
+        generation: Arc::new(AtomicU64::new(0)),
+    });
+    manager.next_collector_id = 1;
+    manager.clients.insert(
+        0,
+        ManagedClient {
+            stop: tokio::sync::watch::channel(false).0,
+            reason: Arc::new(AtomicU16::new(0)),
+            handle: tokio::spawn(std::future::pending()),
+        },
+    );
+
+    let target = vec![
+        live_spec(slow, BmpVersion::V4, "new"),
+        live_spec(other, BmpVersion::V3, "new"),
+    ];
+    let (ack_tx, _ack) = tokio::sync::oneshot::channel();
+    manager.apply_live_collectors(target, ack_tx).await;
+    assert!(
+        manager.clients.contains_key(&2),
+        "another address starts at once"
+    );
+    assert!(
+        !manager.clients.contains_key(&1),
+        "one address never has two clients"
+    );
+
+    let expired = loop {
+        let event = manager.client_event_rx.recv().await.unwrap();
+        if matches!(event, ClientEvent::RetireDeadline(0)) {
+            break event;
+        }
+    };
+    manager.handle_client_event(expired).await;
+    assert!(!manager.clients.contains_key(&0), "the old client is ended");
+    assert!(manager.clients.contains_key(&1) && manager.pending_starts.is_empty());
 }
 
 /// Updates-channel closure shuts down owned clients with daemon-shutdown

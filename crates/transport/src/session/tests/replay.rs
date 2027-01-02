@@ -80,6 +80,50 @@ async fn a_replay_behind_a_held_export_report_is_refused_without_effect() {
     let _ = writer.await;
 }
 
+/// A replay would wait behind the place that a waiting BMP switch reserved,
+/// and nothing would read from the neighbor meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_replay_behind_a_waiting_bmp_switch_is_refused_at_once() {
+    let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    session.config.bmp_rib_out = true;
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let rib_tx = session.rib_tx.clone();
+    let _slots = rib_tx.reserve_many(rib_tx.capacity()).await.unwrap();
+    let (reply, mut switched) = oneshot::channel();
+    let switch = PeerCommand::SetBmpViews {
+        tx: session.bmp_tx.clone(),
+        filter: rustbgpd_bmp::BmpMonitorFilter {
+            rib_in_pre: false,
+            rib_in_post: true,
+            rib_out_post: true,
+            loc_rib: false,
+        },
+        reply,
+    };
+    assert!(session.handle_command(switch).await.is_continue());
+    assert!(switched.try_recv().is_err(), "the switch waits");
+    assert!(session.rib_backlog.is_empty());
+    while bmp_rx.try_recv().is_ok() {}
+
+    let started = tokio::time::Instant::now();
+    let (reply, mut answer) = oneshot::channel();
+    let command = PeerCommand::ReplayOutbound { reply };
+    assert!(session.handle_command(command).await.is_continue());
+    assert_eq!(started.elapsed(), Duration::ZERO, "the session stopped");
+    let refused = answer.try_recv();
+    assert!(
+        matches!(&refused, Ok(Err(PeerCommandError::ReplayUnavailable(reason)))
+            if reason.contains("pending RIB admission")),
+        "{refused:?}"
+    );
+    assert!(bmp_rx.try_recv().is_err(), "the collector heard nothing");
+    let writer = session.writer_join.take().unwrap();
+    writer.abort();
+    let _ = writer.await;
+}
+
 /// A replay that earlier owned work queued ahead of a snapshot hands that
 /// snapshot over at once when its own admission wait begins, rather than
 /// after admission or the replay window.

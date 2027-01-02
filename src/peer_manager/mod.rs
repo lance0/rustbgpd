@@ -2937,7 +2937,19 @@ impl PeerManager {
         }
         let refuse =
             candidate.bmp_identity_conflict() == Some(crate::config::BmpIdentityConflict::Refuse);
-        for keys in by_address.values().filter(|keys| keys.len() > 1) {
+        // Reloads and transactions delete static neighbors before they add
+        // any. An interface-only neighbor ends only after the commit.
+        let removed = |key: &PeerKey| {
+            self.peers.contains_key(key)
+                && self.unnumbered_owner_of(key).is_none()
+                && self.current_config.neighbor_record(key).is_some()
+                && candidate.neighbor_record(key).is_none()
+        };
+        for keys in by_address.values_mut().filter(|keys| keys.len() > 1) {
+            keys.retain(|key| !removed(key));
+            if keys.len() < 2 {
+                continue;
+            }
             // Enabling a refusing collector can expose an already live pair.
             if refuse
                 && let Some(holder) = keys.iter().find(|key| self.peers.contains_key(key))

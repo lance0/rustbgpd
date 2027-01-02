@@ -687,6 +687,9 @@ pub(crate) struct PeerSession {
     bmp_connection: u64,
     /// Weak route back to this session for BMP pre-policy pages.
     bmp_pre_commands: Option<mpsc::WeakSender<PeerCommand>>,
+    /// A BMP view switch that waits for the RIB mailbox, apart from
+    /// `rib_backlog`: it does not stop reads of the peer's input.
+    pending_bmp_context: Option<Box<bmp_live::PendingBmpContext>>,
     /// RPKI/ASPA validation snapshot for import policy evaluation.
     /// `None` when RPKI not configured or in tests.
     validation_rx: Option<watch::Receiver<rustbgpd_rpki::ValidationSnapshot>>,
@@ -3396,6 +3399,7 @@ impl PeerSession {
             bmp_epoch: None,
             bmp_connection: 0,
             bmp_pre_commands: None,
+            pending_bmp_context: None,
             validation_rx,
             local_open_pdu: None,
             remote_open_pdu: None,
@@ -4396,6 +4400,7 @@ impl PeerSession {
             let rib_parked = !self.rib_backlog.is_empty();
             let ingest_gated = self.ingest_gate_closed;
             let input_parked = rib_parked || ingest_gated;
+            let bmp_context_armed = self.arm_bmp_context();
             let read_active = self.read_half.is_some()
                 && self.fsm.state() != SessionState::Idle
                 && !self.collision_verdict_pending()
@@ -4438,6 +4443,7 @@ impl PeerSession {
                 admission_progress,
                 rib_reserve,
                 rib_backlog,
+                pending_bmp_context,
                 rollback_read,
                 fleet_acquire,
                 ingest_budget,
@@ -4494,6 +4500,10 @@ impl PeerSession {
                 // resume the peer input parked behind them.
                 reserved = inbound::poll_rib_reserve(rib_reserve, rib_backlog.front_mut()), if rib_reserve.is_some() => {
                     self.advance_rib_backlog(reserved).await;
+                }
+
+                reserved = bmp_live::poll_bmp_context(pending_bmp_context), if bmp_context_armed => {
+                    self.send_bmp_context(reserved);
                 }
 
                 request = crate::import_rollback::OrderedRead::requested(rollback_read),

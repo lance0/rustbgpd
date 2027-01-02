@@ -6859,9 +6859,11 @@ BMP messages sent to collectors:
 | **Stats Report** (Type 1) | Periodic per-peer export every 60s (exact pre-policy Adj-RIB-In counts: RFC 9972 type 19 per negotiated IPv4/IPv6-unicast family, plus the RFC 7854 type 7 and RFC 9972 type 18 total when no other family is negotiated, all omitted unless rejected-route retention is enabled with no eviction or max-prefix `Block` withholding since the session reset and unicast Add-Path receive is off; RFC 9972 post-policy Adj-RIB-In gauges: negotiated IPv4/IPv6-unicast types 21/23, omitted under effective unicast Add-Path receive, plus type 20 only when every negotiated family is IPv4/IPv6 unicast and effective unicast Add-Path receive is inactive (otherwise type 20 is omitted); exact retained policy-rejection type 22 per negotiated IPv4/IPv6-unicast family, omitted when retention is disabled or has evicted an entry; exact per-path RPKI Invalid/Valid/NotFound types 35/36/37 per negotiated IPv4/IPv6-unicast family, omitted until a VRP table is authoritative and emitted as zero rows for authoritative empty families; post-policy Adj-RIB-Out gauges type 15 + per-AFI/SAFI type 17; with `loc_rib`, Loc-RIB gauges type 8 + per-AFI/SAFI type 10) |
 | **Termination** (Type 5) | On coordinated daemon shutdown, not on an ordinary channel close and reconnect |
 
-The pre-policy and Adj-RIB-Out views carry the original BGP UPDATE bytes,
-including the 19-byte header. The `rib_in_post` and Loc-RIB views build
-UPDATEs from stored routes.
+Live pre-policy and Adj-RIB-Out messages carry the original BGP UPDATE
+bytes, including the 19-byte header. For `rib_in_post` and Loc-RIB, the
+daemon builds an UPDATE per changed route. One incoming UPDATE with many
+prefixes can therefore produce many more messages when you enable these
+views. All neighbors and views share the [live event queue](operations.md#bmp-collector-unreachable).
 
 ### RFC 8671 Adj-RIB-Out monitoring
 
@@ -6973,12 +6975,15 @@ of a table (about 256 rows) is read and sent, then go out before the next part.
 Held changes go out before the End-of-RIB markers in that part of the table.
 The table is not a snapshot: a route inserted behind the cursor can arrive
 as a live change after its End-of-RIB marker.
-At most 8,192 can wait; overflow or a dump failure closes that collector's
-generation. A Peer Down during a table ends only that neighbor's rows; the
+The two Adj-RIB-In views share a limit of 8,192 held changes across all
+neighbors on that connection. Overflow or a dump failure closes the
+connection. A Peer Down during a table ends only that neighbor's rows; the
 tables of the other neighbors go on. After the RIB first reports an unregistered
 session, retries share a 30-second budget, excluding time spent sending held
-changes. A reply already available when the wait expires is accepted. The table
-and live stream both use `bmp_collector_drops_total` for collector drops.
+changes. A reply already available when the wait expires is accepted.
+Check `bmp_collector_drops_total` for losses on one connection and
+`bmp_source_drops_total` for losses before fan-out. A lost post-policy
+change at the source forces all collectors of this view to reconnect.
 
 ### RFC 9069 Loc-RIB monitoring
 

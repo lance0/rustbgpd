@@ -2174,6 +2174,38 @@ async fn replacement_stop_missing_its_actor_ends_joined_retention() {
     assert!(!mgr.detached_registrations.contains_key(&key(addr)));
 }
 
+/// A reload that removes one of two neighbors at an address can switch the
+/// collector to `refuse` at the same time: the removal comes first.
+#[tokio::test]
+async fn a_removed_same_address_neighbor_does_not_block_a_refusing_collector() {
+    let mut mgr = test_peer_manager();
+    for (interface, scope) in [("eth0", 10), ("eth1", 11)] {
+        mgr.add_peer(scoped_config(interface, scope)).await.unwrap();
+        let neighbor =
+            format!("address = \"fe80::1\"\ninterface = \"{interface}\"\nremote_asn = 65002\n");
+        (mgr.current_config.neighbors).push(toml::from_str(&neighbor).unwrap());
+    }
+    let mut candidate = mgr.current_config.clone();
+    candidate.bmp = Some(crate::config::BmpConfig {
+        sys_name: "speaker".into(),
+        sys_descr: String::new(),
+        collectors: vec![crate::config::BmpCollector {
+            address: "127.0.0.1:11019".into(),
+            reconnect_interval: 30,
+            monitor: vec![crate::config::BmpMonitorView::RibInPre],
+            version: 3,
+            on_identity_conflict: crate::config::BmpIdentityConflict::Refuse,
+        }],
+    });
+    let error = mgr.validate_live_shared_addresses(&candidate).unwrap_err();
+    assert!(error.contains("bmp_identity_conflict"), "{error}");
+
+    candidate
+        .neighbors
+        .retain(|neighbor| neighbor.interface.as_deref() != Some("eth0"));
+    mgr.validate_live_shared_addresses(&candidate).unwrap();
+}
+
 #[tokio::test]
 async fn first_bmp_collector_checks_live_scoped_peers_and_last_removal_releases_them() {
     let (queries, _rx) = mpsc::channel(1);

@@ -2473,8 +2473,11 @@ impl PeerSession {
                 ControlFlow::Continue(())
             }
             // The replay waits for a RIB slot of its own and does not advance
-            // what is held, which may already have reserved the next one.
-            PeerCommand::ReplayOutbound { reply } if !self.rib_backlog.is_empty() => {
+            // what is held, nor a waiting BMP switch. Either may already have
+            // reserved the next one.
+            PeerCommand::ReplayOutbound { reply }
+                if !self.rib_backlog.is_empty() || self.pending_bmp_context.is_some() =>
+            {
                 let _ = reply.send(Err(PeerCommandError::ReplayUnavailable(
                     "outbound replay requires pending RIB admission to finish; retry".into(),
                 )));
@@ -2485,8 +2488,7 @@ impl PeerSession {
                 ControlFlow::Continue(())
             }
             PeerCommand::SetBmpViews { tx, filter, reply } => {
-                let result = self.apply_bmp_views(tx, filter);
-                let _ = reply.send(result);
+                self.set_bmp_views(tx, filter, reply);
                 ControlFlow::Continue(())
             }
             PeerCommand::SendRouteRefresh { ticket, .. } if !ticket.claim() => {
