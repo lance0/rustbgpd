@@ -300,7 +300,8 @@ type LiveNeighbor<'a> = (Option<u32>, &'a [String], String);
 /// Established. An interface-only neighbor (ADR-0142) has no address of its
 /// own: a bound one is keyed by its learned address on its interface, and an
 /// unbound one has no endpoint to compare. A retention-only row has no
-/// session or configured families.
+/// session or configured families. A neighbor in a VRF is left out: the
+/// snapshot holds the global table, whose neighbor can have the same address.
 fn live_neighbor_map(
     neighbors: &[crate::proto::NeighborState],
 ) -> BTreeMap<(IpAddr, &str), LiveNeighbor<'_>> {
@@ -309,7 +310,7 @@ fn live_neighbor_map(
         let Some(config) = state
             .config
             .as_ref()
-            .filter(|_| state.retention_only != Some(true))
+            .filter(|config| state.retention_only != Some(true) && config.vrf.is_none())
         else {
             continue;
         };
@@ -1605,6 +1606,8 @@ mod tests {
         let older = row("192.0.2.6", "", 65006, RemoteAsnMode::Unspecified);
         let mut retained = row("192.0.2.7", "", 65007, RemoteAsnMode::Numeric);
         retained.retention_only = Some(true);
+        let mut blue = row("192.0.2.5", "", 65055, RemoteAsnMode::Numeric);
+        blue.config.as_mut().unwrap().vrf = Some("blue".into());
         let rows = [
             bound,
             unbound,
@@ -1613,6 +1616,7 @@ mod tests {
             numeric,
             older,
             retained,
+            blue,
         ];
         let map = live_neighbor_map(&rows);
         let entry = |addr: &'static str| {

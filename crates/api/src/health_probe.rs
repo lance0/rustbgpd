@@ -330,6 +330,8 @@ pub struct CoreReadinessProbe {
     peer_mgr_readiness_tx: Option<mpsc::Sender<PeerManagerReadinessQuery>>,
     rib_query_tx: mpsc::Sender<RibUpdate>,
     rib_readiness_tx: Option<mpsc::Sender<RibReadinessQuery>>,
+    /// One for each VRF with a RIB of its own.
+    vrf_rib_readiness: Vec<mpsc::Sender<RibReadinessQuery>>,
     gate: Option<DaemonGate>,
 }
 
@@ -345,6 +347,7 @@ impl CoreReadinessProbe {
             peer_mgr_readiness_tx: None,
             rib_query_tx,
             rib_readiness_tx: None,
+            vrf_rib_readiness: Vec::new(),
             gate: None,
         }
     }
@@ -368,6 +371,17 @@ impl CoreReadinessProbe {
     #[must_use]
     pub fn with_rib_readiness(mut self, rib_readiness_tx: mpsc::Sender<RibReadinessQuery>) -> Self {
         self.rib_readiness_tx = Some(rib_readiness_tx);
+        self
+    }
+
+    /// Ask the RIBs of the VRFs too: [`Self::check`] fails while one of them
+    /// is stalled. The other questions are about the global table alone.
+    #[must_use]
+    pub fn with_vrf_rib_readiness(
+        mut self,
+        lanes: impl IntoIterator<Item = mpsc::Sender<RibReadinessQuery>>,
+    ) -> Self {
+        self.vrf_rib_readiness = lanes.into_iter().collect();
         self
     }
 
@@ -408,7 +422,8 @@ impl CoreReadinessProbe {
         tokio::try_join!(
             biased;
             self.ping_peer_manager(deadline),
-            self.query_rib(deadline)
+            self.query_rib(deadline),
+            self.check_vrf_ribs(deadline)
         )?;
         self.check_gate()?;
         // The mutation path is down. Asked only after both actors answered:
@@ -568,34 +583,21 @@ impl CoreReadinessProbe {
         .await
     }
 
+    async fn check_vrf_ribs(&self, deadline: Instant) -> Result<(), CoreReadinessError> {
+        if self.vrf_rib_readiness.is_empty() {
+            return Ok(());
+        }
+        let answers = self.vrf_rib_readiness.iter().map(ask_rib_readiness);
+        timeout_until(deadline, CoreReadinessError::RibTimedOut, async {
+            futures::future::try_join_all(answers).await.map(drop)
+        })
+        .await
+    }
+
     async fn query_rib(&self, deadline: Instant) -> Result<usize, CoreReadinessError> {
         timeout_until(deadline, CoreReadinessError::RibTimedOut, async {
             if let Some(readiness_tx) = &self.rib_readiness_tx {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                let permit = readiness_tx
-                    .reserve()
-                    .await
-                    .map_err(|_| CoreReadinessError::RibUnavailable)?;
-                permit.send(RibReadinessQuery::LocRibCount {
-                    reply: reply_tx,
-                    enqueued: std::time::Instant::now(),
-                });
-                reply_rx
-                    .await
-                    .map_err(|_| CoreReadinessError::RibDroppedReply)?
-                    .map_err(|error| match error {
-                        RibReadinessError::IngestStalled => CoreReadinessError::RibIngestStalled,
-                        RibReadinessError::WorkStalled => CoreReadinessError::RibWorkStalled,
-                        RibReadinessError::PolicyTransitionStalled => {
-                            CoreReadinessError::RibPolicyTransitionStalled
-                        }
-                        RibReadinessError::SelectionReleaseStalled => {
-                            CoreReadinessError::RibSelectionReleaseStalled
-                        }
-                        RibReadinessError::PeerTeardownStalled => {
-                            CoreReadinessError::RibPeerTeardownStalled
-                        }
-                    })
+                ask_rib_readiness(readiness_tx).await
             } else {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 self.rib_query_tx
@@ -609,6 +611,34 @@ impl CoreReadinessProbe {
         })
         .await
     }
+}
+
+async fn ask_rib_readiness(
+    readiness_tx: &mpsc::Sender<RibReadinessQuery>,
+) -> Result<usize, CoreReadinessError> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let permit = readiness_tx
+        .reserve()
+        .await
+        .map_err(|_| CoreReadinessError::RibUnavailable)?;
+    permit.send(RibReadinessQuery::LocRibCount {
+        reply: reply_tx,
+        enqueued: std::time::Instant::now(),
+    });
+    reply_rx
+        .await
+        .map_err(|_| CoreReadinessError::RibDroppedReply)?
+        .map_err(|error| match error {
+            RibReadinessError::IngestStalled => CoreReadinessError::RibIngestStalled,
+            RibReadinessError::WorkStalled => CoreReadinessError::RibWorkStalled,
+            RibReadinessError::PolicyTransitionStalled => {
+                CoreReadinessError::RibPolicyTransitionStalled
+            }
+            RibReadinessError::SelectionReleaseStalled => {
+                CoreReadinessError::RibSelectionReleaseStalled
+            }
+            RibReadinessError::PeerTeardownStalled => CoreReadinessError::RibPeerTeardownStalled,
+        })
 }
 
 async fn timeout_until<T, Fut>(
@@ -969,6 +999,43 @@ mod tests {
             });
             assert!(ready.is_err(), "{stalled:?} must still fail readiness");
         }
+    }
+
+    /// A stalled VRF makes the daemon unready; it says nothing about liveness
+    /// or about the global table.
+    #[tokio::test]
+    async fn a_stalled_vrf_rib_fails_readiness_only() {
+        let (probe, mut readiness_rx, mut rib_rx) = liveness_probe();
+        let (blue_tx, mut blue_rx) = mpsc::channel(1);
+        let (red_tx, mut red_rx) = mpsc::channel(1);
+        let probe = probe.with_vrf_rib_readiness([blue_tx, red_tx]);
+        for (red, expected) in [
+            (Ok(0), Ok(())),
+            (
+                Err(RibReadinessError::WorkStalled),
+                Err(CoreReadinessError::RibWorkStalled),
+            ),
+        ] {
+            let (ready, ..) = tokio::join!(
+                probe.check(),
+                answer_ping(&mut readiness_rx),
+                answer_rib(&mut rib_rx, Ok(0)),
+                answer_rib(&mut blue_rx, Ok(0)),
+                answer_rib(&mut red_rx, red)
+            );
+            assert_eq!(ready, expected);
+        }
+        let (live, ..) = tokio::join!(
+            probe.check_liveness(LIVENESS_DEADLINE),
+            answer_ping(&mut readiness_rx),
+            answer_rib(&mut rib_rx, Ok(0))
+        );
+        assert_eq!(live, Ok(()));
+        let (stalled, ()) = tokio::join!(
+            probe.rib_stalled(LIVENESS_DEADLINE),
+            answer_rib(&mut rib_rx, Ok(0))
+        );
+        assert_eq!(stalled, Ok(false));
     }
 
     #[tokio::test]

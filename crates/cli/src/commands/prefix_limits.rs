@@ -83,6 +83,8 @@ struct Row {
     address: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     interface: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vrf: Option<String>,
     remote_asn: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     family: Option<String>,
@@ -148,6 +150,7 @@ fn neighbor_rows(n: &proto::NeighborState) -> Vec<Row> {
         Row {
             address: config.map(|c| c.address.clone()).unwrap_or_default(),
             interface: config.map(|c| c.interface.clone()).unwrap_or_default(),
+            vrf: n.vrf().map(str::to_owned),
             remote_asn: config.map_or(0, |c| c.remote_asn),
             family: None,
             stage: None,
@@ -157,7 +160,7 @@ fn neighbor_rows(n: &proto::NeighborState) -> Vec<Row> {
             suggested_limit: None,
             status,
             note: status.note(),
-            neighbor: output::neighbor_identity(n),
+            neighbor: super::neighbor::target_label(&output::neighbor_identity(n), n.vrf()),
             route_server_client: config.is_some_and(|c| c.route_server_client),
         }
     };
@@ -305,7 +308,9 @@ fn render_clients_yml(rows: &[Row]) -> String {
             .filter(|row| row.family.as_deref().and_then(limit_key).is_some())
             .map(|row| row.stage.as_deref());
         let stage = stages.next().flatten();
-        let refused = if !client[0].route_server_client
+        let refused = if client[0].vrf.is_some() {
+            Some("the neighbor is in a VRF")
+        } else if !client[0].route_server_client
             || client[0].remote_asn == 0
             || client[0].address.is_empty()
             || !client[0].interface.is_empty()
@@ -507,6 +512,24 @@ mod tests {
         assert_eq!(rows[0].suggested_limit, Some(140));
         assert_eq!(rows[1].status, Status::Ok);
         assert_eq!(rows[1].suggested_limit, Some(1_200));
+    }
+
+    /// Neighbors of a VRF and of the global table can share an address.
+    #[test]
+    fn a_neighbor_in_a_vrf_is_named_by_it() {
+        let global = neighbor("192.0.2.1", &[("ipv4_unicast", "accepted", 40, 5_000)]);
+        let mut blue = global.clone();
+        blue.config.as_mut().unwrap().vrf = Some("blue".into());
+        let rows = rows(&[global, blue]);
+        let json = serde_json::to_value(&rows).unwrap();
+        assert!(json[0].get("vrf").is_none(), "{json}");
+        assert_eq!(json[1]["vrf"], "blue");
+        assert!(render_table(&rows).contains("vrf=blue/192.0.2.1"));
+        let yml = render_clients_yml(&rows);
+        assert!(
+            yml.contains("# Not included: vrf=blue/192.0.2.1 ipv4_unicast"),
+            "{yml}"
+        );
     }
 
     #[test]

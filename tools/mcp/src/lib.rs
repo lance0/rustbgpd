@@ -1290,7 +1290,8 @@ pub struct PeerLine {
     /// Neighbor address, scoped as `fe80::1%eth0` for a link-local neighbor.
     /// An interface-only neighbor reads as its learned
     /// address on its interface (`fe80::2%swp1`), or its interface until it
-    /// learns one.
+    /// learns one. A neighbor in a VRF has the VRF in front, as in the
+    /// daemon's logs and metrics: `vrf=blue/192.0.2.2`.
     pub address: String,
     /// Peer AS: the configured number, or the AS the session negotiated for
     /// `remote_asn = "external"`/`"internal"` (0 while it is down).
@@ -1402,13 +1403,17 @@ fn neighbor_address(neighbor: &proto::NeighborState) -> String {
     let Some(config) = neighbor.config.as_ref() else {
         return String::new();
     };
-    match (
+    let address = match (
         config.address.is_empty(),
         neighbor.learned_peer_address.is_empty(),
     ) {
         (true, true) => config.interface.clone(),
         (true, false) => scoped_peer_address(&neighbor.learned_peer_address, &config.interface),
         (false, _) => scoped_peer_address(&config.address, &config.interface),
+    };
+    match neighbor.vrf() {
+        Some(vrf) => format!("vrf={vrf}/{address}"),
+        None => address,
     }
 }
 
@@ -2010,6 +2015,7 @@ impl RustbgpdMcp {
                 "`prefix` or `peer_address`",
                 client.explain_best_path(proto::ExplainBestPathRequest {
                     rd: String::new(),
+                    vrf: None,
                     prefix: params.prefix,
                     prefix_length: params.prefix_length,
                     peer_address: params.peer_address,
@@ -3103,6 +3109,9 @@ mod tests {
             };
             assert_eq!(neighbor_address(&scoped), format!("fe80::1%{interface}"));
         }
+        let mut blue = numeric;
+        blue.config.as_mut().unwrap().vrf = Some("blue".into());
+        assert_eq!(neighbor_address(&blue), "vrf=blue/192.0.2.1");
     }
 
     #[test]
@@ -3401,6 +3410,7 @@ mod tests {
             let error = service
                 .explain_best_path(Request::new(proto::ExplainBestPathRequest {
                     rd: String::new(),
+                    vrf: None,
                     peer_address: selector.clone(),
                     prefix: "203.0.113.0".into(),
                     prefix_length: 24,

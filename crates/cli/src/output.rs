@@ -422,6 +422,9 @@ pub struct JsonNeighbor {
     pub address: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub interface: String,
+    /// Absent in the global table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -535,6 +538,9 @@ pub struct JsonNeighborDetail {
     pub address: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub interface: String,
+    /// Absent in the global table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1300,6 +1306,7 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
     // Compute column data and max widths
     struct Row {
         addr: String,
+        vrf: String,
         asn: String,
         state_plain: String,
         state_colored: String,
@@ -1342,6 +1349,7 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
             };
             Row {
                 addr: neighbor_identity(n),
+                vrf: n.vrf().unwrap_or_default().to_string(),
                 asn: cfg.map(remote_asn_label).unwrap_or_default(),
                 state_plain: neighbor_state_label(n),
                 state_colored: colored_neighbor_state(n),
@@ -1375,6 +1383,12 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
 
     let w_addr = rows.iter().map(|r| r.addr.len()).max().unwrap_or(0).max(8);
     let w_asn = rows.iter().map(|r| r.asn.len()).max().unwrap_or(0).max(2);
+    // The VRF column, after the address, exists only when a neighbor is in one.
+    let w_vrf = neighbors.iter().filter_map(|n| n.vrf()).map(str::len).max();
+    let vrf_cell = |vrf: &str| match w_vrf {
+        Some(width) => format!(" {vrf:<width$}", width = width.max(3)),
+        None => String::new(),
+    };
     let w_state = rows
         .iter()
         .map(|r| r.state_plain.len())
@@ -1394,8 +1408,14 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
     if !wide {
         let _ = writeln!(
             out,
-            "{:<w_addr$} {:<w_asn$} {:<w_state$} {:<w_uptime$} {:>w_rx$} {:>w_tx$}  Description",
-            "Neighbor", "AS", "State", "Uptime", "Rx Pfx", "Tx Pfx",
+            "{:<w_addr$}{} {:<w_asn$} {:<w_state$} {:<w_uptime$} {:>w_rx$} {:>w_tx$}  Description",
+            "Neighbor",
+            vrf_cell("VRF"),
+            "AS",
+            "State",
+            "Uptime",
+            "Rx Pfx",
+            "Tx Pfx",
         );
 
         for row in &rows {
@@ -1403,8 +1423,15 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
             let padded_state = w_state + overhead;
             let _ = writeln!(
                 out,
-                "{:<w_addr$} {:<w_asn$} {:<padded_state$} {:<w_uptime$} {:>w_rx$} {:>w_tx$}  {}",
-                row.addr, row.asn, row.state_colored, row.uptime, row.rx, row.tx, row.desc,
+                "{:<w_addr$}{} {:<w_asn$} {:<padded_state$} {:<w_uptime$} {:>w_rx$} {:>w_tx$}  {}",
+                row.addr,
+                vrf_cell(&row.vrf),
+                row.asn,
+                row.state_colored,
+                row.uptime,
+                row.rx,
+                row.tx,
+                row.desc,
             );
         }
         return out;
@@ -1440,9 +1467,10 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
 
     let _ = writeln!(
         out,
-        "{:<w_addr$} {:<w_asn$} {:<w_state$} {:<w_uptime$} {:>w_rx$} {:>w_tx$} \
+        "{:<w_addr$}{} {:<w_asn$} {:<w_state$} {:<w_uptime$} {:>w_rx$} {:>w_tx$} \
          {:<w_desc$} {:<w_source$} {:>w_mr$} {:>w_ms$} {:>w_fl$} {:<3} {:<4} PfxRcd",
         "Neighbor",
+        vrf_cell("VRF"),
         "AS",
         "State",
         "Uptime",
@@ -1464,9 +1492,10 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
         let padded_desc = w_desc + row.desc.chars().count() - display_width(&row.desc);
         let _ = writeln!(
             out,
-            "{:<w_addr$} {:<w_asn$} {:<padded_state$} {:<w_uptime$} {:>w_rx$} {:>w_tx$} \
+            "{:<w_addr$}{} {:<w_asn$} {:<padded_state$} {:<w_uptime$} {:>w_rx$} {:>w_tx$} \
              {:<padded_desc$} {:<w_source$} {:>w_mr$} {:>w_ms$} {:>w_fl$} {:<3} {:<4} {}",
             row.addr,
+            vrf_cell(&row.vrf),
             row.asn,
             row.state_colored,
             row.uptime,
@@ -2535,6 +2564,7 @@ mod tests {
         // Mutation-red for min_hold_time: omitting the field or mapping None
         // removes the exact JSON value asserted below.
         let mut detail = JsonNeighborDetail {
+            vrf: None,
             min_hold_time: Some(30),
             address: "10.0.0.2".to_string(),
             interface: "eth0".to_string(),

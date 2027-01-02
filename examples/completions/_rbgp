@@ -400,6 +400,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (neighbor)
 _arguments "${_arguments_options[@]}" : \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '()--state=[Show only neighbors in this session state\: established, not-established, idle, connect, active, open-sent, or open-confirm]:STATE:(established not-established idle connect active open-sent open-confirm)' \
 '()--peer-group=[Show only neighbors in this peer group]:NAME:_default' \
 '(--wide)--compare=[Compare this peer'\''s live update-group membership with another configured peer without exposing internal group identifiers]:NEIGHBOR:_default' \
@@ -457,6 +458,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '(--no-as-override)--as-override[Put our AS in place of the neighbor'\''s in the AS_PATH sent to it (eBGP only)]' \
 '--no-as-override[Turn off as_override inherited from a peer group]' \
 '(--no-passive)--passive[Never dial the neighbor, only accept its connection]' \
@@ -487,6 +489,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -504,6 +507,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -522,6 +526,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -540,6 +545,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -559,6 +565,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -576,6 +583,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -593,6 +601,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -610,6 +619,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '--clients-yml[Print the suggestions as arouteserver clients.yml entries]' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
@@ -680,6 +690,7 @@ esac
 ;;
 (summary)
 _arguments "${_arguments_options[@]}" : \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '()--state=[Show only neighbors in this session state\: established, not-established, idle, connect, active, open-sent, or open-confirm]:STATE:(established not-established idle connect active open-sent open-confirm)' \
 '()--peer-group=[Show only neighbors in this peer group]:NAME:_default' \
 '(--wide)--compare=[Compare this peer'\''s live update-group membership with another configured peer without exposing internal group identifiers]:NEIGHBOR:_default' \
@@ -737,6 +748,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '(--no-as-override)--as-override[Put our AS in place of the neighbor'\''s in the AS_PATH sent to it (eBGP only)]' \
 '--no-as-override[Turn off as_override inherited from a peer group]' \
 '(--no-passive)--passive[Never dial the neighbor, only accept its connection]' \
@@ -767,6 +779,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -784,6 +797,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -802,6 +816,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -820,6 +835,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -839,6 +855,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -856,6 +873,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -873,6 +891,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -890,6 +909,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--vrf=[Alpha\: select the neighbor of this VRF, or list only its neighbors]:NAME:_default' \
 '--clients-yml[Print the suggestions as arouteserver clients.yml entries]' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
@@ -1210,6 +1230,7 @@ esac
 ;;
 (rib)
 _arguments "${_arguments_options[@]}" : \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-a+[Address family filter (ipv4_unicast, ipv6_unicast)]:FAMILY:_default' \
 '--family=[Address family filter (ipv4_unicast, ipv6_unicast)]:FAMILY:_default' \
 '-p+[Prefix filter (e.g., 10.0.0.0/24)]:PREFIX:_default' \
@@ -1265,6 +1286,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1297,6 +1319,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
 '--pager=[Page complete human unicast RIB listings]:PAGER:(auto always never)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '(--age)--count[Print only the number of matching received routes]' \
 '(--rejected)--age[Append the original route receive age]' \
 '(--count)--rejected[Show the retained rejected routes with their reject reasons instead of the accepted Adj-RIB-In (the looking-glass filtered-route view; \[policy.reject_retention\])]' \
@@ -1336,6 +1359,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
 '--pager=[Page complete human unicast RIB listings]:PAGER:(auto always never)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '(--age)--count[Print only the number of matching received routes]' \
 '(--rejected)--age[Append the original route receive age]' \
 '(--count)--rejected[Show the retained rejected routes with their reject reasons instead of the accepted Adj-RIB-In (the looking-glass filtered-route view; \[policy.reject_retention\])]' \
@@ -1378,6 +1402,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
 '--pager=[Page complete human unicast RIB listings]:PAGER:(auto always never)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '(--age)--count[Print only the number of matching advertised routes]' \
 '(--explain)--age[Append the original route receive age]' \
 '(--count)--explain[Explain whether this exact prefix would be advertised to the peer]' \
@@ -1420,6 +1445,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
 '--pager=[Page complete human unicast RIB listings]:PAGER:(auto always never)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '(--age)--count[Print only the number of matching advertised routes]' \
 '(--explain)--age[Append the original route receive age]' \
 '(--count)--explain[Explain whether this exact prefix would be advertised to the peer]' \
@@ -1445,6 +1471,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1469,6 +1496,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1490,6 +1518,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1511,6 +1540,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1535,6 +1565,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-l[Include more specific prefixes matching --prefix]' \
 '--longer[Include more specific prefixes matching --prefix]' \
 '-j[Output in JSON format]' \
@@ -1568,6 +1599,7 @@ _arguments "${_arguments_options[@]}" : \
 '--page-token=[Opaque token from the previous page. Continue with the same filters on the live table]:family_page_token:_default' \
 '--prefix=[Canonical IP prefix; exact unless --longer is set]:family_view_prefix:_default' \
 '--rd=[Exact Route Distinguisher (text or 0x plus 16 raw hex digits)]:RD:_default' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1594,6 +1626,7 @@ _arguments "${_arguments_options[@]}" : \
 '--page-token=[Opaque token from the previous page. Continue with the same filters on the live table]:family_page_token:_default' \
 '--prefix=[Canonical IP prefix; exact unless --longer is set]:family_view_prefix:_default' \
 '--rd=[Exact Route Distinguisher (text or 0x plus 16 raw hex digits)]:RD:_default' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1652,6 +1685,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-l[Include more specific prefixes matching --prefix]' \
 '--longer[Include more specific prefixes matching --prefix]' \
 '-j[Output in JSON format]' \
@@ -1684,6 +1718,7 @@ _arguments "${_arguments_options[@]}" : \
 '--limit=[Maximum rows in the page (default 100 for peer views and filtered queries)]:PAGE_SIZE:_default' \
 '--page-token=[Opaque token from the previous page. Continue with the same filters on the live table]:family_page_token:_default' \
 '--prefix=[Canonical IP prefix; exact unless --longer is set]:family_view_prefix:_default' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1709,6 +1744,7 @@ _arguments "${_arguments_options[@]}" : \
 '--limit=[Maximum rows in the page (default 100 for peer views and filtered queries)]:PAGE_SIZE:_default' \
 '--page-token=[Opaque token from the previous page. Continue with the same filters on the live table]:family_page_token:_default' \
 '--prefix=[Canonical IP prefix; exact unless --longer is set]:family_view_prefix:_default' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1766,6 +1802,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1795,6 +1832,7 @@ _arguments "${_arguments_options[@]}" : \
 '--page-token=[Opaque token from the previous page. Continue with the same filters on the live table]:family_page_token:_default' \
 '--route-target=[Exact full RT membership; any form ListRtcRibRoutes prints]:ROUTE_TARGET:_default' \
 '--origin-as=[Membership origin AS]:ORIGIN_AS:_default' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1817,6 +1855,7 @@ _arguments "${_arguments_options[@]}" : \
 '--page-token=[Opaque token from the previous page. Continue with the same filters on the live table]:family_page_token:_default' \
 '--route-target=[Exact full RT membership; any form ListRtcRibRoutes prints]:ROUTE_TARGET:_default' \
 '--origin-as=[Membership origin AS]:ORIGIN_AS:_default' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1875,6 +1914,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \
@@ -1895,6 +1935,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except check/diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
+'--vrf=[Alpha\: read the unicast routes of this VRF instead of the global table]:NAME:_default' \
 '--allow-missing[Succeed and report "not present" when no injected route matches]' \
 '--override-owner[Delete the injected route whatever its lease owner, for example a stuck blackhole whose controller is gone]' \
 '-j[Output in JSON format]' \
@@ -3760,6 +3801,7 @@ _arguments "${_arguments_options[@]}" : \
 (gshut)
 _arguments "${_arguments_options[@]}" : \
 '(--all)--neighbor=[Neighbor address; this or --all is required]:NEIGHBOR:_default' \
+'--vrf=[Alpha\: the VRF the neighbor is in]:NAME:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \

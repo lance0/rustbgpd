@@ -418,6 +418,18 @@ fn explain_advertised_error_status(error: ExplainAdvertisedRouteError) -> Status
     }
 }
 
+/// The lanes of one VRF's RIB that reads use.
+#[derive(Clone)]
+pub struct VrfRibLanes {
+    /// Queries about routes.
+    pub queries: mpsc::Sender<RibUpdate>,
+    /// Neighbor summaries.
+    pub summaries: mpsc::Sender<rustbgpd_rib::RibSummaryQuery>,
+}
+
+/// The RIBs of the running VRFs, by VRF name.
+pub type VrfRibs = std::sync::Arc<std::collections::BTreeMap<std::sync::Arc<str>, VrfRibLanes>>;
+
 /// `ErrorInfo.reason` of `ExplainBestPath` when the scoped peer is not
 /// registered with the RIB.
 const EXPLAIN_PEER_NOT_REGISTERED: &str = "PEER_NOT_REGISTERED";
@@ -526,8 +538,12 @@ pub type FibTableControlFn =
     std::sync::Arc<dyn Fn(FibTableControlRequest) -> FibTableControlFuture + Send + Sync + 'static>;
 
 /// gRPC service for querying the RIB (received, best, advertised routes).
+#[derive(Clone)]
 pub struct RibService {
     rib_tx: mpsc::Sender<RibUpdate>,
+    /// The VRF whose RIB `rib_tx` is; `None` for the global table.
+    vrf: Option<std::sync::Arc<str>>,
+    vrf_ribs: VrfRibs,
     blackhole_discard_snapshot: BlackholeDiscardSnapshotFn,
     fib_route_snapshot: FibRouteSnapshotReader,
     /// Per-listener ceiling; gates the mutating FIB-table RPCs as
@@ -565,6 +581,8 @@ impl RibService {
     pub fn new(rib_tx: mpsc::Sender<RibUpdate>) -> Self {
         Self {
             rib_tx,
+            vrf: None,
+            vrf_ribs: VrfRibs::default(),
             blackhole_discard_snapshot: std::sync::Arc::new(Vec::new),
             fib_route_snapshot: FibRouteSnapshotReader::default(),
             // Fail closed: callers opt into mutations via `with_fib_table_control`.
@@ -585,6 +603,8 @@ impl RibService {
     ) -> Self {
         Self {
             rib_tx,
+            vrf: None,
+            vrf_ribs: VrfRibs::default(),
             blackhole_discard_snapshot,
             fib_route_snapshot,
             max_tier: crate::authz::AuthTier::SensitiveRead,
@@ -661,11 +681,53 @@ impl RibService {
         self
     }
 
+    /// Serve the RIBs of the VRFs too.
+    #[must_use]
+    pub fn with_vrf_ribs(mut self, vrf_ribs: VrfRibs) -> Self {
+        self.vrf_ribs = vrf_ribs;
+        self
+    }
+
+    /// This service over the RIB of the VRF a request names, `None` when it
+    /// names none.
+    fn in_vrf(&self, vrf: Option<&String>) -> Result<Option<Self>, Status> {
+        let Some(vrf) = crate::peer_selector::vrf_of_request(vrf)? else {
+            return Ok(None);
+        };
+        let (name, lanes) = self
+            .vrf_ribs
+            .get_key_value(vrf)
+            .ok_or_else(|| Status::not_found(format!("VRF {vrf:?} has no route table")))?;
+        Ok(Some(Self {
+            rib_tx: lanes.queries.clone(),
+            vrf: Some(name.clone()),
+            ..self.clone()
+        }))
+    }
+
     /// The RIB identity of the neighbor `key`, managed or down with its
     /// routes kept.
     async fn rib_peer(&self, key: &PeerKey) -> Result<PeerId, Status> {
-        let interface = key.interface.as_deref();
-        neighbor_rib_peer(&self.rib_tx, self.roster(), key.address, interface).await
+        neighbor_rib_peer(&self.rib_tx, self.roster(), key).await
+    }
+
+    /// [`route_page_query_identity`], which a VRF changes: a token of one table
+    /// is refused for another.
+    fn route_page_identity(
+        &self,
+        afi_safi: i32,
+        filters: &RouteFilters,
+        live_paging: bool,
+    ) -> String {
+        let identity = route_page_query_identity(afi_safi, filters, live_paging);
+        match &self.vrf {
+            None => identity,
+            Some(vrf) => crate::peer_selector::identity_with(
+                b"rustbgpd-vrf-page-identity-v1\0",
+                &identity,
+                vrf,
+            ),
+        }
     }
 
     /// [`Self::rib_peer`] of an optional selector.
@@ -697,6 +759,9 @@ impl RibService {
         value: &str,
         interface: &str,
     ) -> Result<PeerKey, Status> {
+        if let Some(vrf) = &self.vrf {
+            return crate::peer_selector::neighbor_in_vrf(field, value, interface, vrf);
+        }
         let pending = self.initial_roster_pending();
         let selector =
             crate::peer_selector::require_neighbor(field, value, interface, self.roster());
@@ -709,6 +774,9 @@ impl RibService {
         field: &str,
         value: &str,
     ) -> Result<Option<PeerKey>, Status> {
+        if self.vrf.is_some() && !value.is_empty() {
+            return self.require_roster_neighbor(field, value, "").map(Some);
+        }
         let pending = self.initial_roster_pending();
         let selector = parse_optional_peer_filter(field, value, self.roster());
         crate::peer_selector::map_selector_not_found(pending, selector)
@@ -1926,9 +1994,7 @@ async fn family_page_scope(
         )
     };
     let peer = match &key {
-        Some(key) => {
-            Some(neighbor_rib_peer(rib, roster, key.address, key.interface.as_deref()).await?)
-        }
+        Some(key) => Some(neighbor_rib_peer(rib, roster, key).await?),
         None => None,
     };
     let scope = match view {
@@ -2442,9 +2508,7 @@ async fn evpn_loc_filter(
     )?;
     let key = parse_optional_peer_filter("source_peer_filter", &req.source_peer_filter, roster)?;
     let peer = match &key {
-        Some(key) => {
-            Some(neighbor_rib_peer(rib, roster, key.address, key.interface.as_deref()).await?)
-        }
+        Some(key) => Some(neighbor_rib_peer(rib, roster, key).await?),
         None => None,
     };
     let identity = crate::peer_selector::scoped_identity(
@@ -3580,7 +3644,10 @@ impl proto::rib_service_server::RibService for RibService {
         &self,
         request: Request<proto::ListRoutesRequest>,
     ) -> Result<Response<proto::ListRoutesResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        if let Some(service) = self.in_vrf(req.vrf.take().as_ref())? {
+            return service.list_received_routes(Request::new(req)).await;
+        }
         validate_unicast_afi_safi(req.afi_safi)?;
 
         let key = self.optional_roster_neighbor("neighbor_address", &req.neighbor_address)?;
@@ -3588,7 +3655,7 @@ impl proto::rib_service_server::RibService for RibService {
 
         let filters = RouteFilters::from_request(&req)?;
         let query_identity = crate::peer_selector::scoped_identity(
-            route_page_query_identity(req.afi_safi, &filters, req.live_paging),
+            self.route_page_identity(req.afi_safi, &filters, req.live_paging),
             key.as_ref(),
         );
         let scope = RouteQueryScope::Received { peer };
@@ -3623,7 +3690,10 @@ impl proto::rib_service_server::RibService for RibService {
         &self,
         request: Request<proto::ListRoutesRequest>,
     ) -> Result<Response<proto::ListRoutesResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        if let Some(service) = self.in_vrf(req.vrf.take().as_ref())? {
+            return service.list_best_routes(Request::new(req)).await;
+        }
         validate_unicast_afi_safi(req.afi_safi)?;
         if !req.neighbor_address.is_empty() {
             return Err(Status::invalid_argument(
@@ -3631,7 +3701,7 @@ impl proto::rib_service_server::RibService for RibService {
             ));
         }
         let filters = RouteFilters::from_request(&req)?;
-        let query_identity = route_page_query_identity(req.afi_safi, &filters, req.live_paging);
+        let query_identity = self.route_page_identity(req.afi_safi, &filters, req.live_paging);
         let scope = RouteQueryScope::Best;
         let page = self
             .query_routes_page(scope, &req, filters, &query_identity)
@@ -3650,7 +3720,10 @@ impl proto::rib_service_server::RibService for RibService {
         &self,
         request: Request<proto::ListRoutesRequest>,
     ) -> Result<Response<proto::ListRoutesResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        if let Some(service) = self.in_vrf(req.vrf.take().as_ref())? {
+            return service.list_advertised_routes(Request::new(req)).await;
+        }
         validate_unicast_afi_safi(req.afi_safi)?;
 
         if req.neighbor_address.is_empty() {
@@ -3664,7 +3737,7 @@ impl proto::rib_service_server::RibService for RibService {
 
         let filters = RouteFilters::from_request(&req)?;
         let query_identity = crate::peer_selector::scoped_identity(
-            route_page_query_identity(req.afi_safi, &filters, req.live_paging),
+            self.route_page_identity(req.afi_safi, &filters, req.live_paging),
             Some(&key),
         );
         let scope = RouteQueryScope::Advertised { peer };
@@ -3687,7 +3760,10 @@ impl proto::rib_service_server::RibService for RibService {
         &self,
         request: Request<proto::ExplainAdvertisedRouteRequest>,
     ) -> Result<Response<proto::ExplainAdvertisedRouteResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        if let Some(service) = self.in_vrf(req.vrf.take().as_ref())? {
+            return service.explain_advertised_route(Request::new(req)).await;
+        }
         let roster_pending = self.initial_roster_pending();
         let target = self.require_roster_neighbor("peer_address", &req.peer_address, "")?;
         let peer = self.rib_peer(&target).await?;
@@ -3808,7 +3884,10 @@ impl proto::rib_service_server::RibService for RibService {
         &self,
         request: Request<proto::ExplainBestPathRequest>,
     ) -> Result<Response<proto::ExplainBestPathResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        if let Some(service) = self.in_vrf(req.vrf.take().as_ref())? {
+            return service.explain_best_path(Request::new(req)).await;
+        }
         let prefix = parse_prefix_request(&req.prefix, req.prefix_length)?;
         let rd = (!req.rd.is_empty())
             .then(|| parse_rd(&req.rd))
@@ -3828,13 +3907,19 @@ impl proto::rib_service_server::RibService for RibService {
         };
         // A wrong interface can miss in the roster before the RIB sees
         // the request. Keep the diagnostic naming the configured scopes.
-        let key = parse_optional_peer_filter("peer_address", &req.peer_address, self.roster())
-            .map_err(|status| match status.code() {
-                tonic::Code::NotFound => {
-                    not_found(EXPLAIN_PEER_NOT_REGISTERED, status.message().to_owned())
-                }
-                _ => status,
-            })?;
+        let key = match &self.vrf {
+            Some(vrf) if !req.peer_address.is_empty() => {
+                crate::peer_selector::neighbor_in_vrf("peer_address", &req.peer_address, "", vrf)
+                    .map(Some)
+            }
+            _ => parse_optional_peer_filter("peer_address", &req.peer_address, self.roster()),
+        }
+        .map_err(|status| match status.code() {
+            tonic::Code::NotFound => {
+                not_found(EXPLAIN_PEER_NOT_REGISTERED, status.message().to_owned())
+            }
+            _ => status,
+        })?;
         let peer = self.optional_rib_peer(key.as_ref()).await?;
         let explain = self
             .query_explain_best_path(prefix, peer, rd)
@@ -3874,7 +3959,10 @@ impl proto::rib_service_server::RibService for RibService {
         &self,
         request: Request<proto::LookupBestPathRequest>,
     ) -> Result<Response<proto::ExplainBestPathResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        if let Some(service) = self.in_vrf(req.vrf.take().as_ref())? {
+            return service.lookup_best_path(Request::new(req)).await;
+        }
         let prefix = parse_prefix_request(&req.prefix, req.prefix_length)?;
         let explain = self.query_lookup_best_path(prefix).await?.ok_or_else(|| {
             Status::not_found(format!(
@@ -9234,6 +9322,7 @@ mod tests {
 
     fn explain_best_path_request() -> proto::ExplainBestPathRequest {
         proto::ExplainBestPathRequest {
+            vrf: None,
             prefix: "10.0.0.0".to_string(),
             prefix_length: 24,
             peer_address: String::new(),
@@ -9243,6 +9332,7 @@ mod tests {
 
     fn lookup_best_path_request() -> proto::LookupBestPathRequest {
         proto::LookupBestPathRequest {
+            vrf: None,
             prefix: "10.0.0.128".to_string(),
             prefix_length: 25,
         }
@@ -9403,6 +9493,7 @@ mod tests {
 
         let resp = RibService::new(tx)
             .explain_best_path(Request::new(proto::ExplainBestPathRequest {
+                vrf: None,
                 prefix: "2001:db8:1234::".to_string(),
                 prefix_length: 48,
                 peer_address: String::new(),
@@ -9661,6 +9752,7 @@ mod tests {
 
     fn list_routes_request() -> proto::ListRoutesRequest {
         proto::ListRoutesRequest {
+            vrf: None,
             accept_releasing: false,
             live_paging: false,
             neighbor_address: String::new(),
@@ -12222,6 +12314,7 @@ mod tests {
     async fn explain_advertised_route_rejects_invalid_peer_address() {
         let svc = make_service();
         let req = Request::new(proto::ExplainAdvertisedRouteRequest {
+            vrf: None,
             peer_address: "not-an-ip".to_string(),
             prefix: "203.0.113.0".to_string(),
             prefix_length: 24,
@@ -12411,6 +12504,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         let svc = RibService::new(tx);
         let req = Request::new(proto::ExplainAdvertisedRouteRequest {
+            vrf: None,
             peer_address: "192.0.2.1".to_string(),
             prefix: "203.0.113.0".to_string(),
             prefix_length: 24,
@@ -13879,6 +13973,7 @@ mod tests {
 
         let explained = svc
             .explain_best_path(Request::new(proto::ExplainBestPathRequest {
+                vrf: None,
                 prefix: "198.51.100.7".to_string(),
                 prefix_length: 32,
                 peer_address: String::new(),
@@ -13898,6 +13993,7 @@ mod tests {
 
         let looked_up = svc
             .lookup_best_path(Request::new(proto::LookupBestPathRequest {
+                vrf: None,
                 prefix: "198.51.100.7".to_string(),
                 prefix_length: 32,
             }))
@@ -14401,6 +14497,105 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::NotFound, "{error}");
+    }
+
+    /// A request that names a VRF reads the RIB of that VRF. Its neighbor and
+    /// its page tokens mean nothing in another table.
+    #[tokio::test]
+    async fn a_vrf_selects_the_rib_its_neighbor_and_its_tokens() {
+        let address: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let tables = [None, Some("blue"), Some("red")];
+        let peers =
+            tables.map(|vrf| PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(address, None, vrf)));
+        let roster =
+            tables
+                .iter()
+                .zip(peers)
+                .map(|(vrf, peer)| crate::import_roster::ImportRosterPeer {
+                    key: PeerKey::new(address, None, vrf.map(Into::into)),
+                    session_id: 1,
+                    publication: tokio::sync::watch::channel(None).1,
+                    rib_peer: rustbgpd_transport::RibPeerSlot::assigned(peer),
+                });
+        let mut publisher = crate::import_roster::ImportRosterPublisher::new();
+        publisher.publish(roster.collect(), std::sync::Arc::new([]));
+
+        // Each RIB answers only for its own neighbor.
+        let rib = |peer: PeerId| {
+            let (tx, mut rx) = mpsc::channel(16);
+            let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
+            let mut route = test_route(prefix, vec![]);
+            route.peer = peer;
+            tokio::spawn(async move {
+                while let Some(update) = rx.recv().await {
+                    let RibUpdate::QueryRoutesPage { scope, reply, .. } = update else {
+                        panic!("only route pages are read");
+                    };
+                    assert_eq!(scope, RouteQueryScope::Received { peer: Some(peer) });
+                    let _ = reply.send(Ok(RoutePage {
+                        releasing: [false; 2],
+                        peer_scope: rustbgpd_rib::PeerScope::capture(),
+                        routes: vec![route.clone()],
+                        total: 2,
+                        has_more: true,
+                        version: RoutePageVersion {
+                            epoch: 1,
+                            generation: 1,
+                        },
+                        injection: Vec::new(),
+                    }));
+                }
+            });
+            tx
+        };
+        let lanes = tables.iter().zip(peers).skip(1).map(|(vrf, peer)| {
+            let lanes = VrfRibLanes {
+                queries: rib(peer),
+                summaries: mpsc::channel(1).0,
+            };
+            (vrf.unwrap().into(), lanes)
+        });
+        let svc = RibService::new(rib(peers[0]))
+            .with_known_peer_queries(KnownPeerQueries {
+                peer_manager: mpsc::channel(1).0,
+                operator_lane: None,
+                rib: mpsc::channel(1).0,
+                daemon_gate: crate::health_probe::DaemonGate::default(),
+                roster: Some(publisher.reader()),
+            })
+            .with_vrf_ribs(std::sync::Arc::new(lanes.collect()));
+        let read = async |vrf: Option<&str>, page_token: String| {
+            svc.list_received_routes(Request::new(proto::ListRoutesRequest {
+                neighbor_address: address.to_string(),
+                page_size: 1,
+                page_token,
+                vrf: vrf.map(Into::into),
+                ..list_routes_request()
+            }))
+            .await
+            .map(|response| response.into_inner().next_page_token)
+        };
+
+        let mut tokens = Vec::new();
+        for vrf in tables {
+            tokens.push(read(vrf, String::new()).await.unwrap());
+        }
+        for (vrf, own) in tables.into_iter().zip(0..) {
+            for (token, other) in tokens.iter().zip(0..) {
+                let page = read(vrf, token.clone()).await;
+                match page {
+                    Ok(_) => assert_eq!(own, other, "a token of another table was taken"),
+                    Err(error) => {
+                        assert_ne!(own, other, "{error}");
+                        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                    }
+                }
+            }
+        }
+        let unknown = read(Some("green"), String::new()).await.unwrap_err();
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
+        let empty = read(Some(""), String::new()).await.unwrap_err();
+        assert_eq!(empty.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]

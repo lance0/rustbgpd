@@ -18,18 +18,39 @@ use crate::import_roster::{ImportRoster, ImportRosterReader};
 use crate::peer_types::PeerKey;
 
 /// IPv6 link-local addresses are the only scoped neighbor addresses.
-/// The RIB identity of the neighbor at `address` (on `interface` when one is
-/// given), from the peer manager's roster. A standalone service without a
-/// roster uses the address's pinned identity, as its sessions do.
-pub(crate) fn rib_peer(
-    roster: Option<&ImportRosterReader>,
-    address: IpAddr,
-    interface: Option<&str>,
-) -> rustbgpd_rib::PeerId {
+/// The RIB identity of the neighbor `key`, from the peer manager's roster. A
+/// standalone service without a roster uses the address's pinned identity, as
+/// its sessions do.
+pub(crate) fn rib_peer(roster: Option<&ImportRosterReader>, key: &PeerKey) -> rustbgpd_rib::PeerId {
     roster.map_or_else(
-        || rustbgpd_rib::PeerId::from_addr(address),
-        |roster| roster.load().rib_peer(address, interface),
+        || rustbgpd_rib::PeerId::from_addr(key.address),
+        |roster| {
+            let (interface, vrf) = (key.interface.as_deref(), key.vrf.as_deref());
+            roster.load().rib_peer(key.address, interface, vrf)
+        },
     )
+}
+
+/// A neighbor of the VRF `vrf`, named by `address` and `interface` as in
+/// [`require_neighbor`]. No roster is asked: the candidates it would name are
+/// those of the global table.
+pub(crate) fn neighbor_in_vrf(
+    field: &str,
+    address: &str,
+    interface: &str,
+    vrf: &str,
+) -> Result<PeerKey, Status> {
+    let mut key = require_neighbor(field, address, interface, None)?;
+    key.vrf = Some(vrf.into());
+    Ok(key)
+}
+
+/// The request's VRF, if it names one.
+pub(crate) fn vrf_of_request(vrf: Option<&String>) -> Result<Option<&str>, Status> {
+    match vrf.map(String::as_str) {
+        Some("") => Err(Status::invalid_argument("vrf is empty")),
+        vrf => Ok(vrf),
+    }
 }
 
 pub(crate) fn is_scoped_address(address: IpAddr) -> bool {
@@ -243,24 +264,30 @@ pub(crate) fn interface_of(key: Option<&PeerKey>) -> String {
 /// interface, in the 64 lowercase hex digits route tokens require; unscoped
 /// identities are unchanged.
 pub(crate) fn scoped_identity(identity: String, key: Option<&PeerKey>) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
     match key.and_then(|key| key.interface.as_deref()) {
         None => identity,
         Some(interface) => {
-            let digest = Sha256::new()
-                .chain_update(b"rustbgpd-scoped-page-identity-v1\0")
-                .chain_update(identity.as_bytes())
-                .chain_update(b"\0")
-                .chain_update(interface.as_bytes())
-                .finalize();
-            let mut scoped = String::with_capacity(64);
-            for byte in digest {
-                let _ = write!(scoped, "{byte:02x}");
-            }
-            scoped
+            identity_with(b"rustbgpd-scoped-page-identity-v1\0", &identity, interface)
         }
     }
+}
+
+/// The SHA-256 of `label`, `identity` and the `scope` it is narrowed to, in
+/// lowercase hex.
+pub(crate) fn identity_with(label: &[u8], identity: &str, scope: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let digest = Sha256::new()
+        .chain_update(label)
+        .chain_update(identity.as_bytes())
+        .chain_update(b"\0")
+        .chain_update(scope.as_bytes())
+        .finalize();
+    let mut scoped = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(scoped, "{byte:02x}");
+    }
+    scoped
 }
 
 #[cfg(test)]

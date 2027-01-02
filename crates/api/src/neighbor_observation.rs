@@ -7,6 +7,12 @@ pub const PEER_MANAGER_READ_TIMEOUT: std::time::Duration = std::time::Duration::
 pub(crate) const RIB_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl NeighborState {
+    /// The VRF the neighbor is in, `None` for the global table.
+    #[must_use]
+    pub fn vrf(&self) -> Option<&str> {
+        self.config.as_ref()?.vrf.as_deref()
+    }
+
     /// Status for display, including responses from older servers.
     #[must_use]
     pub fn rib_status_label(&self) -> &'static str {

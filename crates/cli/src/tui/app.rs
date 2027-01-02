@@ -189,7 +189,7 @@ impl PeerRates {
 
 pub(crate) fn neighbor_key(neighbor: &NeighborState) -> Option<String> {
     neighbor.config.as_ref().map(|config| {
-        if config.interface.is_empty() {
+        let identity = if config.interface.is_empty() {
             config.address.clone()
         } else if config.address.is_empty() {
             // An interface-only neighbor (ADR-0142) is selected by its
@@ -197,15 +197,17 @@ pub(crate) fn neighbor_key(neighbor: &NeighborState) -> Option<String> {
             config.interface.clone()
         } else {
             format!("{}%{}", config.address, config.interface)
-        }
+        };
+        crate::commands::neighbor::target_label(&identity, config.vrf.as_deref())
     })
 }
 
 /// Orders addresses by value, so 192.0.2.9 comes before 192.0.2.10.
-fn address_order(neighbor: &NeighborState) -> Option<(Option<IpAddr>, &str, &str)> {
+fn address_order(neighbor: &NeighborState) -> Option<(Option<IpAddr>, &str, &str, Option<&str>)> {
     let config = neighbor.config.as_ref()?;
     let address = config.address.as_str();
-    Some((address.parse().ok(), address, config.interface.as_str()))
+    let interface = config.interface.as_str();
+    Some((address.parse().ok(), address, interface, neighbor.vrf()))
 }
 
 pub struct App {
@@ -741,6 +743,10 @@ impl App {
     /// RIB services do not accept, so it is sent as `learned%interface`;
     /// `None` while it has no learned address. Any other key is sent as is.
     pub(crate) fn request_peer(&self, key: &str) -> Option<String> {
+        // The explorer reads the global table only.
+        if key.starts_with("vrf=") {
+            return None;
+        }
         let interface_only = self.neighbors.iter().find(|neighbor| {
             neighbor_key(neighbor).as_deref() == Some(key)
                 && neighbor
@@ -1181,6 +1187,25 @@ fn format_rib_error(error: &RibQueryError) -> String {
 mod tests {
     use super::*;
     use crate::proto::{NeighborConfig, NeighborState};
+
+    #[test]
+    fn the_key_of_a_neighbor_in_a_vrf_names_its_interface() {
+        let key = |address: &str, interface: &str| {
+            neighbor_key(&NeighborState {
+                config: Some(crate::proto::NeighborConfig {
+                    address: address.into(),
+                    interface: interface.into(),
+                    vrf: Some("blue".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        assert_eq!(key("fe80::2", "b0"), "vrf=blue/fe80::2%b0");
+        assert_eq!(key("fe80::2", "b1"), "vrf=blue/fe80::2%b1");
+        assert_eq!(key("192.0.2.2", ""), "vrf=blue/192.0.2.2");
+    }
 
     /// An interface-only neighbor's UI key is its interface; RIB requests
     /// send its learned address scoped to it, and none while it is unbound.

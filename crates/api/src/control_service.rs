@@ -161,6 +161,7 @@ fn prepared_restart_neighbor(peer: &PeerInfo) -> proto::PreparedRestartNeighbor 
         reason: close.reason.to_owned(),
         is_dynamic: Some(peer.is_dynamic),
         kernel_routes: Some(close.kernel_routes),
+        vrf: peer.vrf.as_deref().map(Into::into),
     }
 }
 
@@ -575,6 +576,7 @@ mod tests {
         let mut stale = crate::test_support::peer_info("192.0.2.3".parse().unwrap());
         stale.negotiated_session = None;
         stale.stale = true;
+        stale.vrf = Some("blue".into());
 
         let gate = gate_with_marker_check(Some(Ok(())));
         let peers = vec![keeps, down, stale];
@@ -582,6 +584,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.valid_seconds, 300);
+        let in_blue = |n: &proto::PreparedRestartNeighbor| n.vrf() == "blue";
+        assert_eq!(response.neighbors.iter().filter(|n| in_blue(n)).count(), 1);
+        assert!(response.neighbors[0].vrf.is_none());
         let rows: Vec<_> = response
             .neighbors
             .iter()

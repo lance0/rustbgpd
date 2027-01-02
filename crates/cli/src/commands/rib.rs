@@ -30,6 +30,8 @@ use std::io::Write;
 
 /// Parsed route filter options from CLI flags.
 pub struct RouteFilterOpts {
+    /// The VRF whose routes to read, `None` for the global table.
+    pub vrf: Option<String>,
     pub prefix: Option<String>,
     pub longer: bool,
     pub origin_asn: Option<u32>,
@@ -101,6 +103,7 @@ fn make_route_request(
             }
         },
         as_path_contains: filters.as_path_contains,
+        vrf: filters.vrf.clone(),
     })
 }
 
@@ -212,6 +215,7 @@ pub(crate) async fn fetch_tui_explain_advertised(
             rd: String::new(),
             labeled: false,
             source: None,
+            vrf: None,
         })
         .await?
         .into_inner();
@@ -2550,6 +2554,7 @@ fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliErr
 
 pub async fn explain_best_path(
     connection: Connection,
+    vrf: Option<String>,
     prefix: &str,
     peer: Option<&str>,
     rd: Option<&str>,
@@ -2564,6 +2569,7 @@ pub async fn explain_best_path(
             prefix_length: len,
             peer_address: peer.unwrap_or_default().to_string(),
             rd: rd.unwrap_or_default().to_string(),
+            vrf,
         }),
     )
     .await?
@@ -2576,13 +2582,14 @@ pub async fn explain_best_path(
     print_explain_best_path(resp, json)
 }
 
-/// Find the global Loc-RIB longest-prefix match for an IPv4/IPv6 host or CIDR.
+/// Find the longest-prefix match in the Loc-RIB, or in that of `vrf`, for an IPv4/IPv6 host or CIDR.
 ///
 /// The daemon performs the bounded lookup and returns its atomic best-path
 /// explanation. Keep this as one RPC and reuse the exact explain projection so
 /// human and JSON output do not develop a second route-inspection contract.
 pub async fn lookup_best_path(
     connection: Connection,
+    vrf: Option<String>,
     target: &str,
     json: bool,
 ) -> Result<(), CliError> {
@@ -2593,6 +2600,7 @@ pub async fn lookup_best_path(
         client.lookup_best_path(LookupBestPathRequest {
             prefix: addr,
             prefix_length: len,
+            vrf,
         }),
     )
     .await?
@@ -3553,6 +3561,7 @@ pub async fn count_advertised(
 pub async fn explain_advertised(
     connection: Connection,
     address: &str,
+    vrf: Option<String>,
     prefix: &str,
     rd: Option<&str>,
     labeled: bool,
@@ -3577,6 +3586,7 @@ pub async fn explain_advertised(
                     peer_interface: String::new(),
                 }
             }),
+            vrf,
         }),
     )
     .await?
@@ -4474,6 +4484,7 @@ mod tests {
         explain_advertised(
             connection,
             "fe80::1%eth0",
+            None,
             "203.0.113.0/24",
             None,
             false,
@@ -4513,6 +4524,7 @@ mod tests {
         explain_advertised(
             connection,
             "192.0.2.1",
+            None,
             "10.0.7.0/24",
             Some("65000:1"),
             false,
@@ -4539,7 +4551,7 @@ mod tests {
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
 
-        explain_best_path(connection, "203.0.113.0/24", None, None, true)
+        explain_best_path(connection, None, "203.0.113.0/24", None, None, true)
             .await
             .unwrap();
 
@@ -4562,6 +4574,7 @@ mod tests {
 
         explain_best_path(
             connection,
+            None,
             "203.0.113.0/24",
             Some("fe80:0:0:0:0:0:0:1%eth0"),
             None,
@@ -4709,6 +4722,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst);
             lookup_best_path(
                 connect(&server.addr, None).await.unwrap(),
+                None,
                 case.target,
                 true,
             )
@@ -4778,6 +4792,7 @@ mod tests {
         ));
         let error = lookup_best_path(
             connect(&server.addr, None).await.unwrap(),
+            None,
             "203.0.113.99",
             true,
         )
@@ -4794,6 +4809,7 @@ mod tests {
         ));
         let error = lookup_best_path(
             connect(&server.addr, None).await.unwrap(),
+            None,
             "2001:db8::1",
             false,
         )
@@ -4825,6 +4841,7 @@ mod tests {
         let server = spawn_mock_server(None).await;
         let error = lookup_best_path(
             connect(&server.addr, None).await.unwrap(),
+            None,
             "definitely-not-an-ip",
             true,
         )
@@ -6791,6 +6808,7 @@ mod tests {
 
     fn no_route_filters() -> RouteFilterOpts {
         RouteFilterOpts {
+            vrf: None,
             prefix: None,
             longer: false,
             origin_asn: None,
@@ -6823,6 +6841,7 @@ mod tests {
 
     fn count_filters() -> RouteFilterOpts {
         RouteFilterOpts {
+            vrf: None,
             prefix: Some("2001:db8::/32".to_string()),
             longer: true,
             origin_asn: Some(64512),

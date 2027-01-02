@@ -86,8 +86,8 @@ impl ImportRoster {
     /// RIB state. `0.0.0.0` names the synthetic peer that owns locally
     /// injected routes, which no roster lists. A peer in a VRF never matches.
     #[must_use]
-    pub fn rib_peer(&self, address: IpAddr, interface: Option<&str>) -> PeerId {
-        if address == PeerId::LOCAL.addr() {
+    pub fn rib_peer(&self, address: IpAddr, interface: Option<&str>, vrf: Option<&str>) -> PeerId {
+        if vrf.is_none() && address == PeerId::LOCAL.addr() {
             return PeerId::LOCAL;
         }
         let start = self
@@ -96,7 +96,7 @@ impl ImportRoster {
         self.peers[start..]
             .iter()
             .take_while(|peer| peer.key.address == address)
-            .filter(|peer| peer.key.vrf.is_none())
+            .filter(|peer| peer.key.vrf.as_deref() == vrf)
             .find(|peer| interface.is_none() || peer.key.interface.as_deref() == interface)
             .map_or(PeerId::UNASSIGNED, |peer| peer.rib_peer.current(address))
     }
@@ -259,9 +259,11 @@ pub(crate) async fn capture_import_allow_partial(
     progress: &mut ImportCaptureProgress,
     allow_partial: bool,
 ) -> Result<ImportCapture, ImportPolicyStatsError> {
-    progress.selected = peers.len();
+    // The reply names no VRF, so it covers the global table only.
+    let peers = peers.iter().filter(|peer| peer.key.vrf.is_none());
+    progress.selected = peers.clone().count();
     let mut capture = ImportCapture {
-        rows: Vec::with_capacity(peers.len()),
+        rows: Vec::with_capacity(progress.selected),
         incomplete_peers: Vec::new(),
     };
     for peer in peers {
@@ -494,11 +496,11 @@ mod tests {
         assert!(roster.unique_peer("0.0.0.0".parse().unwrap()).is_none());
         // The synthetic local peer resolves without a roster entry.
         assert_eq!(
-            roster.rib_peer("0.0.0.0".parse().unwrap(), None),
+            roster.rib_peer("0.0.0.0".parse().unwrap(), None, None),
             PeerId::LOCAL
         );
         assert_eq!(
-            roster.rib_peer("192.0.2.3".parse().unwrap(), None),
+            roster.rib_peer("192.0.2.3".parse().unwrap(), None, None),
             PeerId::UNASSIGNED
         );
     }

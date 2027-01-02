@@ -22,6 +22,13 @@ pub struct EventsWatchOptions {
     pub json: bool,
 }
 
+/// Put the VRF in front of a neighbor's address, as the daemon's logs do.
+fn name_vrf(address: &mut String, vrf: Option<&str>) {
+    if !address.is_empty() {
+        *address = crate::commands::neighbor::target_label(address, vrf);
+    }
+}
+
 /// Render route-event peers in the scoped `fe80::1%eth0` form from the
 /// interfaces the daemon recorded with the event.
 fn scope_route_event(event: &mut RouteEvent) {
@@ -58,14 +65,20 @@ pub(crate) fn scope_bgp_event(event: &mut BgpEvent) {
         Some(Payload::Session(session)) => {
             scope_address(&mut event.peer_address, &session.peer_interface);
             scope_address(&mut session.peer_address, &session.peer_interface);
+            name_vrf(&mut event.peer_address, session.vrf.as_deref());
+            name_vrf(&mut session.peer_address, session.vrf.as_deref());
         }
         Some(Payload::Notification(notification)) => {
             scope_address(&mut event.peer_address, &notification.peer_interface);
             scope_address(&mut notification.peer_address, &notification.peer_interface);
+            name_vrf(&mut event.peer_address, notification.vrf.as_deref());
+            name_vrf(&mut notification.peer_address, notification.vrf.as_deref());
         }
         Some(Payload::Policy(policy)) => {
             scope_address(&mut event.peer_address, &policy.peer_interface);
             scope_address(&mut policy.peer_address, &policy.peer_interface);
+            name_vrf(&mut event.peer_address, policy.vrf.as_deref());
+            name_vrf(&mut policy.peer_address, policy.vrf.as_deref());
         }
         Some(Payload::DataplaneRoute(route)) => {
             scope_address(&mut event.peer_address, &route.peer_interface);
@@ -2615,6 +2628,7 @@ mod tests {
             summary: "session established".to_string(),
             payload: Some(crate::proto::bgp_event::Payload::Session(
                 crate::proto::SessionEvent {
+                    vrf: None,
                     event_type: BgpEventType::SessionEstablished as i32,
                     peer_address: "10.0.0.1".to_string(),
                     timestamp_unix_ms: 1000,
@@ -2700,7 +2714,7 @@ mod tests {
             afi_safi: AddressFamily::Unspecified as i32,
             summary: "BGP NOTIFICATION sent for peer 10.0.0.1: 6/7 (Connection Collision Resolution)".to_string(),
             payload: Some(crate::proto::bgp_event::Payload::Notification(
-                crate::proto::NotificationEvent {
+                crate::proto::NotificationEvent { vrf: None,
                     event_type: BgpEventType::NotificationSent as i32,
                     peer_address: "10.0.0.1".to_string(),
                     timestamp_unix_ms: 2000,

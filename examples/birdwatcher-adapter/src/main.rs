@@ -865,7 +865,9 @@ fn finish_neighbor_list(
 /// its learned link-local address on its interface, and an unbound one has
 /// no protocol to show. A neighbor whose `remote_asn` is `"external"` or
 /// `"internal"` reads 0 with its mode; its AS is the one its session
-/// negotiated, 0 while that session is down.
+/// negotiated, 0 while that session is down. A neighbor in a VRF is left out:
+/// the routes shown are those of the global table, and a protocol is named by
+/// its address, which a global neighbor can have too.
 fn birdwatcher_neighbors(mut neighbors: Vec<proto::NeighborState>) -> Vec<proto::NeighborState> {
     neighbors.retain_mut(|neighbor| {
         let learned = std::mem::take(&mut neighbor.learned_peer_address);
@@ -876,6 +878,9 @@ fn birdwatcher_neighbors(mut neighbors: Vec<proto::NeighborState>) -> Vec<proto:
         let Some(config) = neighbor.config.as_mut() else {
             return true;
         };
+        if config.vrf.is_some() {
+            return false;
+        }
         if config.address.is_empty() && !config.interface.is_empty() {
             if learned.is_empty() {
                 return false;
@@ -2137,6 +2142,7 @@ async fn route_table(
     let mut client = proto::rib_service_client::RibServiceClient::new(state.upstream.clone());
     let response = match client
         .lookup_best_path(proto::LookupBestPathRequest {
+            vrf: None,
             prefix: prefix.address.to_string(),
             prefix_length: prefix.length,
         })
@@ -3735,14 +3741,17 @@ mod tests {
                 ..Default::default()
             }
         };
+        let mut blue = row("192.0.2.3", "", "", Some(65009));
+        blue.config.as_mut().unwrap().vrf = Some("blue".into());
         let neighbors = birdwatcher_neighbors(vec![
+            blue,
             row("", "swp1", "fe80::2", Some(65009)),
             row("", "swp2", "", None),
             row("192.0.2.3", "", "", None),
         ]);
         // Mutation-red: without the projection the bound row's empty address
         // is a 502 for the whole response, and its AS reads 0.
-        assert_eq!(neighbors.len(), 2, "the unbound row is left out");
+        assert_eq!(neighbors.len(), 2, "the unbound and VRF rows are left out");
         let bound = neighbors[0].config.as_ref().unwrap();
         assert_eq!(
             (bound.address.as_str(), bound.interface.as_str()),

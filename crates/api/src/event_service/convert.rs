@@ -159,6 +159,7 @@ fn session_lifecycle_event_to_bgp_event(event: SessionLifecycleEvent) -> proto::
     // Bare address plus interface, the identity shape of route events.
     let peer_address = event.peer.to_string();
     let peer_interface = PeerKey::label_interface(event.peer_label.as_deref()).to_string();
+    let vrf = PeerKey::label_vrf(event.peer_label.as_deref()).map(str::to_owned);
     let old_state = event
         .old_state
         .map_or_else(String::new, |state| state.as_str().to_string());
@@ -175,6 +176,7 @@ fn session_lifecycle_event_to_bgp_event(event: SessionLifecycleEvent) -> proto::
         session_role,
         reason: event.reason.clone(),
         peer_interface,
+        vrf,
     };
 
     let severity = match event.event_type {
@@ -210,6 +212,7 @@ fn session_notification_event_to_bgp_event(event: SessionNotificationEvent) -> p
     // Bare address plus interface, the identity shape of route events.
     let peer_address = event.peer.to_string();
     let peer_interface = PeerKey::label_interface(event.peer_label.as_deref()).to_string();
+    let vrf = PeerKey::label_vrf(event.peer_label.as_deref()).map(str::to_owned);
     let direction = match event.event_type {
         SessionNotificationEventType::Sent => "sent",
         SessionNotificationEventType::Received => "received",
@@ -226,6 +229,7 @@ fn session_notification_event_to_bgp_event(event: SessionNotificationEvent) -> p
         shutdown_reason: event.shutdown_reason.unwrap_or_default(),
         reason: event.reason.clone(),
         peer_interface,
+        vrf,
     };
 
     proto::BgpEvent {
@@ -259,6 +263,7 @@ pub fn policy_event_to_bgp_event(event: PolicyEvent) -> proto::BgpEvent {
     // Bare address plus interface, the identity shape of route events.
     let peer_address = peer.map_or_else(String::new, |peer| peer.to_string());
     let peer_interface = PeerKey::label_interface(peer_label.as_deref()).to_string();
+    let vrf = PeerKey::label_vrf(peer_label.as_deref()).map(str::to_owned);
     let policy = proto::PolicyEvent {
         event_type: proto::BgpEventType::PolicyChanged as i32,
         operation: operation.to_string(),
@@ -269,6 +274,7 @@ pub fn policy_event_to_bgp_event(event: PolicyEvent) -> proto::BgpEvent {
         reason: reason.clone(),
         timestamp_unix_ms,
         peer_interface,
+        vrf,
     };
 
     proto::BgpEvent {

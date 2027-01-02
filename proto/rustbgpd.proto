@@ -21,6 +21,10 @@ import "google/protobuf/field_mask.proto";
 // INVALID_ARGUMENT whatever the configuration; a scope on a numbered address
 // is INVALID_ARGUMENT. The scope is part of page-token identity. Response
 // peer addresses stay bare IP literals beside a peer_interface field.
+//
+// A neighbor in a VRF (alpha) is selected by its address plus the request's vrf
+// field. Without that field a selector names a neighbor of the global table,
+// whatever a VRF holds at the same address.
 
 // Typed response values: IPV4_UNICAST and IPV6_UNICAST (route events, unicast
 // listings, policy reads), IPV4_FLOWSPEC, IPV6_FLOWSPEC,
@@ -579,6 +583,8 @@ message GetLastSighupReloadResponse {
 service NeighborService {
   rpc AddNeighbor(AddNeighborRequest) returns (AddNeighborResponse);
   rpc DeleteNeighbor(DeleteNeighborRequest) returns (DeleteNeighborResponse);
+  // Neighbors of different VRFs, and of the global table, can have the same
+  // address. Address, interface and `config.vrf` together name one.
   rpc ListNeighbors(ListNeighborsRequest) returns (ListNeighborsResponse);
   rpc GetNeighborState(GetNeighborStateRequest) returns (NeighborState);
   rpc EnableNeighbor(EnableNeighborRequest) returns (EnableNeighborResponse);
@@ -722,6 +728,9 @@ message NeighborConfig {
   // Omitted inherits the peer group's value, or 5. Reads show 5 only when the
   // neighbor itself writes it.
   optional uint32 connect_retry_time = 31;
+  // Alpha: the `[[vrfs]]` entry the neighbor is in; unset for the global table.
+  // Set in configuration only: AddNeighbor refuses it.
+  optional string vrf = 32;
 }
 
 // A neighbor's remote ASN matching mode (TOML remote_asn = a number,
@@ -1453,11 +1462,15 @@ message GetNeighborStateRequest {
   string interface = 2;
   string compare_address = 3;
   string compare_interface = 4;
+  // Alpha: the `[[vrfs]]` entry the neighbor is in; unset for the global table.
+  optional string vrf = 5;
 }
 
 message EnableNeighborRequest {
   string address = 1;
   string interface = 2;
+  // Alpha: the `[[vrfs]]` entry the neighbor is in; unset for the global table.
+  optional string vrf = 3;
 }
 
 message EnableNeighborResponse {}
@@ -1466,6 +1479,8 @@ message DisableNeighborRequest {
   string address = 1;
   string reason = 2;
   string interface = 3;
+  // Alpha: the `[[vrfs]]` entry the neighbor is in; unset for the global table.
+  optional string vrf = 4;
 }
 
 message DisableNeighborResponse {}
@@ -1476,6 +1491,8 @@ message SoftResetInRequest {
   // If empty, refreshes all configured families for the peer.
   repeated string families = 2;
   string interface = 3;
+  // Alpha: the `[[vrfs]]` entry the neighbor is in; unset for the global table.
+  optional string vrf = 4;
 }
 
 message SoftResetInResponse {}
@@ -1483,6 +1500,8 @@ message SoftResetInResponse {}
 message RefreshOutboundRequest {
   string address = 1;
   string interface = 2;
+  // Alpha: the `[[vrfs]]` entry the neighbor is in; unset for the global table.
+  optional string vrf = 3;
 }
 
 message RefreshOutboundResponse {
@@ -1506,6 +1525,8 @@ message ResetNeighborRequest {
   // UTF-8 boundary like DisableNeighborRequest.reason.
   string reason = 2;
   string interface = 3;
+  // Alpha: the `[[vrfs]]` entry the neighbor is in; unset for the global table.
+  optional string vrf = 4;
 }
 
 message ResetNeighborResponse {}
@@ -1516,6 +1537,8 @@ message SetGracefulShutdownRequest {
   // True attaches the community; false clears it.
   bool enabled = 2;
   string interface = 3;
+  // Alpha: the `[[vrfs]]` entry the neighbor is in; unset for the global table.
+  optional string vrf = 4;
 }
 
 message SetGracefulShutdownResponse {}
@@ -3261,6 +3284,8 @@ message ListRoutesRequest {
   // snapshot consumers rely on. Independent of accept_releasing. Daemons
   // that predate this field ignore it and keep the fence.
   bool live_paging = 15;
+  // Alpha: read the routes of this `[[vrfs]]` entry instead of the global table.
+  optional string vrf = 16;
 }
 
 enum RouteAspaValidation {
@@ -3351,6 +3376,8 @@ message ExplainAdvertisedRouteRequest {
   // IPv4/IPv6 unicast Add-Path send; `path_id = 0` is a real source identity
   // and is therefore distinct from this field being absent.
   RouteSourceIdentity source = 6;
+  // Alpha: read the routes of this `[[vrfs]]` entry instead of the global table.
+  optional string vrf = 7;
 }
 
 // Stable identity of one route in an Adj-RIB-In. RFC 7911 path identifiers
@@ -3610,6 +3637,8 @@ message ExplainBestPathRequest {
   // RT-Constrain filtering is a destination export gate, not a best-path
   // input; use ExplainAdvertisedRoute for that gate.
   string rd = 4;
+  // Alpha: read the routes of this `[[vrfs]]` entry instead of the global table.
+  optional string vrf = 5;
 }
 
 message LookupBestPathRequest {
@@ -3617,6 +3646,8 @@ message LookupBestPathRequest {
   // specific. No installed ancestor returns NOT_FOUND.
   string prefix = 1;
   uint32 prefix_length = 2;
+  // Alpha: read the routes of this `[[vrfs]]` entry instead of the global table.
+  optional string vrf = 3;
 }
 
 message BestPathCandidate {
@@ -4342,6 +4373,8 @@ message SessionEvent {
   // Event time in Unix epoch milliseconds, captured when the event is
   // recorded.
   int64 timestamp_unix_ms = 9;
+  // Alpha: the VRF the neighbor is in; unset for the global table.
+  optional string vrf = 10;
 }
 
 message StreamLagEvent {
@@ -4384,6 +4417,8 @@ message NotificationEvent {
   // Event time in Unix epoch milliseconds, captured when the event is
   // recorded.
   int64 timestamp_unix_ms = 12;
+  // Alpha: the VRF the neighbor is in; unset for the global table.
+  optional string vrf = 13;
 }
 
 message PolicyEvent {
@@ -4419,6 +4454,8 @@ message PolicyEvent {
   // Event time in Unix epoch milliseconds, captured when the event is
   // recorded.
   int64 timestamp_unix_ms = 10;
+  // Alpha: the VRF the neighbor is in; unset for the global table.
+  optional string vrf = 11;
 }
 
 message DataplaneEvent {
@@ -6513,6 +6550,8 @@ message PreparedRestartNeighbor {
   // can be lost until the daemon is back.
   // The daemon always sets this field; absence means the daemon does not report it.
   optional bool kernel_routes = 7;
+  // Alpha: the VRF the neighbor is in. Absent for the global table.
+  optional string vrf = 8;
 }
 
 message CheckLivenessRequest {}
