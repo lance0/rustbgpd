@@ -2926,6 +2926,46 @@ the doubling.
 There is no key for the keepalive interval. It is always a third of the hold
 time that both sides agree on, so set `hold_time`.
 
+### Coming from FRR, SR Linux, or Junos
+
+Verified against FRR 10.7.1, Nokia SR Linux 26.7.2, and Juniper cJunos Evolved
+25.2R1.8-EVO. Differences to account for when translating neighbor settings:
+
+- **Default `local_asn` mode:** `rustbgpd` defaults `local_asn_mode` to
+  `"replace"` (sends `[local_asn, ...]`, leaves received paths unchanged). FRR,
+  SR Linux, and Junos Evolved default plain `local-as` to `prepend-both` (sends
+  `[local_asn, global, ...]` and prepends `local-as` on receive).
+- **`as_override` with `local_asn`:** `rustbgpd`, SR Linux (`replace-peer-as`),
+  and Junos Evolved (`as-override`) substitute `local_asn` for the peer's AS.
+  FRR 10.7.1 `as-override` substitutes its global `router bgp` AS.
+- **Retry timers:** On TCP refusal, `rustbgpd` retries twice after ~1 s, then
+  doubles `connect_retry_time` up to 300 s with 0.75–1.0× jitter. FRR
+  `timers connect` uses a fixed interval without doubling; SR Linux
+  `timers connect-retry` jitters without doubling; Junos Evolved has no
+  connect-retry setting.
+- **Remote port:** `rustbgpd` (`remote_port`) and FRR (`port`) dial a custom
+  TCP port; SR Linux 26.7.2 and cJunos Evolved 25.2R1.8-EVO have no equivalent.
+- **Junos `loops` counts:** `routing-options autonomous-system ... loops N` and
+  `local-as ... loops N` count one higher (`loops 2` allows one occurrence),
+  while `family inet unicast loops N` uses the same count as `allow_own_as`
+  (`loops 1` allows one occurrence; with `local-as`, `family inet unicast loops 1`
+  capped `local-as` at one while permitting two occurrences of the global AS).
+
+Commands as tested (SR Linux under `/network-instance default protocols bgp group <g>`,
+Junos Evolved under `protocols bgp group <g>`, FRR under `router bgp 65000` or
+its `address-family ipv4 unicast` for `allowas-in` and `as-override`):
+
+| Setting | rustbgpd | FRR 10.7.1 | SR Linux 26.7.2 | cJunos Evolved 25.2R1.8-EVO |
+|---|---|---|---|---|
+| `local_asn` replace | `local_asn = 65001`<br>`local_asn_mode = "replace"` | `neighbor <ip> local-as 65001 no-prepend replace-as` | `local-as as-number 65001`<br>`local-as prepend-global-as false`<br>`local-as prepend-local-as false` | `local-as 65001 private no-prepend-global-as` |
+| `local_asn` keep-global | `local_asn = 65001`<br>`local_asn_mode = "keep-global"` | `neighbor <ip> local-as 65001 no-prepend` | `local-as as-number 65001`<br>`local-as prepend-global-as true`<br>`local-as prepend-local-as false` | `local-as 65001 private` |
+| `local_asn` prepend-both | `local_asn = 65001`<br>`local_asn_mode = "prepend-both"` | `neighbor <ip> local-as 65001` | `local-as as-number 65001` (`prepend-global-as true`, `prepend-local-as true`) | `local-as 65001` |
+| `allow_own_as` | `allow_own_as = 1` | `neighbor <ip> allowas-in 1` | `as-path-options allow-own-as 1` | `family inet unicast loops 1`, `local-as 65001 ... loops 2`, or global `routing-options autonomous-system 65000 loops 2` |
+| `as_override` | `as_override = true` | `neighbor <ip> as-override` | `as-path-options replace-peer-as true` | `as-override` |
+| `passive` | `passive = true` | `neighbor <ip> passive` | `transport passive-mode true` | `passive` |
+| `remote_port` | `remote_port = 1179` | `neighbor <ip> port 1179` | — | — |
+| `connect_retry_time` | `connect_retry_time = 10` | `neighbor <ip> timers connect 10` | `timers connect-retry 10` | — |
+
 ### Peer groups
 
 Peer groups are reusable neighbor templates defined at the top level under
