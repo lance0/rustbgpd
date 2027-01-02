@@ -1,4 +1,4 @@
-reviewed: 596e377d7dd3e023
+reviewed: 7c73ff4f5db0d4bd
 crates/rib/src/manager/initial_member_replay.rs RibManager::join_cohort_scan c34e92d75f656c36
 crates/rib/src/manager/initial_member_replay.rs RibManager::leave_cohort_scan 7a1db5e0c5c805a3
 crates/rib/src/loc_rib.rs LocRib::cohort_replay_lap_end b2539f08582f4cc6
@@ -23,7 +23,7 @@ crates/rib/src/manager/service_opportunity.rs RibManager::departure_read_allowed
 crates/rib/src/manager/route_refresh.rs RibManager::refresh_waits_for_registration 1a2a77580644aa17
 crates/rib/src/loc_rib.rs RegistrationScan::record 523acd405bc0fb2d
 crates/rib/src/loc_rib.rs RegistrationScan::repair_turn a4e825a648d72bd3
-crates/rib/src/loc_rib.rs LocRib::take_scan_page 76ac542425f0d973
+crates/rib/src/loc_rib.rs LocRib::take_scan_page ed9ba2c3eebdc37b
 crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay 7406b90424753cfb
 crates/rib/src/manager/initial_member_replay.rs Replay::coalesce_rewind e08c02c41a68ef72
 crates/rib/src/manager/initial_member_replay.rs RibManager::move_blocked_policy_member 2a8a8173b9f5b812

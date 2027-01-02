@@ -946,10 +946,10 @@ impl RibManager {
     /// page collected once per 16,384 keys over the unordered Loc-RIB map. That makes the cursor
     /// robust to mutations between chunks — a route that survives the
     /// dump is emitted exactly once, a removed route simply stops
-    /// matching, and any route installed after `started_at` (behind
-    /// *or ahead of* the cursor) reaches the collector only via the
-    /// live stream, which the BMP manager holds back while it forwards a
-    /// chunk, so no change can precede an older row of its route.
+    /// matching, and any route installed after the monotonic `started_at`
+    /// instant (behind *or ahead of* the cursor) reaches the collector only
+    /// via the live stream, which the BMP manager holds back while it forwards
+    /// a chunk, so no change can precede an older row of its route.
     /// Unicast hands over to VPN, and VPN closes the dump with one
     /// End-of-RIB per streamed family.
     // Unicast reads each key once per dump. VPN amortizes its scan over
@@ -957,12 +957,13 @@ impl RibManager {
     pub(super) fn handle_query_bmp_loc_rib_dump(
         &self,
         cursor: Option<rustbgpd_bmp::BmpDumpCursor>,
-        started_at: std::time::SystemTime,
+        started_at: std::time::Instant,
         reply: tokio::sync::oneshot::Sender<rustbgpd_bmp::BmpDumpChunk>,
     ) {
         use crate::bmp_sync;
         use rustbgpd_bmp::BmpDumpCursor as Cursor;
-        let now = std::time::SystemTime::now();
+        let clocks = crate::loc_rib::read_clocks();
+        let now = clocks.1;
         // Dump entries carry the Path Marking status bits (Best +
         // stale flags) but no reason code — deriving one would mean a
         // full best-path re-comparison per prefix; live emissions
@@ -985,10 +986,8 @@ impl RibManager {
                 }
                 let rest = keys.len().saturating_sub(BMP_DUMP_CHUNK_SIZE);
                 for key in &keys.split_off(rest) {
-                    // Stored wall-clock install time (RFC 9069 per-peer
-                    // header timestamp) — identical to the live tap's
-                    // emission timestamp for the same install, immune to
-                    // clock steps between install and dump (LAN-193).
+                    // Stored monotonic install instant; the per-peer header
+                    // timestamp is its real wall-clock projection.
                     let Some((route, installed_at)) = self.loc_rib.get_with_install_time(key)
                     else {
                         continue;
@@ -996,9 +995,8 @@ impl RibManager {
                     // LAN-885: the walk reads the live table, so a route
                     // admitted after the collector's generation began must
                     // not become dump content: its live delta brings it.
-                    // (Stored wall-clock install times: a backward clock
-                    // step mid-dump could readmit such a route — accepted,
-                    // because the row is then its current state.)
+                    // Monotonic ordering keeps a backward wall-clock step
+                    // from hiding pre-existing routes or readmitting new ones.
                     if installed_at > started_at {
                         continue;
                     }
@@ -1007,7 +1005,11 @@ impl RibManager {
                         // Even the withdrawal failed. Do not certify this dump.
                         return;
                     };
-                    messages.push((pdu, installed_at, status));
+                    messages.push((
+                        pdu,
+                        crate::loc_rib::install_wall_time(installed_at, clocks),
+                        status,
+                    ));
                 }
                 if keys.is_empty() && part.is_none() {
                     Some(Cursor::Vpn(None))
@@ -1041,7 +1043,11 @@ impl RibManager {
                     let (Some(pdu), status) = bmp_sync::vpn_best(route, &self.metrics) else {
                         return;
                     };
-                    messages.push((pdu, installed_at, status));
+                    messages.push((
+                        pdu,
+                        crate::loc_rib::install_wall_time(installed_at, clocks),
+                        status,
+                    ));
                 }
                 if keys.len() == BMP_DUMP_CHUNK_SIZE
                     || page

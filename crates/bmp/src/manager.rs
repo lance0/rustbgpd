@@ -290,10 +290,10 @@ enum CollectorPhase {
         /// snapshot but before bootstrap completion. Flushed after the table.
         rib_in_post_buffer: HeldPost,
         has_pre_table: bool,
-        /// When this generation began holding live deltas back. Carried
-        /// on every dump chunk request so the RIB walk excludes routes
-        /// installed after it — those arrive as live deltas (LAN-885).
-        started_at: std::time::SystemTime,
+        /// Monotonic instant when this generation began holding live deltas
+        /// back. Carried on every dump chunk request so the RIB walk excludes
+        /// routes installed after it — those arrive as live deltas (LAN-885).
+        started_at: std::time::Instant,
     },
     Active {
         generation: u64,
@@ -1906,7 +1906,7 @@ impl BmpManager {
             loc_rib_buffer: HeldPost::new(),
             rib_in_post_buffer: HeldPost::new(),
             has_pre_table,
-            started_at: std::time::SystemTime::now(),
+            started_at: std::time::Instant::now(),
         };
         self.loc_rib_suppressed.remove(&collector_id);
         info!(
@@ -2430,7 +2430,7 @@ impl BmpManager {
         collector_id: usize,
         generation: u64,
         buffered: HeldPost,
-        started_at: std::time::SystemTime,
+        started_at: std::time::Instant,
     ) {
         let Some(ref cfg) = self.loc_rib else {
             return;
@@ -2623,10 +2623,10 @@ struct DumpForwarder {
     /// The generation this dump was started for; the forwarder aborts
     /// as soon as the live value moves past it.
     dump_generation: u64,
-    /// When the generation began holding live Loc-RIB deltas back;
-    /// carried on every chunk request so the RIB walk never emits a
-    /// route installed after it as dump content (LAN-885).
-    started_at: std::time::SystemTime,
+    /// Monotonic instant when the generation began holding live Loc-RIB
+    /// deltas back; carried on every chunk request so the RIB walk never
+    /// emits a route installed after it as dump content (LAN-885).
+    started_at: std::time::Instant,
 }
 
 impl DumpForwarder {
@@ -3205,7 +3205,7 @@ mod tests {
             metrics: BgpMetrics::new(),
             generation: Arc::new(AtomicU64::new(1)),
             dump_generation: 1,
-            started_at: std::time::SystemTime::now(),
+            started_at: std::time::Instant::now(),
         }
     }
 
@@ -4911,7 +4911,7 @@ mod tests {
         dump_tx
             .try_send(BmpDumpRequest {
                 cursor: None,
-                started_at: std::time::SystemTime::now(),
+                started_at: std::time::Instant::now(),
                 reply,
             })
             .unwrap();
@@ -5936,7 +5936,7 @@ mod tests {
             loc_rib_buffer: vec![(0, Bytes::new()); LOC_RIB_DUMP_LIVE_BUFFER_CAP].into(),
             rib_in_post_buffer: HeldPost::new(),
             has_pre_table: false,
-            started_at: std::time::SystemTime::now(),
+            started_at: std::time::Instant::now(),
         };
         assert_eq!(manager.collectors[0].phase.generation(), Some(7));
         assert!(!receiver.is_closed(), "CAP rows keep the generation live");
@@ -6456,7 +6456,7 @@ mod tests {
                 loc_rib_buffer: HeldPost::new(),
                 rib_in_post_buffer: HeldPost::new(),
                 has_pre_table: false,
-                started_at: std::time::SystemTime::now(),
+                started_at: std::time::Instant::now(),
             }
             .loc_rib_peer_up()
         );
@@ -6616,7 +6616,7 @@ mod tests {
         mgr.loc_rib = Some(loc_rib_config());
         let (dump_tx, _dump_rx) = mpsc::channel(1);
         mgr.dump_tx = Some(dump_tx);
-        mgr.start_loc_rib_dump(0, 1, HeldPost::new(), std::time::SystemTime::now());
+        mgr.start_loc_rib_dump(0, 1, HeldPost::new(), std::time::Instant::now());
         assert!(mgr.active_dumps.is_empty());
     }
 
@@ -6634,7 +6634,7 @@ mod tests {
         mgr.loc_rib = Some(loc_rib_config());
         let (dump_tx, _dump_rx) = mpsc::channel(1);
         mgr.dump_tx = Some(dump_tx);
-        mgr.start_loc_rib_dump(0, 999, HeldPost::new(), std::time::SystemTime::now());
+        mgr.start_loc_rib_dump(0, 999, HeldPost::new(), std::time::Instant::now());
         assert!(mgr.active_dumps.is_empty());
     }
 
@@ -6730,11 +6730,11 @@ mod tests {
 
         manager.loc_rib = Some(loc_rib_config());
         manager.dump_tx = None;
-        manager.start_loc_rib_dump(0, 1, HeldPost::new(), std::time::SystemTime::now());
+        manager.start_loc_rib_dump(0, 1, HeldPost::new(), std::time::Instant::now());
         assert!(manager.active_dumps.is_empty());
         let (dump_tx, _dump_rx) = mpsc::channel(1);
         manager.dump_tx = Some(dump_tx);
-        manager.start_loc_rib_dump(5, 1, HeldPost::new(), std::time::SystemTime::now());
+        manager.start_loc_rib_dump(5, 1, HeldPost::new(), std::time::Instant::now());
         assert!(manager.active_dumps.is_empty());
     }
 

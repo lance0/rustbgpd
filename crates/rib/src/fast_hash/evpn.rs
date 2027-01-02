@@ -35,7 +35,7 @@ impl IndexedRoute for VpnRibRoute {
 
 // The selected VPN route carries its install time. Unlike an advertised
 // path, its identity excludes the winning Add-Path ID.
-impl IndexedRoute for (VpnRibRoute, std::time::SystemTime) {
+impl IndexedRoute for (VpnRibRoute, std::time::Instant) {
     type Key = rustbgpd_wire::VpnRouteKey;
     fn index_key(&self) -> Self::Key {
         self.0.nlri.key()

@@ -1587,8 +1587,7 @@ resolved.
   (`monitor = ["loc_rib"]`) performs a dump of IPv4 and IPv6 unicast, VPNv4
   and VPNv6 on each connection, with End-of-RIB per family. A best route too large to encode becomes a
   withdrawal, even during the dump. Watch
-  `bmp_loc_rib_source_drops_total{reason="encode_error"}`. A backward
-  clock step can also omit a route, as described below.
+  `bmp_loc_rib_source_drops_total{reason="encode_error"}`.
   The client writes the complete Peer Up bootstrap before it
   drains that connection's fresh live queue; the manager defers the Loc-RIB
   dump until the client confirms that bootstrap write. Thus disconnected or
@@ -1631,12 +1630,6 @@ resolved.
   Termination and retries after one second, which per RFC 7854 discards all
   state and replays Peer Up; a configured Loc-RIB view then gets a new
   EoR-closed dump. Alert on repeated resets through that counter.
-
-- **A backward clock step before a BMP reconnect can hide a Loc-RIB route.**
-  The dump excludes routes with an install time later than the start of the
-  connection. A route installed before the clock correction can therefore be
-  missing even after End-of-RIB. Once the clock has caught up, reconnect to
-  request another table dump. Clock recovery alone does not resend the route.
 
 - **RFC 8326 receiver gating is scoped to non-confederation topologies.**
   When `[global] honor_graceful_shutdown = true`, the implicit chain-

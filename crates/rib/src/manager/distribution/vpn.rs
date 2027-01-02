@@ -1548,15 +1548,17 @@ impl RibManager {
                             None,
                         ),
                     };
-                    // Announce timestamp = the stored Loc-RIB install
-                    // time, so a later BMP table dump reports the exact
-                    // same stamp for this route (LAN-193). Withdraws
-                    // have no stored entry — event time is the honest
-                    // stamp.
+                    // Announce timestamp = the Loc-RIB install instant
+                    // projected to current wall time, matching the dump's
+                    // real-time projection. Withdraws have no stored entry —
+                    // event time is the honest stamp.
+                    let clocks = crate::loc_rib::read_clocks();
                     let timestamp = self
                         .loc_rib
                         .vpn_install_time(key)
-                        .unwrap_or_else(std::time::SystemTime::now);
+                        .map_or(clocks.1, |installed_at| {
+                            crate::loc_rib::install_wall_time(installed_at, clocks)
+                        });
                     self.emit_bmp_loc_rib(pdu, path_status, timestamp);
                 }
             } else if old_next_hop_down.is_some_and(|old| {

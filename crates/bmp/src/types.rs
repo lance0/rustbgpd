@@ -1,7 +1,7 @@
 //! BMP event types, peer info, and client configuration.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use bytes::Bytes;
 use tokio::sync::oneshot;
@@ -401,7 +401,7 @@ pub struct BmpVpnKeyPage<K> {
 /// positions, it stays valid across route insertions and removals
 /// between chunks: a surviving route is emitted exactly once and
 /// mutations land on the live stream — routes installed after the
-/// request's `started_at` are excluded from dump content (LAN-885).
+/// request's monotonic `started_at` are excluded from dump content (LAN-885).
 /// The BMP manager holds a collector's live Loc-RIB messages back
 /// while it forwards one chunk, so on the wire a change always
 /// follows the dump row that it supersedes.
@@ -432,12 +432,12 @@ pub enum BmpDumpCursor {
 pub struct BmpDumpRequest {
     /// Resume position; `None` starts a fresh dump.
     pub cursor: Option<BmpDumpCursor>,
-    /// When this collector's connection generation began — the instant
-    /// the BMP manager started to accept live Loc-RIB deltas for it.
-    /// The dump walk emits only routes installed at or before this
-    /// instant; anything newer reaches the collector exclusively as a
-    /// live delta (LAN-885).
-    pub started_at: SystemTime,
+    /// Monotonic instant when this collector's connection generation began —
+    /// the instant the BMP manager started to accept live Loc-RIB deltas for
+    /// it. The dump walk emits only routes installed at or before this
+    /// instant; anything newer reaches the collector exclusively as a live
+    /// delta (LAN-885).
+    pub started_at: Instant,
     /// Reply channel for this chunk.
     pub reply: oneshot::Sender<BmpDumpChunk>,
 }

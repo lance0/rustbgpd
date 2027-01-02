@@ -15463,8 +15463,9 @@ impl RibManager {
         self.publish_unicast_selection_counts();
     }
 
-    /// Emit the installed winner with its original install time; a withdrawal
-    /// carries the event time because no installed row remains.
+    /// Emit the installed winner with its install instant projected to wall
+    /// time; a withdrawal carries the event time because no installed row
+    /// remains.
     fn emit_unicast_best_bmp(
         &self,
         prefix: Prefix,
@@ -15474,10 +15475,13 @@ impl RibManager {
             Some(best) => crate::bmp_sync::unicast_best(best, reason, &self.metrics),
             None => (crate::bmp_sync::synthesize_unicast_withdraw(prefix), None),
         };
+        let clocks = crate::loc_rib::read_clocks();
         let timestamp = self
             .loc_rib
             .install_time(&prefix)
-            .unwrap_or_else(std::time::SystemTime::now);
+            .map_or(clocks.1, |installed_at| {
+                crate::loc_rib::install_wall_time(installed_at, clocks)
+            });
         self.emit_bmp_loc_rib(pdu, status, timestamp);
     }
 
