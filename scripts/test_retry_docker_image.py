@@ -396,20 +396,42 @@ class RetryDockerImageTests(unittest.TestCase):
     def test_lab_deploy_pre_pull_resolves_parameterized_images(self):
         body = action_step("run-interop-test", "Run interop test with retry")["run"]
         env = self.lab_env()
+        # Simulate sudo's default env_reset by clearing the environment before exec.
+        (self.path / "bin" / "sudo").write_text(
+            '#!/bin/sh\nexec env -i PATH="$PATH" FAKE_LOG="$FAKE_LOG" "$@"\n'
+        )
+        (self.path / "bin" / "containerlab").write_text(textwrap.dedent("""\
+            #!/bin/sh
+            printf '%s\\tFRR_IMAGE=%s\\tALT_IMAGE=%s\\tDEF_IMAGE=%s\\n' "$1" "${FRR_IMAGE:-}" "${ALT_IMAGE:-}" "${DEF_IMAGE:-}" >>"$FAKE_LOG/clab_env"
+            """))
+        for tool in ("sudo", "containerlab"):
+            (self.path / "bin" / tool).chmod(0o755)
         topology = self.path / "lab.clab.yml"
         topology.write_text(
             "topology:\n  nodes:\n"
             "    a:\n      image: ${FRR_IMAGE:=quay.io/frrouting/frr:10.7.1}\n"
             "    b:\n      image: ${ALT_IMAGE:-rustbgpd:dev}\n"
+            "    c:\n      image: ${DEF_IMAGE:=quay.io/frrouting/frr:10.7.1}\n"
         )
         result = subprocess.run(
             ["bash", "-c", body], cwd=ROOT,
-            env={**env, "FAIL_LEAF": "99", "ALT_IMAGE": "rustbgpd:custom"},
+            env={**env, "FAIL_LEAF": "99", "FRR_IMAGE": "frr-run:10.8", "ALT_IMAGE": "rustbgpd:custom"},
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         pulled = [c[0][1] for c in self.calls() if c[0][0] == "pull"]
-        self.assertEqual(sorted(pulled), ["quay.io/frrouting/frr:10.7.1", "rustbgpd:custom"])
+        self.assertEqual(
+            sorted(pulled),
+            ["frr-run:10.8", "quay.io/frrouting/frr:10.7.1", "rustbgpd:custom"],
+        )
+        deploy_lines = [
+            line for line in (self.path / "clab_env").read_text().splitlines()
+            if line.startswith("deploy\t")
+        ]
+        self.assertEqual(
+            deploy_lines,
+            ["deploy\tFRR_IMAGE=frr-run:10.8\tALT_IMAGE=rustbgpd:custom\tDEF_IMAGE="],
+        )
 
     def test_retry_removes_containers_left_after_deploy_timeout(self):
         body = action_step("run-interop-test", "Run interop test with retry")["run"]
