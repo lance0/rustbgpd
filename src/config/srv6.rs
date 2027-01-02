@@ -822,11 +822,12 @@ pub(crate) fn pin_srv6_runtime_fields(
     new_config: &mut Config,
     current: &Config,
 ) -> Srv6RuntimeChangeClass {
-    let plain_changed = super::vrf::pin_plain_vrfs(new_config, current);
+    let (live, restart) = super::vrf::pin_plain_vrfs(new_config, current);
     let mut change = pin_srv6_edge(new_config, current);
-    if plain_changed {
-        change.vrfs = change_class(change.vrfs.is_live(), true);
-    }
+    change.vrfs = change_class(
+        change.vrfs.is_live() || live,
+        change.vrfs.is_restart_required() || restart,
+    );
     change
 }
 

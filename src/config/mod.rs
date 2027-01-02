@@ -46,6 +46,7 @@ pub(crate) use srv6::{
 pub(crate) use validation::credential_read_probe;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use validation::validate_next_hop_tracking_on;
+pub(crate) use vrf::copy_vrfs;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -8013,7 +8014,7 @@ pub(crate) fn copy_evpn_runtime_fields(target: &mut Config, source: &Config) {
 /// [`pin_srv6_runtime_fields`] applied so retained restart fields stay at the
 /// running values.
 pub(crate) fn copy_srv6_runtime_fields(target: &mut Config, source: &Config) {
-    target.vrfs.clone_from(&source.vrfs);
+    vrf::copy_vrfs(target, source, true);
     target.srv6.clone_from(&source.srv6);
     target.srv6_locators.clone_from(&source.srv6_locators);
 }

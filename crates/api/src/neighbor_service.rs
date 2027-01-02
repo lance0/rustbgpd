@@ -243,9 +243,9 @@ impl NeighborService {
                 .push(index);
         }
         let reads = members.iter().map(|(vrf, members)| async {
-            let lanes = self
+            let (_, lanes) = self
                 .vrf_ribs
-                .get(*vrf)
+                .get(vrf)
                 .ok_or_else(crate::actor_read::roster_pending)?;
             let peers = members.iter().map(|index| self.rib_peer(&infos[*index]));
             let (rib, summaries) = (&lanes.queries, Some(&lanes.summaries));
@@ -8389,14 +8389,18 @@ mod tests {
             }
         });
         let (red_tx, _red_rx) = mpsc::channel(16);
-        let lanes = [("blue", blue_tx), ("red", red_tx)].map(|(name, summaries)| {
-            let queries = mpsc::channel(1).0;
-            let lanes = crate::rib_service::VrfRibLanes { queries, summaries };
-            (std::sync::Arc::from(name), lanes)
-        });
+        let vrf_ribs = crate::rib_service::VrfRibs::default();
+        for (name, summaries) in [("blue", blue_tx), ("red", red_tx)] {
+            let lanes = crate::rib_service::VrfRibLanes {
+                queries: mpsc::channel(1).0,
+                summaries,
+                readiness: mpsc::channel(1).0,
+            };
+            vrf_ribs.insert(name.into(), lanes);
+        }
         let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None)
             .with_peer_roster(publisher.reader())
-            .with_vrf_ribs(std::sync::Arc::new(lanes.into()));
+            .with_vrf_ribs(vrf_ribs);
 
         let mut listed = Vec::new();
         let mut page_token = String::new();

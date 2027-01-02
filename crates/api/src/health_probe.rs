@@ -330,8 +330,7 @@ pub struct CoreReadinessProbe {
     peer_mgr_readiness_tx: Option<mpsc::Sender<PeerManagerReadinessQuery>>,
     rib_query_tx: mpsc::Sender<RibUpdate>,
     rib_readiness_tx: Option<mpsc::Sender<RibReadinessQuery>>,
-    /// One for each VRF with a RIB of its own.
-    vrf_rib_readiness: Vec<mpsc::Sender<RibReadinessQuery>>,
+    vrf_ribs: crate::rib_service::VrfRibs,
     gate: Option<DaemonGate>,
 }
 
@@ -347,7 +346,7 @@ impl CoreReadinessProbe {
             peer_mgr_readiness_tx: None,
             rib_query_tx,
             rib_readiness_tx: None,
-            vrf_rib_readiness: Vec::new(),
+            vrf_ribs: crate::rib_service::VrfRibs::default(),
             gate: None,
         }
     }
@@ -377,11 +376,8 @@ impl CoreReadinessProbe {
     /// Ask the RIBs of the VRFs too: [`Self::check`] fails while one of them
     /// is stalled. The other questions are about the global table alone.
     #[must_use]
-    pub fn with_vrf_rib_readiness(
-        mut self,
-        lanes: impl IntoIterator<Item = mpsc::Sender<RibReadinessQuery>>,
-    ) -> Self {
-        self.vrf_rib_readiness = lanes.into_iter().collect();
+    pub fn with_vrf_ribs(mut self, vrf_ribs: crate::rib_service::VrfRibs) -> Self {
+        self.vrf_ribs = vrf_ribs;
         self
     }
 
@@ -584,10 +580,11 @@ impl CoreReadinessProbe {
     }
 
     async fn check_vrf_ribs(&self, deadline: Instant) -> Result<(), CoreReadinessError> {
-        if self.vrf_rib_readiness.is_empty() {
+        let lanes = self.vrf_ribs.readiness_lanes();
+        if lanes.is_empty() {
             return Ok(());
         }
-        let answers = self.vrf_rib_readiness.iter().map(ask_rib_readiness);
+        let answers = lanes.iter().map(ask_rib_readiness);
         timeout_until(deadline, CoreReadinessError::RibTimedOut, async {
             futures::future::try_join_all(answers).await.map(drop)
         })
@@ -1008,7 +1005,17 @@ mod tests {
         let (probe, mut readiness_rx, mut rib_rx) = liveness_probe();
         let (blue_tx, mut blue_rx) = mpsc::channel(1);
         let (red_tx, mut red_rx) = mpsc::channel(1);
-        let probe = probe.with_vrf_rib_readiness([blue_tx, red_tx]);
+        let vrf_ribs = crate::rib_service::VrfRibs::default();
+        let probe = probe.with_vrf_ribs(vrf_ribs.clone());
+        // Both join after the probe was made, like a VRF opened by a reload.
+        for (name, readiness) in [("blue", blue_tx), ("red", red_tx)] {
+            let lanes = crate::rib_service::VrfRibLanes {
+                queries: mpsc::channel(1).0,
+                summaries: mpsc::channel(1).0,
+                readiness,
+            };
+            vrf_ribs.insert(name.into(), lanes);
+        }
         for (red, expected) in [
             (Ok(0), Ok(())),
             (

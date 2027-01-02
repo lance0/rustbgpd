@@ -389,20 +389,16 @@ struct VrfListener {
 }
 
 impl VrfListeners {
-    /// The VRFs named by `options`; an entry without a VRF is left out.
-    pub fn new(options: impl IntoIterator<Item = ListenerSocketOptions>) -> Self {
-        let listeners = (options.into_iter())
-            .filter_map(|options| {
-                let vrf = options.vrf.clone()?;
-                let listener = VrfListener {
-                    options,
-                    bound: None,
-                    pending: false,
-                };
-                Some((vrf, listener))
-            })
-            .collect();
-        Self(Arc::new(std::sync::Mutex::new(listeners)))
+    /// Keep listener options for the VRF that `options` names, unless it has
+    /// some already. Without a VRF this does nothing.
+    pub fn add(&self, options: ListenerSocketOptions) {
+        if let Some(vrf) = options.vrf.clone() {
+            self.lock().entry(vrf).or_insert(VrfListener {
+                options,
+                bound: None,
+                pending: false,
+            });
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<Arc<str>, VrfListener>> {
@@ -5100,11 +5096,13 @@ mod tests {
     #[tokio::test]
     async fn the_global_listener_refuses_the_connections_of_vrfs() {
         let blue = |device: &str| {
-            VrfListeners::new([ListenerSocketOptions {
+            let vrfs = VrfListeners::default();
+            vrfs.add(ListenerSocketOptions {
                 vrf: Some("blue".into()),
                 vrf_device: Some(device.into()),
                 ..ListenerSocketOptions::default()
-            }])
+            });
+            vrfs
         };
         for (device, refused) in [("lo", true), ("vrf-blue", false)] {
             let (accept_tx, mut accept_rx) = mpsc::channel(1);
@@ -5139,10 +5137,11 @@ mod tests {
     /// VRF's next listener keeps the keys in force.
     #[tokio::test]
     async fn a_refused_inventory_leaves_the_options_of_vrfs() {
-        let vrfs = VrfListeners::new([ListenerSocketOptions {
+        let vrfs = VrfListeners::default();
+        vrfs.add(ListenerSocketOptions {
             vrf: Some("blue".into()),
             ..ListenerSocketOptions::default()
-        }]);
+        });
         let (accept_tx, _accept_rx) = mpsc::channel(1);
         let listener = BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
             .await

@@ -1420,8 +1420,9 @@ after the daemon pins the running values.
 | Transfer a running table between SRv6 and either FIB or EVPN in one reload | Refused. Release it first and verify cleanup before reuse. |
 
 A VRF without SRv6 settings, for [BGP neighbors](configuration.md#bgp-neighbors-in-a-vrf),
-differs: adding, changing or removing it, or a `[[fib_tables]]` entry with
-`vrf`, takes effect at a restart. Its neighbors change live, like those of the
+differs: a reload adds or removes it together with its neighbors and its
+`[[fib_tables]]` entry. A change to a running one, or to its `[[fib_tables]]`
+entry, waits for a restart. Its neighbors change live, like those of the
 global table.
 
 See [Change a running VRF](../how-to/srv6-vpn-edge.md#change-a-running-vrf)

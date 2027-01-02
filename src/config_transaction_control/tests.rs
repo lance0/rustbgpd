@@ -2037,6 +2037,7 @@ async fn fake_typed_transaction_manager_actor(
         match command {
             InternalCommand::PendingStops { .. }
             | InternalCommand::ResetVrf { .. }
+            | InternalCommand::ParkVrfs
             | InternalCommand::SequentialCatalogDelete { .. } => {
                 panic!("unexpected sequential reload deletion")
             }
@@ -4751,6 +4752,7 @@ families = ["ipv4_unicast"]
             match command {
                 InternalCommand::PendingStops { .. }
                 | InternalCommand::ResetVrf { .. }
+                | InternalCommand::ParkVrfs
                 | InternalCommand::FinishTransactionLimits { .. }
                 | InternalCommand::SequentialCatalogDelete { .. } => {
                     panic!("unexpected sequential reload deletion")
@@ -15762,7 +15764,7 @@ async fn apply_commits_srv6_live_bindings_with_traffic_loss_note() {
     assert!(
         response
             .human_text
-            .contains("Committed SRv6 VPN-edge runtime config transaction."),
+            .contains("Committed VRF and SRv6 runtime config transaction."),
         "{}",
         response.human_text
     );
