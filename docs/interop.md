@@ -664,6 +664,21 @@ capture flush and log collection, and the job does not retry.
 
 ## Running Interop Tests
 
+### BGP neighbors in a Linux VRF
+
+Run `BIN_DIR=target/debug bash tests/interop/scripts/lab-vrf-neighbors.sh` with
+local `rustbgpd` and `rbgp` binaries, Python 3, Docker and Linux VRF support.
+The lab uses three private bridges. FRR in the global table, FRR in blue and
+BIRD in red use the same IPv4 and IPv6 addresses. The lab checks the routes
+in each kernel table, neighbor and RIB queries, link and device loss, and
+recovery after a restart.
+
+`RB_IMAGE` and `FRR_IMAGE` default to `frr-run:trixie-10.7.1` (FRR, iproute2,
+Python 3 and `pidof`). Build `BIRD_IMAGE` with
+`docker build -t bird:v3.4.1-m101 -f tests/interop/Dockerfile.bird3 tests/interop`.
+The script prints the artifact directory on exit. Leave `WITH_RELOADS` unset
+unless the daemon supports adding and removing VRFs without a restart.
+
 ### Prerequisites
 
 - Docker installed and running
