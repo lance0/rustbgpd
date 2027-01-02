@@ -1623,10 +1623,10 @@ dial-out targets all adopt that same complete or known-partial runtime state
 before the owner settles. The operator can then fix the failing TOML and
 reload again to converge. The RIB also returns to the outbound maxima of that
 state: a neighbor that was not added, or that could not be added again after its
-removal, leaves none behind. If a live session already advertises more than the
-maximum it would return to, the live sessions keep the maxima from the file
-until they restart, and the daemon log has a `prefix_limit.activate` failure as
-well. `rbgp config last-reload` shows only the first failure of a reload. The
+removal, leaves none behind. A live session that already advertises more than
+the maximum it returns to keeps those prefixes, gets no new ones, and shows as
+blocking until withdrawals make room. `rbgp config last-reload` shows only the
+first failure of a reload. The
 generation route applies the runtime configuration as a unit or restores the
 prior generation. After it applies, a rejected withdrawal of removed neighbors'
 listener entries (`listener_auth.withdraw`) or a failed gRPC credential

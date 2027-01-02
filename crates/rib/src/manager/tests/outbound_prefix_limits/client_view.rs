@@ -3,6 +3,7 @@
 //! and across the other events that move a client's last slot.
 
 use super::*;
+use crate::manager::tests::exportability::MockExactExportEncoder;
 use crate::manager::tests::update_groups::community_chain;
 use crate::orr::fixtures::{A, X, Y, link_route, v4_interface, v4_neighbor};
 use rustbgpd_policy::PolicyChain;
@@ -219,6 +220,19 @@ impl Client {
             "{:?} debt left",
             self.mode
         );
+    }
+    /// A BMP station connects and gets the client's table again.
+    fn replay_to_bmp(&self, m: &mut RibManager, family: (Afi, Safi)) {
+        let (replay, _enrolled) = rustbgpd_bmp::BmpReplay::new(Duration::from_mins(1));
+        let (done, mut answer) = oneshot::channel();
+        m.handle_update(RibUpdate::ReplayPeerOutbound {
+            peer: self.peer,
+            session_id: self.session_id,
+            families: vec![family],
+            replay,
+            reply: done,
+        });
+        answer.try_recv().unwrap().unwrap();
     }
     fn refresh(&self, m: &mut RibManager) {
         m.handle_update(RibUpdate::RouteRefreshRequest {
@@ -939,19 +953,51 @@ fn a_recovery_waits_for_the_withdrawals_a_resync_owes() {
 }
 
 /// The withheld route goes away. The client then holds the whole table at its
-/// maximum, but no message to it says so, and the blocking episode stays open.
-/// A complete resync withholds nothing and ends it, and so do a refresh by the
-/// operator, a raise, and room under the maximum after a resync behind a gate.
-/// The next withheld route opens a new episode.
+/// maximum. The group's count ends the blocking episode of a grouped client at
+/// once. For a client on its own no message says so, and the episode stays open.
+/// A complete resync withholds nothing and ends it, and so do a resend, a
+/// refresh by the operator or the client, a BMP replay, a raise, and room under
+/// the maximum after a resync behind a gate. A refresh that still withholds it
+/// does not. The next withheld route opens a new episode.
 #[test]
 fn a_resync_ends_the_episode_of_a_withheld_route_that_went_away() {
+    const ENDS: [&str; 8] = [
+        "resync",
+        "resend",
+        "refresh-out",
+        "enhanced refresh-out",
+        "route refresh",
+        "BMP replay",
+        "raise",
+        "gate",
+    ];
     let family = (Afi::Ipv4, Safi::Unicast);
     for (mode, end) in MODES
         .into_iter()
-        .flat_map(|mode| ["resync", "refresh-out", "raise", "gate"].map(|end| (mode, end)))
+        .flat_map(|mode| ENDS.map(|end| (mode, end)))
     {
         let case = format!("{mode:?}, {end}");
         let mut m = setup(mode);
+        if end == "enhanced refresh-out" {
+            m.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+                peer: client(1),
+                session_id: 1,
+                peer_restart_state: false,
+                peer_gr_helper: false,
+                peer_restart_time: 0,
+                peer_gr_families: vec![],
+                peer_enhanced_refresh: true,
+                peer_llgr_families: vec![],
+                local_llgr_stale_time: 0,
+            });
+        }
+        if end == "BMP replay" {
+            m.handle_update(RibUpdate::SetPeerExportEncoder {
+                peer: client(1),
+                session_id: 1,
+                encoder: MockExactExportEncoder::accepting(1),
+            });
+        }
         let mut c = Client::up(&mut m, mode, 1, 1, 0, false, None);
         install(&mut m, 1, config(Some(1)));
         send(&mut m, FIRST, 1, 100);
@@ -960,12 +1006,19 @@ fn a_resync_ends_the_episode_of_a_withheld_route_that_went_away() {
         m.mark_outbound_dirty(c.peer);
         c.settle(&mut m);
         assert!(ipv4_row(&m, c.peer).blocking, "{case}: a route is withheld");
+        c.refresh(&mut m);
+        c.settle(&mut m);
+        assert!(ipv4_row(&m, c.peer).blocking, "{case}: still withheld");
 
+        send(&mut m, FIRST, 3, 100);
+        gone(&mut m, FIRST, 3);
+        assert!(ipv4_row(&m, c.peer).blocking, "{case}: one still withheld");
         gone(&mut m, FIRST, 2);
         assert!(!m.outbound_limit_recovery_pending(), "{case}");
-        assert!(ipv4_row(&m, c.peer).blocking, "{case}");
+        let grouped = m.grouped_member_of(c.peer).is_some();
+        assert_eq!(ipv4_row(&m, c.peer).blocking, !grouped, "{case}");
         match end {
-            "refresh-out" => {
+            "resend" => {
                 let (reply, mut rx) = oneshot::channel();
                 m.handle_update(RibUpdate::RefreshPeerOutbound {
                     peer: c.peer,
@@ -974,12 +1027,25 @@ fn a_resync_ends_the_episode_of_a_withheld_route_that_went_away() {
                 });
                 rx.try_recv().unwrap().unwrap();
             }
+            "refresh-out" | "enhanced refresh-out" => {
+                let (reply, mut rx) = oneshot::channel();
+                m.handle_update(RibUpdate::OperatorRefreshOutbound {
+                    peer: c.peer,
+                    reply,
+                });
+                rx.try_recv().unwrap().unwrap();
+                let owed = m.pending_refresh.contains_key(&c.peer);
+                assert_eq!(owed, end == "enhanced refresh-out", "{case}");
+            }
+            "route refresh" => c.refresh(&mut m),
+            "BMP replay" => c.replay_to_bmp(&mut m, family),
             "raise" => install(&mut m, 2, config(Some(2))),
             "gate" => {
                 m.peer_orf_pending.insert(c.peer, HashSet::from([family]));
                 m.mark_outbound_dirty(c.peer);
                 c.settle(&mut m);
-                assert!(ipv4_row(&m, c.peer).blocking, "{case}: not yet known");
+                let row = ipv4_row(&m, c.peer);
+                assert_eq!(row.blocking, !grouped, "{case}: not yet known");
                 m.peer_orf_pending.remove(&c.peer);
                 gone(&mut m, FIRST, 1);
             }

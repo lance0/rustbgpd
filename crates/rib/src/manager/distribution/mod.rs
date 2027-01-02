@@ -9328,6 +9328,7 @@ impl RibManager {
         // opens its episode — while an unlimited one pays only when its
         // unicast state actually moved, and then only for its usage series.
         if limited {
+            self.settle_limit_at_fit(peer);
             self.refresh_outbound_limit_gauges(peer);
         } else if unicast_changed {
             self.refresh_outbound_usage_gauges(peer);

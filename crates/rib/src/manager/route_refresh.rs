@@ -2864,6 +2864,16 @@ impl RibManager {
         let lifted = matches!(replay_kind, FamilyReplayKind::PrefixLimitRecovery)
             .then(|| self.lift_for_limit_recovery(peer, afi))
             .flatten();
+        // A refresh offers the whole family, as a resync does, so it also
+        // decides whether the maximum still withholds a route.
+        if unicast_family
+            && matches!(
+                replay_kind,
+                FamilyReplayKind::PeerRefresh { .. } | FamilyReplayKind::OperatorReplay
+            )
+        {
+            self.begin_family_recheck(peer, afi);
+        }
         // An ORF-deferred or backpressured initial dump still owes its first
         // EoR. RFC 7313 §4 forbids BoRR before that marker reaches the queue.
         let initial_eor_owed = deferred_eor || self.eor.owes(peer, family);

@@ -573,3 +573,13 @@ its group can send it. A route that the export check refuses for the client does
 not count. A client on its own has no such count: after the pages of its first
 table, the episode can stay open until the next complete resync or until the
 client has room.
+
+### 2027-01-01 amendment — a withheld route that goes away at the maximum
+
+If the last withheld route leaves the group's table while a grouped client is at
+its maximum, the client has everything, but no slot opens and nothing is
+recovered. The commit of that withdrawal now ends the episode, by the same count
+as above. A client that is behind waits for its resync, because its own set and
+the table can differ at the same size. A client on its own still has no such
+count. Its episode ends at the next complete resync, at the next answer to a
+Route Refresh that withholds nothing, or when it has room.

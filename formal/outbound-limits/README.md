@@ -34,7 +34,8 @@ offers; if the limit withheld none, the next recovery must scan the whole table.
 - `NoGrowth`: a message that adds a prefix never leaves the client above its
   limit.
 - `Marked`: a resync that leaves the client with the whole table and no resend
-  also ends the blocking episode, even if the table exactly fits the limit.
+  also ends the blocking episode, even if the table exactly fits the limit. In
+  its group, a client with the whole table and nothing pending is never marked.
 - `Honest`: with nothing pending, a client that lacks a prefix of the table is
   marked as blocking.
 - `ScanEnds`: if the partial scan leaves a recovery queued, the whole pass
@@ -125,6 +126,7 @@ Each breaks one rule. TLC must exit with 12 and name the invariant.
 | `early-end`: a paged resync ends the resend after a raise although the limit still withholds a prefix and has room | `Settled` |
 | `keep-mark`: a resync in one turn does not clear the blocking mark before it decides again | `Marked` |
 | `no-count`: the last page does not compare the client's own set with its group's table | `Marked` |
+| `no-fit`: a withheld prefix goes away while a grouped client is at its limit, and the mark stays | `Marked` |
 | `blind`: every resync ends the blocking episode, although the limit withholds a prefix | `Honest` |
 | `seed`: a first limit starts from the group's table although a record exists | `Exact`, `Checked` |
 | `group-count`: a check during a rebuild ignores the group's count | `Checked` |
@@ -150,6 +152,7 @@ Paths start at `crates/rib/src/manager/`. The mapping is manual.
 | `Commits` | `outbound_prefix_limits.rs` `enforce_outbound_prefix_limits`, `admit_batch_into`; called from `distribution/mod.rs` `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
 | `Shown`, `Usage` | `outbound_prefix_limits.rs` `outbound_prefix_limit_rows`, `outbound_family_usage`, `outbound_limit_install_usage` |
 | `Change` | `distribution/mod.rs` `distribute_changes`; `update_groups.rs` `defer_unsent_outbound_pass`, `capture_group_admitted_keys`, `record_group_recovery_refusal` |
+| `AtFit` | `outbound_prefix_limits.rs` `settle_limit_at_fit` |
 | `Resync`, `Recheck`, `Synced`, `Settle` | `mod.rs` `resync_dirty_peers_with_readiness`; `update_groups/views.rs` `assemble_group_resync`; `update_groups.rs` `clear_grouped_member_synced`; `outbound_prefix_limits.rs` `settle_limit_inventory`, `begin_limit_recheck`, `settle_limit_recovery` |
 | `Headroom` | `outbound_prefix_limits.rs` `recover_outbound_limit_headroom` |
 | `Eligible`, `StartPages` | `initial_member_replay.rs` `resync_reconcile_refusal`, `enroll_grouped_reconcile`, `prepare_initial_member_proof_page` |
@@ -170,16 +173,16 @@ tables and moves between groups. The paged first table of a client that never
 joins a group is left out: `rewind_blocked_table` starts it over when a limit
 that withheld a prefix is raised or removed. `private_pages_allowed` also
 keeps a client with a configured or removed limit out of the private reload
-page path. `Marked` speaks about the end of a
-resync: if the withheld prefix goes away while the client is at its limit and
-nothing is pending, the mark stays until the next resync or until the client
-has room. Also left out are selection deferral, a pending ORF, sessions that
-come up between the check and the commit of an edit, and the undo of an edit,
-which is an edit in the other direction. The model checks the client's
-prefixes, not duplicate messages. The general runs and Rust replay histories
-treat recovery as one whole pass. `RecoveryInit` isolates a client with a
-known sent set and free space. It varies which of four candidates pass the
-last check and the order of offers. No route or limit changes between the
+page path. Outside a group, `Marked` speaks about the end of a resync: if the
+withheld prefix goes away while the client is at its limit and nothing is
+pending, the mark stays until the next resync or until the client has room.
+Also left out are selection deferral, a pending ORF, sessions that come up
+between the check and the commit of an edit, and the undo of an edit, which no
+client can refuse: it can leave a client above its limit. The model checks the
+client's prefixes, not duplicate messages. The general runs and Rust replay
+histories treat recovery as one whole pass. `RecoveryInit` isolates a client
+with a known sent set and free space. It varies which of four candidates pass
+the last check and the order of offers. No route or limit changes between the
 partial pass and its retry. The model does not track the cursor between
 successive recoveries.
 

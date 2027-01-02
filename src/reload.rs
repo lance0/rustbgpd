@@ -5781,68 +5781,46 @@ fn listener_inventory_matches(
 /// neighbor or peer group that did not follow, or a neighbor whose
 /// replacement failed after its removal, is not in the partial authority, so
 /// no later reload would see its maximum to remove it: give the RIB the
-/// partial authority's maxima. `Some` is the fence to return.
+/// partial authority's maxima. A dynamic member at the address of a neighbor
+/// with a higher maximum can already be above what it goes back to, and the
+/// RIB does not refuse the others for it. `Some` is the fence to return.
 async fn restore_partial_outbound_limits(
     progress: &SighupMutationProgress<'_>,
     working_config: &Config,
-    failures: &mut Vec<ReloadStepFailure>,
 ) -> Option<SighupReloadOutcome> {
     let (rib_tx, applied, prior) = progress.outbound_limits_applied.as_ref()?;
     let target = working_config.outbound_prefix_limits();
     if target == *applied {
         return None;
     }
-    let txn = next_outbound_prefix_limit_txn();
-    let settled = match prepare_outbound_prefix_limits(rib_tx, txn, working_config).await {
-        Ok(()) => step_result(dispatch_limit_finish(rib_tx, txn, true).await),
-        Err(error) => Err(ReloadStepError::Rejected(error)),
-    };
-    match settled {
-        Ok(()) => {
-            if target == *prior
-                && let Some(trace) = &progress.trace
-            {
-                trace
-                    .lock()
-                    .expect("SIGHUP trace poisoned")
-                    .unapply("prefix_limit.activate", "[neighbors]");
-            }
-            None
+    let undone = target == *prior;
+    let restored = dispatch_rib_step(rib_tx, |reply| {
+        rustbgpd_rib::RibUpdate::RestoreOutboundPrefixLimits {
+            txn: next_outbound_prefix_limit_txn(),
+            config: target,
+            reply,
         }
-        Err(error @ ReloadStepError::AcknowledgementLost) => Some(fenced_reload_failure(
+    })
+    .await;
+    if let Err(error) = step_result(restored) {
+        let reason = match error {
+            ReloadStepError::AcknowledgementLost => RuntimeConfigFenceReason::AcknowledgementLost,
+            _ => RuntimeConfigFenceReason::KnownDivergence,
+        };
+        return Some(fenced_reload_failure(
             progress,
             "prefix_limit.activate",
             error,
-            RuntimeConfigFenceReason::AcknowledgementLost,
-        )),
-        // Only a dynamic member at the address of a static neighbor with a
-        // higher maximum can already be above what it goes back to. The RIB
-        // never withdraws for a lowering, so report it instead of ending the
-        // daemon. The partial authority only lacks owners: without their
-        // entries, each later session gets the right maximum.
-        Err(error) => {
-            error!(
-                bucket = "prefix_limit.activate",
-                error = %error,
-                "live sessions keep the outbound maxima of the reload that stopped until they \
-                 restart"
-            );
-            let mut kept = target;
-            for owner in applied.owners().filter(|owner| !kept.remove(owner)) {
-                let txn = next_outbound_prefix_limit_txn();
-                let forget = rustbgpd_rib::RibUpdate::ForgetOutboundPrefixLimit { txn, owner };
-                if rib_tx.send(forget).await.is_err() {
-                    break;
-                }
-            }
-            failures.push(ReloadStepFailure {
-                bucket: "prefix_limit.activate",
-                target: "[neighbors]".to_string(),
-                error,
-            });
-            None
-        }
+            reason,
+        ));
     }
+    if undone && let Some(trace) = &progress.trace {
+        trace
+            .lock()
+            .expect("SIGHUP trace poisoned")
+            .unapply("prefix_limit.activate", "[neighbors]");
+    }
+    None
 }
 
 async fn acknowledge_partial(
@@ -5944,9 +5922,7 @@ async fn acknowledge_partial(
         SighupCompletion::KnownPartial { failures } => failures.clone(),
     };
     failures.push(failure);
-    if let Some(fenced) =
-        restore_partial_outbound_limits(progress, &working_config, &mut failures).await
-    {
+    if let Some(fenced) = restore_partial_outbound_limits(progress, &working_config).await {
         return fenced;
     }
     acknowledged_reload(
@@ -14892,6 +14868,142 @@ tcp_ao = [
         rib.await.unwrap();
     }
 
+    /// A dynamic member advertises up to the maximum of a neighbor that the
+    /// reload then cannot add at its address. That is more than its group
+    /// allows, and the group's maximum must return all the same, for it and
+    /// for every other session. The member keeps its routes and gets no more.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one scenario: raise, refused add, and the member above its maximum"
+    )]
+    async fn a_refused_neighbor_add_returns_the_maximum_a_live_member_is_above() {
+        use rustbgpd_api::peer_types::{
+            PeerKey, PeerReconcileOutcome, ReconcileFailure, ReconcileFailureKind,
+        };
+        use rustbgpd_rib::PeerId;
+
+        let keyed = |key: &str| {
+            format!(
+                "{}\n[peer_groups.edge]\nmax_prefixes_out_ipv6_unicast = 1\n",
+                baseline_toml().replace(
+                    "hold_time = 90",
+                    &format!("hold_time = 90\nmd5_password = \"{key}\""),
+                )
+            )
+        };
+        let initial = load_config_from_toml("member-above-prior", &keyed("old-secret"));
+        let candidate = load_config_from_toml(
+            "member-above-candidate",
+            &format!(
+                "{}\n[[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65001\n\
+                 families = [\"ipv6_unicast\"]\nmax_prefixes_out_ipv6_unicast = 3\n",
+                keyed("new-secret")
+            ),
+        );
+
+        let (rib_tx, rib_rx) = mpsc::channel(64);
+        let (_query_tx, query_rx) = mpsc::channel(1);
+        let rib = tokio::spawn(
+            rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+        );
+        apply_outbound_prefix_limits(&rib_tx, &initial)
+            .await
+            .unwrap();
+        let source = PeerId::from_addr("10.0.0.2".parse().unwrap());
+        let [member, sibling] =
+            ["10.0.0.9", "10.0.0.10"].map(|address| PeerId::from_addr(address.parse().unwrap()));
+        let mut outbound = vec![register_ipv6_rib_peer(&rib_tx, source, 65002, true).await];
+        for peer in [member, sibling] {
+            rib_tx
+                .send(rustbgpd_rib::RibUpdate::SetPeerPolicyContext {
+                    peer,
+                    session_id: 0,
+                    peer_group: Some("edge".to_string()),
+                })
+                .await
+                .unwrap();
+            outbound.push(register_ipv6_rib_peer(&rib_tx, peer, 65001, false).await);
+        }
+        announce_ipv6_blocks(&rib_tx, "10.0.0.2", 1..=3).await;
+        for peer in [member, sibling] {
+            assert!(ipv6_outbound_row(&rib_tx, peer, 1).await.blocking);
+        }
+
+        let (peer_tx, mut peer_rx) = mpsc::channel(8);
+        let rib_view = rib_tx.clone();
+        let peer_task = tokio::spawn(async move {
+            let Some(PeerManagerCommand::ReconcilePeers {
+                added,
+                changed,
+                reply,
+                ..
+            }) = peer_rx.recv().await
+            else {
+                panic!("expected the neighbor reconcile");
+            };
+            // The member takes the new neighbor's room before the add fails.
+            assert_eq!(ipv6_outbound_row(&rib_view, member, 3).await.limit, Some(3));
+            let _ = reply.send(PeerReconcileOutcome {
+                effects: vec![PeerReconcileEffect::Replaced(PeerKey::new(
+                    changed[0].address,
+                    None,
+                    None,
+                ))],
+                failures: vec![ReconcileFailure {
+                    kind: ReconcileFailureKind::Add,
+                    peer: PeerKey::new(added[0].address, None, None),
+                    error: "a dynamic peer that an operator disabled".to_string(),
+                }],
+                ..Default::default()
+            });
+        });
+        let (accept_tx, _accept_rx) = mpsc::channel(1);
+        let listener =
+            rustbgpd_transport::BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+                .await
+                .unwrap();
+        let handle = listener.tcp_ao_rotation_handle();
+        let listener_task = tokio::spawn(listener.run());
+        let outcome = reload_config_with_tcp_ao_recorded(
+            SighupReloadPlan {
+                running_cluster_id: None,
+                baseline_runtime: initial,
+                desired: AcceptedConfigSnapshot::from_config_for_test(candidate),
+                honor_redrive: HonorRedrive::default(),
+            },
+            None,
+            None,
+            &peer_tx,
+            None,
+            Some(&rib_tx),
+            None,
+            None,
+            Some(&handle),
+            None,
+            None,
+        )
+        .await;
+        listener_task.abort();
+        peer_task.await.unwrap();
+        let SighupReloadOutcome::Acknowledged(partial) = outcome else {
+            panic!("the refused add must settle known-partial: {outcome:?}");
+        };
+        let SighupCompletion::KnownPartial { failures } = partial.completion else {
+            panic!("expected known-partial authority");
+        };
+        let buckets: Vec<_> = failures.iter().map(|failure| failure.bucket).collect();
+        assert_eq!(buckets, ["neighbors.reconcile"]);
+
+        announce_ipv6_blocks(&rib_tx, "10.0.0.2", 4..=4).await;
+        for (peer, usage) in [(member, 3), (sibling, 1)] {
+            let row = ipv6_outbound_row(&rib_tx, peer, usage).await;
+            assert_eq!((row.limit, row.blocking), (Some(1), true), "{row:?}");
+        }
+        drop((rib_tx, outbound));
+        rib.await.unwrap();
+    }
+
     /// The replacement of a neighbor fails after its removal, in a reload that
     /// changes no maximum. The partial authority does not have the neighbor,
     /// so its maximum must leave the RIB as well.
@@ -14900,7 +15012,7 @@ tcp_ao = [
         use rustbgpd_api::peer_types::{
             PeerKey, PeerReconcileOutcome, ReconcileFailure, ReconcileFailureKind,
         };
-        use rustbgpd_rib::RibUpdate::{ApplyOutboundPrefixLimits, PrepareOutboundPrefixLimits};
+        use rustbgpd_rib::RibUpdate::RestoreOutboundPrefixLimits;
 
         let keyed = |key: &str| {
             let limited = format!(
@@ -14915,18 +15027,11 @@ tcp_ao = [
         let rib = tokio::spawn(async move {
             let mut maxima = None;
             while let Some(update) = rib_rx.recv().await {
-                match update {
-                    PrepareOutboundPrefixLimits { config, reply, .. } => {
-                        maxima = Some(config);
-                        reply.send(Ok(())).unwrap();
-                    }
-                    ApplyOutboundPrefixLimits {
-                        activate: true,
-                        reply,
-                        ..
-                    } => reply.send(Ok(())).unwrap(),
-                    _ => panic!("unexpected RIB update"),
-                }
+                let RestoreOutboundPrefixLimits { config, reply, .. } = update else {
+                    panic!("unexpected RIB update");
+                };
+                maxima = Some(config);
+                reply.send(Ok(())).unwrap();
             }
             maxima
         });
@@ -14989,29 +15094,20 @@ tcp_ao = [
         );
     }
 
-    /// Going back to the partial authority's maxima: an accepted one undoes
-    /// the reload's activation if these are the pre-reload maxima. A refused
-    /// lowering is reported beside the step that failed, takes only the
-    /// entries of the missing owners and does not end the daemon. A lost reply
-    /// fences.
+    /// Going back to the partial authority's maxima undoes the reload's
+    /// activation if these are the pre-reload maxima. A RIB that does not
+    /// confirm them fences.
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one settlement with its three RIB replies"
-    )]
-    async fn partial_settlement_reports_a_refused_outbound_maximum() {
-        use rustbgpd_rib::OutboundPrefixLimitOwner as Owner;
-        use rustbgpd_rib::RibUpdate::{
-            ApplyOutboundPrefixLimits, ForgetOutboundPrefixLimit, PrepareOutboundPrefixLimits,
-        };
+    async fn partial_settlement_gives_the_rib_the_partial_maxima() {
+        use rustbgpd_rib::RibUpdate::RestoreOutboundPrefixLimits;
 
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Rib {
             Accepts,
             /// As well, but these are not the pre-reload maxima either.
             AcceptsPartly,
-            Refuses,
             LosesReply,
+            Gone,
         }
 
         let current = load_config_from_toml("limits-settlement", baseline_toml());
@@ -15020,54 +15116,26 @@ tcp_ao = [
             &format!(
                 "{}\n[[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65001\n\
                  max_prefixes_out_ipv4_unicast = 2\n\
-                 [[neighbors]]\ninterface = \"swp1\"\nremote_asn = 65001\n\
-                 max_prefixes_out_ipv4_unicast = 3\n\
                  [peer_groups.edge]\nmax_prefixes_out_ipv4_unicast = 4\n",
                 baseline_toml()
             ),
         )
         .outbound_prefix_limits();
-        for rib in [
-            Rib::Accepts,
-            Rib::AcceptsPartly,
-            Rib::Refuses,
-            Rib::LosesReply,
-        ] {
+        for rib in [Rib::Accepts, Rib::AcceptsPartly, Rib::LosesReply, Rib::Gone] {
             let (rib_tx, mut rib_rx) = mpsc::channel(4);
             let expected = current.outbound_prefix_limits();
+            if rib == Rib::Gone {
+                rib_rx.close();
+            }
             let task = tokio::spawn(async move {
-                let Some(PrepareOutboundPrefixLimits { config, reply, .. }) = rib_rx.recv().await
+                if rib == Rib::Gone {
+                    return;
+                }
+                let Some(RestoreOutboundPrefixLimits { config, reply, .. }) = rib_rx.recv().await
                 else {
                     panic!("expected the partial maxima");
                 };
                 assert_eq!(config, expected);
-                if rib == Rib::Refuses {
-                    reply.send(Err(Vec::new())).unwrap();
-                    let mut forgotten = Vec::new();
-                    while let Some(ForgetOutboundPrefixLimit { owner, .. }) = rib_rx.recv().await {
-                        forgotten.push(owner);
-                    }
-                    let endpoint =
-                        rustbgpd_rib::PeerEndpoint::new("10.0.0.9".parse().unwrap(), None, None);
-                    assert_eq!(
-                        forgotten,
-                        [
-                            Owner::Neighbor(endpoint),
-                            Owner::Interface("swp1".to_string()),
-                            Owner::Group("edge".to_string()),
-                        ]
-                    );
-                    return;
-                }
-                reply.send(Ok(())).unwrap();
-                let Some(ApplyOutboundPrefixLimits {
-                    activate: true,
-                    reply,
-                    ..
-                }) = rib_rx.recv().await
-                else {
-                    panic!("expected the activation");
-                };
                 if rib != Rib::LosesReply {
                     reply.send(Ok(())).unwrap();
                 }
@@ -15104,15 +15172,16 @@ tcp_ao = [
                 "{rib:?}"
             );
             let authority = match (rib, outcome) {
+                (Rib::LosesReply, SighupReloadOutcome::RecoveryFenced { reason, .. }) => {
+                    assert_eq!(reason, RuntimeConfigFenceReason::AcknowledgementLost);
+                    continue;
+                }
+                (Rib::Gone, SighupReloadOutcome::RecoveryFenced { reason, .. }) => {
+                    assert_eq!(reason, RuntimeConfigFenceReason::KnownDivergence);
+                    continue;
+                }
                 (
-                    Rib::LosesReply,
-                    SighupReloadOutcome::RecoveryFenced {
-                        reason: RuntimeConfigFenceReason::AcknowledgementLost,
-                        ..
-                    },
-                ) => continue,
-                (
-                    Rib::Accepts | Rib::AcceptsPartly | Rib::Refuses,
+                    Rib::Accepts | Rib::AcceptsPartly,
                     SighupReloadOutcome::Acknowledged(authority),
                 ) => authority,
                 (_, outcome) => panic!("{rib:?}: {outcome:?}"),
@@ -15121,12 +15190,7 @@ tcp_ao = [
                 panic!("expected known-partial authority");
             };
             let buckets: Vec<_> = failures.iter().map(|failure| failure.bucket).collect();
-            let expected: &[&str] = if rib == Rib::Refuses {
-                &["neighbors.reconcile", "prefix_limit.activate"]
-            } else {
-                &["neighbors.reconcile"]
-            };
-            assert_eq!(buckets, expected);
+            assert_eq!(buckets, ["neighbors.reconcile"]);
         }
     }
 
@@ -21525,63 +21589,6 @@ enforcement = "tier"
         for (from, to) in [(&start, &moved), (&moved, &end), (&end, &start)] {
             assert_eq!(refusal(from, to), None);
         }
-    }
-
-    #[tokio::test]
-    async fn a_refused_lowering_of_an_applied_limit_is_reported_without_a_fence() {
-        use rustbgpd_rib::RibUpdate::{ApplyOutboundPrefixLimits, PrepareOutboundPrefixLimits};
-
-        let current = load_config_from_toml("partial-forget-current", baseline_toml());
-        let applied = load_config_from_toml(
-            "partial-forget-applied",
-            &format!(
-                "{}\n[peer_groups.edge]\nmax_prefixes_out_ipv4_unicast = 4\n",
-                baseline_toml()
-            ),
-        )
-        .outbound_prefix_limits();
-        let target = current.outbound_prefix_limits();
-        assert_ne!(target, applied);
-        let (rib_tx, mut rib_rx) = mpsc::channel(4);
-        let expected = target.clone();
-        let rib_task = tokio::spawn(async move {
-            let Some(PrepareOutboundPrefixLimits { config, reply, .. }) = rib_rx.recv().await
-            else {
-                panic!("expected the partial maxima preparation");
-            };
-            assert_eq!(config, expected);
-            reply.send(Ok(())).unwrap();
-            let Some(ApplyOutboundPrefixLimits {
-                activate, reply, ..
-            }) = rib_rx.recv().await
-            else {
-                panic!("expected the partial maxima activation");
-            };
-            assert!(activate);
-            reply
-                .send(Err("current usage exceeds prior maximum".to_string()))
-                .unwrap();
-            drop(rib_rx);
-        });
-        let mut progress = SighupMutationProgress::new(None, true);
-        progress.outbound_limits_applied = Some((rib_tx, applied, target));
-        let mut failures = Vec::new();
-        let fence = restore_partial_outbound_limits(&progress, &current, &mut failures).await;
-        rib_task.await.unwrap();
-        assert!(
-            fence.is_none(),
-            "a refused lowering does not end the daemon"
-        );
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].bucket, "prefix_limit.activate");
-        assert!(
-            failures[0]
-                .error
-                .to_string()
-                .contains("current usage exceeds prior maximum"),
-            "{}",
-            failures[0].error
-        );
     }
 
     #[tokio::test]
