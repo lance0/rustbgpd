@@ -74,9 +74,12 @@ policy `action` and `default_action` (`permit`, `deny`), `match_route_type`,
 (`shutdown`, `block`, `warning`), `remove_private_as` (`remove`, `all`,
 `replace`), neighbor and peer-group `log_level`, `families` and
 `required_families`, TCP-AO `algorithm`, EVPN `df_algorithm` and
-`redundancy_mode`, and `[[fib_tables]].families`. Semantic rules (ASN/hold-time
-ranges, cross-field requirements, name references) and free-form values such
-as addresses and community strings are enforced only by `rustbgpd --check`.
+`redundancy_mode`, and `[[fib_tables]].families`. It also checks numeric
+bounds such as a positive static `remote_asn`, protected attribute codes in
+`discard_path_attributes` and the range of `member_vnis`. Leave
+`ebgp_requires_policy` unset to inherit the epoch's default. Only
+`rustbgpd --check` enforces cross-field rules, name references and the
+syntax of addresses and community strings.
 Run both for full coverage. To check import policy against recorded routes
 before a member connects, see
 [offline import check](../how-to/offline-import-check.md).
@@ -781,6 +784,7 @@ several paths, sending all of them with [Add-Path](#add-path-rfc-7911) needs no 
 
 ```toml
 [global.next_hop_tracking]
+# Watch only the exit routers' next-hop ranges, not the whole table.
 ipv4 = ["10.239.0.0/24"]
 ipv6 = ["2001:db8:1::/64"]
 ```
@@ -836,7 +840,8 @@ reads work again after an expired answer, the first complete read applies at
 once. The RIB coalesces changes during a walk and waits at least one second
 after it ends before starting another.
 
-On read failure or reader exit, `bgp_next_hop_tracking_degraded` rises to 1.
+While any next hops are watched, a read failure or reader exit sets
+`bgp_next_hop_tracking_degraded` to 1.
 The last complete answer expires after ten seconds without renewal. Unknown
 ranks with reachable, also after a daemon start until the first complete
 read. `bgp_next_hop_tracking_watched` and
@@ -1396,7 +1401,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `route_reflector_client` | bool   | no       | false   | Mark this iBGP peer as a route reflector client (RFC 4456) |
 | `orr_vantage`          | string   | no       | --      | RFC 9107 Optimal Route Reflection IGP location: either an IP identifying a node in the BGP-LS-sourced topology, or the literal `"peer_address"` (alias `"peer-address"`) meaning this peer's own peering address — on a `[[dynamic_neighbors]]` peer group that gives every accepted peer its own vantage. This client's best paths use the interior-cost tiebreak from that node's SPF. Requires `route_reflector_client = true` + iBGP; inherits from the peer-group; an unresolved vantage falls back silently to the standard best (see `rbgp orr`). ADR-0095 |
 | `local_address`        | string   | no       | --      | Optional local source IP for active opens and required local destination IP for passive opens (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit it from their peer group). Must be a usable unicast IP matching the neighbor's address family (unspecified, multicast, IPv4 broadcast, IPv4-mapped IPv6, and IPv6 link-local are rejected). Refused for IPv6 link-local and unnumbered (interface-only) neighbors. Active opens bind without `IP_FREEBIND` and retry with a readable error if the address is not assigned yet; inbound connections arriving on any other local address are closed, throttled in logs, and counted under `bgp_inbound_connections_dropped_total{reason="unconfigured"}`. Omit `[global].listen_addresses` (wildcard) or include the address in `listen_addresses` so incoming connections can reach it. This option does not choose the source address of BFD sessions (multihop BFD uses the global per-family source; single-hop BFD uses OS selection). See [session reset rules](reload-matrix.md#neighbors). |
-| `local_asn`            | u32      | no       | --      | Optional per-neighbor local ASN override (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit from their peer group). eBGP-only: must be non-zero and differ from `[global].asn` and `remote_asn`; refused with `remote_asn = "internal"`, `route_reflector_client`, `orr_vantage`, or an export policy using `prepend as self` (in import policy, `self` stays `[global].asn`). OPEN, RFC 9234 OTC, and `remove_private_as = "replace"` use `local_asn`; `AS_PATH` handling on send and receive is selected by `local_asn_mode` (default `"replace"`). Inbound loop detection on this session rejects routes containing either `local_asn` or `[global].asn`; another session does not check this override unless it uses the same local ASN. Changing the effective value resets static sessions immediately (only that neighbor); accepted dynamic members keep their running AS until they reconnect |
+| `local_asn`            | u32      | no       | --      | Optional per-neighbor local ASN override (inherits from `peer_group`; the neighbor's value wins; dynamic neighbors inherit from their peer group). eBGP-only: must be non-zero and differ from `[global].asn` and `remote_asn`; refused with `remote_asn = "internal"`, `route_reflector_client`, `orr_vantage`, or an export policy using `prepend as self` (in import policy, `self` stays `[global].asn`). OPEN, RFC 9234 OTC, and `remove_private_as = "replace"` use `local_asn`; `AS_PATH` handling on send and receive is selected by `local_asn_mode` (default `"replace"`). Loop detection applies `allow_own_as` separately to `local_asn` and `[global].asn`; another session does not check this override unless it uses the same local ASN. Changing the effective value resets static sessions immediately (only that neighbor); accepted dynamic members keep their running AS until they reconnect |
 | `local_asn_mode`       | string   | no       | `"replace"` | Inherits from `peer_group` and requires `local_asn`. See [local ASN modes](#local-asn-override-local_asn-and-local_asn_mode) for path handling. Route-server clients allow only `"replace"`. An effective mode change resets that static session. Dynamic members adopt the mode on reconnect |
 | `allow_own_as`         | u8       | no       | 0       | Accept a received route whose `AS_PATH` holds our own AS, up to this many times (1 to 10); 0 refuses it as a loop. Inherits from `peer_group`; the neighbor's value wins. See [own AS in a received path](#own-as-in-a-received-path-allow_own_as). A change resets that static session. Dynamic members adopt it on reconnect |
 | `as_override`          | bool     | no       | `false` | Put our AS in place of the neighbor's in the `AS_PATH` of exported routes, for sites that share an AS. eBGP only; refused with `route_server_client`. Inherits from `peer_group`; the neighbor's value wins. See [AS override on export](#as-override-on-export-as_override). A change resets that static session. Dynamic members adopt it on reconnect |
@@ -2730,6 +2735,19 @@ VPNv4 capability and unnumbered peering are unaffected.
 
 ### Local ASN override (`local_asn` and `local_asn_mode`)
 
+```toml
+[peer_groups.migration]
+# Present the old AS to these eBGP peers without adding the global AS.
+local_asn = 64521
+local_asn_mode = "replace"
+
+[[neighbors]]
+address = "192.0.2.20"
+remote_asn = 64520
+peer_group = "migration"
+local_address = "192.0.2.1"  # Bind here and accept connections only here.
+```
+
 | `local_asn_mode` | Outbound eBGP `AS_PATH` | Stored / import-policy `AS_PATH` | Equivalents |
 |---|---|---|---|
 | `"replace"` (default) | `[local_asn, ...]` | received unchanged | BIRD `local ... as X`; FRR `local-as X no-prepend replace-as` |
@@ -2862,6 +2880,9 @@ or a peer group:
 address = "192.0.2.20"
 remote_asn = 64520
 remote_port = 1179
+connect_retry_time = 10  # Initial retry interval in seconds.
+# To accept incoming connections only, remove remote_port and set:
+# passive = true
 ```
 
 - `remote_port` is the TCP port to dial, 179 unless it is set. A connection
@@ -5421,6 +5442,7 @@ Valid and Unknown tie. Each step below therefore puts only Invalid last.
 
 ```toml
 [rpki]
+# Keep the pre-upgrade ranking on every router in the AS. Restart to apply.
 rank_by_validation = true
 ```
 
@@ -7376,6 +7398,8 @@ families = ["ipv4_unicast", "ipv6_unicast"]
 allowed_peer_groups = ["transit"]
 allowed_neighbors = ["198.51.100.2"]
 max_routes = 1000
+# protocol = 201          # Choose an unused protocol if another writer uses 186.
+# policy = "small-table"  # Load install.rpol first (see FIB route limits).
 ```
 
 On Linux, rustbgpd installs eligible Loc-RIB best routes only in the
@@ -7574,6 +7598,7 @@ without trying a runner-up. A permit keeps the eligible next hops, subject
 to the table's path caps. Only permitted prefixes count toward `max_routes`.
 `rbgp config check CONFIG` runs `rustbgpd --check` from the same directory as
 `rbgp`. It rejects unknown names and policies that modify attributes.
+Use `rbgp config check --strict CONFIG` to make warnings exit 1 as well.
 
 Reload changes to the policy, its sets or its datasets with SIGHUP. After
 config acceptance, rustbgpd scans the best routes in pages and writes only
@@ -8106,11 +8131,14 @@ or `unknown`). A table of a VRF device counts as `present`.
 These optional sections enable [SRv6 VPN import and export](../how-to/srv6-vpn-edge.md).
 See the [reload matrix](reload-matrix.md#srv6-vpn-edge) for live edits.
 With no VRFs, kernel observation stops after owned leftovers are cleaned up.
-A configured VRF needs all of the following:
+Each VRF needs a locator, an RD and at least one export Route Target.
+Locators require `[srv6]`. Start VRF and locator names with an ASCII letter
+and use only ASCII letters, digits, `_` and `-`. Use Linux interface names
+for both devices (1–15 bytes, no `/` or NUL, not `.` or `..`).
 
 | Section | Key | Meaning |
 |---|---|---|
-| `[srv6]` | `source_address` | Unicast IPv6 next hop for local VPN routes and outer source for imported routes. |
+| `[srv6]` | `source_address` | Global or unique-local IPv6 next hop for local VPN routes and outer source for imported routes. No unspecified, loopback, link-local, multicast or IPv4-mapped addresses. The same restrictions apply to derived SIDs. |
 | | `underlay_device` | Existing Linux interface for local SIDs and outgoing tunnels. |
 | | `encapsulation` | `"reduced"` (default) omits the SRH for a single SID. `"full"` always includes it. |
 | `[[srv6_locators]]` | `name`, `prefix` | Unique name and distinct IPv6 prefix, at most `/112`. |
@@ -8121,7 +8149,7 @@ A configured VRF needs all of the following:
 | | `rd`, `export_route_targets` | Unique Route Distinguisher and nonempty array of export Route Targets. |
 | | `import_route_targets` | Import selected remote VPN routes matching any listed target. Omit or leave empty to export only. |
 | | `locator` | Name of a configured locator. |
-| | `sid_behavior` | `"dt46"` (default) uses the table ID as the 16-bit function. `"per_family"` uses that ID for DT4 and the next ID for DT6. Overflow or collisions are errors. |
+| | `sid_behavior` | `"dt46"` (default) uses the table ID as the 16-bit function. `"per_family"` needs a table ID at most 65534 and uses the next function for DT6. Functions must be unique even across different locators. |
 
 ## `[[evpn_instances]]`
 
@@ -8435,7 +8463,7 @@ originator_ip = "10.0.0.1"                     # Type 4 originating router IP (n
 | Field           | Type     | Required | Default       | Description |
 |-----------------|----------|----------|---------------|-------------|
 | `esi`           | string   | yes      | --            | 10-byte non-zero ESI in colon-separated hex (RFC 7432 §5), or `"auto-lacp"` to derive a Type 1 ESI from the LACP partner of the bond named by `interface` (see [Auto-derived ESI](#auto-derived-esi-lacp-type-1)). The all-zero Type 0 single-homed sentinel is rejected; non-zero Type 0 and Types 1–5 are accepted. |
-| `member_vnis`   | u32[]    | yes      | --            | L2VNIs this segment is reachable on. Each must match a configured `[[evpn_instances]].vni` |
+| `member_vnis`   | u32[]    | yes      | --            | Nonempty list of L2VNIs (1–16777215) this segment is reachable on. Each must match a configured `[[evpn_instances]].vni` |
 | `df_preference` | u32      | no       | `32767`       | RFC 9785 preference value for `"highest-preference"` / `"lowest-preference"` (`0..=65535`). Default-modulo and HRW ignore preference, so only the default is accepted for those algorithms (the former default `32768` is also accepted for them) |
 | `df_algorithm`  | string   | no       | `"default-modulo"` | `"default-modulo"` (RFC 7432 §8.5 service carving), `"highest-random-weight"` (RFC 8584 §3.2), `"highest-preference"` or `"lowest-preference"` (RFC 9785) |
 | `df_dont_preempt` | bool   | no       | `false`       | RFC 9785 Don't-Preempt recovery. `true` is only valid with `"highest-preference"` / `"lowest-preference"`. Startup and drain recovery wait three seconds for remote Type 4 routes, keeping the local role non-DF. Any recovery started within 30 seconds of daemon start (startup, drain, link, or a newly added segment) also waits until an L2VPN/EVPN session is established, every established one has sent End-of-RIB, and graceful-restart selection deferral no longer holds L2VPN/EVPN, at most until those 30 seconds pass. If the preferred remote PE advertises DP=1 and the local administrative preference would preempt it, advertise that remote preference with DP=0. Restore configured preference/DP on becoming the reference PE. Explicit DF configuration changes override inheritance. Mixed DP is allowed but cannot guarantee non-preemption; reference routes arriving after the wait can also allow preemption. |

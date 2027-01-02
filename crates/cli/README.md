@@ -17,14 +17,17 @@ exits `2` if it writes a bundle with a red daemon check.
 | Any command | `64` usage error: unknown flag or subcommand, missing or malformed argument, conflicting flags; reported before connecting |
 | Commands not listed below | `0` success / `1` any other error, including a declined confirmation |
 | `diff advertised`, `diff snapshots` | `0` no differences / `1` differences / `2` input not comparable, or error |
-| `diff snapshot from-mrt`, `from-bmp`, `from-bgp` | `0` snapshot written / `2` input refused, or error |
+| `diff snapshot from-mrt`, `from-bmp`, `from-bgp` | `0` snapshot emitted on stdout / `2` input refused, or error |
 | `config diff CANDIDATE` | `0` no changes / `1` changes / `2` error |
 | `config diff --history N` | the same, and `3` rollback rejected by the daemon |
 | `config plan` | `0` no changes / `1` error / `2` changes / `3` rejected by the daemon |
 | `config apply`, `config rollback` | `0` committed, or nothing to change / `1` error / `3` rejected by the daemon |
+| `config confirm` | `0` confirmed / `1` error (unknown handle, connection or daemon failure) |
+| `config abort` | `0` aborted and rolled back / `1` error (unknown handle, connection or daemon failure) |
+| `config check` | `0` valid / `1` invalid, or warnings with `--strict` (the sibling `rustbgpd --check` status) |
 | `config import` | `0` clean / `1` error / `2` written with warnings or skips / `3` refused, no BGP configuration found |
 | `reload` | `0` complete / `1` error or timeout / `2` partly applied / `3` rejected or failed |
-| `doctor` | `0` no red check / `1` error / `2` bundle written, a check is red |
+| `doctor` | `0` no red check (warnings allowed) / `1` error (no bundle written, or its report could not be printed) / `2` bundle written, a check is red |
 | `policy check` | `0` clean / `1` error or compile diagnostics / `2` failing test, or no tests under `--fail-on-empty` / `3` coverage too low / `4` denied lint |
 | `policy test` | `0` ran / `1` error or compile diagnostics |
 | `policy compare` | `0` ran / `1` error or compile diagnostics |
@@ -236,8 +239,14 @@ continuously poll the RIB.
 
 ```bash
 rbgp config check config.toml    # offline; runs rustbgpd --check next to rbgp
+rbgp config check --strict config.toml   # warnings exit 1
 rbgp config plan config.toml
 ```
+
+`rbgp config check FILE` runs the `rustbgpd` binary beside `rbgp` with
+`--check FILE`; it does not contact the daemon or search `PATH`. `--strict`
+passes `--strict`, so configuration warnings exit 1. Output and exit status
+belong to that validator. `--json` has no effect and warns on stderr.
 
 To roll back automatically if you lose access, **do not run a plain apply
 first**. Review the plan. If it exits `2` (committable), append
@@ -281,14 +290,14 @@ rbgp config import <source> [--format bird|frr|gobgp] [--out <path>]
 
 ### Peers and BFD
 
-The `neighbor add` line shows common options; `rbgp neighbor <addr> add --help` lists them all. The `--local-asn-mode` values are defined in [Local ASN override](../../docs/reference/configuration.md#local-asn-override-local_asn-and-local_asn_mode). `neighbor add` and `neighbor delete` persist by rewriting the config canonically (comments and layout are lost; mode becomes `0600`), and their `next:` hint repeats connection options by file path only (never a token or key value). Adding an eBGP neighbor whose effective policy is missing prints a warning when RFC 8212 is enforced.
+The `neighbor add` line shows common options; `rbgp neighbor <addr> add --help` lists them all. The `--local-asn-mode` values are defined in [Local ASN override](../../docs/reference/configuration.md#local-asn-override-local_asn-and-local_asn_mode). `neighbor add` also accepts `--allow-own-as N` (0 through 10), `--as-override` or `--no-as-override`, `--remote-port PORT` (1 through 65535), `--passive` or `--no-passive`, and `--connect-retry-time SECONDS` (1 through 300). Omitted values inherit the peer group or the default; the `--no-*` forms turn off inherited booleans. `--as-override` conflicts with `--no-as-override`, and `--passive` conflicts with `--no-passive`. `neighbor add` and `neighbor delete` persist by rewriting the config canonically (comments and layout are lost; mode becomes `0600`), and their `next:` hint repeats connection options by file path only (never a token or key value). Adding an eBGP neighbor whose effective policy is missing prints a warning when RFC 8212 is enforced.
 
 ```bash
 rbgp neighbor
 rbgp neighbor --wide                        # add Source/MsgRcvd/MsgSent/Flaps/RRC/Slow/PfxRcd columns
 rbgp summary                                # alias for neighbor list
-rbgp summary --state not-established        # also established, idle, connect, active, open-sent, open-confirm
-rbgp summary --peer-group <name>            # only members of this peer group
+rbgp summary --state not-established        # also established, idle, connect, active, open-sent, open-confirm; conflicts with an address
+rbgp summary --peer-group <name>            # only members of this peer group; conflicts with an address
 rbgp neighbor <addr>
 rbgp neighbor <addr> --compare <NEIGHBOR>   # compare live update-group membership
 rbgp neighbor <addr> add --remote-asn <asn> [--peer-group <name>] [--families <list>] [--route-server-client|--no-route-server-client] [--per-client-best|--no-per-client-best] [--role <role>] [--strict-role|--no-strict-role] [--no-add-path] [--local-address <ip>] [--local-asn <asn> [--local-asn-mode replace|keep-global|prepend-both]]
@@ -359,7 +368,8 @@ numeric `IP:port` in canonical form or a host name and port as written. For a ho
 whose latest connection attempt failed, the human output prints an indented
 `Last error: ...` line under that cache's row. JSON adds `last_error` to each
 cache row (`null` when there is no failure or the daemon predates the field);
-`rpki caches` is unversioned JSON and `--json-version` does not apply.
+`--json-version 1` wraps the `rpki caches` object as `rbgp-json/1.9`, like the
+other `rpki` actions; plain `--json` prints the object without an envelope.
 
 `Expire(s)` is the lifetime of the retained data, not the
 time left. It starts at the configured interval. A nonzero Expire in End
@@ -516,10 +526,11 @@ rbgp rib bgpls    # selected BGP-LS routes (RFC 9552), walking every bounded pag
 rbgp rib vpn      # VPNv4/VPNv6 routes (RFC 4364/4659, SAFI 128), walking every bounded page
 rbgp rib labeled  # labeled-unicast routes (RFC 8277, SAFI 4), walking every bounded page
 rbgp rib rtc      # best RT-Constrain routes (RFC 4684, SAFI 132), walking every bounded page
+rbgp vrf          # configured SRv6 VPN-edge VRFs and their status
 rbgp rib add <prefix> --next-hop <ip> [--origin <igp|egp|incomplete>] [--local-pref <n>] [--med <n>] [--as-path "<asn> <asn>..."] [--communities <c1,c2,...>] [--large-communities <c1,c2,...>] [--path-id <n>]   # --origin also accepts 0/1/2
 rbgp rib delete <prefix> [--path-id <n>] [--allow-missing] [--owner <name> | --override-owner]   # a leased (ADR-0141) route needs its owner, or the override
-rbgp diff snapshot from-bgp <session.tsv> --neighbor <client> --family vpnv4   # also vpnv6 and evpn (types 1–5); capture both OPENs through End-of-RIB
-rbgp diff snapshots <incumbent.ndjson> <rustbgpd.ndjson>   # offline comparison, including RR attributes; exit 0/1/2
+rbgp diff snapshot from-bgp <session.tsv> --neighbor <client> --family vpnv4 --generation 7   # also vpnv6 and evpn (types 1–5); capture both OPENs through End-of-RIB
+rbgp diff snapshots <incumbent.ndjson> <rustbgpd.ndjson> [--family vpnv4]   # offline comparison, including RR attributes; exit 0/1/2
 rbgp diff advertised --against <snapshot.ndjson>   # compare live Adj-RIB-Out against an incumbent NDJSON snapshot (read-only; own 0/1/2 exit contract)
 rbgp diff snapshot from-mrt <file> --view adj-rib-out-capture --neighbor <addr> --neighbor-asn <asn>   # offline: produce an rbgp-ribsnap/2 snapshot from an incumbent MRT dump (see docs/how-to/ribdiff.md; from-bmp for BMP captures)
 
@@ -552,7 +563,7 @@ rbgp flowspec add -a ipv4_flowspec --match "proto==6 tcp-flags=0x0012/any" --act
 rbgp flowspec delete -a ipv4_flowspec --match "dest=192.0.2.0/24 port==80" [--allow-missing] [--owner <name> | --override-owner]
 rbgp flowspec delete -a ipv4_flowspec --match "dest=192.0.2.0/24" --match "port==80, ==443"
 rbgp fib-table list
-rbgp fib-table set edge --table-id 1000 --metric 200 --families ipv4_unicast,ipv6_unicast
+rbgp fib-table set edge --table-id 1000 --metric 200 --protocol 201 --families ipv4_unicast,ipv6_unicast
 ```
 
 Use `rbgp fib-table set ... --policy NAME` to select a decision-only `.rpol`
@@ -560,9 +571,22 @@ policy. Each set replaces the table, so repeat `--policy` to keep the filter.
 Upgrade the daemon first: an older daemon can ignore the field and install
 unfiltered routes before the CLI reports the mismatch.
 
+`--protocol` sets the Linux route protocol number, 5 through 255 except 197
+(reserved for SRv6). Repeat it on every `set` or the table reverts to 186 (BGP).
+
 In `fib-table list --json`, `families: []` means both unicast families and an
 empty `allowed_*` list means every peer or group. `resolve_via_table` is `null`
-when recursive next-hop resolution is disabled.
+when recursive next-hop resolution is disabled. Each table row also carries
+`lookup_rule`, keyed by unicast family with `present`, `none` or `unknown`.
+An older daemon gives `unknown` without a warning. In text output, `none`
+comes with an example `ip rule` command.
+Check rule priority and selectors before adding it.
+
+`diff snapshot from-bgp` requires `--neighbor` and `--family` (`vpnv4`,
+`vpnv6` or `evpn`). `--generation` sets the capture round stamped into the
+snapshot (default 1); snapshots compared with `diff snapshots` must carry the
+same generation. `diff snapshots --family` requires both inputs to cover that
+family, even when both tables are empty.
 
 `drop` means `rate=0`. To rate-limit a rule instead, repeat the add with
 the same family and match components and replace `--action drop` with
@@ -1023,6 +1047,39 @@ These additions stay outside the current v1 inventory. See the
 [API reference](../../docs/reference/api.md#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages)
 for filter semantics and errors.
 
+### SRv6 VRF status
+
+`rbgp vrf` is an alpha, read-only Linux view of the configured `[[vrfs]]`
+entries and any table awaiting startup cleanup. It uses `VrfService.ListVrfs`
+(a sensitive read) and supports `--json --json-version 1`.
+When no VRF is configured and no table awaits cleanup, human output prints
+`No VRFs configured` and JSON prints `[]`.
+
+Human output prints one line per VRF: `name=`, `table-id=`, `rd=`, `device=`,
+optional `locator=`, `functions=`, `sid-behavior=`, `export-route-targets=`
+and `import-route-targets=`, then `sids=[...]`, `ready=`, optional `reason=`,
+`announced-routes=`, `imported-routes=`, `installed-routes=`,
+`waiting-routes=`, `rejected-routes=`, and nonempty
+`waiting-reasons=reason:count,...` and `rejected-reasons=reason:count,...`.
+A table removed from the file but still being cleaned up after a restart
+appears with its table ID and a reason starting with `startup cleanup pending:`.
+
+JSON prints an array of objects with the same fields in snake_case: `name`,
+`table_id`, `rd`, `device`, `export_route_targets`, `import_route_targets`,
+`locator`, `functions`, `sid_behavior`, `sids`, `ready`, `reason`,
+`announced_routes`, `imported_routes`, `installed_routes`, `waiting_routes`,
+`rejected_routes`, `waiting_reasons` and `rejected_reasons`. `ready` means the
+daemon verified the Linux devices, table binding and SID routes and reconciled
+a prefix snapshot; a VRF with zero routes can be ready. `announced_routes`
+counts local routes submitted to the RIB, not peer receipt.
+`waiting_reasons` keys name why a selected route waits (`local_route`,
+`sid_unreachable`, `sid_check_pending`, `sid_hidden_by_vrf`,
+`source_unavailable`, `vrf_unavailable`, `kernel_error`,
+`receipt_unavailable`). `rejected_reasons` keys name matching routes with an
+unusable SID or endpoint behavior, such as `missing_prefix_sid`,
+`unsupported_behavior` or `local_sid`. See the
+[SRv6 VPN edge guide](../../docs/how-to/srv6-vpn-edge.md#check-readiness-and-recovery).
+
 ### EVPN
 
 ```bash
@@ -1148,6 +1205,9 @@ rbgp completions bash
 rbgp man                # man page (roff) on stdout: rbgp man | man -l -
 ```
 
+`rbgp --json prepare-restart` reports `is_dynamic` and `kernel_routes`
+per peer (`null` for an older daemon). This output is unversioned.
+
 `rbgp orr` lists each vantage's bound peers in the `Peers` column, and in
 `vantages[].peers` with `--json`, using the scoped neighbor label
 (`fe80::1%eth0`) for a link-local neighbor and the bare address otherwise.
@@ -1196,6 +1256,7 @@ inventory is:
 | Views | Projection checks |
 | --- | --- |
 | Global, health, BFD, RPKI validation, listing and caches | Curated status fields, unknown enum values, presence and bounded-result metadata |
+| VRF status | Kernel identity, readiness and reason, route counts and per-reason count maps |
 | Neighbor list, detail and update-group comparison | Configured and effective state, negotiated session, authentication, capacity, dynamic provenance and comparison reasons |
 | Peer groups, neighbor sets, dynamic ranges and FIB tables | Definitions and list summaries, explicit false/zero, absent optional values and runtime availability |
 | Policy list, detail, chains, test, statistics and import explain | Nested statements/modifications, counters, decisions, scoped peer identity and conditional omissions |
@@ -1312,11 +1373,21 @@ gains `direction`, `path_id` on each route sample, and
 `rib received PEER --pre-policy` document is part of version 1.8 too.
 Version 1.9 adds these fields:
 
+- `local_address`, `local_asn`, `local_asn_mode`, `allow_own_as`, `as_override`,
+  `remote_port`, `passive` and `connect_retry_time` on `peer-group` detail
+  when set.
 - `protocol` on each table in `fib-table` and each route in `rib fib`.
   The CLI reports `186` (BGP) when an older daemon omits the Linux route
   protocol number. `resolve_via_table` on each table in `fib-table` is `null`
   when recursive next-hop resolution is disabled; an older daemon omits the
   protobuf field and the CLI reports `null`.
+- `lookup_rule` on each `fib-table list` row, keyed by unicast family with
+  `present`, `none` or `unknown`.
+- `fib_tables_error` on `health`, when nonempty: why no route in `[[fib_tables]]`
+  can be installed. It is omitted otherwise.
+- `vrf` returns the array of status objects described in
+  [SRv6 VRF status](#srv6-vrf-status), and `rpki list` returns
+  `{"vrps":[{"prefix":"192.0.2.0/24","max_length":24,"origin_asn":64496}]}`.
 - `enabled` on `gshut`, `peer_group` on `peer-group attach`, and
   `effective_expire_seconds` on the `accepted` data of `rpki caches` (`null`
   when an older daemon does not report the lifetime).
@@ -1343,10 +1414,18 @@ well-known communities by name.
 Version 2.0 omits `components` from `flowspec` rows (selected, received, and
 advertised), leaving `component_details`, and lets `neighbor` and `summary`
 report `rib_status` with a nullable `prefixes_sent`.
-Version 2.1 adds `prefixes_sent_by_family` to `neighbor PEER`: `family` and
-`count` for each family with routes sent. `prefixes_sent` stays the unicast sum.
-The list is omitted when nothing is sent, when the RIB observation is
-unavailable, or when an older daemon does not supply family counts.
+Version 2.1 adds `prefixes_sent_by_family` and `rtc_memberships_received` to
+`neighbor PEER`. `prefixes_sent_by_family` lists `family` and `count` for each
+family with routes sent; `prefixes_sent` stays the unicast sum. The list is
+omitted when nothing is sent, when the RIB observation is unavailable, or when
+an older daemon does not supply family counts. `rtc_memberships_received`
+counts received route target memberships. It is absent without negotiated
+RTC or on older daemons. Neighbor list and detail also
+carry the effective configured or inherited `local_address`, `local_asn` and
+`local_asn_mode` when set, omitted otherwise; detail adds `allow_own_as`,
+`as_override`, `remote_port`, `passive` and `connect_retry_time`, showing the
+effective value and omitting a default (0, false, 179, false, 5) that the
+neighbor does not set itself.
 
 Consumers should check the format and major version and ignore unknown fields.
 Additive fields increment the minor version; removing or renaming fields, changing
@@ -1358,9 +1437,10 @@ the existing curated projection. RPC failures produce no document; see
 [Exit codes](#exit-codes) for the nonzero codes that come with one.
 
 Version 1 supports `global`, `bfd`, `rpki`, `rib`, `topology`, `orr`,
-`flowspec`, `evpn`, `health`, `reload`, `shutdown`, `gshut`, `neighbor-set`, `peer-group`,
-`dynamic-neighbor`, and `fib-table`, including their actions. It also supports
-`config` except `diff`/`import`, and `policy` except `check`/`fmt`.
+`flowspec`, `evpn`, `vrf`, `health`, `reload`, `shutdown`, `gshut`,
+`neighbor-set`, `peer-group`, `dynamic-neighbor`, and `fib-table`, including
+their actions. It also supports `config` except `check`/`diff`/`import`, and
+`policy` except `check`/`fmt`.
 Version 2 supports `neighbor`, `summary`, and `flowspec`, including their
 actions and views. Other commands reject `--json-version` before connection or
 side effects.
@@ -1368,9 +1448,10 @@ side effects.
 local conversion tools retain their separate contracts.
 
 Most data-oriented commands support `--json` for machine-parseable output.
-Commands with fixed formats, such as `metrics`, `completions`, `policy fmt` and
-`top`, keep their command-specific output and warn on stderr that `--json` has no
-effect. `--no-color` (or `NO_COLOR=1` or `TERM=dumb`) disables colored text output
+Commands with fixed formats, such as `metrics`, `completions`, `config check`,
+`policy fmt`, `man`, `top`, and the `diff snapshot` conversions, keep their
+command-specific output and warn on stderr that `--json` has no effect.
+`--no-color` (or `NO_COLOR=1` or `TERM=dumb`) disables colored text output
 where color is used, and colors auto-disable when output is piped to a non-TTY.
 
 ## Familiar command map

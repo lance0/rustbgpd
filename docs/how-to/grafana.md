@@ -164,7 +164,8 @@ discard install activity and admission limits, repeated general FIB planning fai
 large record losses, disagreement between caches, End-of-Data readiness
 and retained-data near-expiry, stale MRT dumps, skipped
 systemd watchdog pings, a stalled RIB readiness verdict, inbound connections
-dropped by NOTIFICATION backoff, EVPN core-isolation hold and fault states, and
+dropped by NOTIFICATION backoff, a degraded next-hop tracking kernel read,
+EVPN core-isolation hold and fault states, and
 an `esi = "auto-lacp"` Ethernet Segment that stays not ready)
 ships at
 [`examples/prometheus/rustbgpd-alerts.yml`](../../examples/prometheus/rustbgpd-alerts.yml),
@@ -198,8 +199,8 @@ The pack ships these alert names:
   `BgpPolicyTransitionStalled`,
   `BgpPolicyTransitionActorPollExceededReadinessBudget`,
   `BgpPolicyTransitionFallback`, `BgpSelectionDeferralTimedOut`,
-  `BgpSelectionDeferralLedgerOverflow`, `BgpPolicyEvalErrors`,
-  `BgpExactExportRejected`, `BgpMalformedUpdate`.
+  `BgpSelectionDeferralLedgerOverflow`, `BgpNextHopTrackingDegraded`,
+  `BgpPolicyEvalErrors`, `BgpExactExportRejected`, `BgpMalformedUpdate`.
 - **Outbound and streams:** `BgpOutboundRouteDrops`,
   `BgpOutboundCommitRefused`, `BgpSessionEventSourceDrops`,
   `BgpEventStreamLagged`, `BmpSourceDrops`, `BmpStreamDiverged`,
@@ -259,6 +260,13 @@ labels; the join can add labels but never suppress the alert.
 shutdown latch, which `BgpSessionNotEstablished` deliberately skips;
 `BgpSessionCrashLatched` does the same for the session-task crash latch.
 
+`BgpNextHopTrackingDegraded` fires when `bgp_next_hop_tracking_degraded` reads
+1 for a minute. The metric exists only when [next-hop
+tracking](../reference/configuration.md#next-hop-tracking) is enabled.
+Selection falls back to ordinary ranking, so a known-down exit can keep traffic
+until the reader recovers. Check the daemon log and whether the daemon can read
+the Linux main routing table.
+
 The loss alerts use a 10-minute counter-increase window and clear after
 the last increment ages out:
 
@@ -308,7 +316,11 @@ the last increment ages out:
   lost, while `state_query_timeout` and `no_stats_available` mean one periodic
   report was omitted and will be retried on the next tick. `encode_error` means
   a received route was too long to rebuild and is missing from a `rib_in_pre`
-  table. An increment alone does not prove that the
+  table. `batch_over_limit` and `rib_in_post_channel_full` mean one post-policy
+  route change was too large for the BMP queue or that queue was full; affected
+  collectors reconnect for a fresh table. `rib_in_post_channel_closed` means the
+  BMP manager has stopped, and restarting rustbgpd restores collection. An
+  increment alone does not prove that the
   Route Monitoring stream diverged or reset; `bmp_stream_diverged` is the
   authoritative per-peer divergence signal. After a lost Loc-RIB update
   the daemon closes the connection of each `loc_rib` collector, connects

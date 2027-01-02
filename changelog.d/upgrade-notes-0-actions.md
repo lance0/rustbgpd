@@ -74,14 +74,19 @@
   any transaction. Reconcile the saved config with later edits:
   - Remove `local_address`, `local_asn`, `local_asn_mode`, `allow_own_as`,
     `as_override`, `remote_port`, `passive` and `connect_retry_time` from
-    neighbors and peer groups.
+    neighbors and peer groups. Coordinate the source address, ASN and
+    TCP port with each peer first. The old daemon can dial a peer that
+    previously connected to you, reject paths with your AS or send a
+    site's own AS back to it.
   - Omit `[global.next_hop_tracking]` from the rollback file. Reload
     alone does not stop tracking. Remove `rank_by_validation` from `[rpki]`
     (even `false`). Replace cache host names with `IPv4:port` or `[IPv6]:port`.
   - Remove `rib_in_post` from each BMP collector's `monitor` list. If it
-    was the only view, remove the collector or choose a supported view.
-  - Omit `protocol` (even 186) and `policy` from `[[fib_tables]]`. If the
-    table is unsafe without its filter, omit the whole table.
+    was the only view, remove the collector or choose `rib_in_pre`,
+    `rib_out_post` or `loc_rib`. None shows the same post-import routes.
+  - Omit `protocol` (even 186), `policy` and `resolve_via_table` from
+    `[[fib_tables]]`. If the table is unsafe without its filter, omit the
+    whole table. The old daemon doesn't install routes that need the lookup.
   - Remove `[srv6]`, `[[srv6_locators]]` and `[[vrfs]]`. After moving
     traffic, remove these sections from the **running version's** config
     too. Reload and wait until `rbgp vrf` lists no VRFs. Verify that
@@ -702,7 +707,7 @@
   gives JSON `null` (absent in the RPC), not `false`.
 - `rbgp prepare-restart` text now names `systemctl restart rustbgpd` or
   SIGTERM/SIGINT and says that `rbgp shutdown` ends every session without
-  the preparation. The JSON and RPC are unchanged.
+  the preparation.
 - Best-path explanations can show ASPA state and `rank_by_validation`
   (absent on old daemons, which always rank). With `--explain-peer` expect
   `Adv-PathID` only for a positive send maximum. Export explains one path.
@@ -734,7 +739,8 @@
 - In diff JSON, check `reload_applied.bfd_profiles` for profile edits.
   `restart_required.bfd_changed` now means at least one profile still
   needs a restart. Check `reload_again.bfd_profiles` for edits that need
-  a second reload instead.
+  a second reload instead. For SRv6, check `vrfs_changed`, `srv6_changed`
+  and `srv6_locators_changed` under both `reload_applied` and `restart_required`.
 - Previews treat explicit defaults, empty `[bmp]`, `[rpki]` or `[gnmi_dialout]`
   and `worker_threads = 0` like omission. Renumbering `.rpol` sets alone
   no longer indicates an import change.
@@ -885,7 +891,8 @@
   check and `in this many seconds at most` on prepared stop. Drop
   `, skipping` from `failed to synthesize Loc-RIB BMP UPDATE`. Use
   `RTR v2 negotiation failed` for fallback and `RTR incremental update refused`
-  for a full retry.
+  for a full retry. Group RTR logs by `cache` (the configured endpoint),
+  not `server` (which can change on reconnect).
 - For RPKI manager panic alerts matched on log text, also match
   `VRP manager observer panicked; keeping the applied state`.
   `bgp_rpki_task_restarts_total{task="vrp_manager"}` still counts them.

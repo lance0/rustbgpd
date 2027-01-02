@@ -1232,6 +1232,24 @@ groups:
             exceeded the bounded identity ledger and used a complete release
             sweep; inspect table scale and retained-key pressure.
 
+      - alert: BgpNextHopTrackingDegraded
+        # Present only with [global.next_hop_tracking] enabled. The gauge is 1
+        # while the kernel route read fails or the reader stops; selection
+        # falls back to ordinary ranking.
+        expr: bgp_next_hop_tracking_degraded == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Next-hop tracking degraded on {{ $labels.instance }}"
+          description: >-
+            bgp_next_hop_tracking_degraded on {{ $labels.instance }} has read 1
+            for a minute. The reflector's kernel next-hop read failed or the
+            reader stopped; selection now uses ordinary ranking, so a
+            known-down exit can keep traffic until tracking recovers. Check the
+            daemon log and whether the daemon can read the Linux main routing
+            table.
+
       - alert: BmpSourceDrops
         # The per-peer BMP source taps are lossy by design (they never
         # backpressure the session or RIB). channel_full/channel_closed mean

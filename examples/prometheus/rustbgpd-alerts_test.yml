@@ -2947,6 +2947,40 @@ tests:
         alertname: BgpEventStreamLagged
         exp_alerts: []
 
+  # ── BgpNextHopTrackingDegraded ─────────────────────────────
+  # The gauge exists only with next-hop tracking enabled and reads 1 while the
+  # kernel read fails or the reader stops. The watched/unreachable gauges are
+  # not alert inputs by themselves.
+  - interval: 1m
+    input_series:
+      - series: 'bgp_next_hop_tracking_degraded{instance="rr1:9179"}'
+        values: "0 0 1 1 1 1 1 1 1 1"
+      - series: 'bgp_next_hop_tracking_degraded{instance="rr2:9179"}'
+        values: "0x10"
+      - series: 'bgp_next_hop_tracking_watched{instance="rr3:9179"}'
+        values: "3x10"
+      - series: 'bgp_next_hop_tracking_unreachable{instance="rr3:9179"}'
+        values: "3x10"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BgpNextHopTrackingDegraded
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: BgpNextHopTrackingDegraded
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: rr1:9179
+            exp_annotations:
+              summary: "Next-hop tracking degraded on rr1:9179"
+              description: >-
+                bgp_next_hop_tracking_degraded on rr1:9179 has read 1
+                for a minute. The reflector's kernel next-hop read failed or the
+                reader stopped; selection now uses ordinary ranking, so a
+                known-down exit can keep traffic until tracking recovers. Check the
+                daemon log and whether the daemon can read the Linux main routing
+                table.
+
   # ── BmpSourceDrops ────────────────────────────────────────
   # Same shape as the other loss alerts: the old increment pins 10m versus
   # 5m, the same-evaluation increment pins for: 0m, a flat counter stays

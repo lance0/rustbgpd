@@ -44,7 +44,13 @@ error: invalid hold_time 2: must be 0 or >= 3
 The label names the neighbor or peer group when only one of them holds the
 refused value. If several do, the marker is on the first of them.
 
-The daemon exits with code 1 — it never starts with an invalid config.
+The daemon exits 1 on invalid configuration, other fatal startup errors
+or a fatal component failure such as losing the RIB manager. It exits 0
+after an orderly shutdown, 2 for command-line usage errors and 70 for a
+[runtime-config settlement fail-stop](#runtime-config-settlement-fail-stop).
+Not every component failure stops BGP. For example, if the
+[SRv6 VPN owner exits](#srv6-vpn-owner-exits-unexpectedly), restart the
+daemon to manage VRFs again.
 
 On success, logs go to stdout: structured JSON under `log_format = "json"`,
 human-readable lines under `log_format = "text"`. If `prometheus_addr` is
@@ -1842,12 +1848,15 @@ chain, etc.).
 | Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Same as neighbor add/delete, including a stop if publication fails after the range changes | Same as above |
 | GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown; read at startup | The next start is a cold start: no restart bit, and route selection does not wait for End-of-RIB |
 | Forwarding loss | `<runtime_state_dir>/gr-loss-{ipv4,ipv6,evpn,vpn}.toml` | When the daemon stops, or cleans up at startup, and it forwarded for the family; keeps the forwarding bits clear while neighbors may hold the old routes | If the table, EVPN instance or VRF is also gone from the config, the next OPEN claims that forwarding survived |
+| GR write check | `<runtime_state_dir>/gr-restart-check.toml` | Temporary write by `prepare-restart` | No restart state. Startup reads only `gr-restart.toml` |
 | Config plan uploads | `<runtime_state_dir>/stream-plan-v1/` | Created at startup, mode `0700`. Holds the candidate of `rbgp config plan` or `rbgp config apply` while the daemon reads it, in a file that is already unlinked. After a restart the folder is used again; its plan tokens are forgotten. An empty `.candidate-*` file left by a crash is never read | While stopped: created again at start. While running: these commands fail until the daemon restarts |
 | Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot | No effect on routing or startup |
 | General FIB receipt | `<runtime_state_dir>/fib-owned.json` | [Kernel route records](configuration.md#kernel-route-records), including pending installs and replacements | Without the receipt, the next start treats remaining routes as foreign |
 | General FIB changes | `<runtime_state_dir>/fib-owned.json.delta` | Changes since the full receipt. Keep the files together | Without the delta, the next start can miss new or changed routes. See [rollback](../how-to/deployment.md#rollback-with-kernel-route-tables) |
 | Stale FIB changes | `<runtime_state_dir>/fib-owned.json.delta.stale` | Unusable or superseded changes | Diagnostic only |
 | Stale FIB receipt | `<runtime_state_dir>/fib-owned.json.stale` | Unusable receipt or a copy from before a table change | Diagnostic only |
+| SRv6 service SIDs | `<runtime_state_dir>/srv6-v1-*` | One ownership record per local SID, tied to the boot and network namespace | Without a matching record a leftover SID can block VRF readiness |
+| SRv6 imports | `<runtime_state_dir>/srv6-encap-v1-*` | Ownership records for imported routes by Linux table | Without proof of ownership the daemon can leave tunnels in the table. See [recovery and cleanup](../how-to/srv6-vpn-edge.md#check-readiness-and-recovery) |
 | BLACKHOLE owned-state | `<runtime_state_dir>/blackhole-owned.json` | Exact daemon-owned BLACKHOLE prefixes; written before installs and after removals, mode `0600` (ADR-0060) | While stopped: routes left in the kernel are treated as foreign and never removed. While running: the daemon stops changing BLACKHOLE routes until it restarts |
 | EVPN core-isolation receipt | `<runtime_state_dir>/evpn-core-isolation-owned.json` | Links taken down by an EVPN core-isolation hold | While stopped: nothing raises links that are still down; raise them by hand |
 | EVPN core-isolation lock | `<runtime_state_dir>/evpn-core-isolation-owned.json.lock` | Empty lock keeping the daemon and `rustbgpd --release-core-isolation` apart | Recreated when needed; delete only while neither process runs |
@@ -2321,15 +2330,18 @@ so it also flags a recovered RTR client panic while the
 daemon kept running. Tell the two apart by the report's `location` and by the
 daemon: a recovered client panic has a non-zero
 `bgp_rpki_rtr_client_restarts_total{cache}`, the ERROR log above with that
-cache as `server`, and no `initiating coordinated shutdown` after it. The
-report is still worth attaching to a bug report.
+cache as `cache` and its latest connected address as `server` (the configured
+endpoint before the first connection), and no
+`initiating coordinated shutdown` after it. The report is still worth
+attaching to a bug report.
 
 A panic in the VRP manager while it handles one message is not fatal either.
 The manager builds every update before it installs any of it, so after the
 panic each cache's VRPs and ASPAs, and the validation tables in use, are
 exactly what they were before the message. It logs
 `VRP manager panicked handling a message; continuing with its state as before it`
-with `what` and `server`, leaves a panic report, counts the panic in
+with `what` (and `cache` and `server` for a cache message), leaves a panic
+report, counts the panic in
 `bgp_rpki_task_restarts_total{task="vrp_manager"}`, and carries on. BGP
 sessions, the other caches and their RTR sessions are not touched. What
 follows depends on the message that was lost:
@@ -2420,6 +2432,16 @@ Multiple recovered panics use `task=Multiple` and `outcome=multiple_panics`;
 not claim causal order. An incomplete receipt instead reports the
 still-unaccounted task classes and count.
 
+### SRv6 VPN owner exits unexpectedly
+
+On Linux with the [SRv6 VPN edge](../how-to/srv6-vpn-edge.md) configured, the
+owner task is supervised like the FIB and EVPN owners. If it returns
+unexpectedly or panics, the daemon logs `SRv6 VPN owner exited unexpectedly;
+SRv6 VRFs stay unmanaged until the daemon restarts` at ERROR and keeps BGP
+running. The VRF status stays not ready, and the SID receipts stay on disk so
+the next start can take over or remove those rows. Restart the daemon to
+manage the SRv6 VRFs again.
+
 ### RPKI cache loses records
 
 A connected cache can lose a region's data. Routes that were `Invalid`
@@ -2498,12 +2520,12 @@ the old and new tables together during a full refresh.
 
 The client also refuses an incremental update with a malformed or unexpected
 PDU. It logs `RTR incremental update refused; asking for a full table next and
-keeping the held data until then or its expiry` with `server` and the `serial`
-it holds, then asks for a full table after the retry interval. If the log
-repeats, each update from that cache is bad. If the full table is refused too,
-`RTR session ended` (or `RTR session ended after v1 fallback` on the v1
-fallback path, with `server` and `error`) repeats at the retry interval, and
-the cache's data goes at its expiry.
+keeping the held data until then or its expiry` with `cache`, `server` and the
+`serial` it holds, then asks for a full table after the retry interval. If the
+log repeats, each update from that cache is bad. If the full table is refused
+too, `RTR session ended` (or `RTR session ended after v1 fallback` on the v1
+fallback path, with `cache`, `server` and `error`) repeats at the retry
+interval, and the cache's data goes at its expiry.
 
 Even if all RTR sessions are down, validation still uses each cache's last
 accepted VRPs and ASPAs until replacement, expiry or flush. An ordinary
@@ -4018,8 +4040,8 @@ connections in ten seconds get the usual session logs. After a
 `peer connects repeatedly` WARN, further connections log session events at
 DEBUG until they reach Established. The same limit covers peer-manager
 admission, collision promotion and timeout messages. When the ten seconds
-end, one line has the number of
-quiet connections in `suppressed`. Many addresses in a
+end, the INFO line `earlier connections of this peer were logged at debug
+only` has the number of quiet connections in `suppressed`. Many addresses in a
 dynamic range each get their own ten: to limit the connections themselves,
 enable
 [`[inbound_admission]`](configuration.md#inbound_admission).
@@ -4059,7 +4081,7 @@ name it.
 | `bgp_rib_export_attr_sets` | Diagnostic gauge of live export-modified attribute sets across the process. Routes sharing a set count once. Separate copies count separately even if their contents match. This includes temporary policy results, so compare settled samples after updates and reloads drain. The intern table can also hold export results; don't sum the two gauges. |
 | `bgp_injection_leases` | Owners in the ADR-0141 injection lease table, live or awaiting expiry |
 | `bgp_injection_lease_expiries_total{owner}` | Lease generations that expired. The daemon withdraws any remaining routes and FlowSpec rules, but an empty lease also counts. The first 64 distinct owners to expire per process get individual labels (`literal:_other` for an owner named `_other`). Later owners share `_other`. |
-| `bgp_messages_received_total` | Inbound BGP messages by type |
+| `bgp_messages_received_total` | Inbound BGP messages by type. `type="unknown"` counts a message type this build decodes but cannot handle |
 | `bgp_messages_sent_total` | Outbound messages by type. Counts frames accepted by the writer, not completed TCP writes. The writer counts its own periodic KEEPALIVEs when it starts sending them. |
 | `bgp_notifications_received_total{peer,code,subcode}` | Increments once per decoded inbound BGP NOTIFICATION, even if its shutdown text is malformed. [Registered pairs](notification-registry.md) and legacy Cease without a reason (`6/0`, now reserved) keep decimal labels. Other reserved or unassigned subcodes use `subcode="other"`. Reserved or unassigned codes set both labels to `other`. Logs and session events retain the original numbers. A label combination is absent until first seen and disappears when the daemon removes the peer's series. |
 | `bgp_notifications_sent_total` | NOTIFICATIONs accepted by the writer, by peer, code and subcode. A failed enqueue does not count. |
@@ -4099,8 +4121,8 @@ name it.
 | `bgp_rib_outbound_eviction_recovery_seconds{outcome}` | Wall-clock duration of one receiver's whole-table recovery by the resync tick: after the owed-row list cap evicts it, or after a resync inside an EVPN, BGP-LS or labeled-unicast selection hold left the rows of the held family it holds to a rebuild that follows the release. Timing starts after whole-table operation preflight and ends after that receiver's build, commit handling and cleanup. `processed` means the data commit succeeded or the diff needed no send. `commit_refused` counts a build whose data commit failed. A retry can supply another observation. Other dirty resyncs and preflight refusals supply none. Both outcomes start at zero. The debug event `owed-row cap eviction recovery built` carries the peer, elapsed duration and commit refusal flag. |
 | `bgp_rib_outbound_owed_drain_step_seconds{scope}` | Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor. The closed `scope` set is `cursor` (up to 1,024 keys of a unicast, labeled-unicast, VPN, EVPN, FlowSpec or BGP-LS family owed whole, sent as a charged ordinary update), `keyed` (up to 1,024 keys of a receiver's owed set) and `whole` (one whole-family pass of RT-Constrain, including one sent for a waiting End-of-RIB). A step runs to completion, so every other peer's updates wait for it; a resync tick runs steps for about 20 ms. `cursor` and `keyed` steps do not grow with the table; a `whole` step does. Bucket edges include 0.05 and 0.25. Every series is exported at 0 from startup |
 | `bgp_rib_outbound_dirty_peers` | Peers currently marked dirty and awaiting outbound resync, sampled from the RIB's dirty set once per manager loop iteration. A group member whose resync reconciles in pages counts until the reconcile completes, a client without an update group until the pages of its policy reload are read, and a group member whose export policy changed during a restart hold until the hold releases the routes it was sent. A healthy episode returns to 0 within seconds; under steady churn it can stay above 0 while every peer keeps resyncing. `rbgp doctor` and `rbgp neighbor` identify the peers |
-| `bgp_rib_outbound_dirty_oldest_seconds` | Age in whole seconds of the oldest current dirty episode, 0 when no peer is dirty; sampled with `bgp_rib_outbound_dirty_peers`. An episode starts when a peer becomes dirty and ends when its resync completes, so the value tracks the longest-waiting peer, not churn. `BgpOutboundResyncStalled` fires at 900 seconds |
-| `bgp_next_hop_tracking_degraded`, `bgp_next_hop_tracking_watched`, `bgp_next_hop_tracking_unreachable` | Present only with [next-hop tracking](configuration.md#next-hop-tracking). `degraded` is 1 while the kernel route read fails: alert when it stays 1 for a minute. `watched` counts the next hops inside the ranges and `unreachable` those known to be down: when the two stay equal and above 0, every watched next hop is down, which usually means the ranges do not fit the kernel routes or this host lost the IGP. |
+| `bgp_rib_outbound_dirty_oldest_seconds` | Age in whole seconds of the oldest wait counted in `bgp_rib_outbound_dirty_peers`, 0 when no peer waits; sampled with `bgp_rib_outbound_dirty_peers`. A wait ends when the resync or its pages complete, including the pages that follow a restart hold, so the value tracks the longest-waiting peer, not churn. `BgpOutboundResyncStalled` fires at 900 seconds |
+| `bgp_next_hop_tracking_degraded`, `bgp_next_hop_tracking_watched`, `bgp_next_hop_tracking_unreachable` | Present only with [next-hop tracking](configuration.md#next-hop-tracking). `degraded` is 1 while the kernel route read fails or the reader stops: the shipped `BgpNextHopTrackingDegraded` alert fires when it stays 1 for a minute. `watched` counts the next hops inside the ranges and `unreachable` those known to be down: when the two stay equal and above 0, every watched next hop is down, which usually means the ranges do not fit the kernel routes or this host lost the IGP. |
 | `bgp_rib_paced_fallback_total{job,cause}` | Paced RIB refusals, restarts, over-budget prefix selections and recovery handoffs by owning job and cause. See [Paced-job fallbacks](#paced-job-fallbacks) for the labels |
 | `bgp_rib_outbound_credit_rows` | Raw count of private-family rows in ordinary outbound updates queued for or being sent by sessions, summed over all peers. Each announcement or withdrawal counts once, regardless of size. Sampled once per manager loop iteration |
 | `bgp_rib_outbound_credit_units` | Weighted credit in use for the same rows. Each costs one unit except [large global and VPN FlowSpec rules](../adr/0145-flowspec-outbound-credit.md). For example, a destination prefix with 16 ports and eight packet-length ranges costs six units. At 150 peers, that lets a peer queue about 18,500 such rules instead of 111,000. A rule with both prefixes, a protocol and one port costs two. Families on a peer share its allowance. When the peer spends it, the RIB records owed keys or families and drains from current state once credit returns. A refusal at the commit boundary increments `bgp_outbound_commit_refusals_total{reason="outbound_credit"}` and schedules resync |
@@ -4412,7 +4434,7 @@ the rule uses the samples it has.
 | `bgp_event_stream_lagged_total{service,source}` | Events missed by a live subscriber or by a shared FIB or BFD bridge. Bridge losses count once, regardless of watcher count. `service` is `watch_events`; `source` is `route`, `session`, `policy`, `evpn`, `dataplane`, `dataplane_route`, or `bfd` where applicable |
 | `bgp_event_stream_subscribers{service,source}` | Current live stream subscriber count by service/source |
 | `bgp_route_event_history_depth` | Current number of unicast route events retained for `ListRouteEvents` / `rbgp events` history queries |
-| `bgp_route_event_history_capacity` | Fixed capacity of the bounded unicast route-event history ring |
+| `bgp_route_event_history_capacity` | Fixed capacity (4096) of the bounded unicast route-event history ring |
 
 These counters identify distinct loss boundaries. A non-zero
 `bgp_session_event_source_dropped_total` means the peer manager never received
@@ -4916,6 +4938,11 @@ absent.
 Configure at least one `[[fib_tables]]` entry at startup to install routes.
 With none, [recovery](configuration.md#shutdown-and-table-retirement) can still remove old routes.
 
+If the route socket cannot open or the daemon lacks `CAP_NET_ADMIN`,
+`rbgp health` reports `fib_tables_error` while tables are configured.
+The daemon keeps running. A green `/readyz` does not mean the kernel
+has installed any routes.
+
 | Metric | What it tells you |
 |--------|-------------------|
 | `bgp_fib_routes_installed_total` | Configured-table routes successfully installed or replaced in the Linux kernel |
@@ -5224,7 +5251,7 @@ that resolve to the same server remain two series.
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Per-cache retained End-of-Data readiness: `0` at startup and after flush/expiry; `1` after validated End of Data, including an empty table, and through reconnect/resync |
 | `bgp_rpki_cache_connected{cache}` | Per-cache RTR session state: `1` while a session to that configured cache is established, `0` at startup and whenever it is down, whether or not a contribution is still retained (compare `bgp_rpki_cache_end_of_data_ready`) |
 | `bgp_rpki_rtr_client_restarts_total{cache}` | Times that cache's RTR client panicked and restarted its session. `0` from startup for each configured cache. The client retains data as for an ordinary disconnect and sends a Reset Query on the [ordinary retry schedule](#rpki-cache-unreachable) |
-| `bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` | Times that cache's RTR session was refused for exceeding `max_records_per_cache` (`limit="per_cache"`) or `max_records_total` (`limit="total"`). The last accepted data stays until replaced or expired; `0` from startup for each configured cache and limit. `rbgp doctor` warns per cache and names the limit |
+| `bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` | RTR refusals when retained records and pending transfers exceed `max_records_per_cache` (`limit="per_cache"`) or `max_records_total` (`limit="total"`). Applied updates count distinct VRPs and current ASPA providers per cache. The cache keeps its last accepted data and retries with a Reset Query. `0` from startup for each configured cache and limit; `rbgp doctor` warns per cache and names the limit |
 | `bgp_rpki_task_restarts_total{task}` | Panics the VRP manager (`vrp_manager`) or the validation-table forwarder (`vrp_forwarder`) recovered from in place. Both series are `0` from startup. BGP sessions are not affected and the validation tables in use are kept; see [RPKI subsystem task exits unexpectedly](#rpki-subsystem-task-exits-unexpectedly). `RpkiTaskRestarted` fires on any increase |
 | `bgp_rpki_cache_resync_pending{cache}` | `1` while the VRP manager waits for a full table from that cache after losing one of its updates to a recovered panic, `0` otherwise and from startup. While `1`, until its expire, validation uses the cache's last applied VRPs and ASPAs, unrefreshed (`bgp_rpki_cache_end_of_data_age_seconds{cache}` is their age); after it the cache contributes nothing and the gauge stays `1` until the full table is applied. `RpkiCacheResyncPending` fires after 15 minutes |
 | `bgp_rpki_cache_end_of_data_age_seconds{cache}` | Seconds since the cache's last accepted End of Data, computed at scrape time from a monotonic clock (the age `rbgp rpki caches` shows). Absent until the first End of Data and after a flush or expiry; advances through an ordinary disconnect. Subtract this age from the effective expire interval only when both refer to the same transaction |
@@ -5451,12 +5478,12 @@ Key messages to watch for:
 | `RIB manager exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `peer manager task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `RPKI subsystem task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
-| `RTR client panicked; restarting its session with the held data retained` | ERROR | One cache's RTR client panicked (`server`). It removes expired data on schedule and retries after the retry interval. Not fatal |
-| `VRP manager panicked handling a message; continuing with its state as before it` | ERROR | The VRP manager lost one message (`what`, `server`) to a panic; validation data is as before it, and a cache whose data update was lost resynchronizes with a Reset Query. Not fatal |
+| `RTR client panicked; restarting its session with the held data retained` | ERROR | One cache's RTR client panicked (`cache`, `server`). It removes expired data on schedule and retries after the retry interval. Not fatal |
+| `VRP manager panicked handling a message; continuing with its state as before it` | ERROR | The VRP manager lost one message (`what`, `cache`, `server`) to a panic; validation data is as before it, and a cache whose data update was lost resynchronizes with a Reset Query. Not fatal |
 | `VRP manager observer panicked; keeping the applied state` | ERROR | The VRP manager applied a message, then the code it notifies panicked (`what="observer"`). The change stays and no resynchronization follows. Not fatal |
 | `validation-table forwarder panicked; forwarding the latest table again in full` | ERROR | The validation-table forwarder panicked; after `restart_in_ms` it forwards the latest tables again and the RIB revalidates once. Not fatal |
-| `data held for a cache awaiting resynchronization reached its expiry` | WARN | A resync-pending cache (`server`) delivered no full table before its held data expired; that data now leaves the tables |
-| `serial delta dropped: cache is awaiting resynchronization` | WARN | A serial delta from a resync-pending cache (`server`) was discarded; its full table replaces the held data |
+| `data held for a cache awaiting resynchronization reached its expiry` | WARN | A resync-pending cache (`cache`, `server`) delivered no full table before its held data expired; that data now leaves the tables |
+| `serial delta dropped: cache is awaiting resynchronization` | WARN | A serial delta from a resync-pending cache (`cache`, `server`) was discarded; its full table replaces the held data |
 | `BGP listener task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `BGP accept-forwarding task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `metrics/readiness server exited unexpectedly; restarting it in place` | ERROR | The `/metrics`, `/readyz` and `/livez` server ended on its own. Not fatal: BGP keeps running and the server restarts after `restart_in_ms` (100 ms doubling to a 10 s cap), with `exit` naming the cause. Counted in `bgp_management_server_crashes_total{server="metrics"}` |
@@ -5499,6 +5526,107 @@ Key messages to watch for:
 | `unnumbered: ending the bound session` | INFO | An interface-only neighbor's endpoint is retired; `reason` is `peer_address_changed`, `link_down`, `interface_removed`, `session_exited`, `binding_expired` (no binding left and nothing retained) or `neighbor_reconfigured` (a bind-time setting changed). The `PeerRemoved` and `PeerAdded` session events carry the same reason |
 | `unnumbered: a second router advertises on an interface-only link` | WARN | `reason = "multiple_routers_on_link"`: another router advertises on a link that has one peer. One record can stand for several conflicts queued together, given by `conflicts`. The inbound-connection variants log the same reason. Counted in `bgp_unnumbered_ra_conflicts_total` |
 | `cannot open RA socket` | WARN | The interface's discovery socket could not be opened; retried with backoff and counted in `bgp_unnumbered_ra_socket_open_failures_total` |
+| `invalid interface-only FIB restart configuration` | ERROR | Startup cannot resolve the interface-only neighbors needed for the `[[fib_tables]]` restart roster; the daemon exits 1. `error` names the cause |
+| `failed to install configured outbound prefix maxima — exiting` | ERROR | The RIB could not install the configured outbound prefix maxima at startup; the daemon exits 1. `error` names the cause |
+| `no route in [[fib_tables]] can be installed` | ERROR | Startup found no usable kernel route writer, for example without `CAP_NET_ADMIN`. The daemon stays up, `rbgp health` reports `fib_tables_error`, and `/readyz` still describes BGP only. `reason` has the detail |
+| `BLACKHOLE ownership receipt unavailable; kernel mutations disabled until the receipt is repaired and the daemon restarted` | WARN | The startup ownership receipt could not be used (`error`). BLACKHOLE kernel changes stay off until the receipt is repaired and the daemon restarts; `rbgp rib blackholes` reports `ownership_state_unavailable`. See [RFC 7999 BLACKHOLE discards](#rfc-7999-blackhole-discards) |
+| `BLACKHOLE ownership receipt unreadable; kernel mutations disabled until the receipt is repaired and the daemon restarted` | WARN | Reading the ownership receipt during a pass failed (`error`). BLACKHOLE kernel changes stay off until the receipt is repaired and the daemon restarts |
+| `BLACKHOLE ownership receipt write failed; retrying next pass (check the runtime-state directory and free space)` | WARN | The ownership receipt could not be written (`error`). Kernel changes stop for this pass and retry on the next; check the runtime-state directory and free space |
+| `core-isolation receipt publication failed; check the runtime-state directory and free space` | ERROR | Writing the core-isolation receipt failed (`error`, `reason`). Held links stay as they are; check the runtime-state directory and free space |
+| `core-isolation receipt unreadable; no link is touched — repair or move the receipt aside after raising any held links` | ERROR | The core-isolation receipt could not be read (`error`, `reason`). No link is changed; repair or move the receipt aside after raising any held link |
+| `another program changed a BGP route in Linux; leaving its route alone. To get ours back, delete the changed route` | WARN | Another writer replaced a daemon-owned general FIB route. The daemon leaves the live row alone and reports both next hops (`prefix`, `table`, `table_id`, `metric`, `our_next_hop`, `kernel_next_hop`, `routes`); `rbgp doctor` warns while the BGP route is missing |
+| `general FIB restart withdrawal hold` | INFO | After a crash or prepared restart, withdrawals of owned routes can wait for replay (`ipv4`, `ipv6`, `until_boot_ms`). See [general FIB route status](#view-general-fib-route-status) |
+| `prepared restart: retaining general FIB routes` | INFO | A prepared restart left `owned_rows` installed general FIB routes in the kernel for the next start |
+| `general FIB shutdown in progress` | INFO | The general FIB worker is draining (`remaining_owned_rows`, `keep`). An entry can wait up to the shutdown budget |
+| `general FIB shutdown complete` | INFO | The general FIB drain ended with `remaining_owned_rows` unconfirmed rows |
+| `general FIB drain left unconfirmed routes` | WARN | The shutdown drain ended with owned rows unconfirmed (`table_id`, `metric`, `remaining_owned_rows`). The next start reconciles them when the table configuration still matches |
+| `general FIB route removal was not confirmed; stopping the shutdown drain` | WARN | A kernel delete got no answer (`error`, `table_id`, `metric`, `prefix`). The shutdown drain stops and keeps ownership for the next start |
+| `could not mark the general FIB routes as kept; the next start takes them over only in tables with unchanged settings` | WARN | Saving the restart withdrawal hold failed. Installed routes are taken over only by tables with unchanged settings |
+| `no reliable boot clock; not holding general FIB withdrawals` | WARN | The boot clock could not be read (`error`), so startup does not hold withdrawals for retained general FIB routes |
+| `could not record restart limit; not holding general FIB withdrawals` | WARN | The restart hold file could not be written, so startup does not hold withdrawals for retained general FIB routes |
+| `discarding general FIB receipt from a different or unverifiable boot` | WARN | An ownership receipt names another boot (`path`). Startup discards it and does not adopt those routes |
+| `failed to save the general FIB drain intent; withdrawing the routes anyway` | WARN | The drain-intent file could not be saved. Shutdown still withdraws the owned general FIB routes |
+| `general FIB delta needs a full receipt before apply` | WARN | A delta cannot be applied without a complete ownership receipt (`error`). The worker falls back to a full reconcile |
+| `general FIB delta could not retire attempted targets` | WARN | Retiring delta targets failed (`error`). The next pass retries |
+| `retaining previous FIB policy after catalog mismatch` | ERROR | A hot FIB table update named a policy that does not match the catalog (`error`). The previous policy stays active |
+| `every tracked next hop is unreachable; check this host's routes and the [global.next_hop_tracking] ranges` | WARN | Check the tracking ranges and the host's routes (`watched`, `lost`). A reachable or untracked alternative can still win. Ordinary ranking breaks ties between down paths |
+| `tracked next hops changed` | INFO | Reachability changed (`watched`, `unreachable`, `lost`, `back`). The last two fields list up to eight addresses each |
+| `kernel next-hop reads keep failing, so unreachable next hops count as reachable again` | WARN | Kernel route reads kept failing for the tracking window (`watched`, `unreachable`). The daemon stops treating those next hops as down; the degraded gauge stays raised while reads fail |
+| `retaining previous kernel next-hop answers` | WARN | A kernel next-hop read failed (`error`). The daemon keeps the previous answers and marks tracking degraded |
+| `graceful restart retention ended without End-of-RIB` | INFO | A peer's graceful-restart retention ended without End-of-RIB, so the caller removes its stale routes (`peer`). Replaces the earlier `peer down during graceful restart` warning |
+| `LLGR retention ended without End-of-RIB` | INFO | The same for long-lived graceful-restart retention (`peer`). Replaces the earlier `peer down during LLGR` warning |
+| `peer did not preserve any retained family — removing its stale routes` | INFO | The new OPEN preserved no retained family (`peer`, `routes`). The daemon removes all stale routes. Family variants: `peer did not preserve a retained family — removing its stale routes`, `peer did not preserve a retained family for GR but did for LLGR — removing only its GR-stale routes` and `peer did not preserve a retained family (omitted from its GR/LLGR capability or forwarding bit clear) — removing its stale routes` |
+| `RTR v2 negotiation failed, falling back to v1 (no ASPA)` | INFO | The cache refused RTR v2 or dropped before a v2 table (`cache`, `server`, `error`). The client falls back to v1; read `error` before concluding the cache lacks v2 support |
+| `RTR incremental update refused; asking for a full table next and keeping the held data until then or its expiry` | WARN | A malformed or unexpected incremental PDU arrived (`cache`, `server`, `serial`). The client keeps the held data until the full table arrives or it expires; repeated lines mean each update from that cache is bad |
+| `BMP collector switch is still running; waiting for this step` | WARN | The step (`stage`: `RIB`, `session` or `collectors`) failed or took over five seconds. The daemon waits for a late answer and retries a failed step. See [BMP collector switch still settling](#bmp-collector-switch-still-settling) |
+| `BMP bootstrap completion target id unknown, ignoring` / `BMP disconnect target id unknown, ignoring` / `BMP connect target id unknown, rejecting connection` | WARN | The event names a collector the manager no longer knows. Compare `collector_id` with the active connection before treating this as a collector failure |
+| `BMP collector updates channel closed` | INFO | The BMP manager has stopped receiving collector changes and begins shutdown |
+| `BMP manager failed` | WARN | The BMP manager task ended with an error (`error`) during shutdown |
+| `BMP shutdown timed out` | WARN | The BMP manager did not finish its bounded shutdown drain in time; the task was aborted |
+| `BMP client did not retire before the deadline; aborted its task` | WARN | A removed or changed collector did not close its connection in time (`collector_id`, `timeout_ms`). The daemon closed it, so the BMP Termination may be missing. A changed collector connects again after this |
+| `BMP clients did not stop before the aggregate deadline; aborting remaining tasks` | WARN | The shutdown drain exceeded the aggregate client deadline (`remaining`, `timeout_ms`); remaining client tasks were aborted |
+| `failed to synthesize Loc-RIB BMP UPDATE` / `failed to synthesize BMP UPDATE` | WARN | A BMP route monitoring message could not be built or encoded (`error`). Read `what` for the affected update: even the first message can refer to post-policy Adj-RIB-In |
+| `BMP event channel full or closed, dropping post-policy Adj-RIB-In route monitoring` | WARN | The post-policy BMP channel could not take a route monitoring message (`error`, `suppressed`). The collector misses that update; `suppressed` counts repeats |
+| `post-policy BMP batch exceeds channel capacity; signaling loss for table resync` | WARN | One peer's post-policy BMP batch exceeds the channel limit (`peer`, `changes`, `limit`, `suppressed`). The daemon signals a table resync so collectors recover |
+| `live Adj-RIB-In buffer exceeded its bound; closing incomplete BMP generation` | WARN | A collector's live messages behind an Adj-RIB-In dump exceeded the bound (`collector`, `discarded`). The daemon closes the incomplete generation so the next connection gets a fresh dump |
+| `route left out of the BMP pre-policy table; its family gets no End-of-RIB (logged once per family)` | WARN | A retained route could not be placed in the pre-policy BMP table (`error`, `peer`, `prefix`, `path_id`). That family ends without End-of-RIB |
+| `Adj-RIB-In dump or flush failed; closing collector generation` | WARN | A post-policy Adj-RIB-In dump or flush failed (`collector`, `generation`, `reason`, `buffered_dropped`). The incomplete generation closes so the collector reconnects and gets a fresh dump |
+| `duplicate BMP collector address in update; ignoring later entry` / `invalid BMP collector address in update; ignoring entry` | WARN | A runtime collector update named the same `address` twice or gave an invalid address (`address`). Only the first valid entry is used |
+| `SRv6 VPN not ready` | WARN | An SRv6 VPN VRF is not ready (`vrf`, `reason`); the reason matches `rbgp vrf` and the [SRv6 VPN edge](../how-to/srv6-vpn-edge.md) |
+| `SRv6 VPN activation pending` | WARN | Startup cannot activate the VRFs yet (`reason`). The daemon has not announced their routes |
+| `SRv6 VPN plan pending` | WARN | A reloaded plan could not be applied yet (`reason`). Old bindings can remain while the daemon retries |
+| `SRv6 VPN imports waiting` | WARN | A VRF's imports wait for a source or route (`vrf`, `reason`); one line per distinct reason |
+| `SRv6 VPN owner failed` | ERROR | The SRv6 owner returned an error (`error` or `reason`) during drain or cleanup. SID receipts stay for recovery |
+| `SRv6 VPN owner exited unexpectedly; SRv6 VRFs stay unmanaged until the daemon restarts` | ERROR | The SRv6 owner task ended unexpectedly (`result`). BGP keeps running and SRv6 VRFs stay unmanaged until restart; see [SRv6 VPN owner exits unexpectedly](#srv6-vpn-owner-exits-unexpectedly) |
+| `SRv6 VPN drain incomplete` | ERROR | Withdrawing imports during shutdown failed (`reason`). Receipts stay for recovery |
+| `SRv6 VPN drain timed out; SID receipts retained for recovery` | ERROR | The bounded SRv6 drain timed out and the owner was aborted. SID receipts stay for the next start |
+| `SRv6 VPN cleanup incomplete` | ERROR | Removing SIDs after sessions closed failed (`reason`). Receipts stay for recovery |
+| `SRv6 VPN cleanup timed out; SID receipts retained for recovery` | ERROR | The bounded SRv6 cleanup timed out and the owner was aborted. SID receipts stay for the next start |
+| `SRv6 VPN stop did not see the peer sessions close cleanly; SIDs and receipts kept for recovery` | WARN | The planned stop did not see sessions close cleanly. SIDs and receipts stay for the next start |
+| `SRv6 VPN-edge settings include changes that require a restart — the pinned fields stay at their running values; live SRv6 edits in the same file still apply` | ERROR | SIGHUP left restart-only fields at their running values (`sections`). Check the [reload matrix](reload-matrix.md#srv6-vpn-edge) before restarting |
+| `SRv6 orphan SID receipt cannot be verified; ownership evidence retained` / `SRv6 orphan encap receipt cannot be verified; ownership evidence retained` / `SRv6 orphan encap receipt has no matching kernel row to prove its VRF identity; ownership evidence retained` / `SRv6 orphan encap receipt retained: ownership not proven` | WARN | Orphan SRv6 receipt checks could not prove ownership (`error`, `reason`, `sid`, `table`). The daemon keeps the evidence for recovery; see [SRv6 VPN edge](../how-to/srv6-vpn-edge.md) |
+| `SRv6 orphan SID conflicts with a kernel route or address; ownership evidence retained` / `SRv6 orphan encap ownership changed; ownership evidence retained` | WARN | An orphan SRv6 SID or encap row conflicts with kernel state. The daemon keeps the ownership evidence instead of removing the row |
+| `EVPN runtime config differs but needs an actor that the daemon starts only for its startup configuration; restart rustbgpd to apply [[evpn_instances]], [[evpn_ip_vrfs]], [[ethernet_segments]], or [evpn_core_isolation] edits. The running EVPN tables stay until then.` | ERROR | SIGHUP could not start the required EVPN component. Restart to apply these edits |
+| `kernel rejected the NDA_PROTOCOL ownership stamp twice on an L3 neighbor install` | WARN | Linux accepted only the unstamped write. Stamping stops for this run. A restart cannot adopt those neighbors. [Check ownership](known-issues.md#resolved) before removing any |
+| `IMET inject was not applied` | WARN | An EVPN Type 3 inject failed (`vni`, `key`, `error`). Existing IMET state stays |
+| `VRF route snapshot failed; retrying` | WARN | Reading a VRF's kernel routes failed (`table`, `error`). The pass retries |
+| `failed to prepare the config history directory; check the runtime-state directory owner and mode` | WARN | The config history directory could not be prepared (`path`, `error`). History is best-effort; check ownership and mode |
+| `failed to record applied config in the config history; check the runtime-state directory and free space` | WARN | Writing a history row failed (`path`, `error`). The accepted config stays authoritative; check free space |
+| `refusing the reload before any runtime change` | ERROR | A reload was refused before any actor changed (`error`); the candidate file is unchanged |
+| `refusing reload before changing dynamic authentication` | ERROR | A reload would change dynamic TCP-AO authentication outside the live rotation shapes (`reason`); the reload is refused before changing it |
+| `live sessions keep the outbound maxima of the reload that stopped until they restart` | ERROR | The daemon could not restore the old outbound limits (`bucket`, `error`). Check the affected sessions and restart them to apply the restored configuration |
+| `dropping inbound connection: arrived on wrong local address` / `dropping dynamic inbound connection: arrived on wrong local address` | WARN | Compare `expected_local` with `actual_local` and check which address the peer dials |
+| `dropping inbound connection on a different port from the learned neighbor` | INFO | The link-local address arrived on a different interface from the one learned. Check the interface, not the TCP port |
+| `connection from this host dropped: a local probe, or a local BGP speaker that is not configured` | INFO | Check local health probes and BGP processes if these connections are unexpected |
+| `neighbor connected again, closing its older connection without an OPEN` / `collision: the neighbor opened the older connection too or never answered on it, promoting the newer one` | INFO | The new connection replaces an older attempt. If the peer was removed or disabled meanwhile, `peer was removed or disabled while its silent connection was closed, dropping connection` explains why neither survives |
+| `a connection from another AS shares the retained identity: closing it` | INFO | The new connection's `peer_asn` differs from the retained peer's AS. Check the neighbor and dynamic range definitions |
+| `earlier connections of this peer were logged at debug only` | INFO | The connection flood window ended (`peer`, `suppressed`); `suppressed` counts the quiet connections logged at DEBUG |
+| `retained routes were dropped before they were evaluated again, and the peer cannot send them again; resetting the session` | WARN | The peer cannot re-send routes that were dropped before re-evaluation (`peer`); the daemon resets the session to recover its table |
+| `discarded undefined RFC 8097 origin validation state; routes kept` | WARN | An UPDATE used a reserved origin-validation state and the peer may not send it (`peer`, `state`, `warning_updates`). The routes are kept |
+| `ignoring multicast destination in unicast NLRI` | WARN | A unicast NLRI carried a multicast destination (`peer`, `prefix`, `warning_updates`). The entry is ignored |
+| `local next hop; treating affected routes as withdrawn` | WARN | A received route names the local address or local IPv6 next hop (`peer`, `next_hop`). The affected routes are treated as withdrawn |
+| `prepared restart: start the daemon again now; the first neighbor removes the kept routes in this many seconds at most` | INFO | A prepared stop completed with `seconds` left before the first neighbor removes kept routes. Start the daemon again now; the sibling message says `the time that neighbors keep the routes is not known` when no bound is available |
+| `the prepared restart is not used because no signal stopped the daemon, so every neighbor is sent the ordinary Cease` | WARN | `rbgp shutdown` or another stop without SIGTERM/SIGINT discarded a live preparation. Every neighbor is sent the ordinary Cease |
+| `SRv6 import write failed` | WARN | An imported SRv6 route could not be written to `table` (`error`, `table`). The VRF keeps waiting and retries |
+| `VPN import feed overrun; walking selected routes` | WARN | The import feed missed changes. The daemon reads the selected routes again to rebuild imports |
+| `VPN import read admission timed out; retrying` | WARN | Reading a selected VPN import route did not get admission in time. The read retries |
+| `VPN import read reply timed out; still waiting` | WARN | A VPN import read reply has not arrived yet. The daemon keeps waiting |
+| `VPN import state changed` | INFO | A VRF's waiting or rejected import reasons changed (`vrf`, `waiting`, `rejected`); `rbgp vrf` shows the same counts |
+| `removing an incomplete SRv6 SID receipt` | WARN | An incomplete record cannot have authorized a SID install. The daemon removes the record (`sid`, `table`) |
+| `named RTR cache dial failed` | WARN | A host-name RPKI cache could not be resolved or connected on this attempt (`cache`, `error`). The ordinary retry schedule applies |
+| `routes from before an earlier import policy change may still be accepted under the old policy; reset the session to apply the installed policy to them` | WARN | A neighbor still owes a refresh for routes received under an older policy (`peer`, `error`). Reset the session if those routes must follow the installed policy now |
+| `checked for an owed import policy refresh` | INFO | After a busy session missed a change, look for `checking the kept routes again after a change this session was too busy to take`, `requested an inbound refresh after a change this session was too busy to take` or `nothing to send after a change this session was too busy to take` per family |
+| `could not refresh received routes after a change this session was too busy to take` | WARN | Check `peer`, `afi`, `safi` and `error`. Verify whether the session still needs a refresh under the new policy |
+| `could not verify missing FIB withdrawals; retaining ownership` | WARN | Checking whether missing FIB rows were already removed failed (`error`). The daemon keeps ownership so it can settle them later |
+| `failed to read general FIB delta receipt` / `ignoring unusable general FIB delta receipt` | WARN | Startup cannot safely use the base record alone. It sets the pair aside and starts without adopting those routes. Check kernel rows before cleanup |
+| `quarantined ignored general FIB delta receipt` / `failed to quarantine ignored general FIB delta receipt` | WARN | Check `reason`, `path` and `stale_path`. A delta from a different generation cannot override the base |
+| `failed to retire general FIB delta receipt` / `failed to invalidate general FIB delta entries for changed tables` | WARN | Check write access and space in the state directory. Do not restore either file alone |
+| `ignoring general FIB owned-state with unsupported version or protocol encoding` / `ignoring general FIB owned-state whose payload shape contradicts its declared version` | WARN | A saved general FIB ownership receipt has an unsupported or inconsistent version (`path`, `version`, `latest_version`). Startup discards it and does not adopt those routes |
+| `skipping general FIB owned-state routes outside the signature-matched table set` | WARN | A saved receipt holds routes for tables that no longer match the configuration (`path`, `routes`, `table_id`, `metric`, `prefix`). Startup skips those routes |
+| `applied general FIB delta receipt` | INFO | Startup combined the saved changes (`entries`, `path`) with the base ownership record |
+| `updated general FIB restart withdrawal hold` | INFO | The families still waiting for replay changed (`ipv4`, `ipv6`) |
+| `BFD profiles requiring a restart` | ERROR | SIGHUP kept the running definitions. The message lists the profiles and their users. This differs from `BFD profiles in use until this reload`, which calls for a second reload |
+| `RPKI caches are configured, but no neighbor's policy matches validation state` | WARN | Validation results are visible but affect neither policy nor ranking. To reject Invalid routes, add separate import denies for RPKI and ASPA |
 
 Later socket or task retries in the same failed-connect episode stay at DEBUG
 to avoid one default-visible record per ConnectRetry interval. Every retry still
