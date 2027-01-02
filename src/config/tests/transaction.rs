@@ -1574,6 +1574,39 @@ fn transaction_v1_takes_a_chain_edit_only_with_a_rebuild() {
     assert!(class.is_committable(), "{class:?}");
 }
 
+/// A new neighbor, a policy edit and the prefix for it are one change. `[bmp]`
+/// and the FIB tables still need their own.
+#[test]
+fn transaction_v1_takes_own_prefixes_with_a_mixed_edit() {
+    let mut old = parse(valid_toml()).unwrap();
+    old.policy.definitions.insert(
+        "own".to_string(),
+        toml::from_str("default_action = \"deny\"").unwrap(),
+    );
+    old.fib_tables = vec![crate::test_support::basic_fib_table("edge", 1000)];
+    let mut new = old.clone();
+    (new.neighbors).push(test_neighbor("10.0.0.77", 65077));
+    new.neighbors[0].export_policy_chain = vec!["own".to_string()];
+    new.networks = vec![toml::from_str("prefixes = [\"192.0.2.0/24\"]").unwrap()];
+    // The undo is the same change the other way.
+    for (old, new) in [(&old, &new), (&new, &old)] {
+        let diff = diff_config(old, new);
+        let mut class = classify_config_transaction_v1(&diff);
+        assert!(!class.is_committable(), "{class:?}");
+        assert!(class.admit_generation(&diff) && class.is_committable());
+        let sections = &class.supported_sections;
+        assert!(sections.iter().any(|s| s == "[[networks]]"), "{class:?}");
+    }
+    let mut with_bmp = new.clone();
+    with_bmp.bmp = Some(toml::from_str("sys_name = \"edge\"").unwrap());
+    let mut with_fib = new;
+    with_fib.fib_tables[0].metric += 1;
+    for new in [with_bmp, with_fib] {
+        let diff = diff_config(&old, &new);
+        assert!(!classify_config_transaction_v1(&diff).admit_generation(&diff));
+    }
+}
+
 /// The policy and session of a neighbor with a password can change together. A
 /// new neighbor with one needs the listener, alone or with other edits.
 #[test]

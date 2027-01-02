@@ -5132,6 +5132,10 @@ export_policy_chain = ["own-only"]
   [config transaction](operations.md#the-transactional-quartet-check-compare-commit-confirmed-rollback)
   send only what was added, changed or removed, without touching a session.
   Undo puts the earlier list back. See the [reload matrix](reload-matrix.md#networks).
+  Routes that arrive during the change wait for all of it: with 4,096 new
+  prefixes, about 0.1 s with 50 neighbors on one export policy, 0.3 s with 50
+  different policies (7 ms for 100 prefixes), and 2.4 to 10 s with 1,000
+  neighbors, depending on the number of policies.
 - **Restart.** The prefixes are in the table before the first session, so each
   neighbor gets them ahead of End-of-RIB and keeps them through a
   [graceful restart](#graceful-restart-rfc-4724). While the daemon waits for

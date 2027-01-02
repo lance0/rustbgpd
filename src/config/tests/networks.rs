@@ -185,3 +185,38 @@ fn transaction_v1_commits_networks() {
     let class = classify_config_transaction_v1(&diff_config(&old, &new));
     assert_eq!(class.unsupported_sections, ["mixed transaction families"]);
 }
+
+/// A long list reaches the RIB in messages that one turn can handle, and only
+/// the difference is sent.
+#[test]
+fn rib_updates_carry_the_difference_in_pages() {
+    use crate::config::network_rib_updates;
+    use rustbgpd_rib::{CONFIGURED_ROUTES_PAGE, RibUpdate};
+    let list = |from: usize, to: usize, med: u32| {
+        let prefixes: Vec<_> = (from..to)
+            .map(|n| format!("\"10.{}.{}.0/24\"", n / 256, n % 256))
+            .collect();
+        with(&format!(
+            "[[networks]]\nprefixes = [{}]\nmed = {med}\n",
+            prefixes.join(", ")
+        ))
+        .networks
+    };
+    let sizes = |old: &[_], new: &[_]| -> Vec<(usize, usize)> {
+        network_rib_updates(old, new)
+            .iter()
+            .map(|update| match update {
+                RibUpdate::UpdateConfiguredRoutes { routes, withdrawn } => {
+                    (routes.len(), withdrawn.len())
+                }
+                _ => unreachable!(),
+            })
+            .collect()
+    };
+    let page = CONFIGURED_ROUTES_PAGE;
+    let (short, long) = (list(0, page, 1), list(1, 2 * page + 2, 1));
+    assert_eq!(sizes(&short, &short), []);
+    assert_eq!(sizes(&short, &long), [(page, 0), (2, 0), (0, 1)]);
+    assert_eq!(sizes(&long, &[]), [(0, page), (0, page), (0, 1)]);
+    assert_eq!(sizes(&short, &list(0, page, 2)), [(page, 0)]);
+}

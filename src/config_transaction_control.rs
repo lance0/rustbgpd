@@ -4034,8 +4034,8 @@ enum ApplyFamily {
     PeerSessionReshape,
     StaticNeighbors,
     Srv6,
-    /// A mix of neighbors, peer groups and policy, which the peer manager
-    /// applies as one generation.
+    /// A mix of neighbors, peer groups, policy and own prefixes, which the
+    /// peer manager applies as one generation.
     Generation,
 }
 

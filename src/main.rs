@@ -1052,7 +1052,11 @@ async fn start_rib(
     }
     if !config.networks.is_empty() {
         let routes = (config.resolve_networks()).map_err(|error| error.to_string())?;
-        let update = RibUpdate::ReplaceConfiguredRoutes { routes };
+        info!(configured = routes.len(), "announcing own prefixes");
+        let update = RibUpdate::UpdateConfiguredRoutes {
+            routes,
+            withdrawn: Vec::new(),
+        };
         if tx.send(update).await.is_err() {
             return Err("RIB manager exited before the own prefixes were stored".to_string());
         }

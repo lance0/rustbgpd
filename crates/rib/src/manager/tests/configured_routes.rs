@@ -1,5 +1,5 @@
-//! Own prefixes of the configuration: one message carries the whole list, and
-//! the RIB stores, replaces and withdraws exactly the difference.
+//! Own prefixes of the configuration: the RIB stores, replaces and withdraws
+//! exactly what a message lists.
 
 use super::lifecycle::test_peer_up;
 use super::*;
@@ -46,12 +46,22 @@ fn local(prefix: Prefix, path_id: u32, med: u32) -> Route {
     route
 }
 
+/// Make `rows` the whole list.
 fn configure(manager: &mut RibManager, rows: &[(Prefix, u32)]) {
+    let withdrawn = manager
+        .ribs
+        .get(&LOCAL_PEER)
+        .into_iter()
+        .flat_map(AdjRibIn::iter)
+        .filter(|route| route.is_configured())
+        .map(|route| route.prefix)
+        .filter(|prefix| rows.iter().all(|(listed, _)| listed != prefix))
+        .collect();
     let routes = rows
         .iter()
         .map(|&(prefix, med)| local(prefix, CONFIGURED_PATH_ID, med))
         .collect();
-    manager.handle_update(RibUpdate::ReplaceConfiguredRoutes { routes });
+    manager.handle_update(RibUpdate::UpdateConfiguredRoutes { routes, withdrawn });
 }
 
 fn inject(manager: &mut RibManager, prefix: Prefix, med: u32) -> InjectOutcome {
@@ -244,5 +254,24 @@ fn networks_leave_the_selection_hold_before_end_of_rib() {
             vec![],
             vec![V4, V6]
         )
+    );
+}
+
+/// A change ends the page walks of operators and the reports of routes that
+/// could not be encoded for a neighbor.
+#[test]
+fn a_change_advances_pages_and_retires_refusals() {
+    let mut manager = manager();
+    configure(&mut manager, &[(v4(1), 1), (v4(2), 1)]);
+    let refused = |octet| ExactExportKey::Unicast(v4(octet), 0);
+    manager
+        .peer_unexportable
+        .insert(TARGET, HashSet::from([refused(1), refused(2)]));
+    let version = manager.route_page_table_version;
+    configure(&mut manager, &[(v4(2), 1)]);
+    assert_ne!(manager.route_page_table_version, version);
+    assert_eq!(
+        manager.peer_unexportable[&TARGET],
+        HashSet::from([refused(2)])
     );
 }

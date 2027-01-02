@@ -2507,18 +2507,18 @@ impl RibManager {
         (outcome, displaced)
     }
 
-    /// Make the configured own prefixes exactly `routes`, each stored under
+    /// Change the configured own prefixes, each stored under
     /// [`CONFIGURED_PATH_ID`]: withdraw those no longer listed, store new and
     /// changed ones, then select and distribute once. Identical rows and every
     /// injected row stay untouched.
-    pub(in crate::manager) fn replace_configured_routes(
+    pub(in crate::manager) fn update_configured_routes(
         &mut self,
         routes: Vec<crate::route::Route>,
+        withdrawn: &[Prefix],
     ) {
-        let wanted: HashSet<Prefix> = routes.iter().map(|route| route.prefix).collect();
         let mut affected = HashSet::new();
         let mut retired = Vec::new();
-        for prefix in self.configured_prefixes.difference(&wanted) {
+        for prefix in withdrawn {
             if self
                 .ribs
                 .get_mut(&LOCAL_PEER)
@@ -2531,8 +2531,6 @@ impl RibManager {
                 ));
             }
         }
-        let withdrawn = affected.len();
-        self.configured_prefixes = wanted;
         for route in routes {
             debug_assert!(route.is_configured());
             let prefix = route.prefix;
@@ -2543,11 +2541,10 @@ impl RibManager {
         if affected.is_empty() {
             return;
         }
-        tracing::info!(
-            configured = self.configured_prefixes.len(),
-            stored = affected.len() - withdrawn,
-            withdrawn,
-            "own prefixes updated from the configuration"
+        debug!(
+            changed = affected.len(),
+            withdrawn = retired.len(),
+            "updated own prefixes"
         );
         self.advance_all_route_pages_except_flowspec();
         self.stamp_received_write(LOCAL_PEER);
