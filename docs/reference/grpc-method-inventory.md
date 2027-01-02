@@ -210,6 +210,12 @@ shape itself does not raise the tier.
 |-----|------|-------|
 | `GetBfdSessions` | `sensitive_read` | ADR-0067 BFD session snapshot — peer addresses, state, diagnostics, strict flag, and multihop mode. |
 
+### BmpService (1 RPC)
+
+| RPC | Tier | Notes |
+|-----|------|-------|
+| `ListCollectors` | `sensitive_read` | Configured BMP collector connection state and last error; outside the narrow v1 contract. |
+
 ### RpkiService (5 RPCs)
 
 | RPC | Tier | Notes |
@@ -301,10 +307,10 @@ shape itself does not raise the tier.
 | Tier | Count | % |
 |------|------:|--:|
 | `read` | 1 | 0.7% |
-| `sensitive_read` | 77 | 56.6% |
-| `mutating` | 21 | 15.4% |
-| `operator_only` | 37 | 27.2% |
-| **Total** | **136** | **100%** |
+| `sensitive_read` | 78 | 56.9% |
+| `mutating` | 21 | 15.3% |
+| `operator_only` | 37 | 27.0% |
+| **Total** | **137** | **100%** |
 
 (Counts include `SetGracefulShutdown` as one `NeighborService` RPC. The total
 includes the four `gnmi.gNMI` RPCs; the remainder are native `rustbgpd.v1`

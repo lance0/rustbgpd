@@ -201,3 +201,19 @@ async fn late_collector_ack_cannot_complete_a_new_target_or_hold_shutdown() {
     assert!(second.reply.send(()).is_err());
     assert!(!manager.metrics.bmp_switch_pending());
 }
+
+/// A slow RIB can hold the switch for minutes. The accepted collectors are
+/// listed from the start.
+#[tokio::test(start_paused = true)]
+async fn collectors_are_listed_while_the_rib_holds_the_switch() {
+    let (mut manager, mut rx) = fixture();
+    accept(&mut manager, Some(target(5000, BmpMonitorView::LocRib)));
+    let held = rib_answer(&mut manager, &mut rx, true).await;
+    let rows: Vec<_> = (manager.bmp_status.snapshot().into_iter())
+        .map(|row| (row.address, row.connected, row.last_error))
+        .collect();
+    assert_eq!(rows, [("127.0.0.1:5000".to_owned(), false, None)]);
+    held.send(()).unwrap();
+    settle(&mut manager).await;
+    manager.shutdown_bmp().await;
+}

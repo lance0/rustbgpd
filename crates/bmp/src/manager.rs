@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::codec;
+use crate::status::BmpCollectorStatusHandle;
 use crate::types::{
     BmpCollectorBootstrap, BmpCollectorSpec, BmpControlEvent, BmpDumpRequest, BmpEvent,
     BmpLocRibConfig, BmpMonitorFilter, BmpPostDumpCursor, BmpPostDumpRequest,
@@ -415,6 +416,7 @@ pub struct BmpManager {
     /// Completion events from spawned clients and retirement deadlines.
     client_event_tx: mpsc::UnboundedSender<ClientEvent>,
     client_event_rx: mpsc::UnboundedReceiver<ClientEvent>,
+    status: BmpCollectorStatusHandle,
     metrics: BgpMetrics,
 }
 
@@ -499,6 +501,7 @@ impl BmpManager {
         for collector in &collectors {
             metrics.seed_bmp_collector_alert_counters(&collector.addr_label);
         }
+        let status = BmpCollectorStatusHandle::new(metrics.clone());
         // At most one in-flight dump (and thus one pending completion)
         // per collector.
         let (dump_done_tx, dump_done_rx) = mpsc::channel(collectors.len().max(1));
@@ -536,8 +539,16 @@ impl BmpManager {
             pending_starts: std::collections::VecDeque::new(),
             client_event_tx,
             client_event_rx,
+            status,
             metrics,
         }
+    }
+
+    /// Publish the live collectors and their state through this handle.
+    #[must_use]
+    pub fn with_collector_status(mut self, status: BmpCollectorStatusHandle) -> Self {
+        self.status = status;
+        self
     }
 
     /// Enable live reconciliation of the collector set from SIGHUP and config
@@ -703,11 +714,8 @@ impl BmpManager {
                     }
                 }
                 maybe_update = recv_live_update(&mut live_updates), if updates_open => {
-                    if let Some(CollectorUpdate { mut target, retire_only, reply }) = maybe_update {
-                        if retire_only {
-                            target.retain(|spec| self.collectors.iter().any(|old| old.spec.as_ref() == Some(spec)));
-                        }
-                        self.apply_live_collectors(target, reply).await;
+                    if let Some(CollectorUpdate { target, retire_only, reply }) = maybe_update {
+                        self.apply_live_collectors(target, retire_only, reply).await;
                     } else {
                         info!("BMP collector updates channel closed");
                         self.begin_shutdown().await;
@@ -737,11 +745,15 @@ impl BmpManager {
     async fn apply_live_collectors(
         &mut self,
         specs: Vec<BmpCollectorSpec>,
+        retire_only: bool,
         ack: tokio::sync::oneshot::Sender<()>,
     ) {
         let mut old = std::mem::take(&mut self.collectors);
         let mut new_collectors = Vec::with_capacity(specs.len());
         let mut new_pending = Vec::new();
+        // In configuration order. A collector that waits for its sources has
+        // no id yet, but operators must see that it is configured.
+        let mut listed = Vec::with_capacity(specs.len());
         let mut seen_addresses = std::collections::HashSet::new();
         for spec in specs {
             let Ok(addr) = spec.address.parse::<SocketAddr>() else {
@@ -762,13 +774,20 @@ impl BmpManager {
                 .iter()
                 .position(|collector| collector.spec.as_ref() == Some(&spec))
             {
-                new_collectors.push(old.remove(pos));
+                let kept = old.remove(pos);
+                listed.push((Some(kept.id), kept.addr_label.clone()));
+                new_collectors.push(kept);
+                continue;
+            }
+            if retire_only {
+                listed.push((None, addr.to_string()));
                 continue;
             }
             let id = self.next_collector_id;
             self.next_collector_id = self.next_collector_id.saturating_add(1);
             let addr_label = addr.to_string();
             self.metrics.seed_bmp_collector_alert_counters(&addr_label);
+            listed.push((Some(id), addr_label.clone()));
             new_collectors.push(Collector {
                 id,
                 addr,
@@ -823,10 +842,9 @@ impl BmpManager {
             if !new_labels.contains(&collector.addr_label) {
                 self.metrics
                     .reap_bmp_loc_rib_dump_live_buffer(&collector.addr_label);
-                self.metrics
-                    .reap_bmp_collector_series(&collector.addr_label);
             }
         }
+        self.status.replace_collectors(listed);
         // Replay membership uses binary search, independent of config order.
         new_collectors.sort_unstable_by_key(|collector| collector.id);
         self.collectors = new_collectors;
@@ -903,6 +921,13 @@ impl BmpManager {
         )
         .with_reconnect_shutdown(stop_rx)
         .with_termination_reason(Arc::clone(&reason));
+        let addr_label = addr.to_string();
+        let client = if let Some(guard) = self.status.claim_client(id, &addr_label) {
+            client.with_collector_status(guard)
+        } else {
+            debug!(collector_id = id, collector = %addr, "collector status row missing; starting untracked BMP client");
+            client
+        };
         info!(collector_id = id, collector = %addr, "spawning BMP client");
         let handle = tokio::spawn(async move {
             client.run().await;
@@ -2564,11 +2589,20 @@ impl Drop for BmpManager {
             client.handle.abort();
         }
         self.pending_starts.clear();
+        // Dropping a handle only detaches its task, which could set the
+        // buffer depth again after the series are gone.
+        for (_, dump) in self.active_dumps.drain() {
+            drop(dump.release());
+        }
+        for (_, dump) in self.active_post_dumps.drain() {
+            dump.task.abort();
+        }
         for collector in &self.collectors {
             let addr_label = collector.addr.to_string();
             self.metrics.reap_bmp_loc_rib_dump_live_buffer(&addr_label);
             self.metrics.reap_bmp_collector_series(&addr_label);
         }
+        self.status.clear_collectors();
     }
 }
 
@@ -3173,6 +3207,131 @@ mod tests {
             dump_generation: 1,
             started_at: std::time::SystemTime::now(),
         }
+    }
+
+    fn bmp_spec(addr: SocketAddr, tag: &str) -> BmpCollectorSpec {
+        BmpCollectorSpec {
+            address: addr.to_string(),
+            filter: BmpMonitorFilter::default(),
+            version: BmpVersion::V3,
+            reconnect_interval: 1,
+            sys_name: tag.into(),
+            sys_descr: "test".into(),
+            identity: tag.into(),
+        }
+    }
+
+    async fn apply_specs(manager: &mut BmpManager, specs: Vec<BmpCollectorSpec>) {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        manager.apply_live_collectors(specs, false, ack_tx).await;
+        ack_rx.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn collector_status_publishes_configuration_order_and_delayed_connect_keeps_error() {
+        let (_event_tx, event_rx) = mpsc::channel(16);
+        let (_control_tx, control_rx) = mpsc::channel(16);
+        let metrics = BgpMetrics::new();
+        let mut manager = BmpManager::new(event_rx, control_rx, Vec::new(), metrics.clone());
+        let addr_a = collector_addr(0);
+        let addr_b = collector_addr(1);
+        let addr_c = collector_addr(2);
+        let spec_a = bmp_spec(addr_a, "a");
+        let spec_b = bmp_spec(addr_b, "b");
+        apply_specs(&mut manager, vec![spec_a.clone(), spec_b.clone()]).await;
+        let addresses = |manager: &BmpManager| {
+            manager
+                .status
+                .snapshot()
+                .into_iter()
+                .map(|row| row.address)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            addresses(&manager),
+            vec![addr_a.to_string(), addr_b.to_string()]
+        );
+        assert_eq!(gauge_value(&metrics, "bmp_collector_connected", addr_a), 0);
+        assert_eq!(gauge_value(&metrics, "bmp_collector_connected", addr_b), 0);
+
+        let id_a = manager
+            .collectors
+            .iter()
+            .find(|collector| collector.addr == addr_a)
+            .unwrap()
+            .id;
+        let guard = manager
+            .status
+            .claim_client(id_a, &addr_a.to_string())
+            .unwrap();
+        guard.failed("bootstrap acknowledgement timed out");
+
+        // A delayed connect event whose client already gave up must not clear
+        // the recorded bootstrap timeout error.
+        let (sender, _collector_rx) = mpsc::channel(4);
+        let (bootstrap, bootstrap_rx) = tokio::sync::oneshot::channel();
+        drop(bootstrap_rx);
+        manager
+            .handle_collector_connected(id_a, addr_a, sender, bootstrap)
+            .await;
+        let row_a = manager
+            .status
+            .snapshot()
+            .into_iter()
+            .find(|row| row.address == addr_a.to_string())
+            .unwrap();
+        assert!(!row_a.connected);
+        assert_eq!(
+            row_a.last_error.as_deref(),
+            Some("bootstrap acknowledgement timed out")
+        );
+        assert_eq!(gauge_value(&metrics, "bmp_collector_connected", addr_a), 0);
+
+        // Reorder and insert: publication follows the new configuration order
+        // while the surviving collector keeps its state.
+        let spec_c = bmp_spec(addr_c, "c");
+        apply_specs(&mut manager, vec![spec_c.clone(), spec_b, spec_a]).await;
+        assert_eq!(
+            addresses(&manager),
+            vec![addr_c.to_string(), addr_b.to_string(), addr_a.to_string()]
+        );
+        let snapshot = manager.status.snapshot();
+        assert_eq!(
+            snapshot[2].last_error.as_deref(),
+            Some("bootstrap acknowledgement timed out")
+        );
+        assert_eq!(gauge_value(&metrics, "bmp_collector_connected", addr_c), 0);
+        assert_eq!(gauge_value(&metrics, "bmp_collector_connected", addr_a), 0);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn live_collector_changes_seed_move_and_reap_connected_gauge() {
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let metrics = BgpMetrics::new();
+        let mut manager = BmpManager::new(event_rx, control_rx, Vec::new(), metrics.clone());
+        let addr_a = collector_addr(0);
+        let addr_b = collector_addr(1);
+        apply_specs(&mut manager, vec![bmp_spec(addr_a, "a")]).await;
+        assert_eq!(gauge_value(&metrics, "bmp_collector_connected", addr_a), 0);
+        assert_eq!(manager.status.snapshot().len(), 1);
+
+        apply_specs(&mut manager, vec![bmp_spec(addr_b, "b")]).await;
+        assert!(!collector_series_exists(
+            &metrics,
+            "bmp_collector_connected",
+            addr_a
+        ));
+        assert_eq!(gauge_value(&metrics, "bmp_collector_connected", addr_b), 0);
+        assert_eq!(
+            manager.status.snapshot(),
+            vec![crate::BmpCollectorStatus {
+                address: addr_b.to_string(),
+                connected: false,
+                last_error: None,
+            }]
+        );
     }
 
     #[tokio::test]
@@ -4162,8 +4321,8 @@ mod tests {
         manager.handle_dump_done(&flushed);
     }
 
-    #[test]
-    fn manager_drop_reaps_only_its_exact_collector_series() {
+    #[tokio::test(start_paused = true)]
+    async fn manager_drop_reaps_only_its_exact_collector_series() {
         let metrics = BgpMetrics::new();
         let addr0 = collector_addr(0);
         let addr1 = collector_addr(1);
@@ -4179,14 +4338,36 @@ mod tests {
         }
         let (_event_tx, event_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
-        let manager = BmpManager::new(
+        let mut manager = BmpManager::new(
             event_rx,
             control_rx,
             vec![(addr0, loc_rib_filter(), BmpVersion::V3)],
             metrics.clone(),
         );
+        // Held messages that wait for room when the manager goes.
+        let (collector_tx, mut collector_rx) = mpsc::channel(2);
+        collector_tx.try_send(Bytes::new()).unwrap();
+        let rows = shared_rows(vec![(0, Bytes::new()); 2].into());
+        let flush = FlushForwarder {
+            collector_tx,
+            generation: Arc::new(AtomicU64::new(1)),
+            dump_generation: 1,
+            depth: Some((metrics.clone(), addr0.to_string())),
+        };
+        let done_tx = manager.dump_done_tx.clone();
+        let task = tokio::spawn(flush_held_post(flush, Arc::clone(&rows), done_tx, 0));
+        let dump = ActiveDump {
+            generation: 1,
+            task,
+            rows,
+        };
+        manager.active_dumps.insert(0, dump);
+        tokio::task::yield_now().await;
 
         drop(manager);
+        collector_rx.recv().await.unwrap();
+        tokio::time::sleep(LOC_RIB_DUMP_SEND_TIMEOUT).await;
+        assert!(collector_rx.try_recv().is_err(), "the flush went on");
 
         for name in [
             "bmp_loc_rib_dump_live_buffer_depth",

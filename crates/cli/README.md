@@ -334,6 +334,7 @@ rbgp rpki list 192.0.2.0/24 --below --origin-asn 64496
 rbgp rpki aspa 64496                     # merged providers, presence and truncation
 rbgp rpki verify-path --role peer --neighbor-asn 64496 "64496 64497"
 rbgp rpki caches                             # configured caches + accepted RTR epochs
+rbgp bmp                                     # configured BMP collectors + connection state
 ```
 
 `rbgp peer-group set NAME --from-file FILE` replaces the named group with the
@@ -376,6 +377,16 @@ time left. It starts at the configured interval. A nonzero Expire in End
 of Data replaces it. Both are capped at two days and by `max_expire_interval`
 if set. The data expires when `Age(s)` reaches that
 interval. JSON has it as `effective_expire_seconds`, `null` from an older daemon.
+
+In `bmp`, `Address` is the configured collector socket address in canonical
+form, the same value as the `collector` label on the BMP metrics. `State` is
+`connected` while the daemon has an established BMP connection and
+`disconnected` otherwise. Below a disconnected collector, a `Last error: ...`
+line says why the last attempt failed or the last connection ended. In JSON
+this is `last_error`. It is `null` while connected, before any failure, and
+when the daemon ended the connection, for example to send its tables again.
+`bmp` is unversioned JSON and `--json-version` does not apply. A daemon that
+predates `BmpService.ListCollectors` returns `UNIMPLEMENTED`.
 
 When the RIB takes more than two seconds or is unavailable, `neighbor`
 (alias `summary`) and peer detail still show managed sessions. `Tx Pfx` shows

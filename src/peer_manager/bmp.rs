@@ -132,7 +132,8 @@ impl Runtime {
                 loc,
             )
             .with_rib_in_post(post)
-            .with_live_collectors(control.clone(), update_rx);
+            .with_live_collectors(control.clone(), update_rx)
+            .with_collector_status(owner.bmp_status.clone());
         Self {
             wanted: None,
             active: all_views(None),
@@ -217,6 +218,14 @@ impl PeerManager {
         self
     }
 
+    pub(crate) fn with_bmp_collector_status(
+        mut self,
+        status: rustbgpd_bmp::BmpCollectorStatusHandle,
+    ) -> Self {
+        self.bmp_status = status;
+        self
+    }
+
     // New sessions take the active views, not a staged config or a source
     // change still waiting behind routes in the RIB. The sweep below includes
     // every session admitted while the RIB was catching up.
@@ -259,7 +268,7 @@ impl PeerManager {
             || old.rib_out_post != new.rib_out_post;
         let sources =
             superseded || old.loc_rib != new.loc_rib || old.rib_in_post != new.rib_in_post;
-        let retire = superseded || (self.bmp_tx.is_some() && (sessions || sources));
+        let retire = superseded || sessions || sources;
         runtime.wanted = next.cloned();
         if !sessions {
             runtime.active = new;
@@ -274,6 +283,7 @@ impl PeerManager {
         runtime.work = Some(Box::pin(async move {
             // Retire consumers before disabling a tap. Keep survivors, and
             // never subscribe a new collector before its sources are ready.
+            // This also lists the new ones, so that they show as disconnected.
             if retire {
                 reconcile(&updates, &target, true).await;
             }

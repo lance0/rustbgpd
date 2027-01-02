@@ -6396,6 +6396,7 @@ async fn run<T>(
         .as_ref()
         .map(|(_, rx)| host_ipv6_runtime::spawn(rx.clone(), running_interface_only_rx.clone()));
 
+    let bmp_collector_status = rustbgpd_bmp::BmpCollectorStatusHandle::new(metrics.clone());
     let peer_mgr = PeerManager::new_with_config(
         peer_mgr_rx,
         peer_mgr_internal_rx,
@@ -6410,6 +6411,7 @@ async fn run<T>(
         config.clone(),
     )
     .with_live_bmp(rib_query_tx.clone())
+    .with_bmp_collector_status(bmp_collector_status.clone())
     .with_local_forwarding_state(local_forwarding_state.clone())
     .with_fleet_ingest(fleet_ingest)
     .with_readiness_queries(peer_mgr_readiness_rx)
@@ -7354,6 +7356,20 @@ async fn run<T>(
             Arc::new(move || rx.borrow().clone())
         },
         rpki_cache_queries,
+        bmp_collector_snapshot: {
+            let status = bmp_collector_status;
+            Arc::new(move || {
+                status
+                    .snapshot()
+                    .into_iter()
+                    .map(|row| rustbgpd_api::bmp_service::BmpCollectorStatus {
+                        address: row.address,
+                        connected: row.connected,
+                        last_error: row.last_error,
+                    })
+                    .collect()
+            })
+        },
         mrt_trigger_tx,
         evpn_originated_local_mac_count: {
             let counts = evpn_originated_local_mac_counts.clone();

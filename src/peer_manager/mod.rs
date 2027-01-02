@@ -987,6 +987,8 @@ pub struct PeerManager {
     fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
     bmp_queries: Option<mpsc::Sender<RibUpdate>>,
     bmp_runtime: Option<Box<bmp::Runtime>>,
+    /// Shared collector status snapshot for the gRPC/CLI surface.
+    bmp_status: rustbgpd_bmp::BmpCollectorStatusHandle,
     /// Optional BMP event sender (None when BMP not configured).
     bmp_tx: Option<mpsc::Sender<BmpEvent>>,
     /// RPKI/ASPA validation snapshot receiver, cloned to each peer session.
@@ -2490,6 +2492,7 @@ impl PeerManager {
         validation_rx: Option<watch::Receiver<rustbgpd_rpki::ValidationSnapshot>>,
         current_config: Config,
     ) -> Self {
+        let bmp_status = rustbgpd_bmp::BmpCollectorStatusHandle::new(metrics.clone());
         let (session_notify_tx, session_notify_rx) = session_notification_channel(metrics.clone());
         let (session_lifecycle_tx, session_lifecycle_rx) = mpsc::channel(4096);
         let (session_notification_event_tx, session_notification_event_rx) = mpsc::channel(4096);
@@ -2561,6 +2564,7 @@ impl PeerManager {
             bmp_tx,
             bmp_queries: None,
             bmp_runtime: None,
+            bmp_status,
             validation_rx,
             session_notify_tx,
             session_notify_rx,

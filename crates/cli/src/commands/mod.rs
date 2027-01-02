@@ -1,4 +1,5 @@
 pub mod bfd;
+pub mod bmp;
 pub mod conditional_advertisement;
 pub mod config;
 pub mod control;

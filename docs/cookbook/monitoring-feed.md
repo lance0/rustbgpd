@@ -189,9 +189,12 @@ $ rbgp neighbor
 chunked Loc-RIB dump and its End-of-RIB (`loc_rib` only), the per-neighbor
 post-policy Adj-RIB-In table and its End-of-RIB markers (`rib_in_post` only),
 then live RouteMonitoring deltas for every selected view. Changes can also
-come between the rows of a table. From the daemon side the
-collector connection state is visible in the logs (`log_format = "json"`) and
-the BMP metrics below. Periodic peer Stats Reports also carry RFC 9972
+come between the rows of a table. From the daemon side each collector's
+connection state is in `bmp_collector_connected{collector}` (`1` connected, `0`
+not connected), in `rbgp bmp` with the last connection error, and in the logs
+(`log_format = "json"`). The `collector` label is the configured socket address
+including port, and the series is removed when a live change removes the
+collector. Periodic peer Stats Reports also carry RFC 9972
 post-policy accepted-route gauges, exact type-22 IPv4/IPv6-unicast policy
 reject counts, and exact per-path RPKI Invalid/Valid/NotFound types 35/36/37.
 The RPKI rows cover negotiated IPv4/IPv6-unicast families, count every
@@ -304,6 +307,7 @@ Check the collector for Peer Up and route messages. Key series:
 | Metric | Meaning |
 |--------|---------|
 | `bgp_event_stream_lagged_total{service,source}` | events missed by a subscriber or shared FIB or BFD bridge; each warned consumer reopens its watch, then re-reads state |
+| `bmp_collector_connected{collector}` | per-collector connection state: `1` while connected, `0` at startup and while disconnected; present from startup for each configured collector and removed when a live change removes it. Check `rbgp bmp` for the last connection error |
 | `bmp_collector_drops_total` | per-collector queue/dump failures; live fan-out Full/Closed automatically resets only that collector generation, replays cached Peer Up state, and rebuilds configured Loc-RIB state after the one-second reconnect |
 | `bmp_source_drops_total` | per-peer BMP events dropped at the source tap: `channel_full` and `channel_closed` for the session and peer-manager channel, `state_query_timeout` and `no_stats_available` for an omitted periodic stats report, `encode_error` for a received route missing from a pre-policy table, and `batch_over_limit` or `rib_in_post_channel_full` for lost post-policy changes (collectors reconnect for a fresh table). `rib_in_post_channel_closed` means the BMP manager stopped. Check the daemon logs and restart rustbgpd to restore collection |
 | `bmp_loc_rib_source_drops_total` | Loc-RIB events lost before fan-out. An `encode_error` replaces an announcement with a withdrawal, even on a fresh dump. Check the selected route and the daemon log |

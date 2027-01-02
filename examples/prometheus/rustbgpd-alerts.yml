@@ -1332,6 +1332,23 @@ groups:
             an unencodable announcement even on a new dump. Channel loss of a
             route resets Loc-RIB connections; a lost stats report skips one sample.
 
+      - alert: BmpCollectorDisconnected
+        # Connectivity: the gauge is 1 while connected and 0 from startup or
+        # after a disconnect. A live config change that removes the collector
+        # removes the series, which resolves the alert.
+        expr: bmp_collector_connected == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "BMP collector {{ $labels.collector }} is disconnected"
+          description: >-
+            rustbgpd on {{ $labels.instance }} has had no BMP connection to
+            collector {{ $labels.collector }} for 5 minutes. Run rbgp bmp for
+            the daemon's connection state and last connection error, and check
+            the collector and the path to it. BGP sessions and routing are
+            unaffected; BMP monitoring is missing for this collector.
+
       - alert: BmpCollectorDrops
         # Messages discarded toward one collector, in fan_out (its outbound
         # channel is full or closed) or loc_rib_dump (the bounded live buffer

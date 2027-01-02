@@ -17,6 +17,7 @@ use tonic::{Code, Request, Response, Status};
 
 use rustbgpd_api::proto as server_proto;
 use rustbgpd_api::proto::bfd_service_server::BfdServiceServer;
+use rustbgpd_api::proto::bmp_service_server::BmpServiceServer;
 use rustbgpd_api::proto::config_service_server::ConfigServiceServer;
 use rustbgpd_api::proto::control_service_server::ControlServiceServer;
 use rustbgpd_api::proto::event_service_server::EventServiceServer;
@@ -145,6 +146,8 @@ struct GateErrorInfo {
 #[derive(Default)]
 pub(crate) struct MockState {
     pub(crate) bfd_calls: AtomicUsize,
+    pub(crate) bmp_calls: AtomicUsize,
+    pub(crate) bmp_collectors: Mutex<Vec<server_proto::BmpCollectorState>>,
     pub(crate) liveness_calls: AtomicUsize,
     pub(crate) health_calls: AtomicUsize,
     pub(crate) health_daemon_version: Mutex<Option<String>>,
@@ -622,6 +625,9 @@ pub(crate) async fn spawn_mock_server(auth_token: Option<&str>) -> MockServerHan
     let bfd = MockBfdService {
         state: Arc::clone(&state),
     };
+    let bmp = MockBmpService {
+        state: Arc::clone(&state),
+    };
     let neighbor = MockNeighborService {
         state: Arc::clone(&state),
     };
@@ -662,6 +668,7 @@ pub(crate) async fn spawn_mock_server(auth_token: Option<&str>) -> MockServerHan
                 interceptor.clone(),
             ))
             .add_service(BfdServiceServer::with_interceptor(bfd, interceptor.clone()))
+            .add_service(BmpServiceServer::with_interceptor(bmp, interceptor.clone()))
             .add_service(NeighborServiceServer::with_interceptor(
                 neighbor,
                 interceptor.clone(),
@@ -728,6 +735,9 @@ pub(crate) async fn spawn_mock_uds_server(
     let bfd = MockBfdService {
         state: Arc::clone(&state),
     };
+    let bmp = MockBmpService {
+        state: Arc::clone(&state),
+    };
     let neighbor = MockNeighborService {
         state: Arc::clone(&state),
     };
@@ -768,6 +778,7 @@ pub(crate) async fn spawn_mock_uds_server(
                 interceptor.clone(),
             ))
             .add_service(BfdServiceServer::with_interceptor(bfd, interceptor.clone()))
+            .add_service(BmpServiceServer::with_interceptor(bmp, interceptor.clone()))
             .add_service(NeighborServiceServer::with_interceptor(
                 neighbor,
                 interceptor.clone(),
@@ -1292,6 +1303,23 @@ impl rustbgpd_api::proto::global_service_server::GlobalService for MockGlobalSer
             tcp_ao_detail: String::new(),
             policy_generation_loaded_timestamp_seconds: 1_700_000_000,
             bound_listeners: Vec::new(),
+        }))
+    }
+}
+
+struct MockBmpService {
+    state: Arc<MockState>,
+}
+
+#[tonic::async_trait]
+impl rustbgpd_api::proto::bmp_service_server::BmpService for MockBmpService {
+    async fn list_collectors(
+        &self,
+        _request: Request<server_proto::ListBmpCollectorsRequest>,
+    ) -> Result<Response<server_proto::ListBmpCollectorsResponse>, Status> {
+        self.state.bmp_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(server_proto::ListBmpCollectorsResponse {
+            collectors: self.state.bmp_collectors.lock().await.clone(),
         }))
     }
 }

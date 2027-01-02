@@ -7,6 +7,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::tests::{collector_series_exists, gauge_value};
 use super::*;
+use crate::BmpCollectorStatus;
 
 struct AbortWitness(Arc<AtomicUsize>);
 
@@ -20,6 +21,7 @@ struct LiveHarness {
     event_tx: mpsc::Sender<BmpEvent>,
     control_tx: mpsc::Sender<BmpControlEvent>,
     updates_tx: mpsc::Sender<CollectorUpdate>,
+    status: BmpCollectorStatusHandle,
     manager: tokio::task::JoinHandle<()>,
 }
 
@@ -60,12 +62,15 @@ fn spawn_live(metrics: BgpMetrics) -> LiveHarness {
     let (event_tx, event_rx) = mpsc::channel(64);
     let (control_tx, control_rx) = mpsc::channel(64);
     let (updates_tx, updates_rx) = mpsc::channel(16);
+    let status = BmpCollectorStatusHandle::new(metrics.clone());
     let manager = BmpManager::new(event_rx, control_rx, Vec::new(), metrics)
-        .with_live_collectors(control_tx.clone(), updates_rx);
+        .with_live_collectors(control_tx.clone(), updates_rx)
+        .with_collector_status(status.clone());
     LiveHarness {
         event_tx,
         control_tx,
         updates_tx,
+        status,
         manager: tokio::spawn(manager.run()),
     }
 }
@@ -78,13 +83,16 @@ fn spawn_live_with_loc_rib(
     let (event_tx, event_rx) = mpsc::channel(64);
     let (control_tx, control_rx) = mpsc::channel(64);
     let (updates_tx, updates_rx) = mpsc::channel(16);
+    let status = BmpCollectorStatusHandle::new(metrics.clone());
     let manager = BmpManager::new(event_rx, control_rx, Vec::new(), metrics)
         .with_live_collectors(control_tx.clone(), updates_rx)
-        .with_loc_rib(cfg, dump_tx);
+        .with_loc_rib(cfg, dump_tx)
+        .with_collector_status(status.clone());
     LiveHarness {
         event_tx,
         control_tx,
         updates_tx,
+        status,
         manager: tokio::spawn(manager.run()),
     }
 }
@@ -391,7 +399,9 @@ async fn live_replacement_waits_for_retiring_client_and_never_reuses_ids() {
     );
 
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-    manager.apply_live_collectors(Vec::new(), ack_tx).await;
+    manager
+        .apply_live_collectors(Vec::new(), false, ack_tx)
+        .await;
     tokio::time::timeout(Duration::from_secs(1), ack_rx)
         .await
         .unwrap()
@@ -405,7 +415,9 @@ async fn live_replacement_waits_for_retiring_client_and_never_reuses_ids() {
     );
 
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-    manager.apply_live_collectors(vec![new_spec], ack_tx).await;
+    manager
+        .apply_live_collectors(vec![new_spec], false, ack_tx)
+        .await;
     tokio::time::timeout(Duration::from_secs(1), ack_rx)
         .await
         .unwrap()
@@ -468,7 +480,7 @@ async fn a_slow_retiring_client_delays_only_its_own_address() {
         live_spec(other, BmpVersion::V3, "new"),
     ];
     let (ack_tx, _ack) = tokio::sync::oneshot::channel();
-    manager.apply_live_collectors(target, ack_tx).await;
+    manager.apply_live_collectors(target, false, ack_tx).await;
     assert!(
         manager.clients.contains_key(&2),
         "another address starts at once"
@@ -506,6 +518,7 @@ async fn live_updates_close_stops_clients_with_shutdown_termination() {
         control_tx,
         updates_tx,
         manager,
+        ..
     } = harness;
     drop(updates_tx);
     assert_eq!(
@@ -566,13 +579,17 @@ async fn live_last_removal_keeps_peers_until_their_sessions_end() {
     let spec = live_spec(addr, BmpVersion::V3, "cache");
 
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-    manager.apply_live_collectors(vec![spec], ack_tx).await;
+    manager
+        .apply_live_collectors(vec![spec], false, ack_tx)
+        .await;
     ack_rx.await.unwrap();
     manager.handle_event(&peer_up_event()).await;
     assert_eq!(manager.peer_up_cache.len(), 1);
 
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-    manager.apply_live_collectors(Vec::new(), ack_tx).await;
+    manager
+        .apply_live_collectors(Vec::new(), false, ack_tx)
+        .await;
     ack_rx.await.unwrap();
     assert!(manager.collectors.is_empty());
     assert_eq!(manager.peer_up_cache.len(), 1);
@@ -591,7 +608,7 @@ async fn live_last_removal_keeps_peers_until_their_sessions_end() {
     let replacement = live_spec(addr, BmpVersion::V4, "cache2");
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
     manager
-        .apply_live_collectors(vec![replacement], ack_tx)
+        .apply_live_collectors(vec![replacement], false, ack_tx)
         .await;
     ack_rx.await.unwrap();
     assert_eq!(manager.collectors[0].id, 1);
@@ -655,4 +672,361 @@ async fn live_client_shutdown_uses_one_aggregate_deadline() {
         BMP_CLIENT_STOP_DEADLINE
     );
     assert!(manager.clients.is_empty());
+}
+
+async fn wait_for(mut condition: impl FnMut() -> bool) {
+    for _ in 0..400 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(condition(), "condition was not reached before the timeout");
+}
+
+/// The connected gauge is present from the configured collector set, follows
+/// live connection transitions, is reaped on live removal, and moves to the
+/// new address on an address change.
+#[tokio::test]
+async fn live_collector_connected_gauge_and_status_follow_live_changes() {
+    let (listener_a, addr_a) = bind_listener().await;
+    let (listener_b, addr_b) = bind_listener().await;
+    let metrics = BgpMetrics::new();
+    let harness = spawn_live(metrics.clone());
+    let spec_a = live_spec(addr_a, BmpVersion::V3, "a");
+    harness.apply(vec![spec_a.clone()]).await;
+
+    assert!(
+        collector_series_exists(&metrics, "bmp_collector_connected", addr_a),
+        "collector gauge must be present for the configured collector"
+    );
+
+    let mut stream_a = accept_within(&listener_a).await;
+    assert_eq!(read_bmp(&mut stream_a).await, initiation(&spec_a));
+    wait_for(|| {
+        gauge_value(&metrics, "bmp_collector_connected", addr_a) == 1
+            && harness
+                .status
+                .snapshot()
+                .first()
+                .is_some_and(|row| row.connected)
+    })
+    .await;
+    assert_eq!(
+        harness.status.snapshot(),
+        vec![BmpCollectorStatus {
+            address: addr_a.to_string(),
+            connected: true,
+            last_error: None,
+        }]
+    );
+
+    // Changing the address retires the old collector (with its series) and
+    // configures the new one.
+    let spec_b = live_spec(addr_b, BmpVersion::V3, "b");
+    harness.apply(vec![spec_b.clone()]).await;
+    assert!(
+        !collector_series_exists(&metrics, "bmp_collector_connected", addr_a),
+        "removed collector gauge survived the live change"
+    );
+    assert!(
+        collector_series_exists(&metrics, "bmp_collector_connected", addr_b),
+        "new collector gauge is missing"
+    );
+    let mut stream_b = accept_within(&listener_b).await;
+    assert_eq!(read_bmp(&mut stream_b).await, initiation(&spec_b));
+    wait_for(|| {
+        gauge_value(&metrics, "bmp_collector_connected", addr_b) == 1
+            && harness
+                .status
+                .snapshot()
+                .first()
+                .is_some_and(|row| row.connected && row.address == addr_b.to_string())
+    })
+    .await;
+
+    // Removing the collector removes both the gauge and the status row.
+    harness.apply(Vec::new()).await;
+    assert!(
+        !collector_series_exists(&metrics, "bmp_collector_connected", addr_b),
+        "removed collector gauge survived removal"
+    );
+    assert_eq!(harness.status.snapshot(), Vec::new());
+    drop(stream_a);
+    drop(stream_b);
+    harness.shutdown().await;
+}
+
+/// A failed connection records its reason on the collector's status row,
+/// while the gauge stays 0 and the series remains present.
+#[tokio::test]
+async fn live_collector_connect_failure_is_visible_in_status() {
+    let (listener, addr) = bind_listener().await;
+    drop(listener);
+    let metrics = BgpMetrics::new();
+    let harness = spawn_live(metrics.clone());
+    let spec = live_spec(addr, BmpVersion::V3, "down");
+    harness.apply(vec![spec]).await;
+    wait_for(|| {
+        harness
+            .status
+            .snapshot()
+            .first()
+            .is_some_and(|row| !row.connected && row.last_error.is_some())
+    })
+    .await;
+    let error = harness.status.snapshot()[0].last_error.clone().unwrap();
+    assert!(
+        error.contains("refused") || error.contains("Connection"),
+        "unexpected error text: {error}"
+    );
+    assert_eq!(gauge_value(&metrics, "bmp_collector_connected", addr), 0);
+    assert!(collector_series_exists(
+        &metrics,
+        "bmp_collector_connected",
+        addr
+    ));
+    harness.shutdown().await;
+}
+
+/// A collector that fails once and then accepts a connection becomes
+/// connected and clears its recorded error.
+#[tokio::test]
+async fn live_collector_connect_failure_then_success_clears_error() {
+    let (listener, addr) = bind_listener().await;
+    drop(listener);
+    let metrics = BgpMetrics::new();
+    let harness = spawn_live(metrics.clone());
+    let spec = live_spec(addr, BmpVersion::V3, "recover");
+    harness.apply(vec![spec.clone()]).await;
+    wait_for(|| {
+        harness
+            .status
+            .snapshot()
+            .first()
+            .is_some_and(|row| !row.connected && row.last_error.is_some())
+    })
+    .await;
+    assert_eq!(gauge_value(&metrics, "bmp_collector_connected", addr), 0);
+
+    let listener = TcpListener::bind(addr).await.unwrap();
+    let mut stream = accept_within(&listener).await;
+    assert_eq!(read_bmp(&mut stream).await, initiation(&spec));
+    wait_for(|| {
+        gauge_value(&metrics, "bmp_collector_connected", addr) == 1
+            && harness
+                .status
+                .snapshot()
+                .first()
+                .is_some_and(|row| row.connected && row.last_error.is_none())
+    })
+    .await;
+    assert_eq!(
+        harness.status.snapshot(),
+        vec![BmpCollectorStatus {
+            address: addr.to_string(),
+            connected: true,
+            last_error: None,
+        }]
+    );
+    drop(stream);
+    drop(listener);
+    harness.shutdown().await;
+}
+
+/// An idle collector close disconnects the client and clears both surfaces
+/// without an outgoing write or a control-channel notification.
+#[tokio::test]
+async fn live_collector_idle_eof_marks_disconnected_and_gauge_zero() {
+    let (listener, addr) = bind_listener().await;
+    let metrics = BgpMetrics::new();
+    let harness = spawn_live(metrics.clone());
+    let spec = live_spec(addr, BmpVersion::V3, "idle");
+    harness.apply(vec![spec.clone()]).await;
+    let mut stream = accept_within(&listener).await;
+    assert_eq!(read_bmp(&mut stream).await, initiation(&spec));
+    wait_for(|| gauge_value(&metrics, "bmp_collector_connected", addr) == 1).await;
+    drop(stream);
+    drop(listener);
+    wait_for(|| {
+        gauge_value(&metrics, "bmp_collector_connected", addr) == 0
+            && harness.status.snapshot().first().is_some_and(|row| {
+                !row.connected
+                    && row.last_error.as_deref() == Some("collector closed the connection")
+            })
+    })
+    .await;
+    harness.shutdown().await;
+}
+
+/// While a change waits for its sources, the list already shows the new
+/// collectors, and a collector that stays keeps its connection.
+#[tokio::test]
+async fn live_change_lists_collectors_that_still_wait_for_their_sources() {
+    let (kept_listener, kept_addr) = bind_listener().await;
+    let (_changed_listener, changed_addr) = bind_listener().await;
+    let (_added_listener, added_addr) = bind_listener().await;
+    let metrics = BgpMetrics::new();
+    let harness = spawn_live(metrics.clone());
+    let kept = live_spec(kept_addr, BmpVersion::V3, "kept");
+    harness
+        .apply(vec![
+            kept.clone(),
+            live_spec(changed_addr, BmpVersion::V3, "old"),
+        ])
+        .await;
+    let _stream = accept_within(&kept_listener).await;
+    wait_for(|| {
+        gauge_value(&metrics, "bmp_collector_connected", kept_addr) == 1
+            && gauge_value(&metrics, "bmp_collector_connected", changed_addr) == 1
+    })
+    .await;
+
+    let target = vec![
+        live_spec(added_addr, BmpVersion::V3, "added"),
+        live_spec(changed_addr, BmpVersion::V4, "new"),
+        kept,
+    ];
+    harness.update(target, true).await;
+    let rows: Vec<_> = harness
+        .status
+        .snapshot()
+        .into_iter()
+        .map(|row| (row.address, row.connected))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (added_addr.to_string(), false),
+            (changed_addr.to_string(), false),
+            (kept_addr.to_string(), true),
+        ]
+    );
+    for (addr, value) in [(added_addr, 0), (changed_addr, 0), (kept_addr, 1)] {
+        assert!(collector_series_exists(
+            &metrics,
+            "bmp_collector_connected",
+            addr
+        ));
+        assert_eq!(
+            gauge_value(&metrics, "bmp_collector_connected", addr),
+            value
+        );
+    }
+    assert!(
+        collector_series_exists(&metrics, "bmp_replay_attempts_total", changed_addr),
+        "a changed collector keeps its counters"
+    );
+    harness.shutdown().await;
+}
+
+/// Same-address replacement starts a fresh row; the retired client's drop
+/// cannot clear the replacement's connected state.
+#[tokio::test]
+async fn live_same_address_replacement_keeps_new_connected_state() {
+    let (listener, addr) = bind_listener().await;
+    let metrics = BgpMetrics::new();
+    let harness = spawn_live(metrics.clone());
+    let old_spec = live_spec(addr, BmpVersion::V3, "old");
+    harness.apply(vec![old_spec.clone()]).await;
+    let mut old_stream = accept_within(&listener).await;
+    assert_eq!(read_bmp(&mut old_stream).await, initiation(&old_spec));
+    wait_for(|| gauge_value(&metrics, "bmp_collector_connected", addr) == 1).await;
+
+    let new_spec = live_spec(addr, BmpVersion::V3, "new");
+    harness.apply(vec![new_spec.clone()]).await;
+    let mut new_stream = accept_within(&listener).await;
+    assert_eq!(read_bmp(&mut new_stream).await, initiation(&new_spec));
+    assert_eq!(
+        read_bmp(&mut old_stream).await,
+        termination(4, "collector removed from configuration", old_spec.version)
+    );
+    wait_for(|| {
+        gauge_value(&metrics, "bmp_collector_connected", addr) == 1
+            && harness
+                .status
+                .snapshot()
+                .first()
+                .is_some_and(|row| row.connected)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(gauge_value(&metrics, "bmp_collector_connected", addr), 1);
+    assert!(harness.status.snapshot()[0].connected);
+    drop(new_stream);
+    drop(listener);
+    harness.shutdown().await;
+}
+
+/// A Loc-RIB live-buffer overflow fences the collector generation. The
+/// client ends the connection and clears both surfaces even though the
+/// manager rejects the late disconnect notification as stale.
+#[tokio::test]
+async fn live_loc_rib_overflow_fence_clears_connected_state() {
+    let (listener, addr) = bind_listener().await;
+    let metrics = BgpMetrics::new();
+    let (dump_tx, mut dump_rx) = mpsc::channel::<BmpDumpRequest>(4);
+    let harness = spawn_live_with_loc_rib(metrics.clone(), loc_rib_config(), dump_tx);
+    let mut spec = live_spec(addr, BmpVersion::V3, "overflow");
+    spec.filter.loc_rib = true;
+    spec.reconnect_interval = 30;
+    harness.apply(vec![spec.clone()]).await;
+    let mut stream = accept_within(&listener).await;
+    assert_eq!(read_bmp(&mut stream).await, initiation(&spec));
+    let _peer_up = tokio::time::timeout(Duration::from_secs(2), read_bmp(&mut stream))
+        .await
+        .expect("Loc-RIB Peer Up bootstrap");
+    let _dump_request = tokio::time::timeout(Duration::from_secs(2), dump_rx.recv())
+        .await
+        .expect("initial Loc-RIB dump request")
+        .expect("dump request channel closed");
+    wait_for(|| gauge_value(&metrics, "bmp_collector_connected", addr) == 1).await;
+
+    for _ in 0..LOC_RIB_DUMP_LIVE_BUFFER_CAP {
+        harness
+            .event_tx
+            .send(BmpEvent::LocRibStats { per_family: vec![] })
+            .await
+            .unwrap();
+    }
+    harness
+        .event_tx
+        .send(BmpEvent::LocRibStats { per_family: vec![] })
+        .await
+        .unwrap();
+    wait_for(|| {
+        gauge_value(&metrics, "bmp_collector_connected", addr) == 0
+            && harness
+                .status
+                .snapshot()
+                .first()
+                .is_some_and(|row| !row.connected)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(gauge_value(&metrics, "bmp_collector_connected", addr), 0);
+    drop(stream);
+    drop(listener);
+    harness.shutdown().await;
+}
+
+/// Coordinated shutdown reaps the configured status row and gauge.
+#[tokio::test]
+async fn live_manager_shutdown_leaves_no_connected_collector_state() {
+    let (listener, addr) = bind_listener().await;
+    let metrics = BgpMetrics::new();
+    let harness = spawn_live(metrics.clone());
+    let spec = live_spec(addr, BmpVersion::V3, "shutdown");
+    harness.apply(vec![spec.clone()]).await;
+    let mut stream = accept_within(&listener).await;
+    assert_eq!(read_bmp(&mut stream).await, initiation(&spec));
+    wait_for(|| gauge_value(&metrics, "bmp_collector_connected", addr) == 1).await;
+    let status = harness.status.clone();
+    harness.shutdown().await;
+    assert_eq!(status.snapshot(), Vec::new());
+    assert!(!collector_series_exists(
+        &metrics,
+        "bmp_collector_connected",
+        addr
+    ));
 }

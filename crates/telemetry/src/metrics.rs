@@ -1516,6 +1516,7 @@ struct BgpMetricsInner {
     bmp_source_drops: PeerCounterVec,
     bmp_loc_rib_source_drops: IntCounterVec,
     bmp_collector_drops: IntCounterVec,
+    bmp_collector_connected: IntGaugeVec,
     bmp_replay_attempts: IntCounterVec,
     bmp_control_event_drops: IntCounterVec,
     bmp_loc_rib_dump_live_buffer_depth: IntGaugeVec,
@@ -4104,6 +4105,15 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
+        let bmp_collector_connected = IntGaugeVec::new(
+            Opts::new(
+                "bmp_collector_connected",
+                "Whether the BMP collector connection is established (1 connected, 0 not connected); present from startup for each configured collector and removed when a live change removes it",
+            ),
+            &["collector"],
+        )
+        .expect("valid metric definition");
+
         let bmp_replay_attempts = IntCounterVec::new(
             Opts::new(
                 "bmp_replay_attempts_total",
@@ -4981,6 +4991,9 @@ impl BgpMetrics {
             .register(Box::new(bmp_collector_drops.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(bmp_collector_connected.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(bmp_replay_attempts.clone()))
             .expect("metric not already registered");
         registry
@@ -5288,6 +5301,7 @@ impl BgpMetrics {
             bmp_source_drops,
             bmp_loc_rib_source_drops,
             bmp_collector_drops,
+            bmp_collector_connected,
             bmp_replay_attempts,
             bmp_control_event_drops,
             bmp_loc_rib_dump_live_buffer_depth,
@@ -9247,6 +9261,14 @@ impl BgpMetrics {
             .inc_by(count);
     }
 
+    /// Publish whether the BMP collector connection is established.
+    pub fn set_bmp_collector_connected(&self, collector: &str, connected: bool) {
+        self.0
+            .bmp_collector_connected
+            .with_label_values(&[collector])
+            .set(i64::from(connected));
+    }
+
     /// Record a PeerUp-cache replay attempt for a reconnected BMP collector.
     pub fn record_bmp_replay_attempt(&self, collector: &str) {
         self.0
@@ -9329,9 +9351,14 @@ impl BgpMetrics {
             .remove_label_values(labels);
     }
 
-    /// Seed per-collector BMP drop counters at 0 when a collector starts so
-    /// Prometheus `increase()` alerts see the collector's first drop.
+    /// Seed per-collector BMP drop counters and the connected gauge at 0 when
+    /// a collector starts so Prometheus alerts and the metrics reference see
+    /// the collector before its first connection or drop.
     pub fn seed_bmp_collector_alert_counters(&self, collector: &str) {
+        let _ = self
+            .0
+            .bmp_collector_connected
+            .with_label_values(&[collector]);
         for (phase, reason) in [
             ("fan_out", "channel_full"),
             ("fan_out", "channel_closed"),
@@ -9384,6 +9411,10 @@ impl BgpMetrics {
     /// not keep its series alive in a long-lived registry.
     pub fn reap_bmp_collector_series(&self, collector: &str) {
         Self::reap_label_series_from_vec(&self.0.bmp_collector_drops, &[("collector", collector)]);
+        Self::reap_label_series_from_vec(
+            &self.0.bmp_collector_connected,
+            &[("collector", collector)],
+        );
         Self::reap_label_series_from_vec(&self.0.bmp_replay_attempts, &[("collector", collector)]);
         Self::reap_label_series_from_vec(
             &self.0.bmp_control_event_drops,
@@ -11049,9 +11080,16 @@ mod tests {
             r#"bgp_session_flaps_total{peer="198.51.100.1"} 0"#,
             r#"bmp_collector_drops_total{collector="198.51.100.9:11019",phase="fan_out",reason="channel_full"} 0"#,
             r#"bmp_control_event_drops_total{collector="198.51.100.9:11019",kind="collector_connected",reason="channel_timeout"} 0"#,
+            r#"bmp_collector_connected{collector="198.51.100.9:11019"} 0"#,
         ] {
             assert!(seeded.contains(line), "missing seeded baseline {line}");
         }
+        m.set_bmp_collector_connected(collector, true);
+        assert!(
+            gather_text(&m)
+                .contains(r#"bmp_collector_connected{collector="198.51.100.9:11019"} 1"#),
+            "connected gauge did not update"
+        );
 
         // First loss/error moves each series from 0 to nonzero.
         m.record_event_stream_lagged("watch_events", "route", 100);

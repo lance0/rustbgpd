@@ -27,6 +27,7 @@ use crate::actor_read::KnownPeerQueries;
 use crate::authz::{AuthTier, LOCAL_OPERATOR_PRINCIPAL, PrincipalRole, uds_mode_is_owner_only};
 use crate::authz_runtime::{GrpcAuthAuditContext, GrpcAuthnKind, GrpcAuthzLayer};
 use crate::bfd_service::BfdService;
+use crate::bmp_service::{BmpCollectorSnapshotFn, BmpService};
 use crate::config_service::{ConfigService, MAX_CONFIRM_ID_CHARS, MAX_CONFIRM_TIMEOUT_SECONDS};
 use crate::connect_info::RustbgpdTcpStream;
 use crate::control_service::{ControlService, MrtTriggerTx};
@@ -53,6 +54,7 @@ use crate::peer_types::{
 };
 use crate::policy_service::PolicyService;
 use crate::proto::bfd_service_server::BfdServiceServer;
+use crate::proto::bmp_service_server::BmpServiceServer;
 use crate::proto::config_service_server::ConfigServiceServer;
 use crate::proto::control_service_server::ControlServiceServer;
 use crate::proto::event_service_server::EventServiceServer;
@@ -1289,6 +1291,8 @@ pub struct ServeConfig {
     pub validation_snapshot: ValidationSnapshotFn,
     /// Bounded actor-owned RTR cache inventory query lane.
     pub rpki_cache_queries: Option<crate::rpki_service::CacheQueries>,
+    /// Shared snapshot reader for configured BMP collectors and their state.
+    pub bmp_collector_snapshot: BmpCollectorSnapshotFn,
     /// Optional MRT dump trigger channel (None if MRT not configured).
     pub mrt_trigger_tx: Option<MrtTriggerTx>,
     /// Live count provider for locally-originated Type 2 MAC routes
@@ -1948,6 +1952,7 @@ async fn run_listener(
     let rib_summary_tx = config.rib_summary_tx;
     let validation_snapshot = config.validation_snapshot;
     let rpki_cache_queries = config.rpki_cache_queries;
+    let bmp_collector_snapshot = config.bmp_collector_snapshot;
     let mrt_trigger_tx = config.mrt_trigger_tx;
     let evpn_originated_local_mac_count = config.evpn_originated_local_mac_count;
     let evpn_instance_status_snapshot = config.evpn_instance_status_snapshot;
@@ -2015,6 +2020,7 @@ async fn run_listener(
                 rib_summary_tx,
                 validation_snapshot.clone(),
                 rpki_cache_queries.clone(),
+                bmp_collector_snapshot.clone(),
                 peer_mgr_tx,
                 peer_mgr_readiness_tx,
                 peer_mgr_operator_tx,
@@ -2092,6 +2098,7 @@ async fn run_listener(
                 rib_summary_tx,
                 validation_snapshot,
                 rpki_cache_queries,
+                bmp_collector_snapshot,
                 peer_mgr_tx,
                 peer_mgr_readiness_tx,
                 peer_mgr_operator_tx,
@@ -2176,6 +2183,7 @@ async fn run_tcp_listener(
     rib_summary_tx: mpsc::Sender<RibSummaryQuery>,
     validation_snapshot: ValidationSnapshotFn,
     rpki_cache_queries: Option<crate::rpki_service::CacheQueries>,
+    bmp_collector_snapshot: BmpCollectorSnapshotFn,
     peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
     peer_mgr_readiness_tx: mpsc::Sender<PeerManagerReadinessQuery>,
     peer_mgr_operator_tx: mpsc::Sender<EnqueuedOperatorQuery>,
@@ -2362,6 +2370,10 @@ async fn run_tcp_listener(
         BfdService::with_snapshot(bfd_session_snapshot).with_known_peer_queries(known_peers),
         interceptor.clone(),
     ));
+    routes.add_service(BmpServiceServer::with_interceptor(
+        BmpService::new(bmp_collector_snapshot),
+        interceptor.clone(),
+    ));
     routes.add_service(RpkiServiceServer::with_interceptor(
         RpkiService::new(validation_snapshot).with_cache_queries(rpki_cache_queries),
         interceptor.clone(),
@@ -2532,6 +2544,7 @@ async fn run_uds_listener(
     rib_summary_tx: mpsc::Sender<RibSummaryQuery>,
     validation_snapshot: ValidationSnapshotFn,
     rpki_cache_queries: Option<crate::rpki_service::CacheQueries>,
+    bmp_collector_snapshot: BmpCollectorSnapshotFn,
     peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
     peer_mgr_readiness_tx: mpsc::Sender<PeerManagerReadinessQuery>,
     peer_mgr_operator_tx: mpsc::Sender<EnqueuedOperatorQuery>,
@@ -2663,6 +2676,10 @@ async fn run_uds_listener(
     ));
     routes.add_service(BfdServiceServer::with_interceptor(
         BfdService::with_snapshot(bfd_session_snapshot).with_known_peer_queries(known_peers),
+        interceptor.clone(),
+    ));
+    routes.add_service(BmpServiceServer::with_interceptor(
+        BmpService::new(bmp_collector_snapshot),
         interceptor.clone(),
     ));
     routes.add_service(RpkiServiceServer::with_interceptor(
@@ -5585,6 +5602,13 @@ mod tests {
             "routes.add_service(",
             "RpkiServiceServer::with_interceptor("
         );
+        assert_eq!(source.matches(registration).count(), 2);
+    }
+
+    #[test]
+    fn bmp_service_is_registered_on_tcp_and_uds() {
+        let source = include_str!("server.rs");
+        let registration = concat!("routes.add_service(", "BmpServiceServer::with_interceptor(");
         assert_eq!(source.matches(registration).count(), 2);
     }
 
