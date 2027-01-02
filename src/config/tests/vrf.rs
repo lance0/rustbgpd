@@ -203,7 +203,7 @@ fn a_kernel_table_names_a_table_or_a_vrf() {
 }
 
 #[test]
-fn a_vrf_starts_and_stops_with_the_daemon() {
+fn a_reload_adds_and_removes_vrfs_but_changes_none() {
     let running = parse(&with(&[&blue_neighbor(""), BLUE])).unwrap();
 
     // A new neighbor in a running VRF is an ordinary change.
@@ -213,20 +213,56 @@ fn a_vrf_starts_and_stops_with_the_daemon() {
     assert!(!pin_srv6_runtime_fields(&mut next, &running).is_restart_required());
     assert_eq!(next, wanted);
 
-    // A new VRF waits for a restart, and so does a neighbor in it.
+    // So is a new VRF with a neighbor and a kernel table, and its removal.
     let red = blue_neighbor("").replace("blue", "red");
-    let raw = parse(&with(&[&blue_neighbor(""), &red, BLUE, RED])).unwrap();
-    let mut next = raw.clone();
-    assert!(
-        pin_srv6_runtime_fields(&mut next, &running)
-            .vrfs
-            .is_restart_required()
-    );
-    assert_eq!(next.vrfs, running.vrfs);
-    assert!(next.validate_structure().is_err());
-    let diff = diff_config(&running, &raw);
-    let json = crate::config::config_diff_json_value(&diff);
-    assert_eq!(json["restart_required"]["vrfs_changed"], true);
+    let red_table = fib_table("red", "vrf = \"red\"");
+    let both = parse(&with(&[&blue_neighbor(""), &red, BLUE, RED, &red_table])).unwrap();
+    for (from, to) in [(&running, &both), (&both, &running)] {
+        let mut next = to.clone();
+        let change = pin_srv6_runtime_fields(&mut next, from).vrfs;
+        assert!(change.is_live() && !change.is_restart_required());
+        assert_eq!(&next, to);
+        let json = crate::config::config_diff_json_value(&diff_config(from, to));
+        assert_eq!(json["restart_required"]["vrfs_changed"], false);
+    }
+
+    // Another device or table for a running VRF waits for a restart. So does
+    // a new VRF that takes the device or table of a running one, with its
+    // neighbors.
+    let green = BLUE.replace("\"blue\"", "\"green\"");
+    for (wanted, known) in [
+        (BLUE.replace("4200", "4209"), true),
+        (green.replace("4200", "4209"), false),
+        (green.replace("vrf-blue", "vrf-green"), false),
+    ] {
+        let neighbor =
+            blue_neighbor("").replace("\"blue\"", if known { "\"blue\"" } else { "\"green\"" });
+        let raw = parse(&with(&[&neighbor, &wanted])).unwrap();
+        let mut next = raw.clone();
+        let change = pin_srv6_runtime_fields(&mut next, &running).vrfs;
+        assert!(
+            change.is_restart_required() && !change.is_live(),
+            "{wanted}"
+        );
+        assert_eq!(next.vrfs, running.vrfs);
+        assert_eq!(next.validate_structure().is_ok(), known);
+        let json = crate::config::config_diff_json_value(&diff_config(&running, &raw));
+        assert_eq!(json["restart_required"]["vrfs_changed"], true);
+    }
+
+    // An SRv6 VRF that loses its SRv6 settings stops, and is a new VRF for the
+    // next reload of the same file.
+    let wanted = parse(&with(&[BLUE])).unwrap();
+    let mut edge = wanted.clone();
+    edge.vrfs[0].locator = Some("main".into());
+    let mut stopped = wanted.clone();
+    let change = pin_srv6_runtime_fields(&mut stopped, &edge).vrfs;
+    assert!(change.is_restart_required() && change.is_live());
+    assert_eq!(stopped.vrfs, []);
+    let mut next = wanted.clone();
+    let change = pin_srv6_runtime_fields(&mut next, &stopped).vrfs;
+    assert!(change.is_live() && !change.is_restart_required());
+    assert_eq!(next, wanted);
 
     // So does a kernel table of a running VRF, but not one beside it.
     let global = fib_table("edge", "table_id = 100");
@@ -239,6 +275,13 @@ fn a_vrf_starts_and_stops_with_the_daemon() {
     );
     assert_eq!(next.fib_tables, next.global_fib_tables());
     assert_eq!(next.fib_tables.len(), 1);
+
+    // Nor does a running VRF lose the one it has.
+    let installing = parse(&with(&[&blue_neighbor(""), BLUE, &blue])).unwrap();
+    let mut next = running.clone();
+    let change = pin_srv6_runtime_fields(&mut next, &installing).vrfs;
+    assert!(change.is_restart_required());
+    assert_eq!(next, installing);
 }
 
 /// The `SRv6` VRFs beside a VRF for neighbors change while the daemon runs.

@@ -419,16 +419,57 @@ fn explain_advertised_error_status(error: ExplainAdvertisedRouteError) -> Status
 }
 
 /// The lanes of one VRF's RIB that reads use.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct VrfRibLanes {
     /// Queries about routes.
     pub queries: mpsc::Sender<RibUpdate>,
     /// Neighbor summaries.
     pub summaries: mpsc::Sender<rustbgpd_rib::RibSummaryQuery>,
+    /// The readiness probe.
+    pub readiness: mpsc::Sender<rustbgpd_rib::RibReadinessQuery>,
 }
 
-/// The RIBs of the running VRFs, by VRF name.
-pub type VrfRibs = std::sync::Arc<std::collections::BTreeMap<std::sync::Arc<str>, VrfRibLanes>>;
+/// The RIBs of the running VRFs, by VRF name. All services share one set, and
+/// a VRF that is opened later joins it.
+#[derive(Clone, Debug, Default)]
+pub struct VrfRibs(
+    std::sync::Arc<std::sync::RwLock<std::collections::BTreeMap<std::sync::Arc<str>, VrfRibLanes>>>,
+);
+
+impl VrfRibs {
+    /// Serve `vrf` from now on.
+    pub fn insert(&self, vrf: std::sync::Arc<str>, lanes: VrfRibLanes) {
+        (self.0.write())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(vrf, lanes);
+    }
+
+    /// Serve `vrf` no longer.
+    pub fn remove(&self, vrf: &str) {
+        (self.0.write())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(vrf);
+    }
+
+    fn read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, std::collections::BTreeMap<std::sync::Arc<str>, VrfRibLanes>>
+    {
+        (self.0.read()).unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn get(&self, vrf: &str) -> Option<(std::sync::Arc<str>, VrfRibLanes)> {
+        let ribs = self.read();
+        let (name, lanes) = ribs.get_key_value(vrf)?;
+        Some((name.clone(), lanes.clone()))
+    }
+
+    pub(crate) fn readiness_lanes(&self) -> Vec<mpsc::Sender<rustbgpd_rib::RibReadinessQuery>> {
+        (self.read().values())
+            .map(|lanes| lanes.readiness.clone())
+            .collect()
+    }
+}
 
 /// `ErrorInfo.reason` of `ExplainBestPath` when the scoped peer is not
 /// registered with the RIB.
@@ -696,11 +737,11 @@ impl RibService {
         };
         let (name, lanes) = self
             .vrf_ribs
-            .get_key_value(vrf)
+            .get(vrf)
             .ok_or_else(|| Status::not_found(format!("VRF {vrf:?} has no route table")))?;
         Ok(Some(Self {
-            rib_tx: lanes.queries.clone(),
-            vrf: Some(name.clone()),
+            rib_tx: lanes.queries,
+            vrf: Some(name),
             ..self.clone()
         }))
     }
@@ -14548,13 +14589,15 @@ mod tests {
             });
             tx
         };
-        let lanes = tables.iter().zip(peers).skip(1).map(|(vrf, peer)| {
+        let vrf_ribs = VrfRibs::default();
+        for (vrf, peer) in tables.iter().zip(peers).skip(1) {
             let lanes = VrfRibLanes {
                 queries: rib(peer),
                 summaries: mpsc::channel(1).0,
+                readiness: mpsc::channel(1).0,
             };
-            (vrf.unwrap().into(), lanes)
-        });
+            vrf_ribs.insert(vrf.unwrap().into(), lanes);
+        }
         let svc = RibService::new(rib(peers[0]))
             .with_known_peer_queries(KnownPeerQueries {
                 peer_manager: mpsc::channel(1).0,
@@ -14563,7 +14606,7 @@ mod tests {
                 daemon_gate: crate::health_probe::DaemonGate::default(),
                 roster: Some(publisher.reader()),
             })
-            .with_vrf_ribs(std::sync::Arc::new(lanes.collect()));
+            .with_vrf_ribs(vrf_ribs);
         let read = async |vrf: Option<&str>, page_token: String| {
             svc.list_received_routes(Request::new(proto::ListRoutesRequest {
                 neighbor_address: address.to_string(),

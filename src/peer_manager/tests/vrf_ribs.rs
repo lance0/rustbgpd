@@ -219,3 +219,262 @@ async fn lifecycle_events_name_the_vrf() {
         ["peer 10.0.0.2 disabled", "peer vrf=blue/10.0.0.2 disabled"]
     );
 }
+
+/// As the daemon's: a parked VRF resumes, a new one gets its RIB.
+fn opener(runtimes: &crate::vrf_runtime::VrfRuntimes) -> crate::vrf_runtime::VrfOpener {
+    let vrfs = runtimes.clone();
+    Box::new(move |config, vrf| {
+        let tables = config.vrf_fib_tables(vrf);
+        if let Some(known) = vrfs.resume(vrf, &tables) {
+            return known;
+        }
+        let (senders, receivers) = crate::vrf_runtime::rib_channels(16);
+        let rib = rustbgpd_rib::RibManager::new(
+            receivers.updates,
+            receivers.queries,
+            None,
+            None,
+            vrfs.metrics(),
+        );
+        let forwarding = crate::forwarding_state::ForwardingState::for_vrf(&[]);
+        vrfs.open(vrf.clone(), tables, senders, rib, Arc::new(forwarding))
+            .ok_or_else(|| "stopping".to_string())
+    })
+}
+
+fn with_blue(config: &Config, table_id: u32) -> Config {
+    let row = format!("name = \"blue\"\ndevice = \"vrf-blue\"\ntable_id = {table_id}");
+    Config {
+        vrfs: vec![toml::from_str(&row).unwrap()],
+        ..config.clone()
+    }
+}
+
+/// A configuration opens the VRFs it adds and parks those it removes. A parked
+/// VRF comes back with the same RIB, but not with another table.
+#[tokio::test]
+async fn a_configuration_opens_and_parks_vrfs() {
+    let (mut mgr, _global_rx, _) = manager(&[]);
+    let (runtimes, mut ended) = crate::vrf_runtime::VrfRuntimes::new(BgpMetrics::new(), None);
+    let served = runtimes.state_reader();
+    mgr = mgr.with_vrf_opener(runtimes.clone(), opener(&runtimes));
+    let without = mgr.current_config.clone();
+    let blue = |table_id| with_blue(&without, table_id);
+    let names = || served().into_iter().map(|row| row.name).collect::<Vec<_>>();
+
+    mgr.open_vrfs(&blue(1001)).unwrap();
+    mgr.replace_current_config(blue(1001));
+    mgr.park_vrfs();
+    assert_eq!(names(), ["blue"]);
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    mgr.add_peer(config(addr, Some("blue"))).await.unwrap();
+    let rib = mgr.vrf_ribs.0["blue"].tx.clone();
+
+    // Not while a neighbor is left.
+    mgr.replace_current_config(without.clone());
+    mgr.park_vrfs();
+    assert_eq!(names(), ["blue"]);
+    mgr.delete_peer(in_vrf(addr, "blue"), false).await.unwrap();
+    mgr.park_vrfs();
+    assert_eq!(names(), [""; 0]);
+
+    let error = mgr.open_vrfs(&blue(1002)).unwrap_err();
+    assert!(error.contains("restart"), "{error}");
+    assert_eq!(names(), [""; 0]);
+    let mut renamed = blue(1001);
+    renamed.vrfs[0].name = "navy".into();
+    let error = mgr.open_vrfs(&renamed).unwrap_err();
+    assert!(error.contains("\"blue\" had this device"), "{error}");
+    mgr.open_vrfs(&blue(1001)).unwrap();
+    assert_eq!(names(), ["blue"]);
+    assert!(mgr.vrf_ribs.0["blue"].tx.same_channel(&rib));
+
+    // A reload that failed after this left the VRF open. The next one does not
+    // take it with another table.
+    assert!(mgr.open_vrfs(&blue(1002)).is_err());
+    assert_eq!(names(), [""; 0]);
+    // A refused VRF takes back the one opened before it.
+    let mut two = blue(1002);
+    let mut first = two.vrfs[0].clone();
+    first.name = "amber".into();
+    first.table_id = 1004;
+    first.device = "vrf-amber".into();
+    two.vrfs.insert(0, first);
+    assert!(mgr.open_vrfs(&two).is_err());
+    assert_eq!(names(), [""; 0]);
+    runtimes.begin_close().await;
+    let mut green = blue(1003);
+    green.vrfs[0].name = "green".into();
+    green.vrfs[0].device = "vrf-green".into();
+    assert!(mgr.open_vrfs(&green).is_err(), "the daemon is stopping");
+    assert!(ended.try_recv().is_err(), "no RIB ended by itself");
+}
+
+/// A running manager that starts without VRFs, and the VRFs it opens.
+async fn running(
+    config: &Config,
+) -> (
+    mpsc::Sender<PeerManagerCommand>,
+    mpsc::Sender<InternalCommand>,
+    crate::vrf_runtime::VrfRuntimes,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = mpsc::channel(8);
+    let (internal_tx, internal_rx) = mpsc::channel(8);
+    let (rib_tx, mut rib_rx) = mpsc::channel(8);
+    let (runtimes, _ended) = crate::vrf_runtime::VrfRuntimes::new(BgpMetrics::new(), None);
+    let mgr = PeerManager::new_with_config(
+        rx,
+        internal_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        config.clone(),
+    )
+    .with_vrf_opener(runtimes.clone(), opener(&runtimes));
+    let task = tokio::spawn(mgr.run());
+    acknowledge_initial_dampening_owners(&mut rib_rx).await;
+    (tx, internal_tx, runtimes, task)
+}
+
+/// Each way in which a running manager adopts or refuses a configuration
+/// leaves the VRFs of the configuration in force, and no other.
+#[tokio::test]
+async fn a_running_manager_keeps_the_vrfs_of_its_configuration() {
+    let without = make_dynamic_manager_config();
+    let blue = with_blue(&without, 1001);
+    let (tx, internal_tx, runtimes, task) = running(&without).await;
+    let served = runtimes.state_reader();
+    let shown = || {
+        let listed = !served().is_empty();
+        let readable = format!("{:?}", runtimes.served()).contains("blue");
+        assert_eq!(listed, readable, "the status and the route reads agree");
+        listed
+    };
+    let stage = async |config: &Config| {
+        let (reply, done) = oneshot::channel();
+        let stage = InternalCommand::StageTransactionConfig {
+            candidate: Box::new(config.clone()),
+            scope: TransactionConfigScope::FullRestore,
+            reply,
+        };
+        internal_tx.send(stage).await.unwrap();
+        done.await.unwrap()
+    };
+    let commit = async || {
+        let (reply, done) = oneshot::channel();
+        let commit = PeerManagerCommand::CommitConfigSnapshotStage { reply };
+        tx.send(commit).await.unwrap();
+        done.await.unwrap().unwrap();
+    };
+    let adopt = async |config: &Config| {
+        let (ack, done) = oneshot::channel();
+        let adopt = InternalCommand::ReplaceConfigSnapshot {
+            config: Box::new(config.clone()),
+            deletions: Vec::new(),
+            ack: Some(ack),
+        };
+        internal_tx.send(adopt).await.unwrap();
+        done.await.unwrap().unwrap();
+    };
+    let preflight = async |config: &Config| {
+        let (reply, done) = oneshot::channel();
+        let preflight = InternalCommand::PreflightReloadGeneration {
+            candidate: Box::new(config.clone()),
+            route: std::sync::Weak::new(),
+            reply,
+        };
+        internal_tx.send(preflight).await.unwrap();
+        done.await.unwrap()
+    };
+
+    let Ok(rollback) = stage(&blue).await else {
+        panic!("the stage of a new VRF was refused");
+    };
+    assert!(shown(), "open before the commit");
+    let (reply, done) = oneshot::channel();
+    let restore = InternalCommand::RestoreTransactionConfig { rollback, reply };
+    internal_tx.send(restore).await.unwrap();
+    done.await.unwrap().unwrap();
+    assert!(!shown(), "a transaction that is undone");
+
+    let mut refused = blue.clone();
+    let mut neighbor = config_neighbor("192.0.2.1".parse().unwrap(), 65002);
+    neighbor.conditional_advertisements = vec!["missing".into()];
+    refused.neighbors.push(neighbor);
+    assert!(stage(&refused).await.is_err());
+    assert!(!shown(), "a transaction that is refused");
+
+    assert!(stage(&blue).await.is_ok());
+    commit().await;
+    assert!(shown(), "a transaction that adds the VRF");
+    assert!(stage(&without).await.is_ok());
+    assert!(shown(), "the removal is not committed yet");
+    commit().await;
+    assert!(!shown(), "a transaction that removes the VRF");
+
+    preflight(&blue).await.unwrap();
+    adopt(&blue).await;
+    assert!(shown(), "a reload that adds the VRF");
+    adopt(&without).await;
+    assert!(!shown(), "a reload that removes the VRF");
+
+    drop(tx);
+    drop(internal_tx);
+    task.await.unwrap();
+}
+
+/// A reload opens a new VRF in its preflight. Without a RIB the outbound
+/// maximum then refuses the reload: the VRF closes again.
+#[tokio::test]
+async fn a_reload_refused_after_its_preflight_closes_the_new_vrf() {
+    let without = make_dynamic_manager_config();
+    let uds = without.global.telemetry.grpc_uds.clone();
+    let (tx, internal_tx, runtimes, task) = running(&without).await;
+    let with_vrf = with_blue(&without, 1001);
+    let mut limited = with_vrf.clone();
+    let mut neighbor = config_neighbor("192.0.2.1".parse().unwrap(), 65002);
+    neighbor.max_prefixes_out_ipv4_unicast = std::num::NonZero::new(10);
+    limited.neighbors.push(neighbor);
+    let no_rib = mpsc::channel(1).0;
+    for (desired, opened) in [(with_vrf, true), (limited, false)] {
+        let outcome = crate::reload::reload_config_with_tcp_ao(
+            crate::reload::SighupReloadPlan {
+                running_cluster_id: None,
+                baseline_runtime: without.clone(),
+                desired: crate::config::AcceptedConfigSnapshot::from_config_for_test(desired),
+                honor_redrive: crate::reload::HonorRedrive::default(),
+            },
+            None,
+            uds.as_ref(),
+            &tx,
+            Some(&internal_tx),
+            Some(&no_rib),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let outcome = format!("{outcome:?}");
+        assert_eq!(
+            !outcome.contains("prefix_limit.prepare"),
+            opened,
+            "{outcome}"
+        );
+        // The manager answers in order, so it has taken what the reload sent.
+        let (reply, done) = oneshot::channel();
+        let ask = InternalCommand::PendingStops { reply };
+        internal_tx.send(ask).await.unwrap();
+        done.await.unwrap();
+        assert_eq!(!runtimes.state_reader()().is_empty(), opened, "{outcome}");
+    }
+    drop(tx);
+    drop(internal_tx);
+    task.await.unwrap();
+}

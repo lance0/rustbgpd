@@ -567,6 +567,47 @@ impl GrRestartMarkerStore {
         }
     }
 
+    /// [`load_forwarding_loss`] for callers that cannot await.
+    fn restart_loss_within(
+        &self,
+        deadline: Duration,
+        until: StdInstant,
+    ) -> forwarding_state::RestartLoss {
+        let (loss, read) = self.start_loss(until);
+        let (reply, done) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("gr-marker-io".to_string())
+            .spawn(move || {
+                read();
+                let _ = reply.send(());
+            });
+        if started.is_err() || done.recv_timeout(deadline).is_err() {
+            warn_late_loss_read();
+        }
+        loss
+    }
+
+    /// The losses of earlier runs and the work that reads them. Every family
+    /// counts as lost until that ends, also if it ends late.
+    fn start_loss(
+        &self,
+        until: StdInstant,
+    ) -> (
+        forwarding_state::RestartLoss,
+        impl FnOnce() + Send + 'static,
+    ) {
+        let loss = forwarding_state::RestartLoss {
+            inherited: Arc::default(),
+            until,
+            writer: Box::new(self.clone()),
+        };
+        let (reader, inherited) = (self.clone(), Arc::clone(&loss.inherited));
+        let read = move || {
+            let _ = inherited.set(reader.inherited_losses(until));
+        };
+        (loss, read)
+    }
+
     /// [`persist_forwarding_loss`] for callers that cannot await. A late write
     /// goes on and can only extend a record.
     fn record_within(&self, deadline: Duration, families: [bool; 4], until: StdInstant) {
@@ -1067,28 +1108,25 @@ async fn renew_gr_restart_marker(
     })
 }
 
+fn warn_late_loss_read() {
+    warn!(
+        deadline_secs = GR_MARKER_IO_DEADLINE.as_secs(),
+        "reading the forwarding losses takes too long; keeping all forwarding bits clear until it ends"
+    );
+}
+
 /// Load the forwarding losses of earlier runs. If the disk takes too long, the
 /// start goes on and every family counts as lost until the read ends.
 async fn load_forwarding_loss(
     store: &GrRestartMarkerStore,
     until: StdInstant,
 ) -> forwarding_state::RestartLoss {
-    let loss = forwarding_state::RestartLoss {
-        inherited: Arc::default(),
-        until,
-        writer: Box::new(store.clone()),
-    };
-    let (reader, inherited) = (store.clone(), Arc::clone(&loss.inherited));
-    if bounded_gr_marker_io(GR_MARKER_IO_DEADLINE, move || {
-        let _ = inherited.set(reader.inherited_losses(until));
-    })
-    .await
-    .is_none()
+    let (loss, read) = store.start_loss(until);
+    if bounded_gr_marker_io(GR_MARKER_IO_DEADLINE, read)
+        .await
+        .is_none()
     {
-        warn!(
-            deadline_secs = GR_MARKER_IO_DEADLINE.as_secs(),
-            "reading the forwarding losses takes too long; keeping all forwarding bits clear until it ends"
-        );
+        warn_late_loss_read();
     }
     loss
 }
@@ -1106,7 +1144,7 @@ fn forwarding_losses(
     store: &GrRestartMarkerStore,
     config: &Config,
     global: &forwarding_state::ForwardingState,
-    vrfs: Option<&vrf_runtime::VrfRuntimes>,
+    vrfs: &vrf_runtime::VrfRuntimes,
     restart_time: Duration,
 ) -> Vec<TableLoss> {
     let loss = |store, state: &forwarding_state::ForwardingState| {
@@ -1117,9 +1155,11 @@ fn forwarding_losses(
             retention: retention.max(restart_time),
         }
     };
-    let vrfs = vrfs.into_iter().flat_map(vrf_runtime::VrfRuntimes::tables);
     std::iter::once(loss(store.clone(), global))
-        .chain(vrfs.map(|(vrf, table)| loss(store.for_vrf(&vrf), &table.forwarding_state)))
+        .chain(
+            (vrfs.tables().into_iter())
+                .map(|(vrf, table)| loss(store.for_vrf(&vrf), &table.forwarding_state)),
+        )
         .collect()
 }
 
@@ -1536,82 +1576,74 @@ fn fib_restart_window<'a>(
     fib_runtime::RestartWindow::new(rib_manager.observe_fib_restart(sources), deadline)
 }
 
-/// Start the RIB, and with `[[fib_tables]]` the kernel route writer, of every
-/// `[[vrfs]]` entry without `SRv6` settings. `None` when there is none.
-fn start_vrfs(
+/// Start the RIB of the `[[vrfs]]` entry `vrf`, which has no `SRv6` settings,
+/// and prepare its kernel route writer. `loss` is what an earlier run recorded
+/// for it. `None` once shutdown has begun.
+fn open_vrf(
+    vrfs: &vrf_runtime::VrfRuntimes,
     config: &Config,
+    vrf: &config::VrfConfig,
     neighbors: &[config::ResolvedNeighbor],
-    metrics: &BgpMetrics,
-    start_time: tokio::time::Instant,
-    local_gr_restart_until: Option<StdInstant>,
-    state_directory: Option<&Arc<PinnedRuntimeStateDirectory>>,
-    losses: Vec<forwarding_state::RestartLoss>,
-) -> Option<(
-    vrf_runtime::VrfRuntimes,
-    Vec<(String, fib_runtime::Startup)>,
-)> {
-    config.plain_vrfs().next()?;
-    let mut vrfs = vrf_runtime::VrfRuntimes::new(metrics);
-    let mut writers = Vec::new();
-    for (vrf, loss) in config.plain_vrfs().zip(losses) {
-        let neighbors = neighbors_in(neighbors, Some(&vrf.name));
-        let tables = config.vrf_fib_tables(vrf);
-        let (senders, receivers) = vrf_runtime::rib_channels(resolve_rib_channel_capacity());
-        let mut manager = RibManager::new(
-            receivers.updates,
-            receivers.queries,
-            None,
-            config.cluster_id(),
-            vrfs.metrics().clone(),
-        )
-        .with_local_as(config.global.asn)
-        .with_validation_ranking(config.validation_ranking())
-        .with_readiness_queries(receivers.readiness)
-        .with_summary_queries(receivers.summaries);
-        if !tables.is_empty() {
-            manager = manager.with_eager_dataplane_prefix_index();
-        }
-        if let Some(deadline) = local_gr_restart_until {
-            let restart = planned_restart(neighbors, &[], start_time, deadline, &[]);
-            manager = manager
-                .with_selection_deferral(restart.deferral)
-                .with_eor_grace(restart.eor_grace)
-                .with_eor_source_wait(
-                    restart.eor_sources,
-                    start_time,
-                    tokio::time::Instant::from_std(deadline),
-                );
-        }
-        let kernel = config.kernel_families_of(Some(&vrf.name));
-        let forwarding_state =
-            Arc::new(forwarding_state::ForwardingState::for_vrf(&kernel).with_restart_loss(loss));
-        let window = (!tables.is_empty()).then(|| {
-            fib_restart_window(
-                &mut manager,
-                neighbors.iter(),
-                0,
-                start_time,
-                local_gr_restart_until,
-            )
-        });
-        let receipt = vrf_runtime::route_receipt(&vrf.name);
-        let startup = fib_runtime::prepare(
-            fib_runtime::FibRuntimeConfig {
-                tables,
-                policies: fib_runtime::Policies::default(),
-                accepted: None,
-                owned_state_path: Some(config.runtime_state_dir().join(receipt)),
-                owned_state_directory: state_directory.cloned(),
-                multipath_relax: config.global.multipath_relax,
-                link_bandwidth_weighted: config.global.link_bandwidth_weighted,
-            },
-            Some(forwarding_state.clone()),
-            window,
-        );
-        writers.push((vrf.name.clone(), startup));
-        vrfs.open(vrf.clone(), senders, manager, forwarding_state);
+    (start_time, local_gr_restart_until): (tokio::time::Instant, Option<StdInstant>),
+    directory: &Arc<PinnedRuntimeStateDirectory>,
+    loss: forwarding_state::RestartLoss,
+) -> Option<(vrf_runtime::VrfTable, fib_runtime::Startup)> {
+    let tables = config.vrf_fib_tables(vrf);
+    let (senders, receivers) = vrf_runtime::rib_channels(resolve_rib_channel_capacity());
+    let mut manager = RibManager::new(
+        receivers.updates,
+        receivers.queries,
+        None,
+        config.cluster_id(),
+        vrfs.metrics(),
+    )
+    .with_local_as(config.global.asn)
+    .with_validation_ranking(config.validation_ranking())
+    .with_readiness_queries(receivers.readiness)
+    .with_summary_queries(receivers.summaries);
+    if !tables.is_empty() {
+        manager = manager.with_eager_dataplane_prefix_index();
     }
-    Some((vrfs, writers))
+    if let Some(deadline) = local_gr_restart_until {
+        let restart = planned_restart(neighbors, &[], start_time, deadline, &[]);
+        manager = manager
+            .with_selection_deferral(restart.deferral)
+            .with_eor_grace(restart.eor_grace)
+            .with_eor_source_wait(
+                restart.eor_sources,
+                start_time,
+                tokio::time::Instant::from_std(deadline),
+            );
+    }
+    let kernel = config.kernel_families_of(Some(&vrf.name));
+    let forwarding_state =
+        Arc::new(forwarding_state::ForwardingState::for_vrf(&kernel).with_restart_loss(loss));
+    let window = (!tables.is_empty()).then(|| {
+        fib_restart_window(
+            &mut manager,
+            neighbors.iter(),
+            0,
+            start_time,
+            local_gr_restart_until,
+        )
+    });
+    let receipt = vrf_runtime::route_receipt(&vrf.name);
+    let startup = fib_runtime::prepare(
+        fib_runtime::FibRuntimeConfig {
+            tables,
+            policies: fib_runtime::Policies::default(),
+            accepted: None,
+            owned_state_path: Some(config.runtime_state_dir().join(receipt)),
+            owned_state_directory: Some(Arc::clone(directory)),
+            multipath_relax: config.global.multipath_relax,
+            link_bandwidth_weighted: config.global.link_bandwidth_weighted,
+        },
+        Some(forwarding_state.clone()),
+        window,
+    );
+    let tables = config.vrf_fib_tables(vrf);
+    let table = vrfs.open(vrf.clone(), tables, senders, manager, forwarding_state)?;
+    Some((table, startup))
 }
 
 /// What the global BGP listener installs for `neighbors`, the dynamic ranges
@@ -6104,10 +6136,11 @@ async fn run<T>(
         );
     });
     let listener_options = listener_socket_options(&config, neighbors_in(&peer_configs, None));
-    let vrf_listeners =
-        rustbgpd_transport::VrfListeners::new(config.plain_vrfs().map(|vrf| {
-            vrf_listener_socket_options(vrf, neighbors_in(&peer_configs, Some(&vrf.name)))
-        }));
+    let vrf_listeners = rustbgpd_transport::VrfListeners::default();
+    for vrf in config.plain_vrfs() {
+        let neighbors = neighbors_in(&peer_configs, Some(&vrf.name));
+        vrf_listeners.add(vrf_listener_socket_options(vrf, neighbors));
+    }
     let (accept_tx, mut accept_rx) = mpsc::channel::<rustbgpd_transport::AcceptedConnection>(64);
     let explicit_endpoints = config.explicit_listen_endpoints();
     let (listen_addr_v4, listen_addr_v6) = config.listen_addrs();
@@ -6577,20 +6610,22 @@ async fn run<T>(
         (&rib_tx, &rib_query_tx),
     )
     .await;
-    let (mut vrf_runtimes, vrf_writers) = start_vrfs(
-        &config,
-        &peer_configs,
-        &metrics,
-        start_time,
-        local_gr_restart_until,
-        runtime_state_directory.as_ref(),
-        vrf_losses,
-    )
-    .unzip();
-    if let Some(vrfs) = &mut vrf_runtimes
-        && config.rpki.is_some()
-    {
-        vrfs.follow_validation(&validation_watch_rx);
+    let (vrf_runtimes, mut vrf_ended) = vrf_runtime::VrfRuntimes::new(
+        metrics.clone(),
+        (config.rpki.is_some()).then(|| validation_watch_rx.clone()),
+    );
+    let mut vrf_writers = Vec::new();
+    for (vrf, loss) in config.plain_vrfs().zip(vrf_losses) {
+        let opened = open_vrf(
+            &vrf_runtimes,
+            &config,
+            vrf,
+            neighbors_in(&peer_configs, Some(&vrf.name)),
+            (start_time, local_gr_restart_until),
+            &loss_store.directory,
+            loss,
+        );
+        vrf_writers.extend(opened.map(|(_, startup)| (vrf.name.clone(), startup)));
     }
 
     // Router Advertisement discovery can start a session as soon as the peer manager runs.
@@ -6665,11 +6700,34 @@ async fn run<T>(
         )
     }))
     .with_planned_restart_peers(&peer_configs)
-    .with_vrf_tables(
-        vrf_runtimes
-            .iter()
-            .flat_map(vrf_runtime::VrfRuntimes::tables),
-    );
+    .with_vrf_tables(vrf_runtimes.tables())
+    .with_vrf_opener(vrf_runtimes.clone(), {
+        let (vrfs, listeners) = (vrf_runtimes.clone(), vrf_listeners.clone());
+        let losses = loss_store.clone();
+        Box::new(move |config, vrf| {
+            if let Some(known) = vrfs.resume(vrf, &config.vrf_fib_tables(vrf)) {
+                return known;
+            }
+            let now = tokio::time::Instant::now();
+            // The listener gets the keys of the VRF's neighbors with them.
+            listeners.add(vrf_listener_socket_options(vrf, &[]));
+            let loss = (losses.for_vrf(&vrf.name)).restart_loss_within(
+                GR_MARKER_IO_DEADLINE,
+                now.into_std() + loss_retention(config),
+            );
+            let directory = &losses.directory;
+            let (table, startup) = open_vrf(&vrfs, config, vrf, &[], (now, None), directory, loss)
+                .ok_or("the daemon is stopping")?;
+            #[cfg(target_os = "linux")]
+            {
+                vrfs.write_kernel_routes(&vrf.name, startup);
+                vrfs.listen_in(&vrf.name);
+            }
+            #[cfg(not(target_os = "linux"))]
+            drop(startup);
+            Ok(table)
+        })
+    });
     #[cfg(target_os = "linux")]
     let (srv6_tx, srv6_rx) = watch::channel(Arc::new(srv6_plan));
     #[cfg(target_os = "linux")]
@@ -7294,10 +7352,8 @@ async fn run<T>(
         fib_runtime_shutdown.clone(),
     );
     #[cfg(target_os = "linux")]
-    if let (Some(vrfs), Some(writers)) = (&mut vrf_runtimes, vrf_writers) {
-        for (vrf, startup) in writers {
-            vrfs.write_kernel_routes(&vrf, startup);
-        }
+    for (vrf, startup) in vrf_writers {
+        vrf_runtimes.write_kernel_routes(&vrf, startup);
     }
     // Command sender for runtime `[[fib_tables]]` hot-swap (SIGHUP reload now;
     // gRPC CRUD later). `Some` iff the FIB reconciler actually spawned for a
@@ -7580,12 +7636,12 @@ async fn run<T>(
         #[cfg(target_os = "linux")]
         vrf_status: {
             let status = srv6_owner.as_ref().map(|owner| owner.status.clone());
-            let plain = (vrf_runtimes.as_ref()).map(vrf_runtime::VrfRuntimes::state_reader);
+            let plain = vrf_runtimes.state_reader();
             Arc::new(move || {
                 let mut rows = status
                     .as_ref()
                     .map_or_else(Vec::new, srv6_edge::read_status);
-                rows.extend(plain.iter().flat_map(|read| read()));
+                rows.extend(plain());
                 rows
             })
         },
@@ -7604,12 +7660,7 @@ async fn run<T>(
         injection_leases: Arc::clone(&injection_leases),
         rib_readiness_tx: rib_readiness_tx.clone(),
         rib_summary_tx,
-        vrf_ribs: Arc::new(
-            (vrf_runtimes.iter())
-                .flat_map(vrf_runtime::VrfRuntimes::rib_senders)
-                .map(|(name, rib)| (name.clone(), rib.lanes()))
-                .collect(),
-        ),
+        vrf_ribs: vrf_runtimes.served(),
         validation_snapshot: {
             let rx = validation_watch_rx.clone();
             // Clone the table Arcs while the watch borrow is scoped to this
@@ -8100,17 +8151,16 @@ async fn run<T>(
         BgpForwarderOutcome::AcceptChannelClosed
     });
     #[cfg(target_os = "linux")]
-    if let Some(vrfs) = &mut vrf_runtimes
-        && !initial_peer_boot_failed
-    {
-        vrfs.listen(
-            &vrf_listeners,
-            (listen_addr_v4, listen_addr_v6),
-            &vrf_accept_tx,
-            &peer_mgr_internal_tx,
-            links.as_ref(),
-        );
+    if !initial_peer_boot_failed {
+        vrf_runtimes.listen(vrf_runtime::Listening {
+            listeners: vrf_listeners,
+            addresses: (listen_addr_v4, listen_addr_v6),
+            accepted: vrf_accept_tx,
+            sessions: peer_mgr_internal_tx.downgrade(),
+            links,
+        });
     }
+    #[cfg(not(target_os = "linux"))]
     drop(vrf_accept_tx);
     let mut bgp_listener_handle = tokio::spawn(async move {
         if initial_peer_boot_failed {
@@ -8134,12 +8184,7 @@ async fn run<T>(
     )
     .with_peer_manager_readiness(peer_mgr_readiness_tx.clone())
     .with_rib_readiness(rib_readiness_tx.clone())
-    .with_vrf_rib_readiness(
-        (vrf_runtimes
-            .iter()
-            .flat_map(vrf_runtime::VrfRuntimes::rib_senders))
-        .map(|(_, rib)| rib.readiness.clone()),
-    );
+    .with_vrf_ribs(vrf_runtimes.served());
     // Restarted in place by its supervisor when it ends on its own: a
     // management-plane failure must not end BGP. With no configured listener
     // the supervision task only waits for the stop.
@@ -8396,12 +8441,7 @@ async fn run<T>(
                 component_failed = true;
                 break;
             }
-            reason = async {
-                match &mut vrf_runtimes {
-                    Some(vrfs) => vrfs.rib_ended().await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            Some(reason) = vrf_ended.recv() => {
                 error!(reason, "initiating shutdown: a VRF lost its routes");
                 component_failed = true;
                 break;
@@ -8976,7 +9016,7 @@ async fn run<T>(
                     store,
                     config,
                     &local_forwarding_state,
-                    vrf_runtimes.as_ref(),
+                    &vrf_runtimes,
                     Duration::from_secs(restart_time_secs.unwrap_or(0)),
                 )
             };
@@ -9131,9 +9171,7 @@ async fn run<T>(
     // starts closing sessions: a session stops draining at an empty queue.
     // This does not wait for socket writes or guarantee channel space.
     let vrfs_closing = shutdown_wait(Some(RIB_BEGIN_CLOSE_DEADLINE), &stop_waiting, async {
-        if let Some(vrfs) = &mut vrf_runtimes {
-            vrfs.begin_close().await;
-        }
+        vrf_runtimes.begin_close().await;
     });
     let (begin_close, vrfs_closing) = tokio::join!(
         begin_rib_outbound_close(&rib_tx, RIB_BEGIN_CLOSE_DEADLINE, &stop_waiting),
@@ -9249,15 +9287,13 @@ async fn run<T>(
         rib_tx.send(RibUpdate::CloseOutbound),
     )
     .await;
-    if let Some(vrfs) = &vrf_runtimes {
-        let closed = shutdown_wait(
-            Some(RIB_BEGIN_CLOSE_DEADLINE),
-            &stop_waiting,
-            vrfs.close_outbound(),
-        );
-        if let Some(reason) = closed.await.abandoned() {
-            warn!(reason, "the RIB of a VRF did not take the outbound close");
-        }
+    let vrfs_closed = shutdown_wait(
+        Some(RIB_BEGIN_CLOSE_DEADLINE),
+        &stop_waiting,
+        vrf_runtimes.close_outbound(),
+    );
+    if let Some(reason) = vrfs_closed.await.abandoned() {
+        warn!(reason, "the RIB of a VRF did not take the outbound close");
     }
     if !matches!(outbound_closed, ShutdownWait::Completed(Ok(()))) {
         warn!(
@@ -9288,8 +9324,8 @@ async fn run<T>(
         handle.keep_routes();
     }
     #[cfg(target_os = "linux")]
-    if restart_prepared && let Some(vrfs) = &vrf_runtimes {
-        vrfs.keep_routes();
+    if restart_prepared {
+        vrf_runtimes.keep_routes();
     }
     if restart_prepared {
         info!(
@@ -9363,9 +9399,7 @@ async fn run<T>(
     // local kernel state only, so it does not need live BGP sessions.
     let vrf_writers_stop = async {
         #[cfg(target_os = "linux")]
-        if let Some(vrfs) = &mut vrf_runtimes {
-            vrfs.shut_down_writers(service_stop).await;
-        }
+        vrf_runtimes.shut_down_writers(service_stop).await;
     };
     tokio::join!(
         async {
@@ -14061,17 +14095,17 @@ mod tests {
             let until = now.into_std() + loss_retention(config);
             let global = forwarding_state::ForwardingState::new(config)
                 .with_restart_loss(store.restart_loss(until));
-            let losses = (config.plain_vrfs())
-                .map(|vrf| store.for_vrf(&vrf.name).restart_loss(until))
-                .collect();
-            let (vrfs, _) = start_vrfs(config, &[], &metrics, now, None, None, losses).unwrap();
+            let (vrfs, _) = vrf_runtime::VrfRuntimes::new(metrics, None);
+            for vrf in config.plain_vrfs() {
+                let loss = store.for_vrf(&vrf.name).restart_loss(until);
+                open_vrf(&vrfs, config, vrf, &[], (now, None), &store.directory, loss);
+            }
             (global, vrfs)
         };
         let families = |(global, vrfs): &(_, vrf_runtime::VrfRuntimes)| {
             let global: &forwarding_state::ForwardingState = global;
-            let vrfs = vrfs
-                .tables()
-                .map(|(_, vrf)| vrf.forwarding_state.kernel_families());
+            let vrfs =
+                (vrfs.tables().into_iter()).map(|(_, vrf)| vrf.forwarding_state.kernel_families());
             std::iter::once(global.kernel_families())
                 .chain(vrfs)
                 .collect::<Vec<_>>()
@@ -14084,15 +14118,9 @@ mod tests {
         let before = start(&with_table);
         assert_eq!(families(&before), expected);
         // Each table has the longest time that its own sessions promised.
-        let (_, blue) = before.1.tables().next().unwrap();
+        let (_, blue) = before.1.tables().swap_remove(0);
         (blue.forwarding_state).advertise_retention(Duration::from_mins(62));
-        let losses = forwarding_losses(
-            &store,
-            &with_table,
-            &before.0,
-            Some(&before.1),
-            Duration::ZERO,
-        );
+        let losses = forwarding_losses(&store, &with_table, &before.0, &before.1, Duration::ZERO);
         assert_eq!(
             losses.iter().map(|l| l.retention).collect::<Vec<_>>(),
             [2, 62, 2].map(Duration::from_mins)
@@ -14106,10 +14134,10 @@ mod tests {
         let after = start(&without);
         assert_eq!(families(&after), expected);
         // A second stop has nothing new to record.
-        let losses = forwarding_losses(&store, &without, &after.0, Some(&after.1), Duration::ZERO);
+        let losses = forwarding_losses(&store, &without, &after.0, &after.1, Duration::ZERO);
         assert!(losses.iter().all(|loss| loss.families == [false; 4]));
         // Routes that the cleanup of this start takes out count for their VRF.
-        let (_, red) = after.1.tables().nth(1).unwrap();
+        let (_, red) = after.1.tables().swap_remove(1);
         red.forwarding_state.record_fib_recovery([false, true]);
         let recorded =
             |store: &GrRestartMarkerStore| store.loss_file(LOSS_FILES[1]).read().unwrap().is_some();

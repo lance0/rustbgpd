@@ -1,16 +1,19 @@
 //! The pieces a plain `[[vrfs]]` entry runs beside the global table: its own
 //! RIB, its listener on the VRF device and its kernel route writer.
 //!
-//! Each entry without `SRv6` settings gets them when the daemon starts and
-//! keeps them until it stops. With no such entry nothing here exists. A VRF
-//! whose device is missing is not ready; the rest of the daemon runs on.
+//! Each entry without `SRv6` settings gets them when the daemon starts, or
+//! when a new configuration adds it. One that a configuration removes loses its
+//! listener; its RIB and route writer stay, empty, in case it comes back.
+//! With no such entry none of this runs. A VRF whose device is missing is not
+//! ready; the rest of the daemon runs on.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustbgpd_api::proto::VrfState;
+use rustbgpd_api::rib_service::{VrfRibLanes, VrfRibs};
 use rustbgpd_rib::{RibManager, RibReadinessQuery, RibSummaryQuery, RibUpdate};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_transport::{AcceptedConnection, VrfListeners};
@@ -19,7 +22,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::config::VrfConfig;
+use crate::config::{FibTableConfig, VrfConfig};
 use crate::forwarding_state::ForwardingState;
 use crate::peer_manager::InternalCommand;
 
@@ -98,6 +101,11 @@ pub(crate) struct VrfTable {
     pub(crate) forwarding_state: Arc<ForwardingState>,
 }
 
+/// Opens a VRF while the daemon runs: the configuration and its `[[vrfs]]`
+/// entry. It never waits. The error says why the VRF cannot be opened.
+pub(crate) type VrfOpener =
+    Box<dyn Fn(&crate::config::Config, &VrfConfig) -> Result<VrfTable, String> + Send + Sync>;
+
 /// The senders of one VRF's RIB.
 pub(crate) struct VrfRibSenders {
     pub(crate) updates: mpsc::Sender<RibUpdate>,
@@ -108,10 +116,11 @@ pub(crate) struct VrfRibSenders {
 
 impl VrfRibSenders {
     /// The lanes API reads use.
-    pub(crate) fn lanes(&self) -> rustbgpd_api::rib_service::VrfRibLanes {
-        rustbgpd_api::rib_service::VrfRibLanes {
+    fn lanes(&self) -> VrfRibLanes {
+        VrfRibLanes {
             queries: self.queries.clone(),
             summaries: self.summaries.clone(),
+            readiness: self.readiness.clone(),
         }
     }
 }
@@ -147,88 +156,203 @@ pub(crate) fn rib_channels(capacity: usize) -> (VrfRibSenders, VrfRibReceivers) 
 
 struct Vrf {
     config: VrfConfig,
+    /// The kernel tables of its route writer.
+    tables: Vec<FibTableConfig>,
+    /// The task that listens, while the VRF is configured.
+    follower: Option<tokio::task::AbortHandle>,
     rib: VrfRibSenders,
     forwarding_state: Arc<ForwardingState>,
-    /// What the kernel route writer holds.
-    routes: Option<watch::Receiver<Arc<rustbgpd_api::fib_status::FibStatusRows>>>,
     #[cfg(target_os = "linux")]
     fib: Option<crate::fib_runtime::FibRuntimeHandle>,
 }
 
-/// Every running VRF, by name.
-pub(crate) struct VrfRuntimes {
-    vrfs: BTreeMap<Arc<str>, Vrf>,
-    /// The RIBs' own registry. They set the daemon-wide series of a RIB as if
-    /// they were alone, so a scrape shows only their per-neighbor series.
+/// Every running VRF. Cloned into the peer manager, which opens the VRFs a new
+/// configuration adds, while the daemon's main loop keeps the rest.
+#[derive(Clone)]
+pub(crate) struct VrfRuntimes(Arc<Mutex<Vrfs>>);
+
+struct Vrfs {
+    running: BTreeMap<Arc<str>, Vrf>,
+    /// The daemon's registry, which shows the neighbors of `own_metrics`.
     metrics: BgpMetrics,
-    ribs: JoinSet<Arc<str>>,
+    /// The RIBs' own registry, from the first VRF on. They set the daemon-wide
+    /// series of a RIB as if they were alone, so a scrape shows only their
+    /// per-neighbor series.
+    own_metrics: Option<BgpMetrics>,
+    served: VrfRibs,
+    ended: mpsc::UnboundedSender<String>,
     /// Listener, device and validation tasks.
     helpers: JoinSet<()>,
-    status: watch::Sender<BTreeMap<Arc<str>, Result<(), String>>>,
+    status: watch::Sender<BTreeMap<Arc<str>, Status>>,
+    validation: Option<watch::Receiver<rustbgpd_rpki::ValidationSnapshot>>,
+    #[cfg(target_os = "linux")]
+    listening: Option<Listening>,
+    /// Shutdown has begun: nothing is opened any more.
+    closed: bool,
+}
+
+/// What `rbgp vrf` shows of one VRF.
+#[derive(Clone)]
+struct Status {
+    table_id: u32,
+    device: String,
+    state: Result<(), String>,
 }
 
 impl VrfRuntimes {
-    pub(crate) fn new(metrics: &BgpMetrics) -> Self {
-        let own = BgpMetrics::new();
-        metrics.show_vrf_neighbors_of(&own);
-        Self {
-            vrfs: BTreeMap::new(),
-            metrics: own,
-            ribs: JoinSet::new(),
+    /// No VRF yet. Each one opened later follows `validation`, the validation
+    /// tables. The receiver hears of a RIB that ends by itself.
+    pub(crate) fn new(
+        metrics: BgpMetrics,
+        validation: Option<watch::Receiver<rustbgpd_rpki::ValidationSnapshot>>,
+    ) -> (Self, mpsc::UnboundedReceiver<String>) {
+        let (ended, ended_rx) = mpsc::unbounded_channel();
+        let vrfs = Vrfs {
+            running: BTreeMap::new(),
+            metrics,
+            own_metrics: None,
+            served: VrfRibs::default(),
+            ended,
             helpers: JoinSet::new(),
             status: watch::channel(BTreeMap::new()).0,
-        }
+            validation,
+            #[cfg(target_os = "linux")]
+            listening: None,
+            closed: false,
+        };
+        (Self(Arc::new(Mutex::new(vrfs))), ended_rx)
     }
 
-    pub(crate) fn metrics(&self) -> &BgpMetrics {
-        &self.metrics
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vrfs> {
+        (self.0.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Start the RIB of `config`.
+    /// The registry for a VRF's RIB and route writer.
+    pub(crate) fn metrics(&self) -> BgpMetrics {
+        let mut vrfs = self.lock();
+        let Vrfs {
+            metrics,
+            own_metrics,
+            ..
+        } = &mut *vrfs;
+        (own_metrics.get_or_insert_with(|| {
+            let own = BgpMetrics::new();
+            metrics.show_vrf_neighbors_of(&own);
+            own
+        }))
+        .clone()
+    }
+
+    /// The RIBs for the API: a VRF opened later joins them.
+    pub(crate) fn served(&self) -> VrfRibs {
+        self.lock().served.clone()
+    }
+
+    /// Start the RIB of `config`. `None` once shutdown has begun.
     pub(crate) fn open(
-        &mut self,
+        &self,
         config: VrfConfig,
+        tables: Vec<FibTableConfig>,
         rib: VrfRibSenders,
         manager: RibManager,
         forwarding_state: Arc<ForwardingState>,
-    ) {
+    ) -> Option<VrfTable> {
+        let mut vrfs = self.lock();
+        if vrfs.closed {
+            return None;
+        }
         let name: Arc<str> = config.name.as_str().into();
-        self.ribs.spawn({
-            let name = name.clone();
-            async move {
-                Box::pin(manager.run()).await;
-                name
-            }
+        let run = tokio::spawn(Box::pin(manager.run()));
+        let (ended, vrf) = (vrfs.ended.clone(), name.clone());
+        tokio::spawn(async move {
+            let _ = ended.send(match run.await {
+                Ok(()) => format!("the RIB of VRF {vrf} ended"),
+                Err(error) => format!("the RIB of VRF {vrf} failed: {error}"),
+            });
         });
-        self.status.send_modify(|status| {
-            status.insert(name.clone(), Err("starting".to_string()));
-        });
-        self.vrfs.insert(
-            name,
+        vrfs.show(&name, &config, rib.lanes());
+        if let Some(tables) = vrfs.validation.clone() {
+            (vrfs.helpers).spawn(follow_validation(rib.updates.clone(), tables));
+        }
+        vrfs.running.insert(
+            name.clone(),
             Vrf {
                 config,
+                tables,
+                follower: None,
                 rib,
                 forwarding_state,
-                routes: None,
                 #[cfg(target_os = "linux")]
                 fib: None,
             },
         );
+        vrfs.running.get(&name).map(Vrf::table)
     }
 
-    /// Start the kernel route writer of `vrf`.
+    /// The configuration no longer has `vrf`, and its neighbors are gone: stop
+    /// listening and hide it.
+    pub(crate) fn park(&self, vrf: &str) {
+        let mut vrfs = self.lock();
+        let Some(entry) = vrfs.running.get_mut(vrf) else {
+            return;
+        };
+        if let Some(follower) = entry.follower.take() {
+            follower.abort();
+        }
+        vrfs.served.remove(vrf);
+        vrfs.status.send_modify(|status| {
+            status.remove(vrf);
+        });
+        info!(vrf, "VRF removed");
+    }
+
+    /// Bring a parked VRF back. `None` if `config` names none. It has to be
+    /// the same as before: its route writer knows the old tables. For the same
+    /// reason no other VRF gets the device or table of a parked one.
+    pub(crate) fn resume(
+        &self,
+        config: &VrfConfig,
+        tables: &[FibTableConfig],
+    ) -> Option<Result<VrfTable, String>> {
+        let mut vrfs = self.lock();
+        let parked = |vrf: &str| !vrfs.status.borrow().contains_key(vrf);
+        if let Some(name) = vrfs.running.iter().find_map(|(name, vrf)| {
+            let (old, same_name) = (&vrf.config, **name == *config.name);
+            let shared = old.device == config.device || old.table_id == config.table_id;
+            (!same_name && shared && parked(name)).then_some(name)
+        }) {
+            return Some(Err(format!(
+                "the removed VRF {name:?} had this device or table; restart to reuse it"
+            )));
+        }
+        let (name, entry) = vrfs.running.get_key_value(config.name.as_str())?;
+        if entry.config != *config || entry.tables != tables {
+            return Some(Err(
+                "it ran before with another device or table; restart to change it".to_string(),
+            ));
+        }
+        let (name, table, lanes) = (name.clone(), entry.table(), entry.rib.lanes());
+        vrfs.show(&name, config, lanes);
+        #[cfg(target_os = "linux")]
+        vrfs.listen_in(&name);
+        Some(Ok(table))
+    }
+
+    /// Start the kernel route writer of the open VRF `vrf`.
     #[cfg(target_os = "linux")]
-    pub(crate) fn write_kernel_routes(&mut self, vrf: &str, startup: crate::fib_runtime::Startup) {
-        let entry = self.vrfs.get_mut(vrf).expect("an open VRF");
-        let (status, routes) = watch::channel(Arc::default());
-        entry.routes = Some(routes);
+    pub(crate) fn write_kernel_routes(&self, vrf: &str, startup: crate::fib_runtime::Startup) {
+        let metrics = self.metrics();
+        let mut vrfs = self.lock();
+        let Some(entry) = vrfs.running.get_mut(vrf) else {
+            return;
+        };
         entry.fib = crate::fib_runtime::spawn_in_vrf(
             &entry.config.device,
             startup,
             entry.rib.updates.clone(),
             entry.rib.queries.clone(),
-            self.metrics.clone(),
-            status,
+            metrics,
+            watch::channel(Arc::default()).0,
             // Route events name no VRF: a watcher of the global table must not
             // take these for its own.
             tokio::sync::broadcast::channel(1).0,
@@ -236,159 +360,190 @@ impl VrfRuntimes {
         );
     }
 
-    pub(crate) fn tables(&self) -> impl Iterator<Item = (Arc<str>, VrfTable)> + '_ {
-        self.vrfs.iter().map(|(name, vrf)| {
-            (
-                name.clone(),
-                VrfTable {
-                    rib_tx: vrf.rib.updates.clone(),
-                    forwarding_state: vrf.forwarding_state.clone(),
-                },
-            )
-        })
+    pub(crate) fn tables(&self) -> Vec<(Arc<str>, VrfTable)> {
+        (self.lock().running.iter())
+            .map(|(name, vrf)| (name.clone(), vrf.table()))
+            .collect()
     }
 
-    pub(crate) fn rib_senders(&self) -> impl Iterator<Item = (&Arc<str>, &VrfRibSenders)> {
-        self.vrfs.iter().map(|(name, vrf)| (name, &vrf.rib))
-    }
-
-    /// Follow the validation tables: each change judges a VRF's routes again.
-    /// The update carries the tables without the difference to the last one,
-    /// because a VRF whose RIB is busy skips the tables in between.
-    pub(crate) fn follow_validation(
-        &mut self,
-        tables: &watch::Receiver<rustbgpd_rpki::ValidationSnapshot>,
-    ) {
-        for vrf in self.vrfs.values() {
-            let (rib, mut tables) = (vrf.rib.updates.clone(), tables.clone());
-            self.helpers.spawn(async move {
-                let admission = Arc::new(tokio::sync::Semaphore::new(1));
-                while tables.changed().await.is_ok() {
-                    let permit = Arc::clone(&admission).acquire_owned().await;
-                    let permit = permit.expect("the semaphore is never closed");
-                    let snapshot = tables.borrow_and_update().clone();
-                    let update = rustbgpd_rpki::ValidationTableUpdate::new(
-                        (snapshot.vrp_table)
-                            .map(|table| rustbgpd_rpki::RpkiTableUpdate::new(table, None)),
-                        (snapshot.aspa_table)
-                            .map(|table| rustbgpd_rpki::AspaTableUpdate::new(table, None)),
-                    );
-                    let update = RibUpdate::ValidationTables {
-                        update,
-                        admission: Some(permit),
-                    };
-                    if rib.send(update).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    }
-
-    /// Listen in every VRF and follow its device. Called once the configured
-    /// neighbors exist.
+    /// Listen in every VRF and follow its device, also in those opened later.
+    /// Called once the configured neighbors exist.
     #[cfg(target_os = "linux")]
-    pub(crate) fn listen(
-        &mut self,
-        listeners: &VrfListeners,
-        addresses: (SocketAddr, SocketAddr),
-        accepted: &mpsc::Sender<AcceptedConnection>,
-        sessions: &mpsc::Sender<InternalCommand>,
-        links: Option<&watch::Receiver<Arc<rustbgpd_transport::LinkSnapshot>>>,
-    ) {
-        for (name, vrf) in &self.vrfs {
-            self.helpers.spawn(follow_device(
-                Listening {
-                    vrf: name.clone(),
-                    device: vrf.config.device.clone(),
-                    table_id: vrf.config.table_id,
-                    listeners: listeners.clone(),
-                    addresses,
-                    accepted: accepted.clone(),
-                    sessions: sessions.clone(),
-                    status: self.status.clone(),
-                },
-                links.cloned(),
-            ));
+    pub(crate) fn listen(&self, listening: Listening) {
+        let mut vrfs = self.lock();
+        vrfs.listening = Some(listening);
+        let names: Vec<_> = vrfs.running.keys().cloned().collect();
+        for name in names {
+            vrfs.listen_in(&name);
         }
     }
 
-    /// Resolves when the RIB of a VRF ended by itself, with its name. Never
-    /// without VRFs.
-    pub(crate) async fn rib_ended(&mut self) -> String {
-        match self.ribs.join_next().await {
-            Some(Ok(vrf)) => format!("the RIB of VRF {vrf} ended"),
-            Some(Err(error)) => format!("the RIB of a VRF failed: {error}"),
-            None => std::future::pending().await,
-        }
+    /// Listen in `vrf`, if [`Self::listen`] was called already.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn listen_in(&self, vrf: &str) {
+        self.lock().listen_in(vrf);
     }
 
     /// The status rows of `rbgp vrf`.
     pub(crate) fn state_reader(&self) -> impl Fn() -> Vec<VrfState> + Send + Sync + 'static {
-        let configs: BTreeMap<_, _> = (self.vrfs.iter())
-            .map(|(name, vrf)| (name.clone(), vrf.config.clone()))
-            .collect();
-        let status = self.status.subscribe();
+        let status = self.lock().status.subscribe();
         move || {
-            let status = status.borrow();
-            (configs.iter())
-                .map(|(name, config)| {
-                    let state = status.get(name).cloned().unwrap_or(Ok(()));
-                    VrfState {
-                        name: name.to_string(),
-                        table_id: config.table_id,
-                        device: config.device.clone(),
-                        ready: state.is_ok(),
-                        reason: state.err().unwrap_or_default(),
-                        ..VrfState::default()
-                    }
+            (status.borrow().iter())
+                .map(|(name, status)| VrfState {
+                    name: name.to_string(),
+                    table_id: status.table_id,
+                    device: status.device.clone(),
+                    ready: status.state.is_ok(),
+                    reason: status.state.clone().err().unwrap_or_default(),
+                    ..VrfState::default()
                 })
                 .collect()
         }
     }
 
-    /// Shutdown has begun: no new connections, and each RIB admits its last
-    /// withdrawals without the neighbors' credit.
-    pub(crate) async fn begin_close(&mut self) {
-        self.helpers.abort_all();
-        let replies = self.vrfs.values().map(|vrf| async {
+    fn rib_updates(&self) -> Vec<mpsc::Sender<RibUpdate>> {
+        (self.lock().running.values())
+            .map(|vrf| vrf.rib.updates.clone())
+            .collect()
+    }
+
+    /// Shutdown has begun: no new VRFs or connections, and each RIB admits its
+    /// last withdrawals without the neighbors' credit.
+    pub(crate) async fn begin_close(&self) {
+        {
+            let mut vrfs = self.lock();
+            vrfs.closed = true;
+            vrfs.helpers.abort_all();
+        }
+        let replies = self.rib_updates().into_iter().map(|rib| async move {
             let (reply, done) = oneshot::channel();
-            vrf.rib
-                .updates
-                .send(RibUpdate::BeginClose { reply })
-                .await
-                .is_ok()
-                && done.await.is_ok()
+            rib.send(RibUpdate::BeginClose { reply }).await.is_ok() && done.await.is_ok()
         });
         futures::future::join_all(replies).await;
     }
 
     /// From here on the RIBs send nothing more.
     pub(crate) async fn close_outbound(&self) {
-        let sends = (self.vrfs.values()).map(|vrf| vrf.rib.updates.send(RibUpdate::CloseOutbound));
+        let ribs = self.rib_updates();
+        let sends = ribs.iter().map(|rib| rib.send(RibUpdate::CloseOutbound));
         futures::future::join_all(sends).await;
     }
 
     /// Leave the kernel routes in place for a planned restart.
     #[cfg(target_os = "linux")]
     pub(crate) fn keep_routes(&self) {
-        for fib in self.vrfs.values().filter_map(|vrf| vrf.fib.as_ref()) {
+        for fib in (self.lock().running.values()).filter_map(|vrf| vrf.fib.as_ref()) {
             fib.keep_routes();
         }
     }
 
     /// Remove the kernel routes, every VRF at the same time.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn shut_down_writers(&mut self, stopping: tokio::time::Instant) {
-        let writers = (self.vrfs.values_mut())
+    pub(crate) async fn shut_down_writers(&self, stopping: tokio::time::Instant) {
+        let writers: Vec<_> = (self.lock().running.values_mut())
             .filter_map(|vrf| vrf.fib.take())
-            .map(|fib| fib.shutdown_with_budget(stopping));
+            .collect();
+        let writers = (writers.into_iter()).map(|fib| fib.shutdown_with_budget(stopping));
         futures::future::join_all(writers).await;
     }
 }
 
+impl Vrf {
+    fn table(&self) -> VrfTable {
+        VrfTable {
+            rib_tx: self.rib.updates.clone(),
+            forwarding_state: self.forwarding_state.clone(),
+        }
+    }
+}
+
+impl Vrfs {
+    /// Show `vrf` in the status and serve its routes.
+    fn show(&self, vrf: &Arc<str>, config: &VrfConfig, lanes: VrfRibLanes) {
+        self.status.send_modify(|status| {
+            let row = Status {
+                table_id: config.table_id,
+                device: config.device.clone(),
+                state: Err("starting".to_string()),
+            };
+            status.insert(vrf.clone(), row);
+        });
+        self.served.insert(vrf.clone(), lanes);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn listen_in(&mut self, name: &str) {
+        let (Some((key, vrf)), Some(listening)) =
+            (self.running.get_key_value(name), &self.listening)
+        else {
+            return;
+        };
+        // Gone only while the daemon stops.
+        let Some(sessions) = listening.sessions.upgrade() else {
+            return;
+        };
+        let follower = DeviceFollower {
+            vrf: key.clone(),
+            device: vrf.config.device.clone(),
+            table_id: vrf.config.table_id,
+            listeners: listening.listeners.clone(),
+            addresses: listening.addresses,
+            accepted: listening.accepted.clone(),
+            sessions,
+            status: self.status.clone(),
+        };
+        let task = follow_device(follower, listening.links.clone());
+        let task = self.helpers.spawn(task);
+        if let Some(vrf) = self.running.get_mut(name) {
+            vrf.follower = Some(task);
+        }
+    }
+}
+
+/// Follow the validation tables: each change judges a VRF's routes again. The
+/// update carries the tables without the difference to the last one, because a
+/// VRF whose RIB is busy skips the tables in between.
+async fn follow_validation(
+    rib: mpsc::Sender<RibUpdate>,
+    mut tables: watch::Receiver<rustbgpd_rpki::ValidationSnapshot>,
+) {
+    let admission = Arc::new(tokio::sync::Semaphore::new(1));
+    // A VRF opened later starts with the tables of that moment.
+    tables.mark_changed();
+    while tables.changed().await.is_ok() {
+        let permit = Arc::clone(&admission).acquire_owned().await;
+        let permit = permit.expect("the semaphore is never closed");
+        let snapshot = tables.borrow_and_update().clone();
+        if snapshot.vrp_table.is_none() && snapshot.aspa_table.is_none() {
+            continue;
+        }
+        let update = rustbgpd_rpki::ValidationTableUpdate::new(
+            (snapshot.vrp_table).map(|table| rustbgpd_rpki::RpkiTableUpdate::new(table, None)),
+            (snapshot.aspa_table).map(|table| rustbgpd_rpki::AspaTableUpdate::new(table, None)),
+        );
+        let update = RibUpdate::ValidationTables {
+            update,
+            admission: Some(permit),
+        };
+        if rib.send(update).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// What the listeners of all VRFs share. `sessions` is weak: it must not keep
+/// the peer manager's channel open while the daemon stops.
 #[cfg(target_os = "linux")]
-struct Listening {
+pub(crate) struct Listening {
+    pub(crate) listeners: VrfListeners,
+    pub(crate) addresses: (SocketAddr, SocketAddr),
+    pub(crate) accepted: mpsc::Sender<AcceptedConnection>,
+    pub(crate) sessions: mpsc::WeakSender<InternalCommand>,
+    pub(crate) links: Option<watch::Receiver<Arc<rustbgpd_transport::LinkSnapshot>>>,
+}
+
+#[cfg(target_os = "linux")]
+struct DeviceFollower {
     vrf: Arc<str>,
     device: String,
     table_id: u32,
@@ -396,22 +551,24 @@ struct Listening {
     addresses: (SocketAddr, SocketAddr),
     accepted: mpsc::Sender<AcceptedConnection>,
     sessions: mpsc::Sender<InternalCommand>,
-    status: watch::Sender<BTreeMap<Arc<str>, Result<(), String>>>,
+    status: watch::Sender<BTreeMap<Arc<str>, Status>>,
 }
 
 #[cfg(target_os = "linux")]
-impl Listening {
+impl DeviceFollower {
     fn publish(&self, state: Result<(), String>) {
         self.status.send_if_modified(|status| {
-            let row = status.entry(self.vrf.clone()).or_insert(Ok(()));
-            if *row == state {
+            let Some(row) = status.get_mut(&self.vrf) else {
+                return false;
+            };
+            if row.state == state {
                 return false;
             }
             match &state {
                 Ok(()) => info!(vrf = %self.vrf, device = self.device, "VRF ready"),
                 Err(reason) => warn!(vrf = %self.vrf, %reason, "VRF not ready"),
             }
-            *row = state;
+            row.state = state;
             true
         });
     }
@@ -422,7 +579,7 @@ impl Listening {
 /// under the same name gets a new listener and the VRF's sessions start over.
 #[cfg(target_os = "linux")]
 async fn follow_device(
-    listening: Listening,
+    listening: DeviceFollower,
     mut links: Option<watch::Receiver<Arc<rustbgpd_transport::LinkSnapshot>>>,
 ) {
     let mut listener: Option<(u32, tokio_util::task::AbortOnDropHandle<()>)> = None;
@@ -529,17 +686,13 @@ mod tests {
     #[tokio::test]
     async fn a_status_row_names_the_device_and_the_table() {
         let metrics = BgpMetrics::new();
-        let mut vrfs = VrfRuntimes::new(&metrics);
+        let (vrfs, _ended) = VrfRuntimes::new(metrics.clone(), None);
         let (senders, receivers) = rib_channels(1);
         let rib = RibManager::new(receivers.updates, receivers.queries, None, None, metrics);
         let config: VrfConfig =
             toml::from_str("name = \"blue\"\ndevice = \"vrf-blue\"\ntable_id = 1001").unwrap();
-        vrfs.open(
-            config,
-            senders,
-            rib,
-            Arc::new(ForwardingState::for_vrf(&[])),
-        );
+        let forwarding = Arc::new(ForwardingState::for_vrf(&[]));
+        vrfs.open(config, Vec::new(), senders, rib, forwarding);
         let rows = vrfs.state_reader()();
         assert_eq!(rows.len(), 1);
         assert_eq!(
@@ -547,5 +700,24 @@ mod tests {
             ("vrf-blue", 1001)
         );
         assert!(!rows[0].ready, "nothing listens in the VRF yet");
+    }
+
+    /// The validation tables changed before this VRF opened, and may not
+    /// change again for hours.
+    #[tokio::test]
+    async fn a_vrf_opened_later_gets_the_current_validation_tables() {
+        let (_tables, mut current) = watch::channel(rustbgpd_rpki::ValidationSnapshot::new(
+            Some(Arc::new(rustbgpd_rpki::VrpTable::new(Vec::new()))),
+            None,
+        ));
+        current.borrow_and_update();
+        let (rib_tx, mut rib_rx) = mpsc::channel(1);
+        let follower = tokio::spawn(follow_validation(rib_tx, current));
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rib_rx.recv()).await;
+        follower.abort();
+        assert!(matches!(
+            first,
+            Ok(Some(RibUpdate::ValidationTables { .. }))
+        ));
     }
 }

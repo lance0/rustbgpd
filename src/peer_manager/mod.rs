@@ -437,6 +437,8 @@ struct VrfRib {
     forwarding_state: Arc<crate::forwarding_state::ForwardingState>,
     deferred: DeferredRibUpdates,
     outbound_refresher: Option<lifecycle::OutboundRefresher>,
+    /// The configuration no longer has the VRF; see [`PeerManager::park_vrfs`].
+    parked: bool,
 }
 
 impl VrfRib {
@@ -446,6 +448,7 @@ impl VrfRib {
             forwarding_state: table.forwarding_state,
             deferred: DeferredRibUpdates::default(),
             outbound_refresher: None,
+            parked: false,
         }
     }
 }
@@ -672,6 +675,8 @@ pub(crate) enum InternalCommand {
     /// A VRF's device was created again: its sessions still use the old one.
     /// Reset every enabled neighbor of the VRF.
     ResetVrf { vrf: Arc<str> },
+    /// A reload was refused after its preflight: close the VRFs it opened.
+    ParkVrfs,
     /// The disabled neighbors whose session has not taken the stop yet, for
     /// the receipt of a sequential SIGHUP.
     PendingStops {
@@ -1105,6 +1110,10 @@ pub struct PeerManager {
     /// The RIBs beside the global one. What concerns one neighbor goes to
     /// [`Self::rib_for`].
     vrf_ribs: VrfRibs,
+    vrf_opener: Option<(
+        crate::vrf_runtime::VrfRuntimes,
+        crate::vrf_runtime::VrfOpener,
+    )>,
     /// A history-enabled retirement failed its primary-RIB barrier. The next
     /// actor turn terminates through existing daemon component supervision.
     dampening_control_failed: bool,
@@ -1506,14 +1515,74 @@ impl PeerManager {
     #[must_use]
     pub(crate) fn with_vrf_tables(
         mut self,
-        tables: impl Iterator<Item = (Arc<str>, crate::vrf_runtime::VrfTable)>,
+        tables: Vec<(Arc<str>, crate::vrf_runtime::VrfTable)>,
     ) -> Self {
         self.vrf_ribs = VrfRibs(
-            tables
+            (tables.into_iter())
                 .map(|(vrf, table)| (vrf, VrfRib::new(table)))
                 .collect(),
         );
         self
+    }
+
+    /// How a new configuration's VRFs are opened, and who runs them.
+    #[must_use]
+    pub(crate) fn with_vrf_opener(
+        mut self,
+        runtimes: crate::vrf_runtime::VrfRuntimes,
+        opener: crate::vrf_runtime::VrfOpener,
+    ) -> Self {
+        self.vrf_opener = Some((runtimes, opener));
+        self
+    }
+
+    /// Open the VRFs of `candidate` that do not run yet, before its neighbors
+    /// need them. [`Self::park_vrfs`] takes back one that stays unused.
+    fn open_vrfs(&mut self, candidate: &Config) -> Result<(), String> {
+        self.park_vrfs();
+        let opened = self.open_new_vrfs(candidate);
+        if opened.is_err() {
+            self.park_vrfs();
+        }
+        opened
+    }
+
+    fn open_new_vrfs(&mut self, candidate: &Config) -> Result<(), String> {
+        for vrf in candidate.plain_vrfs() {
+            let known = self.vrf_ribs.0.get_mut(vrf.name.as_str());
+            if known.as_ref().is_some_and(|rib| !rib.parked) {
+                continue;
+            }
+            let Some((_, open)) = &self.vrf_opener else {
+                return Err(format!("VRF {:?} cannot be opened", vrf.name));
+            };
+            let table = open(candidate, vrf)
+                .map_err(|reason| format!("VRF {:?} cannot be opened: {reason}", vrf.name))?;
+            if let Some(rib) = known {
+                rib.parked = false;
+            } else {
+                (self.vrf_ribs.0).insert(vrf.name.as_str().into(), VrfRib::new(table));
+            }
+            info!(vrf = vrf.name, "VRF opened");
+        }
+        Ok(())
+    }
+
+    /// Park the VRFs without neighbors that the adopted configuration does not
+    /// have. Updates still deferred for one reach its RIB as before.
+    fn park_vrfs(&mut self) {
+        let Some((runtimes, _)) = &self.vrf_opener else {
+            return;
+        };
+        for (vrf, rib) in &mut self.vrf_ribs.0 {
+            if !rib.parked
+                && self.current_config.plain_vrf(vrf).is_none()
+                && !self.peers.keys().any(|peer| peer.vrf.as_ref() == Some(vrf))
+            {
+                rib.parked = true;
+                runtimes.park(vrf);
+            }
+        }
     }
 
     /// What a planned restart leaves forwarding for the neighbors of `vrf`.
@@ -2705,6 +2774,7 @@ impl PeerManager {
             configured_owners: configured_owners::ConfiguredOwners::new(&current_config),
             deferred_rib: DeferredRibUpdates::default(),
             vrf_ribs: VrfRibs::default(),
+            vrf_opener: None,
             dampening_control_failed: false,
             max_prefix_latches: HashMap::new(),
             limit_rollback: BTreeMap::new(),
@@ -3823,6 +3893,7 @@ impl PeerManager {
                     self.reap_retired_policy_routes(&prior);
                 }
                 self.finish_snapshot_stage();
+                self.park_vrfs();
                 self.sessions_before_commit = self.next_session_id;
                 self.reconcile_stale_dynamic_max_prefix_restarts();
                 // Members the transaction resets run the old import policy
@@ -4360,6 +4431,8 @@ impl PeerManager {
                 "A new neighbor address or peer group is no longer available. Plan again.".into(),
             ));
         }
+        self.open_vrfs(&staged)
+            .map_err(ConfigTransactionApplyError::Unavailable)?;
         if scope != TransactionConfigScope::FibTablesOnly {
             // A confirmed revert is already owed. Its one-shot timer won't
             // retry a refused install; the settlement owner bounds this wait.
@@ -4416,6 +4489,7 @@ impl PeerManager {
         let prior = self.staged_conditional_prior.take();
         self.finish_snapshot_stage();
         self.replace_current_config(Arc::unwrap_or_clone(rollback.previous));
+        self.park_vrfs();
         // A session rebuilt since the stage took the refused candidate's
         // settings, so publish the old ones again although they are the same.
         self.diagnostics
@@ -4572,6 +4646,7 @@ impl PeerManager {
                         Some(InternalCommand::ResetVrf { vrf }) => {
                             boxed(|| self.reset_vrf(&vrf)).await;
                         }
+                        Some(InternalCommand::ParkVrfs) => self.park_vrfs(),
                         Some(InternalCommand::PendingStops { reply }) => {
                             let mut pending: Vec<_> = self.peers.keys().cloned().collect();
                             pending.retain(|peer| self.peers.late_stop_pending(peer));
@@ -4619,6 +4694,7 @@ impl PeerManager {
                             self.finish_snapshot_stage();
                             self.staged_policy_routes_prior = None;
                             self.adopt_sighup_catalog(*config, deletions);
+                            self.park_vrfs();
                             self.local_forwarding_state.publish_fib(&self.current_config.global_fib_tables());
                             #[cfg(target_os = "linux")]
                             self.publish_srv6_plan();
@@ -4758,6 +4834,9 @@ impl PeerManager {
                             };
                             if result.is_ok() && self.staged_policy_routes_prior.is_none() {
                                 self.staged_policy_routes_prior = Some(policy_routes_prior);
+                            }
+                            if result.is_err() {
+                                self.park_vrfs();
                             }
                             if let Err(Ok(rollback)) = reply.send(result) {
                                 // No live operation could start without the token.

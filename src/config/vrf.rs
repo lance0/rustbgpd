@@ -187,41 +187,84 @@ impl Config {
     }
 }
 
-/// Keep the running plain VRFs and their kernel tables: both start and stop
-/// with the daemon. Returns whether the candidate changes one of them.
-/// A new neighbor in a VRF that is not running then fails validation.
-pub(crate) fn pin_plain_vrfs(new: &mut Config, running: &Config) -> bool {
-    let rows = |config: &Config| {
-        let mut vrfs: Vec<_> = config.plain_vrfs().cloned().collect();
-        vrfs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        let mut tables: Vec<_> = (config.fib_tables.iter())
+/// Give `working`, the configuration a stepwise reload carries along, the VRFs
+/// of `new` with their kernel tables. `keep_removed` also leaves it those that
+/// `new` removes: their neighbors go in a later step, which can fail.
+pub(crate) fn copy_vrfs(working: &mut Config, new: &Config, keep_removed: bool) {
+    let in_vrfs = |config: &Config| -> Vec<FibTableConfig> {
+        let tables = config.fib_tables.iter();
+        tables
             .filter(|table| table.vrf.is_some())
             .cloned()
-            .collect();
-        tables.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        (vrfs, tables)
+            .collect()
     };
-    let kept = rows(running);
-    if rows(new) == kept {
-        return false;
-    }
-    let (vrfs, tables) = kept;
-    // An SRv6 row that needs what a running plain row still has waits as well.
-    // If it has run before, it stays as it is.
-    let taken = |row: &VrfConfig| {
-        vrfs.iter().any(|kept| {
-            kept.name == row.name || kept.device == row.device || kept.table_id == row.table_id
-        })
-    };
-    let srv6 = new.srv6_vrfs().filter_map(|row| {
-        if !taken(row) {
-            return Some(row);
+    let (mut vrfs, mut tables) = (new.vrfs.clone(), in_vrfs(new));
+    if keep_removed {
+        let removed = |vrf: &&VrfConfig| new.plain_vrf(&vrf.name).is_none();
+        vrfs.extend(working.plain_vrfs().filter(removed).cloned());
+        for table in in_vrfs(working) {
+            if !tables.iter().any(|kept| kept.name == table.name) {
+                tables.push(table);
+            }
         }
-        (running.srv6_vrfs()).find(|old| old.name == row.name || old.table_id == row.table_id)
-    });
-    new.vrfs = srv6.chain(&vrfs).cloned().collect();
-    let globals = new.global_fib_tables();
-    new.fib_tables = tables;
-    new.set_global_fib_tables(globals);
-    true
+    }
+    let globals = working.global_fib_tables();
+    working.vrfs = vrfs;
+    working.fib_tables = tables;
+    working.set_global_fib_tables(globals);
+}
+
+/// Let the candidate add and remove plain VRFs. A running one that it changes,
+/// or whose name, device or table another row takes, stays as it is with its
+/// kernel tables until a restart. So does a running `SRv6` VRF whose new row takes
+/// one of these. A plain row can't take them from a running `SRv6` VRF either.
+/// Returns whether the candidate adds or removes a plain VRF, and whether it
+/// wants anything that has to wait.
+///
+/// A row that is left out fails the validation of a neighbor that names it.
+pub(crate) fn pin_plain_vrfs(new: &mut Config, running: &Config) -> (bool, bool) {
+    let claims = |row: &VrfConfig, other: &VrfConfig| {
+        other.name == row.name || other.device == row.device || other.table_id == row.table_id
+    };
+    let (kept, removed): (Vec<_>, Vec<_>) = (running.plain_vrfs().cloned())
+        .partition(|running| new.vrfs.iter().any(|row| claims(row, running)));
+    let waits = |row: &VrfConfig| {
+        kept.iter().any(|running| claims(row, running))
+            || row.is_plain() && running.srv6_vrfs().any(|edge| claims(row, edge))
+    };
+    let is_new = |row: &VrfConfig| row.is_plain() && !waits(row);
+    let live = !removed.is_empty() || new.vrfs.iter().any(is_new);
+
+    let wanted_rows: Vec<_> = new.vrfs.iter().filter(|row| waits(row)).cloned().collect();
+    let names = |rows: &[VrfConfig], table: &FibTableConfig| {
+        (table.vrf.as_ref()).is_some_and(|vrf| rows.iter().any(|row| row.name == *vrf))
+    };
+    let kept_tables: Vec<_> = (running.fib_tables.iter())
+        .filter(|table| names(&kept, table))
+        .cloned()
+        .collect();
+    let wanted_tables: Vec<_> = (new.fib_tables.iter())
+        .filter(|table| names(&kept, table) || names(&wanted_rows, table))
+        .cloned()
+        .collect();
+    let same = wanted_rows.len() == kept.len()
+        && wanted_rows.iter().all(|row| kept.contains(row))
+        && wanted_tables.len() == kept_tables.len()
+        && wanted_tables
+            .iter()
+            .all(|table| kept_tables.contains(table));
+    if same {
+        return (live, false);
+    }
+    new.fib_tables
+        .retain(|table| !wanted_tables.contains(table));
+    new.fib_tables.extend(kept_tables);
+    new.vrfs.retain(|row| !wanted_rows.contains(row));
+    new.vrfs.extend(kept);
+    let edge_waits = |old: &&VrfConfig| {
+        let same = |row: &VrfConfig| old.name == row.name || old.table_id == row.table_id;
+        (wanted_rows.iter()).any(|row| !row.is_plain() && same(row))
+    };
+    (new.vrfs).extend(running.srv6_vrfs().filter(edge_waits).cloned());
+    (live, true)
 }

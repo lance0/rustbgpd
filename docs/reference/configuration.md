@@ -8525,10 +8525,14 @@ to it. Leave `net.ipv4.tcp_l3mdev_accept` at 0. With 1, Linux gives the
 connections of every VRF to the global listener, which refuses them; the daemon
 warns at start.
 
-**Reload.** You can add, change and remove neighbors in a running VRF. A new
-VRF without SRv6 settings, a change to one, and a `[[fib_tables]]` entry with
-`vrf` wait for a restart. An SRv6 VRF that loses its SRv6 settings stops at
-once and comes back as a VRF for neighbors with the next restart.
+**Reload.** One reload can add a VRF with its neighbors and its
+`[[fib_tables]]` entry, or remove them. Another device or table for a running
+VRF, and another `[[fib_tables]]` entry for it, wait for a restart. This also
+holds for a VRF that was removed and comes back differently, also under another
+name: the reload is refused. A removed VRF keeps some memory until the restart.
+A configuration transaction takes the VRF and its neighbors in two steps: add the
+VRF first, remove it last. An SRv6 VRF that loses its SRv6 settings stops at once,
+and the next reload can add it as a VRF with neighbors.
 
 **Limits.** A neighbor in a VRF has the `ipv4_unicast` and `ipv6_unicast`
 families only. The daemon refuses these settings for it, also from its peer

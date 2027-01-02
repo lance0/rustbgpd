@@ -2717,6 +2717,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
     // future large; keep it boxed so every caller's stack frame stays small.
     let outcome = Box::pin(async {
         let admission_hold = Arc::default();
+        let adds_vrf = has_new_vrf(&plan.baseline_runtime, plan.desired.config_ref());
         let mut outcome = Box::pin(reload_config_with_tcp_ao_recorded_inner(
             plan,
             &admission_hold,
@@ -2737,6 +2738,9 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
             if let (Some(trace), Some(tx)) = (&trace, peer_mgr_internal_tx) {
                 recheck_pending_stops(trace, tx).await;
             }
+        } else if adds_vrf && let Some(tx) = peer_mgr_internal_tx {
+            // The preflight may have opened it; the file is not in force.
+            let _ = tx.send(InternalCommand::ParkVrfs).await;
         }
         outcome
     })
@@ -3123,8 +3127,8 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         }
         error!(
             sections = %srv6_restart_sections.join(", "),
-            "SRv6 VPN-edge settings include changes that require a restart — the pinned \
-             fields stay at their running values; live SRv6 edits in the same file still apply"
+            "SRv6 or VRF settings include changes that require a restart — the pinned fields \
+             stay at their running values; live edits in the same file still apply"
         );
     }
     // `[[fib_tables]]` is hot-applied to the running FIB reconciler below
@@ -3603,7 +3607,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     }
     if !matches!(route, config::SighupReloadRoute::Rejected { .. })
         && let Some(internal_tx) = peer_mgr_internal_tx
-        && unnumbered_preflight_needed(&new_config)
+        && unnumbered_preflight_needed(current, &new_config)
         && let Some(outcome) =
             unnumbered_reload_preflight(internal_tx, &new_config, admission_hold).await
     {
@@ -5089,7 +5093,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 match reply_rx.await {
                     Ok(OwnedFibReplaceOutcome::Applied) => {
                         progress.record_applied("fib_tables.apply", "[[fib_tables]]");
-                        working_config.fib_tables.clone_from(&new_config.fib_tables);
+                        working_config.set_global_fib_tables(new_config.global_fib_tables());
                         match set_pm_fib_tables_snapshot(
                             peer_mgr_tx,
                             &new_config.global_fib_tables(),
@@ -5241,6 +5245,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         progress.record_unapplied("neighbors.left_running", "unknown (check not completed)");
     }
 
+    config::copy_vrfs(&mut working_config, &new_config, false);
     if bmp_pending {
         working_config.bmp.clone_from(&new_config.bmp);
         if let Some(trace) = &progress.trace {
@@ -5357,14 +5362,21 @@ impl GenerationSideEffects<'_> {
     }
 }
 
+fn has_new_vrf(current: &Config, candidate: &Config) -> bool {
+    (candidate.plain_vrfs()).any(|vrf| current.plain_vrf(&vrf.name).is_none())
+}
+
 /// Whether the peer manager's ADR-0142 preflight has anything to check in
 /// a reload to `candidate`: a neighbor with an interface, interface-only or
 /// static link-local, which needs `CAP_NET_RAW` and the link monitor if it is
 /// the first interface-only one, or may share its address with a live
 /// endpoint. Any edit can change what such neighbors may share (a feature on
 /// the neighbor or its peer group), so an unchanged neighbor counts too.
-fn unnumbered_preflight_needed(candidate: &Config) -> bool {
-    !candidate.neighbors.interface_only().is_empty()
+///
+/// A new VRF is opened there too.
+fn unnumbered_preflight_needed(current: &Config, candidate: &Config) -> bool {
+    has_new_vrf(current, candidate)
+        || !candidate.neighbors.interface_only().is_empty()
         || candidate
             .neighbors
             .iter()
@@ -5942,6 +5954,7 @@ async fn acknowledge_partial(
 mod tests {
     mod evpn_actors;
     mod limit_histories;
+    mod vrfs;
 
     use std::fmt::Write as _;
     use std::path::PathBuf;

@@ -1453,6 +1453,7 @@ impl PeerManager {
         route: std::sync::Weak<()>,
     ) -> Result<(), String> {
         self.unnumbered_preflight(candidate)?;
+        self.open_vrfs(candidate)?;
         let addresses = candidate
             .neighbors
             .iter()
