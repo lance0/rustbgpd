@@ -61,9 +61,10 @@ pub(in crate::manager) struct FamilyAdmission {
     /// peer was sent, as after a raise, until that recovery commits.
     removed: bool,
     /// Whether a blocking episode is open. A denial or an over-limit
-    /// registration opens it. Only complete recovery, removal or teardown
-    /// clears it; ordinary updates can free capacity but cannot prove that
-    /// no previously withheld prefix is still wanted.
+    /// registration opens it. A scan of the whole table, removal or teardown
+    /// clears it, and so does a commit that leaves a grouped member with as
+    /// many prefixes as its group can send it. Other updates can free capacity
+    /// but cannot prove that no withheld prefix is still wanted.
     pub(in crate::manager) blocking: bool,
     /// A scan of the whole table began during an episode, and nothing was
     /// withheld since. The episode stays visible until the scan ends. A denial
@@ -650,10 +651,9 @@ impl OutboundPrefixLimits {
                 continue;
             };
             let blocked = family_verdict.verdict.blocked.len();
-            // Only a recovery resync ENDS an episode: it alone re-derives the
-            // whole family and can prove nothing is still withheld. An
-            // ordinary batch either opens the episode (once) or notices that
-            // capacity became available and schedules that resync.
+            // This batch does not end an episode: it opens one (once) or
+            // notices that capacity became available and schedules the
+            // recovery, which re-derives the whole family.
             let transition = if blocked == 0 {
                 (family.blocking && family_verdict.post_usage < family_verdict.limit)
                     .then_some(false)
@@ -1315,9 +1315,13 @@ impl RibManager {
     /// One that went out in pages is complete too: it rewinds when a maximum
     /// that withheld routes is removed ([`Self::install_outbound_limit`]).
     pub(super) fn settle_limit_inventory(&mut self, peer: PeerId, replay: Option<Afi>) {
-        if replay.is_none() && !self.loc_rib.first_table_open(peer) {
+        if !self.loc_rib.first_table_open(peer) {
             for afi in LIMITED_FAMILIES {
-                self.settle_limit_recovery(peer, afi);
+                // A queued recovery decides itself after a single-family replay.
+                let owed = self.outbound_limit_recovery_owed(peer, afi);
+                if replay.is_none_or(|only| only == afi && !owed) {
+                    self.settle_limit_recovery(peer, afi);
+                }
             }
         }
         let Some(limits) = self.outbound_prefix_limits.get(&peer) else {
@@ -1350,30 +1354,29 @@ impl RibManager {
     /// decides whether the maximum still withholds a route, so it can end the
     /// blocking episode, with or without a queued recovery.
     pub(super) fn begin_limit_recheck(&mut self, peer: PeerId) {
-        let Some(limits) = self.outbound_prefix_limits.get_mut(&peer) else {
-            return;
-        };
         for afi in LIMITED_FAMILIES {
-            if let Some(family) = limits.family_mut(afi)
-                && family.blocking
-            {
-                family.rechecking = true;
-            }
+            self.begin_family_recheck(peer, afi);
         }
     }
 
-    /// A private scan or a complete resync covered this family, even if another
-    /// family is held. The blocking episode ends if that scan withheld nothing,
-    /// or if a grouped member holds as many prefixes as its group can send it.
-    /// Otherwise a full cap keeps the episode open: only a later withdrawal or
-    /// limit change can make room.
+    /// [`Self::begin_limit_recheck`] for the replay of one whole family. If the
+    /// writer refuses it, the peer is behind, and its resync begins another.
+    pub(super) fn begin_family_recheck(&mut self, peer: PeerId, afi: Afi) {
+        let limits = self.outbound_prefix_limits.get_mut(&peer);
+        if let Some(family) = limits.and_then(|limits| limits.family_mut(afi))
+            && family.blocking
+        {
+            family.rechecking = true;
+        }
+    }
+
+    /// A private scan, a family's replay or a complete resync covered this
+    /// family, even if another family is held. The blocking episode ends if
+    /// that scan withheld nothing, or if a grouped member holds as many
+    /// prefixes as its group can send it. Otherwise a full cap keeps the
+    /// episode open: only a later withdrawal or limit change can make room.
     pub(super) fn settle_limit_recovery(&mut self, peer: PeerId, afi: Afi) {
-        let owed = self
-            .outbound_limit_control
-            .recovery
-            .get(&peer)
-            .is_some_and(|owed| owed.contains(&afi));
-        if !(owed || self.outbound_blocking(peer, afi))
+        if !(self.outbound_limit_recovery_owed(peer, afi) || self.outbound_blocking(peer, afi))
             || self.outbound_limit_recovery_gated(peer, afi)
         {
             return;
@@ -1399,6 +1402,37 @@ impl RibManager {
             report_limit_recovered(peer, afi);
         } else if usage.is_some_and(std::cmp::Ordering::is_ge) {
             self.complete_outbound_limit_recovery(peer, afi);
+        }
+    }
+
+    /// The last withheld route of a grouped member at its maximum can leave the
+    /// group's table. The member then has everything and no slot opens, so this
+    /// commit ends the blocking episode. A member that is behind waits for its
+    /// resync: its own set and the table can differ at the same size.
+    pub(super) fn settle_limit_at_fit(&mut self, peer: PeerId) {
+        let blocking = LIMITED_FAMILIES.map(|afi| {
+            self.outbound_blocking(peer, afi) && !self.outbound_limit_recovery_owed(peer, afi)
+        });
+        if blocking == [false; 2]
+            || self.dirty_peers.contains(&peer)
+            || self.pending_group_admitted.contains_record(peer)
+        {
+            return;
+        }
+        let Some(lens) = self.grouped_exportable_unicast_lens(peer) else {
+            return;
+        };
+        for (afi, blocking) in LIMITED_FAMILIES.into_iter().zip(blocking) {
+            let whole = self
+                .outbound_prefix_limits
+                .get(&peer)
+                .is_some_and(|limits| {
+                    limits.grouped_whole(lens, afi)
+                        && limits.family(afi).is_some_and(|family| !family.rebuilding)
+                });
+            if blocking && whole {
+                self.settle_limit_recovery(peer, afi);
+            }
         }
     }
 
@@ -1465,6 +1499,11 @@ impl RibManager {
             let mut families = families.iter();
             families.any(|&afi| !self.selection_deferred((afi, Safi::Unicast)))
         })
+    }
+
+    fn outbound_limit_recovery_owed(&self, peer: PeerId, afi: Afi) -> bool {
+        let owed = self.outbound_limit_control.recovery.get(&peer);
+        owed.is_some_and(|families| families.contains(&afi))
     }
 
     /// Families with a pending capacity-recovery resync for `peer`.
@@ -1990,6 +2029,27 @@ impl RibManager {
         super::with_executor_handoff(|| {
             self.with_replacement_readiness(|manager| {
                 manager.apply_outbound_prefix_limits(txn, step, reply);
+            });
+        });
+    }
+
+    /// Install the maxima a stopped reload goes back to. No session counts as
+    /// preflighted, so none can refuse them.
+    pub(super) fn handle_restore_outbound_prefix_limits(
+        &mut self,
+        txn: u64,
+        config: OutboundPrefixLimitConfig,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) {
+        super::with_executor_handoff(|| {
+            self.with_replacement_readiness(|manager| {
+                let restored = PreparedOutboundLimits {
+                    txn,
+                    epoch: manager.outbound_limit_control.epoch,
+                    config,
+                    sessions: Vec::new(),
+                };
+                manager.install_prepared_limits(restored, LimitStep::Finish(true), reply);
             });
         });
     }

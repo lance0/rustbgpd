@@ -84,6 +84,11 @@ Settle(p) == IF p.cap = Max THEN Release(p)
 \* begin_limit_recheck: a resync in one turn decides itself whether the limit
 \* still withholds a prefix, so it can end the blocking episode.
 Recheck(p) == [p EXCEPT !.blocking = @ /\ Omit = "keep-mark"]
+\* settle_limit_at_fit, at the end of an ordinary commit to a grouped client.
+AtFit(p, t) ==
+    IF /\ Grouped(p) /\ p.cap # None /\ ~p.rebuilding /\ ~p.due /\ Omit # "no-fit"
+       /\ Cardinality(p.set) = Cardinality(t)
+    THEN [p EXCEPT !.blocking = FALSE] ELSE p
 
 \* The sender can miss a withdrawal only while the client is behind.
 Losses(p, t) == IF p.proof.known THEN p.proof.keys \ t
@@ -97,12 +102,12 @@ Pending(p) == p.dirty \/ p.paging \/ p.due
 \* Once it had the client's own count, it may drop that count only when the
 \* client is level with the table; `counted` remembers that it had one. `grew`:
 \* a message added a prefix and left the client above its limit. `marked`: a
-\* resync left the blocking mark and no resend, although the client has the
-\* whole table.
+\* resync, or any step of a grouped client, left the blocking mark and no
+\* resend, although the client has the whole table.
 Step(p, t) ==
     /\ c' = p /\ table' = t
     /\ grew' = (~(p.wire \subseteq c.wire) /\ limit # None /\ Cardinality(p.wire) > limit)
-    /\ marked' = ((c.dirty \/ c.paging) /\ ~Pending(p) /\ p.blocking /\ p.wire = t)
+    /\ marked' = ((c.dirty \/ c.paging \/ Grouped(p)) /\ ~Pending(p) /\ p.blocking /\ p.wire = t)
     /\ counted' = IF p.cap # None /\ ~p.rebuilding THEN TRUE
                   ELSE IF p.rebuilding \/ p.wire = t THEN FALSE ELSE counted
 Put(p) == Step(p, table) /\ UNCHANGED <<limit, edit>>
@@ -126,7 +131,7 @@ Change ==
                  THEN \E room \in BOOLEAN :
                         Step([c EXCEPT !.dirty = TRUE, !.tomb = buried, !.fallback = ~room,
                                 !.proof = IF room THEN Proof(Shown(c, table)) ELSE Refused], t)
-            ELSE \E p \in Commits(c, t \ table, lost) : Step(p, t)
+            ELSE \E p \in Commits(c, t \ table, lost) : Step(AtFit(p, t), t)
     /\ UNCHANGED <<limit, edit>>
 
 \* resync_dirty_peers_bounded, assemble_group_resync: the table in one turn.
@@ -287,7 +292,8 @@ Within == limit # None /\ Cardinality(c.wire) > limit => c.rebuilding /\ c.dirty
 \* edit found is no exception: the resync first withdraws what it owes.
 NoGrowth == ~grew
 \* A resync that leaves the client with the whole table and no resend also ends
-\* the blocking mark, even if the table exactly fits the limit.
+\* the blocking mark, even if the table exactly fits the limit. A grouped client
+\* never keeps it then.
 Marked == ~marked
 \* With nothing pending, a client that lacks a prefix is marked as blocking.
 Honest == ~Pending(c) /\ ~(table \subseteq c.wire) => c.blocking

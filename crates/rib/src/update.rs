@@ -3287,17 +3287,6 @@ pub struct OutboundPrefixLimitConfig {
 }
 
 impl OutboundPrefixLimitConfig {
-    /// Everyone who has an entry.
-    pub fn owners(&self) -> impl Iterator<Item = OutboundPrefixLimitOwner> + '_ {
-        let neighbors = self.neighbors.keys().cloned();
-        let interfaces = self.interfaces.keys().cloned();
-        let groups = self.groups.keys().cloned();
-        neighbors
-            .map(OutboundPrefixLimitOwner::Neighbor)
-            .chain(interfaces.map(OutboundPrefixLimitOwner::Interface))
-            .chain(groups.map(OutboundPrefixLimitOwner::Group))
-    }
-
     /// Remove `owner`'s entry; whether there was one.
     pub fn remove(&mut self, owner: &OutboundPrefixLimitOwner) -> bool {
         match owner {
@@ -4752,11 +4741,21 @@ pub enum RibUpdate {
         /// Response channel; `Err` describes the drift that rejected it.
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// A runtime delete, or a reload that stopped, left the running
-    /// configuration without this neighbor or peer group, so its outbound
-    /// maximum goes too. Live sessions keep the maximum they have. A
-    /// replacement deletes and adds the neighbor again without this message
-    /// and keeps the limit.
+    /// Go back to the outbound maxima of the state that a stopped reload
+    /// settles on. Nothing is refused and nothing is withdrawn: a session that
+    /// used the reload's room and is now above its maximum keeps its prefixes,
+    /// and net-new ones are withheld.
+    RestoreOutboundPrefixLimits {
+        /// A new transaction identity.
+        txn: u64,
+        /// Resolver tables for the whole running configuration.
+        config: OutboundPrefixLimitConfig,
+        /// Response channel.
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// A runtime delete removed this neighbor or peer group from the running
+    /// configuration, so its outbound maximum goes too. A replacement deletes
+    /// and adds the neighbor again without this message and keeps the limit.
     ForgetOutboundPrefixLimit {
         /// The delete's place among the prefix-limit transactions: a later
         /// one installed its whole table without the deleted entry, or with a
@@ -5836,6 +5835,7 @@ impl RibUpdate {
             Self::PrepareOutboundPrefixLimits { .. }
             | Self::StageOutboundPrefixLimits { .. }
             | Self::ApplyOutboundPrefixLimits { .. }
+            | Self::RestoreOutboundPrefixLimits { .. }
             | Self::ForgetOutboundPrefixLimit { .. }
             | Self::ReplacePeerExportPolicy { .. }
             | Self::ReplacePeerExportPolicies { .. }

@@ -614,6 +614,14 @@ resolved.
 
 ## Resolved
 
+- **After a failed neighbor add, its outbound prefix maximum could stay active
+  (affected: v0.90.4 and earlier).** This needed a reload that changes TCP MD5,
+  TCP-AO or `ttl_security` and cannot add or replace a neighbor with
+  `max_prefixes_out_*`. The maximum stayed in place, also for a dynamic neighbor
+  at that address, and taking the neighbor out of the file did not remove it. On
+  an affected version, fix the neighbor entry and reload. If you no longer want
+  the neighbor, restart rustbgpd, or change any outbound maximum and reload.
+
 - **EVPN could skip L3 neighbors without the ownership stamp after a restart
   (affected: v0.38.0 to v0.90.4).** During an L3 neighbor install, a temporary
   IPv6 error such as an MTU drop below 1280 can return `EINVAL` for the
@@ -1531,23 +1539,15 @@ resolved.
   exceed.
 
 - **An outbound prefix limit can show as blocking although no route is
-  withheld.** If a client is exactly at `max_prefixes_out_*` and the withheld
+  withheld.** This affects a client outside an update group, for example with
+  Add-Path send or a received prefix filter; in v0.90.4 and earlier, every
+  client. If the client is exactly at `max_prefixes_out_*` and the withheld
   route goes away, `bgp_outbound_prefix_blocking` stays 1, `rbgp neighbor
   ADDRESS` still shows the family as blocking, `rbgp doctor` fails with "is
   intentionally withholding routes" (exit code 2), and the
   `BgpOutboundPrefixBlocking` alert stays on. The client has every route. It ends
   when the client loses a route or the limit is raised; in versions after
   v0.90.0, `rbgp neighbor ADDRESS refresh-out` ends it too.
-
-- **After a failed neighbor add, live sessions can keep the outbound prefix
-  maxima of the failed reload.** This needs a reload that changes TCP MD5,
-  TCP-AO or `ttl_security` and cannot add or replace a neighbor, while a
-  dynamic neighbor at that address already advertises more than its own
-  `max_prefixes_out_*` value allows. rustbgpd does not withdraw routes to
-  lower a maximum, so all live sessions keep the maxima from the file until
-  they restart; new sessions get the right ones. Otherwise the previous maxima
-  return at once. Look for `bucket="prefix_limit.activate"` in the log, fix
-  the neighbor entry, and restart the affected sessions.
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric

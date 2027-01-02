@@ -5629,6 +5629,7 @@ impl RibManager {
             | RibUpdate::RestorePacedExportPolicies { .. }
             | RibUpdate::StageOutboundPrefixLimits { .. }
             | RibUpdate::ApplyOutboundPrefixLimits { .. }
+            | RibUpdate::RestoreOutboundPrefixLimits { .. }
             | RibUpdate::ReevaluatePeerExportPolicies { .. }
             | RibUpdate::InstallConditionalAdvertisements { .. }
             | RibUpdate::RestoreConditionalAdvertisements { .. }
@@ -8198,6 +8199,9 @@ impl RibManager {
                 activate,
                 reply,
             } => self.handle_apply_outbound_prefix_limits(txn, LimitStep::Finish(activate), reply),
+            RibUpdate::RestoreOutboundPrefixLimits { txn, config, reply } => {
+                self.handle_restore_outbound_prefix_limits(txn, config, reply);
+            }
             RibUpdate::ForgetOutboundPrefixLimit { txn, owner } => {
                 self.outbound_limit_control.forget(txn, &owner);
             }

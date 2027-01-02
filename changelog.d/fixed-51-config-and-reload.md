@@ -12,9 +12,9 @@
   dynamic ranges from sessions and pinned timers from resets.
 - `config history` counts interface peers, marks the newest row ineligible for
   rollback and records callers on more edits.
-- Failed reloads preserve conditional advertisements. Replacement sessions no
-  longer inherit failed outbound prefix limits. Live sessions retain them
-  until restart (`bucket="prefix_limit.activate"`).
+- Failed reloads preserve conditional advertisements. They also take back the
+  outbound prefix limits of neighbors that were not added, for live and new
+  sessions. A session above its limit keeps its routes but gets no new ones.
 - Failed changes and rollbacks preserve disabled dynamic members and prefix
   countdowns. Saved drains, refreshes and export retries survive temporary
   static deletion until the first matching rollback reconnect, not permanent

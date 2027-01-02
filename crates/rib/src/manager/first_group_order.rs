@@ -182,6 +182,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::PrepareOutboundPrefixLimits { .. }
         | RibUpdate::StageOutboundPrefixLimits { .. }
         | RibUpdate::ApplyOutboundPrefixLimits { .. }
+        | RibUpdate::RestoreOutboundPrefixLimits { .. }
         | RibUpdate::ForgetOutboundPrefixLimit { .. }
         | RibUpdate::ReplacePeerExportPolicy { .. }
         | RibUpdate::ReplacePeerExportPolicies { .. }
@@ -633,6 +634,7 @@ impl RibManager {
             | RibUpdate::PrepareOutboundPrefixLimits { .. }
             | RibUpdate::StageOutboundPrefixLimits { .. }
             | RibUpdate::ApplyOutboundPrefixLimits { .. }
+            | RibUpdate::RestoreOutboundPrefixLimits { .. }
             | RibUpdate::ForgetOutboundPrefixLimit { .. } => true,
             _ => ordered_peer(writer) == Some(peer),
         }

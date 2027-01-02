@@ -1,4 +1,4 @@
-reviewed: 8b76ee797c6565c9
+reviewed: d99b5d99c9bd3cf4
 crates/rib/src/manager/parked_primaries.rs priority_peer c28e8a32a4cf2d6d
 crates/rib/src/ingest_budget.rs IngestPermit::holds_fleet_rows e0f1ff2c3b6836f3
 crates/rib/src/ingest_budget.rs IngestPermit::epoch_unfinished 3c649b11c51582e1
@@ -22,7 +22,7 @@ crates/rib/src/manager/first_group_order.rs RibManager::intake_for addae8aa4b8ba
 crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake a3536b31686a9f77
 crates/rib/src/manager/first_group_order.rs RibManager::marker_passes_retained_end a0ae5e2142a200eb
 crates/rib/src/manager/first_group_order.rs RibManager::holds_earlier_input_of 1e478cb7fe5267aa
-crates/rib/src/manager/first_group_order.rs RibManager::first_group_writer_affects_peer d83dadf8e08bc042
+crates/rib/src/manager/first_group_order.rs RibManager::first_group_writer_affects_peer 750c03ef89e2358b
 crates/rib/src/manager/first_group_order.rs RibManager::parked_head_applies 474a4ecd8898088b
 crates/rib/src/manager/first_group_order.rs RibManager::take_first_group_deferred_intent e45e1f6acc88dbd0
 crates/rib/src/best_path.rs stale_tier 0f3e9c19e181268f

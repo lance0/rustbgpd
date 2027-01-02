@@ -2174,6 +2174,7 @@ mod orf_helper_initial_eor;
 mod orr;
 mod outbound_commit_accounting;
 mod outbound_credit;
+mod outbound_limit_histories;
 mod outbound_limit_install;
 mod outbound_limit_policy_transition;
 mod outbound_owing;
