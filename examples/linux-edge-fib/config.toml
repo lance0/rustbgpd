@@ -3,7 +3,7 @@
 # rustbgpd as a BGP control plane on a Linux edge box. Unlike the
 # route-injector examples, this config opts into ADR-0061 general unicast
 # FIB programming: selected Loc-RIB best routes are installed into an
-# explicit non-reserved Linux route table. The main table is never written.
+# Linux route table of its own. Nothing is written to the main table.
 #
 # The operator is still responsible for policy, forwarding setup, and any
 # `ip rule` entries that point traffic at table 1000.

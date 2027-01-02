@@ -4812,7 +4812,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (set)
 _arguments "${_arguments_options[@]}" : \
-'--table-id=[Linux route table id]:TABLE_ID:_default' \
+'--table-id=[Linux route table id. 254 is the main table of this host and needs --max-routes and --allowed-neighbor or --allowed-peer-group]:TABLE_ID:_default' \
 '--metric=[Kernel route metric / priority for daemon-owned rows]:METRIC:_default' \
 '--protocol=[Linux route protocol number (5..=255, except 197 reserved for \`SRv6\`). Omitted uses the daemon default 186 (bgp)]:PROTOCOL:_default' \
 '--policy=[Optional decision-only rpol policy name evaluated on the selected best route. Omitted installs every route that passes the filters]:POLICY:_default' \
@@ -4832,6 +4832,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(1)' \
+'--allow-default-route[Main table (254) only\: install a default route learned from BGP]' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
 '--no-color[Disable colored output]' \

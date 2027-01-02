@@ -2115,7 +2115,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_sub
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -s h -l help -d 'Print help (see more with \'--help\')'
-complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l table-id -d 'Linux route table id' -r
+complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l table-id -d 'Linux route table id. 254 is the main table of this host and needs --max-routes and --allowed-neighbor or --allowed-peer-group' -r
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l metric -d 'Kernel route metric / priority for daemon-owned rows' -r
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l protocol -d 'Linux route protocol number (5..=255, except 197 reserved for `SRv6`). Omitted uses the daemon default 186 (bgp)' -r
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l policy -d 'Optional decision-only rpol policy name evaluated on the selected best route. Omitted installs every route that passes the filters' -r
@@ -2134,6 +2134,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_sub
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; works on global, neighbor/summary, bfd, rpki, rib, topology, orr, flowspec, evpn, health, reload, shutdown, gshut, neighbor-set, peer-group, dynamic-neighbor, fib-table, vrf, config (except diff/import), and policy (except check/fmt); major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l allow-default-route -d 'Main table (254) only: install a default route learned from BGP'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -s h -l help -d 'Print help (see more with \'--help\')'

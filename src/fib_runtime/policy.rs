@@ -1,6 +1,6 @@
 //! Resolve against the accepted, detached source snapshot. A publication can
 //! change a named set or dataset without changing any selected RIB route.
-use super::{Arc, BTreeMap, FibTableConfig, watch};
+use super::{Arc, BTreeMap, BTreeSet, FibTableConfig, IpAddr, watch};
 use crate::config::AcceptedConfigSnapshot;
 
 pub(super) type Source = watch::Receiver<Arc<AcceptedConfigSnapshot>>;
@@ -9,6 +9,9 @@ pub(super) type Source = watch::Receiver<Arc<AcceptedConfigSnapshot>>;
 pub(crate) struct Policies {
     pub(super) chains: BTreeMap<String, Arc<rustbgpd_policy::PolicyChain>>,
     sources: [u8; 32],
+    /// The configured neighbors, read only for a main table.
+    pub(super) neighbors: BTreeSet<IpAddr>,
+    watches_neighbors: bool,
 }
 
 impl Policies {
@@ -32,6 +35,14 @@ impl Policies {
                 .map_err(|error| error.to_string())?;
             policies.chains.insert(name.clone(), Arc::new(chain));
         }
+        policies.watches_neighbors = tables.iter().any(FibTableConfig::is_main);
+        if policies.watches_neighbors
+            && let Some(snapshot) = accepted
+        {
+            policies.neighbors = (snapshot.config_ref().neighbors.iter())
+                .filter_map(|neighbor| neighbor.address.parse().ok())
+                .collect();
+        }
         if !policies.chains.is_empty() {
             policies.sources = accepted
                 .expect("resolved policy has a catalog")
@@ -42,7 +53,7 @@ impl Policies {
     }
 
     pub(super) async fn changed(&self, source: &mut Option<Source>) -> Arc<AcceptedConfigSnapshot> {
-        if !self.chains.is_empty()
+        if (!self.chains.is_empty() || self.watches_neighbors)
             && let Some(rx) = source
             && rx.changed().await.is_ok()
         {

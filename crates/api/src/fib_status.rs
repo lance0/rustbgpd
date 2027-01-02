@@ -226,6 +226,8 @@ pub struct FibStatusValue {
     pub reason: FibStatusText,
     /// Sampling metadata for high-cardinality drops.
     pub sampling: Option<Box<FibRuntimeSampling>>,
+    /// What kept the route out, for the reasons that name something.
+    pub detail: Option<Box<str>>,
 }
 
 /// Operator-visible state for one projected FIB row.
@@ -903,6 +905,7 @@ pub fn fib_status_to_proto(status: &FibRuntimeStatus) -> proto::FibRouteStatus {
             .to_owned(),
         state: status.state.as_proto_i32(),
         reason: status.reason.as_str().to_owned(),
+        detail: status.detail.as_deref().unwrap_or_default().to_owned(),
         sampling_sampled_rows: sampling.map_or(0, |s| s.sampled_rows),
         sampling_suppressed_rows: sampling.map_or(0, |s| s.suppressed_rows),
         sampling_total_rows: sampling.map_or(0, |s| s.total_rows),
@@ -1060,6 +1063,7 @@ mod tests {
                 state: FibRuntimeState::Installed,
                 reason,
                 sampling: None,
+                detail: None,
             },
         )
     }
@@ -1182,6 +1186,7 @@ mod tests {
             state: FibRuntimeState::Installed,
             reason: FibStatusText::new("owned"),
             sampling: None,
+            detail: None,
         })
     }
 

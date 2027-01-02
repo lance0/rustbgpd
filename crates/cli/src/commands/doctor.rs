@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::commands::config::confirmation_status_label;
-use crate::commands::fib_table::lookup_notes;
+use crate::commands::fib_table::{lookup_notes, table_id_label};
 use crate::commands::watch::bgp_event_json_value;
 use crate::connection::{
     Connection, EFFECTIVE_CONFIG_RPC_TIMEOUT, LocalProcess, READ_RPC_TIMEOUT, proc_start_ticks,
@@ -1695,7 +1695,7 @@ fn fib_kernel_check(metrics: &str) -> Option<Check> {
 /// Reasons that leave a wanted route out of Linux until somebody acts. Filters
 /// the operator configured, holds that end by themselves, and own routes injected
 /// without a gateway are not listed.
-const FIB_REJECTIONS: [(&str, &str); 10] = [
+const FIB_REJECTIONS: [(&str, &str); 11] = [
     (
         "route_limit_exceeded",
         "the table reached max_routes and is frozen: new routes and next-hop changes are not \
@@ -1704,6 +1704,11 @@ const FIB_REJECTIONS: [(&str, &str); 10] = [
     (
         "foreign_route_exists",
         "another program has a route for the same prefix. rustbgpd leaves it alone",
+    ),
+    (
+        "covers_neighbor_or_next_hop",
+        "the route is more specific than this host's own route to a neighbor or next hop and \
+         would take it over. Add a static route to that address if BGP should have the prefix",
     ),
     (
         "owned_route_drifted",
@@ -1745,13 +1750,22 @@ fn fib_rejected_check(reason: &str, meaning: &str, rows: &ListFibRoutesResponse)
     } else {
         ""
     };
+    let about = if row.detail.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", row.detail)
+    };
     Some(Check {
         name: format!("fib.{reason}"),
         status: CheckStatus::Warn,
         detail: format!(
-            "{more}{} BGP route(s) not in Linux: {meaning}. First: {}/{} in table {} ({}). List: \
+            "{more}{} BGP route(s) not in Linux: {meaning}. First: {}/{} in table {} ({}){about}. List: \
              rbgp rib fib --reason {reason}",
-            rows.total_count, row.prefix, row.prefix_length, row.table_id, row.table_name,
+            rows.total_count,
+            row.prefix,
+            row.prefix_length,
+            table_id_label(row.table_id),
+            row.table_name,
         ),
     })
 }

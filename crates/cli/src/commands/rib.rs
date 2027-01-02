@@ -1,5 +1,5 @@
 use crate::commands::effective_fib_route_protocol;
-use crate::commands::fib_table::lookup_notes;
+use crate::commands::fib_table::{lookup_notes, table_id_label};
 use crate::commands::neighbor::{bare_ip_rpc_address, scope_address, scope_row_source};
 use crate::connection::{Connection, MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc};
 use crate::error::CliError;
@@ -1468,6 +1468,9 @@ struct JsonFibRouteStatus {
     peer_address: String,
     state: String,
     reason: String,
+    /// The other program's route, or the address, that the reason is about.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     sampling: Option<JsonFibRouteSamplingMetadata>,
 }
@@ -1551,7 +1554,7 @@ fn print_fib_routes(
         outln!("{}", empty_fib_routes_message(resp, include_page_meta))?;
     } else {
         outln!(
-            "{:<16} {:<10} {:<8} {:<43} {:<39} {:<10} Reason",
+            "{:<18} {:<10} {:<8} {:<43} {:<39} {:<10} Reason",
             "Table",
             "Metric",
             "Protocol",
@@ -1559,11 +1562,16 @@ fn print_fib_routes(
             "Next hop",
             "State"
         )?;
-        outln!("{}", "-".repeat(138))?;
+        outln!("{}", "-".repeat(140))?;
         for r in &resp.routes {
+            let detail = if r.detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", r.detail)
+            };
             outln!(
-                "{:<16} {:<10} {:<8} {:<43} {:<39} {:<10} {}",
-                r.table_name,
+                "{:<18} {:<10} {:<8} {:<43} {:<39} {:<10} {}{detail}",
+                fib_table_display(r),
                 r.metric,
                 effective_fib_route_protocol(r.protocol),
                 format!("{}/{}", r.prefix, r.prefix_length),
@@ -1616,7 +1624,20 @@ fn fib_route_status_to_json(r: &crate::proto::FibRouteStatus) -> JsonFibRouteSta
         peer_address: r.peer_address.clone(),
         state: fib_state_label(r.state).to_string(),
         reason: r.reason.clone(),
+        detail: r.detail.clone(),
         sampling: fib_route_sampling_metadata(r),
+    }
+}
+
+/// The table name, and for the main table also its Linux name.
+fn fib_table_display(r: &crate::proto::FibRouteStatus) -> String {
+    let label = table_id_label(r.table_id);
+    if r.table_id != 254 {
+        r.table_name.clone()
+    } else if r.table_name == "main" {
+        label
+    } else {
+        format!("{} {label}", r.table_name)
     }
 }
 
@@ -6002,6 +6023,7 @@ mod tests {
             peer_interface: String::new(),
             state: crate::proto::FibRouteState::Rejected as i32,
             reason: "route_limit_exceeded".to_string(),
+            detail: "why".to_string(),
             sampling_sampled_rows: 128,
             sampling_suppressed_rows: 22,
             sampling_total_rows: 150,
@@ -6021,7 +6043,7 @@ mod tests {
             "protocol": 201,
             "prefix": "203.0.113.0/24", "next_hop": "192.0.2.1", "next_hops": ["192.0.2.1"],
             "peer_address": "198.51.100.1", "state": "rejected", "reason": "route_limit_exceeded",
-            "sampling": sampling
+            "detail": "why", "sampling": sampling
         });
         assert_eq!(value, expected);
         let response = ListFibRoutesResponse {

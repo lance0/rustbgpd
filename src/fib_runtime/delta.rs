@@ -85,8 +85,12 @@ impl Queue {
             || owned.receipt_pending
             || config.tables.is_empty()
             || config.tables.iter().any(|table| {
+                // In the main table the rows of other programs, at any metric,
+                // and the host's routes to our neighbors decide as well. Only
+                // a full pass reads them.
+                table.is_main()
+                    || config.uses_peer_groups(table)
                 // A limit decides together with the restart hold.
-                config.uses_peer_groups(table)
                     || (table.max_routes.is_some() && owned.recovery.is_some())
             })
             || !owned.in_flight.is_empty()
@@ -389,7 +393,16 @@ impl Queue {
             .rows
             .iter()
             .map(|(key, drop)| {
-                let row = status_for_drop(&tables, &labels, &mut reasons, &intent, owned, drop);
+                let devices = &mut BTreeMap::new();
+                let row = status_for_drop(
+                    &tables,
+                    &labels,
+                    &mut reasons,
+                    devices,
+                    &intent,
+                    owned,
+                    drop,
+                );
                 (*key, row)
             })
             .collect();

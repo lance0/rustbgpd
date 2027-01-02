@@ -9214,6 +9214,7 @@ mod tests {
                 state: fib_runtime::FibRuntimeState::Installed,
                 reason: "owned".into(),
                 sampling: None,
+                detail: None,
             },
         )
     }
@@ -13533,6 +13534,7 @@ mod tests {
                 state: fib_runtime::FibRuntimeState::Installed,
                 reason: "owned".into(),
                 sampling: None,
+                detail: None,
             },
         );
         let row = rustbgpd_api::fib_status::fib_status_to_proto(&fib);

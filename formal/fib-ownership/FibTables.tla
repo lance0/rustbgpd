@@ -29,6 +29,8 @@ ReceiptOn == "receipt" \in Events
 \* Per-route protocol numbers exist only in runs that include the "protocol"
 \* marker. Other configurations keep the earlier model with one fixed protocol.
 ProtocolOn == "protocol" \in Events
+\* Table 1 is the Linux main table only in runs that include the "main" marker.
+MainOn == "main" \in Events
 HoldWindow == 1
 
 Tables == {1, 2}
@@ -69,6 +71,9 @@ vars == <<s, left>>
 \* Absolute event count; a hold deadline is one value of this.
 Now == Budget - left
 Held(x, t) == RestartOn /\ x.hold[t] /\ ~x.replay[t]
+\* In the main table a route of another program for the prefix, at any metric,
+\* keeps ours out.
+Beside(x, t) == MainOn /\ t = 1 /\ x.beside
 \* The same for the properties, without the rules a seeded defect removes.
 MustHold(x, t, want) == RestartOn /\ x.hold[t] /\ ~x.seenBest[t] /\ Absent(want)
 
@@ -202,7 +207,7 @@ Want(x, t) == IF Covers(x.run[t]) THEN x.want ELSE 0
 \* in flight can be repaired with an exclusive add. Recheck before withdrawal.
 Unsettled(x, t, rows, stop) ==
     /\ x.own[t].hop # 0 /\ ~Shows(rows, x.own[t]) /\ ~Shows(rows, x.fly[t])
-    /\ rows # <<>> \/ x.fly[t].hop # 0 \/ stop \/ Held(x, t) \/ Absent(Want(x, t))
+    /\ rows # <<>> \/ x.fly[t].hop # 0 \/ stop \/ Held(x, t) \/ Absent(Want(x, t)) \/ Beside(x, t)
 Read(x, dump, stop) ==
     [t \in Tables |-> IF Rule("read-again") /\ Unsettled(x, t, dump[t], stop) THEN Listed(x, t) ELSE dump[t]]
 \* The dump left out another program's row and showed ours. For the properties
@@ -228,7 +233,12 @@ Resolved(x, t, rows) ==
 Set(route) == route.hop # 0
 SameRoute(a, b) == a = b \/ (~Rule("diff-compares-protocol") /\ a.hop = b.hop)
 Diff(x, t, want, own, rows, held) ==
-    IF held /\ Set(want) /\ ~Rule("hold-writes-demand")
+    IF Beside(x, t) /\ Rule("yield-in-main")
+    THEN IF ~Set(own) THEN IF Set(want) THEN <<"blocked", 0>> ELSE <<>>
+         ELSE IF ~Shows(rows, own) THEN <<"forget", 0>>
+         ELSE IF Conflict(rows, own) THEN <<"blocked", 0>>
+         ELSE <<"remove", DeleteV(x, t, own)>>
+    ELSE IF held /\ Set(want) /\ ~Rule("hold-writes-demand")
     THEN <<>>
     ELSE IF held /\ Holdable(Want(x, t))
     THEN IF Rule("hold-withdrawals")
@@ -269,6 +279,7 @@ Installs(op) == op # <<>> /\ op[1] \in {"add", "replace"}
 Fresh ==
     [kern |-> [t \in Tables |-> <<>>],
      want |-> 0,                    \* next hop of the best route, 0 for none
+     beside |-> FALSE,              \* another program's route at another metric
      file |-> [NoTables EXCEPT ![1] = DefaultEntry],
      base |-> FALSE,                \* a complete ownership dump is the baseline
      cont |-> "ok",                 \* kernel notification continuity proof
@@ -450,7 +461,7 @@ Planned(x, first, defer, saved) ==
                    THEN Save(ahead).disk ELSE x.disk
         complete == first = Whole(x) /\ dump = Whole(x) /\ held = {}
     IN [known EXCEPT
-            !.deferred = {t \in Tables : MustHold(x, t, Want(x, t))},
+            !.deferred = {t \in Tables : MustHold(x, t, Want(x, t)) /\ ~Beside(x, t)},
             !.base = complete,
             !.cont = IF complete THEN "ok" ELSE x.cont,
             !.dirty = IF complete THEN {} ELSE x.dirty,
@@ -833,6 +844,13 @@ Other ==
                           /\ Conflict(s'.kern[t], s.own[t])
     /\ Seen("Other")
 
+\* Another program adds or removes its route for the prefix in the main table,
+\* at a metric that is not ours. No request of ours can touch that row.
+OtherMetric ==
+    /\ MainOn /\ Event("other")
+    /\ s' = Stale([s EXCEPT !.beside = ~@])
+    /\ Seen(IF s.beside THEN "OtherLeaves" ELSE "OtherMetric")
+
 \* Kernel route notification stream faults. A fault breaks the continuity proof
 \* and drops one pending key notification, so the dirty set may be incomplete.
 Continuity ==
@@ -895,7 +913,7 @@ Reboot ==
     /\ Seen("Reboot")
 
 Work == Start \/ BeginPass \/ Plan \/ Apply \/ EndPass \/ DeltaPlan \/ DeltaInvalidate \/ DeltaEnd \/ Reload \/ EndChange \/ Publish \/ Drain \/ Stopped
-Next == Work \/ Crash \/ NoDump \/ Change \/ Edit \/ Stop \/ Route \/ Other \/ Continuity
+Next == Work \/ Crash \/ NoDump \/ Change \/ Edit \/ Stop \/ Route \/ Other \/ OtherMetric \/ Continuity
         \/ Eor \/ Expire \/ PreparedStop \/ Reboot
 Spec == Init /\ [][Next]_vars /\ WF_vars(Work)
 
@@ -923,14 +941,17 @@ CleanStop ==
         \A t \in Tables \ s.lost : \A route \in OurRoutes(s.kern[t]) : Conflict(s.kern[t], route)
 
 \* When nothing is left to do, the kernel has the wanted rows and no others of
-\* ours. Another program's row at the key can keep ours out or in place.
+\* ours. Another program's row at the key can keep ours out or in place. In the
+\* main table, its row at another metric keeps ours out.
 Quiet == (s.phase = "idle" /\ ~s.stale /\ s.cmd = <<>> /\ ~s.stop /\ (s.file = s.run \/ s.recover))
     \/ s.phase = "gone"
 Converged ==
     Quiet => \A t \in Tables \ s.lost :
         LET rows == s.kern[t]
             alone == \A i \in DOMAIN rows : rows[i].ours
-        IN IF s.hold[t] /\ Absent(Want(s, t)) /\ ~s.seenBest[t]
+        IN IF Beside(s, t)
+           THEN \A route \in OurRoutes(rows) : Conflict(rows, route)
+           ELSE IF s.hold[t] /\ Absent(Want(s, t)) /\ ~s.seenBest[t]
            THEN \A i \in DOMAIN rows :
                 ~rows[i].ours \/ RVal(rows[i].hop, rows[i].proto) = s.own[t]
                     \/ RVal(rows[i].hop, rows[i].proto) = s.fly[t]

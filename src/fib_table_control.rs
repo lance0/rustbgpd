@@ -905,6 +905,7 @@ fn proto_to_config(table: proto::FibTableConfig) -> Result<FibTableConfig, FibTa
         maximum_paths_ebgp: table.maximum_paths_ebgp,
         maximum_paths_ibgp: table.maximum_paths_ibgp,
         policy: table.policy,
+        allow_default_route: table.allow_default_route,
     })
 }
 
@@ -923,6 +924,7 @@ fn config_to_proto(table: &FibTableConfig) -> proto::FibTableConfig {
         maximum_paths_ebgp: table.maximum_paths_ebgp,
         maximum_paths_ibgp: table.maximum_paths_ibgp,
         policy: table.policy.clone(),
+        allow_default_route: table.allow_default_route,
     }
 }
 
@@ -941,6 +943,7 @@ fn config_to_snapshot(table: &FibTableConfig) -> FibTableSnapshot {
         maximum_paths_ebgp: table.maximum_paths_ebgp,
         maximum_paths_ibgp: table.maximum_paths_ibgp,
         policy: table.policy.clone(),
+        allow_default_route: table.allow_default_route,
     }
 }
 

@@ -9898,6 +9898,7 @@ mod tests {
                             .unwrap(),
                         reason: format!("reason{}", i % 2).into(),
                         sampling: None,
+                        detail: None,
                     },
                 )
             })
@@ -10091,6 +10092,7 @@ mod tests {
                             .unwrap(),
                         reason: format!("reason{}", i % 2).into(),
                         sampling: None,
+                        detail: None,
                     },
                 )
             })
@@ -10277,6 +10279,7 @@ mod tests {
                 state: FibRuntimeState::from_proto_i32(state as i32).expect("fixture state"),
                 reason: FibStatusText::from(reason),
                 sampling: None,
+                detail: None,
             },
         )
     }
@@ -11452,6 +11455,7 @@ mod tests {
                                 state: FibRuntimeState::Installed,
                                 reason: "".into(),
                                 sampling: None,
+                                detail: None,
                             },
                         )
                     })
@@ -11554,6 +11558,7 @@ mod tests {
                     state: FibRuntimeState::from_proto_i32(state as i32).expect("fixture state"),
                     reason: "".into(),
                     sampling: None,
+                    detail: None,
                 },
             )
         };

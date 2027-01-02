@@ -1459,6 +1459,7 @@ import_policy_chain = ["inbound"]
             maximum_paths_ebgp: None,
             maximum_paths_ibgp: None,
             policy: None,
+            allow_default_route: false,
         });
         let derived = snapshot
             .derive_config(fib_only)

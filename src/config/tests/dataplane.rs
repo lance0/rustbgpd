@@ -39,7 +39,7 @@ metric = 200
 
 #[test]
 fn fib_tables_reject_reserved_table_ids() {
-    for id in [0, 252, 253, 254, 255] {
+    for id in [0, 252, 253, 255] {
         let toml = format!(
             r#"
 {}
@@ -452,6 +452,56 @@ metric = 200
             "expected {expected:?} in error, got {reason:?}"
         );
     }
+}
+
+#[test]
+fn main_table_names_all_missing_settings_at_once() {
+    let with = |global: &str, table: &str| {
+        let base = valid_toml().replacen("[global]\n", &format!("[global]\n{global}\n"), 1);
+        parse(&format!(
+            "{base}\n[[fib_tables]]\nname = \"kernel\"\n{table}\n"
+        ))
+    };
+    let reason = |global: &str, table: &str| match with(global, table).unwrap_err() {
+        ConfigError::InvalidFibTable { reason } => reason,
+        other => panic!("expected InvalidFibTable, got {other}"),
+    };
+
+    let all = reason(
+        "honor_blackhole = true\ninstall_blackhole_discard = true",
+        "table_id = 254\nmetric = 0",
+    );
+    for part in [
+        "254 is the main table",
+        "a metric from 1",
+        "max_routes",
+        "allowed_neighbors or allowed_peer_groups",
+        "install_blackhole_discard = false",
+        "own table id such as 1000",
+    ] {
+        assert!(all.contains(part), "{part:?} is not in {all:?}");
+    }
+
+    let complete = "table_id = 254\nmetric = 200\nmax_routes = 100\n\
+                    allowed_neighbors = [\"10.0.0.2\"]";
+    let table = &with("", complete).unwrap().fib_tables[0];
+    assert!(table.is_main() && !table.allow_default_route);
+    for line in ["max_routes", "allowed_neighbors"] {
+        let partial: Vec<_> = (complete.lines())
+            .filter(|l| !l.starts_with(line))
+            .collect();
+        let reason = reason("", &partial.join("\n"));
+        assert!(reason.contains(line), "{reason}");
+        assert!(!reason.contains("a metric from 1"), "{reason}");
+    }
+
+    let allowed = format!("{complete}\nallow_default_route = true");
+    assert!(with("", &allowed).unwrap().fib_tables[0].allow_default_route);
+    let own = reason(
+        "",
+        "table_id = 1000\nmetric = 200\nallow_default_route = true",
+    );
+    assert!(own.contains("only for the main table"), "{own}");
 }
 
 #[test]

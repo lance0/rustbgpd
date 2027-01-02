@@ -385,6 +385,7 @@ pub(crate) fn fib_table(
         maximum_paths_ebgp: None,
         maximum_paths_ibgp: None,
         policy: None,
+        allow_default_route: false,
     }
 }
 

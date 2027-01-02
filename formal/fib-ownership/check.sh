@@ -95,6 +95,17 @@ start accept tables-protocol-other FibTables \
     "$(protocol_cfg '"protocol", "route", "other", "stop"' 3)" \
     Start Other Route Plan add replace remove Stop Drain Stopped
 
+# The Linux main table: another program's route for the prefix at another
+# metric keeps ours out, also while a restart hold would keep it.
+start accept tables-main FibTables \
+    's/Budget = 3/Budget = 4/;s/Events = .*/Events = {"main", "route", "other", "crash", "stop", "refused", "lost", "no-dump"}/' \
+    Start Crash Stop Drain Route Other OtherMetric OtherLeaves Plan add replace remove refused lost
+start accept tables-main-restart FibTables \
+    "$(hold_cfg '"main", "route", "other", "crash", "eor", "restart"' 4)" \
+    Start Crash Route Eor OtherMetric OtherLeaves Plan add remove
+start reject main-route-not-withdrawn FibTables Converged yield-in-main \
+    "$(hold_cfg '"main", "route", "other"' 2)"
+
 # Restart hold: matching rows survive a crash, withdrawals wait for EOR or
 # the absolute limit, demand writes at once, a missing row is not repaired
 # without demand, a prepared stop keeps routes, a reboot voids the receipt,

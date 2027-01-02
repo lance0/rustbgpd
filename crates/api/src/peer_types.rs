@@ -2759,6 +2759,8 @@ pub struct FibTableSnapshot {
     /// Optional decision-only rpol policy name evaluated on the best route.
     /// None means no policy filter.
     pub policy: Option<String>,
+    /// Main table only: install a default route learned from BGP.
+    pub allow_default_route: bool,
 }
 
 /// Why a config event never reached the config file. Either way nothing was

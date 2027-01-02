@@ -580,6 +580,7 @@ pub(crate) fn fib_status(state: proto::FibRouteState) -> crate::fib_status::FibR
             state: FibRuntimeState::from_proto_i32(state as i32).expect("fixture state"),
             reason: FibStatusText::new("test"),
             sampling: None,
+            detail: None,
         },
     )
 }

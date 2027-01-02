@@ -7526,7 +7526,9 @@ After a complete kernel read, rustbgpd can update just the prefixes whose
 install candidates changed. It uses a separate route and interface
 subscription to check that no kernel change intervened. A lost event, a busy
 or ambiguous key, an unconfirmed write or a configuration change requires a
-full pass. Peer-group filters and unresolved next hops also use full passes.
+full pass. Peer-group filters and unresolved next hops also use full passes, and
+so do all tables of a daemon that installs into
+[the `main` table](#install-into-the-main-table).
 A table with `max_routes` uses them while it is over the limit, for a change
 that would exceed it, and during a restart hold. So does a configured table
 that holds any route of another program with the same metric, and a table whose
@@ -7821,8 +7823,9 @@ by default. [Install its drop-in](../how-to/deployment.md#kernel-dataplane-opt-i
 first. Without it BGP works and `/readyz` is ready, but no route reaches Linux;
 the daemon logs an error at startup and `rbgp doctor` fails.
 
-`[[fib_tables]]` routes never go to the Linux `main` table (`254`). Linux
-forwards with them only after you add a routing policy rule for each address
+Use a table of your own unless you need the routes in
+[the `main` table](#install-into-the-main-table). Linux
+forwards with an own table only after you add a routing policy rule for each address
 family:
 
 ```sh
@@ -7878,6 +7881,96 @@ route. Connected and static routes in `main` also come before BGP routes. In a
 `.network` file, add a second section with `Family=both`, `Priority=999`,
 `Table=main` and `SuppressPrefixLength=0`. Check with `ip route get ADDRESS`:
 for a discarded address it fails with `Invalid argument`.
+
+### Install into the main table
+
+**Alpha.** Linux uses the routes in `main` (`table_id = 254`) without an
+`ip rule`, and so do tools that only look there. Choose it for a small router
+or host with a limited number of BGP routes. Prefer an own table for many
+routes, next to another routing daemon, or if you want to remove all BGP routes
+with one command.
+
+```toml
+[[fib_tables]]
+name = "kernel"
+table_id = 254
+metric = 200                      # used by no other program in main
+protocol = 201                    # easy to find; use 186 next to FRR
+max_routes = 1000
+allowed_neighbors = ["192.0.2.2"] # or allowed_peer_groups
+```
+
+`max_routes`, and `allowed_neighbors` or `allowed_peer_groups`, are required.
+`install_blackhole_discard` must be off. Give `main` a policy that
+[denies what the neighbor must not decide](#fib-route-limits), such as your own
+subnets.
+
+What rustbgpd does in `main` and not in other tables:
+
+- **Another program's route for the same prefix wins**, at any metric. This
+  covers DHCP, static and connected routes. The BGP route stays out or is withdrawn,
+  and returns when the other one goes. `rbgp rib fib` shows
+  `foreign_route_exists` with that route. rustbgpd never changes or removes it.
+- **A default route stays out** (`default_route_not_allowed`) unless you set
+  `allow_default_route = true`. That includes `0.0.0.0/1`, `128.0.0.0/1` and
+  the IPv6 halves. With the setting, best-path selection picks the neighbor and
+  a default route from DHCP still wins. Prefixes
+  from `/2` on are ordinary routes, also if a neighbor covers all addresses with
+  them.
+- **A route that would take over the path to a neighbor or next hop stays out**
+  (`covers_neighbor_or_next_hop`): one that covers its address and is more
+  specific than the host's own route to it. To use the prefix anyway, add a
+  static route to that address. A dynamic neighbor counts while it is connected.
+  After it disconnects, such a route from another neighbor can come in and keep
+  it away: deny the subnets of your `[[dynamic_neighbors]]` in the table policy.
+- **Only one rustbgpd in a network namespace** can use `main`. A second one
+  logs an error and installs nothing there. `sudo ss -xlp | grep rustbgpd-main-table`
+  shows the first. Any local program, even without root, can take that name
+  first: the log then also says `another rustbgpd writes to the main table`, and
+  no route in `main` is installed or removed until you stop the program that
+  `ss` shows.
+
+What you have to take care of:
+
+- **A route more specific than a connected subnet takes its traffic.** If a
+  neighbor announces half of your management subnet, replies to an SSH session
+  from that half go to the neighbor and the session breaks. Deny your own
+  subnets in the table policy. When you use `main` for the first time, apply
+  the change with [`rbgp config apply --confirm-timeout`](operations.md#config-diff-dry-run-reload): without
+  your confirmation the daemon takes the routes out again. This needs a daemon
+  that started with at least one `[[fib_tables]]` entry. Otherwise add the
+  table with an own id first, restart, and then change `table_id` to 254.
+- Keep the metric for rustbgpd alone. Linux doesn't record which program wrote
+  a route. If another one writes the same prefix, metric, protocol and next
+  hop at the same moment, rustbgpd can't tell them apart.
+  An IPv6 route that another program appends at this metric joins ours.
+  rustbgpd then gives the route up, and its next hop stays, also after BGP
+  withdraws the prefix, until you delete the route.
+- After another program adds a route for the same prefix, both exist for up to
+  a second. Linux uses the one with the lower metric.
+- Next to FRR, keep `protocol = 186`. With another number zebra takes a BGP
+  route for a kernel route with distance 0. If its OSPF or static route for the
+  same prefix goes for a moment, the BGP route comes in and zebra then keeps its
+  own route out until BGP withdraws the prefix. With 186 zebra's route returns.
+  Use a metric other than 20: when zebra starts, it can remove `proto bgp`
+  routes with metric 20, which it uses itself. This was tested with FRR 10.7.1.
+- On hosts with systemd-networkd, `ManageForeignRoutes=no` from
+  [the section above](#forward-traffic-through-a-table) is also needed here.
+
+To stop using `main`, remove the table while the daemon runs, for example with
+`rbgp fib-table delete kernel`, or stop the daemon. Both withdraw the routes.
+Don't change or remove the table in the file after a crash: start the daemon
+with the old table first. With another `table_id` or `metric`, or without its
+[records](#recovering-kernel-routes), it leaves the old routes in `main`, and they keep
+forwarding. Remove such routes, and those of a crash without a new start, by
+metric and protocol together:
+
+```sh
+for f in -4 -6; do
+  ip $f route show table main metric 200 proto 201
+  sudo ip $f route flush table main metric 200 proto 201
+done
+```
 
 ### Start after a crash
 
@@ -8009,14 +8102,15 @@ programs' routes at any metric.
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `name` | string | yes | -- | Operator-facing table name used in status output. Must be unique and match rustbgpd's identifier rules |
-| `table_id` | u32 | yes | -- | Linux route table id. Must be unique and cannot be `0`, `252`, `253`, `254` (`main`), or `255` |
+| `table_id` | u32 | yes | -- | Linux route table id. Must be unique and cannot be `0`, `252`, `253`, or `255`. `254` is [the `main` table](#install-into-the-main-table) and has more requirements |
 | `metric` | u32 | yes | -- | Kernel route metric, `1` through `4294967295`. Part of the daemon-owned route identity. Linux treats `0` as unset: IPv6 uses `1024`, and an IPv4 delete can match any metric |
-| `protocol` | u8 | no | `186` | Linux route protocol (`bgp` by default). Use `5` through `255` except `197`, reserved for SRv6. Check for conflicts on the host |
+| `protocol` | u8 | no | `186` | Linux route protocol (`bgp` by default). Use `5` through `255` except `197`, reserved for SRv6. Check for conflicts on the host. In `main` next to FRR, [keep `186`](#install-into-the-main-table): with another number FRR can prefer the BGP route to its own |
 | `resolve_via_table` | u32 | no | unset | Optional Linux routing table for recursive next-hop lookup. Use `1` through `254` or `256` through `4294967295`; `255` (`local`) is refused. May equal `table_id`. Omitted disables recursive resolution; the lookup never uses a default route |
 | `families` | string[] | no | `["ipv4_unicast", "ipv6_unicast"]` | Address families eligible for install. Only IPv4 and IPv6 unicast are accepted |
 | `allowed_peer_groups` | string[] | no | `[]` | Optional source peer-group allow-list. Entries must reference existing `[peer_groups.NAME]` blocks |
 | `allowed_neighbors` | string[] | no | `[]` | Optional source neighbor-address allow-list. Entries must parse as bare IPv4 or IPv6 addresses (a shared link-local address matches on every interface; use `allowed_peer_groups` for a per-neighbor limit) |
 | `policy` | string | no | unset | Alpha. Name of a decision-only `.rpol` policy on the selected best route. Omit to admit all otherwise eligible routes |
+| `allow_default_route` | bool | no | `false` | Only for the `main` table, where a default route from BGP stays out otherwise |
 | `max_routes` | u32 | no | unset | Positive [route limit](#fib-route-limits) shared by both families. Counts routes waiting for replay |
 | `maximum_paths` | u32 | no | `1` | Unicast multipath/ECMP: install up to N equal-cost next-hops per prefix as a kernel `RTA_MULTIPATH` route (ADR-0066). `1` (or unset) = single next-hop, today's behavior. Validated `>= 1`, capped at 256 |
 | `maximum_paths_ebgp` | u32 | no | unset | Per-class ECMP cap for **eBGP** groups (FRR's `maximum-paths`). Overrides `maximum_paths` for eBGP best routes; falls back to `maximum_paths` then `1`. Validated `>= 1`, capped at 256 |

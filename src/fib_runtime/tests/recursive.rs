@@ -513,6 +513,41 @@ async fn limited_histories_read_everything_only_at_the_limit() {
     assert!(small > 400 && whole > 200, "{small} small, {whole} whole");
 }
 
+/// A small update does not read the rows of other programs, which decide in
+/// the main table.
+#[tokio::test]
+async fn the_main_table_takes_no_small_updates() {
+    for (table_id, expected) in [(1000, true), (MAIN_TABLE, false)] {
+        let mut cfg = config();
+        cfg.tables[0].table_id = table_id;
+        cfg.tables[0].max_routes = Some(10);
+        let mut live = Router::default();
+        live.fib.delta_current = true;
+        let rib = rib_with_routes(vec![route(v4(24), ip("192.0.2.1"))]);
+        let status = live.full(&cfg, &rib).await;
+        let mut queue = delta::Queue::default();
+        let rows = status.borrow().clone();
+        queue.after_pass(true, &mut live.fib, &cfg, &live.owned, &live.holds, &rows);
+        queue.enqueue(Some(v4(24)), &mut RouteEventWindow::new());
+        let done = queue.pending()
+            && queue
+                .apply(
+                    &cfg,
+                    &rib,
+                    &mut live.fib,
+                    &metrics(),
+                    &status,
+                    &broadcast::channel(1).0,
+                    &mut live.owned,
+                    &mut live.holds,
+                    &CancellationToken::new(),
+                    None,
+                )
+                .await;
+        assert_eq!(done, expected, "table {table_id}");
+    }
+}
+
 #[tokio::test]
 async fn upgrade_v0904_and_crash_after_delta_before_gateway_moves_again() {
     let dir = tempfile::tempdir().unwrap();
