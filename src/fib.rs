@@ -1247,6 +1247,20 @@ impl FibKernelSnapshot {
         }
     }
 
+    /// Families with a row of ours that this read doesn't show with the right
+    /// source. Linux can leave a row out, and beside an alias the source is not
+    /// compared.
+    pub(crate) fn sources_unsure(&self, owned: &FibOwnedState) -> BTreeSet<(FibTableKey, bool)> {
+        (owned.routes.iter())
+            .filter(|(key, route)| {
+                self.wrong_source.contains(key)
+                    || self.aliases.contains_key(key)
+                    || !(self.routes.contains_key(key) || route.confirmed())
+            })
+            .map(|(key, _)| key.table_family())
+            .collect()
+    }
+
     /// Whether the row needs another preferred source and a replace reaches it:
     /// REPLACE takes the first alias.
     fn needs_source(&self, owned: &FibRoute) -> bool {
@@ -6189,6 +6203,15 @@ mod tests {
             assert_eq!(plan.ops, expected, "{desired:?} {wrong} {missing}");
             assert_eq!(plan.drops.len(), usize::from(missing));
         }
+        // A source is out once the read shows the row without it.
+        let family = BTreeSet::from([ours.key.table_family()]);
+        let row = kernel("203.0.113.1", ours.protocol);
+        let mut shown = FibKernelSnapshot::default();
+        assert_eq!(shown.sources_unsure(&owned), family);
+        shown.routes.insert(ours.key, row.clone());
+        assert_eq!(shown.sources_unsure(&owned), BTreeSet::new());
+        shown.aliases.insert(ours.key, vec![row]);
+        assert_eq!(shown.sources_unsure(&owned), family);
         // Not owned yet, and a family whose address is there.
         for (addr, expected) in [("192.0.2.7", 0), ("2001:db8::7", 1)] {
             let intent = FibIntent {

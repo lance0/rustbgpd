@@ -5380,14 +5380,10 @@ impl UnicastFib for LinuxUnicastFib {
                 let mut result = dump_configured_routes(&handle, tables, capability, scope).await;
                 if let Ok(snapshot) = &mut result {
                     (snapshot.wrong_source).retain(|key| sources.contains_key(&key.table_family()));
-                    if let DumpScope::Compare(owned, _) = scope {
-                        // Done once no row of ours has the old source. Beside
-                        // an alias the read doesn't tell.
-                        let left: BTreeSet<_> = (snapshot.wrong_source.iter())
-                            .chain(snapshot.aliases.keys())
-                            .filter(|key| owned.routes.contains_key(key))
-                            .map(|key| key.table_family())
-                            .collect();
+                    if let DumpScope::Compare(owned, _) = scope
+                        && sources.values().any(Option::is_none)
+                    {
+                        let left = snapshot.sources_unsure(owned);
                         sources.retain(|key, source| source.is_some() || left.contains(key));
                     }
                 }
@@ -5590,31 +5586,32 @@ fn address_on_host(addr: IpAddr) -> bool {
                 .is_ok_and(|rows| ipv6_address_ready(&rows, addr));
         }
     };
-    // Linux binds to an address in a VRF only on its interface.
-    let local = std::net::SocketAddr::from((addr, 0));
+    // To its own address Linux answers from that address. This sends nothing.
+    let answers = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|socket| socket.connect((addr, 9)).and_then(|()| socket.local_addr()));
+    if answers.is_ok_and(|from| from.ip() == addr) {
+        return true;
+    }
+    // An address in a VRF is local only there, and beside another address of
+    // its subnet Linux answers from that one.
     let bind_on = |interface: &str| {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
         socket.bind_device(Some(interface.as_bytes()))?;
-        socket.bind(&local.into())
+        socket.bind(&std::net::SocketAddr::from((addr, 0)).into())
     };
-    let on_interface = nix::ifaddrs::getifaddrs().is_ok_and(|mut interfaces| {
+    nix::ifaddrs::getifaddrs().is_ok_and(|mut interfaces| {
         interfaces.any(|interface| {
             let found = interface
                 .address
                 .and_then(|found| found.as_sockaddr_in().map(nix::sys::socket::SockaddrIn::ip));
             found == Some(addr) && bind_on(&interface.interface_name).is_ok()
         })
-    });
-    // An address of a local route is on no interface. With this sysctl Linux
-    // binds to any address, so that the bind says nothing.
-    on_interface
-        || std::fs::read_to_string("/proc/sys/net/ipv4/ip_nonlocal_bind")
-            .is_ok_and(|value| value.trim() == "0")
-            && std::net::UdpSocket::bind(local).is_ok()
+    })
 }
 
 /// Look up an address in `/proc/net/if_inet6`. Each row has the address, the
 /// interface, the prefix length, the scope, the flags and the name.
+/// Linux takes an optimistic address as a source during that check.
 #[cfg(target_os = "linux")]
 fn ipv6_address_ready(rows: &str, addr: std::net::Ipv6Addr) -> bool {
     const OPTIMISTIC: u8 = 0x04;
@@ -24375,28 +24372,58 @@ metric = 200
             "addr add 198.51.100.7/24 dev lan",
             "addr add 2001:db8:7::7/64 dev lan nodad",
             "addr add 192.0.2.7/32 dev lo",
+            "addr add 192.0.2.17/24 dev lan",
+            "addr add 192.0.2.18/24 dev lan",
             "route add local 198.18.0.0/24 dev lo",
+            "link add wan type veth peer name wan-peer",
+            "link set wan up",
+            "link set wan-peer up",
+            "addr add 198.19.0.1/24 dev wan",
+            "addr add 198.19.0.2/24 dev wan",
         ] {
             run("ip", &args.split(' ').collect::<Vec<_>>());
         }
         // The test container shows /proc/sys read-only.
         run("mount", &["-t", "proc", "proc", "/mnt"]);
+        let set = |name: &str, value: &str| {
+            std::fs::write(format!("/mnt/sys/net/{name}"), value).unwrap();
+        };
+        set("ipv6/conf/wan/dad_transmits", "100");
+        run("ip", &["addr", "add", "2001:db8:8::7/64", "dev", "wan"]);
+        // Kernels without optimistic detection treat it like the other one.
+        let _ = std::fs::write("/mnt/sys/net/ipv6/conf/wan/optimistic_dad", "1");
+        let optimistic = "addr add 2001:db8:8::8/64 dev wan optimistic";
+        run("ip", &optimistic.split(' ').collect::<Vec<_>>());
         // With the sysctl Linux binds to any address.
         for nonlocal in ["0", "1"] {
-            for family in ["ipv4", "ipv6"] {
-                let path = format!("/mnt/sys/net/{family}/ip_nonlocal_bind");
-                std::fs::write(path, nonlocal).unwrap();
-            }
+            set("ipv4/ip_nonlocal_bind", nonlocal);
+            set("ipv6/ip_nonlocal_bind", nonlocal);
             for (addr, expected) in [
-                ("203.0.113.7", true),
-                ("198.51.100.7", true),
-                ("2001:db8:7::7", true),
-                ("192.0.2.7", true),
-                ("198.18.0.7", nonlocal == "0"),
-                ("203.0.113.8", false),
-                ("2001:db8:7::8", false),
+                ("203.0.113.7", Some(true)),
+                ("198.51.100.7", Some(true)),
+                ("2001:db8:7::7", Some(true)),
+                ("192.0.2.7", Some(true)),
+                ("192.0.2.18", Some(true)),
+                ("198.19.0.2", Some(true)),
+                ("198.18.0.7", Some(true)),
+                ("203.0.113.8", Some(false)),
+                ("2001:db8:7::8", Some(false)),
+                ("2001:db8:8::7", Some(false)),
+                ("2001:db8:8::8", None),
             ] {
-                assert_eq!(address_on_host(ip(addr)), expected, "{addr} {nonlocal}");
+                // Linux itself, for a route in the table of the VRF, decides.
+                let (to, in_vrf) = if addr.contains(':') {
+                    ("2001:db8:9::/64", addr.starts_with("2001:db8:7:"))
+                } else {
+                    ("203.0.113.128/25", false)
+                };
+                let dev = if in_vrf { "lan" } else { "wan" };
+                let mut row = vec!["route", "replace", to, "dev", dev, "src", addr];
+                row.extend(["table", "1000"]);
+                let taken = Command::new("ip").args(&row).status().unwrap().success();
+                let at = format!("{addr} {nonlocal}");
+                assert_eq!(address_on_host(ip(addr)), taken, "{at}");
+                assert!(expected.is_none_or(|expected| expected == taken), "{at}");
             }
         }
     }
