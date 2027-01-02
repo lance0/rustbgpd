@@ -491,6 +491,7 @@ fn collision_notification_log_names_the_owning_connection_state() {
         session.connection = Some(super::super::ConnectionStamp {
             local: "10.0.122.1:179".parse().unwrap(),
             remote: "10.0.122.2:41234".parse().unwrap(),
+            vrf: None,
             carrier: None,
         });
         session.fsm.handle_event(Event::ManualStart);

@@ -1336,6 +1336,7 @@ async fn shared_group_holds_a_retained_only_link_check_until_the_live_link_fails
                 connection: Some(crate::session::ConnectionStamp {
                     local: "127.0.0.3:40000".parse().unwrap(),
                     remote: "127.0.0.1:179".parse().unwrap(),
+                    vrf: None,
                     carrier: Some(7),
                 }),
                 ebgp: true,

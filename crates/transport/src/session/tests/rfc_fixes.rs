@@ -196,6 +196,7 @@ async fn rfc_fix_invalid_replacement_retires_policy_denial() {
     session.connection = Some(super::super::ConnectionStamp {
         local: "192.0.2.1:179".parse().unwrap(),
         remote: session.config.remote_addr,
+        vrf: None,
         carrier: None,
     });
     let prefix = v4_prefix(20);
@@ -272,6 +273,7 @@ async fn rfc_fix_rejected_routes_name_the_offending_next_hop() {
         session.connection = Some(super::super::ConnectionStamp {
             local: SocketAddr::new(local, 179),
             remote: session.config.remote_addr,
+            vrf: None,
             carrier: None,
         });
         let IpAddr::V4(hop) = body_hop else {

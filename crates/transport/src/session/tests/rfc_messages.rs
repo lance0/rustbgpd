@@ -134,6 +134,7 @@ async fn rfc_rule_semantic_next_hop_errors_never_reset_or_notify() {
         session.connection = Some(super::super::ConnectionStamp {
             local: "10.0.0.1:179".parse().unwrap(),
             remote: "10.0.0.2:41234".parse().unwrap(),
+            vrf: None,
             carrier: None,
         });
         let prefix = v4_prefix(113);
