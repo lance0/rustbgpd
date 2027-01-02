@@ -1687,12 +1687,14 @@ fn staged_listener_auth_prefers_the_candidate_and_keeps_removed_peers() {
         peer: peer.parse().unwrap(),
         prefix_len: 32,
         password: password.into(),
+        vrf: None,
     };
     let gtsm = |peer: &str, hops: u8| TtlSecurityListenerPolicy {
         owner: TcpAoListenerOwnerKind::Static,
         peer: peer.parse().unwrap(),
         prefix_len: 32,
         hops: std::num::NonZeroU8::new(hops),
+        vrf: None,
     };
     let (changed, removed) = ("192.0.2.1", "192.0.2.9");
     let prior = (

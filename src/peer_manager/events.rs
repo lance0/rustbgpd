@@ -269,7 +269,7 @@ impl PeerManager {
         let rendered_peer = rustbgpd_telemetry::scoped_peer_label(
             event.peer_addr,
             event.peer_interface.as_deref(),
-            None,
+            event.vrf.as_deref(),
         );
         let mut reason = format!(
             "BGP NOTIFICATION {direction} for peer {rendered_peer}: {}/{} ({})",

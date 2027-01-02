@@ -75,6 +75,9 @@ pub struct AcceptedConnection {
     /// Immutable listener generation against which this protected child was
     /// reconciled. `None` for plaintext/MD5 accepts.
     pub tcp_ao_generation: Option<TcpAoRotationGeneration>,
+    /// VRF of the listener that accepted the connection, `None` for the
+    /// global table. The peer's address is only unique within it.
+    pub vrf: Option<Arc<str>>,
 }
 
 /// TCP-AO key to install on the inbound listener socket.
@@ -139,6 +142,8 @@ pub struct Md5ListenerKey {
     pub prefix_len: u8,
     /// MD5 password shared with the covered peers.
     pub password: crate::config::TransportAuthSecret,
+    /// VRF of the covered peers, whose own listener takes the key.
+    pub vrf: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for Md5ListenerKey {
@@ -147,6 +152,7 @@ impl std::fmt::Debug for Md5ListenerKey {
             .field("peer", &self.peer)
             .field("prefix_len", &self.prefix_len)
             .field("password", &"<redacted>")
+            .field("vrf", &self.vrf)
             .finish()
     }
 }
@@ -167,6 +173,8 @@ pub struct TtlSecurityListenerPolicy {
     pub prefix_len: u8,
     /// Maximum peer distance in IP hops. `None` disables GTSM for this match.
     pub hops: Option<NonZeroU8>,
+    /// VRF of the covered peers, whose own listener takes the selector.
+    pub vrf: Option<Arc<str>>,
 }
 
 /// GTSM for an interface-only neighbor's learned endpoint (ADR-0142):
@@ -204,6 +212,11 @@ pub struct ListenerSocketOptions {
     /// TCP maximum segment size clamp (`TCP_MAXSEG`) applied to IPv6
     /// listener sockets before listen; accepted IPv6 children inherit it.
     pub tcp_mss_v6: Option<u16>,
+    /// VRF served by this listener, reported with each accepted connection.
+    pub vrf: Option<Arc<str>>,
+    /// Linux VRF device the listener is bound to. Set exactly when `vrf` is:
+    /// it then accepts connections arriving in that VRF and no others.
+    pub vrf_device: Option<Arc<str>>,
 }
 
 impl ListenerSocketOptions {
@@ -242,6 +255,9 @@ struct ListenerTestHooks {
 pub struct BgpListener {
     listeners: Vec<FamilyListener>,
     accept_tx: mpsc::Sender<AcceptedConnection>,
+    vrf: Option<Arc<str>>,
+    /// The VRFs with a listener of their own. Empty on those listeners.
+    vrfs: VrfListeners,
     tcp_ao_keys: TcpAoListenerKeyIndex,
     /// TCP MD5 keys currently installed on the listening socket, kept for
     /// reload-time inventory replacement.
@@ -357,11 +373,152 @@ enum TcpAoListenerCommand {
 type InboundAuthTap =
     Arc<std::sync::Mutex<Option<(Vec<Md5ListenerKey>, Vec<TtlSecurityListenerPolicy>)>>>;
 
+/// The listeners of the VRFs, one per VRF, beside the global one.
+///
+/// The options a VRF wants outlive its listener: its device can be missing at
+/// first or be created anew, and each new listener starts with the latest
+/// options.
+#[derive(Clone, Default)]
+pub struct VrfListeners(Arc<std::sync::Mutex<std::collections::BTreeMap<Arc<str>, VrfListener>>>);
+
+struct VrfListener {
+    options: ListenerSocketOptions,
+    bound: Option<TcpAoListenerHandle>,
+    /// `bound` has not confirmed `options` yet.
+    pending: bool,
+}
+
+impl VrfListeners {
+    /// The VRFs named by `options`; an entry without a VRF is left out.
+    pub fn new(options: impl IntoIterator<Item = ListenerSocketOptions>) -> Self {
+        let listeners = (options.into_iter())
+            .filter_map(|options| {
+                let vrf = options.vrf.clone()?;
+                let listener = VrfListener {
+                    options,
+                    bound: None,
+                    pending: false,
+                };
+                Some((vrf, listener))
+            })
+            .collect();
+        Self(Arc::new(std::sync::Mutex::new(listeners)))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<Arc<str>, VrfListener>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Bind the listener of `vrf` with its latest options. It replaces the
+    /// VRF's previous listener, which the caller drops.
+    ///
+    /// # Errors
+    ///
+    /// As [`BgpListener::bind_dual_with_options`], or the VRF is unknown.
+    pub async fn bind(
+        &self,
+        vrf: &str,
+        v4_addr: SocketAddr,
+        v6_addr: SocketAddr,
+        accept_tx: mpsc::Sender<AcceptedConnection>,
+    ) -> std::io::Result<BgpListener> {
+        loop {
+            let options = self.lock().get(vrf).map(|entry| entry.options.clone());
+            let Some(options) = options else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("VRF {vrf:?} has no listener"),
+                ));
+            };
+            let listener = BgpListener::bind_dual_with_options(
+                v4_addr,
+                v6_addr,
+                accept_tx.clone(),
+                options.clone(),
+            )
+            .await?;
+            let mut entries = self.lock();
+            let Some(entry) = entries.get_mut(vrf) else {
+                continue;
+            };
+            // A replacement during the bind reached only the stored options.
+            if entry.options.md5_keys == options.md5_keys
+                && entry.options.ttl_security == options.ttl_security
+            {
+                entry.bound = Some(listener.tcp_ao_rotation_handle());
+                entry.pending = false;
+                return Ok(listener);
+            }
+        }
+    }
+
+    /// The VRF of `stream`'s connection if it is one of these. Linux binds the
+    /// accepted socket to the VRF device the connection came through.
+    fn vrf_of(&self, stream: &TcpStream) -> std::io::Result<Option<Arc<str>>> {
+        let entries = self.lock();
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let Some(device) = crate::socket_opts::bound_device(&socket2::SockRef::from(stream))?
+        else {
+            return Ok(None);
+        };
+        Ok(entries.iter().find_map(|(vrf, entry)| {
+            (entry.options.vrf_device.as_deref() == Some(device.as_str())).then(|| vrf.clone())
+        }))
+    }
+
+    fn confirm(&self, options: &ListenerSocketOptions) {
+        let mut entries = self.lock();
+        let entry = (options.vrf.as_ref()).and_then(|vrf| entries.get_mut(vrf));
+        if let Some(entry) = entry
+            && entry.options.md5_keys == options.md5_keys
+            && entry.options.ttl_security == options.ttl_security
+        {
+            entry.pending = false;
+        }
+    }
+
+    /// Store each VRF's part of an inbound-auth inventory. Returns the bound
+    /// listeners that have not confirmed theirs: a retry after a failure
+    /// reaches them again.
+    fn store(
+        &self,
+        md5_keys: &[Md5ListenerKey],
+        ttl_security: &[TtlSecurityListenerPolicy],
+    ) -> Vec<(TcpAoListenerHandle, ListenerSocketOptions)> {
+        (self.lock().iter_mut())
+            .filter_map(|(vrf, entry)| {
+                let of_vrf = |other: &Option<Arc<str>>| other.as_ref() == Some(vrf);
+                let md5_keys: Vec<_> = (md5_keys.iter())
+                    .filter(|key| of_vrf(&key.vrf))
+                    .cloned()
+                    .collect();
+                let ttl_security: Vec<_> = (ttl_security.iter())
+                    .filter(|policy| of_vrf(&policy.vrf))
+                    .cloned()
+                    .collect();
+                entry.pending |= entry.options.md5_keys != md5_keys
+                    || entry.options.ttl_security != ttl_security;
+                if !entry.pending {
+                    return None;
+                }
+                entry.options.md5_keys = md5_keys;
+                entry.options.ttl_security = ttl_security;
+                Some((entry.bound.clone()?, entry.options.clone()))
+            })
+            .collect()
+    }
+}
+
 /// Bounded control handle for listener-owned live TCP-AO rotation generations.
 #[derive(Clone)]
 pub struct TcpAoListenerHandle {
     tx: mpsc::Sender<TcpAoListenerCommand>,
     status_rx: watch::Receiver<TcpAoRotationStatus>,
+    vrfs: VrfListeners,
     /// Test-only record of the inbound inventory last requested through this
     /// handle, so reload tests can assert the restore target.
     #[cfg(any(test, feature = "test-support"))]
@@ -621,16 +778,46 @@ impl TcpAoListenerHandle {
         if let Ok(mut tap) = self.inbound_auth_tap.lock() {
             *tap = Some((md5_keys.clone(), ttl_security.clone()));
         }
-        self.dispatch(
-            |reply| TcpAoListenerCommand::ReplaceInboundAuth {
+        let (global_keys, vrf_keys) = md5_keys.into_iter().partition(|key| key.vrf.is_none());
+        let (global_ttl, vrf_ttl) =
+            (ttl_security.into_iter()).partition(|policy| policy.vrf.is_none());
+        let replace = |md5_keys, ttl_security| {
+            move |reply| TcpAoListenerCommand::ReplaceInboundAuth {
                 md5_keys,
                 ttl_security,
                 reply,
-            },
-            "BGP listener inbound-auth replacement",
-            before_dispatch,
-        )
-        .await
+            }
+        };
+        let operation = "BGP listener inbound-auth replacement";
+        let mut outcome = self
+            .dispatch(replace(global_keys, global_ttl), operation, before_dispatch)
+            .await;
+        if !matches!(outcome, ReloadDispatch::Replied(Ok(()))) {
+            // The caller refuses the inventory: a VRF's next listener must not
+            // start with it.
+            return outcome;
+        }
+        for (listener, options) in self.vrfs.store(&vrf_keys, &vrf_ttl) {
+            if !matches!(outcome, ReloadDispatch::Replied(Ok(()))) {
+                break;
+            }
+            let of_vrf = listener
+                .dispatch(
+                    replace(options.md5_keys.clone(), options.ttl_security.clone()),
+                    operation,
+                    || {},
+                )
+                .await;
+            // A listener that ended has no socket left to converge, and the
+            // VRF's next one starts with the options stored above.
+            if !listener.tx.is_closed() {
+                outcome = of_vrf;
+            }
+            if matches!(outcome, ReloadDispatch::Replied(Ok(()))) {
+                self.vrfs.confirm(&options);
+            }
+        }
+        outcome
     }
 
     /// Test-only record of the inbound inventory most recently requested
@@ -1109,6 +1296,8 @@ impl BgpListener {
         Self {
             listeners,
             accept_tx,
+            vrf: options.vrf,
+            vrfs: VrfListeners::default(),
             tcp_ao_keys: TcpAoListenerKeyIndex::new(options.tcp_ao_keys),
             md5_keys: options.md5_keys,
             ttl_security: options.ttl_security,
@@ -1129,9 +1318,22 @@ impl BgpListener {
         TcpAoListenerHandle {
             tx: self.rotation_tx.clone(),
             status_rx: self.rotation_status_tx.subscribe(),
+            vrfs: self.vrfs.clone(),
             #[cfg(any(test, feature = "test-support"))]
             inbound_auth_tap: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Keep the connections of `vrfs` off this listener, and let its handle's
+    /// [`TcpAoListenerHandle::replace_inbound_auth`] reach their listeners.
+    ///
+    /// With `net.ipv4.tcp_l3mdev_accept = 1` Linux gives the listener without
+    /// a device the connections of every VRF. Such a peer can have the address
+    /// of a neighbor of the global table, and would become that neighbor.
+    #[must_use]
+    pub fn with_vrfs(mut self, vrfs: VrfListeners) -> Self {
+        self.vrfs = vrfs;
+        self
     }
 
     /// Return the local socket address of the first bound socket (IPv4
@@ -1172,6 +1374,21 @@ impl BgpListener {
     ) -> Option<AcceptedConnection> {
         let peer_ip = peer_addr.ip();
         debug!(peer = %peer_ip, "inbound TCP connection");
+        match self.vrfs.vrf_of(&stream) {
+            Ok(None) => {}
+            Ok(Some(vrf)) => {
+                if let Some(suppressed) = reject_log_due(reject_logs, peer_ip) {
+                    warn!(peer = %peer_ip, %vrf, suppressed, "rejecting inbound connection: it came through a VRF to the listener of the global table; set net.ipv4.tcp_l3mdev_accept to 0");
+                }
+                return None;
+            }
+            Err(err) => {
+                if let Some(suppressed) = reject_log_due(reject_logs, peer_ip) {
+                    warn!(peer = %peer_ip, error = %err, suppressed, "rejecting inbound connection: its VRF could not be read");
+                }
+                return None;
+            }
+        }
         // With `net.ipv4.tcp_reflect_tos` Linux gives the socket the peer's
         // class instead of the listener's.
         crate::socket_opts::set_network_control(&socket2::SockRef::from(&stream), peer_addr);
@@ -1209,6 +1426,7 @@ impl BgpListener {
             peer_addr,
             tcp_ao_generation: tcp_ao_info.as_ref().map(|_| self.tcp_ao_generation),
             tcp_ao_info,
+            vrf: self.vrf.clone(),
         })
     }
 
@@ -2859,6 +3077,7 @@ fn log_bound_family(
             .filter(|policy| policy.hops.is_some() && policy.peer.is_ipv4() == is_v4)
             .count(),
         tcp_mss = options.tcp_mss_for(is_v4),
+        vrf = options.vrf.as_deref(),
         "BGP listener bound"
     );
 }
@@ -2904,6 +3123,10 @@ where
     // concurrent binds, which would let two daemon generations serve the
     // listen port at once and split inbound sessions between them.
     socket.set_reuse_address(true)?;
+    // Before bind(), so the address is free if only another VRF listens on it.
+    if let Some(device) = &options.vrf_device {
+        crate::socket_opts::bind_to_vrf_device(&socket, device)?;
+    }
     socket.bind(&SockAddr::from(addr))?;
     // Before listen(): the SYN-ACK carries it, and accepted sockets copy it.
     crate::socket_opts::set_network_control(&socket, addr);
@@ -3158,6 +3381,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         let (_status_tx, status_rx) = watch::channel(TcpAoRotationStatus::default());
         let rejected = TcpAoListenerHandle {
+            vrfs: VrfListeners::default(),
             tx,
             status_rx,
             inbound_auth_tap: Arc::new(std::sync::Mutex::new(None)),
@@ -3177,6 +3401,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let (_status_tx, status_rx) = watch::channel(TcpAoRotationStatus::default());
         let accepted = TcpAoListenerHandle {
+            vrfs: VrfListeners::default(),
             tx,
             status_rx,
             inbound_auth_tap: Arc::new(std::sync::Mutex::new(None)),
@@ -3205,6 +3430,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let (_status_tx, status_rx) = watch::channel(TcpAoRotationStatus::default());
         let handle = TcpAoListenerHandle {
+            vrfs: VrfListeners::default(),
             tx: tx.clone(),
             status_rx,
             inbound_auth_tap: Arc::new(std::sync::Mutex::new(None)),
@@ -3335,12 +3561,14 @@ mod tests {
                 peer: "192.0.2.1".parse().unwrap(),
                 prefix_len: 32,
                 hops: None,
+                vrf: None,
             },
             TtlSecurityListenerPolicy {
                 owner: TcpAoListenerOwnerKind::Dynamic,
                 peer: "2001:db8::".parse().unwrap(),
                 prefix_len: 32,
                 hops: Some(std::num::NonZeroU8::MIN),
+                vrf: None,
             },
         ];
 
@@ -3378,12 +3606,14 @@ mod tests {
                     peer: "127.0.0.1".parse().unwrap(),
                     prefix_len: 32,
                     password: "must-not-be-installed".into(),
+                    vrf: None,
                 }],
                 vec![TtlSecurityListenerPolicy {
                     owner: TcpAoListenerOwnerKind::Static,
                     peer: "::1".parse().unwrap(),
                     prefix_len: 128,
                     hops: Some(std::num::NonZeroU8::MIN),
+                    vrf: None,
                 }],
             )
             .expect_err("IPv6 hop-limit option on an IPv4 test socket must fail");
@@ -4315,6 +4545,7 @@ mod tests {
             last_error: None,
         });
         let handle = TcpAoListenerHandle {
+            vrfs: VrfListeners::default(),
             tx,
             status_rx,
             inbound_auth_tap: Arc::new(std::sync::Mutex::new(None)),
@@ -4861,6 +5092,112 @@ mod tests {
 
         bind_socket2_listener(addr, &options)
             .expect("second generation rebinds over the lingering connection");
+    }
+
+    /// The accepted socket is bound to the device of its VRF, as Linux does
+    /// for a listener without one under `tcp_l3mdev_accept`. `lo` stands for it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_global_listener_refuses_the_connections_of_vrfs() {
+        let blue = |device: &str| {
+            VrfListeners::new([ListenerSocketOptions {
+                vrf: Some("blue".into()),
+                vrf_device: Some(device.into()),
+                ..ListenerSocketOptions::default()
+            }])
+        };
+        for (device, refused) in [("lo", true), ("vrf-blue", false)] {
+            let (accept_tx, mut accept_rx) = mpsc::channel(1);
+            let listener = BgpListener::bind_with_options(
+                "127.0.0.1:0".parse().unwrap(),
+                accept_tx,
+                ListenerSocketOptions {
+                    vrf_device: Some("lo".into()),
+                    ..ListenerSocketOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+            .with_vrfs(blue(device));
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(listener.run());
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut end = [0];
+            let accepted = tokio::select! {
+                connection = accept_rx.recv() => {
+                    assert!(connection.unwrap().vrf.is_none());
+                    true
+                }
+                _ = tokio::io::AsyncReadExt::read(&mut client, &mut end) => false,
+            };
+            assert_eq!(accepted, !refused, "{device}");
+            task.abort();
+        }
+    }
+
+    /// A reload that the global listener did not take is refused, so the
+    /// VRF's next listener keeps the keys in force.
+    #[tokio::test]
+    async fn a_refused_inventory_leaves_the_options_of_vrfs() {
+        let vrfs = VrfListeners::new([ListenerSocketOptions {
+            vrf: Some("blue".into()),
+            ..ListenerSocketOptions::default()
+        }]);
+        let (accept_tx, _accept_rx) = mpsc::channel(1);
+        let listener = BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+            .await
+            .unwrap()
+            .with_vrfs(vrfs.clone());
+        let handle = listener.tcp_ao_rotation_handle();
+        let policy = TtlSecurityListenerPolicy {
+            owner: TcpAoListenerOwnerKind::Static,
+            peer: "192.0.2.2".parse().unwrap(),
+            prefix_len: 32,
+            hops: None,
+            vrf: Some("blue".into()),
+        };
+        let hops = || vrfs.lock()["blue"].options.ttl_security.len();
+        drop(listener);
+        let outcome = handle
+            .replace_inbound_auth(Vec::new(), vec![policy], || {})
+            .await;
+        assert!(!matches!(outcome, ReloadDispatch::Replied(Ok(()))));
+        assert_eq!(hops(), 0);
+    }
+
+    // Any device binds like a VRF device does; `lo` exists on every host.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn vrf_listener_binds_its_device_and_names_the_vrf_of_each_accept() {
+        let options = |device: &str| ListenerSocketOptions {
+            vrf: Some("blue".into()),
+            vrf_device: Some(device.into()),
+            ..ListenerSocketOptions::default()
+        };
+        let any = "127.0.0.1:0".parse().unwrap();
+        let (accept_tx, mut accept_rx) = mpsc::channel(1);
+        let listener = BgpListener::bind_with_options(any, accept_tx.clone(), options("lo"))
+            .await
+            .unwrap();
+        assert_eq!(
+            socket2::SockRef::from(&listener.listeners[0].socket)
+                .device()
+                .unwrap()
+                .as_deref(),
+            Some(&b"lo"[..])
+        );
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(listener.run());
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let accepted = accept_rx.recv().await.unwrap();
+        assert_eq!(accepted.vrf.as_deref(), Some("blue"));
+        task.abort();
+
+        let error = BgpListener::bind_with_options(any, accept_tx, options("no-such-vrf"))
+            .await
+            .err()
+            .expect("a missing device must not leave a listener on every interface");
+        assert!(error.to_string().contains("no-such-vrf"), "{error}");
     }
 
     #[tokio::test]
@@ -5755,6 +6092,7 @@ mod tests {
             peer: peer.parse().unwrap(),
             prefix_len,
             hops: NonZeroU8::new(hops),
+            vrf: None,
         };
         let policies = [
             policy(TcpAoListenerOwnerKind::Dynamic, "192.0.2.0", 24, 4),

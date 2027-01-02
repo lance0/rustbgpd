@@ -961,6 +961,9 @@ pub struct TransportConfig {
     pub peer_interface: Option<String>,
     /// VRF the neighbor belongs to, `None` for the global table.
     pub vrf: Option<Arc<str>>,
+    /// Linux VRF device that active opens are bound to. Set exactly when
+    /// `vrf` is: the connection is then routed in that VRF's table.
+    pub vrf_device: Option<Arc<str>>,
     /// An interface-only neighbor's learned endpoint (ADR-0142): the
     /// `peer` metric and log label names `peer_interface`, not the address.
     pub interface_only: bool,
@@ -1299,6 +1302,7 @@ impl TransportConfig {
             session_options: SessionOptions::default(),
             peer_interface: None,
             vrf: None,
+            vrf_device: None,
             interface_only: false,
             accepted_dynamic_range: None,
             dampening_admission: None,

@@ -5887,6 +5887,7 @@ async fn run<T>(
             tcp_mss_v4: min_v4_mss,
             tcp_mss_v6: min_v6_mss,
             gtsm_outbound_v6: interface_only_gtsm(&config),
+            ..ListenerSocketOptions::default()
         };
     let (accept_tx, mut accept_rx) = mpsc::channel::<rustbgpd_transport::AcceptedConnection>(64);
     let explicit_endpoints = config.explicit_listen_endpoints();

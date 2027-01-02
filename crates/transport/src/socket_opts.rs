@@ -55,6 +55,18 @@ pub(crate) fn set_network_control(socket: &Socket, addr: SocketAddr) {
     }
 }
 
+/// Bind a BGP socket to a Linux VRF device: it then uses the routes of that
+/// VRF and receives only what arrives there.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_to_vrf_device(socket: &Socket, device: &str) -> io::Result<()> {
+    socket.bind_device(Some(device.as_bytes())).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("failed to bind to VRF device {device:?}: {err}"),
+        )
+    })
+}
+
 /// The device `socket` is bound to, `None` without one.
 #[cfg(target_os = "linux")]
 pub(crate) fn bound_device(socket: &Socket) -> io::Result<Option<String>> {
@@ -65,6 +77,14 @@ pub(crate) fn bound_device(socket: &Socket) -> io::Result<Option<String>> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn bound_device(_socket: &Socket) -> io::Result<Option<String>> {
     Ok(None)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn bind_to_vrf_device(_socket: &Socket, device: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("cannot bind to VRF device {device:?}: VRFs need Linux"),
+    ))
 }
 
 /// Check an idle path without periodic BGP messages: six missed probes at a
