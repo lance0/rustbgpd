@@ -94,7 +94,9 @@ fn active_open_in_a_vrf_is_bound_to_the_device_before_anything_else() {
     };
 
     assert_eq!(open("lo").0.as_deref(), Some(&b"lo"[..]));
-    let (at_connect, error) = open("no-such-vrf");
-    assert_eq!(at_connect, None, "must not dial through the global table");
-    assert!(error.contains("no-such-vrf"), "{error}");
+    for (device, reason) in [("no-such-vrf", "no-such-vrf"), ("", "is empty")] {
+        let (at_connect, error) = open(device);
+        assert_eq!(at_connect, None, "must not dial through the global table");
+        assert!(error.contains(reason), "{error}");
+    }
 }

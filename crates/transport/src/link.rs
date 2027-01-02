@@ -68,7 +68,8 @@ pub struct LinkState {
     pub admin_up: bool,
     /// `IFF_LOWER_UP` (carrier).
     pub lower_up: bool,
-    /// Index of the VRF device the interface is enslaved to.
+    /// Index of the VRF device the interface is enslaved to, or of the
+    /// interface itself if it is a VRF device.
     pub vrf: Option<u32>,
 }
 

@@ -5192,11 +5192,13 @@ mod tests {
         assert_eq!(accepted.vrf.as_deref(), Some("blue"));
         task.abort();
 
-        let error = BgpListener::bind_with_options(any, accept_tx, options("no-such-vrf"))
-            .await
-            .err()
-            .expect("a missing device must not leave a listener on every interface");
-        assert!(error.to_string().contains("no-such-vrf"), "{error}");
+        for (device, reason) in [("no-such-vrf", "no-such-vrf"), ("", "is empty")] {
+            let error = BgpListener::bind_with_options(any, accept_tx.clone(), options(device))
+                .await
+                .err()
+                .expect("a missing device must not leave a listener on every interface");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
     }
 
     #[tokio::test]

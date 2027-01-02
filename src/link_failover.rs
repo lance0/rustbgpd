@@ -198,7 +198,7 @@ mod linux {
     use futures::StreamExt;
     use netlink_packet_route::address::{AddressAttribute, AddressMessage};
     use netlink_packet_route::link::{
-        InfoPortKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
+        InfoKind, InfoPortKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
     };
     use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
     use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
@@ -458,13 +458,18 @@ mod linux {
         }
     }
 
-    /// The VRF device `link` is enslaved to. A bridge or a bond is a
-    /// controller too, so the kind of the port decides.
+    /// The VRF device `link` is enslaved to, or `link` itself if it is one. A
+    /// bridge or a bond is a controller too, so the kind of the port decides.
     fn vrf_of(link: &LinkMessage) -> Option<u32> {
-        let in_vrf = link.attributes.iter().any(|attribute| {
-            matches!(attribute, LinkAttribute::LinkInfo(info)
-                if info.contains(&LinkInfo::PortKind(InfoPortKind::Vrf)))
-        });
+        let has_info = |wanted| {
+            link.attributes.iter().any(|attribute| {
+                matches!(attribute, LinkAttribute::LinkInfo(info) if info.contains(&wanted))
+            })
+        };
+        if has_info(LinkInfo::Kind(InfoKind::Vrf)) {
+            return Some(link.header.index);
+        }
+        let in_vrf = has_info(LinkInfo::PortKind(InfoPortKind::Vrf));
         link.attributes
             .iter()
             .find_map(|attribute| match attribute {
@@ -769,7 +774,7 @@ mod linux {
 
         /// Only a VRF is another routing domain; a bond or bridge is not.
         #[test]
-        fn a_port_is_in_a_vrf_by_the_kind_of_its_controller() {
+        fn a_link_is_in_a_vrf_by_its_own_kind_or_that_of_its_controller() {
             let port = |kind: InfoPortKind| {
                 let mut link = LinkMessage::default();
                 link.attributes = vec![
@@ -781,6 +786,15 @@ mod linux {
             assert_eq!(port(InfoPortKind::Vrf), Some(3));
             assert_eq!(port(InfoPortKind::Bridge), None);
             assert_eq!(vrf_of(&LinkMessage::default()), None);
+            // The VRF device can have addresses too.
+            let device = |kind: InfoKind| {
+                let mut link = LinkMessage::default();
+                link.header.index = 3;
+                link.attributes = vec![LinkAttribute::LinkInfo(vec![LinkInfo::Kind(kind)])];
+                vrf_of(&link)
+            };
+            assert_eq!(device(InfoKind::Vrf), Some(3));
+            assert_eq!(device(InfoKind::Bridge), None);
         }
 
         #[tokio::test]
