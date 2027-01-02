@@ -534,6 +534,11 @@ impl From<TcpAoConfig> for TcpAoKeyring {
 pub trait LocalForwardingState: fmt::Debug + Send + Sync {
     /// Families whose forwarding state this speaker installs in a dataplane.
     fn kernel_families(&self) -> Vec<(Afi, Safi)>;
+
+    /// An OPEN is about to go out that lets the peer keep our routes for
+    /// `retention` after a close: the restart time plus the longest
+    /// Long-Lived Stale Time in it.
+    fn advertise_retention(&self, _retention: Duration) {}
 }
 
 /// A configured snapshot or a live committed forwarding-state authority.
@@ -562,6 +567,12 @@ impl ForwardingStateSource {
         match self {
             Self::Configured(families) => families.clone(),
             Self::Live(source) => source.kernel_families(),
+        }
+    }
+
+    pub(crate) fn advertise_retention(&self, retention: Duration) {
+        if let Self::Live(source) = self {
+            source.advertise_retention(retention);
         }
     }
 }

@@ -1668,6 +1668,18 @@ impl PeerSession {
 
     fn apply_local_gr_restart_state(&mut self, open: &mut rustbgpd_wire::OpenMessage) {
         let restart_state = self.local_gr_restart_active();
+        if let Some(source) = &self.config.local_forwarding_state {
+            let seconds = open.capabilities.iter().map(|capability| match capability {
+                Capability::GracefulRestart { restart_time, .. } => u64::from(*restart_time),
+                Capability::LongLivedGracefulRestart(families) => families
+                    .iter()
+                    .map(|family| u64::from(family.stale_time))
+                    .max()
+                    .unwrap_or(0),
+                _ => 0,
+            });
+            source.advertise_retention(Duration::from_secs(seconds.sum()));
+        }
         // One committed snapshot for both capabilities, even if roles change
         // concurrently. This does not depend on the local restart-state bit.
         let kernel_families = self

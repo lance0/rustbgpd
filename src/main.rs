@@ -483,6 +483,19 @@ fn loss_retention(config: &Config) -> Duration {
     )
 }
 
+/// What a stop takes away, and for how long a neighbor may hold routes to it.
+/// The config can have shorter timers than the sessions: dynamic neighbors and
+/// neighbors that are down still use those of their last OPEN.
+fn losses_of_stop(
+    state: &forwarding_state::ForwardingState,
+    config: &Config,
+) -> ([bool; 4], Duration) {
+    (
+        state.shutdown_families(),
+        loss_retention(config).max(state.advertised_retention()),
+    )
+}
+
 // Independent expiries: a second crash can lose a different family. These
 // files never grant Restart State or bind a checkpoint. Older daemons ignore
 // them, and the strict gr-restart.toml schema stays unchanged.
@@ -589,14 +602,29 @@ impl GrRestartMarkerStore {
     fn restart_loss(&self, until: StdInstant) -> forwarding_state::RestartLoss {
         let inherited = LOSS_FILES.map(|name| {
             let file = self.loss_file(name);
-            let marker = match file.read() {
+            // For the whole decision: a caller that gave up waiting for this
+            // may record a longer loss next.
+            let _guard = file
+                .io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rewrite = |duration| {
+                file.write_locked(
+                    duration,
+                    None,
+                    MarkerFaultPoint::None,
+                    SystemTime::now(),
+                    sample_gr_restart_clock(),
+                )
+            };
+            let marker = match file.read_locked() {
                 Ok(Some(marker)) => marker,
                 Ok(None) => return None,
                 Err(error) => {
                     // Assume the loss and give it a time. Left as it is, the
                     // file would clear the bits at every start.
                     let remaining = until.saturating_duration_since(StdInstant::now());
-                    let replaced = file.write_inner(remaining, None, MarkerFaultPoint::None);
+                    let replaced = rewrite(remaining);
                     warn!(name, %error, replaced = replaced.is_ok(), "unreadable forwarding loss; keeping forwarding bits clear while neighbors may hold routes");
                     return Some(until);
                 }
@@ -604,16 +632,14 @@ impl GrRestartMarkerStore {
             let now = StdInstant::now();
             let limit = until.saturating_duration_since(now);
             let Some((remaining, clock_changed)) = loss_remaining(&marker, limit) else {
-                if let Err(error) = file.remove_if_matches(&marker) {
+                if let Err(error) = file.remove_locked() {
                     warn!(name, %error, "could not remove expired forwarding loss");
                 }
                 return None;
             };
             // Bind the loss to this boot, so that the next start does not
             // begin it again.
-            if clock_changed
-                && let Err(error) = file.write_inner(remaining, None, MarkerFaultPoint::None)
-            {
+            if clock_changed && let Err(error) = rewrite(remaining) {
                 warn!(name, %error, "could not rewrite forwarding loss after a clock change");
             }
             Some(now + remaining)
@@ -1013,6 +1039,28 @@ async fn renew_gr_restart_marker(
             "the GR restart marker could not be written again before the sessions close; it runs out earlier"
         );
     })
+}
+
+/// Read and repair the forwarding losses of earlier runs. If the disk takes too
+/// long, every family counts as lost for this run; the files stay for the next.
+async fn load_forwarding_loss(
+    store: &GrRestartMarkerStore,
+    until: StdInstant,
+) -> forwarding_state::RestartLoss {
+    let reader = store.clone();
+    bounded_gr_marker_io(GR_MARKER_IO_DEADLINE, move || reader.restart_loss(until))
+        .await
+        .unwrap_or_else(|| {
+            warn!(
+                deadline_secs = GR_MARKER_IO_DEADLINE.as_secs(),
+                "reading the forwarding losses took too long; keeping all forwarding bits clear while neighbors may hold routes"
+            );
+            forwarding_state::RestartLoss {
+                inherited: [Some(until); 4],
+                until,
+                writer: Box::new(store.clone()),
+            }
+        })
 }
 
 /// Write the forwarding losses of a stop. They come after the marker and have
@@ -6286,10 +6334,13 @@ async fn run<T>(
 
     let runtime_config_settlement = RuntimeConfigSettlementWatchdog::new();
     runtime_config_settlement.register_metrics(metrics.registry());
-    let losses = gr_restart_marker_store
-        .as_ref()
-        .expect("pinned runtime state")
-        .restart_loss(start_time.into_std() + loss_retention(&config));
+    let losses = load_forwarding_loss(
+        gr_restart_marker_store
+            .as_ref()
+            .expect("pinned runtime state"),
+        start_time.into_std() + loss_retention(&config),
+    )
+    .await;
     let local_forwarding_state = Arc::new(
         forwarding_state::ForwardingState::new(&config)
             .with_restart_loss(losses)
@@ -8598,14 +8649,11 @@ async fn run<T>(
         );
     }
 
-    let lost_families = local_forwarding_state.shutdown_families();
-    let loss_retention = accepted_rx
-        .as_ref()
-        .map_or_else(
-            || loss_retention(&config),
-            |accepted| loss_retention(accepted.borrow().config_ref()),
-        )
-        .max(Duration::from_secs(restart_time_secs.unwrap_or(0)));
+    let (lost_families, loss_retention) = accepted_rx.as_ref().map_or_else(
+        || losses_of_stop(&local_forwarding_state, &config),
+        |accepted| losses_of_stop(&local_forwarding_state, accepted.borrow().config_ref()),
+    );
+    let loss_retention = loss_retention.max(Duration::from_secs(restart_time_secs.unwrap_or(0)));
     let mut written_marker = None;
     if !initial_peer_boot_failed && let Some(restart_time_secs) = restart_time_secs {
         let restart_duration = Duration::from_secs(restart_time_secs);
@@ -13659,6 +13707,54 @@ mod tests {
         assert_ne!(store.read().unwrap().unwrap(), first);
         drop(release);
         disk.join().unwrap();
+    }
+
+    /// A start that reads the losses from a disk that hangs: it goes on, and no
+    /// family is claimed as preserved.
+    #[tokio::test]
+    async fn a_hanging_disk_at_the_start_counts_every_family_as_lost() {
+        let (_dir, store) = marker_store();
+        let hanging = store.loss_file(LOSS_FILES[1]);
+        let (holds, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let disk = std::thread::spawn(move || {
+            let _guard = hanging.io_lock.lock().unwrap();
+            holds.send(()).unwrap();
+            let _ = released.recv();
+        });
+        held.recv().unwrap();
+        let until = StdInstant::now() + Duration::from_mins(2);
+        tokio::time::pause();
+        let losses = load_forwarding_loss(&store, until).await;
+        drop(release);
+        disk.join().unwrap();
+        assert_eq!(losses.inherited, [Some(until); 4]);
+    }
+
+    #[test]
+    fn a_stop_counts_the_timers_of_earlier_opens() {
+        use forwarding_state::ForwardingState;
+        use rustbgpd_transport::LocalForwardingState as _;
+        let config: Config = toml::from_str("[global]\nasn=65001\nrouter_id='10.0.0.1'\nlisten_port=179\n[global.telemetry]\nlog_format='json'\n[[neighbors]]\naddress='192.0.2.1'\nremote_asn=65002\ngraceful_restart=true\ngr_restart_time=120\n").unwrap();
+        let state = ForwardingState::new(&config);
+        assert_eq!(losses_of_stop(&state, &config).1, Duration::from_mins(2));
+        // A session from before a reload that took LLGR away, then a new one.
+        state.advertise_retention(Duration::from_mins(62));
+        state.advertise_retention(Duration::from_mins(2));
+        assert_eq!(losses_of_stop(&state, &config).1, Duration::from_mins(62));
+    }
+
+    #[test]
+    fn the_restart_marker_rejects_the_time_of_a_forwarding_loss() {
+        let (dir, store) = marker_store();
+        store.record_losses([true, false, false, false], Duration::from_mins(2));
+        assert!(store.loss_file(LOSS_FILES[0]).read().unwrap().is_some());
+        std::fs::rename(
+            dir.path().join(LOSS_FILES[0]),
+            dir.path().join(GR_RESTART_MARKER_FILE),
+        )
+        .unwrap();
+        assert!(store.read().unwrap_err().contains("duration_ms"));
     }
 
     #[test]

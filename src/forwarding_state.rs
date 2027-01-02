@@ -1,7 +1,8 @@
 //! Local dataplane responsibility and uncertain effects for outgoing GR/LLGR.
 
 use std::sync::RwLock;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rustbgpd_transport::LocalForwardingState;
 use rustbgpd_wire::{Afi, Safi};
@@ -40,7 +41,8 @@ const VPN_FAMILIES: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv6, 
 /// One snapshot of committed responsibility and possible unconfirmed effects.
 #[derive(Debug)]
 struct Roles {
-    recovery: [bool; 4],
+    /// Until when a neighbor may hold routes whose forwarding this run ended.
+    lost: [Option<Instant>; 4],
     srv6_edge: bool,
     committed: [bool; 3],
     potential: [bool; 3],
@@ -64,7 +66,7 @@ pub(crate) struct RestartLoss {
 /// OPEN emission never takes config-transaction or EVPN planning locks.
 ///
 /// Lock-poison contract: every `roles` critical section is straight-line
-/// `bool` updates plus a lock-free fence read, so a writer cannot panic
+/// field updates plus a lock-free fence read, so a writer cannot panic
 /// part-way through and a poisoned lock never holds a partial snapshot.
 /// Poison adds no uncertainty of its own and is recovered with `into_inner`;
 /// [`EvpnAttempt`]'s destructor runs during unwinding and must not panic
@@ -79,6 +81,9 @@ pub(crate) struct RestartLoss {
 pub(crate) struct ForwardingState {
     blackhole: bool,
     restart: Option<RestartLoss>,
+    /// The longest time in seconds that an OPEN of this run let a neighbor keep
+    /// our routes. The config can have shorter timers by now.
+    advertised: AtomicU64,
     // IPv4 unicast, IPv6 unicast, EVPN. Both capabilities use one snapshot.
     roles: RwLock<Roles>,
     settlement: Option<rustbgpd_api::runtime_config_settlement::RuntimeConfigSettlementWatchdog>,
@@ -90,8 +95,9 @@ impl ForwardingState {
         Self {
             blackhole: config.global.honor_blackhole && config.global.install_blackhole_discard,
             restart: None,
+            advertised: AtomicU64::new(0),
             roles: RwLock::new(Roles {
-                recovery: [false; 4],
+                lost: [None; 4],
                 srv6_edge: !config.vrfs.is_empty(),
                 committed: [
                     kernel.contains(&(Afi::Ipv4, Safi::Unicast)),
@@ -123,6 +129,32 @@ impl ForwardingState {
     }
 
     pub(crate) fn record_recovery(&self, families: [bool; 4]) {
+        // Only tests have no store: there a loss has no end.
+        let until = self.restart.as_ref().map_or_else(
+            || Instant::now() + Duration::from_secs(u32::MAX.into()),
+            |restart| restart.until,
+        );
+        self.record_loss(families, until);
+    }
+
+    /// The last VRF was removed while the daemon runs. A neighbor that is down
+    /// missed the withdrawals. Waits for the disk, at most for its time limit.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_srv6_removal(&self) {
+        if !self.shutdown_families()[3] {
+            return;
+        }
+        // A neighbor that is down since before this start counts from there.
+        let until = (Instant::now() + self.advertised_retention())
+            .max(self.restart.as_ref().map_or_else(Instant::now, |r| r.until));
+        self.record_loss([false, false, false, true], until);
+    }
+
+    pub(crate) fn advertised_retention(&self) -> Duration {
+        Duration::from_secs(self.advertised.load(Ordering::Relaxed))
+    }
+
+    fn record_loss(&self, families: [bool; 4], until: Instant) {
         if !families.contains(&true) {
             return;
         }
@@ -131,12 +163,17 @@ impl ForwardingState {
             .roles
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (marked, removed) in roles.recovery.iter_mut().zip(families) {
-            *marked |= removed;
+        for (end, _) in roles
+            .lost
+            .iter_mut()
+            .zip(families)
+            .filter(|(_, lost)| *lost)
+        {
+            *end = (*end).max(Some(until));
         }
         drop(roles);
         if let Some(restart) = &self.restart {
-            restart.writer.record(families, restart.until);
+            restart.writer.record(families, until);
         }
     }
 
@@ -301,17 +338,12 @@ impl ForwardingState {
             }
         }
         let mut result = [kernel[0], kernel[1], kernel[2], roles.srv6_edge];
-        let recovery = roles.recovery;
+        let lost = roles.lost;
         drop(roles);
         if let Some(now) = now {
             for (i, flag) in result.iter_mut().enumerate() {
-                *flag |= match &self.restart {
-                    Some(loss) => {
-                        loss.inherited[i].is_some_and(|end| now < end)
-                            || (recovery[i] && now < loss.until)
-                    }
-                    None => recovery[i],
-                };
+                let inherited = self.restart.as_ref().and_then(|loss| loss.inherited[i]);
+                *flag |= lost[i].max(inherited).is_some_and(|end| now < end);
             }
         }
         result
@@ -332,6 +364,11 @@ impl LocalForwardingState for ForwardingState {
         .chain(VPN_FAMILIES.into_iter().filter(|_| srv6_edge))
         .collect()
     }
+
+    fn advertise_retention(&self, retention: Duration) {
+        self.advertised
+            .fetch_max(retention.as_secs(), Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -347,7 +384,7 @@ mod tests {
             }
         }
         let before = Instant::now();
-        let end = before + std::time::Duration::from_millis(1);
+        let end = before + Duration::from_millis(1);
         let state = ForwardingState::new(&config("")).with_restart_loss(RestartLoss {
             inherited: [Some(end), None, None, Some(end)],
             until: end,
@@ -375,7 +412,7 @@ mod tests {
         let state = Arc::new(
             ForwardingState::new(&config("")).with_restart_loss(RestartLoss {
                 inherited: [None; 4],
-                until: Instant::now() + std::time::Duration::from_mins(2),
+                until: Instant::now() + Duration::from_mins(2),
                 writer: Box::new(Slow(writes, Mutex::new(released))),
             }),
         );

@@ -274,10 +274,11 @@ imports and SIDs that its records prove, then sets the VRF up again.
 FRR through 10.7 can keep imported VPN routes in a VRF after Graceful
 Restart even when it has removed the corresponding VPN paths.
 
-After this process has managed a VRF or found an SRv6 ownership record,
-it keeps the forwarding-state bit clear for both VPN families in Graceful
-Restart and Long-Lived Graceful Restart, even after the last VRF is removed.
-A new process with no VRFs or records can advertise preserved forwarding again.
+While a VRF is configured or an SRv6 ownership record is left, the daemon
+keeps the forwarding-state bit clear for both VPN families in Graceful
+Restart and Long-Lived Graceful Restart. After the last VRF is removed, the bit
+stays clear for as long as a neighbor may still hold the old routes:
+`gr_restart_time` plus `llgr_stale_time`, also across a restart.
 A reboot clears the kernel routes but not the records, and the daemon never
 deletes records of an earlier boot. After a power loss they keep the bit clear
 until you remove the `srv6-v1-*` and `srv6-encap-v1-*` files whose names do
