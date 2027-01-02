@@ -378,7 +378,7 @@ these are things to look at, not failures. These conditions are counted today:
 14. a TOML export policy that sets next-hop self on IPv6 unicast routes toward
     a neighbor on IPv4 transport with no `local_ipv6_nexthop`, when the
     session otherwise keeps the received next hop;
-15. a static neighbor whose `local_address` is not among explicit
+15. a static neighbor outside a VRF whose `local_address` is not among explicit
     `global.listen_addresses`. Outgoing dials still work, but incoming
     connections to that address cannot reach the listener. With
     `passive = true`, this is a validation error instead of a warning.
