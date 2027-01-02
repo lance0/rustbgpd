@@ -896,10 +896,6 @@ async fn run_loop<F>(
                         }
                         if accepted {
                             deltas.after_pass(complete, &mut fib, &config, &owned, &unresolved, &status_tx.borrow());
-                            // The caller ends the role after this reply.
-                            if let Some(state) = &forwarding_state {
-                                state.record_fib_removal(&config.tables).await;
-                            }
                             let _ = reply.send(OwnedFibReplaceOutcome::Applied);
                         } else {
                             if pending || reached_apply { window.changed(); }
@@ -14275,8 +14271,7 @@ metric = 200
                     .await
                     .unwrap();
                 assert_eq!(response.await.unwrap(), OwnedFibReplaceOutcome::Applied);
-                let mut recorded = std::mem::take(&mut *log.0.lock().unwrap());
-                recorded.dedup();
+                let recorded = std::mem::take(&mut *log.0.lock().unwrap());
                 state.publish_fib(&tables);
                 assert_eq!(
                     state.kernel_families(),
@@ -14290,50 +14285,102 @@ metric = 200
         }
     }
 
-    // A crash between the removal and the record would leave no trace of it.
+    /// A crash during the removal must find the loss on disk, also when only
+    /// some of the routes go, and a rollback must not take it back.
     #[tokio::test]
     async fn the_loss_of_a_family_is_recorded_before_its_routes_go() {
         use crate::forwarding_state::{ForwardingState, LossLog};
+        use rustbgpd_transport::LocalForwardingState;
 
-        let mut startup: crate::config::Config = toml::from_str(
-            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
-             [global.telemetry]\nlog_format = \"json\"",
-        )
-        .unwrap();
-        startup.fib_tables = vec![table("edge", 1000, 200, &["ipv4_unicast"])];
-        let log = LossLog::default();
-        let state = Arc::new(ForwardingState::new(&startup).with_loss_log(log.clone()));
-        let (rib_tx, _count, _candidates) = rib_with_events(Vec::new());
-        let handle = spawn_with_fib(
-            config_with(startup.fib_tables.clone()),
-            rib_tx.clone(),
-            rib_tx,
-            // The pass ends before it removes a route.
-            FakeFib {
-                fail_dump: Some("netlink unavailable".to_string()),
-                ..FakeFib::default()
-            },
-            metrics(),
-            watch::channel(Arc::default()).0,
-            broadcast::channel(16).0,
-            CancellationToken::new(),
-            Some(state),
-        );
-        let (reply, response) = oneshot::channel();
-        handle
-            .command_sender()
-            .send(FibRuntimeCommand::OwnedReplaceTables {
-                tables: vec![table("edge", 1000, 200, &["ipv6_unicast"])],
-                reply,
-            })
-            .await
+        for partial in [false, true] {
+            let mut startup: crate::config::Config = toml::from_str(
+                "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+                 [global.telemetry]\nlog_format = \"json\"",
+            )
             .unwrap();
-        assert!(matches!(
-            response.await.unwrap(),
-            OwnedFibReplaceOutcome::RejectedNoEffect(_)
-        ));
-        assert_eq!(*log.0.lock().unwrap(), [[true, false, false, false]]);
-        handle.shutdown().await;
+            let tables = vec![table("edge", 1000, 200, &["ipv4_unicast", "ipv6_unicast"])];
+            startup.fib_tables.clone_from(&tables);
+            let log = LossLog::default();
+            let state = Arc::new(ForwardingState::new(&startup).with_loss_log(log.clone()));
+            let at_removal = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (sink, recorded, signal) = (at_removal.clone(), log.clone(), fail.clone());
+            let fib = FakeFib {
+                on_apply: Some(Box::new(move |op: &FibOp| {
+                    let removed = match op {
+                        FibOp::Remove(route) => Some(route.key.prefix),
+                        _ => None,
+                    };
+                    if removed.is_some() {
+                        sink.lock()
+                            .unwrap()
+                            .push(recorded.0.lock().unwrap().clone());
+                    }
+                    let fails = partial && matches!(removed, Some(Prefix::V4(_)));
+                    signal.store(fails, Ordering::SeqCst);
+                })),
+                fail_apply_signal: Some(fail),
+                ..FakeFib::default()
+            };
+            let (rib_tx, _count, _candidates) = rib_with_events(vec![
+                route(v4(24), ip("192.0.2.1")),
+                route(v6(64), ip("2001:db8::1")),
+            ]);
+            let handle = spawn_with_fib(
+                config_with(tables.clone()),
+                rib_tx.clone(),
+                rib_tx,
+                fib,
+                metrics(),
+                watch::channel(Arc::default()).0,
+                broadcast::channel(16).0,
+                CancellationToken::new(),
+                Some(state.clone()),
+            );
+            let replace = async |tables: Vec<FibTableConfig>| {
+                let (reply, response) = oneshot::channel();
+                handle
+                    .command_sender()
+                    .send(FibRuntimeCommand::OwnedReplaceTables { tables, reply })
+                    .await
+                    .unwrap();
+                response.await.unwrap()
+            };
+            // Installs both routes and removes nothing.
+            assert_eq!(
+                replace(tables.clone()).await,
+                OwnedFibReplaceOutcome::Applied
+            );
+            assert!(log.0.lock().unwrap().is_empty());
+
+            let outcome = replace(Vec::new()).await;
+            if partial {
+                assert!(
+                    matches!(outcome, OwnedFibReplaceOutcome::CompensationAmbiguous(_)),
+                    "{outcome:?}"
+                );
+            } else {
+                assert_eq!(outcome, OwnedFibReplaceOutcome::Applied);
+            }
+            let both = vec![[true, true, false, false]];
+            let at_removal = at_removal.lock().unwrap().clone();
+            assert!(at_removal.len() >= 2, "{at_removal:?}");
+            assert!(
+                at_removal.iter().all(|seen| *seen == both),
+                "{at_removal:?}"
+            );
+
+            // The config file was not written: back to the previous tables.
+            assert_eq!(
+                replace(tables.clone()).await,
+                OwnedFibReplaceOutcome::Applied
+            );
+            state.publish_fib(&tables);
+            assert_eq!(*log.0.lock().unwrap(), both);
+            state.publish_fib(&[]);
+            assert_eq!(state.kernel_families().len(), 2, "the loss is still there");
+            handle.shutdown().await;
+        }
     }
 
     #[tokio::test]

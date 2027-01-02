@@ -2128,13 +2128,15 @@ config and in the OPENs that the daemon sent since its start. A later stop, a
 host reboot or shorter timers in the new config never shorten it. After a
 crash only the timers of the new config are known. Removing the last FIB table
 of a family, EVPN instance or SRv6 VRF while the daemon runs records such a
-loss too: a neighbor that is down then missed the withdrawals. If the files
-can't be read within 5 seconds at the start, the daemon goes on, and every
-family counts as lost until the read ends. While a loss lasts,
-`rbgp prepare-restart` shows `routes installed in the kernel` for neighbors
-with such a family, also after the table is gone. A loss file alone never sets `R=1`. Older versions ignore these files, and a stop on an older
-version leaves no record of what it removed. Other control-plane-only
-families advertise F=1 under the [role rules](rfc-notes.md#3--graceful-restart-capability).
+loss too: a neighbor that is down then misses the withdrawals. The daemon
+writes it before it removes the routes, and such a loss lasts 10 minutes
+longer, for sessions that end during the removal. If the files can't be read
+within 5 seconds at the start, the daemon goes on, and every family counts as
+lost until the read ends. While a loss lasts, `rbgp prepare-restart` shows
+`routes installed in the kernel` for neighbors with such a family, also after
+the table is gone. A loss file alone never sets `R=1`. Older versions ignore
+these files, and a stop on an older version leaves no record of what it
+removed. Other control-plane-only families advertise F=1 under the [role rules](rfc-notes.md#3--graceful-restart-capability).
 This is not a forwarding-continuity guarantee.
 Use a drained route-server pair or another traffic-shift procedure when
 forwarding continuity matters.
