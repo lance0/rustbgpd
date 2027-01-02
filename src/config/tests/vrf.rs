@@ -203,6 +203,20 @@ fn a_kernel_table_names_a_table_or_a_vrf() {
 }
 
 #[test]
+fn mixed_plain_vrf_plan_names_the_vrf_section_not_a_vpn_edge() {
+    let old = parse(valid_toml()).unwrap();
+    let new = parse(&with(&[&blue_neighbor(""), BLUE])).unwrap();
+    let diff = diff_config(&old, &new);
+    let class = crate::config::classify_config_transaction_v1(&diff);
+    let note = crate::config::mixed_transaction_note(&diff, &class.unsupported_sections);
+    assert!(
+        note.contains("[[vrfs]]") && note.contains("separately"),
+        "{note}"
+    );
+    assert!(!note.contains("SRv6") && !note.contains("[srv6"), "{note}");
+}
+
+#[test]
 fn a_reload_adds_and_removes_vrfs_but_changes_none() {
     let running = parse(&with(&[&blue_neighbor(""), BLUE])).unwrap();
 

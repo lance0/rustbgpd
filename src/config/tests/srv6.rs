@@ -1642,6 +1642,8 @@ default_action = "permit""#,
         assert!(
             note.contains("10.0.0.3 (added)")
                 && note.contains("[[vrfs]]")
+                && !note.contains("[srv6")
+                && !note.contains("SRv6 VPN-edge")
                 && note.contains("separately"),
             "{note}"
         );
