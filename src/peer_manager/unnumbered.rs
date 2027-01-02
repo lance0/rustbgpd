@@ -1411,20 +1411,21 @@ impl PeerManager {
     /// static, or retained) or a configured static neighbor. Without BMP,
     /// neighbors on different interfaces may share an address; when every
     /// collector excludes, admission excludes the newcomer from BMP instead.
-    fn bmp_identity_holder(&self, address: Ipv6Addr) -> Option<String> {
+    /// BMP leaves the neighbors of a VRF out, so they hold nothing.
+    pub(super) fn bmp_identity_holder(&self, address: Ipv6Addr) -> Option<String> {
         if self.bmp_identity_conflict() != Some(crate::config::BmpIdentityConflict::Refuse) {
             return None;
         }
         let address = IpAddr::V6(address);
         self.peers
             .keys()
-            .find(|key| key.address == address)
+            .find(|key| key.vrf.is_none() && key.address == address)
             .map(PeerKey::label)
             .or_else(|| {
                 self.current_config
                     .neighbors
                     .iter()
-                    .find(|neighbor| neighbor.address.parse() == Ok(address))
+                    .find(|n| n.vrf.is_none() && n.address.parse() == Ok(address))
                     .map(crate::config::Neighbor::label)
             })
     }
@@ -1784,7 +1785,7 @@ impl PeerManager {
                     let commands = managed.map(|managed| managed.handle().commands_sender());
                     let registration =
                         managed.map(|managed| managed.handle().rib_registration_state());
-                    let rib_tx = self.rib_tx.clone();
+                    let rib_tx = self.rib_for(&key);
                     let rib_peer = self.rib_peer_of(&key);
                     super::notifications::start_round_wait(
                         async move {

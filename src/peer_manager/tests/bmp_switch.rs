@@ -173,6 +173,48 @@ async fn late_session_can_end_or_ack_after_an_undo_without_blocking_new_settings
     }
 }
 
+/// BMP messages name no VRF, so a collector added at run time hears nothing of
+/// the neighbors there, even at an address the global table has too.
+#[tokio::test(start_paused = true)]
+async fn a_switch_leaves_the_neighbors_of_a_vrf_out() {
+    let (mut manager, _rx) = fixture();
+    let address: std::net::Ipv6Addr = "fe80::2".parse().unwrap();
+    manager.current_config.bmp = Some(target(5000, BmpMonitorView::RibInPre));
+    let mut sessions = [Some("blue".into()), None].map(|vrf| {
+        assert_eq!(manager.bmp_identity_holder(address), None);
+        let (tx, commands) = mpsc::channel(4);
+        let handle = PeerHandle::from_parts(tx, tokio::spawn(async { Ok(()) }));
+        let peer = PeerKey::new(address.into(), None, vrf);
+        insert_test_managed_peer_for_key(&mut manager, &peer, 65002, handle, false);
+        commands
+    });
+    // A second neighbor at that address is in the way of a collector only in
+    // the global table.
+    for (vrf, allowed) in [(Some("blue".into()), true), (None, false)] {
+        let (tx, _commands) = mpsc::channel(1);
+        let handle = PeerHandle::from_parts(tx, tokio::spawn(async { Ok(()) }));
+        let second = PeerKey::new(address.into(), Some("eth1".into()), vrf);
+        insert_test_managed_peer_for_key(&mut manager, &second, 65002, handle, false);
+        let checked = manager.validate_live_shared_addresses(&manager.current_config);
+        assert_eq!(checked.is_ok(), allowed, "{checked:?}");
+        manager.peers.remove(&second);
+    }
+    accept(&mut manager, Some(target(5000, BmpMonitorView::RibInPre)));
+    advance(&mut manager).await;
+    blocked(&mut manager);
+    assert!(sessions[0].try_recv().is_err());
+    let PeerCommand::SetBmpViews {
+        tx: Some(_), reply, ..
+    } = sessions[1].try_recv().unwrap()
+    else {
+        panic!("the global neighbor is monitored")
+    };
+    reply.send(Ok(())).unwrap();
+    settle(&mut manager).await;
+    assert!(manager.bmp_excluded.is_empty());
+    manager.shutdown_bmp().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn late_collector_ack_cannot_complete_a_new_target_or_hold_shutdown() {
     let (mut manager, mut rx) = fixture();

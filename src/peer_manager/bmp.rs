@@ -336,7 +336,7 @@ impl PeerManager {
             peer.transport_config.bmp_rib_out = new.rib_out_post;
         }
         for (key, peer) in &self.peers {
-            if self.bmp_excluded.contains(key) {
+            if self.left_out_of_bmp(key) {
                 continue;
             }
             if enabled && toggled {
@@ -373,7 +373,9 @@ impl PeerManager {
             // collectors have already failed preflight for a pair.
             let mut holders = std::collections::HashMap::new();
             for (key, peer) in &self.peers {
-                if !matches!(key.address, std::net::IpAddr::V6(ip) if ip.is_unicast_link_local()) {
+                if key.vrf.is_some()
+                    || !matches!(key.address, std::net::IpAddr::V6(ip) if ip.is_unicast_link_local())
+                {
                     continue;
                 }
                 let holder = holders

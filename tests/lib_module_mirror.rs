@@ -54,6 +54,7 @@ const NOT_MIRRORED: &[&str] = &[
     "scripted_socket",
     "sd_notify",
     "srv6_edge",
+    "vrf_runtime",
 ];
 
 /// `lib.rs` modules with no `main.rs` counterpart: the entry points of the

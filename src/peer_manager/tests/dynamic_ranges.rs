@@ -670,6 +670,7 @@ async fn dynamic_tcp_ao_snapshot_reports_protected_from_explicit_range_keyring()
     tx.send(PeerManagerCommand::AcceptInbound {
         stream: server,
         peer_addr: remote_addr,
+        vrf: None,
         tcp_ao_info: Some(rustbgpd_transport::TcpAoInfoSnapshot {
             has_current_key: true,
             has_rnext_key: true,
@@ -1087,13 +1088,13 @@ async fn assert_disabled_member_released(remove_first: bool) {
         TcpStream::connect(listener.local_addr().unwrap()),
         listener.accept()
     );
-    let _client = client.unwrap();
-    let (server, remote_addr) = accepted.unwrap();
+    let (_client, (server, remote_addr)) = (client.unwrap(), accepted.unwrap());
     tx.send(PeerManagerCommand::AcceptInbound {
         stream: server,
         peer_addr: remote_addr,
         tcp_ao_info: None,
         tcp_ao_generation: None,
+        vrf: None,
     })
     .await
     .unwrap();

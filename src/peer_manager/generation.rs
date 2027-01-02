@@ -625,20 +625,33 @@ impl PeerManager {
         peers: BTreeSet<rustbgpd_rib::PeerEndpoint>,
     ) -> Result<(), rustbgpd_api::peer_types::PeerLifecycleError> {
         use rustbgpd_api::peer_types::PeerLifecycleError;
-        let (reply, response) = tokio::sync::oneshot::channel();
-        let update = rustbgpd_rib::RibUpdate::SetExportReloadHolds { peers, reply };
-        self.send_rib_update(update, OperatorReadAdmission::Served)
-            .await
-            .map_err(|()| {
-                PeerLifecycleError::Unavailable("RIB unavailable for export reload hold".into())
-            })?;
-        self.await_with_readiness(response, OperatorReadAdmission::Served)
-            .await
-            .map_err(|_| {
-                PeerLifecycleError::Internal(
-                    "RIB dropped the export reload hold acknowledgement".into(),
-                )
-            })
+        for vrf in self.rib_tables() {
+            let peers = peers.iter().filter(|peer| peer.vrf == vrf);
+            let (reply, response) = tokio::sync::oneshot::channel();
+            let update = rustbgpd_rib::RibUpdate::SetExportReloadHolds {
+                peers: peers.cloned().collect(),
+                reply,
+            };
+            self.send_rib_update_in(vrf.as_deref(), update, OperatorReadAdmission::Served)
+                .await
+                .map_err(|()| {
+                    let message = "RIB unavailable for export reload hold".to_owned();
+                    // The tables before this one already hold.
+                    if vrf.is_none() {
+                        PeerLifecycleError::Unavailable(message)
+                    } else {
+                        PeerLifecycleError::Internal(message)
+                    }
+                })?;
+            self.await_with_readiness(response, OperatorReadAdmission::Served)
+                .await
+                .map_err(|_| {
+                    PeerLifecycleError::Internal(
+                        "RIB dropped the export reload hold acknowledgement".into(),
+                    )
+                })?;
+        }
+        Ok(())
     }
 
     /// Whether changed dataset contents must come in handles of their own.
@@ -1197,10 +1210,10 @@ impl PeerManager {
         for removed in &applied.removed {
             match kind {
                 GenerationKind::Reload => {
-                    self.take_dead_lettered_pending(removed.config.address);
+                    self.take_dead_lettered_pending(&removed.config.key());
                 }
                 GenerationKind::Transaction => {
-                    self.end_dead_lettered_pending(removed.config.address);
+                    self.end_dead_lettered_pending(&removed.config.key());
                 }
                 // This deletes what the transaction added. The member from
                 // before then keeps its intent.

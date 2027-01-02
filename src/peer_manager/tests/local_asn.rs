@@ -236,7 +236,8 @@ peer_group = "migrated"
             .unwrap();
 
         let (mut client, server, peer_addr) = connected_loopback_pair().await;
-        mgr.accept_inbound(server, peer_addr, None, None).await;
+        mgr.accept_inbound(server, peer_addr, None, None, None)
+            .await;
         let pk = key(peer_addr.ip());
         assert_eq!(mgr.peers[&pk].configured_local_asn, Some(65100));
         assert_eq!(mgr.peers[&pk].transport_config.peer.local_asn, 65100);

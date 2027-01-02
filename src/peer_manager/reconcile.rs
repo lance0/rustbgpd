@@ -162,7 +162,7 @@ impl PeerManager {
             {
                 Ok(peer) => {
                     detached.push(peer);
-                    self.take_dead_lettered_pending(addr.address);
+                    self.take_dead_lettered_pending(addr);
                 }
                 Err(e) => {
                     warn!(peer = %addr, error = %e, "reconcile: failed to remove peer");
@@ -249,8 +249,8 @@ impl PeerManager {
                 effects.push(PeerReconcileEffect::RemovedForFailedReplacement(
                     addr.clone(),
                 ));
-                self.take_dead_lettered_pending(addr.address);
-                self.set_bfd_peer_disabled(addr.address, true);
+                self.take_dead_lettered_pending(&addr);
+                self.set_bfd_peer_disabled(&addr, true);
                 self.reap_deleted_peer_metric_series_for_key(&addr);
             } else {
                 // As in a runtime reconfigure: the replacement does not
@@ -656,7 +656,7 @@ impl PeerManager {
             .neighbors
             .iter()
             .filter(|peer| !keys.contains(&neighbor_key(peer)))
-            .map(|peer| peer.address.as_str());
+            .map(neighbor_key);
         let groups = candidate
             .peer_groups
             .keys()
@@ -667,17 +667,20 @@ impl PeerManager {
     /// A member can outlive its accepting range. Conversely an address inside
     /// a range can gain a member between planning and staging. Exclude both,
     /// including idle members with retained routes, before taking ownership.
+    /// A neighbor in a VRF meets neither ranges nor the global neighbors.
     fn new_neighbor_addresses_free<'a>(
         &self,
-        added: impl Iterator<Item = &'a str>,
+        added: impl Iterator<Item = crate::config::NeighborKey<'a>>,
         groups: impl Iterator<Item = &'a String>,
     ) -> bool {
         let mut addresses = HashSet::with_capacity(added.size_hint().0);
-        for ip in added {
+        for (ip, _, vrf) in added {
             let Ok(address) = ip.parse() else {
                 return false;
             };
-            if !addresses.insert(address) || self.match_dynamic_range(address).is_some() {
+            if !addresses.insert((vrf, address))
+                || (vrf.is_none() && self.match_dynamic_range(address).is_some())
+            {
                 return false;
             }
         }
@@ -686,20 +689,21 @@ impl PeerManager {
         if self.current_config.neighbors.iter().any(|peer| {
             peer.address
                 .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| addresses.contains(&ip))
+                .is_ok_and(|ip| addresses.contains(&(peer.vrf_name(), ip)))
         }) {
             return false;
         }
         let groups: HashSet<_> = groups.collect();
         !self.peers.iter().any(|(key, peer)| {
-            addresses.contains(&key.address)
+            addresses.contains(&(key.vrf.as_deref(), key.address))
                 || (peer.is_dynamic
                     && peer
                         .accepted_dynamic_range
                         .as_ref()
                         .is_none_or(|range| groups.contains(&range.peer_group)))
         }) && !self.retained_dynamic.iter().any(|(key, peer)| {
-            addresses.contains(&key.address) || groups.contains(&peer.accepted.peer_group)
+            addresses.contains(&(key.vrf.as_deref(), key.address))
+                || groups.contains(&peer.accepted.peer_group)
         })
     }
 
@@ -828,23 +832,22 @@ impl PeerManager {
         };
         // Only the pending transaction owns the inverse. A history rollback
         // is a fresh forward request, never permission to delete a catalog.
-        let private_catalog = if restore {
-            classification.only_mixed_families()
-                && crate::config::neighbor_catalog_sections(
-                    &classification.supported_sections,
-                    crate::config::TRANSACTION_NEIGHBOR_DELETE_SECTION,
-                )
-        } else {
-            classification.new_neighbor_catalog(operational_diff, candidate)
-                && self.new_neighbor_addresses_free(
-                    operational_diff
-                        .neighbors
-                        .added
-                        .iter()
-                        .map(|peer| peer.address.as_str()),
-                    operational_diff.peer_groups.added.iter(),
-                )
-        };
+        let private_catalog =
+            if restore {
+                classification.only_mixed_families()
+                    && crate::config::neighbor_catalog_sections(
+                        &classification.supported_sections,
+                        crate::config::TRANSACTION_NEIGHBOR_DELETE_SECTION,
+                    )
+            } else {
+                classification.new_neighbor_catalog(operational_diff, candidate)
+                    && self.new_neighbor_addresses_free(
+                        operational_diff.neighbors.added.iter().map(|n| {
+                            (n.address.as_str(), n.interface.as_deref(), n.vrf.as_deref())
+                        }),
+                        operational_diff.peer_groups.added.iter(),
+                    )
+            };
         let conflict = (classification.is_mixed() && !restore)
             .then(|| operational_diff.existing_catalog_reference(&self.current_config))
             .flatten();
@@ -968,11 +971,11 @@ impl PeerManager {
         let staged: Vec<crate::config::FibTableConfig> =
             tables.iter().map(fib_table_snapshot_to_config).collect();
         let mut probe = self.current_config.clone();
-        probe.fib_tables.clone_from(&staged);
+        probe.set_global_fib_tables(staged.clone());
         probe
             .validate_structure()
             .map_err(|error| error.to_string())?;
-        self.current_config.fib_tables = staged;
+        self.current_config.set_global_fib_tables(staged);
         Ok(())
     }
 
@@ -981,9 +984,10 @@ impl PeerManager {
     /// (which compares against `current_config`) doesn't report the
     /// just-applied set as pending.
     pub(super) fn set_fib_tables_snapshot(&mut self, tables: &[FibTableSnapshot]) {
-        self.current_config.fib_tables = tables.iter().map(fib_table_snapshot_to_config).collect();
+        self.current_config
+            .set_global_fib_tables(tables.iter().map(fib_table_snapshot_to_config).collect());
         self.local_forwarding_state
-            .publish_fib(&self.current_config.fib_tables);
+            .publish_fib(&self.current_config.global_fib_tables());
     }
 }
 

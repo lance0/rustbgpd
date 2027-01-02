@@ -1702,7 +1702,7 @@ async fn rollback_restore_keeps_saved_work_for_its_own_range_only() {
         .unwrap();
     mgr.finish_snapshot_stage();
     // Mark the saved work as the trial's deletion; it belongs to the /8.
-    mgr.end_dead_lettered_pending(addr);
+    mgr.end_dead_lettered_pending(&key(addr));
 
     let mut narrower = wide.clone();
     narrower.dynamic_neighbors[0].prefix = "127.0.0.0/24".into();

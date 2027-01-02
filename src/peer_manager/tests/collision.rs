@@ -368,7 +368,7 @@ async fn queued_max_prefix_latch_fences_inbound_before_collision_handling() {
     let client = tokio::spawn(async move { TcpStream::connect(listener_addr).await.unwrap() });
     let (server_stream, remote_addr) = listener.accept().await.unwrap();
     let mut client_stream = client.await.unwrap();
-    mgr.accept_inbound(server_stream, remote_addr, None, None)
+    mgr.accept_inbound(server_stream, remote_addr, None, None, None)
         .await;
 
     let managed = mgr.peers.get(&key(peer_addr)).unwrap();
@@ -3178,6 +3178,7 @@ fn run_loop_accepts_inbound_during_collision_burst_on_reduced_stack() {
                             peer_addr,
                             tcp_ao_info: None,
                             tcp_ao_generation: None,
+                            vrf: None,
                         })
                         .await
                         .unwrap();
@@ -3388,6 +3389,7 @@ fn nested_collision_on_half_stack(during_prepare: bool) {
                                 peer_addr: accepted_from,
                                 tcp_ao_info: None,
                                 tcp_ao_generation: None,
+                                vrf: None,
                             })
                             .await
                             .unwrap();

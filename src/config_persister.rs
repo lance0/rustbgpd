@@ -764,6 +764,7 @@ log_format = "json"
             min_hold_time: None,
             address: address.to_string(),
             interface: None,
+            vrf: None,
             remote_asn: asn.into(),
             description: None,
             peer_group: None,

@@ -555,7 +555,7 @@ async fn retained_source_in_group(manager_config: Config) -> Retained {
         graceful_open(SOURCE_ASN),
     ))
     .await;
-    retained_after_established(fixture, source).await
+    Box::pin(retained_after_established(fixture, source)).await
 }
 
 /// Drop the source's transport and wait for the RIB to hold its row as

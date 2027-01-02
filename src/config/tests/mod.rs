@@ -946,6 +946,7 @@ fn test_neighbor(addr: &str, asn: u32) -> Neighbor {
         min_hold_time: None,
         address: addr.to_string(),
         interface: None,
+        vrf: None,
         remote_asn: asn.into(),
         description: None,
         peer_group: None,
@@ -2638,5 +2639,6 @@ mod telemetry;
 mod transaction;
 mod transport_auth;
 mod unnumbered;
+mod vrf;
 
 mod dampening;

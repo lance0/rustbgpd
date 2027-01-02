@@ -410,11 +410,14 @@ fn dynamic_neighbor_index(drafts: &[DynamicNeighborDraft], prefix: &str) -> Opti
         .position(|draft| effective_prefix_str(&draft.range.prefix) == Some(key))
 }
 
+/// The neighbor of the global table at `address`. The paths cannot name a VRF,
+/// so a neighbor in one is never the target.
 fn neighbor_index(
     drafts: &[NeighborDraft],
     address: IpAddr,
 ) -> Result<Option<usize>, GnmiSetError> {
-    for (index, draft) in drafts.iter().enumerate() {
+    let global = |(_, draft): &(usize, &NeighborDraft)| draft.neighbor.vrf.is_none();
+    for (index, draft) in drafts.iter().enumerate().filter(global) {
         let current = draft.neighbor.address.parse::<IpAddr>().map_err(|error| {
             GnmiSetError::Internal(format!(
                 "runtime config contains invalid neighbor address {:?}: {error}",
@@ -446,6 +449,7 @@ fn empty_neighbor(address: IpAddr) -> Neighbor {
         tcp_mss: None,
         address: address.to_string(),
         interface: None,
+        vrf: None,
         remote_asn: crate::config::RemoteAsn::Asn(0),
         description: None,
         peer_group: None,
@@ -1336,6 +1340,22 @@ description = "old"
         .unwrap();
 
         assert_eq!(candidate.neighbors.len(), 0);
+    }
+
+    /// A path names a neighbor of the global table, also when the file has a
+    /// neighbor in a VRF at the address before it.
+    #[test]
+    fn a_set_leaves_the_neighbor_in_a_vrf_alone() {
+        let mut config = base_config();
+        let mut customer = config.neighbors[0].clone();
+        customer.vrf = Some("blue".into());
+        config.neighbors.insert(0, customer.clone());
+
+        let delete = GnmiSetOperation::Delete(path("192.0.2.1", &[]));
+        let once = apply_transaction_to_config(config, &transaction(vec![delete.clone()])).unwrap();
+        assert_eq!(once.neighbors[..], [customer.clone()]);
+        let twice = apply_transaction_to_config(once, &transaction(vec![delete])).unwrap();
+        assert_eq!(twice.neighbors[..], [customer]);
     }
 
     #[test]

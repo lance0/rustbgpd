@@ -1496,6 +1496,7 @@ fn config_neighbor(addr: IpAddr, remote_asn: u32) -> crate::config::Neighbor {
         min_hold_time: None,
         address: addr.to_string(),
         interface: None,
+        vrf: None,
         remote_asn: remote_asn.into(),
         description: None,
         peer_group: None,
@@ -2338,5 +2339,6 @@ mod soft_reset;
 mod staged_registration;
 mod transport_config;
 mod unnumbered;
+mod vrf_ribs;
 mod wait_sites;
 mod walk_events;

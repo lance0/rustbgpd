@@ -800,6 +800,8 @@ that leaves the running ranges active with a newly incompatible role.
 `[global.next_hop_tracking]` requires Linux and a pure route reflector: it is
 refused with any `route_server_client = true` (neighbor, peer group, or dynamic
 range), with `[[fib_tables]]`, and with `install_blackhole_discard = true`.
+It covers the global table only: routes from the
+[neighbors of a VRF](#bgp-neighbors-in-a-vrf) stay neutral.
 
 The reflector watches the global next hop after import policy on received
 unicast and VPN routes. The next-hop family chooses the list, even for IPv4
@@ -1353,6 +1355,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 |------------------------|----------|----------|---------|--------------------------------------------------|
 | `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). Neither `0.0.0.0` (reserved for local injection) nor `::` is a valid peer address. Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
 | `interface`            | string   | IPv6 link-local only | -- | Interface name for `fe80::/10` / unnumbered peers |
+| `vrf`                  | string   | no       | --      | Alpha, Linux only: name of the `[[vrfs]]` entry the neighbor is in. Without it, the neighbor is in the global table. See [BGP neighbors in a VRF](#bgp-neighbors-in-a-vrf) |
 | `remote_asn`           | non-zero u32 or string | yes | --      | Peer's autonomous system number, or `"external"` (any ASN except `global.asn`, and also except `local_asn` when `local_asn` is set) or `"internal"` (`global.asn`). Both string forms check the peer's OPEN against the running local ASN. A change to `global.asn` takes effect only after restart, even for neighbors added on reload |
 | `description`          | string   | no       | --      | Human-readable label (used in logs; defaults to address if absent) |
 | `peer_group`           | string   | no       | --      | Named peer-group to inherit transport and policy defaults from      |
@@ -2913,7 +2916,8 @@ connect_retry_time = 10  # Initial retry interval in seconds.
   neighbor connects. Use it behind a firewall that only lets the neighbor
   connect, or when its address is not reachable from here. If both ends are
   passive, the session never comes up. If the neighbor has a
-  `local_address`, `[global].listen_addresses` must contain it or be absent.
+  `local_address`, `[global].listen_addresses` must contain it or be absent. In
+  a [VRF](#bgp-neighbors-in-a-vrf) that list does not apply.
 
   Graceful restart can keep a passive session down for longer. While FRR keeps
   the routes of a restarting neighbor, it waits for that neighbor to connect.
@@ -5220,6 +5224,8 @@ export_policy_chain = ["own-only"]
   Each side removes only its own: withdrawing the injected route brings the
   configured one back. After you remove the prefix here, the injected route
   stays but no longer has precedence over received ones.
+- **Global table only.** Neighbors [in a VRF](#bgp-neighbors-in-a-vrf) do not get
+  these prefixes.
 - **Where to see them.** `rbgp rib` and `rbgp rib received 0.0.0.0` show
   `config` as the path ID, and JSON has `"configured": true`.
 
@@ -8195,7 +8201,8 @@ programs' routes at any metric.
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `name` | string | yes | -- | Operator-facing table name used in status output. Must be unique and match rustbgpd's identifier rules |
-| `table_id` | u32 | yes | -- | Linux route table id. Must be unique and cannot be `0`, `252`, `253`, or `255`. `254` is [the `main` table](#install-into-the-main-table) and has more requirements |
+| `vrf` | string | no | -- | Alpha: install the routes of this [VRF's neighbors](#bgp-neighbors-in-a-vrf) in the table of the VRF, instead of `table_id` |
+| `table_id` | u32 | yes, unless `vrf` is set | -- | Linux route table id. Must be unique and cannot be `0`, `252`, `253`, or `255`. `254` is [the `main` table](#install-into-the-main-table) and has more requirements |
 | `metric` | u32 | yes | -- | Kernel route metric, `1` through `4294967295`. Part of the daemon-owned route identity. Linux treats `0` as unset: IPv6 uses `1024`, and an IPv4 delete can match any metric |
 | `protocol` | u8 | no | `186` | Linux route protocol (`bgp` by default). Use `5` through `255` except `197`, reserved for SRv6. Check for conflicts on the host. In `main` next to FRR, [keep `186`](#install-into-the-main-table): with another number FRR can prefer the BGP route to its own |
 | `resolve_via_table` | u32 | no | unset | Optional Linux routing table for recursive next-hop lookup. Use `1` through `254` or `256` through `4294967295`; `255` (`local`) is refused. May equal `table_id`. Omitted disables recursive resolution; the lookup never uses a default route |
@@ -8428,8 +8435,9 @@ or `unknown`). A table of a VRF device counts as `present`.
 These optional sections enable [SRv6 VPN import and export](../how-to/srv6-vpn-edge.md).
 See the [reload matrix](reload-matrix.md#srv6-vpn-edge) for live edits.
 With no VRFs, kernel observation stops after owned leftovers are cleaned up.
-Each VRF needs a locator, an RD and at least one export Route Target.
-Locators require `[srv6]`. Start VRF and locator names with an ASCII letter
+An SRv6 VRF needs a locator, an RD and at least one export Route Target. A VRF
+only for [BGP neighbors](#bgp-neighbors-in-a-vrf) has just `name`, `device` and
+`table_id`. Locators require `[srv6]`. Start VRF and locator names with an ASCII letter
 and use only ASCII letters, digits, `_` and `-`. Use Linux interface names
 for both devices (1–15 bytes, no `/` or NUL, not `.` or `..`).
 
@@ -8447,6 +8455,89 @@ for both devices (1–15 bytes, no `/` or NUL, not `.` or `..`).
 | | `import_route_targets` | Import selected remote VPN routes matching any listed target. Omit or leave empty to export only. |
 | | `locator` | Name of a configured locator. |
 | | `sid_behavior` | `"dt46"` (default) uses the table ID as the 16-bit function. `"per_family"` needs a table ID at most 65534 and uses the next function for DT6. Functions must be unique even across different locators. |
+
+### BGP neighbors in a VRF
+
+Alpha, Linux only. A neighbor with `vrf` runs inside that Linux VRF: its
+session uses the VRF device, and its routes stay in a RIB of their own.
+Several VRFs and the global table can each have a neighbor at the same
+address.
+
+```toml
+[[vrfs]]
+name = "blue"
+device = "vrf-blue"
+table_id = 1001
+
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65010
+vrf = "blue"
+
+# Optional: install the routes of the VRF in its kernel table.
+[[fib_tables]]
+name = "blue"
+vrf = "blue"
+metric = 200
+families = ["ipv4_unicast", "ipv6_unicast"]
+```
+
+Create the VRF device first. rustbgpd never creates or changes it. If the
+device is missing, or has another table, the VRF waits and the log says why;
+the daemon looks again until it fits.
+
+Also give the table an unreachable default route:
+
+```sh
+ip route add unreachable default metric 4278198272 table 1001
+ip -6 route add unreachable default metric 4278198272 table 1001
+```
+
+Linux looks in the main table when the VRF has no route to an address. Without
+these routes, a session whose interface left the VRF can go out through the
+global table, and reach another router that has the address of the neighbor
+there.
+
+A `[[fib_tables]]` entry with `vrf` takes the table from the VRF, so it has no
+`table_id`. Without such an entry rustbgpd exchanges routes in the VRF but
+installs none. Each route it installs names its outgoing interface, which must
+be a member of the VRF. The entry cannot have a `policy`, a `resolve_via_table`
+or `allow_default_route`: a default route from a neighbor is installed.
+[`preferred_sources`](#preferred-source-address) should be addresses in the VRF,
+on its device or on a member interface. `rbgp rib fib` shows the global tables
+only, so look for a missing address in the log.
+
+Routes never move between VRFs, or between a VRF and the global table. Policies,
+peer groups and validation tables are shared. The routes of a VRF come from its
+neighbors only: [`[[networks]]`](#networks) and
+[injected routes](api.md#unicast-injection-contract) are in the global table.
+
+**Names.** Logs, events and the `peer` label of the metrics name such a neighbor
+`vrf=blue/192.0.2.2`. In the API its address stays bare and a `vrf` field names
+the VRF. A request without that field means the global table. In `rbgp`, use
+`--vrf blue` with `rbgp neighbor` and `rbgp rib`.
+
+**Listener.** Each VRF has its own listener on the BGP port, bound to the VRF
+device, on every address of the VRF. `[global].listen_addresses` does not apply
+to it. Leave `net.ipv4.tcp_l3mdev_accept` at 0. With 1, Linux gives the
+connections of every VRF to the global listener, which refuses them; the daemon
+warns at start.
+
+**Reload.** You can add, change and remove neighbors in a running VRF. A new
+VRF without SRv6 settings, a change to one, and a `[[fib_tables]]` entry with
+`vrf` wait for a restart. An SRv6 VRF that loses its SRv6 settings stops at
+once and comes back as a VRF for neighbors with the next restart.
+
+**Limits.** A neighbor in a VRF has the `ipv4_unicast` and `ipv6_unicast`
+families only. The daemon refuses these settings for it, also from its peer
+group: BFD, TCP-AO, outbound prefix maximums, conditional advertisement, an ORR
+vantage, and an interface without an address. Dynamic neighbors are always in
+the global table. A VRF cannot have both neighbors and SRv6 settings. BMP, MRT
+dumps and gNMI leave these neighbors out, also for a BMP collector that you add
+with a reload. `AddNeighbor` cannot add one. The metrics of a VRF's route
+installation are not shown. Route events, policy counters and export
+dispositions cover only the global table. `install_blackhole_discard` installs
+no discard route in a VRF.
 
 ## `[[evpn_instances]]`
 
@@ -9911,7 +10002,7 @@ quoting it:
 | `cluster_id` must be a valid IPv4 address | `invalid route reflector config: invalid cluster_id` |
 | `runtime_state_dir` must not be empty, must be absolute, and must not contain `..` components | `invalid global.runtime_state_dir ...: must not be empty` / `must be absolute` / `must not contain '..' components` |
 | `[[fib_tables]].name` must be unique and match the identifier rule | `invalid FIB table config: duplicate name` / `invalid FIB table config: name ...: must match` |
-| `[[fib_tables]].table_id` must be unique and must not be `0`, `252`, `253`, `254`, or `255` | `invalid FIB table config: duplicate table_id` / `table_id ... is reserved` |
+| `[[fib_tables]].table_id` must be unique and must not be `0`, `252`, `253`, or `255` | `invalid FIB table config: duplicate table_id` / `table_id ... is reserved` |
 | `[[fib_tables]].metric` must be 1 through 4294967295 | `Linux treats metric 0 as unset` |
 | `[[fib_tables]].protocol` must be 5 through 255 except 197 | `Linux reserves 0 to 4` / `protocol 197 is reserved for SRv6 edge` |
 | `[[fib_tables]].resolve_via_table` must be 1 through 254 or 256 through 4294967295, not 255 | `resolve_via_table ... must be in 1..=254 or 256..=4294967295; 255 (local) is reserved` |

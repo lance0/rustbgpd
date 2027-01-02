@@ -56,7 +56,7 @@ async fn restore_by_label(
     let (progress, _progress) = tokio::sync::watch::channel(None);
     let task = tokio::spawn(restore_export_policies_in_rib(
         None,
-        rib_tx,
+        vec![rib_tx; replacements.len()],
         replacements,
         labels,
         enqueued,
@@ -623,7 +623,7 @@ async fn lost_and_refused_export_restores_are_told_apart() {
         let (progress, _progress_rx) = tokio::sync::watch::channel(None);
         let result = restore_export_policies_in_rib(
             None,
-            rib_tx,
+            vec![rib_tx],
             vec![restore_replacement(peer)],
             vec![(0, String::new())],
             enqueued,

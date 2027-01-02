@@ -449,6 +449,40 @@ pub fn spawn(
     }
 }
 
+/// [`spawn`] for the table of a VRF: each route names an interface of `device`
+/// as its output, so the kernel never resolves its gateway in another table.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of spawn and the device"
+)]
+pub(crate) fn spawn_in_vrf(
+    device: &str,
+    startup: Startup,
+    rib_tx: mpsc::Sender<RibUpdate>,
+    rib_query_tx: mpsc::Sender<RibUpdate>,
+    metrics: BgpMetrics,
+    status_tx: watch::Sender<Arc<FibStatusRows>>,
+    event_tx: broadcast::Sender<FibRuntimeEvent>,
+    shutdown: CancellationToken,
+) -> Option<FibRuntimeHandle> {
+    spawn_with_connector(
+        startup,
+        rib_tx,
+        rib_query_tx,
+        metrics,
+        status_tx,
+        event_tx,
+        shutdown,
+        |metrics| {
+            LinuxUnicastFib::connect(metrics).map(|fib| LinuxUnicastFib {
+                vrf_device: Some(device.to_string()),
+                ..fib
+            })
+        },
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "actor startup wires runtime channels, shutdown, forwarding authority, and backend connector"
@@ -3188,6 +3222,7 @@ fn tables_to_dump(config: &FibRuntimeConfig, owned: &FibOwnedState) -> Vec<FibTa
                 protocol: DEFAULT_FIB_PROTOCOL,
                 resolve_via_table: None,
                 table_id: key.table_id,
+                vrf: None,
                 metric: key.metric,
                 families: vec![family.to_string()],
                 allowed_peer_groups: Vec::new(),
@@ -3677,6 +3712,7 @@ impl From<PersistedFibTableSignature> for FibTableConfig {
     fn from(signature: PersistedFibTableSignature) -> Self {
         Self {
             name: signature.name,
+            vrf: None,
             protocol: DEFAULT_FIB_PROTOCOL,
             resolve_via_table: None,
             table_id: signature.table_id,
@@ -9875,6 +9911,35 @@ mod tests {
             reconcile_config_for_test(config, empty, &mut fib, &mut next).await;
             assert!(fib.kernel.routes.is_empty());
         }
+    }
+
+    // No writer runs for a VRF that is gone after a prepared stop, so the start
+    // itself takes its routes over. A VRF that is still there keeps its own.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn restart_prepared_without_a_vrf_takes_over_its_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: crate::config::Config = toml::from_str(&format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             runtime_state_dir = {:?}\n[global.telemetry]\nlog_format = \"json\"\n\
+             [[vrfs]]\nname = \"blue\"\ndevice = \"vrf-blue\"\ntable_id = 1000",
+            dir.path()
+        ))
+        .unwrap();
+        let receipt = |vrf| dir.path().join(crate::vrf_runtime::route_receipt(vrf));
+        for vrf in ["blue", "red"] {
+            let mut writer = self::config();
+            writer.owned_state_path = Some(receipt(vrf));
+            keep_for_next_start(&writer, &mut one_owned_route(), &metrics());
+        }
+        let (rib, _, _) = rib_with_events(Vec::new());
+        crate::vrf_runtime::withdraw_removed(&config, None, (&rib, &rib)).await;
+        let waits = |vrf| {
+            let saved = std::fs::read_to_string(receipt(vrf)).unwrap();
+            saved.contains("kept_on_purpose")
+        };
+        assert!(waits("blue"));
+        assert!(!waits("red"));
     }
 
     // Without a window, for example with no neighbors, nothing else would

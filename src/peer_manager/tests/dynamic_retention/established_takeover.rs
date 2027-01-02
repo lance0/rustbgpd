@@ -2755,7 +2755,8 @@ async fn reconnect_behind_the_old_sessions_queued_end_resumes_the_member() {
             accept_at(&mut mgr, MEMBER).await
         } else {
             let (server, client) = localhost_inbound_stream().await;
-            mgr.accept_inbound(server, sock(MEMBER), None, None).await;
+            mgr.accept_inbound(server, sock(MEMBER), None, None, None)
+                .await;
             client
         };
         assert!(

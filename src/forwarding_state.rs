@@ -9,7 +9,7 @@ use rustbgpd_wire::{Afi, Safi};
 
 use crate::config::{Config, FibTableConfig};
 
-fn fib_families(tables: &[FibTableConfig]) -> Vec<(Afi, Safi)> {
+pub(crate) fn fib_families(tables: &[FibTableConfig]) -> Vec<(Afi, Safi)> {
     let mut families = Vec::new();
     for (name, afi) in [("ipv4_unicast", Afi::Ipv4), ("ipv6_unicast", Afi::Ipv6)] {
         if tables
@@ -23,14 +23,14 @@ fn fib_families(tables: &[FibTableConfig]) -> Vec<(Afi, Safi)> {
 }
 
 pub(crate) fn configured_kernel_families(config: &Config) -> Vec<(Afi, Safi)> {
-    let mut families = fib_families(&config.fib_tables);
+    let mut families = fib_families(&config.global_fib_tables());
     if config.global.honor_blackhole && config.global.install_blackhole_discard {
         families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
     }
     if !config.evpn_instances.is_empty() || !config.evpn_ip_vrfs.is_empty() {
         families.push((Afi::L2Vpn, Safi::Evpn));
     }
-    if !config.vrfs.is_empty() {
+    if config.srv6_vrfs().next().is_some() {
         families.extend(VPN_FAMILIES);
     }
     families
@@ -104,11 +104,32 @@ impl ForwardingState {
             advertised: AtomicU64::new(0),
             roles: RwLock::new(Roles {
                 lost: [None; 4],
-                srv6_edge: !config.vrfs.is_empty(),
+                srv6_edge: config.srv6_vrfs().next().is_some(),
                 committed: [
                     kernel.contains(&(Afi::Ipv4, Safi::Unicast)),
                     kernel.contains(&(Afi::Ipv6, Safi::Unicast)),
                     kernel.contains(&(Afi::L2Vpn, Safi::Evpn)),
+                ],
+                potential: [false; 3],
+                evpn_uncertain: false,
+            }),
+            settlement: None,
+        }
+    }
+
+    /// The state of one VRF, whose kernel tables are fixed until a restart.
+    pub(crate) fn for_vrf(kernel: &[(Afi, Safi)]) -> Self {
+        Self {
+            blackhole: false,
+            restart: None,
+            advertised: AtomicU64::new(0),
+            roles: RwLock::new(Roles {
+                lost: [None; 4],
+                srv6_edge: false,
+                committed: [
+                    kernel.contains(&(Afi::Ipv4, Safi::Unicast)),
+                    kernel.contains(&(Afi::Ipv6, Safi::Unicast)),
+                    false,
                 ],
                 potential: [false; 3],
                 evpn_uncertain: false,
@@ -532,7 +553,8 @@ mod tests {
 
     #[test]
     fn local_sid_forwarding_is_not_preserved_across_restart() {
-        let config = config("[[vrfs]]\nname=\"red\"\ndevice=\"red\"\ntable_id=10");
+        let config =
+            config("[[vrfs]]\nname=\"red\"\ndevice=\"red\"\ntable_id=10\nlocator=\"main\"");
         let state = ForwardingState::new(&config);
         assert_eq!(configured_kernel_families(&config), VPN_FAMILIES);
         state.publish_fib(&[]);

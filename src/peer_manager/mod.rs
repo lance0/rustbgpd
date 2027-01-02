@@ -18,7 +18,7 @@ use rustbgpd_api::server::ConfigTransactionApplyError;
 use rustbgpd_bmp::BmpEvent;
 use rustbgpd_fsm::PeerConfig;
 use rustbgpd_policy::PolicyChain;
-use rustbgpd_rib::{OutboundPrefixLimitOwner, RibUpdate};
+use rustbgpd_rib::{OutboundPrefixLimitOwner, PeerId, RibUpdate};
 use rustbgpd_telemetry::{BgpMetrics, LogThrottle};
 use rustbgpd_transport::SessionNotification;
 use rustbgpd_transport::{
@@ -348,14 +348,16 @@ impl DeferredRibUpdates {
     /// without another suspension point. `false` once the RIB has exited.
     async fn send_oldest(&mut self) -> bool {
         debug_assert!(self.ready(), "polled with nothing to send");
+        std::future::poll_fn(|cx| self.poll_send_oldest(cx)).await
+    }
+
+    fn poll_send_oldest(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<bool> {
         let Some(port) = self.sender.as_mut() else {
-            return true;
+            return std::task::Poll::Ready(true);
         };
-        let reserved = std::future::poll_fn(|cx| port.poll_reserve(cx))
-            .await
-            .is_ok();
+        let reserved = std::task::ready!(port.poll_reserve(cx)).is_ok();
         let port = self.sender.take().expect("still in place after the wait");
-        self.send_reserved(port, reserved)
+        std::task::Poll::Ready(self.send_reserved(port, reserved))
     }
 
     /// Send the oldest update on `port`'s reservation, keeping `port` while
@@ -419,6 +421,56 @@ impl DeferredRibUpdates {
         self.queue
             .iter()
             .any(|(reaps, _)| reaps.as_deref().is_none_or(|reaped| reaped == label))
+    }
+}
+
+/// The VRF of the neighbor `peer` names, `None` for the global table.
+fn vrf_of(peer: PeerId) -> Option<Arc<str>> {
+    peer.endpoint().and_then(|endpoint| endpoint.vrf)
+}
+
+/// The RIB of one VRF, with its own ordered queue: a VRF whose mailbox is
+/// full delays no neighbor of another VRF or of the global table.
+struct VrfRib {
+    tx: mpsc::Sender<RibUpdate>,
+    /// What the VRF's kernel routes keep forwarding over a restart.
+    forwarding_state: Arc<crate::forwarding_state::ForwardingState>,
+    deferred: DeferredRibUpdates,
+    outbound_refresher: Option<lifecycle::OutboundRefresher>,
+}
+
+impl VrfRib {
+    fn new(table: crate::vrf_runtime::VrfTable) -> Self {
+        Self {
+            tx: table.rib_tx,
+            forwarding_state: table.forwarding_state,
+            deferred: DeferredRibUpdates::default(),
+            outbound_refresher: None,
+        }
+    }
+}
+
+/// The RIBs of the running VRFs, by VRF name.
+#[derive(Default)]
+struct VrfRibs(BTreeMap<Arc<str>, VrfRib>);
+
+impl VrfRibs {
+    /// [`DeferredRibUpdates::ready`] for any VRF.
+    fn ready(&self) -> bool {
+        self.0.values().any(|rib| rib.deferred.ready())
+    }
+
+    /// [`DeferredRibUpdates::send_oldest`] for whichever VRF has room first.
+    async fn send_oldest(&mut self) -> bool {
+        std::future::poll_fn(|cx| {
+            for rib in self.0.values_mut().filter(|rib| rib.deferred.ready()) {
+                if let std::task::Poll::Ready(sent) = rib.deferred.poll_send_oldest(cx) {
+                    return std::task::Poll::Ready(sent);
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
     }
 }
 
@@ -617,6 +669,9 @@ pub(crate) enum InternalCommand {
         input: SequentialDeleteInput,
         reply: oneshot::Sender<(OwnedCatalogMutationOutcome, usize)>,
     },
+    /// A VRF's device was created again: its sessions still use the old one.
+    /// Reset every enabled neighbor of the VRF.
+    ResetVrf { vrf: Arc<str> },
     /// The disabled neighbors whose session has not taken the stop yet, for
     /// the receipt of a sequential SIGHUP.
     PendingStops {
@@ -1047,6 +1102,9 @@ pub struct PeerManager {
     configured_owners: configured_owners::ConfiguredOwners,
     /// Ordered RIB updates a deletion queued while the RIB mailbox was full.
     deferred_rib: DeferredRibUpdates,
+    /// The RIBs beside the global one. What concerns one neighbor goes to
+    /// [`Self::rib_for`].
+    vrf_ribs: VrfRibs,
     /// A history-enabled retirement failed its primary-RIB barrier. The next
     /// actor turn terminates through existing daemon component supervision.
     dampening_control_failed: bool,
@@ -1442,6 +1500,30 @@ impl PeerManager {
     ) -> Self {
         self.local_forwarding_state = state;
         self
+    }
+
+    /// The VRFs that run beside the global table.
+    #[must_use]
+    pub(crate) fn with_vrf_tables(
+        mut self,
+        tables: impl Iterator<Item = (Arc<str>, crate::vrf_runtime::VrfTable)>,
+    ) -> Self {
+        self.vrf_ribs = VrfRibs(
+            tables
+                .map(|(vrf, table)| (vrf, VrfRib::new(table)))
+                .collect(),
+        );
+        self
+    }
+
+    /// What a planned restart leaves forwarding for the neighbors of `vrf`.
+    fn forwarding_state_of(
+        &self,
+        vrf: Option<&str>,
+    ) -> Arc<crate::forwarding_state::ForwardingState> {
+        vrf.and_then(|vrf| self.vrf_ribs.0.get(vrf))
+            .map_or(&self.local_forwarding_state, |rib| &rib.forwarding_state)
+            .clone()
     }
 
     /// Install the accepted-config authority used to verify a transaction
@@ -1877,6 +1959,11 @@ impl PeerManager {
                         debug!("RIB exited: discarding deferred RIB updates");
                     }
                 }
+                sent = self.vrf_ribs.send_oldest(), if self.vrf_ribs.ready() => {
+                    if !sent {
+                        debug!("VRF RIB exited: discarding deferred RIB updates");
+                    }
+                }
                 query = Self::receive_readiness_query(&mut self.readiness_rx) => {
                     match query {
                         Some(query) => self.handle_readiness_query(query).await,
@@ -2173,6 +2260,15 @@ impl PeerManager {
                         return None;
                     }
                 }
+                sent = self.vrf_ribs.send_oldest(), if self.vrf_ribs.ready() => {
+                    remaining = remaining.saturating_sub(attended.elapsed());
+                    if !sent {
+                        debug!("VRF RIB exited: discarding deferred RIB updates");
+                    }
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                }
                 query = Self::receive_readiness_query(&mut self.readiness_rx) => {
                     // Time until the query arrived was genuine waiting on the
                     // step; the servicing below is not, so stop the clock.
@@ -2235,8 +2331,57 @@ impl PeerManager {
         update: RibUpdate,
         admission: OperatorReadAdmission,
     ) -> Result<(), ()> {
-        self.defer_rib_update(None, update)?;
-        self.flush_deferred_rib_updates(admission).await
+        self.send_rib_update_in(None, update, admission).await
+    }
+
+    /// [`Self::send_rib_update`] to the RIB of `vrf`, `None` for the global one.
+    async fn send_rib_update_in(
+        &mut self,
+        vrf: Option<&str>,
+        update: RibUpdate,
+        admission: OperatorReadAdmission,
+    ) -> Result<(), ()> {
+        self.defer_rib_update_in(vrf, None, update)?;
+        self.flush_deferred_rib_updates_in(vrf, admission).await
+    }
+
+    /// The RIB that holds the routes of `peer`. For a VRF without one, a
+    /// closed channel: the neighbor's routes never reach another table.
+    fn rib_for(&self, peer: &PeerKey) -> mpsc::Sender<RibUpdate> {
+        self.rib_in(peer.vrf.as_deref())
+            .map_or_else(|| mpsc::channel(1).0, |(tx, _)| tx.clone())
+    }
+
+    /// The RIB of `vrf` (`None`: the global one) and the updates deferred for
+    /// it. `None` when the VRF has no RIB.
+    fn rib_in(&self, vrf: Option<&str>) -> Option<(&mpsc::Sender<RibUpdate>, &DeferredRibUpdates)> {
+        match vrf {
+            None => Some((&self.rib_tx, &self.deferred_rib)),
+            Some(vrf) => self.vrf_ribs.0.get(vrf).map(|rib| (&rib.tx, &rib.deferred)),
+        }
+    }
+
+    /// The RIB that holds the routes of `peer`, as [`Self::rib_for`].
+    fn rib_of(&self, peer: PeerId) -> mpsc::Sender<RibUpdate> {
+        self.rib_in(vrf_of(peer).as_deref())
+            .map_or_else(|| mpsc::channel(1).0, |(tx, _)| tx.clone())
+    }
+
+    /// Every table with a RIB, the global one (`None`) first.
+    fn rib_tables(&self) -> Vec<Option<Arc<str>>> {
+        std::iter::once(None)
+            .chain(self.vrf_ribs.0.keys().cloned().map(Some))
+            .collect()
+    }
+
+    fn rib_in_mut(
+        &mut self,
+        vrf: Option<&str>,
+    ) -> Option<(&mpsc::Sender<RibUpdate>, &mut DeferredRibUpdates)> {
+        match vrf {
+            None => Some((&self.rib_tx, &mut self.deferred_rib)),
+            Some(vrf) => (self.vrf_ribs.0.get_mut(vrf)).map(|rib| (&rib.tx, &mut rib.deferred)),
+        }
     }
 
     /// Queue `update` on the primary lane without waiting for room: sent now
@@ -2246,19 +2391,29 @@ impl PeerManager {
     /// emit before the RIB has handled it. Fails only once the RIB has
     /// exited.
     fn defer_rib_update(&mut self, label: Option<String>, update: RibUpdate) -> Result<(), ()> {
-        if self.deferred_rib.queue.is_empty() {
-            match self.rib_tx.try_send(update) {
+        self.defer_rib_update_in(None, label, update)
+    }
+
+    /// [`Self::defer_rib_update`] to the RIB of `vrf`, `None` for the global one.
+    fn defer_rib_update_in(
+        &mut self,
+        vrf: Option<&str>,
+        label: Option<String>,
+        update: RibUpdate,
+    ) -> Result<(), ()> {
+        let (rib_tx, deferred) = self.rib_in_mut(vrf).ok_or(())?;
+        if deferred.queue.is_empty() {
+            match rib_tx.try_send(update) {
                 Ok(()) => return Ok(()),
                 Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
                 Err(mpsc::error::TrySendError::Full(update)) => {
                     debug!("RIB mailbox full: deferring an ordered RIB update");
-                    self.deferred_rib.sender =
-                        Some(tokio_util::sync::PollSender::new(self.rib_tx.clone()));
-                    self.deferred_rib.queue.push_back((label, update));
+                    deferred.sender = Some(tokio_util::sync::PollSender::new(rib_tx.clone()));
+                    deferred.queue.push_back((label, update));
                 }
             }
         } else {
-            self.deferred_rib.queue.push_back((label, update));
+            deferred.queue.push_back((label, update));
         }
         Ok(())
     }
@@ -2285,14 +2440,26 @@ impl PeerManager {
         &mut self,
         admission: OperatorReadAdmission,
     ) -> Result<(), ()> {
-        while !self.deferred_rib.queue.is_empty() {
+        self.flush_deferred_rib_updates_in(None, admission).await
+    }
+
+    /// [`Self::flush_deferred_rib_updates`] of one RIB.
+    async fn flush_deferred_rib_updates_in(
+        &mut self,
+        vrf: Option<&str>,
+        admission: OperatorReadAdmission,
+    ) -> Result<(), ()> {
+        loop {
+            let (tx, deferred) = self.rib_in_mut(vrf).ok_or(())?;
+            if deferred.queue.is_empty() {
+                return Ok(());
+            }
             // Only the sender moves into the wait, so the wait's own drain
             // arm stays idle and the queue stays with the actor.
-            let mut port = self
-                .deferred_rib
+            let mut port = deferred
                 .sender
                 .take()
-                .unwrap_or_else(|| tokio_util::sync::PollSender::new(self.rib_tx.clone()));
+                .unwrap_or_else(|| tokio_util::sync::PollSender::new(tx.clone()));
             let (port, reserved) = self
                 .await_with_readiness(
                     async move {
@@ -2304,11 +2471,18 @@ impl PeerManager {
                     admission,
                 )
                 .await;
-            if !self.deferred_rib.send_reserved(port, reserved) {
+            let (_, deferred) = self.rib_in_mut(vrf).ok_or(())?;
+            if !deferred.send_reserved(port, reserved) {
                 return Err(());
             }
         }
-        Ok(())
+    }
+
+    /// Whether an update that must come before a session of `peer` waits for
+    /// room in the mailbox of the neighbor's RIB.
+    fn deferred_cleanup_of(&self, peer: &PeerKey) -> bool {
+        self.rib_in(peer.vrf.as_deref())
+            .is_some_and(|(_, deferred)| deferred.reaps(&self.peer_metric_label(peer)))
     }
 
     /// Start no session at `peer` while a deferred deletion under its metric
@@ -2322,11 +2496,12 @@ impl PeerManager {
     /// Inbound accepts refuse instead
     /// (`refuse_inbound_behind_deferred_cleanup`).
     pub(super) async fn admit_deferred_rib_updates_for(&mut self, peer: &PeerKey) {
-        if self.deferred_rib.reaps(&self.peer_metric_label(peer)) {
+        if self.deferred_cleanup_of(peer) {
+            let admission = OperatorReadAdmission::Fenced {
+                reason: "a new session waits for a deleted neighbor's RIB cleanup",
+            };
             let _ = self
-                .flush_deferred_rib_updates(OperatorReadAdmission::Fenced {
-                    reason: "a new session waits for a deleted neighbor's RIB cleanup",
-                })
+                .flush_deferred_rib_updates_in(peer.vrf.as_deref(), admission)
                 .await;
         }
     }
@@ -2344,7 +2519,7 @@ impl PeerManager {
         let refused = if new_identity {
             !self.deferred_rib.queue.is_empty()
         } else {
-            self.deferred_rib.reaps(&self.peer_metric_label(peer))
+            self.deferred_cleanup_of(peer)
         };
         if refused {
             self.metrics.record_inbound_connection_drop(
@@ -2523,12 +2698,13 @@ impl PeerManager {
             HashSet::new()
         };
         Self {
-            fib_reconciler_running: !current_config.fib_tables.is_empty(),
+            fib_reconciler_running: !current_config.global_fib_tables().is_empty(),
             evpn_actors: crate::config::EvpnActors::of(&current_config),
             peer_log_levels: rustbgpd_telemetry::PeerLevelHandle::installed(),
             peers: PeerTable::new(&current_config),
             configured_owners: configured_owners::ConfiguredOwners::new(&current_config),
             deferred_rib: DeferredRibUpdates::default(),
+            vrf_ribs: VrfRibs::default(),
             dampening_control_failed: false,
             max_prefix_latches: HashMap::new(),
             limit_rollback: BTreeMap::new(),
@@ -2789,14 +2965,17 @@ impl PeerManager {
         let mut transport = TransportConfig::new(peer, remote_addr);
         transport.local_forwarding_state =
             Some(rustbgpd_transport::ForwardingStateSource::Configured(
-                crate::forwarding_state::configured_kernel_families(&self.current_config),
+                self.current_config
+                    .kernel_families_of(config.vrf.as_deref()),
             ));
-        transport.local_address = config
-            .local_address
-            .or_else(|| self.current_config.active_source_for(config.address));
+        transport.local_address = config.local_address.or_else(|| {
+            self.current_config
+                .active_source_in(config.vrf.as_deref(), config.address)
+        });
         transport.session_options = config.session_options;
         transport.peer_interface.clone_from(&config.interface);
         transport.vrf.clone_from(&config.vrf);
+        transport.vrf_device = self.current_config.vrf_device(config.vrf.as_deref());
         transport.peer_scope_id = scope_id;
         transport.max_prefixes = config.max_prefixes;
         transport.max_prefixes_ipv4 = config.max_prefixes_ipv4;
@@ -2965,7 +3144,7 @@ impl PeerManager {
         let mut keys = self.peers_sharing_address(peer);
         let address = peer.address.to_string();
         for neighbor in &view.neighbors {
-            if neighbor.address == address {
+            if neighbor.address == address && neighbor.vrf_name() == peer.vrf.as_deref() {
                 let key = PeerKey::new(peer.address, neighbor.interface.clone(), neighbor.vrf());
                 if key != *peer && !keys.contains(&key) {
                     keys.push(key);
@@ -3003,10 +3182,11 @@ impl PeerManager {
     ) -> Result<(), String> {
         let link_local =
             |address: &IpAddr| matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local());
-        let mut by_address: BTreeMap<IpAddr, BTreeSet<PeerKey>> = BTreeMap::new();
+        let mut by_address: BTreeMap<(Option<Arc<str>>, IpAddr), BTreeSet<PeerKey>> =
+            BTreeMap::new();
         for key in self.peers.keys().filter(|key| link_local(&key.address)) {
             by_address
-                .entry(key.address)
+                .entry((key.vrf.clone(), key.address))
                 .or_default()
                 .insert(key.clone());
         }
@@ -3014,11 +3194,11 @@ impl PeerManager {
             if let Ok(address) = neighbor.address.parse::<IpAddr>()
                 && link_local(&address)
             {
-                by_address.entry(address).or_default().insert(PeerKey::new(
-                    address,
-                    neighbor.interface.clone(),
-                    neighbor.vrf(),
-                ));
+                let key = PeerKey::new(address, neighbor.interface.clone(), neighbor.vrf());
+                by_address
+                    .entry((key.vrf.clone(), address))
+                    .or_default()
+                    .insert(key);
             }
         }
         let refuse =
@@ -3031,13 +3211,15 @@ impl PeerManager {
                 && self.current_config.neighbor_record(key).is_some()
                 && candidate.neighbor_record(key).is_none()
         };
-        for keys in by_address.values_mut().filter(|keys| keys.len() > 1) {
+        for ((vrf, _), keys) in by_address.iter_mut().filter(|(_, keys)| keys.len() > 1) {
             keys.retain(|key| !removed(key));
             if keys.len() < 2 {
                 continue;
             }
             // Enabling a refusing collector can expose an already live pair.
+            // BMP leaves the neighbors of a VRF out.
             if refuse
+                && vrf.is_none()
                 && let Some(holder) = keys.iter().find(|key| self.peers.contains_key(key))
                 && let Some(new) = keys.iter().find(|key| *key != holder)
             {
@@ -3070,7 +3252,7 @@ impl PeerManager {
     pub(super) fn bmp_identity_holder_of(&self, sharing: &[PeerKey]) -> Option<String> {
         sharing
             .iter()
-            .find(|key| !self.bmp_excluded.contains(*key))
+            .find(|key| !self.left_out_of_bmp(key))
             .map(PeerKey::label)
     }
 
@@ -3079,10 +3261,15 @@ impl PeerManager {
             .set_bmp_identity_excluded_neighbors(self.bmp_excluded.len());
     }
 
-    /// The BMP event sender for `peer`'s session: none for a neighbor left
-    /// out of BMP for an identity conflict.
+    /// Whether BMP says nothing about `peer`: for an identity conflict, or
+    /// because it is in a VRF, which the messages do not name.
+    pub(super) fn left_out_of_bmp(&self, peer: &PeerKey) -> bool {
+        peer.vrf.is_some() || self.bmp_excluded.contains(peer)
+    }
+
+    /// The BMP event sender for `peer`'s session, if BMP covers it.
     pub(super) fn session_bmp_tx(&self, peer: &PeerKey) -> Option<mpsc::Sender<BmpEvent>> {
-        if self.bmp_excluded.contains(peer) {
+        if self.left_out_of_bmp(peer) {
             None
         } else {
             self.bmp_tx.clone()
@@ -3108,7 +3295,9 @@ impl PeerManager {
     /// Whether any managed neighbor uses `address`: every neighbor on a
     /// link-local address that several interfaces share counts.
     pub(super) fn has_peer_address(&self, address: IpAddr) -> bool {
-        self.peers.keys().any(|key| key.address == address)
+        self.peers
+            .keys()
+            .any(|key| key.address == address && key.vrf.is_none())
     }
 
     /// The neighbors at `address` in the table of `vrf`.
@@ -3203,6 +3392,12 @@ impl PeerManager {
                     OwnedNeighborMutation::Delete(peer) => {
                         let address = peer.address;
                         let scoped = peer.interface.is_some();
+                        let vrf = peer.vrf.clone();
+                        let level_key = if vrf.is_some() {
+                            peer.label()
+                        } else {
+                            address.to_string()
+                        };
                         let limit = self.outbound_prefix_limit_removal(
                             OutboundPrefixLimitOwner::Neighbor(peer.rib_endpoint()),
                         );
@@ -3212,13 +3407,12 @@ impl PeerManager {
                                 // Scoped siblings can share a bare logging key.
                                 if let Some(levels) = &self.peer_log_levels
                                     && (!scoped
-                                        || !self
-                                            .current_config
-                                            .neighbors
-                                            .iter()
-                                            .any(|n| n.address.parse() == Ok(address)))
+                                        || !self.current_config.neighbors.iter().any(|n| {
+                                            n.vrf_name() == vrf.as_deref()
+                                                && n.address.parse() == Ok(address)
+                                        }))
                                 {
-                                    levels.remove(&address.to_string());
+                                    levels.remove(&level_key);
                                 }
                                 if let Some(limit) = limit {
                                     let _ = self.defer_rib_update(Some(label), limit);
@@ -3621,7 +3815,7 @@ impl PeerManager {
             PeerManagerCommand::CommitConfigSnapshotStage { reply } => {
                 self.publish_diagnostics();
                 self.local_forwarding_state
-                    .publish_fib(&self.current_config.fib_tables);
+                    .publish_fib(&self.current_config.global_fib_tables());
                 #[cfg(target_os = "linux")]
                 self.publish_srv6_plan();
                 self.publish_networks();
@@ -3797,9 +3991,12 @@ impl PeerManager {
                 peer_addr,
                 tcp_ao_info,
                 tcp_ao_generation,
+                vrf,
             } => {
-                boxed(|| self.accept_inbound(stream, peer_addr, tcp_ao_info, tcp_ao_generation))
-                    .await;
+                boxed(|| {
+                    self.accept_inbound(stream, peer_addr, tcp_ao_info, tcp_ao_generation, vrf)
+                })
+                .await;
             }
             PeerManagerCommand::ApplyTcpAoRotation {
                 generation,
@@ -4040,6 +4237,9 @@ impl PeerManager {
                 info!("peer manager shutting down {} peers", self.peers.len());
                 // Sessions send their final PeerDown while they stop.
                 self.deferred_rib.release_reservation();
+                for rib in self.vrf_ribs.0.values_mut() {
+                    rib.deferred.release_reservation();
+                }
                 let drained = self.peers.drain();
                 let mut shutdowns = JoinSet::new();
                 for (addr, managed) in drained {
@@ -4369,6 +4569,9 @@ impl PeerManager {
                         Some(InternalCommand::PreflightReloadGeneration { candidate, route, reply }) => {
                             let _ = reply.send(self.preflight_reload_generation(&candidate, route));
                         }
+                        Some(InternalCommand::ResetVrf { vrf }) => {
+                            boxed(|| self.reset_vrf(&vrf)).await;
+                        }
                         Some(InternalCommand::PendingStops { reply }) => {
                             let mut pending: Vec<_> = self.peers.keys().cloned().collect();
                             pending.retain(|peer| self.peers.late_stop_pending(peer));
@@ -4416,7 +4619,7 @@ impl PeerManager {
                             self.finish_snapshot_stage();
                             self.staged_policy_routes_prior = None;
                             self.adopt_sighup_catalog(*config, deletions);
-                            self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
+                            self.local_forwarding_state.publish_fib(&self.current_config.global_fib_tables());
                             #[cfg(target_os = "linux")]
                             self.publish_srv6_plan();
                             self.publish_networks();
@@ -4591,6 +4794,11 @@ impl PeerManager {
                         debug!("RIB exited: discarding deferred RIB updates");
                     }
                 }
+                sent = self.vrf_ribs.send_oldest(), if self.vrf_ribs.ready() => {
+                    if !sent {
+                        debug!("VRF RIB exited: discarding deferred RIB updates");
+                    }
+                }
                 notification = self.session_notify_rx.recv() => {
                     if let Some(notification) = notification {
                         self.drain_ready_session_lifecycle_notifications();
@@ -4677,6 +4885,9 @@ impl PeerManager {
                     // The BMP sampling waits, each bounded by
                     // PEER_QUERY_TIMEOUT, do not drive deferred admission.
                     self.deferred_rib.send_if_granted();
+                    for rib in self.vrf_ribs.0.values_mut() {
+                        rib.deferred.send_if_granted();
+                    }
                     boxed(|| self.emit_periodic_bmp_stats()).await;
                 }
                 () = async move {

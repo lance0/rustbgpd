@@ -266,7 +266,7 @@ impl PeerManager {
         let replacement = PeerHandle::spawn_at_tcp_ao_generation(
             transport,
             self.metrics.clone(),
-            self.rib_tx.clone(),
+            self.rib_for(peer_key),
             import_policy,
             export_policy,
             Some(self.session_notify_tx.clone()),
@@ -333,7 +333,8 @@ impl PeerManager {
         if !wait_for_rib {
             self.defer_retired_session_down(peer_key, old_session_id);
         } else if self
-            .send_rib_update(
+            .send_rib_update_in(
+                peer_key.vrf.as_deref(),
                 rustbgpd_rib::RibUpdate::PeerDown {
                     peer: self.rib_peer_of(peer_key),
                     session_id: old_session_id,
@@ -471,7 +472,7 @@ impl PeerManager {
         let pending = managed.pending_inbound.take();
         self.publish_peer_admin_enabled_metric(peer_key, false);
         self.publish_session_crash_latched_metric(peer_key);
-        self.set_bfd_peer_disabled(peer_key.address, true);
+        self.set_bfd_peer_disabled(peer_key, true);
         let sessions: Vec<_> = pending
             .into_iter()
             .map(|pending| {
@@ -581,7 +582,7 @@ impl PeerManager {
         if pending || (dynamic && enabled && !blocked) {
             // Recorded first: a latched dynamic peer's retirement keeps it.
             let (count, latch, error) = self.record_session_crash(&peer_key, &cause);
-            warn!(peer = %peer_addr, session_id, ?role, %cause, count, "session task ended without a shutdown request; retiring it");
+            warn!(peer = %peer_key.log_name(), session_id, ?role, %cause, count, "session task ended without a shutdown request; retiring it");
             // The same event: the re-entry counts it again.
             self.uncount_owned_walk_event();
             Box::pin(self.handle_one_session_notification(
@@ -596,7 +597,7 @@ impl PeerManager {
             if latch {
                 // A crashed candidate's primary can be live.
                 self.latch_crashed_peer(&peer_key, error, pending, retirements);
-                warn!(peer = %peer_addr, session_id, %cause, count, "session task crashed repeatedly; peer latched disabled until an explicit enable");
+                warn!(peer = %peer_key.log_name(), session_id, %cause, count, "session task crashed repeatedly; peer latched disabled until an explicit enable");
             }
             return;
         }
@@ -610,7 +611,7 @@ impl PeerManager {
         // routes its replacement inherits, so repeat what still holds. The
         // replacement is Idle: a stop sends the neighbor nothing.
         if !latch && enabled {
-            self.repeat_bfd_down(peer_addr);
+            self.repeat_bfd_down(&peer_key);
         } else if let Some(managed) = self.peers.get(&peer_key) {
             let _ = managed
                 .handle()
@@ -623,38 +624,38 @@ impl PeerManager {
 
         if latch {
             self.latch_crashed_peer(&peer_key, error, false, retirements);
-            warn!(peer = %peer_addr, session_id, %cause, count, "session task crashed repeatedly; peer latched disabled until an explicit enable");
+            warn!(peer = %peer_key.log_name(), session_id, %cause, count, "session task crashed repeatedly; peer latched disabled until an explicit enable");
             return;
         }
         if dynamic {
             self.mark_unadmitted_disabled_dynamic(&peer_key);
-            warn!(peer = %peer_addr, session_id, %cause, "session task of a disabled or dampening-blocked dynamic peer crashed; replaced, not started");
+            warn!(peer = %peer_key.log_name(), session_id, %cause, "session task of a disabled or dampening-blocked dynamic peer crashed; replaced, not started");
             return;
         }
         if !enabled {
-            warn!(peer = %peer_addr, session_id, %cause, "session task of a disabled peer crashed; replaced, not started");
+            warn!(peer = %peer_key.log_name(), session_id, %cause, "session task of a disabled peer crashed; replaced, not started");
             return;
         }
         if self.bfd_should_withhold(&peer_key) {
             // A BFD session that stays Up sends no new edge: republishing the
             // desired state asks the BFD actor for the acknowledgement that
             // releases the hold, as enable does.
-            self.set_bfd_peer_disabled(peer_addr, false);
+            self.set_bfd_peer_disabled(&peer_key, false);
             // Not an initial hold: the next BFD Down still ends retained routes.
-            self.recheck_bfd_permission(peer_addr);
-            warn!(peer = %peer_addr, session_id, %cause, "session task crashed; replaced, strict BFD withholds the restart until BFD Up");
+            self.recheck_bfd_permission(&peer_key);
+            warn!(peer = %peer_key.log_name(), session_id, %cause, "session task crashed; replaced, strict BFD withholds the restart until BFD Up");
             return;
         }
-        if self.bfd_withholding(&peer_addr) {
+        if self.bfd_withholding(&peer_key) {
             // A BFD Down holds this peer: the Up that releases the hold
             // sends the replacement its `Start`. An Up handled before this
             // exit met the ended session and left the hold in place, so the
             // desired state is republished for the BFD actor to re-confirm
             // the level, as on the strict path. Inside a generation
             // publication is suspended, and its commit or abort settles it.
-            self.set_bfd_peer_disabled(peer_addr, false);
-            self.keep_bfd_hold_across_replacement(peer_addr);
-            warn!(peer = %peer_addr, session_id, %cause, "session task crashed; replaced, the BFD hold withholds the restart until BFD Up");
+            self.set_bfd_peer_disabled(&peer_key, false);
+            self.keep_bfd_hold_across_replacement(&peer_key);
+            warn!(peer = %peer_key.log_name(), session_id, %cause, "session task crashed; replaced, the BFD hold withholds the restart until BFD Up");
             return;
         }
         // The replacement's command channel is new and empty.
@@ -666,9 +667,9 @@ impl PeerManager {
                 .is_ok()
         });
         if started {
-            warn!(peer = %peer_addr, session_id, %cause, count, "session task crashed; restarted the session");
+            warn!(peer = %peer_key.log_name(), session_id, %cause, count, "session task crashed; restarted the session");
         } else {
-            warn!(peer = %peer_addr, session_id, %cause, "session task crashed; the replacement did not accept Start");
+            warn!(peer = %peer_key.log_name(), session_id, %cause, "session task crashed; the replacement did not accept Start");
         }
     }
 
@@ -948,14 +949,14 @@ impl PeerManager {
             }
             SessionNotification::BackToIdle { session_id, .. } => {
                 self.peer_key_for_session(*session_id)
-                    .and_then(|peer| self.peers.get(&peer))
-                    .is_some_and(|managed| {
+                    .and_then(|peer| Some((self.peers.get(&peer)?, peer)))
+                    .is_some_and(|(managed, peer)| {
                         managed.session_id() == *session_id
                             && managed.pending_inbound.as_ref().is_some_and(|pending| {
                                 !managed.is_dynamic || pending.restart_reconnect
                             })
                             && managed.enabled
-                            && !self.bfd_withholding(&managed.transport_config.remote_addr.ip())
+                            && !self.bfd_withholding(&peer)
                     })
             }
             _ => false,
@@ -1201,7 +1202,7 @@ impl PeerManager {
         let handle = PeerHandle::spawn_at_tcp_ao_generation(
             transport,
             self.metrics.clone(),
-            self.rib_tx.clone(),
+            self.rib_for(peer),
             managed.import_policy.clone(),
             managed.export_policy.clone(),
             Some(self.session_notify_tx.clone()),
@@ -1242,7 +1243,8 @@ impl PeerManager {
             self.fence_retired_session(peer, session_id, owner);
         }
         let (reply, acknowledged) = tokio::sync::oneshot::channel();
-        self.defer_rib_update(None, rustbgpd_rib::RibUpdate::QueryLocRibCount { reply })
+        let barrier = rustbgpd_rib::RibUpdate::QueryLocRibCount { reply };
+        self.defer_rib_update_in(peer.vrf.as_deref(), None, barrier)
             .ok()
             .map(|()| acknowledged)
     }
@@ -1281,8 +1283,11 @@ impl PeerManager {
             peer: self.rib_peer_of(peer),
             session_id,
         };
-        let update = if self.deferred_rib.queue.is_empty() {
-            match self.rib_tx.try_send(update) {
+        let Some((rib_tx, deferred)) = self.rib_in(peer.vrf.as_deref()) else {
+            return;
+        };
+        let update = if deferred.queue.is_empty() {
+            match rib_tx.try_send(update) {
                 Ok(()) => return,
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     warn!(peer = %peer, session_id, "RIB unavailable while fencing retired session");
@@ -1293,7 +1298,8 @@ impl PeerManager {
         } else {
             update
         };
-        let _ = self.defer_rib_update(
+        let _ = self.defer_rib_update_in(
+            peer.vrf.as_deref(),
             None,
             rustbgpd_rib::RibUpdate::LateSessionEnd(Box::new(update)),
         );
@@ -1444,7 +1450,7 @@ impl PeerManager {
                     }
                 });
                 if let Some(pending) = pending {
-                    debug!(peer = %peer_addr, session_id, ?role, "inbound collision candidate went idle, dropping");
+                    debug!(peer = %peer_key.log_name(), session_id, ?role, "inbound collision candidate went idle, dropping");
                     self.queue_notification_retirement(
                         &peer_key,
                         pending.session_id,
@@ -1461,7 +1467,7 @@ impl PeerManager {
                     .get(&peer_key)
                     .is_some_and(|m| m.session_id() == session_id);
                 if !current_primary {
-                    debug!(peer = %peer_addr, session_id, ?role, "ignoring stale BackToIdle notification");
+                    debug!(peer = %peer_key.log_name(), session_id, ?role, "ignoring stale BackToIdle notification");
                     return;
                 }
                 self.note_unnumbered_session_idle(&peer_key);
@@ -1504,7 +1510,7 @@ impl PeerManager {
                     // promotion. The primary often goes BackToIdle BECAUSE
                     // BFD tore it down — promoting a candidate spawned before
                     // the hold would re-establish BGP over the BFD-down path.
-                    let withheld = self.bfd_withholding(&peer_addr);
+                    let withheld = self.bfd_withholding(&peer_key);
                     if enabled && !withheld {
                         // Existing primary failed — promote the already-running
                         // inbound candidate if one exists, unless the primary
@@ -1545,7 +1551,7 @@ impl PeerManager {
                                         self,
                                         &peer_key,
                                         info,
-                                        peer = %peer_addr,
+                                        peer = %peer_key.log_name(),
                                         "primary state query timed out after BackToIdle; dropping inbound collision candidate"
                                     );
                                     self.queue_notification_retirement(
@@ -1565,7 +1571,7 @@ impl PeerManager {
                                 self,
                                 &peer_key,
                                 info,
-                                peer = %peer_addr,
+                                peer = %peer_key.log_name(),
                                 "existing session went idle, promoting inbound collision candidate"
                             );
                         }
@@ -1587,7 +1593,7 @@ impl PeerManager {
                                 self,
                                 &peer_key,
                                 info,
-                                peer = %peer_addr,
+                                peer = %peer_key.log_name(),
                                 "BFD withholding — dropped inbound collision candidate instead of promoting"
                             );
                         }
@@ -1621,7 +1627,7 @@ impl PeerManager {
                             .is_some_and(|pending| pending.session_id == session_id)
                 });
                 if !currently_owned {
-                    debug!(peer = %peer_addr, session_id, ?role, "ignoring stale max-prefix warning notification");
+                    debug!(peer = %peer_key.log_name(), session_id, ?role, "ignoring stale max-prefix warning notification");
                     return;
                 }
                 let rendered_peer = peer_key.label();
@@ -1683,7 +1689,7 @@ impl PeerManager {
                     .get(&session_id)
                     .is_some_and(|owner| owner == &peer_key);
                 if !currently_owned && !retiring_owned {
-                    debug!(peer = %peer_addr, session_id, ?role, "ignoring stale max-prefix latch notification");
+                    debug!(peer = %peer_key.log_name(), session_id, ?role, "ignoring stale max-prefix latch notification");
                     return;
                 }
 
@@ -1743,7 +1749,7 @@ impl PeerManager {
                     // neighbor still waits for a fresh permit on rollback.
                     watch.bfd_failure = bfd_failure;
                 }
-                self.set_bfd_peer_disabled(peer_addr, true);
+                self.set_bfd_peer_disabled(&peer_key, true);
 
                 let stop_primary = self
                     .peers
@@ -1772,16 +1778,16 @@ impl PeerManager {
                 }
                 if installed {
                     if let Some(seconds) = restart_seconds {
-                        info!(peer = %peer_addr, %error, seconds, "peer latched disabled after max-prefix breach; one automatic restart scheduled");
+                        info!(peer = %peer_key.log_name(), %error, seconds, "peer latched disabled after max-prefix breach; one automatic restart scheduled");
                     } else {
-                        info!(peer = %peer_addr, %error, "peer latched disabled after max-prefix breach; explicit enable required");
+                        info!(peer = %peer_key.log_name(), %error, "peer latched disabled after max-prefix breach; explicit enable required");
                     }
                 } else {
                     let original_session_id = self
                         .max_prefix_latches
                         .get(&peer_key)
                         .map(|latch| latch.source_session_id);
-                    debug!(peer = %peer_addr, session_id, original_session_id, "duplicate max-prefix terminal notice kept the original latch deadline");
+                    debug!(peer = %peer_key.log_name(), session_id, original_session_id, "duplicate max-prefix terminal notice kept the original latch deadline");
                 }
             }
         }
@@ -1815,7 +1821,7 @@ impl PeerManager {
     /// session just went Idle. `false` leaves the member, and any candidate
     /// it still has, to its retirement.
     async fn promote_dynamic_restart_reconnect(&mut self, peer: &PeerKey) -> bool {
-        if !self.restart_reconnect_pending(peer) || self.bfd_withholding(&peer.address) {
+        if !self.restart_reconnect_pending(peer) || self.bfd_withholding(peer) {
             return false;
         }
         // An exited or silent session has no known reconnect wait, so its
@@ -1905,7 +1911,7 @@ impl PeerManager {
         // hold its routes there: neither speaker resumes it.
         let spoiled = other_as && (end_retention.established || superseded == Some(primary_id));
         if barrier_failed {
-            tracing::error!(peer = %peer_addr, "dynamic dampening retirement barrier unanswered; retaining disabled peer");
+            tracing::error!(peer = %peer_key.log_name(), "dynamic dampening retirement barrier unanswered; retaining disabled peer");
             self.dampening_control_failed = true;
         }
 
@@ -1925,7 +1931,7 @@ impl PeerManager {
             let handle = PeerHandle::spawn_at_tcp_ao_generation(
                 transport,
                 self.metrics.clone(),
-                self.rib_tx.clone(),
+                self.rib_for(peer_key),
                 managed.import_policy.clone(),
                 managed.export_policy.clone(),
                 Some(self.session_notify_tx.clone()),
@@ -1948,8 +1954,8 @@ impl PeerManager {
             self.seed_peer_truth_metrics(peer_key, false, &limits);
             self.publish_peer_info_metric(peer_key);
             self.mark_unadmitted_disabled_dynamic(peer_key);
-            info!(peer = %peer_addr, "retained dynamic peer disabled after terminal block or failed RIB retirement fence");
-            self.release_dynamic_bfd(peer_addr);
+            info!(peer = %peer_key.log_name(), "retained dynamic peer disabled after terminal block or failed RIB retirement fence");
+            self.release_dynamic_bfd(peer_key);
             return;
         }
         self.dead_letter_pending_for(peer_addr, &managed);
@@ -1980,7 +1986,7 @@ impl PeerManager {
         }
         // The session is gone: so is its BFD session, unless its
         // peer stays, disabled, for a recovery target.
-        self.release_dynamic_bfd(peer_addr);
+        self.release_dynamic_bfd(peer_key);
     }
 
     pub(super) fn handle_session_lifecycle_notification(

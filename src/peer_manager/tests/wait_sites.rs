@@ -782,7 +782,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "policy.rs::reevaluate_dataset_exports",
+        site: "policy.rs::reevaluate_dataset_exports_in",
         awaits: "RibUpdate::ReevaluatePeerExportPolicies reply",
         drive: Drive::DatasetGeneration { compensate: false },
         rib: RibHold::Reply(is_reevaluate),
@@ -842,7 +842,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "policy.rs::reevaluate_dataset_exports",
+        site: "policy.rs::reevaluate_dataset_exports_in",
         awaits: "compensating dataset generation ReevaluatePeerExportPolicies reply",
         drive: Drive::DatasetGeneration { compensate: true },
         rib: RibHold::LaterReply(is_reevaluate, 1),
@@ -853,7 +853,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "policy.rs::reevaluate_dataset_exports",
+        site: "policy.rs::reevaluate_dataset_exports_in",
         awaits: "full RIB channel before invalidating memberless tables without peer targets",
         drive: Drive::DatasetInvalidationCapacity,
         rib: RibHold::Capacity,
@@ -864,7 +864,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "policy.rs::reevaluate_dataset_exports",
+        site: "policy.rs::reevaluate_dataset_exports_in",
         awaits: "full RIB channel capacity before dispatch",
         drive: Drive::DatasetExportCapacity {
             failed_restore: false,
@@ -910,7 +910,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "policy.rs::reevaluate_dataset_exports",
+        site: "policy.rs::reevaluate_dataset_exports_in",
         awaits: "dataset export capacity after an earlier failed restoration",
         drive: Drive::DatasetExportCapacity {
             failed_restore: true,
@@ -1100,7 +1100,7 @@ const WAIT_SITES: &[WaitSite] = &[
     // constant bounds these waits. Each caller chooses its read admission;
     // a reply, where the update carries one, is awaited separately.
     WaitSite {
-        site: "mod.rs::flush_deferred_rib_updates",
+        site: "mod.rs::flush_deferred_rib_updates_in",
         awaits: "RibUpdate::PeerDown fence for a replaced unstoppable primary (full RIB channel)",
         drive: Drive::ReplacePrimary,
         rib: RibHold::Capacity,
@@ -1114,7 +1114,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "mod.rs::flush_deferred_rib_updates",
+        site: "mod.rs::flush_deferred_rib_updates_in",
         awaits: "RibUpdate::PeerDown fence for a capacity-blocked collision candidate",
         drive: Drive::DampeningDisable,
         rib: RibHold::Capacity,
@@ -1128,7 +1128,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "mod.rs::flush_deferred_rib_updates",
+        site: "mod.rs::flush_deferred_rib_updates_in",
         awaits: "a deleted neighbor's deferred PeerDeleted and ReleasePeer, before a new \
                  session at its label starts (full RIB channel)",
         drive: Drive::PeerRemoval,
@@ -1143,7 +1143,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "mod.rs::flush_deferred_rib_updates",
+        site: "mod.rs::flush_deferred_rib_updates_in",
         awaits: "RibUpdate::ReplacePeerExportPolicies send (cohort transition, full RIB channel)",
         drive: FORWARD_COHORT,
         rib: RibHold::FullAfter(is_prestage),
@@ -1154,7 +1154,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::ExportApplied,
     },
     WaitSite {
-        site: "mod.rs::flush_deferred_rib_updates",
+        site: "mod.rs::flush_deferred_rib_updates_in",
         awaits: "RibUpdate::DiscardPreparedExportPolicyDestination send (full RIB channel)",
         drive: Drive::ForwardCohort {
             import_delta: false,
@@ -2685,9 +2685,19 @@ const BARE_RIB_WAIT_FNS: &[(&str, usize, &str)] = &[
     ),
     (
         "mod.rs::run",
+        2,
+        "the deferred-update drains, of the global RIB and of the VRFs' RIBs, are run-loop \
+         select arms beside the readiness lane, never awaited inside a transaction",
+    ),
+    (
+        "mod.rs::await_with_readiness",
         1,
-        "the deferred-update drain is a run-loop select arm beside the readiness lane, never \
-         awaited inside a transaction",
+        "the drain of the VRFs' deferred updates is a select arm beside the readiness lane",
+    ),
+    (
+        "mod.rs::await_with_readiness_budget_and_walk",
+        1,
+        "the drain of the VRFs' deferred updates is a select arm beside the readiness lane",
     ),
     (
         "mod.rs::send_if_granted",
@@ -2695,13 +2705,13 @@ const BARE_RIB_WAIT_FNS: &[(&str, usize, &str)] = &[
         "polls the deferred drain once with now_or_never and never waits",
     ),
     (
-        "mod.rs::send_oldest",
+        "mod.rs::poll_send_oldest",
         1,
         "the deferred-update drain itself: only the run loop and the await_with_readiness \
          waits poll it, each as a select arm beside the readiness lane",
     ),
     (
-        "mod.rs::defer_rib_update",
+        "mod.rs::defer_rib_update_in",
         1,
         "try_send never waits: a full mailbox defers the update, which the run loop sends as a \
          select branch beside the readiness lane, or the next flush sends under \
@@ -3054,7 +3064,7 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
          has no output to drain",
     ),
     (
-        "inbound.rs::handle_inbound",
+        "inbound.rs::handle_inbound_in",
         1,
         "direct 100 ms primary state query unless published Established without negotiated GR",
     ),

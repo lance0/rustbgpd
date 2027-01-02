@@ -1370,8 +1370,8 @@ impl PeerManager {
             self.emit_loc_rib_bmp_stats(bmp_tx, per_family);
         }
         for (peer, managed) in &self.peers {
-            // Left out of BMP for an identity conflict: no Peer Up was sent.
-            if self.bmp_excluded.contains(peer) {
+            // Left out of BMP: no Peer Up was sent.
+            if self.left_out_of_bmp(peer) {
                 continue;
             }
             let peer_addr = peer.address;

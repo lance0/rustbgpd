@@ -60,6 +60,9 @@ In particular:
   or recovery (see [the RibService notes](api.md#ribservice)).
 - [SRv6 VPN import and export](../how-to/srv6-vpn-edge.md), local SID programming,
   `VrfService.ListVrfs` and `rbgp vrf` are alpha, outside the L3VPN reflector contract.
+- [BGP neighbors in a VRF](configuration.md#bgp-neighbors-in-a-vrf) are alpha,
+  with the `vrf` configuration keys, API fields, metric label form and the
+  `rbgp --vrf` options. Neighbors of the global table keep their contract.
 - Linux dataplane work, including FIB (with `[[fib_tables]].policy` and the `main` table) and
   managed-netdev behavior, remains alpha and outside the control-plane contract.
 - Experimental features remain outside the contract.

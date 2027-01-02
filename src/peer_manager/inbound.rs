@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use rustbgpd_api::peer_types::PeerKey;
 use rustbgpd_fsm::SessionState;
@@ -395,9 +396,23 @@ impl PeerManager {
         peer_addr: SocketAddr,
         tcp_ao_info: Option<TcpAoInfoSnapshot>,
         tcp_ao_generation: Option<TcpAoRotationGeneration>,
+        vrf: Option<Arc<str>>,
     ) {
         self.drain_ready_session_notifications(None).await;
-        self.handle_inbound(stream, peer_addr, tcp_ao_info, tcp_ao_generation)
+        self.handle_inbound_in(stream, peer_addr, tcp_ao_info, tcp_ao_generation, vrf)
+            .await;
+    }
+
+    /// [`Self::handle_inbound_in`] the global table.
+    #[cfg(test)]
+    pub(super) async fn handle_inbound(
+        &mut self,
+        stream: TcpStream,
+        peer_addr: SocketAddr,
+        tcp_ao_info: Option<TcpAoInfoSnapshot>,
+        tcp_ao_generation: Option<TcpAoRotationGeneration>,
+    ) {
+        self.handle_inbound_in(stream, peer_addr, tcp_ao_info, tcp_ao_generation, None)
             .await;
     }
 
@@ -431,7 +446,7 @@ impl PeerManager {
                 self,
                 &peer_key,
                 info,
-                peer = %peer_addr,
+                peer = %peer_key.log_name(),
                 "dropping extra inbound connection while collision candidate is pending"
             );
             return false;
@@ -444,7 +459,7 @@ impl PeerManager {
                 self,
                 &peer_key,
                 info,
-                peer = %peer_addr,
+                peer = %peer_key.log_name(),
                 "peer was removed or disabled while its silent connection was closed, dropping connection"
             );
             return false;
@@ -478,7 +493,7 @@ impl PeerManager {
                         self,
                         &peer_key,
                         warn,
-                        peer = %peer_addr,
+                        peer = %peer_key.log_name(),
                         error,
                         "rejecting desired-generation TCP-AO collision candidate without an exact deletion projection"
                     );
@@ -494,7 +509,7 @@ impl PeerManager {
         let handle = PeerHandle::spawn_inbound_at_tcp_ao_generation(
             transport_config,
             self.metrics.clone(),
-            self.rib_tx.clone(),
+            self.rib_for(&peer_key),
             import_policy,
             export_policy,
             stream,
@@ -516,7 +531,7 @@ impl PeerManager {
                 self,
                 &peer_key,
                 warn,
-                peer = %peer_addr,
+                peer = %peer_key.log_name(),
                 error = %e,
                 "failed to start inbound collision candidate"
             );
@@ -541,7 +556,7 @@ impl PeerManager {
                 self,
                 &peer_key,
                 info,
-                peer = %peer_addr,
+                peer = %peer_key.log_name(),
                 "collision candidate appeared while starting another, dropping newer inbound"
             );
             let _ = self
@@ -588,7 +603,7 @@ impl PeerManager {
                 self,
                 peer_key,
                 info,
-                peer = %peer_key.address,
+                peer = %peer_key.log_name(),
                 "neighbor connected again, closing its older connection without an OPEN"
             );
             self.drop_collision_candidate(peer_key, "silent collision candidate")
@@ -607,7 +622,12 @@ impl PeerManager {
         }
     }
 
-    pub(super) fn inbound_peer_key(&self, peer_addr: SocketAddr) -> Option<PeerKey> {
+    /// The neighbor at `peer_addr` in the table of `vrf`.
+    pub(super) fn inbound_peer_key(
+        &self,
+        peer_addr: SocketAddr,
+        vrf: Option<&Arc<str>>,
+    ) -> Option<PeerKey> {
         let ip = peer_addr.ip();
         if let SocketAddr::V6(v6) = peer_addr
             && v6.ip().segments()[0] & 0xffc0 == 0xfe80
@@ -621,6 +641,7 @@ impl PeerManager {
                 .iter()
                 .find(|(key, managed)| {
                     key.address == ip
+                        && key.vrf.as_ref() == vrf
                         && match managed.transport_config.link_local_interface() {
                             Some(name) => {
                                 managed.transport_config.link_state.resolve_interface(name)
@@ -631,7 +652,7 @@ impl PeerManager {
                 })
                 .map(|(key, _)| key.clone());
         }
-        let key = PeerKey::new(ip, None, None);
+        let key = PeerKey::new(ip, None, vrf.cloned());
         self.peers.contains_key(&key).then_some(key)
     }
 
@@ -639,15 +660,16 @@ impl PeerManager {
         clippy::too_many_lines,
         reason = "the inbound candidate regression keeps all collision and fencing assertions together"
     )]
-    pub(super) async fn handle_inbound(
+    pub(super) async fn handle_inbound_in(
         &mut self,
         stream: TcpStream,
         peer_addr: SocketAddr,
         tcp_ao_info: Option<TcpAoInfoSnapshot>,
         tcp_ao_generation: Option<TcpAoRotationGeneration>,
+        vrf: Option<Arc<str>>,
     ) {
         let peer_ip = peer_addr.ip();
-        let mut peer_key = self.inbound_peer_key(peer_addr);
+        let mut peer_key = self.inbound_peer_key(peer_addr, vrf.as_ref());
         if !tcp_ao_accept_generation_valid(
             tcp_ao_info.is_some(),
             tcp_ao_generation,
@@ -655,7 +677,7 @@ impl PeerManager {
         ) {
             let source = peer_key
                 .clone()
-                .unwrap_or_else(|| PeerKey::new(peer_ip, None, None));
+                .unwrap_or_else(|| PeerKey::new(peer_ip, None, vrf));
             self.connection_log.accept(&source);
             if tcp_ao_info.is_some() {
                 connection_log!(
@@ -676,6 +698,20 @@ impl PeerManager {
                     warn,
                     peer = %peer_ip,
                     "rejecting inbound connection with inconsistent TCP-AO generation metadata"
+                );
+            }
+            return;
+        }
+        // Learned neighbors and dynamic ranges are in the global table.
+        if let (None, Some(vrf)) = (&peer_key, &vrf) {
+            self.metrics
+                .record_inbound_connection_drop(InboundConnectionDropReason::Unconfigured);
+            if let Some(suppressed) = self.unknown_peer_log.should_log() {
+                warn!(
+                    peer = %peer_ip,
+                    %vrf,
+                    suppressed,
+                    "dropping inbound connection from an address that is no neighbor of this VRF"
                 );
             }
             return;
@@ -1051,7 +1087,7 @@ impl PeerManager {
                 let handle = PeerHandle::spawn_inbound_at_tcp_ao_generation(
                     session_transport,
                     self.metrics.clone(),
-                    self.rib_tx.clone(),
+                    self.rib_for(&dynamic_peer_key),
                     import_policy.clone(),
                     export_policy.clone(),
                     stream,
@@ -1256,7 +1292,7 @@ impl PeerManager {
                 self,
                 &peer_key,
                 warn,
-                peer = %peer_addr.ip(),
+                peer = %peer_key.log_name(),
                 expected_local = %expected_local,
                 actual_local = ?actual_local,
                 "dropping inbound connection: arrived on wrong local address"
@@ -1296,12 +1332,12 @@ impl PeerManager {
         }
         let remote_addr = peer_addr;
         let peer_addr = peer_key.address;
-        if self.bfd_withholding(&peer_addr) {
+        if self.bfd_withholding(&peer_key) {
             connection_log!(
                 self,
                 &peer_key,
                 info,
-                peer = %peer_addr,
+                peer = %peer_key.log_name(),
                 "BFD — dropping inbound connection while BGP is held"
             );
             return;
@@ -1316,7 +1352,7 @@ impl PeerManager {
                 self,
                 &peer_key,
                 info,
-                peer = %peer_addr,
+                peer = %peer_key.log_name(),
                 "inbound connection for disabled peer, dropping"
             );
             return;
@@ -1330,7 +1366,7 @@ impl PeerManager {
                 self,
                 &peer_key,
                 info,
-                peer = %peer_addr,
+                peer = %peer_key.log_name(),
                 "inbound connection for established peer, dropping"
             );
             return;
@@ -1371,7 +1407,7 @@ impl PeerManager {
                     self,
                     &peer_key,
                     info,
-                    peer = %peer_addr,
+                    peer = %peer_key.log_name(),
                     "session state query timed out during inbound handling; keeping the existing session and dropping the inbound connection (remote will retry)"
                 );
                 return;
@@ -1395,11 +1431,12 @@ impl PeerManager {
                     // That notice retired a dynamic member, as the drain
                     // ahead of this accept would have: the connection is a
                     // new accept.
-                    return Box::pin(self.handle_inbound(
+                    return Box::pin(self.handle_inbound_in(
                         stream,
                         remote_addr,
                         tcp_ao_info,
                         tcp_ao_generation,
+                        vrf,
                     ))
                     .await;
                 }
@@ -1410,7 +1447,7 @@ impl PeerManager {
                         self,
                         &peer_key,
                         info,
-                        peer = %peer_addr,
+                        peer = %peer_key.log_name(),
                         "peer ownership or admin state changed during inbound Idle query; dropping connection"
                     );
                     return;
@@ -1464,7 +1501,7 @@ impl PeerManager {
                             self,
                             &peer_key,
                             info,
-                            peer = %peer_addr,
+                            peer = %peer_key.log_name(),
                             "inbound connection for established peer whose settings changed, dropping"
                         );
                         return;
@@ -1474,7 +1511,7 @@ impl PeerManager {
                     self,
                     &peer_key,
                     info,
-                    peer = %peer_addr,
+                    peer = %peer_key.log_name(),
                     "inbound connection for established graceful-restart peer, reading its OPEN"
                 );
                 self.spawn_pending_inbound(
@@ -1492,7 +1529,7 @@ impl PeerManager {
                     self,
                     &peer_key,
                     info,
-                    peer = %peer_addr,
+                    peer = %peer_key.log_name(),
                     "inbound connection for established peer, dropping"
                 );
             }
@@ -1504,7 +1541,7 @@ impl PeerManager {
                     self,
                     &peer_key,
                     info,
-                    peer = %peer_addr,
+                    peer = %peer_key.log_name(),
                     state = fsm_state.as_str(),
                     "starting inbound collision candidate"
                 );
@@ -1547,7 +1584,7 @@ impl PeerManager {
                         self,
                         &peer_key,
                         warn,
-                        peer = %peer_addr,
+                        peer = %peer_key.log_name(),
                         "OpenConfirm but no negotiated peer identity, waiting for inbound candidate notification"
                     );
                 }
@@ -1590,7 +1627,6 @@ impl PeerManager {
         candidate_open: bool,
         graceful_restart: bool,
     ) {
-        let peer_addr = peer_key.address;
         let Some((primary_state, primary_notification_failures)) = self
             .resolve_by_primary_state(&peer_key, candidate_open, graceful_restart)
             .await
@@ -1619,7 +1655,7 @@ impl PeerManager {
                     self,
                     &peer_key,
                     info,
-                    peer = %peer_addr,
+                    peer = %peer_key.log_name(),
                     local_id = %self.router_id,
                     remote_id = %remote_router_id,
                     local_asn = session_local_asn,
@@ -1638,7 +1674,7 @@ impl PeerManager {
                     self,
                     &peer_key,
                     info,
-                    peer = %peer_addr,
+                    peer = %peer_key.log_name(),
                     local_id = %self.router_id,
                     remote_id = %remote_router_id,
                     local_asn = session_local_asn,
@@ -1669,7 +1705,7 @@ impl PeerManager {
                     self,
                     &peer_key,
                     warn,
-                    peer = %peer_addr,
+                    peer = %peer_key.log_name(),
                     router_id = %self.router_id,
                     local_asn = session_local_asn,
                     peer_asn,
@@ -1693,7 +1729,7 @@ impl PeerManager {
             && primary.is_some_and(graceful_restart_negotiated)
             && self.peers.get(peer_key).is_some_and(|m| m.enabled)
             && self.dynamic_takeover_admitted(peer_key)
-            && !self.bfd_withholding(&peer_key.address)
+            && !self.bfd_withholding(peer_key)
     }
 
     /// Apply the rules that do not compare identifiers. Returns the
@@ -1711,7 +1747,6 @@ impl PeerManager {
         candidate_open: bool,
         graceful_restart: bool,
     ) -> Option<(SessionState, u32)> {
-        let peer_addr = peer_key.address;
         let managed = self.peers.get(peer_key)?;
 
         let primary = match managed
@@ -1732,7 +1767,7 @@ impl PeerManager {
                     self,
                     peer_key,
                     info,
-                    peer = %peer_addr,
+                    peer = %peer_key.log_name(),
                     primary_state = "unknown",
                     rule = "primary_state_unknown",
                     "collision: primary state query timed out, dropping inbound"
@@ -1749,7 +1784,7 @@ impl PeerManager {
         match primary_state {
             SessionState::Idle | SessionState::Connect | SessionState::Active => {
                 let enabled = self.peers.get(peer_key).is_some_and(|m| m.enabled);
-                if enabled && !self.bfd_withholding(&peer_addr) {
+                if enabled && !self.bfd_withholding(peer_key) {
                     if !primary
                         .as_ref()
                         .is_some_and(notification_backoff_holds_inbound)
@@ -1758,7 +1793,7 @@ impl PeerManager {
                             self,
                             peer_key,
                             info,
-                            peer = %peer_addr,
+                            peer = %peer_key.log_name(),
                             primary_state = primary_state.as_str(),
                             rule = "no_primary_connection",
                             "collision: no primary connection, promoting inbound"
@@ -1777,7 +1812,7 @@ impl PeerManager {
                         self,
                         peer_key,
                         info,
-                        peer = %peer_addr,
+                        peer = %peer_key.log_name(),
                         primary_state = primary_state.as_str(),
                         rule = "no_primary_connection",
                         "collision: no primary connection but BGP is held, dropping inbound"
@@ -1799,7 +1834,7 @@ impl PeerManager {
                     self,
                     peer_key,
                     info,
-                    peer = %peer_addr,
+                    peer = %peer_key.log_name(),
                     primary_state = primary_state.as_str(),
                     rule = "graceful_restart_reconnect",
                     "collision: graceful-restart peer reconnected, closing the established primary"
@@ -1820,7 +1855,7 @@ impl PeerManager {
                     self,
                     peer_key,
                     info,
-                    peer = %peer_addr,
+                    peer = %peer_key.log_name(),
                     primary_state = primary_state.as_str(),
                     rule = "primary_established",
                     "collision: primary established, dropping inbound"
@@ -1839,7 +1874,7 @@ impl PeerManager {
                         self,
                         peer_key,
                         info,
-                        peer = %peer_addr,
+                        peer = %peer_key.log_name(),
                         primary_state = primary_state.as_str(),
                         rule = "newer_neighbor_connection",
                         "collision: the neighbor opened the older connection too or never answered on it, promoting the newer one"
@@ -2026,7 +2061,7 @@ impl PeerManager {
                     self,
                     peer_key,
                     warn,
-                    peer = %peer_key.address,
+                    peer = %peer_key.log_name(),
                     %error,
                     "collision candidate did not accept the current session settings; keeping the primary"
                 );
@@ -2051,7 +2086,7 @@ impl PeerManager {
                     self,
                     peer_key,
                     info,
-                    peer = %peer_key.address,
+                    peer = %peer_key.log_name(),
                     "collision candidate fell to Idle before promotion; keeping the primary"
                 );
                 false
@@ -2063,7 +2098,7 @@ impl PeerManager {
                     self,
                     peer_key,
                     warn,
-                    peer = %peer_key.address,
+                    peer = %peer_key.log_name(),
                     %error,
                     "collision candidate did not confirm promotion; keeping the primary"
                 );
@@ -2134,7 +2169,7 @@ impl PeerManager {
                     self,
                     peer_key,
                     info,
-                    peer = %peer_key.address,
+                    peer = %peer_key.log_name(),
                     rule = "graceful_restart_reconnect",
                     "collision: primary no longer an established graceful-restart session, dropping inbound"
                 );
@@ -2146,7 +2181,7 @@ impl PeerManager {
                     self,
                     peer_key,
                     info,
-                    peer = %peer_key.address,
+                    peer = %peer_key.log_name(),
                     primary_state = "established",
                     rule = "primary_established",
                     "collision: primary established before promotion, dropping inbound"
@@ -2159,7 +2194,7 @@ impl PeerManager {
                     self,
                     peer_key,
                     warn,
-                    peer = %peer_key.address,
+                    peer = %peer_key.log_name(),
                     %error,
                     "collision: primary did not confirm it can be replaced; keeping the primary"
                 );
@@ -2329,7 +2364,7 @@ impl PeerManager {
                 self,
                 peer_key,
                 warn,
-                peer = %peer_key.address,
+                peer = %peer_key.log_name(),
                 expected_session_id,
                 current_session_id = managed.session_id(),
                 "skipping stale max-prefix metric ownership transfer"
@@ -2350,7 +2385,7 @@ impl PeerManager {
                 self,
                 peer_key,
                 warn,
-                peer = %peer_key.address,
+                peer = %peer_key.log_name(),
                 session_id = expected_session_id,
                 %error,
                 "failed to activate promoted session max-prefix metrics"
@@ -2379,7 +2414,7 @@ impl PeerManager {
                     self,
                     peer_key,
                     info,
-                    peer = %peer_key.address,
+                    peer = %peer_key.log_name(),
                     "primary established before its replacement, dropping inbound"
                 );
                 true
@@ -2394,7 +2429,7 @@ impl PeerManager {
                     self,
                     peer_key,
                     warn,
-                    peer = %peer_key.address,
+                    peer = %peer_key.log_name(),
                     %error,
                     "primary did not confirm it can be replaced, dropping inbound"
                 );
@@ -2415,7 +2450,6 @@ impl PeerManager {
         tcp_ao_generation: TcpAoRotationGeneration,
         notification_idle_failures: u32,
     ) {
-        let peer_addr = peer_key.address;
         if self.refuse_inbound_behind_deferred_cleanup(&peer_key, false) {
             return;
         }
@@ -2432,7 +2466,7 @@ impl PeerManager {
                         self,
                         &peer_key,
                         warn,
-                        peer = %peer_addr,
+                        peer = %peer_key.log_name(),
                         error,
                         "rejecting desired-generation TCP-AO replacement without an exact deletion projection"
                     );
@@ -2468,7 +2502,7 @@ impl PeerManager {
             PeerHandle::spawn_inbound_at_tcp_ao_generation(
                 transport_config,
                 self.metrics.clone(),
-                self.rib_tx.clone(),
+                self.rib_for(&peer_key),
                 managed.import_policy.clone(),
                 managed.export_policy.clone(),
                 stream,
@@ -2530,7 +2564,7 @@ impl PeerManager {
                 self,
                 &peer_key,
                 info,
-                peer = %peer_addr,
+                peer = %peer_key.log_name(),
                 "inbound replacement remains stopped by terminal peer latch"
             );
             return;
@@ -2544,7 +2578,7 @@ impl PeerManager {
                 self,
                 &peer_key,
                 warn,
-                peer = %peer_addr,
+                peer = %peer_key.log_name(),
                 error = %e,
                 "failed to start inbound session"
             );
@@ -2553,7 +2587,7 @@ impl PeerManager {
                 self,
                 &peer_key,
                 info,
-                peer = %peer_addr,
+                peer = %peer_key.log_name(),
                 "inbound session started"
             );
         }

@@ -47,6 +47,7 @@ async fn try_connect(tx: &mpsc::Sender<PeerManagerCommand>, prefix: u8) -> Optio
         peer_addr: sock(MEMBER),
         tcp_ao_info: None,
         tcp_ao_generation: None,
+        vrf: None,
     })
     .await
     .unwrap();

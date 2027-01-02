@@ -168,7 +168,7 @@ async fn handle(
             // lock that blocks the sender, so copying the whole configuration here
             // would delay config publication for the length of the copy.
             let tables = match &deps.accepted_rx {
-                Some(rx) => rx.borrow().config_ref().fib_tables.clone(),
+                Some(rx) => rx.borrow().config_ref().global_fib_tables(),
                 None => deps.startup_tables.clone(),
             };
             Ok(proto::ListFibTablesResponse {
@@ -770,7 +770,7 @@ pub(crate) async fn read_current_tables(
 fn accepted_fib_tables_mismatch(accepted: &Config, running: &[FibTableConfig]) -> Option<String> {
     // A reload applies nothing when the file only writes out the default
     // `maximum_paths`, or leaves it out again.
-    let mut accepted = accepted.fib_tables.clone();
+    let mut accepted = accepted.global_fib_tables();
     keep_fib_tables(&mut accepted, running);
     if accepted == running {
         return None;
@@ -903,6 +903,7 @@ fn proto_to_config(table: proto::FibTableConfig) -> Result<FibTableConfig, FibTa
     Ok(FibTableConfig {
         name: table.name,
         table_id: table.table_id,
+        vrf: None,
         metric: table.metric,
         families,
         protocol,

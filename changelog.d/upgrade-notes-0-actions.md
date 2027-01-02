@@ -88,6 +88,9 @@
     or omit it.
   - Remove `[[networks]]`. Inject with `rbgp rib add` after each start or
     announce elsewhere before stopping.
+  - Move the traffic of neighbors and `[[fib_tables]]` entries with `vrf`,
+    then remove them. A normal stop removes their kernel routes, so a VRF
+    without SRv6 settings needs no reload first.
   - Remove `[srv6]`, `[[srv6_locators]]` and `[[vrfs]]`. After moving traffic
     remove them from the **running config** too. Reload, wait for empty `rbgp
     vrf` and [verify SID and import
@@ -799,6 +802,9 @@
 - Preserve `local_address`, `local_asn`, `local_asn_mode`,
   `allow_own_as`, `as_override`, `remote_port`, `passive` and
   `connect_retry_time` in `NeighborConfig` and `PeerGroupDefinition` when editing existing peers.
+- Once you configure [neighbors in a VRF](../docs/reference/configuration.md#bgp-neighbors-in-a-vrf),
+  tell neighbors apart by address and `vrf` in API lists: two can have the
+  same address.
 - Regenerate `SighupReloadRecord` clients. Replace `applied_count` and
   `unapplied_count` with `applied_total` and `unapplied_total` (JSON:
   `appliedCount` and `unappliedCount` become `appliedTotal` and `unappliedTotal`).

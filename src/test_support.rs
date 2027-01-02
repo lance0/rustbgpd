@@ -371,6 +371,7 @@ pub(crate) fn fib_table(
     FibTableConfig {
         name: name.to_string(),
         table_id,
+        vrf: None,
         metric,
         protocol: crate::config::DEFAULT_FIB_PROTOCOL,
         resolve_via_table: None,

@@ -1068,6 +1068,7 @@ async fn independent_external_reparse_noop_and_pure_fib_have_zero_update_group_i
     current.fib_tables.push(crate::config::FibTableConfig {
         name: "edge".to_string(),
         table_id: 1000,
+        vrf: None,
         metric: 200,
         protocol: crate::config::DEFAULT_FIB_PROTOCOL,
         resolve_via_table: None,
@@ -1624,6 +1625,7 @@ async fn staged_snapshot_fences_dynamic_accept_and_rollback_restores_prior_range
         peer_addr: remote_addr,
         tcp_ao_info: None,
         tcp_ao_generation: None,
+        vrf: None,
     })
     .await
     .unwrap();
@@ -1660,6 +1662,7 @@ async fn staged_snapshot_fences_dynamic_accept_and_rollback_restores_prior_range
         peer_addr: remote_addr2,
         tcp_ao_info: None,
         tcp_ao_generation: None,
+        vrf: None,
     })
     .await
     .unwrap();
@@ -1739,6 +1742,7 @@ async fn committed_snapshot_stage_admits_dynamic_inbound_with_candidate_peer_gro
         peer_addr: remote_addr,
         tcp_ao_info: None,
         tcp_ao_generation: None,
+        vrf: None,
     })
     .await
     .unwrap();
@@ -2153,6 +2157,7 @@ log_format = "json"
     current.fib_tables.push(crate::config::FibTableConfig {
         name: "edge".to_string(),
         table_id: 1000,
+        vrf: None,
         metric: 200,
         protocol: crate::config::DEFAULT_FIB_PROTOCOL,
         resolve_via_table: None,
@@ -2848,6 +2853,7 @@ async fn unrelated_full_transaction_rollback_preserves_enabled_and_releases_idle
         peer_addr: remote_addr,
         tcp_ao_info: None,
         tcp_ao_generation: None,
+        vrf: None,
     })
     .await
     .unwrap();

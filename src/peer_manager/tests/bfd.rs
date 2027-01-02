@@ -171,6 +171,42 @@ async fn bfd_down_ignored_for_disabled_peer() {
     );
 }
 
+/// A BFD session belongs to the neighbor of the global table. What happens to
+/// a neighbor in a VRF at the same address leaves it alone.
+#[tokio::test]
+async fn a_neighbor_in_a_vrf_leaves_the_bfd_session_of_its_address_alone() {
+    let peer = IpAddr::V4(Ipv4Addr::new(127, 24, 3, 2));
+    let configured = HashMap::from([(peer, bfd_params(peer, true))]);
+    let (desired_tx, desired) = watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
+    let (_state_tx, state_rx) = crate::bfd_runtime::state_change_channel();
+    let mut mgr = test_peer_manager().with_bfd_coupling(desired_tx, state_rx, configured);
+    mgr.add_peer(make_config(peer, 65002)).await.unwrap();
+    let blue = PeerKey::new(peer, None, Some("blue".into()));
+    let untouched =
+        |mgr: &PeerManager| desired.borrow().sessions[0].enabled && mgr.bfd_withholding(&peer);
+
+    let in_blue = PeerManagerNeighborConfig {
+        vrf: blue.vrf.clone(),
+        ..make_config(peer, 65002)
+    };
+    mgr.add_peer(in_blue.clone()).await.unwrap();
+    assert!(untouched(&mgr));
+    assert!(!mgr.bfd_withholding(&blue), "its session waits for no BFD");
+    mgr.disable_peer(blue.clone(), None).await.unwrap();
+    assert!(untouched(&mgr));
+    mgr.delete_peer(blue.clone(), false).await.unwrap();
+    assert!(untouched(&mgr));
+
+    // The undo of a transaction that cannot start the neighbor again.
+    mgr.add_peer(in_blue.clone()).await.unwrap();
+    mgr.fail_next_peer_start = true;
+    let _ = mgr
+        .apply_peer_reshape_snapshot_classified(vec![in_blue], None, false, true)
+        .await;
+    assert!(!mgr.peers.contains_key(&blue), "the undo failed");
+    assert!(untouched(&mgr));
+}
+
 #[tokio::test]
 async fn bfd_change_ignored_for_absent_peer() {
     let peer: IpAddr = "10.0.0.2".parse().unwrap();

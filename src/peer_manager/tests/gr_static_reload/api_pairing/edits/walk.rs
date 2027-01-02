@@ -252,6 +252,7 @@ impl Client {
             peer_addr: address,
             tcp_ao_info: None,
             tcp_ao_generation: None,
+            vrf: None,
         };
         peers.send(command).await.unwrap();
         let mut client = Self {

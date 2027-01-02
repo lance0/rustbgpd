@@ -1,5 +1,5 @@
 use rustbgpd_rib::PeerId;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
@@ -1303,7 +1303,7 @@ impl PeerManager {
                 coupling.held_down.insert(address, BfdHold::Failure);
             }
             if self.bfd_should_withhold(&peer)
-                || (rollback.is_some() && self.bfd_withholding(&address))
+                || (rollback.is_some() && self.bfd_withholding(&peer))
             {
                 if let Some(managed) = self.peers.get_mut(&peer) {
                     managed.enabled = true;
@@ -1311,17 +1311,23 @@ impl PeerManager {
                 self.publish_peer_admin_enabled_metric(&peer, true);
                 let _ = self.max_prefix_latches.remove(&peer);
                 self.publish_max_prefix_latched_metric(&peer, false);
-                self.set_bfd_peer_disabled(address, false);
-                self.mark_bfd_withheld(address);
+                self.set_bfd_peer_disabled(&peer, false);
+                self.mark_bfd_withheld(&peer);
                 let reason = if let Some(report) = rollback.as_deref_mut() {
                     report.entry(format_args!(
                         "{peer} stopped by rolled-back limit, re-enabled pending BFD"
                     ));
-                    info!(peer = %address, "max-prefix rollback; BFD still withholds BGP until BFD Up");
-                    format!("peer {address} re-enabled after max-prefix rollback; waiting for BFD")
+                    info!(peer = %peer.log_name(), "max-prefix rollback; BFD still withholds BGP until BFD Up");
+                    format!(
+                        "peer {} re-enabled after max-prefix rollback; waiting for BFD",
+                        peer.log_name()
+                    )
                 } else {
-                    info!(peer = %address, "max-prefix hold-down expired; strict BFD still withholds BGP until BFD Up");
-                    format!("peer {address} max-prefix hold-down expired; waiting for BFD")
+                    info!(peer = %peer.log_name(), "max-prefix hold-down expired; strict BFD still withholds BGP until BFD Up");
+                    format!(
+                        "peer {} max-prefix hold-down expired; waiting for BFD",
+                        peer.log_name()
+                    )
                 };
                 self.publish_peer_lifecycle_event(
                     &peer,
@@ -1353,7 +1359,6 @@ impl PeerManager {
             .await;
 
         for ((peer, _commands), result) in starts.into_iter().zip(results) {
-            let address = peer.address;
             match result {
                 Ok(()) => {
                     if let Some(managed) = self.peers.get_mut(&peer) {
@@ -1362,7 +1367,7 @@ impl PeerManager {
                     self.publish_peer_admin_enabled_metric(&peer, true);
                     let _ = self.max_prefix_latches.remove(&peer);
                     self.publish_max_prefix_latched_metric(&peer, false);
-                    self.set_bfd_peer_disabled(address, false);
+                    self.set_bfd_peer_disabled(&peer, false);
                     let reason = if let Some(report) = rollback.as_deref_mut() {
                         let action = if self.peers[&peer].is_dynamic {
                             "re-enabled, waiting for it to reconnect"
@@ -1372,11 +1377,17 @@ impl PeerManager {
                         report.entry(format_args!(
                             "{peer} stopped by rolled-back limit, {action}"
                         ));
-                        info!(peer = %address, action, "max-prefix rollback");
-                        format!("peer {address} {action} after max-prefix rollback")
+                        info!(peer = %peer.log_name(), action, "max-prefix rollback");
+                        format!(
+                            "peer {} {action} after max-prefix rollback",
+                            peer.log_name()
+                        )
                     } else {
-                        info!(peer = %address, "peer automatically restarted after max-prefix hold-down");
-                        format!("peer {address} automatically restarted after max-prefix hold-down")
+                        info!(peer = %peer.log_name(), "peer automatically restarted after max-prefix hold-down");
+                        format!(
+                            "peer {} automatically restarted after max-prefix hold-down",
+                            peer.log_name()
+                        )
                     };
                     self.publish_peer_lifecycle_event(
                         &peer,
@@ -1394,7 +1405,7 @@ impl PeerManager {
                             peer.label()
                         );
                     }
-                    warn!(peer = %address, %error, "automatic max-prefix restart attempt failed; peer remains latched disabled");
+                    warn!(peer = %peer.log_name(), %error, "automatic max-prefix restart attempt failed; peer remains latched disabled");
                 }
             }
         }
@@ -1852,7 +1863,9 @@ impl PeerManager {
         // this create would add a static neighbor the range's kernel key or
         // floor applies to, while the persisted file fails validation at the
         // next SIGHUP (MD5) or silently inherits the range floor (GTSM).
-        if let Some(range) = self.covering_listener_auth_range(peer.address) {
+        if peer.vrf.is_none()
+            && let Some(range) = self.covering_listener_auth_range(peer.address)
+        {
             return Err(PeerLifecycleError::RestartRequired(format!(
                 "peer {peer} is covered by dynamic range {range:?}, whose peer group applies \
                  md5_password or ttl_security on the startup-pinned BGP listener; runtime peer \
@@ -2169,9 +2182,8 @@ impl PeerManager {
             .or_else(|| dampening_blocked.then_some("dampening capacity block"))
             .filter(|_| asked);
         transport.local_forwarding_state = Some(rustbgpd_transport::ForwardingStateSource::Live(
-            self.local_forwarding_state.clone(),
+            self.forwarding_state_of(config.vrf.as_deref()),
         ));
-        let address = config.address;
         let admin_down = config.admin_down.clone();
         let remote_asn = config.remote_asn;
         let description = label;
@@ -2218,13 +2230,13 @@ impl PeerManager {
         let handle = PeerHandle::spawn_at_tcp_ao_generation(
             self.session_transport(&peer_key, transport.clone()),
             self.metrics.clone(),
-            self.rib_tx.clone(),
+            self.rib_for(&peer_key),
             import_policy.clone(),
             export_policy.clone(),
             Some(self.session_notify_tx.clone()),
             Some(self.session_notification_event_tx.clone()),
             Some(self.session_lifecycle_tx.clone()),
-            if bmp_excluded {
+            if bmp_excluded || peer_key.vrf.is_some() {
                 None
             } else {
                 self.bmp_tx.clone()
@@ -2298,7 +2310,7 @@ impl PeerManager {
             self.retire_replaced_retained_dynamic(&peer_key);
             self.admit_deferred_rib_updates_for(&peer_key).await;
         }
-        info!(peer = %address, %remote_asn, "peer added dynamically");
+        info!(peer = %peer_key.log_name(), %remote_asn, "peer added dynamically");
         if bmp_excluded {
             self.metrics.record_bmp_identity_conflict(true);
             self.bmp_excluded.insert(peer_key.clone());
@@ -2365,17 +2377,17 @@ impl PeerManager {
         if enabled {
             // Publish the enabled state without restarting an unchanged BFD session.
             // During reload, publication waits for the generation's BFD commit.
-            self.set_bfd_peer_disabled(address, false);
+            self.set_bfd_peer_disabled(&peer_key, false);
             if withhold {
-                self.mark_bfd_withheld(address);
-                info!(peer = %address, "BFD — withholding BGP establishment until BFD permits it");
+                self.mark_bfd_withheld(&peer_key);
+                info!(peer = %peer_key.log_name(), "BFD — withholding BGP establishment until BFD permits it");
             } else {
                 self.bfd_start_admitted(&peer_key);
             }
         } else {
             // A disabled re-add is a live config object only; keep BGP stopped
             // and keep the BFD desired session disabled until EnablePeer.
-            self.set_bfd_peer_disabled(address, true);
+            self.set_bfd_peer_disabled(&peer_key, true);
         }
         if emit_presence {
             self.publish_peer_added_event(&peer_key);
@@ -2443,10 +2455,9 @@ impl PeerManager {
                         && neighbor.vrf_name() == peer.vrf.as_deref()
                 })
             });
-        let address = peer.address;
-        let deleted = self.delete_peer(peer, sync_config_snapshot).await?;
+        let deleted = self.delete_peer(peer.clone(), sync_config_snapshot).await?;
         if !undone {
-            self.end_dead_lettered_pending(address);
+            self.end_dead_lettered_pending(&peer);
         }
         Ok(deleted)
     }
@@ -2601,7 +2612,7 @@ impl PeerManager {
         };
         if let Err(error) = added {
             if undo {
-                self.set_bfd_peer_disabled(peer.address, true);
+                self.set_bfd_peer_disabled(&peer, true);
                 *effect = ReconfigurePeerFailureEffect::CompensationAmbiguous;
                 self.invalidate_max_prefix_restart(&peer);
                 return Err(PeerLifecycleError::Internal(error));
@@ -3716,7 +3727,7 @@ impl PeerManager {
             }
             if let Err(error) = self.add_peer_with_admin_state(previous, was_enabled).await {
                 // Neither the replacement nor the previous peer came back.
-                self.set_bfd_peer_disabled(peer.address, true);
+                self.set_bfd_peer_disabled(&peer, true);
                 return Err(error);
             }
             self.apply_reconfigured_peer_state(peer, graceful_shutdown)
@@ -4216,7 +4227,7 @@ impl PeerManager {
         };
         let detached = self.detach_prepared(prepared, true, None).ok()?;
         self.delete_detached_peers(vec![detached]).await;
-        self.release_dynamic_bfd(peer.address);
+        self.release_dynamic_bfd(peer);
         self.dynamic_peer_count = self.dynamic_peer_count.saturating_sub(1);
         self.refresh_dynamic_neighbor_capacity_metrics();
         info!(%peer, "dynamic peer replaced by a static neighbor");
@@ -4258,7 +4269,7 @@ impl PeerManager {
             "replacement stop did not reach its actor; ending the joined final retention here"
         );
         detached.registration.enqueue_retained_purge(
-            self.rib_tx.clone(),
+            self.rib_for(peer),
             detached.rib_peer,
             session_id,
         );
@@ -4276,7 +4287,6 @@ impl PeerManager {
         shutdown: PeerShutdownOutcome,
         purged: bool,
     ) -> PeerManagerNeighborConfig {
-        let address = peer.address;
         if replacement && !purged {
             self.end_unreached_replacement_retention(&peer);
         }
@@ -4306,7 +4316,7 @@ impl PeerManager {
             }
         }
         if shutdown.joined() {
-            info!(peer = %address, "peer deleted");
+            info!(peer = %peer.log_name(), "peer deleted");
         }
         // ADR-0137: a gate kept for this peer past its neighbor's removal is
         // pruned once the session is gone.
@@ -4327,7 +4337,7 @@ impl PeerManager {
         // resulting admin state; draining here would erase a failure hold
         // and start a fresh BFD session even for a hold-time edit.
         if !replacement {
-            self.set_bfd_peer_disabled(address, true);
+            self.set_bfd_peer_disabled(&peer, true);
         }
 
         // Operator rule: reap per-peer runtime/state metrics for
@@ -4470,7 +4480,11 @@ impl PeerManager {
     /// without waiting for mailbox room.
     pub(super) fn release_unused_rib_peer(&mut self, peer: PeerId) {
         if self
-            .defer_rib_update(None, RibUpdate::ReleasePeer { peer })
+            .defer_rib_update_in(
+                super::vrf_of(peer).as_deref(),
+                None,
+                RibUpdate::ReleasePeer { peer },
+            )
             .is_err()
         {
             // The RIB is gone, so nothing can still name the handle.
@@ -4553,7 +4567,8 @@ impl PeerManager {
             // leaves the families reaped above, which a neighbor re-added
             // at the address may emit before the RIB gets here. Send
             // failure means the RIB manager is gone (daemon shutdown).
-            let _ = self.defer_rib_update(
+            let _ = self.defer_rib_update_in(
+                peer.vrf.as_deref(),
                 Some(peer_label.clone()),
                 RibUpdate::PeerDeleted {
                     peer: rib_peer,
@@ -4565,8 +4580,11 @@ impl PeerManager {
             // any other deletion returns it, after the cleanup above, so a
             // re-added neighbor gets a new one and late messages are dropped.
             if !self.unnumbered_holds(rib_peer) {
-                let _ = self
-                    .defer_rib_update(Some(peer_label), RibUpdate::ReleasePeer { peer: rib_peer });
+                let _ = self.defer_rib_update_in(
+                    peer.vrf.as_deref(),
+                    Some(peer_label),
+                    RibUpdate::ReleasePeer { peer: rib_peer },
+                );
             }
         }
     }
@@ -4676,7 +4694,6 @@ impl PeerManager {
                  admits it any more"
             )));
         }
-        let address = peer.address;
         // ADR-0067 step 4b: re-enabling a strict peer must re-apply the withhold
         // — start BGP only if BFD is already Up, else withhold until it is.
         // (A freshly-restarted BFD session begins Down with no transition, so an
@@ -4751,7 +4768,7 @@ impl PeerManager {
         self.publish_peer_lifecycle_event(
             &peer,
             SessionLifecycleEventType::PeerEnabled,
-            format!("peer {address} enabled"),
+            format!("peer {} enabled", peer.log_name()),
         );
         if retracted {
             // The session never stopped, so a stop from elsewhere is still
@@ -4759,15 +4776,15 @@ impl PeerManager {
             self.owe_link_check(&peer);
         }
         // Re-arm this peer's BFD session in the desired set.
-        self.set_bfd_peer_disabled(address, false);
+        self.set_bfd_peer_disabled(&peer, false);
         if withhold {
             // The session can still be up, with the disable's `Stop` queued.
-            self.recheck_bfd_permission(address);
-            info!(peer = %address, "BFD — withholding BGP until BFD permits it (re-enable)");
+            self.recheck_bfd_permission(&peer);
+            info!(peer = %peer.log_name(), "BFD — withholding BGP until BFD permits it (re-enable)");
         } else if !retracted {
             self.bfd_start_admitted(&peer);
         }
-        info!(peer = %address, "peer enabled");
+        info!(peer = %peer.log_name(), "peer enabled");
         Ok(())
     }
 
@@ -4798,7 +4815,6 @@ impl PeerManager {
         reason: Option<bytes::Bytes>,
         operator: bool,
     ) -> Result<bool, PeerLifecycleError> {
-        let address = peer.address;
         let pending = {
             let managed = self
                 .peers
@@ -4816,7 +4832,7 @@ impl PeerManager {
         }
         self.publish_peer_admin_enabled_metric(peer, false);
         // A staged reload publishes the final overlay at commit or rollback.
-        self.set_bfd_peer_disabled(address, true);
+        self.set_bfd_peer_disabled(peer, true);
         if let Some(pending) = pending {
             let _ = self
                 .quiesce_retiring_session(
@@ -4873,14 +4889,14 @@ impl PeerManager {
         self.publish_peer_lifecycle_event(
             peer,
             SessionLifecycleEventType::PeerDisabled,
-            format!("peer {address} disabled"),
+            format!("peer {} disabled", peer.log_name()),
         );
         self.mark_unadmitted_disabled_dynamic(peer);
         if let Some(error) = stop_error {
             return Err(error);
         }
         if !pending {
-            info!(peer = %address, "peer disabled");
+            info!(peer = %peer.log_name(), "peer disabled");
         }
         Ok(pending)
     }
@@ -4896,7 +4912,6 @@ impl PeerManager {
         peer: PeerKey,
         reason: Option<bytes::Bytes>,
     ) -> Result<(), PeerLifecycleError> {
-        let address = peer.address;
         let pending = {
             let managed = self
                 .peers
@@ -4939,8 +4954,21 @@ impl PeerManager {
         .map_err(|e| {
             PeerLifecycleError::Unavailable(format!("failed to reset peer: {e}; {effect}; retry"))
         })?;
-        info!(peer = %address, "peer reset");
+        info!(peer = %peer.log_name(), "peer reset");
         Ok(())
+    }
+
+    /// Reset every enabled neighbor of `vrf`.
+    pub(super) async fn reset_vrf(&mut self, vrf: &str) {
+        let peers: Vec<_> = (self.peers.iter())
+            .filter(|(peer, managed)| peer.vrf.as_deref() == Some(vrf) && managed.enabled)
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        for peer in peers {
+            if let Err(error) = self.reset_peer(peer.clone(), None).await {
+                warn!(%peer, %error, "could not reset a neighbor whose VRF device is new");
+            }
+        }
     }
 
     /// RFC 8326 graceful-shutdown initiator: toggle `GRACEFUL_SHUTDOWN`
@@ -5064,7 +5092,7 @@ impl PeerManager {
                 Ok(()) => acknowledged.push(peer.clone()),
                 Err(e) => {
                     warn!(
-                        peer = %peer.address,
+                        peer = %peer.log_name(),
                         enabled,
                         error = %e,
                         "failed to toggle graceful-shutdown on live peer session — \
@@ -5134,7 +5162,7 @@ impl PeerManager {
         let deadline = tokio::time::Instant::now() + bound;
         let rib_peer = self.rib_peer_of(peer);
         let timed_out = || format!("outbound refresh for peer {peer} timed out after {bound:?}");
-        let rib_tx = self.rib_tx.clone();
+        let rib_tx = self.rib_for(peer);
         let round_trip = async {
             let permit = rib_tx.reserve().await.map_err(|_| {
                 format!("RIB channel closed before outbound refresh for peer {peer}")
@@ -5191,7 +5219,7 @@ impl PeerManager {
         if now >= ends {
             return;
         }
-        let rib_tx = self.rib_tx.clone();
+        let rib_tx = self.rib_of(peer);
         let turn = async move {
             let (reply, done) = oneshot::channel();
             let query = RibUpdate::QueryInstalledExportChain { peer, reply };
@@ -5219,10 +5247,22 @@ impl PeerManager {
     /// Queue a forced outbound refresh for `peers` on the outbound refresher,
     /// started on first use.
     fn request_outbound_refresh(&mut self, peers: Vec<PeerId>) {
-        let rib_tx = self.rib_tx.clone();
-        self.outbound_refresher
-            .get_or_insert_with(|| OutboundRefresher::start(rib_tx))
-            .request(peers);
+        let mut tables: BTreeMap<_, Vec<PeerId>> = BTreeMap::new();
+        for peer in peers {
+            tables.entry(super::vrf_of(peer)).or_default().push(peer);
+        }
+        for (vrf, peers) in tables {
+            let (rib_tx, refresher) = match &vrf {
+                None => (&self.rib_tx, &mut self.outbound_refresher),
+                Some(vrf) => match self.vrf_ribs.0.get_mut(vrf) {
+                    Some(rib) => (&rib.tx, &mut rib.outbound_refresher),
+                    None => continue,
+                },
+            };
+            refresher
+                .get_or_insert_with(|| OutboundRefresher::start(rib_tx.clone()))
+                .request(peers);
+        }
     }
 
     /// Re-emit the current exportable outbound inventory for one managed peer.
@@ -5367,7 +5407,7 @@ impl PeerManager {
             session: SoftResetSession::Live,
         })?;
         Ok(SoftResetTarget {
-            address: peer.address,
+            name: peer.log_name(),
             commands: managed.handle().commands_sender(),
             configured_families: managed.transport_config.peer.families.clone(),
             replay_retained: true,
@@ -5380,7 +5420,8 @@ impl PeerManager {
 /// One peer's inbound soft reset, detached from the manager
 /// ([`PeerManager::soft_reset_target`]).
 pub(super) struct SoftResetTarget {
-    address: std::net::IpAddr,
+    /// As log lines name the neighbor.
+    name: String,
     commands: tokio::sync::mpsc::Sender<PeerCommand>,
     configured_families: Vec<(Afi, Safi)>,
     replay_retained: bool,
@@ -5409,7 +5450,7 @@ impl SoftResetTarget {
         families: Vec<(Afi, Safi)>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), SoftResetFailure> {
-        let address = self.address;
+        let address = self.name;
         // An empty request means "everything this peer can be asked for".
         let refresh_all = families.is_empty();
         let target_families = if refresh_all {

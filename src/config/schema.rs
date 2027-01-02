@@ -1348,6 +1348,12 @@ macro_rules! define_neighbor_and_peer_group_configs {
             pub address: String,
             /// Interface name required for IPv6 link-local / BGP unnumbered peers.
             pub interface: Option<String>,
+            /// VRF of the neighbor (alpha): the name of a `[[vrfs]]` entry
+            /// without `SRv6` settings. Its sessions, routes and kernel routes
+            /// stay apart from those of the global table, so two VRFs can have
+            /// a neighbor at the same address. Omitted: the global table.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub vrf: Option<String>,
             /// Peer autonomous system number, or `"external"` (any ASN except
             /// `global.asn`) or `"internal"` (`global.asn`). Equal to
             /// `global.asn` for iBGP.
@@ -2416,6 +2422,7 @@ impl fmt::Debug for Neighbor {
         f.debug_struct("Neighbor")
             .field("address", &self.address)
             .field("interface", &self.interface)
+            .field("vrf", &self.vrf)
             .field("remote_asn", &self.remote_asn)
             .field("description", &self.description)
             .field("peer_group", &self.peer_group)
@@ -4161,8 +4168,15 @@ pub struct FibTableConfig {
     /// requirements: `max_routes`, `allowed_neighbors` or
     /// `allowed_peer_groups`, and no `install_blackhole_discard`. The other
     /// reserved ids (0, 252, 253, 255) are rejected.
+    /// Required without `vrf`.
+    #[serde(default, skip_serializing_if = "is_zero_table")]
     #[schemars(range(min = 1))]
     pub table_id: u32,
+    /// Install the best routes of this VRF's neighbors into the VRF's table
+    /// (alpha), instead of naming a `table_id`: the name of a `[[vrfs]]`
+    /// entry without `SRv6` settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
     /// Kernel route metric for daemon-owned rows. Linux treats zero as unset.
     // Validation refuses an omitted metric together with everything else that
     // is missing.
@@ -4274,6 +4288,14 @@ impl FibTableConfig {
     pub(crate) fn preferred_source(&self, ipv4: bool) -> Option<IpAddr> {
         (self.preferred_sources.iter().copied()).find(|addr| addr.is_ipv4() == ipv4)
     }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes the field by reference"
+)]
+const fn is_zero_table(table_id: &u32) -> bool {
+    *table_id == 0
 }
 
 pub(crate) fn default_fib_families() -> Vec<String> {

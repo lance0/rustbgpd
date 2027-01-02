@@ -182,21 +182,7 @@ fn supported_startup_subset_validates() {
 }
 
 #[test]
-fn bare_and_incomplete_vrfs_are_refused() {
-    let bare =
-        supported_srv6_config("[[vrfs]]\nname = \"red\"\ndevice = \"vrf-red\"\ntable_id = 4200\n");
-    let error = parse(&bare).unwrap_err().to_string();
-    assert!(error.contains("vrfs[red].locator"), "{error}");
-    assert!(error.contains("bare VRF"), "{error}");
-
-    let bare_without_srv6 = format!(
-        "{}\n[[vrfs]]\nname = \"red\"\ndevice = \"vrf-red\"\ntable_id = 4200\n",
-        valid_toml()
-    );
-    let error = parse(&bare_without_srv6).unwrap_err().to_string();
-    assert!(error.contains("vrfs[red].locator"), "{error}");
-    assert!(error.contains("bare VRF"), "{error}");
-
+fn incomplete_edge_vrfs_are_refused() {
     let no_rd = supported_srv6_config(
         "[[vrfs]]\nname = \"red\"\ndevice = \"vrf-red\"\ntable_id = 4200\n\
          export_route_targets = [\"65001:4200\"]\nlocator = \"loc1\"\n",

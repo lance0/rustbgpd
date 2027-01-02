@@ -1260,7 +1260,7 @@ async fn hot_remove_private_as_reaches_an_external_session() {
             listener.accept()
         );
         let (mut client, (server, remote)) = (client.unwrap(), accepted.unwrap());
-        mgr.accept_inbound(server, remote, None, None).await;
+        mgr.accept_inbound(server, remote, None, None, None).await;
         let peer = key(remote.ip());
         assert!(mgr.peers[&peer].is_dynamic);
         if established {

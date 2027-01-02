@@ -72,8 +72,10 @@ mod sd_notify;
 mod srv6_edge;
 #[cfg(test)]
 mod test_support;
+mod vrf_runtime;
 
 use rustbgpd_rib::PeerId;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write as _};
@@ -453,7 +455,9 @@ struct GrRestartMarkerStore {
     directory: Arc<PinnedRuntimeStateDirectory>,
     io_lock: Arc<Mutex<()>>,
     /// The name that writes and removals use.
-    file_name: &'static str,
+    file_name: Cow<'static, str>,
+    /// Ends the names of the loss files of a VRF. Empty for the global table.
+    loss_suffix: String,
     /// The loss files have their own lock: a disk that hangs on one of them
     /// must not hold up the marker, which keeps the routes at the neighbors.
     loss_lock: Arc<Mutex<()>>,
@@ -540,7 +544,22 @@ impl forwarding_state::RecoveryWriter for GrRestartMarkerStore {
 }
 
 impl GrRestartMarkerStore {
+    /// The same store, for the losses of one VRF: its neighbors must not
+    /// answer for the routes of the global table, nor the other way around.
+    fn for_vrf(&self, vrf: &str) -> Self {
+        Self {
+            loss_suffix: format!("-vrf-{vrf}"),
+            ..self.clone()
+        }
+    }
+
     fn loss_file(&self, file_name: &'static str) -> Self {
+        let file_name = match file_name.strip_suffix(".toml") {
+            Some(name) if !self.loss_suffix.is_empty() => {
+                format!("{name}{}.toml", self.loss_suffix).into()
+            }
+            _ => file_name.into(),
+        };
         Self {
             file_name,
             io_lock: Arc::clone(&self.loss_lock),
@@ -663,13 +682,14 @@ impl GrRestartMarkerStore {
         Self {
             directory,
             io_lock: Arc::new(Mutex::new(())),
-            file_name: GR_RESTART_MARKER_FILE,
+            file_name: GR_RESTART_MARKER_FILE.into(),
+            loss_suffix: String::new(),
             loss_lock: Arc::new(Mutex::new(())),
         }
     }
 
     fn display_path(&self) -> PathBuf {
-        self.directory.display_path.join(self.file_name)
+        self.directory.display_path.join(&*self.file_name)
     }
 
     /// Whether a stop could write its marker now: the same writes under a name
@@ -684,7 +704,7 @@ impl GrRestartMarkerStore {
         // succeeded. Check the real marker entry without modifying it.
         match fstatat(
             &self.directory.file,
-            self.file_name,
+            &*self.file_name,
             AtFlags::AT_SYMLINK_NOFOLLOW,
         ) {
             Ok(stat)
@@ -704,7 +724,7 @@ impl GrRestartMarkerStore {
             }
         }
         let check = Self {
-            file_name: GR_RESTART_CHECK_FILE,
+            file_name: GR_RESTART_CHECK_FILE.into(),
             ..Self::new(Arc::clone(&self.directory))
         };
         let result = (0..2).try_for_each(|_| {
@@ -733,7 +753,7 @@ impl GrRestartMarkerStore {
         if self.file_name == GR_RESTART_MARKER_FILE {
             read_gr_restart_marker_file(&self.directory)
         } else {
-            gr_restart_marker::read_named_marker(&self.directory, self.file_name)
+            gr_restart_marker::read_named_marker(&self.directory, &self.file_name)
         }
     }
 
@@ -820,7 +840,7 @@ impl GrRestartMarkerStore {
             checkpoint_generation,
             clock_sample,
         );
-        if LOSS_FILES.contains(&self.file_name) {
+        if self.file_name.starts_with("gr-loss-") {
             marker.duration_ms = u64::try_from(restart_duration.as_millis()).ok();
         }
         let encoded = encode_gr_restart_marker(&marker).map_err(std::io::Error::other)?;
@@ -855,7 +875,7 @@ impl GrRestartMarkerStore {
                 &self.directory.file,
                 temp_name.as_str(),
                 &self.directory.file,
-                self.file_name,
+                &*self.file_name,
             )
             .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
             renamed = true;
@@ -910,7 +930,7 @@ impl GrRestartMarkerStore {
 
         match unlinkat(
             &self.directory.file,
-            self.file_name,
+            &*self.file_name,
             UnlinkatFlags::NoRemoveDir,
         ) {
             Ok(()) | Err(Errno::ENOENT) => Ok(()),
@@ -1073,20 +1093,48 @@ async fn load_forwarding_loss(
     loss
 }
 
+/// What the global table or one VRF forwarded until this stop, and the store
+/// for its loss files. The time is that of the sessions of this table.
+#[derive(Clone)]
+struct TableLoss {
+    store: GrRestartMarkerStore,
+    families: [bool; 4],
+    retention: Duration,
+}
+
+fn forwarding_losses(
+    store: &GrRestartMarkerStore,
+    config: &Config,
+    global: &forwarding_state::ForwardingState,
+    vrfs: Option<&vrf_runtime::VrfRuntimes>,
+    restart_time: Duration,
+) -> Vec<TableLoss> {
+    let loss = |store, state: &forwarding_state::ForwardingState| {
+        let (families, retention) = losses_of_stop(state, config);
+        TableLoss {
+            store,
+            families,
+            retention: retention.max(restart_time),
+        }
+    };
+    let vrfs = vrfs.into_iter().flat_map(vrf_runtime::VrfRuntimes::tables);
+    std::iter::once(loss(store.clone(), global))
+        .chain(vrfs.map(|(vrf, table)| loss(store.for_vrf(&vrf), &table.forwarding_state)))
+        .collect()
+}
+
 /// Write the forwarding losses of a stop. They come after the marker and have
 /// their own time limit, so a slow disk costs at most the record of a loss,
 /// never the restart. A late writer goes on while the daemon stops.
-async fn persist_forwarding_loss(
-    store: Option<&GrRestartMarkerStore>,
-    families: [bool; 4],
-    retention: Duration,
-) {
-    let Some(store) = store.filter(|_| families.contains(&true) && !retention.is_zero()) else {
+async fn persist_forwarding_loss(mut losses: Vec<TableLoss>) {
+    losses.retain(|loss| loss.families.contains(&true) && !loss.retention.is_zero());
+    if losses.is_empty() {
         return;
-    };
-    let writer = store.clone();
+    }
     if bounded_gr_marker_io(GR_MARKER_IO_DEADLINE, move || {
-        writer.record_losses(families, retention);
+        for loss in losses {
+            loss.store.record_losses(loss.families, loss.retention);
+        }
     })
     .await
     .is_none()
@@ -1433,6 +1481,207 @@ fn planned_restart(
     }
 }
 
+/// The neighbors of one table in a roster sorted by VRF.
+fn neighbors_in<'a>(
+    sorted: &'a [config::ResolvedNeighbor],
+    vrf: Option<&str>,
+) -> &'a [config::ResolvedNeighbor] {
+    let start = sorted.partition_point(|n| n.transport_config.vrf.as_deref() < vrf);
+    let end = sorted.partition_point(|n| n.transport_config.vrf.as_deref() <= vrf);
+    &sorted[start..end]
+}
+
+/// The window in which routes left by an earlier run wait for `neighbors` to
+/// send theirs again, at most `seconds` or their longest restart time.
+fn fib_restart_window<'a>(
+    rib_manager: &mut RibManager,
+    neighbors: impl Iterator<Item = &'a config::ResolvedNeighbor>,
+    mut seconds: u16,
+    start_time: tokio::time::Instant,
+    local_gr_restart_until: Option<StdInstant>,
+) -> fib_runtime::RestartWindow {
+    let sources = neighbors
+        .filter(|neighbor| neighbor.admin_down.is_none())
+        .filter_map(|neighbor| {
+            let transport = &neighbor.transport_config;
+            let families: Vec<_> = transport
+                .peer
+                .effective_families()
+                .into_iter()
+                .filter(|family| matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast)))
+                .collect();
+            if families.is_empty() {
+                return None;
+            }
+            if transport.peer.graceful_restart {
+                seconds = seconds.max(transport.peer.gr_restart_time);
+            }
+            Some(rustbgpd_rib::SelectionDeferralWaiterConfig {
+                peer: planned_restart_target(transport),
+                families,
+            })
+        })
+        .collect();
+    let deadline = local_gr_restart_until.map_or_else(
+        || {
+            start_time
+                + Duration::from_secs(if seconds == 0 {
+                    120
+                } else {
+                    u64::from(seconds)
+                })
+        },
+        tokio::time::Instant::from_std,
+    );
+    fib_runtime::RestartWindow::new(rib_manager.observe_fib_restart(sources), deadline)
+}
+
+/// Start the RIB, and with `[[fib_tables]]` the kernel route writer, of every
+/// `[[vrfs]]` entry without `SRv6` settings. `None` when there is none.
+fn start_vrfs(
+    config: &Config,
+    neighbors: &[config::ResolvedNeighbor],
+    metrics: &BgpMetrics,
+    start_time: tokio::time::Instant,
+    local_gr_restart_until: Option<StdInstant>,
+    state_directory: Option<&Arc<PinnedRuntimeStateDirectory>>,
+    losses: Vec<forwarding_state::RestartLoss>,
+) -> Option<(
+    vrf_runtime::VrfRuntimes,
+    Vec<(String, fib_runtime::Startup)>,
+)> {
+    config.plain_vrfs().next()?;
+    let mut vrfs = vrf_runtime::VrfRuntimes::new(metrics);
+    let mut writers = Vec::new();
+    for (vrf, loss) in config.plain_vrfs().zip(losses) {
+        let neighbors = neighbors_in(neighbors, Some(&vrf.name));
+        let tables = config.vrf_fib_tables(vrf);
+        let (senders, receivers) = vrf_runtime::rib_channels(resolve_rib_channel_capacity());
+        let mut manager = RibManager::new(
+            receivers.updates,
+            receivers.queries,
+            None,
+            config.cluster_id(),
+            vrfs.metrics().clone(),
+        )
+        .with_local_as(config.global.asn)
+        .with_validation_ranking(config.validation_ranking())
+        .with_readiness_queries(receivers.readiness)
+        .with_summary_queries(receivers.summaries);
+        if !tables.is_empty() {
+            manager = manager.with_eager_dataplane_prefix_index();
+        }
+        if let Some(deadline) = local_gr_restart_until {
+            let restart = planned_restart(neighbors, &[], start_time, deadline, &[]);
+            manager = manager
+                .with_selection_deferral(restart.deferral)
+                .with_eor_grace(restart.eor_grace)
+                .with_eor_source_wait(
+                    restart.eor_sources,
+                    start_time,
+                    tokio::time::Instant::from_std(deadline),
+                );
+        }
+        let kernel = config.kernel_families_of(Some(&vrf.name));
+        let forwarding_state =
+            Arc::new(forwarding_state::ForwardingState::for_vrf(&kernel).with_restart_loss(loss));
+        let window = (!tables.is_empty()).then(|| {
+            fib_restart_window(
+                &mut manager,
+                neighbors.iter(),
+                0,
+                start_time,
+                local_gr_restart_until,
+            )
+        });
+        let receipt = vrf_runtime::route_receipt(&vrf.name);
+        let startup = fib_runtime::prepare(
+            fib_runtime::FibRuntimeConfig {
+                tables,
+                policies: fib_runtime::Policies::default(),
+                accepted: None,
+                owned_state_path: Some(config.runtime_state_dir().join(receipt)),
+                owned_state_directory: state_directory.cloned(),
+                multipath_relax: config.global.multipath_relax,
+                link_bandwidth_weighted: config.global.link_bandwidth_weighted,
+            },
+            Some(forwarding_state.clone()),
+            window,
+        );
+        writers.push((vrf.name.clone(), startup));
+        vrfs.open(vrf.clone(), senders, manager, forwarding_state);
+    }
+    Some((vrfs, writers))
+}
+
+/// What the global BGP listener installs for `neighbors`, the dynamic ranges
+/// and the interface-only neighbors.
+fn listener_socket_options(
+    config: &Config,
+    neighbors: &[config::ResolvedNeighbor],
+) -> ListenerSocketOptions {
+    // Bound listener sockets carry family-partitioned clamps: the smallest
+    // effective value across resolved static IPv4 neighbors is applied to
+    // IPv4 listeners, and likewise for IPv6. This prevents a
+    // reduced IPv4 tunnel MTU from down-clamping IPv6 sessions below the
+    // MSS implied by the IPv6 minimum MTU.
+    let (tcp_mss_v4, tcp_mss_v6) = listener_mss_clamps(config, neighbors);
+    ListenerSocketOptions {
+        tcp_ao_keys: neighbors
+            .iter()
+            .filter_map(tcp_ao_listener_key_for_neighbor)
+            .chain(
+                config
+                    .dynamic_neighbors
+                    .iter()
+                    .filter_map(tcp_ao_listener_key_for_dynamic_range),
+            )
+            .collect(),
+        md5_keys: neighbors
+            .iter()
+            .filter_map(md5_listener_key_for_neighbor)
+            .chain(
+                config.dynamic_neighbors.iter().filter_map(|range| {
+                    md5_listener_key_for_dynamic_range(range, &config.peer_groups)
+                }),
+            )
+            .collect(),
+        ttl_security: neighbors
+            .iter()
+            .map(ttl_security_listener_policy_for_neighbor)
+            .chain(config.dynamic_neighbors.iter().filter_map(|range| {
+                ttl_security_listener_policy_for_dynamic_range(range, &config.peer_groups)
+            }))
+            .collect(),
+        tcp_mss_v4,
+        tcp_mss_v6,
+        gtsm_outbound_v6: interface_only_gtsm(config),
+        vrf: None,
+        vrf_device: None,
+    }
+}
+
+/// What the listener of `vrf` installs for its `neighbors`.
+fn vrf_listener_socket_options(
+    vrf: &config::VrfConfig,
+    neighbors: &[config::ResolvedNeighbor],
+) -> ListenerSocketOptions {
+    let (tcp_mss_v4, tcp_mss_v6) = family_partitioned_listener_mss(neighbors);
+    ListenerSocketOptions {
+        md5_keys: (neighbors.iter())
+            .filter_map(md5_listener_key_for_neighbor)
+            .collect(),
+        ttl_security: (neighbors.iter())
+            .map(ttl_security_listener_policy_for_neighbor)
+            .collect(),
+        tcp_mss_v4,
+        tcp_mss_v6,
+        vrf: Some(vrf.name.as_str().into()),
+        vrf_device: Some(vrf.device.as_str().into()),
+        ..ListenerSocketOptions::default()
+    }
+}
+
 /// A dynamic range has no finite roster at startup. Wait for the absolute
 /// deadline only in families that could feed a configured FIB table.
 fn dynamic_fib_restart(config: &Config) -> ([bool; 2], u16) {
@@ -1443,7 +1692,7 @@ fn dynamic_fib_restart(config: &Config) -> ([bool; 2], u16) {
         let group = &config.peer_groups[&range.peer_group];
         let families =
             Config::dynamic_range_families(prefix.0, group).expect("validated dynamic families");
-        for table in &config.fib_tables {
+        for table in &config.global_fib_tables() {
             if !fib_table_allows_dynamic_range(table, range, prefix) {
                 continue;
             }
@@ -5718,6 +5967,8 @@ async fn run<T>(
         error!(error = %e, "invalid policy configuration");
         exit_after_logs(1);
     });
+    // The global table first, then VRF by VRF: `neighbors_in` cuts it up.
+    peer_configs.sort_by(|a, b| a.transport_config.vrf.cmp(&b.transport_config.vrf));
     // Allocate each static neighbor's RIB identity up front: the RIB's
     // startup waiters below and the peer manager's sessions share it.
     for neighbor in &mut peer_configs {
@@ -5852,43 +6103,11 @@ async fn run<T>(
             error,
         );
     });
-    let (min_v4_mss, min_v6_mss) = listener_mss_clamps(&config, &peer_configs);
-    let listener_options =
-        ListenerSocketOptions {
-            tcp_ao_keys: peer_configs
-                .iter()
-                .filter_map(tcp_ao_listener_key_for_neighbor)
-                .chain(
-                    config
-                        .dynamic_neighbors
-                        .iter()
-                        .filter_map(tcp_ao_listener_key_for_dynamic_range),
-                )
-                .collect(),
-            md5_keys: peer_configs
-                .iter()
-                .filter_map(md5_listener_key_for_neighbor)
-                .chain(config.dynamic_neighbors.iter().filter_map(|range| {
-                    md5_listener_key_for_dynamic_range(range, &config.peer_groups)
-                }))
-                .collect(),
-            ttl_security: peer_configs
-                .iter()
-                .map(ttl_security_listener_policy_for_neighbor)
-                .chain(config.dynamic_neighbors.iter().filter_map(|range| {
-                    ttl_security_listener_policy_for_dynamic_range(range, &config.peer_groups)
-                }))
-                .collect(),
-            // Bound listener sockets carry family-partitioned clamps: the smallest
-            // effective value across resolved static IPv4 neighbors is applied to
-            // IPv4 listeners, and likewise for IPv6. This prevents a
-            // reduced IPv4 tunnel MTU from down-clamping IPv6 sessions below the
-            // MSS implied by the IPv6 minimum MTU.
-            tcp_mss_v4: min_v4_mss,
-            tcp_mss_v6: min_v6_mss,
-            gtsm_outbound_v6: interface_only_gtsm(&config),
-            ..ListenerSocketOptions::default()
-        };
+    let listener_options = listener_socket_options(&config, neighbors_in(&peer_configs, None));
+    let vrf_listeners =
+        rustbgpd_transport::VrfListeners::new(config.plain_vrfs().map(|vrf| {
+            vrf_listener_socket_options(vrf, neighbors_in(&peer_configs, Some(&vrf.name)))
+        }));
     let (accept_tx, mut accept_rx) = mpsc::channel::<rustbgpd_transport::AcceptedConnection>(64);
     let explicit_endpoints = config.explicit_listen_endpoints();
     let (listen_addr_v4, listen_addr_v6) = config.listen_addrs();
@@ -5907,7 +6126,7 @@ async fn run<T>(
         .await
     };
     let listener = match listener_result {
-        Ok(listener) => listener,
+        Ok(listener) => listener.with_vrfs(vrf_listeners.clone()),
         Err(e) => {
             error!(
                 requested_endpoints = ?requested_endpoints,
@@ -5993,7 +6212,7 @@ async fn run<T>(
     }
     #[cfg(target_os = "linux")]
     if (config.global.honor_blackhole && config.global.install_blackhole_discard)
-        || !config.fib_tables.is_empty()
+        || !config.global_fib_tables().is_empty()
     {
         rib_manager = rib_manager.with_eager_dataplane_prefix_index();
     }
@@ -6005,7 +6224,7 @@ async fn run<T>(
                 exit_after_logs(1);
             });
         let restart = planned_restart(
-            &peer_configs,
+            neighbors_in(&peer_configs, None),
             &interface_configs,
             start_time,
             deadline,
@@ -6030,51 +6249,22 @@ async fn run<T>(
     }
     // Unlike the planned-restart roster, a crash can leave routes from
     // neighbors without GR. OPEN alone does not finish their replay.
-    let fib_restart = (!config.fib_tables.is_empty()).then(|| {
+    let fib_restart = (!config.global_fib_tables().is_empty()).then(|| {
         let interfaces = config
             .interface_only_resolved_for_comparison()
             .unwrap_or_else(|e| {
                 error!(error = %e, "invalid interface-only FIB restart configuration");
                 exit_after_logs(1);
             });
-        let (dynamic, mut seconds) = dynamic_fib_restart(&config);
-        let sources = peer_configs
-            .iter()
-            .chain(&interfaces)
-            .filter(|neighbor| neighbor.admin_down.is_none())
-            .filter_map(|neighbor| {
-                let transport = &neighbor.transport_config;
-                let families: Vec<_> = transport
-                    .peer
-                    .effective_families()
-                    .into_iter()
-                    .filter(|family| matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast)))
-                    .collect();
-                if families.is_empty() {
-                    return None;
-                }
-                if transport.peer.graceful_restart {
-                    seconds = seconds.max(transport.peer.gr_restart_time);
-                }
-                Some(rustbgpd_rib::SelectionDeferralWaiterConfig {
-                    peer: planned_restart_target(transport),
-                    families,
-                })
-            })
-            .collect();
-        let deadline = local_gr_restart_until.map_or_else(
-            || {
-                start_time
-                    + Duration::from_secs(if seconds == 0 {
-                        120
-                    } else {
-                        u64::from(seconds)
-                    })
-            },
-            tokio::time::Instant::from_std,
-        );
-        fib_runtime::RestartWindow::new(rib_manager.observe_fib_restart(sources), deadline)
-            .with_dynamic(dynamic)
+        let (dynamic, seconds) = dynamic_fib_restart(&config);
+        fib_restart_window(
+            &mut rib_manager,
+            neighbors_in(&peer_configs, None).iter().chain(&interfaces),
+            seconds,
+            start_time,
+            local_gr_restart_until,
+        )
+        .with_dynamic(dynamic)
     });
     // ADR-0137: seed before sessions register; an established restart waiter
     // can then hold selection without making a never-up neighbor a blocker.
@@ -6352,13 +6542,19 @@ async fn run<T>(
 
     let runtime_config_settlement = RuntimeConfigSettlementWatchdog::new();
     runtime_config_settlement.register_metrics(metrics.registry());
-    let losses = load_forwarding_loss(
-        gr_restart_marker_store
-            .as_ref()
-            .expect("pinned runtime state"),
-        start_time.into_std() + loss_retention(&config),
+    let loss_store = gr_restart_marker_store
+        .as_ref()
+        .expect("pinned runtime state");
+    let losses_until = start_time.into_std() + loss_retention(&config);
+    // Together, so that a hanging disk costs its time limit once.
+    let vrf_stores = config.plain_vrfs().map(|vrf| loss_store.for_vrf(&vrf.name));
+    let mut vrf_losses = futures::future::join_all(
+        std::iter::once(loss_store.clone())
+            .chain(vrf_stores)
+            .map(|store| async move { load_forwarding_loss(&store, losses_until).await }),
     )
     .await;
+    let losses = vrf_losses.remove(0);
     let local_forwarding_state = Arc::new(
         forwarding_state::ForwardingState::new(&config)
             .with_restart_loss(losses)
@@ -6374,10 +6570,33 @@ async fn run<T>(
         .is_some()
         .then(|| watch::channel(Arc::clone(&accepted)));
 
+    #[cfg(target_os = "linux")]
+    vrf_runtime::withdraw_removed(
+        &config,
+        runtime_state_directory.as_ref(),
+        (&rib_tx, &rib_query_tx),
+    )
+    .await;
+    let (mut vrf_runtimes, vrf_writers) = start_vrfs(
+        &config,
+        &peer_configs,
+        &metrics,
+        start_time,
+        local_gr_restart_until,
+        runtime_state_directory.as_ref(),
+        vrf_losses,
+    )
+    .unzip();
+    if let Some(vrfs) = &mut vrf_runtimes
+        && config.rpki.is_some()
+    {
+        vrfs.follow_validation(&validation_watch_rx);
+    }
+
     // Router Advertisement discovery can start a session as soon as the peer manager runs.
     let fib_startup = fib_runtime::prepare(
         fib_runtime::FibRuntimeConfig {
-            tables: config.fib_tables.clone(),
+            tables: config.global_fib_tables(),
             policies: fib_policies,
             accepted: accepted_watch.as_ref().map(|(_, rx)| rx.clone()),
             owned_state_path: Some(config.runtime_state_dir().join("fib-owned.json")),
@@ -6445,7 +6664,12 @@ async fn run<T>(
             transport.rib_peer.clone(),
         )
     }))
-    .with_planned_restart_peers(&peer_configs);
+    .with_planned_restart_peers(&peer_configs)
+    .with_vrf_tables(
+        vrf_runtimes
+            .iter()
+            .flat_map(vrf_runtime::VrfRuntimes::tables),
+    );
     #[cfg(target_os = "linux")]
     let (srv6_tx, srv6_rx) = watch::channel(Arc::new(srv6_plan));
     #[cfg(target_os = "linux")]
@@ -6469,9 +6693,11 @@ async fn run<T>(
         .with_bfd_reload(bfd_reload_tx);
     // Fast external failover: confirmed interface-down events. Without the
     // monitor, sessions keep relying on the hold timer and BFD.
-    let (peer_mgr, link_monitor) = match link_failover::spawn(metrics.clone()).await {
-        Some(events) => (peer_mgr.with_link_failover(events), true),
-        None => (peer_mgr, false),
+    let links = link_failover::spawn(metrics.clone()).await;
+    let link_monitor = links.is_some();
+    let peer_mgr = match &links {
+        Some(events) => peer_mgr.with_link_failover(events.clone()),
+        None => peer_mgr,
     };
     // ADR-0142: interface-only neighbors learn their peer from Router
     // Advertisements and follow carrier through the link monitor; without
@@ -7047,7 +7273,7 @@ async fn run<T>(
     // drains pending transition rows and exits), so shrink the rings to 1-slot
     // placeholders; the senders stay alive either way so WatchEvents dataplane
     // subscribers keep an open (silent) stream.
-    let fib_ring_capacity = if config.fib_tables.is_empty() {
+    let fib_ring_capacity = if config.global_fib_tables().is_empty() {
         1
     } else {
         4096
@@ -7067,12 +7293,18 @@ async fn run<T>(
         fib_event_tx,
         fib_runtime_shutdown.clone(),
     );
+    #[cfg(target_os = "linux")]
+    if let (Some(vrfs), Some(writers)) = (&mut vrf_runtimes, vrf_writers) {
+        for (vrf, startup) in writers {
+            vrfs.write_kernel_routes(&vrf, startup);
+        }
+    }
     // Command sender for runtime `[[fib_tables]]` hot-swap (SIGHUP reload now;
     // gRPC CRUD later). `Some` iff the FIB reconciler actually spawned for a
     // non-empty startup table set (a recovery-only worker for a crashed N->0
     // transition preserves the existing "empty startup config requires restart"
     // rule).
-    let fib_cmd_tx = (!config.fib_tables.is_empty())
+    let fib_cmd_tx = (!config.global_fib_tables().is_empty())
         .then(|| {
             fib_runtime_handle
                 .as_ref()
@@ -7240,7 +7472,10 @@ async fn run<T>(
     // runtime-config owner and the readiness/admission surfaces.
     let daemon_gate = DaemonGate::new();
     if !config.fib_tables.is_empty()
-        && let Some(reason) = fib_runtime::startup_error(fib_cmd_tx.is_some(), &metrics)
+        && let Some(reason) = fib_runtime::startup_error(
+            fib_cmd_tx.is_some() || config.global_fib_tables().is_empty(),
+            &metrics,
+        )
     {
         error!(%reason, "no route in [[fib_tables]] can be installed");
         daemon_gate.set_fib_tables_error(Some(reason.clone()));
@@ -7275,7 +7510,7 @@ async fn run<T>(
                 config_tx: config_event_tx.clone(),
                 lock: runtime_config_lock.clone(),
                 config_mutation_gate: None,
-                startup_tables: config.fib_tables.clone(),
+                startup_tables: config.global_fib_tables(),
                 confirm_journal_path: Some(confirm_journal::journal_path(
                     &config.runtime_state_dir(),
                 )),
@@ -7345,10 +7580,13 @@ async fn run<T>(
         #[cfg(target_os = "linux")]
         vrf_status: {
             let status = srv6_owner.as_ref().map(|owner| owner.status.clone());
+            let plain = (vrf_runtimes.as_ref()).map(vrf_runtime::VrfRuntimes::state_reader);
             Arc::new(move || {
-                status
+                let mut rows = status
                     .as_ref()
-                    .map_or_else(Vec::new, srv6_edge::read_status)
+                    .map_or_else(Vec::new, srv6_edge::read_status);
+                rows.extend(plain.iter().flat_map(|read| read()));
+                rows
             })
         },
         #[cfg(not(target_os = "linux"))]
@@ -7366,7 +7604,12 @@ async fn run<T>(
         injection_leases: Arc::clone(&injection_leases),
         rib_readiness_tx: rib_readiness_tx.clone(),
         rib_summary_tx,
-        vrf_ribs: Arc::default(),
+        vrf_ribs: Arc::new(
+            (vrf_runtimes.iter())
+                .flat_map(vrf_runtime::VrfRuntimes::rib_senders)
+                .map(|(name, rib)| (name.clone(), rib.lanes()))
+                .collect(),
+        ),
         validation_snapshot: {
             let rx = validation_watch_rx.clone();
             // Clone the table Arcs while the watch borrow is scoped to this
@@ -7519,7 +7762,7 @@ async fn run<T>(
                 config_tx: config_event_tx.clone(),
                 lock: runtime_config_lock.clone(),
                 config_mutation_gate: Some(config_mutation_gate.clone()),
-                startup_tables: config.fib_tables.clone(),
+                startup_tables: config.global_fib_tables(),
                 // FIB CRUD never journals; only the transaction controller
                 // above owns commit-confirm durability (and the applied-config
                 // history reads).
@@ -7808,11 +8051,21 @@ async fn run<T>(
     // partially initialized peer manager.
     let listener_peer_mgr_tx = peer_mgr_tx.clone();
     let listener_gate = daemon_gate.clone();
+    // The listeners of the VRFs have a channel of their own, so that the end of
+    // the global listener still closes its channel.
+    let (vrf_accept_tx, mut vrf_accept_rx) = mpsc::channel(64);
     let mut bgp_forwarder_handle = tokio::spawn(async move {
         if initial_peer_boot_failed {
             std::future::pending::<()>().await;
         }
-        while let Some(conn) = accept_rx.recv().await {
+        loop {
+            let conn = tokio::select! {
+                conn = accept_rx.recv() => match conn {
+                    Some(conn) => conn,
+                    None => break,
+                },
+                Some(conn) = vrf_accept_rx.recv() => conn,
+            };
             // Coordinated shutdown has begun: drop (close) the socket
             // instead of admitting a session into teardown.
             if listener_gate.is_shutting_down() {
@@ -7831,6 +8084,7 @@ async fn run<T>(
                     peer_addr: conn.peer_addr,
                     tcp_ao_info: conn.tcp_ao_info,
                     tcp_ao_generation: conn.tcp_ao_generation,
+                    vrf: conn.vrf,
                 })
                 .await;
             if let Err(e) = result {
@@ -7845,6 +8099,19 @@ async fn run<T>(
         }
         BgpForwarderOutcome::AcceptChannelClosed
     });
+    #[cfg(target_os = "linux")]
+    if let Some(vrfs) = &mut vrf_runtimes
+        && !initial_peer_boot_failed
+    {
+        vrfs.listen(
+            &vrf_listeners,
+            (listen_addr_v4, listen_addr_v6),
+            &vrf_accept_tx,
+            &peer_mgr_internal_tx,
+            links.as_ref(),
+        );
+    }
+    drop(vrf_accept_tx);
     let mut bgp_listener_handle = tokio::spawn(async move {
         if initial_peer_boot_failed {
             std::future::pending::<()>().await;
@@ -7866,7 +8133,13 @@ async fn run<T>(
         rib_query_tx.clone(),
     )
     .with_peer_manager_readiness(peer_mgr_readiness_tx.clone())
-    .with_rib_readiness(rib_readiness_tx.clone());
+    .with_rib_readiness(rib_readiness_tx.clone())
+    .with_vrf_rib_readiness(
+        (vrf_runtimes
+            .iter()
+            .flat_map(vrf_runtime::VrfRuntimes::rib_senders))
+        .map(|(_, rib)| rib.readiness.clone()),
+    );
     // Restarted in place by its supervisor when it ends on its own: a
     // management-plane failure must not end BGP. With no configured listener
     // the supervision task only waits for the stop.
@@ -7875,7 +8148,7 @@ async fn run<T>(
     let readiness_probe = core_probe.clone().with_gate(daemon_gate.clone());
     let dataplane_probe = config.global.telemetry.dataplane_readiness.then(|| {
         let mut workers = Vec::with_capacity(3);
-        if !config.fib_tables.is_empty() {
+        if !config.global_fib_tables().is_empty() {
             workers.push(metrics_server::DataplaneWorkerProbe {
                 name: "fib",
                 progress: fib_runtime_handle
@@ -8120,6 +8393,16 @@ async fn run<T>(
                     result => result,
                 };
                 error!(?result, "dampening capacity adapter exited unexpectedly");
+                component_failed = true;
+                break;
+            }
+            reason = async {
+                match &mut vrf_runtimes {
+                    Some(vrfs) => vrfs.rib_ended().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                error!(reason, "initiating shutdown: a VRF lost its routes");
                 component_failed = true;
                 break;
             }
@@ -8685,11 +8968,23 @@ async fn run<T>(
         );
     }
 
-    let (lost_families, loss_retention) = accepted_rx.as_ref().map_or_else(
-        || losses_of_stop(&local_forwarding_state, &config),
-        |accepted| losses_of_stop(&local_forwarding_state, accepted.borrow().config_ref()),
-    );
-    let loss_retention = loss_retention.max(Duration::from_secs(restart_time_secs.unwrap_or(0)));
+    let losses = gr_restart_marker_store
+        .as_ref()
+        .map_or_else(Vec::new, |store| {
+            let losses = |config: &Config| {
+                forwarding_losses(
+                    store,
+                    config,
+                    &local_forwarding_state,
+                    vrf_runtimes.as_ref(),
+                    Duration::from_secs(restart_time_secs.unwrap_or(0)),
+                )
+            };
+            accepted_rx.as_ref().map_or_else(
+                || losses(&config),
+                |accepted| losses(accepted.borrow().config_ref()),
+            )
+        });
     let mut written_marker = None;
     if !initial_peer_boot_failed && let Some(restart_time_secs) = restart_time_secs {
         let restart_duration = Duration::from_secs(restart_time_secs);
@@ -8781,12 +9076,7 @@ async fn run<T>(
     }
     // Unlike the marker also after a failed start: the teardown below is the
     // same, and removes kernel routes that a crash had left behind.
-    persist_forwarding_loss(
-        gr_restart_marker_store.as_ref(),
-        lost_families,
-        loss_retention,
-    )
-    .await;
+    persist_forwarding_loss(losses.clone()).await;
     // ADR-0080: fence in-flight EVPN runtime applies out of the teardown.
     // Applies run on detached tasks (a dropped or aborted caller cannot
     // cancel them mid-converge), so taking the apply lock here waits for
@@ -8840,8 +9130,18 @@ async fn run<T>(
     // Wait for the RIB's own withdrawal attempts before the peer manager
     // starts closing sessions: a session stops draining at an empty queue.
     // This does not wait for socket writes or guarantee channel space.
-    let begin_close =
-        begin_rib_outbound_close(&rib_tx, RIB_BEGIN_CLOSE_DEADLINE, &stop_waiting).await;
+    let vrfs_closing = shutdown_wait(Some(RIB_BEGIN_CLOSE_DEADLINE), &stop_waiting, async {
+        if let Some(vrfs) = &mut vrf_runtimes {
+            vrfs.begin_close().await;
+        }
+    });
+    let (begin_close, vrfs_closing) = tokio::join!(
+        begin_rib_outbound_close(&rib_tx, RIB_BEGIN_CLOSE_DEADLINE, &stop_waiting),
+        vrfs_closing,
+    );
+    if let Some(reason) = vrfs_closing.abandoned() {
+        warn!(reason, "stopped waiting for the outbound close of a VRF");
+    }
     match begin_close {
         ShutdownWait::Completed(true) => {}
         ShutdownWait::Completed(false) => {
@@ -8949,6 +9249,16 @@ async fn run<T>(
         rib_tx.send(RibUpdate::CloseOutbound),
     )
     .await;
+    if let Some(vrfs) = &vrf_runtimes {
+        let closed = shutdown_wait(
+            Some(RIB_BEGIN_CLOSE_DEADLINE),
+            &stop_waiting,
+            vrfs.close_outbound(),
+        );
+        if let Some(reason) = closed.await.abandoned() {
+            warn!(reason, "the RIB of a VRF did not take the outbound close");
+        }
+    }
     if !matches!(outbound_closed, ShutdownWait::Completed(Ok(()))) {
         warn!(
             "the RIB did not take the outbound close; neighbors may be sent withdrawals for sessions closed before theirs"
@@ -8965,12 +9275,7 @@ async fn run<T>(
         let renewed = renew_gr_restart_marker(store, duration, generation).await;
         marker_renewed = renewed.is_ok();
     }
-    persist_forwarding_loss(
-        gr_restart_marker_store.as_ref(),
-        lost_families,
-        loss_retention,
-    )
-    .await;
+    persist_forwarding_loss(losses).await;
     // Without the marker the next start is not a restart to the neighbors, so
     // they must not keep routes for it.
     if restart_prepared && !marker_renewed {
@@ -8981,6 +9286,10 @@ async fn run<T>(
     }
     if restart_prepared && let Some(handle) = &fib_runtime_handle {
         handle.keep_routes();
+    }
+    #[cfg(target_os = "linux")]
+    if restart_prepared && let Some(vrfs) = &vrf_runtimes {
+        vrfs.keep_routes();
     }
     if restart_prepared {
         info!(
@@ -9052,9 +9361,20 @@ async fn run<T>(
 
     // 2.45 Drain daemon-owned ADR-0061 general FIB routes. This is
     // local kernel state only, so it does not need live BGP sessions.
-    if let Some(handle) = fib_runtime_handle {
-        handle.shutdown_with_budget(service_stop).await;
-    }
+    let vrf_writers_stop = async {
+        #[cfg(target_os = "linux")]
+        if let Some(vrfs) = &mut vrf_runtimes {
+            vrfs.shut_down_writers(service_stop).await;
+        }
+    };
+    tokio::join!(
+        async {
+            if let Some(handle) = fib_runtime_handle {
+                handle.shutdown_with_budget(service_stop).await;
+            }
+        },
+        vrf_writers_stop
+    );
 
     // Drain BFD sessions (emits AdminDown so peers go Down promptly).
     info!("draining BFD sessions");
@@ -12272,9 +12592,7 @@ mod tests {
         };
         let ordered_stages = [
             find("_evpn_apply_fence_guard = evpn_apply_fence"),
-            find(
-                "begin_rib_outbound_close(&rib_tx, RIB_BEGIN_CLOSE_DEADLINE, &stop_waiting).await",
-            ),
+            find("begin_rib_outbound_close(&rib_tx, RIB_BEGIN_CLOSE_DEADLINE, &stop_waiting)"),
             find(
                 "if let Some(handle) = evpn_originator_handle {\n        info!(\"draining EVPN originator\");\n        handle.shutdown().await;",
             ),
@@ -13716,6 +14034,89 @@ mod tests {
         assert_eq!(expired.kernel_families(), []);
     }
 
+    /// A kernel table that leaves the file while the daemon is down: only the
+    /// neighbors of its VRF learn that forwarding did not survive.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_vrf_remembers_its_own_forwarding_loss() {
+        use rustbgpd_transport::LocalForwardingState;
+        let config = |tables: &str| -> Config {
+            let vrfs = ["blue", "red"].map(|vrf| {
+                format!(
+                    "[[vrfs]]\nname='{vrf}'\ndevice='{vrf}0'\ntable_id={}\n",
+                    vrf.len()
+                )
+            });
+            toml::from_str(&format!(
+                "[global]\nasn=65001\nrouter_id='10.0.0.1'\nlisten_port=179\n\
+                 [global.telemetry]\nlog_format='json'\n\
+                 [[neighbors]]\naddress='192.0.2.1'\nremote_asn=65002\n{}{tables}",
+                vrfs.concat()
+            ))
+            .unwrap()
+        };
+        let (_dir, store) = marker_store();
+        let start = |config: &Config| {
+            let (now, metrics) = (tokio::time::Instant::now(), BgpMetrics::new());
+            let until = now.into_std() + loss_retention(config);
+            let global = forwarding_state::ForwardingState::new(config)
+                .with_restart_loss(store.restart_loss(until));
+            let losses = (config.plain_vrfs())
+                .map(|vrf| store.for_vrf(&vrf.name).restart_loss(until))
+                .collect();
+            let (vrfs, _) = start_vrfs(config, &[], &metrics, now, None, None, losses).unwrap();
+            (global, vrfs)
+        };
+        let families = |(global, vrfs): &(_, vrf_runtime::VrfRuntimes)| {
+            let global: &forwarding_state::ForwardingState = global;
+            let vrfs = vrfs
+                .tables()
+                .map(|(_, vrf)| vrf.forwarding_state.kernel_families());
+            std::iter::once(global.kernel_families())
+                .chain(vrfs)
+                .collect::<Vec<_>>()
+        };
+        let ipv4 = vec![(Afi::Ipv4, Safi::Unicast)];
+        let expected = [vec![], ipv4, vec![]];
+
+        let with_table =
+            config("[[fib_tables]]\nname='b'\nvrf='blue'\nmetric=20\nfamilies=['ipv4_unicast']\n");
+        let before = start(&with_table);
+        assert_eq!(families(&before), expected);
+        // Each table has the longest time that its own sessions promised.
+        let (_, blue) = before.1.tables().next().unwrap();
+        (blue.forwarding_state).advertise_retention(Duration::from_mins(62));
+        let losses = forwarding_losses(
+            &store,
+            &with_table,
+            &before.0,
+            Some(&before.1),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            losses.iter().map(|l| l.retention).collect::<Vec<_>>(),
+            [2, 62, 2].map(Duration::from_mins)
+        );
+        persist_forwarding_loss(losses).await;
+        let later = StdInstant::now() + Duration::from_mins(90);
+        let inherited = store.for_vrf("blue").inherited_losses(later);
+        assert!(inherited[0].unwrap() > StdInstant::now() + Duration::from_mins(61));
+
+        let without = config("");
+        let after = start(&without);
+        assert_eq!(families(&after), expected);
+        // A second stop has nothing new to record.
+        let losses = forwarding_losses(&store, &without, &after.0, Some(&after.1), Duration::ZERO);
+        assert!(losses.iter().all(|loss| loss.families == [false; 4]));
+        // Routes that the cleanup of this start takes out count for their VRF.
+        let (_, red) = after.1.tables().nth(1).unwrap();
+        red.forwarding_state.record_fib_recovery([false, true]);
+        let recorded =
+            |store: &GrRestartMarkerStore| store.loss_file(LOSS_FILES[1]).read().unwrap().is_some();
+        assert!(recorded(&store.for_vrf("red")));
+        assert!(!recorded(&store.for_vrf("blue")) && !recorded(&store));
+    }
+
     /// A prepared restart on a disk that hangs while a loss file is written:
     /// the stop goes on, and the renewal of the marker does not wait for it.
     #[tokio::test]
@@ -13735,7 +14136,12 @@ mod tests {
         held.recv().unwrap();
         // Nothing but the time limit ends this wait.
         tokio::time::pause();
-        persist_forwarding_loss(Some(&store), [false, true, false, false], duration).await;
+        let loss = TableLoss {
+            store: store.clone(),
+            families: [false, true, false, false],
+            retention: duration,
+        };
+        persist_forwarding_loss(vec![loss]).await;
         tokio::time::resume();
         renew_gr_restart_marker(&store, duration * 2, None)
             .await
@@ -13847,14 +14253,21 @@ mod tests {
         let first = store.loss_file(LOSS_FILES[1]).read().unwrap().unwrap();
         // The old IPv6 neighbor is still down. The new session has no LLGR.
         let both = [true, true, false, false];
-        persist_forwarding_loss(Some(&store), both, short).await;
+        let lost = |retention| {
+            vec![TableLoss {
+                store: store.clone(),
+                families: both,
+                retention,
+            }]
+        };
+        persist_forwarding_loss(lost(short)).await;
         assert_eq!(store.loss_file(LOSS_FILES[1]).read().unwrap(), Some(first));
         let next = store.inherited_losses(StdInstant::now() + long);
         assert!(next[0].unwrap() <= StdInstant::now() + short);
         assert!(next[1].unwrap() > StdInstant::now() + short);
 
         // A longer renewal must still extend the short IPv4 loss.
-        persist_forwarding_loss(Some(&store), both, long).await;
+        persist_forwarding_loss(lost(long)).await;
         let renewed = store.inherited_losses(StdInstant::now() + long);
         assert!(renewed[0].unwrap() > StdInstant::now() + short);
     }
@@ -16720,6 +17133,7 @@ peer_group = "plain"
                     min_hold_time: None,
                     address: "10.0.0.2".to_string(),
                     interface: None,
+                    vrf: None,
                     remote_asn: 65002.into(),
                     description: None,
                     peer_group: None,
@@ -16804,6 +17218,7 @@ peer_group = "plain"
                     min_hold_time: None,
                     address: "10.0.0.3".to_string(),
                     interface: None,
+                    vrf: None,
                     remote_asn: 65003.into(),
                     description: None,
                     peer_group: None,
@@ -16888,6 +17303,7 @@ peer_group = "plain"
                     min_hold_time: None,
                     address: "10.0.0.4".to_string(),
                     interface: None,
+                    vrf: None,
                     remote_asn: 65004.into(),
                     description: None,
                     peer_group: None,
@@ -17725,5 +18141,9 @@ sys_descr = ""
             eligible("graceful_restart = false", v4, ""),
             ([true, false], 0)
         );
+        // A range feeds the global table, never the one of a VRF.
+        let mut vrf_only = fib_restart_test_config("", v4, "");
+        vrf_only.fib_tables[0].vrf = Some("blue".into());
+        assert_eq!(dynamic_fib_restart(&vrf_only), ([false; 2], 0));
     }
 }

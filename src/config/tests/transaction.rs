@@ -1463,6 +1463,7 @@ fn targeted_fib_transaction_with_unchanged_external_inputs_remains_committable()
     current.fib_tables.push(FibTableConfig {
         name: "edge".to_string(),
         table_id: 1000,
+        vrf: None,
         metric: 200,
         protocol: DEFAULT_FIB_PROTOCOL,
         resolve_via_table: None,

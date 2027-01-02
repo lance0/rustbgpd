@@ -250,34 +250,45 @@ impl PeerManager {
     /// is a clean refusal, and a dequeued publication cannot be cancelled. A
     /// timer could only turn a busy but live RIB into a fence.
     async fn send_configured_owners(
-        rib_tx: mpsc::Sender<RibUpdate>,
+        ribs: Vec<mpsc::Sender<RibUpdate>>,
         receipt: PublicationReceipt,
         owners: Vec<Arc<DampeningOwner>>,
         bound: Option<std::time::Duration>,
     ) -> Result<(), PublicationError> {
-        let (reply, response) = oneshot::channel();
         let deadline = bound.map(|bound| tokio::time::Instant::now() + bound);
-        let send = rib_tx.send(RibUpdate::PublishDampeningOwners {
-            publication: receipt.0,
-            owners,
-            reply,
-        });
-        match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, send).await.map_err(|_| {
-                PublicationError::RibNotAccepted("RIB owner publication queue timed out".into())
-            })?,
-            None => send.await,
+        for rib_tx in ribs {
+            let (reply, response) = oneshot::channel();
+            let send = rib_tx.send(RibUpdate::PublishDampeningOwners {
+                publication: receipt.0,
+                owners: owners.clone(),
+                reply,
+            });
+            match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, send).await.map_err(|_| {
+                    PublicationError::RibNotAccepted("RIB owner publication queue timed out".into())
+                })?,
+                None => send.await,
+            }
+            .map_err(|error| PublicationError::RibNotAccepted(error.to_string()))?;
+            let reply = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, response)
+                    .await
+                    .map_err(|_| PublicationError::RibAcknowledgementLost)?,
+                None => response.await,
+            };
+            reply
+                .map_err(|_| PublicationError::RibAcknowledgementLost)?
+                .map_err(|error| PublicationError::RibRejected(error.to_string()))?;
         }
-        .map_err(|error| PublicationError::RibNotAccepted(error.to_string()))?;
-        let reply = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, response)
-                .await
-                .map_err(|_| PublicationError::RibAcknowledgementLost)?,
-            None => response.await,
-        };
-        reply
-            .map_err(|_| PublicationError::RibAcknowledgementLost)?
-            .map_err(|error| PublicationError::RibRejected(error.to_string()))
+        Ok(())
+    }
+
+    /// Every RIB's sender, the global one first.
+    fn all_ribs(&self) -> Vec<mpsc::Sender<RibUpdate>> {
+        std::iter::once(&self.rib_tx)
+            .chain(self.vrf_ribs.0.values().map(|rib| &rib.tx))
+            .cloned()
+            .collect()
     }
 
     pub(super) async fn publish_initial_configured_owners(&self) -> Result<(), PublicationError> {
@@ -285,7 +296,7 @@ impl PeerManager {
             return Ok(());
         }
         Self::send_configured_owners(
-            self.rib_tx.clone(),
+            self.all_ribs(),
             self.configured_owners.last_publication,
             self.configured_owners
                 .committed
@@ -320,7 +331,7 @@ impl PeerManager {
                 // settlement does not queue behind post-commit export work.
                 if !self.configured_owners.publication_is_noop(&next) {
                     let send = Self::send_configured_owners(
-                        self.rib_tx.clone(),
+                        self.all_ribs(),
                         receipt,
                         next.values()
                             .map(|entry| Arc::clone(&entry.owner))

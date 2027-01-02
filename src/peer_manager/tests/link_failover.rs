@@ -254,8 +254,12 @@ async fn inbound_link_local_matches_the_current_interface_index() {
     let (key, _tx) = insert_recreated_link_local_peer(&mut mgr, "eth1", handle);
     let new: SocketAddr = "[fe80::2%9]:40000".parse().unwrap();
     let stale: SocketAddr = "[fe80::2%4]:40000".parse().unwrap();
-    assert_eq!(mgr.inbound_peer_key(new), Some(key.clone()));
-    assert_eq!(mgr.inbound_peer_key(stale), None, "the old index is gone");
+    assert_eq!(mgr.inbound_peer_key(new, None), Some(key.clone()));
+    assert_eq!(
+        mgr.inbound_peer_key(stale, None),
+        None,
+        "the old index is gone"
+    );
 
     mgr.adopt_inbound_link_local_scope(&key, new);
     let transport = &mgr.peers[&key].transport_config;
@@ -277,7 +281,7 @@ async fn inbound_link_local_does_not_match_a_missing_interface() {
             0,
             scope,
         ));
-        assert_eq!(mgr.inbound_peer_key(addr), None);
+        assert_eq!(mgr.inbound_peer_key(addr, None), None);
     }
 }
 
@@ -687,7 +691,7 @@ async fn startup_defers_missing_link_local_neighbor_while_numbered_peer_establis
     assert_eq!(ll_transport.peer_scope_id, None);
     assert!(ll_transport.peer.link_local_next_hop);
     let arrived: SocketAddr = "[fe80::1%9]:40000".parse().unwrap();
-    assert_eq!(mgr.inbound_peer_key(arrived), None);
+    assert_eq!(mgr.inbound_peer_key(arrived, None), None);
 
     let mut hot_neighbor = config.neighbors[1].clone();
     hot_neighbor.description = Some("still-deferred".to_string());
@@ -702,7 +706,7 @@ async fn startup_defers_missing_link_local_neighbor_while_numbered_peer_establis
     let mut outbound_probe = mgr.peers[&ll_key].transport_config.clone();
     assert_eq!(outbound_probe.refresh_link_local_scope(), Ok(true));
     assert_eq!(outbound_probe.peer_scope_id, Some(9));
-    assert_eq!(mgr.inbound_peer_key(arrived), Some(ll_key.clone()));
+    assert_eq!(mgr.inbound_peer_key(arrived, None), Some(ll_key.clone()));
     mgr.adopt_inbound_link_local_scope(&ll_key, arrived);
     let updated = &mgr.peers[&ll_key].transport_config;
     assert_eq!(updated.peer_scope_id, Some(9));

@@ -9946,6 +9946,7 @@ async fn steady_state_listener_gtsm_update_completes_under_full_accept_and_forwa
                     peer_addr: conn.peer_addr,
                     tcp_ao_info: conn.tcp_ao_info,
                     tcp_ao_generation: conn.tcp_ao_generation,
+                    vrf: None,
                 })
                 .await;
         }
@@ -10399,6 +10400,7 @@ async fn inbound_only_gtsm_neighbor_binds_on_second_connection_after_async_selec
             peer_addr: source,
             tcp_ao_info: None,
             tcp_ao_generation: None,
+            vrf: None,
         })
         .await
         .expect("send AcceptInbound");
@@ -10546,6 +10548,7 @@ async fn unbound_recreated_interface_clears_stale_gtsm_selector() {
         peer_addr: SocketAddr::V6(std::net::SocketAddrV6::new(ll(2), 50179, 0, 7)),
         tcp_ao_info: None,
         tcp_ao_generation: None,
+        vrf: None,
     })
     .await
     .expect("send AcceptInbound");

@@ -135,6 +135,32 @@ pub(super) struct BfdCoupling {
     pub(super) pending_probes: Vec<BfdSessionParams>,
 }
 
+/// Names a neighbor to the BFD roster, which knows neighbors by address and
+/// holds those of the global table only: a neighbor in a VRF has no BFD
+/// session, whatever a neighbor at the same address has.
+pub(super) trait BfdPeer {
+    fn bfd_address(self) -> Option<IpAddr>;
+}
+
+impl BfdPeer for &PeerKey {
+    fn bfd_address(self) -> Option<IpAddr> {
+        self.vrf.is_none().then_some(self.address)
+    }
+}
+
+/// An address the roster itself holds.
+impl BfdPeer for IpAddr {
+    fn bfd_address(self) -> Option<IpAddr> {
+        Some(self)
+    }
+}
+
+impl BfdPeer for &IpAddr {
+    fn bfd_address(self) -> Option<IpAddr> {
+        Some(*self)
+    }
+}
+
 impl PeerManager {
     /// Attach the BFD coupling channels (ADR-0067 step 4). Called once at
     /// startup, including when no neighbor yet configures BFD.
@@ -576,7 +602,10 @@ impl PeerManager {
     /// Remove a dynamic session's BFD session once no dynamic peer at `peer`
     /// remains; a dynamic peer kept disabled keeps it, drained. A no-op for
     /// an address that registered none.
-    pub(super) fn release_dynamic_bfd(&mut self, peer: IpAddr) {
+    pub(super) fn release_dynamic_bfd(&mut self, peer: impl BfdPeer) {
+        let Some(peer) = peer.bfd_address() else {
+            return;
+        };
         let remaining = self
             .peers
             .get(&rustbgpd_api::peer_types::PeerKey::new(peer, None, None))
@@ -824,7 +853,10 @@ impl PeerManager {
 
     /// Tell the session that replaced `peer`'s crashed one that BFD failed,
     /// if nothing has ended that failure since.
-    pub(super) fn repeat_bfd_down(&mut self, peer: IpAddr) {
+    pub(super) fn repeat_bfd_down(&mut self, peer: impl BfdPeer) {
+        let Some(peer) = peer.bfd_address() else {
+            return;
+        };
         if self.bfd_hold(peer) == Some(BfdHold::Failure)
             && self.bfd_event_peer(peer).is_some()
             && let Err(error) = self.enqueue_bfd_command(peer, BfdIntent::Down)
@@ -935,7 +967,8 @@ impl PeerManager {
     /// A directly admitted Start also supersedes a command the session's
     /// queue refused earlier, including a Down overridden by operator enable.
     pub(super) fn bfd_start_admitted(&mut self, peer: &PeerKey) {
-        if let Some(coupling) = self.bfd_coupling.as_mut()
+        if peer.vrf.is_none()
+            && let Some(coupling) = self.bfd_coupling.as_mut()
             && coupling
                 .configured
                 .get(&peer.address)
@@ -1003,7 +1036,10 @@ impl PeerManager {
     /// delivery was still being retried, or a relaxed strict hold. Inside a
     /// generation its commit or abort settles the hold, and only the retry
     /// moves.
-    pub(super) fn keep_bfd_hold_across_replacement(&mut self, peer: IpAddr) {
+    pub(super) fn keep_bfd_hold_across_replacement(&mut self, peer: impl BfdPeer) {
+        let Some(peer) = peer.bfd_address() else {
+            return;
+        };
         let Some(coupling) = self.bfd_coupling.as_ref() else {
             return;
         };
@@ -1289,7 +1325,10 @@ impl PeerManager {
     /// and republish the desired set. Disable also retires a pending retry,
     /// except inside a generation: its undo can enable the same session again,
     /// which is then still owed what the full queue refused.
-    pub(super) fn set_bfd_peer_disabled(&mut self, peer: IpAddr, disabled: bool) {
+    pub(super) fn set_bfd_peer_disabled(&mut self, peer: impl BfdPeer, disabled: bool) {
+        let Some(peer) = peer.bfd_address() else {
+            return;
+        };
         if disabled && !self.bfd_coupling.as_ref().is_some_and(|c| c.reloading) {
             self.cancel_bfd_retry(peer, None);
         }
@@ -1364,7 +1403,8 @@ impl PeerManager {
         let Some(c) = &self.bfd_coupling else {
             return false;
         };
-        c.held_down.get(&peer.address) == Some(&BfdHold::Failure)
+        peer.vrf.is_none()
+            && c.held_down.get(&peer.address) == Some(&BfdHold::Failure)
             && c.configured.get(&peer.address).is_some_and(|current| {
                 current.matches_interface(peer)
                     && (c.rollback_lookup
@@ -1380,15 +1420,21 @@ impl PeerManager {
     /// inbound connection must be dropped rather than establishing). Distinct
     /// from [`Self::bfd_should_withhold`] (the add/enable-time decision): an
     /// *established* strict peer can outlive its admission permit.
-    pub(super) fn bfd_withholding(&self, peer: &IpAddr) -> bool {
-        self.bfd_hold(*peer).is_some()
+    pub(super) fn bfd_withholding<P>(&self, peer: &P) -> bool
+    where
+        for<'a> &'a P: BfdPeer,
+    {
+        (peer.bfd_address()).is_some_and(|peer| self.bfd_hold(peer).is_some())
     }
 
     fn bfd_hold(&self, peer: IpAddr) -> Option<BfdHold> {
         self.bfd_coupling.as_ref()?.held_down.get(&peer).copied()
     }
 
-    pub(super) fn recheck_bfd_permission(&mut self, peer: IpAddr) {
+    pub(super) fn recheck_bfd_permission(&mut self, peer: impl BfdPeer) {
+        let Some(peer) = peer.bfd_address() else {
+            return;
+        };
         self.publish_bfd_scope(peer, None);
         self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
         if let Some(c) = self.bfd_coupling.as_mut() {
@@ -1399,7 +1445,10 @@ impl PeerManager {
     /// Mark a strict peer's BGP session as withheld (pre-held) at add time so
     /// the first BFD Up releases it through the normal `handle_bfd_state_change`
     /// up→start path. No-op when coupling is off.
-    pub(super) fn mark_bfd_withheld(&mut self, peer: IpAddr) {
+    pub(super) fn mark_bfd_withheld(&mut self, peer: impl BfdPeer) {
+        let Some(peer) = peer.bfd_address() else {
+            return;
+        };
         self.publish_bfd_scope(peer, None);
         self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
         if let Some(c) = self.bfd_coupling.as_mut() {
@@ -2028,7 +2077,7 @@ fn accepted_range<'a>(
 
 impl BfdSessionParams {
     fn matches_interface(&self, key: &PeerKey) -> bool {
-        self.peer_interface == key.interface.as_deref().unwrap_or_default()
+        key.vrf.is_none() && self.peer_interface == key.interface.as_deref().unwrap_or_default()
     }
 }
 

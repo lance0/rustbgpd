@@ -775,11 +775,12 @@ fn neighbor_and_group_records(doc: &Document<String>) -> Vec<(String, &dyn Table
         .filter_map(|value| Some(value.as_inline_table()? as &dyn TableLike));
     let named = |neighbor: &'_ dyn TableLike| {
         let text = |key| neighbor.get(key).and_then(Item::as_str);
+        let vrf = text("vrf");
         match (text("address").unwrap_or_default(), text("interface")) {
             ("", Some(interface)) => format!("neighbor interface {interface}"),
             (address, interface) => format!(
                 "neighbor {}",
-                super::scoped_neighbor_label((address, interface, None))
+                super::scoped_neighbor_label((address, interface, vrf))
             ),
         }
     };
@@ -858,12 +859,13 @@ fn neighbor_record_matches(neighbor: &toml_edit::Table, label: &str) -> bool {
         .and_then(toml_edit::Item::as_str)
         .unwrap_or_default();
     let interface = neighbor.get("interface").and_then(toml_edit::Item::as_str);
+    let vrf = neighbor.get("vrf").and_then(toml_edit::Item::as_str);
     if address.is_empty()
         && let Some(interface) = interface
     {
         label.strip_prefix("interface ") == Some(interface)
     } else {
-        super::scoped_neighbor_label((address, interface, None)) == label
+        super::scoped_neighbor_label((address, interface, vrf)) == label
     }
 }
 

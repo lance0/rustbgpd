@@ -1851,11 +1851,11 @@ chain, etc.).
 | Neighbor add/delete via gRPC | Config file (atomic write) | Serialized with SIGHUP. A staging refusal leaves the peer alone. If publication fails after the peer change, the [daemon stops](#runtime-changes-rewrite-the-config-file) | Deletes the whole config file, not only this change: the running daemon keeps its configuration but refuses reloads and config writes, and the next start fails |
 | Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Same as neighbor add/delete, including a stop if publication fails after the range changes | Same as above |
 | GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown; read at startup | The next start is a cold start: no restart bit, and route selection does not wait for End-of-RIB |
-| Forwarding loss | `<runtime_state_dir>/gr-loss-{ipv4,ipv6,evpn,vpn}.toml` | When the daemon stops, or cleans up at startup, and it forwarded for the family; keeps the forwarding bits clear while neighbors may hold the old routes | If the table, EVPN instance or VRF is also gone from the config, the next OPEN claims that forwarding survived |
+| Forwarding loss | `<runtime_state_dir>/gr-loss-{ipv4,ipv6,evpn,vpn}.toml`, and `gr-loss-{ipv4,ipv6}-vrf-NAME.toml` for a VRF with BGP neighbors | When the daemon stops, or cleans up at startup, and it forwarded for the family; keeps the forwarding bits clear while neighbors may hold the old routes | If the table, EVPN instance or VRF is also gone from the config, the next OPEN claims that forwarding survived |
 | GR write check | `<runtime_state_dir>/gr-restart-check.toml` | Temporary write by `prepare-restart` | No restart state. Startup reads only `gr-restart.toml` |
 | Config plan uploads | `<runtime_state_dir>/stream-plan-v1/` | Created at startup, mode `0700`. Holds the candidate of `rbgp config plan` or `rbgp config apply` while the daemon reads it, in a file that is already unlinked. After a restart the folder is used again; its plan tokens are forgotten. An empty `.candidate-*` file left by a crash is never read | While stopped: created again at start. While running: these commands fail until the daemon restarts |
 | Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot | No effect on routing or startup |
-| General FIB receipt | `<runtime_state_dir>/fib-owned.json` | [Kernel route records](configuration.md#kernel-route-records), including pending installs and replacements | Without the receipt, the next start treats remaining routes as foreign |
+| General FIB receipt | `<runtime_state_dir>/fib-owned.json`, and `fib-owned-vrf-NAME.json` for a VRF with BGP neighbors | [Kernel route records](configuration.md#kernel-route-records), including pending installs and replacements | Without the receipt, the next start treats remaining routes as foreign |
 | General FIB changes | `<runtime_state_dir>/fib-owned.json.delta` | Changes since the full receipt. Keep the files together | Without the delta, the next start can miss new or changed routes. See [rollback](../how-to/deployment.md#rollback-with-kernel-route-tables) |
 | Stale FIB changes | `<runtime_state_dir>/fib-owned.json.delta.stale` | Unusable or superseded changes | Diagnostic only |
 | Stale FIB receipt | `<runtime_state_dir>/fib-owned.json.stale` | Unusable receipt or a copy from before a table change | Diagnostic only |
@@ -2122,10 +2122,12 @@ installer from the file while the daemon is down does not restore forwarding.
 The daemon records affected families in `gr-loss-{ipv4,ipv6,evpn,vpn}.toml`
 in the runtime state directory before teardown or recovery cleanup. Keep
 these files with the restart marker. A second crash does not erase the
-record. Each loss lasts as long as a neighbor may hold the old routes:
-`gr_restart_time` plus `llgr_stale_time`, the longest of all neighbors in the
-config and in the OPENs that the daemon sent since its start. A later stop, a
-host reboot or shorter timers in the new config never shorten it. After a
+record. A [VRF with BGP neighbors](configuration.md#bgp-neighbors-in-a-vrf)
+has files of its own, `gr-loss-{ipv4,ipv6}-vrf-NAME.toml`. Each loss lasts as
+long as a neighbor may hold the old routes: `gr_restart_time` plus
+`llgr_stale_time`, the longest of all neighbors in the config and in the OPENs
+that the daemon sent in that VRF or outside VRFs since its start. A later stop,
+a host reboot or shorter timers in the new config never shorten it. After a
 crash only the timers of the new config are known. Removing the last FIB table
 of a family, EVPN instance or SRv6 VRF while the daemon runs records such a
 loss too: a neighbor that is down then misses the withdrawals. The daemon

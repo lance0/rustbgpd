@@ -876,14 +876,9 @@ impl Neighbor {
         self.address.is_empty() && self.interface.is_some()
     }
 
-    /// Name of the neighbor's VRF, `None` for the global table. No setting
-    /// names one yet.
-    #[expect(
-        clippy::unused_self,
-        reason = "every caller that builds a neighbor key already asks the neighbor"
-    )]
+    /// Name of the neighbor's VRF, `None` for the global table.
     pub(crate) fn vrf_name(&self) -> Option<&str> {
-        None
+        self.vrf.as_deref()
     }
 
     /// [`Self::vrf_name`], as a runtime neighbor key holds it.
@@ -899,6 +894,15 @@ impl Neighbor {
     /// Whether this entry configures `peer`, whose address reads `address`.
     pub(crate) fn is_peer(&self, peer: &PeerKey, address: &str) -> bool {
         super::neighbor_key(self) == (address, peer.interface.as_deref(), peer.vrf.as_deref())
+    }
+
+    /// How log lines name the neighbor in their `peer` field, as
+    /// [`PeerKey::log_name`](rustbgpd_api::peer_types::PeerKey::log_name).
+    pub(crate) fn log_name(&self) -> std::borrow::Cow<'_, str> {
+        match self.vrf_name() {
+            None => self.address.as_str().into(),
+            Some(_) => self.label().into(),
+        }
     }
 
     /// Operator name for messages: the scoped address, or `interface <name>`.
