@@ -867,9 +867,10 @@ class Soak(ch.History):
                 yield entry["index"], m
 
     def op_rollback(self, r):
-        rows = [*self.older_rows()]
+        rows, applied = [*self.older_rows()], set()
         if not rows:
             self.op_apply(r)
+            applied = {*self.announced}  # commit() below keeps only what the rollback resets
             rows = [*self.older_rows()]
         index, m = r.choice([x for x in rows if flips(self.model, x[1])] or rows)
         self.plan(m)
@@ -880,7 +881,9 @@ class Soak(ch.History):
             self.note(" rollback", index, rc, (out + err)[-600:])
             return rc == 0
 
-        return self.commit(m, ["rollback"], rollback)
+        info = self.commit(m, ["rollback"], rollback)
+        self.announced |= applied
+        return info
 
     def rows_moved(self):
         """Rows announced and withdrawn so far for each kind of client, in the last of its families."""
