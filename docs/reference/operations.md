@@ -1637,8 +1637,8 @@ and a sanitized target. When the config file does not load, `rbgp reload` and
 `rbgp config last-reload` print the file, line, column, and message, with the
 suggested key for a misspelled one. They never quote the file, and a quoted value
 in a message shows as `"..."`; numbers, key names, and neighbor addresses stay.
-The daemon log and `rustbgpd --check` show the line itself. The RPC carries this
-text as `failure_detail`, and `--json` leaves it out. The read-only outside-v1 `GetLastSighupReload` RPC
+The daemon log and `rustbgpd --check` show the line itself. The RPC and
+`--json` carry this text as `failure_detail`. The read-only outside-v1 `GetLastSighupReload` RPC
 retains one record in memory; restart clears it. Only a settled reload
 publishes a record, and each settled reload replaces the previous one; a
 coalesced notification publishes none of its own. The record's
@@ -2862,9 +2862,11 @@ rbgp --json neighbor <addr>
 ```
 
 Human output shows a latched neighbor's state as `Idle (PfxCt)` and reports
-`Admin State` (`latched down after max-prefix shutdown`), `Max-Prefix Action`
-(`shutdown` or `restart`), the configured `Max-Prefix Restart`, an active
-`Max-Prefix Hold-Down` countdown, and `Last Error`. The JSON equivalents are
+`Admin State` (`latched down after max-prefix shutdown`), the configured
+`Max-Prefix Action` (`shutdown`, `block` or `warning`), the configured
+`Max-Prefix Restart`, an active `Max-Prefix Hold-Down` countdown, and
+`Last Error`. JSON keeps the effective disposition in `max_prefix_action`
+(`restart` while a timed shutdown attempt is armed):
 `admin_state` (`max_prefix_latched`), `max_prefix_action`,
 `max_prefix_restart_seconds`, `max_prefix_restart_remaining_millis`, and
 `last_error`. A configured timer has an armed attempt only while the remaining
@@ -6182,16 +6184,19 @@ For a stopped daemon, include the service manager's exit reason.
 <!-- rbgp-cli-conformance -->
 ```bash
 rbgp neighbor          # summary table (alias: rbgp summary)
-rbgp neighbor --wide   # adds Source, MsgRcvd, MsgSent, Flaps, RRC, Slow, State/PfxRcd
+rbgp neighbor --wide   # adds Source, MsgRcvd, MsgSent, Flaps, RRC, Slow, PfxRcd
+rbgp summary --state not-established   # or --peer-group NAME
 ```
 
 `--wide` adds a `Source` column before the classic vendor summary columns.
 Static peers say `static`; dynamic peers name the canonical accepted prefix and
 peer group captured at connection time, never a guess from the current
 matcher. The remaining columns are total messages received/sent (all
-types), flap count, an RR-client marker, and the overloaded `State/PfxRcd`
-column (a number means Established and shows the prefixes received). Its
-`Slow` column marks a slow-but-established peer with `!`. Display-only: JSON is
+types), flap count, an RR-client marker, and `PfxRcd`, which shows the received
+prefix count when Established and `-` otherwise. Its
+`Slow` column marks a slow-but-established peer with `!`. Long descriptions are
+cut to 32 columns in the table; JSON keeps the full text. `--state` and
+`--peer-group` filter the list before either output form. Display-only: JSON is
 unaffected by `--wide` and may omit optional false healthy-state fields.
 The same captured value appears as `Peer Source` in
 `rbgp neighbor <address>` and as `Source` in the TUI peer detail.

@@ -241,19 +241,133 @@ pub fn colored_event_type(event_type: &str) -> String {
     }
 }
 
-/// Map address family string to proto enum value.
-pub fn parse_family(family: &str) -> Option<i32> {
-    match family {
-        "ipv4_unicast" | "ipv4" => Some(proto::AddressFamily::Ipv4Unicast as i32),
-        "ipv6_unicast" | "ipv6" => Some(proto::AddressFamily::Ipv6Unicast as i32),
-        "ipv4_flowspec" => Some(proto::AddressFamily::Ipv4Flowspec as i32),
-        "ipv6_flowspec" => Some(proto::AddressFamily::Ipv6Flowspec as i32),
-        "l3vpn_ipv4_flowspec" => Some(proto::AddressFamily::L3vpnIpv4Flowspec as i32),
-        "l3vpn_ipv6_flowspec" => Some(proto::AddressFamily::L3vpnIpv6Flowspec as i32),
-        "bgpls" | "bgp_ls" | "linkstate" => Some(proto::AddressFamily::BgpLs as i32),
-        "bgpls_vpn" | "bgp_ls_vpn" | "linkstate_vpn" => Some(proto::AddressFamily::BgpLsVpn as i32),
-        _ => None,
+/// Canonical families accepted by unicast-only commands.
+pub const UNICAST_FAMILIES: &[&str] = &["ipv4_unicast", "ipv6_unicast"];
+/// Canonical VPN families accepted by `rib vpn`.
+pub const VPN_FAMILIES: &[&str] = &["l3vpn_ipv4_unicast", "l3vpn_ipv6_unicast"];
+/// Canonical labeled-unicast families accepted by `rib labeled`.
+pub const LABELED_FAMILIES: &[&str] = &["ipv4_labeled_unicast", "ipv6_labeled_unicast"];
+/// Canonical BGP-LS families accepted by `rib bgpls`.
+pub const BGPLS_FAMILIES: &[&str] = &["linkstate", "linkstate_vpn"];
+/// Canonical FlowSpec families accepted by `flowspec`.
+pub const FLOWSPEC_FAMILIES: &[&str] = &[
+    "ipv4_flowspec",
+    "ipv6_flowspec",
+    "l3vpn_ipv4_flowspec",
+    "l3vpn_ipv6_flowspec",
+];
+/// Alternative spellings accepted for a canonical family label.
+pub const FAMILY_ALIASES: &[(&str, &str)] = &[
+    ("ipv4", "ipv4_unicast"),
+    ("ipv6", "ipv6_unicast"),
+    ("vpnv4", "l3vpn_ipv4_unicast"),
+    ("vpn_ipv4", "l3vpn_ipv4_unicast"),
+    ("vpnv6", "l3vpn_ipv6_unicast"),
+    ("vpn_ipv6", "l3vpn_ipv6_unicast"),
+    ("labeled-v4", "ipv4_labeled_unicast"),
+    ("labeled-ipv4", "ipv4_labeled_unicast"),
+    ("labeled-v6", "ipv6_labeled_unicast"),
+    ("labeled-ipv6", "ipv6_labeled_unicast"),
+    ("bgpls", "linkstate"),
+    ("bgp_ls", "linkstate"),
+    ("bgpls_vpn", "linkstate_vpn"),
+    ("bgp_ls_vpn", "linkstate_vpn"),
+    ("evpn", "l2vpn_evpn"),
+];
+
+/// Resolve one `--family` spelling, canonical or alias, to its configured label.
+pub fn canonical_family(family: &str) -> Option<&'static str> {
+    if let Some(&(label, _, _)) = rustbgpd_wire::CONFIGURED_FAMILIES
+        .iter()
+        .find(|(label, _, _)| *label == family)
+    {
+        return Some(label);
     }
+    FAMILY_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == family)
+        .map(|(_, canonical)| *canonical)
+}
+
+fn family_from_canonical(canonical: &str) -> Option<i32> {
+    use proto::AddressFamily as Family;
+    let family = match canonical {
+        "ipv4_unicast" => Family::Ipv4Unicast,
+        "ipv6_unicast" => Family::Ipv6Unicast,
+        "ipv4_flowspec" => Family::Ipv4Flowspec,
+        "ipv6_flowspec" => Family::Ipv6Flowspec,
+        "l3vpn_ipv4_flowspec" => Family::L3vpnIpv4Flowspec,
+        "l3vpn_ipv6_flowspec" => Family::L3vpnIpv6Flowspec,
+        "l2vpn_evpn" => Family::L2vpnEvpn,
+        "linkstate" => Family::BgpLs,
+        "linkstate_vpn" => Family::BgpLsVpn,
+        "l3vpn_ipv4_unicast" => Family::L3vpnIpv4Unicast,
+        "l3vpn_ipv6_unicast" => Family::L3vpnIpv6Unicast,
+        "ipv4_labeled_unicast" => Family::Ipv4LabeledUnicast,
+        "ipv6_labeled_unicast" => Family::Ipv6LabeledUnicast,
+        "rtc" => Family::Ipv4RtConstrain,
+        _ => return None,
+    };
+    Some(family as i32)
+}
+
+/// Map an address family name or alias to its proto enum value.
+pub fn parse_family(family: &str) -> Option<i32> {
+    canonical_family(family).and_then(family_from_canonical)
+}
+
+/// Accepted names for an error message; an empty `accepted` means every family.
+pub fn accepted_family_names(accepted: &[&str]) -> String {
+    let labels: Vec<&str> = if accepted.is_empty() {
+        rustbgpd_wire::CONFIGURED_FAMILIES
+            .iter()
+            .map(|(label, _, _)| *label)
+            .collect()
+    } else {
+        accepted.to_vec()
+    };
+    labels
+        .iter()
+        .map(|label| {
+            let aliases: Vec<&str> = FAMILY_ALIASES
+                .iter()
+                .filter(|(_, canonical)| canonical == label)
+                .map(|(alias, _)| *alias)
+                .collect();
+            if aliases.is_empty() {
+                (*label).to_string()
+            } else {
+                format!("{label} ({})", aliases.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One family-name error for every command: it names the accepted spellings.
+pub fn unknown_family_error(raw: &str, accepted: &[&str]) -> CliError {
+    let problem = match canonical_family(raw) {
+        Some(_) => "unsupported",
+        None => "unknown",
+    };
+    CliError::Argument(format!(
+        "{problem} address family: {raw}; expected one of: {}",
+        accepted_family_names(accepted)
+    ))
+}
+
+/// Resolve a family option within the command's accepted canonical families.
+pub(crate) fn family_filter(raw: &str, accepted: &[&str]) -> Result<&'static str, CliError> {
+    match canonical_family(raw) {
+        Some(canonical) if accepted.is_empty() || accepted.contains(&canonical) => Ok(canonical),
+        _ => Err(unknown_family_error(raw, accepted)),
+    }
+}
+
+/// Resolve a family option to its proto enum within the accepted families.
+pub fn parse_family_in(raw: &str, accepted: &[&str]) -> Result<i32, CliError> {
+    let canonical = family_filter(raw, accepted)?;
+    family_from_canonical(canonical).ok_or_else(|| unknown_family_error(raw, accepted))
 }
 
 /// Format an `AddressFamily` enum value as its canonical configuration label.
@@ -1131,9 +1245,8 @@ pub(crate) fn neighbor_identity(n: &proto::NeighborState) -> String {
 
 /// Print neighbor table with dynamic column widths and colored state.
 /// `wide` appends the captured peer source, classic operator columns
-/// (MsgRcvd, MsgSent, Flaps, RRC), a compact slow-peer marker, and the overloaded
-/// `State/PfxRcd` — prefixes-received count when Established, state name
-/// otherwise — as the last column.
+/// (MsgRcvd, MsgSent, Flaps, RRC), a compact slow-peer marker, and the
+/// received prefix count (or `-`) as the last column.
 pub(crate) fn write_neighbor_table<W: Write + ?Sized>(
     writer: &mut W,
     neighbors: &[proto::NeighborState],
@@ -1146,6 +1259,29 @@ pub(crate) fn write_neighbor_table<W: Write + ?Sized>(
 /// Terminal columns `text` takes; a CJK character takes two.
 fn display_width(text: &str) -> usize {
     ratatui::text::Span::raw(text).width()
+}
+
+/// Longest description shown in the neighbor table; JSON keeps the full text.
+const NEIGHBOR_DESCRIPTION_WIDTH: usize = 32;
+
+/// Cut text to at most `max_width` terminal columns, ending in `...` when cut.
+fn truncate_display(text: &str, max_width: usize) -> String {
+    if display_width(text) <= max_width {
+        return text.to_string();
+    }
+    let budget = max_width.saturating_sub(3);
+    let mut out = String::new();
+    let mut width = 0;
+    for character in text.chars() {
+        let char_width = ratatui::text::Span::raw(character.to_string()).width();
+        if width + char_width > budget {
+            break;
+        }
+        out.push(character);
+        width += char_width;
+    }
+    out.push_str("...");
+    out
 }
 
 fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> String {
@@ -1168,22 +1304,20 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
         rrc: String,
         slow: String,
         source: String,
-        state_pfx: String,
+        pfxrcd: String,
     }
 
     let rows: Vec<Row> = neighbors
         .iter()
         .map(|n| {
             let cfg = n.config.as_ref();
-            let (msg_rcvd, msg_sent, flaps, rrc, slow, state_pfx) = if wide {
-                // The classic overloaded summary column: a number means
-                // Established (prefixes received); anything else is the
-                // session state. Stale overrides — a placeholder Idle
-                // must not render as a count.
-                let state_pfx = if !n.stale && n.state == proto::SessionState::Established as i32 {
+            let (msg_rcvd, msg_sent, flaps, rrc, slow, pfxrcd) = if wide {
+                // Received prefix count only; the State column already names
+                // the session state, and a stale placeholder is not a count.
+                let pfxrcd = if !n.stale && n.state == proto::SessionState::Established as i32 {
                     n.prefixes_received.to_string()
                 } else {
-                    colored_neighbor_state(n)
+                    "-".to_string()
                 };
                 (
                     n.messages_received.to_string(),
@@ -1191,7 +1325,7 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
                     n.flap_count.to_string(),
                     if n.route_reflector_client { "*" } else { "" }.to_string(),
                     if n.slow_peer { "!" } else { "" }.to_string(),
-                    state_pfx,
+                    pfxrcd,
                 )
             } else {
                 Default::default()
@@ -1211,7 +1345,9 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
                     Some(count) if n.prefixes_sent_pending == Some(true) => format!("~{count}"),
                     Some(count) => count.to_string(),
                 },
-                desc: cfg.map(|c| c.description.clone()).unwrap_or_default(),
+                desc: cfg.map_or_else(String::new, |c| {
+                    truncate_display(&c.description, NEIGHBOR_DESCRIPTION_WIDTH)
+                }),
                 msg_rcvd,
                 msg_sent,
                 flaps,
@@ -1222,7 +1358,7 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
                 } else {
                     String::new()
                 },
-                state_pfx,
+                pfxrcd,
             }
         })
         .collect();
@@ -1264,8 +1400,8 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
         return out;
     }
 
-    // Wide: default columns in order, then the extras, with the
-    // overloaded State/PfxRcd last for maximal muscle-memory.
+    // Wide: default columns in order, then the extras, with the received
+    // prefix count last; State is never repeated there.
     let w_desc = rows
         .iter()
         .map(|r| display_width(&r.desc))
@@ -1295,7 +1431,7 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
     let _ = writeln!(
         out,
         "{:<w_addr$} {:<w_asn$} {:<w_state$} {:<w_uptime$} {:>w_rx$} {:>w_tx$} \
-         {:<w_desc$} {:<w_source$} {:>w_mr$} {:>w_ms$} {:>w_fl$} {:<3} {:<4} State/PfxRcd",
+         {:<w_desc$} {:<w_source$} {:>w_mr$} {:>w_ms$} {:>w_fl$} {:<3} {:<4} PfxRcd",
         "Neighbor",
         "AS",
         "State",
@@ -1333,7 +1469,7 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
             row.flaps,
             row.rrc,
             row.slow,
-            row.state_pfx,
+            row.pfxrcd,
         );
     }
     out
@@ -2909,17 +3045,17 @@ Neighbor    AS    State       Uptime   Rx Pfx Tx Pfx  Description
     }
 
     /// Golden wide table: default columns unchanged and in order, then
-    /// captured source, MsgRcvd/MsgSent/Flaps/RRC, a compact slow-peer marker, and the
-    /// overloaded State/PfxRcd last (prefix count when Established, state
-    /// name otherwise). Load-bearing: removing the `n.slow_peer` projection
-    /// drops the `!` from the first row and makes this golden red.
+    /// captured source, MsgRcvd/MsgSent/Flaps/RRC, a compact slow-peer marker,
+    /// and the received prefix count (or `-`) last. Load-bearing: removing
+    /// the `n.slow_peer` projection drops the `!` from the first row and
+    /// makes this golden red.
     #[test]
     fn neighbor_table_wide_golden() {
         owo_colors::set_override(false);
         let expected = "\
-Neighbor    AS    State       Uptime   Rx Pfx Tx Pfx Description    Source                                    MsgRcvd MsgSent Flaps RRC Slow State/PfxRcd
+Neighbor    AS    State       Uptime   Rx Pfx Tx Pfx Description    Source                                    MsgRcvd MsgSent Flaps RRC Slow PfxRcd
 10.0.0.1    64512 Established 01:01:40    100      5 core-rr-client dynamic (10.0.0.0/24, group core-members)    1234     567     2 *   !    100
-2001:db8::2 65001 Idle        00:00:00      0      0                static                                          0       0     9          Idle\n";
+2001:db8::2 65001 Idle        00:00:00      0      0                static                                          0       0     9          -\n";
         let mut bytes = Vec::new();
         write_neighbor_table(&mut bytes, &table_fixture(), true).unwrap();
         assert_eq!(bytes, expected.as_bytes());
@@ -2964,9 +3100,8 @@ Neighbor    AS    State       Uptime   Rx Pfx Tx Pfx Description    Source      
         }
     }
 
-    /// A stale row must never render its placeholder state as a
-    /// prefix count in State/PfxRcd, even when the placeholder says
-    /// Established.
+    /// A stale row must never render its placeholder state as a prefix
+    /// count in PfxRcd, even when the placeholder says Established.
     #[test]
     fn neighbor_table_wide_stale_overrides_pfxrcd() {
         owo_colors::set_override(false);
@@ -2974,8 +3109,26 @@ Neighbor    AS    State       Uptime   Rx Pfx Tx Pfx Description    Source      
         neighbors[0].stale = true;
         let rendered = render_neighbor_table(&neighbors, true);
         let first_row = rendered.lines().nth(1).expect("row rendered");
-        assert!(first_row.ends_with("Stale"), "got: {first_row:?}");
-        assert!(!first_row.ends_with("100"));
+        assert!(first_row.contains("Stale"), "got: {first_row:?}");
+        assert!(first_row.ends_with(" - ") || first_row.trim_end().ends_with(" -"));
+        assert!(!first_row.trim_end().ends_with("100"));
+    }
+
+    #[test]
+    fn neighbor_table_cuts_long_descriptions_only_in_text() {
+        owo_colors::set_override(false);
+        let mut peers = table_fixture();
+        let long = "x".repeat(60);
+        peers[0].config.as_mut().unwrap().description = long.clone();
+        for wide in [false, true] {
+            let rendered = render_neighbor_table(&peers, wide);
+            assert!(!rendered.contains(&long), "{rendered}");
+            assert!(
+                rendered.contains(&format!("{}...", "x".repeat(29))),
+                "{rendered}"
+            );
+        }
+        assert_eq!(peers[0].config.as_ref().unwrap().description, long);
     }
 
     fn route_fixture(stale: bool, llgr_stale: bool) -> proto::Route {
@@ -3111,6 +3264,23 @@ Neighbor    AS    State       Uptime   Rx Pfx Tx Pfx Description    Source      
             lines[3].starts_with("L   10.0.0.0/24"),
             "got: {:?}",
             lines[3]
+        );
+    }
+
+    #[test]
+    fn shared_family_parser_accepts_aliases_and_lists_accepted_names() {
+        assert_eq!(canonical_family("vpnv4"), Some("l3vpn_ipv4_unicast"));
+        assert_eq!(canonical_family("evpn"), Some("l2vpn_evpn"));
+        assert!(family_filter("vpnv4", VPN_FAMILIES).is_ok());
+        assert!(family_filter("labeled-v6", LABELED_FAMILIES).is_ok());
+        assert!(parse_family_in("bgp_ls", BGPLS_FAMILIES).is_ok());
+        assert!(family_filter("evpn", &[]).is_ok());
+        let error = family_filter("vpnv4", UNICAST_FAMILIES)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "unsupported address family: vpnv4; expected one of: ipv4_unicast (ipv4), ipv6_unicast (ipv6)"
         );
     }
 }

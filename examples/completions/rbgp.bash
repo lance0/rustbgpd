@@ -9685,12 +9685,20 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor)
-            opts="-s -j -h --wide --compare --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help add delete enable disable reset refresh-in refresh-out replay-out prefix-limits help"
+            opts="-s -j -h --wide --state --peer-group --compare --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help add delete enable disable reset refresh-in refresh-out replay-out prefix-limits help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --state)
+                    COMPREPLY=($(compgen -W "established not-established idle connect active open-sent open-confirm" -- "${cur}"))
+                    return 0
+                    ;;
+                --peer-group)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --compare)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -12503,7 +12511,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__policy__subcmd__stats)
-            opts="-s -j -h --neighbor --direction --allow-partial --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --neighbor --direction --allow-partial --all --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

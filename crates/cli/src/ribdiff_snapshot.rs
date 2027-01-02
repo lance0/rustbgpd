@@ -168,8 +168,11 @@ pub(crate) const SESSION_SCHEMA: &str = "rbgp-ribsnap/3";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum CaptureFamily {
+    #[value(name = "vpnv4", aliases = ["l3vpn_ipv4_unicast", "vpn_ipv4"])]
     Vpnv4,
+    #[value(name = "vpnv6", aliases = ["l3vpn_ipv6_unicast", "vpn_ipv6"])]
     Vpnv6,
+    #[value(name = "evpn", aliases = ["l2vpn_evpn"])]
     Evpn,
 }
 

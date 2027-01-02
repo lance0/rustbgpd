@@ -384,9 +384,11 @@ fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
     }
     let mut lines = vec![
         format!(
-            "Restart prepared. Stop the daemon with SIGTERM or SIGINT within {}. This is not the time neighbors keep routes.",
+            "Restart prepared. Stop the daemon with `systemctl restart rustbgpd` or SIGTERM/SIGINT within {}. This is not the time neighbors keep routes.",
             output::format_duration(prepared.valid_seconds.into())
         ),
+        "`rbgp shutdown` does not use this preparation. `rbgp prepare-restart --cancel` cancels it."
+            .to_owned(),
         String::new(),
         format!("{:<40} {:<13} Reason", "Neighbor", "Keeps routes"),
         "-".repeat(80),
@@ -586,7 +588,8 @@ mod tests {
         assert_eq!(
             prepared_restart_lines(&prepared),
             [
-                "Restart prepared. Stop the daemon with SIGTERM or SIGINT within 00:05:00. This is not the time neighbors keep routes.",
+                "Restart prepared. Stop the daemon with `systemctl restart rustbgpd` or SIGTERM/SIGINT within 00:05:00. This is not the time neighbors keep routes.",
+                "`rbgp shutdown` does not use this preparation. `rbgp prepare-restart --cancel` cancels it.",
                 "",
                 "Neighbor                                 Keeps routes  Reason",
                 "--------------------------------------------------------------------------------",
@@ -640,7 +643,7 @@ mod tests {
             .neighbors
             .retain(|neighbor| neighbor.address == "192.0.2.2");
         assert_eq!(
-            prepared_restart_lines(&prepared)[4..],
+            prepared_restart_lines(&prepared)[5..],
             [
                 "192.0.2.2                                no            no graceful restart",
                 "",
@@ -648,7 +651,7 @@ mod tests {
             ]
         );
         prepared.neighbors.clear();
-        assert_eq!(prepared_restart_lines(&prepared).len(), 4);
+        assert_eq!(prepared_restart_lines(&prepared).len(), 5);
         let canceled = PrepareRestartResponse::default();
         assert_eq!(
             prepared_restart_lines(&canceled),

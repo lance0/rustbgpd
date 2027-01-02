@@ -233,6 +233,51 @@ pub(crate) fn json_gr_retention(
         .collect()
 }
 
+/// `rbgp summary --state` / `rbgp neighbor --state` filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum NeighborStateFilter {
+    Established,
+    NotEstablished,
+    Idle,
+    Connect,
+    Active,
+    OpenSent,
+    OpenConfirm,
+}
+
+impl NeighborStateFilter {
+    fn matches(self, neighbor: &crate::proto::NeighborState) -> bool {
+        let state = crate::proto::SessionState::try_from(neighbor.state)
+            .unwrap_or(crate::proto::SessionState::Unspecified);
+        let established = !neighbor.stale && state == crate::proto::SessionState::Established;
+        match self {
+            Self::Established => established,
+            Self::NotEstablished => !established,
+            // The table shows a stale row as `Stale`, not as its placeholder.
+            _ if neighbor.stale => false,
+            Self::Idle => state == crate::proto::SessionState::Idle,
+            Self::Connect => state == crate::proto::SessionState::Connect,
+            Self::Active => state == crate::proto::SessionState::Active,
+            Self::OpenSent => state == crate::proto::SessionState::OpenSent,
+            Self::OpenConfirm => state == crate::proto::SessionState::OpenConfirm,
+        }
+    }
+}
+
+fn neighbor_matches_filter(
+    neighbor: &crate::proto::NeighborState,
+    state: Option<NeighborStateFilter>,
+    peer_group: Option<&str>,
+) -> bool {
+    state.is_none_or(|filter| filter.matches(neighbor))
+        && peer_group.is_none_or(|group| {
+            neighbor
+                .config
+                .as_ref()
+                .is_some_and(|config| config.peer_group == group)
+        })
+}
+
 enum NeighborListView {
     Json(Vec<JsonNeighbor>),
     Empty(String),
@@ -243,13 +288,40 @@ async fn neighbor_list_view(
     connection: Connection,
     json: bool,
 ) -> Result<NeighborListView, CliError> {
-    read_neighbor_list(connection, json, |msg| eprintln!("{msg}")).await
+    neighbor_list_view_filtered(connection, json, None, None).await
 }
 
+async fn neighbor_list_view_filtered(
+    connection: Connection,
+    json: bool,
+    state: Option<NeighborStateFilter>,
+    peer_group: Option<&str>,
+) -> Result<NeighborListView, CliError> {
+    read_neighbor_list_filtered(
+        connection,
+        json,
+        |msg| eprintln!("{msg}"),
+        state,
+        peer_group,
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn read_neighbor_list(
     connection: Connection,
     json: bool,
     warn: impl FnOnce(&str),
+) -> Result<NeighborListView, CliError> {
+    read_neighbor_list_filtered(connection, json, warn, None, None).await
+}
+
+async fn read_neighbor_list_filtered(
+    connection: Connection,
+    json: bool,
+    warn: impl FnOnce(&str),
+    state: Option<NeighborStateFilter>,
+    peer_group: Option<&str>,
 ) -> Result<NeighborListView, CliError> {
     let mut client = connection.neighbor_listing_client();
     let mut neighbors = Vec::new();
@@ -281,9 +353,16 @@ async fn read_neighbor_list(
             "warning: RIB summary unavailable; sent counts and retention are incomplete, and retention-only neighbors may be missing",
         );
     }
+    let unfiltered = neighbors.len();
+    neighbors.retain(|neighbor| neighbor_matches_filter(neighbor, state, peer_group));
+    let filtered_out = unfiltered - neighbors.len();
     if json {
         let out = neighbors.iter().map(json_neighbor).collect();
         Ok(NeighborListView::Json(out))
+    } else if neighbors.is_empty() && filtered_out > 0 {
+        Ok(NeighborListView::Empty(
+            "no neighbors match the filter".into(),
+        ))
     } else if neighbors.is_empty() && partial {
         Ok(NeighborListView::Empty(
             "no managed neighbors; retention unknown".into(),
@@ -336,8 +415,14 @@ async fn fetch_dynamic_neighbor_ranges(
     Ok(ranges)
 }
 
-pub async fn list(connection: Connection, json: bool, wide: bool) -> Result<(), CliError> {
-    match neighbor_list_view(connection, json).await? {
+pub async fn list(
+    connection: Connection,
+    json: bool,
+    wide: bool,
+    state: Option<NeighborStateFilter>,
+    peer_group: Option<&str>,
+) -> Result<(), CliError> {
+    match neighbor_list_view_filtered(connection, json, state, peer_group).await? {
         // `--wide` is display-only: JSON is unaffected by it and may omit
         // optional false healthy-state fields.
         NeighborListView::Json(out) => output::print_json_pretty(&out)?,
@@ -916,7 +1001,7 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     rows.field(
         0,
         "Max-Prefix Action",
-        max_prefix_action_label(&n.max_prefix_action),
+        configured_max_prefix_action_label(&n.max_prefix_action),
     );
     if let Some(seconds) = cfg.and_then(|c| c.max_prefix_restart_seconds) {
         rows.field(0, "Max-Prefix Restart", format!("{seconds}s configured"));
@@ -1631,6 +1716,16 @@ fn max_prefix_action_label(reported: &str) -> &str {
     }
 }
 
+/// The configured action for the human detail. The daemon reports `restart`
+/// when shutdown carries a timed auto-restart; show the configured action and
+/// the separate restart timer instead of a value no config accepts.
+fn configured_max_prefix_action_label(reported: &str) -> &str {
+    match reported {
+        "restart" => "shutdown",
+        other => max_prefix_action_label(other),
+    }
+}
+
 fn tcp_ao_health_label(value: i32) -> &'static str {
     match crate::proto::TcpAoHealth::try_from(value) {
         Ok(crate::proto::TcpAoHealth::NotApplicable) => "not_applicable",
@@ -1831,12 +1926,30 @@ fn add_neighbor_request(address: &str, opts: AddNeighborOpts) -> AddNeighborRequ
     }
 }
 
+fn normalize_neighbor_families(families: &[String]) -> Result<Vec<String>, CliError> {
+    let mut normalized = Vec::new();
+    for family in families {
+        let canonical = output::family_filter(family, &[])?;
+        if !normalized
+            .iter()
+            .any(|existing: &String| existing == canonical)
+        {
+            normalized.push(canonical.to_string());
+        }
+    }
+    Ok(normalized)
+}
+
 pub async fn add(
     connection: Connection,
     address: &str,
     opts: AddNeighborOpts,
     json: bool,
+    connection_options: &str,
 ) -> Result<(), CliError> {
+    let mut opts = opts;
+    opts.families = normalize_neighbor_families(&opts.families)?;
+    opts.required_families = normalize_neighbor_families(&opts.required_families)?;
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
     mutation_rpc(
@@ -1853,8 +1966,64 @@ pub async fn add(
         address,
         &format!("Neighbor {address} added"),
     )?;
-    output::print_next_step(json, &add_next_step(address));
+    if let Ok(state) = fetch_neighbor_state(&connection, address).await
+        && let Some(warning) = missing_policy_warning(address, &state, connection_options)
+    {
+        rustbgpctl::report_err!("{warning}");
+    }
+    output::print_next_step(json, &add_next_step(address, connection_options));
     Ok(())
+}
+
+async fn fetch_neighbor_state(
+    connection: &Connection,
+    address: &str,
+) -> Result<crate::proto::NeighborState, CliError> {
+    let mut client = connection.neighbor_listing_client();
+    let (address_only, interface) = split_scoped_address(address);
+    Ok(read_rpc(
+        "GetNeighborState",
+        client.get_neighbor_state(GetNeighborStateRequest {
+            address: address_only,
+            interface,
+            ..Default::default()
+        }),
+    )
+    .await?
+    .into_inner())
+}
+
+/// Warn when the daemon says the new peer has the reserved RFC 8212 deny.
+fn missing_policy_warning(
+    address: &str,
+    state: &crate::proto::NeighborState,
+    connection_options: &str,
+) -> Option<String> {
+    let missing = crate::proto::Rfc8212PolicyStatus::Missing as i32;
+    let mut directions = Vec::new();
+    if state.rfc8212_import_policy == missing {
+        directions.push("import");
+    }
+    if state.rfc8212_export_policy == missing {
+        directions.push("export");
+    }
+    if directions.is_empty() {
+        return None;
+    }
+    let commands: Vec<String> = directions
+        .iter()
+        .map(|direction| {
+            format!(
+                "`rbgp{connection_options} policy chain set-{direction} --neighbor {address} POLICY`"
+            )
+        })
+        .collect();
+    Some(format!(
+        "warning: neighbor {address} has no {} policy and carries no routes in that direction \
+         (RFC 8212); attach one: {}",
+        directions.join(" or "),
+        commands.join(" and ")
+    ))
 }
 
 /// `rbgp` has no command that edits a neighbor.
@@ -1874,12 +2043,13 @@ fn add_refusal(status: tonic::Status) -> CliError {
 /// The follow-up after `add`. `rbgp watch` takes only an IP or scoped
 /// address, so an interface-only neighbor is checked through
 /// `rbgp neighbor`, which shows its discovery state and session.
-fn add_next_step(address: &str) -> String {
+fn add_next_step(address: &str, connection_options: &str) -> String {
     if split_scoped_address(address).0.is_empty() {
-        format!("check discovery and the session: rbgp neighbor {address}")
+        format!("check discovery and the session: rbgp{connection_options} neighbor {address}")
     } else {
         format!(
-            "check the session: rbgp neighbor {address} (watch route updates: rbgp watch {address})"
+            "check the session: rbgp{connection_options} neighbor {address} \
+             (watch route updates: rbgp{connection_options} watch {address})"
         )
     }
 }
@@ -1933,6 +2103,7 @@ pub async fn disable(
     address: &str,
     reason: Option<String>,
     json: bool,
+    connection_options: &str,
 ) -> Result<(), CliError> {
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
@@ -1956,7 +2127,7 @@ pub async fn disable(
     )?;
     output::print_next_step(
         json,
-        &format!("re-enable when ready: rbgp neighbor {address} enable"),
+        &format!("re-enable when ready: rbgp{connection_options} neighbor {address} enable"),
     );
     Ok(())
 }
@@ -1995,6 +2166,11 @@ pub async fn softreset(
     family: Option<String>,
     json: bool,
 ) -> Result<(), CliError> {
+    let families = family
+        .map(|family| output::family_filter(&family, &[]).map(ToOwned::to_owned))
+        .transpose()?
+        .into_iter()
+        .collect();
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
     let (address_only, interface) = split_scoped_address(address);
@@ -2004,7 +2180,7 @@ pub async fn softreset(
         &format!("`rbgp neighbor {address}`"),
         client.soft_reset_in(SoftResetInRequest {
             address: address_only,
-            families: family.into_iter().collect(),
+            families,
             interface,
         }),
     )
@@ -2135,6 +2311,7 @@ pub async fn set_graceful_shutdown(
     peer: Option<String>,
     enabled: bool,
     json: bool,
+    connection_options: &str,
 ) -> Result<(), CliError> {
     let request = graceful_shutdown_request(peer.as_deref(), enabled)?;
     let mut client =
@@ -2159,8 +2336,8 @@ pub async fn set_graceful_shutdown(
         &format!("GRACEFUL_SHUTDOWN advertise {verb} for {scope}"),
     )?;
     let status_cmd = match peer.as_deref() {
-        Some(peer) => format!("rbgp neighbor {peer}"),
-        None => "rbgp neighbor".to_string(),
+        Some(peer) => format!("rbgp{connection_options} neighbor {peer}"),
+        None => format!("rbgp{connection_options} neighbor"),
     };
     output::print_next_step(json, &format!("check session status: {status_cmd}"));
     Ok(())
@@ -2277,18 +2454,53 @@ mod tests {
     #[test]
     fn add_next_step_suggests_watch_only_for_address_selectors() {
         assert_eq!(
-            add_next_step("swp1"),
+            add_next_step("swp1", ""),
             "check discovery and the session: rbgp neighbor swp1"
         );
         for address in ["192.0.2.1", "fe80::2%swp1"] {
             assert_eq!(
-                add_next_step(address),
+                add_next_step(address, ""),
                 format!(
                     "check the session: rbgp neighbor {address} \
                      (watch route updates: rbgp watch {address})"
                 )
             );
         }
+        assert_eq!(
+            add_next_step(
+                "192.0.2.1",
+                " -s https://192.0.2.9:50051 --tls-ca ca.pem --tls-cert ops.pem --tls-key ops.key"
+            ),
+            "check the session: rbgp -s https://192.0.2.9:50051 --tls-ca ca.pem \
+             --tls-cert ops.pem --tls-key ops.key neighbor 192.0.2.1 (watch route updates: \
+             rbgp -s https://192.0.2.9:50051 --tls-ca ca.pem --tls-cert ops.pem --tls-key \
+             ops.key watch 192.0.2.1)"
+        );
+    }
+
+    #[test]
+    fn missing_policy_warning_names_missing_directions() {
+        let mut state = neighbor_projection_fixture();
+        let missing = crate::proto::Rfc8212PolicyStatus::Missing as i32;
+        let present = crate::proto::Rfc8212PolicyStatus::Present as i32;
+        state.rfc8212_import_policy = present;
+        state.rfc8212_export_policy = present;
+        assert_eq!(missing_policy_warning("192.0.2.1", &state, ""), None);
+        state.rfc8212_import_policy = missing;
+        let warning = missing_policy_warning("192.0.2.1", &state, "").unwrap();
+        assert_eq!(
+            warning,
+            "warning: neighbor 192.0.2.1 has no import policy and carries no routes in that \
+             direction (RFC 8212); attach one: \
+             `rbgp policy chain set-import --neighbor 192.0.2.1 POLICY`"
+        );
+        state.rfc8212_export_policy = missing;
+        let warning = missing_policy_warning("192.0.2.1", &state, " -s host:1").unwrap();
+        assert!(warning.contains("no import or export policy"), "{warning}");
+        assert!(
+            warning.contains("rbgp -s host:1 policy chain set-export --neighbor 192.0.2.1"),
+            "{warning}"
+        );
     }
 
     // Exhaustive generated-message literals intentionally avoid Default so new
@@ -3255,6 +3467,10 @@ mod tests {
         assert_eq!(max_prefix_action_label(""), "unknown");
         assert_eq!(max_prefix_action_label("restart"), "restart");
         assert_eq!(max_prefix_action_label("shutdown"), "shutdown");
+        assert_eq!(configured_max_prefix_action_label(""), "unknown");
+        assert_eq!(configured_max_prefix_action_label("restart"), "shutdown");
+        assert_eq!(configured_max_prefix_action_label("shutdown"), "shutdown");
+        assert_eq!(configured_max_prefix_action_label("block"), "block");
     }
 
     #[test]
@@ -3898,13 +4114,22 @@ Last Error:                  last_error-value
         }
     }
 
+    #[test]
+    fn neighbor_families_resolve_aliases_once() {
+        let families = ["vpnv4", "l3vpn_ipv4_unicast", "evpn"].map(String::from);
+        assert_eq!(
+            normalize_neighbor_families(&families).unwrap(),
+            ["l3vpn_ipv4_unicast", "l2vpn_evpn"]
+        );
+    }
+
     #[tokio::test]
     async fn add_always_sends_wrapper_only_with_a_present_empty_mask() {
         // Load-bearing: omitting the intent or its mask changes the captured
         // request and makes this red.
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
-        add(connection, "fe80::2%eth0", base_add_opts(), true)
+        add(connection, "fe80::2%eth0", base_add_opts(), true, "")
             .await
             .unwrap();
         let request = server.state.last_add_neighbor.lock().await.clone().unwrap();
@@ -4048,9 +4273,15 @@ Last Error:                  last_error-value
             .expect("JSON read must succeed");
         assert!(matches!(view, NeighborListView::Json(ref out) if out.is_empty()));
         for json in [false, true] {
-            list(connect(&server.addr, None).await.unwrap(), json, false)
-                .await
-                .unwrap_or_else(|error| panic!("json={json}: {error}"));
+            list(
+                connect(&server.addr, None).await.unwrap(),
+                json,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("json={json}: {error}"));
         }
     }
 
@@ -4234,18 +4465,14 @@ Last Error:                  last_error-value
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
 
-        softreset(
-            connection,
-            "10.0.0.2",
-            Some("ipv6_unicast".to_string()),
-            true,
-        )
-        .await
-        .unwrap();
+        softreset(connection, "10.0.0.2", Some("vpnv6".to_string()), true)
+            .await
+            .unwrap();
 
+        // The daemon accepts only the config label, so the alias is resolved here.
         let request = server.state.last_softreset.lock().await.clone().unwrap();
         assert_eq!(request.address, "10.0.0.2");
-        assert_eq!(request.families, vec!["ipv6_unicast".to_string()]);
+        assert_eq!(request.families, vec!["l3vpn_ipv6_unicast".to_string()]);
     }
 
     /// Load-bearing CLI proof: removing scoped-address splitting or dropping
@@ -4513,5 +4740,138 @@ Last Error:                  last_error-value
             req.intent.unwrap().config.unwrap().local_address.as_deref(),
             Some("10.255.0.1")
         );
+    }
+
+    #[tokio::test]
+    async fn neighbor_list_filters_by_state_and_peer_group() {
+        let server = spawn_mock_server(None).await;
+        let peer = |address: &str, group: &str, state: crate::proto::SessionState, stale: bool| {
+            use prost::Message as _;
+            let mut state_value = neighbor_projection_fixture();
+            state_value.state = state as i32;
+            state_value.stale = stale;
+            let config = state_value.config.as_mut().unwrap();
+            config.address = address.to_string();
+            config.interface.clear();
+            config.peer_group = group.to_string();
+            rustbgpd_api::proto::NeighborState::decode(state_value.encode_to_vec().as_slice())
+                .unwrap()
+        };
+        *server.state.list_neighbors_response.lock().await = vec![
+            peer(
+                "10.0.0.1",
+                "group-a",
+                crate::proto::SessionState::Established,
+                false,
+            ),
+            peer(
+                "10.0.0.2",
+                "group-b",
+                crate::proto::SessionState::Idle,
+                false,
+            ),
+            peer(
+                "10.0.0.3",
+                "group-a",
+                crate::proto::SessionState::Idle,
+                false,
+            ),
+            // A stale Established placeholder is not an established session.
+            peer(
+                "10.0.0.4",
+                "group-b",
+                crate::proto::SessionState::Established,
+                true,
+            ),
+        ];
+
+        let view = neighbor_list_view_filtered(
+            connect(&server.addr, None).await.unwrap(),
+            false,
+            Some(NeighborStateFilter::NotEstablished),
+            None,
+        )
+        .await
+        .unwrap();
+        let NeighborListView::Table(rows) = view else {
+            panic!("expected table view");
+        };
+        assert_eq!(
+            rows.len(),
+            3,
+            "stale Established placeholder stays out of Established"
+        );
+
+        let view = neighbor_list_view_filtered(
+            connect(&server.addr, None).await.unwrap(),
+            false,
+            Some(NeighborStateFilter::Established),
+            None,
+        )
+        .await
+        .unwrap();
+        let NeighborListView::Table(rows) = view else {
+            panic!("expected table view");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].config.as_ref().unwrap().address, "10.0.0.1");
+
+        // The table prints `Stale` for a stale Idle row, so `idle` skips it.
+        let mut stale_idle = neighbor_projection_fixture();
+        stale_idle.state = crate::proto::SessionState::Idle as i32;
+        assert!(NeighborStateFilter::Idle.matches(&stale_idle));
+        stale_idle.stale = true;
+        assert!(!NeighborStateFilter::Idle.matches(&stale_idle));
+        assert!(NeighborStateFilter::NotEstablished.matches(&stale_idle));
+
+        let view = neighbor_list_view_filtered(
+            connect(&server.addr, None).await.unwrap(),
+            false,
+            Some(NeighborStateFilter::Idle),
+            Some("group-a"),
+        )
+        .await
+        .unwrap();
+        let NeighborListView::Table(rows) = view else {
+            panic!("expected table view");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].config.as_ref().unwrap().address, "10.0.0.3");
+
+        let view = neighbor_list_view_filtered(
+            connect(&server.addr, None).await.unwrap(),
+            true,
+            Some(NeighborStateFilter::NotEstablished),
+            Some("group-a"),
+        )
+        .await
+        .unwrap();
+        let NeighborListView::Json(rows) = view else {
+            panic!("expected JSON view");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].address, "10.0.0.3");
+
+        let view = neighbor_list_view_filtered(
+            connect(&server.addr, None).await.unwrap(),
+            false,
+            Some(NeighborStateFilter::Idle),
+            Some("absent-group"),
+        )
+        .await
+        .unwrap();
+        let NeighborListView::Empty(message) = view else {
+            panic!("expected empty filtered view");
+        };
+        assert_eq!(message, "no neighbors match the filter");
+    }
+
+    #[test]
+    fn json_neighbor_keeps_a_long_description() {
+        let mut state = neighbor_projection_fixture();
+        let long = "y".repeat(60);
+        state.config.as_mut().unwrap().description = long.clone();
+        let json = serde_json::to_value(json_neighbor(&state)).unwrap();
+        assert_eq!(json["description"], long);
     }
 }

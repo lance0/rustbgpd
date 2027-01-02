@@ -7180,3 +7180,34 @@ fn frr_as_override_with_another_local_as_warns() {
         }
     }
 }
+
+#[test]
+fn bird_literal_define_used_in_bgp_is_not_reported_as_untranslated() {
+    let source = "define RS_AS = 65501;\n\
+                  protocol bgp a { local as RS_AS; neighbor 192.0.2.2 as 64501; ipv4; }\n";
+    let imported = import_source(SourceFormat::Bird, "source", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(doc["global"]["asn"].as_integer(), Some(65501));
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .all(|skip| !skip.stanza.starts_with("define RS_AS")),
+        "resolved literal define must not be reported as untranslated: {:?}",
+        imported.report.skipped
+    );
+
+    let source = "define NETS = [ 192.0.2.0/24 ];\n\
+                  protocol bgp a { local as 64500; neighbor 192.0.2.2 as 64501; ipv4; }\n";
+    let imported = import_source(SourceFormat::Bird, "source", source).expect("translates");
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|skip| skip.stanza.starts_with("define NETS")),
+        "an expression define is still reported: {:?}",
+        imported.report.skipped
+    );
+}

@@ -659,3 +659,93 @@ fn detailed_command_failures_exit_one() {
         assert!(stderr.contains(expected), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn neighbor_action_help_and_tips_put_the_address_before_the_subcommand() {
+    for (args, expected) in [
+        (
+            vec!["neighbor", "add", "--help"],
+            "Usage: rbgp neighbor <ADDRESS> add [OPTIONS] --remote-asn <ASN>",
+        ),
+        (
+            vec!["neighbor", "delete", "--help"],
+            "Usage: rbgp neighbor <ADDRESS> delete",
+        ),
+        (
+            vec!["neighbor", "enable", "--help"],
+            "Usage: rbgp neighbor <ADDRESS> enable",
+        ),
+        (
+            vec!["neighbor", "disable", "--help"],
+            "Usage: rbgp neighbor <ADDRESS> disable [OPTIONS]",
+        ),
+        (
+            vec!["neighbor", "reset", "--help"],
+            "Usage: rbgp neighbor <ADDRESS> reset [OPTIONS]",
+        ),
+        (
+            vec!["neighbor", "refresh-in", "--help"],
+            "Usage: rbgp neighbor <ADDRESS> refresh-in [OPTIONS]",
+        ),
+        (
+            vec!["neighbor", "refresh-out", "--help"],
+            "Usage: rbgp neighbor <ADDRESS> refresh-out",
+        ),
+        (
+            vec!["neighbor", "replay-out", "--help"],
+            "Usage: rbgp neighbor <ADDRESS> replay-out",
+        ),
+        (
+            vec!["neighbor", "prefix-limits", "--help"],
+            "Usage: rbgp neighbor [ADDRESS] prefix-limits [OPTIONS]",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rbgp"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(expected), "{args:?}: {stdout}");
+    }
+    for (args, expected) in [
+        (
+            vec!["neighbor", "add", "10.50.0.77", "--remote-asn", "65177"],
+            "the neighbor address comes before the subcommand, as in \
+             `rbgp neighbor 10.50.0.77 add`",
+        ),
+        (
+            vec![
+                "neighbor",
+                "add",
+                "--address",
+                "10.50.0.77",
+                "--remote-asn",
+                "65177",
+            ],
+            "`--address` was removed; put the neighbor address before the subcommand, \
+             as in `rbgp neighbor ADDRESS add`",
+        ),
+        (
+            vec!["neighbor", "add", "--remote-asn", "65177"],
+            "this action needs an address, as in `rbgp neighbor 192.0.2.1 add`",
+        ),
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(USAGE), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    }
+    // A stray word after a correctly placed address is not an address.
+    let output = run(&["neighbor", "10.0.0.2", "disable", "maintenance"]);
+    assert_eq!(output.status.code(), Some(USAGE));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("comes before"), "{stderr}");
+    // The removed `--address` spelling still points other commands at `--neighbor`.
+    let output = run(&["events", "--address", "10.0.0.2"]);
+    assert_eq!(output.status.code(), Some(USAGE));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("`--address` was removed; use `--neighbor`")
+    );
+}

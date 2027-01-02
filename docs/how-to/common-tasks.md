@@ -28,6 +28,10 @@ Find the procedure for an exchange member, a route reflector client, or a FlowSp
 - [Preview a family, password, or description change](../cookbook/rr-pair-day2.md#config-edits-hot-vs-session-reset), [confirm or abort an edit](../cookbook/rr-pair-day2.md#risky-edits-commit-confirm), or [diagnose a failed session](../reference/operations.md#debugging-a-session-that-wont-establish).
 - [Check restart capabilities](../cookbook/rr-pair-day2.md#gr-settings-sanity), [stop and restore one client](../reference/operations.md#enable--disable-a-peer), [recover a prefix-limit shutdown](../reference/operations.md#peer-max-prefix-exceeded), or [take one reflector out of a pair](../cookbook/rr-pair-day2.md#draining-an-rr-for-maintenance).
 
+## Install selected routes in Linux
+
+[Run the Linux edge FIB example](../../examples/linux-edge-fib/README.md) to install eligible BGP best routes into a dedicated table with `[[fib_tables]]`. `rbgp rib fib` shows installed, rejected and held-back rows; see [general unicast FIB](../reference/operations.md#view-general-fib-route-status).
+
 ## FlowSpec rules
 
 [Enable the families](../reference/configuration.md#flowspec-rfc-8955) on the peer.

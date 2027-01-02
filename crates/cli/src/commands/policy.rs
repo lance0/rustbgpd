@@ -1252,11 +1252,11 @@ fn read_candidate_inputs(
 fn dry_run_family(family: Option<&str>) -> Result<proto::AddressFamily, CliError> {
     match family {
         None => Ok(proto::AddressFamily::Unspecified),
-        Some("ipv4_unicast" | "ipv4") => Ok(proto::AddressFamily::Ipv4Unicast),
-        Some("ipv6_unicast" | "ipv6") => Ok(proto::AddressFamily::Ipv6Unicast),
-        Some(other) => Err(CliError::Argument(format!(
-            "unsupported family {other:?}; expected ipv4_unicast or ipv6_unicast"
-        ))),
+        Some(family) => match output::family_filter(family, output::UNICAST_FAMILIES)? {
+            "ipv4_unicast" => Ok(proto::AddressFamily::Ipv4Unicast),
+            "ipv6_unicast" => Ok(proto::AddressFamily::Ipv6Unicast),
+            _ => unreachable!("unicast family filter returned another family"),
+        },
     }
 }
 
@@ -1847,13 +1847,14 @@ fn stats_chain_heading(chain: &crate::proto::PolicyChainStats, peer: Option<&str
     )
 }
 
-/// `rbgp policy stats [--neighbor ADDR] [--direction import|export|both]`
+/// `rbgp policy stats [--neighbor ADDR] [--direction import|export|both] [--all]`
 /// — live per-term hit counters of the installed chains (ADR-0096).
 pub async fn stats(
     connection: Connection,
     peer: Option<&str>,
     direction: &str,
     allow_partial: bool,
+    all: bool,
     json: bool,
 ) -> Result<(), CliError> {
     let mut client = connection.policy_listing_client();
@@ -1875,29 +1876,53 @@ pub async fn stats(
         output::print_json_pretty(&stats_to_json(&resp, peer))?;
         return Ok(());
     }
+    output::print_text(&render_stats_text(&resp, peer, all))
+}
 
+/// Text form of `policy stats`. Unless `all`, a fleet read omits chains with no
+/// route evaluations and term rows with no hits, with one line counting them.
+/// One neighbor's chains are short, and its zeros are the answer, so they stay.
+fn render_stats_text(
+    resp: &crate::proto::GetPolicyStatsResponse,
+    peer: Option<&str>,
+    all: bool,
+) -> String {
+    use std::fmt::Write as _;
+
+    let all = all || peer.is_some();
+    let mut out = String::new();
     if !resp.incomplete_peers.is_empty() {
-        outln!(
+        let _ = writeln!(
+            out,
             "Partial import stats — sessions exited: {}",
-            incomplete_peer_labels(&resp).join(", ")
-        )?;
+            incomplete_peer_labels(resp).join(", ")
+        );
     }
     if resp.chains.is_empty() {
-        outln!(
+        let _ = writeln!(
+            out,
             "{}",
             if resp.incomplete_peers.is_empty() {
                 "No installed policy chains"
             } else {
                 "No policy chain counters collected"
             }
-        )?;
+        );
     }
+    let mut hidden_chains = 0usize;
+    let mut hidden_terms = 0usize;
     for chain in &resp.chains {
-        outln!("{}", stats_chain_heading(chain, peer))?;
+        if !all && chain.routes_evaluated == 0 && chain.eval_errors == 0 {
+            hidden_chains += 1;
+            hidden_terms += chain.terms.len();
+            continue;
+        }
+        let _ = writeln!(out, "{}", stats_chain_heading(chain, peer));
         // LAN-301: evaluation errors are fail-closed denies — surface
         // the count and the most recent blame line when nonzero.
         if chain.eval_errors > 0 {
-            outln!(
+            let _ = writeln!(
+                out,
                 "  {} route{} denied by evaluation errors (fail closed); last: {}",
                 chain.eval_errors,
                 if chain.eval_errors == 1 { "" } else { "s" },
@@ -1906,14 +1931,24 @@ pub async fn stats(
                 } else {
                     &chain.last_error
                 },
-            )?;
+            );
         }
         if chain.terms.is_empty() {
-            outln!("  No policy terms recorded")?;
+            let _ = writeln!(out, "  No policy terms recorded");
             continue;
         }
-        outln!("  {:<32} {:<24} HITS", "POLICY", "TERM")?;
-        for t in &chain.terms {
+        let visible: Vec<_> = chain
+            .terms
+            .iter()
+            .filter(|term| all || term.hits > 0)
+            .collect();
+        hidden_terms += chain.terms.len() - visible.len();
+        if visible.is_empty() {
+            let _ = writeln!(out, "  No policy term matches");
+            continue;
+        }
+        let _ = writeln!(out, "  {:<32} {:<24} HITS", "POLICY", "TERM");
+        for t in visible {
             let policy = if t.policy.is_empty() {
                 "inline".to_string()
             } else {
@@ -1924,38 +1959,40 @@ pub async fn stats(
             } else {
                 t.term.clone()
             };
-            outln!("  {policy:<32} {term:<24} {}", t.hits)?;
+            let _ = writeln!(out, "  {policy:<32} {term:<24} {}", t.hits);
         }
+    }
+    if hidden_chains > 0 || hidden_terms > 0 {
+        let _ = writeln!(
+            out,
+            "Not shown: {hidden_chains} chain(s), {hidden_terms} term row(s) with no evaluations or hits; use --all to show them"
+        );
     }
     // LAN-305: external dataset status — generation, size, and the
     // last refresh failure (prior snapshot still serving while set).
     if !resp.datasets.is_empty() {
-        outln!("Datasets:")?;
-        outln!(
+        let _ = writeln!(out, "Datasets:");
+        let _ = writeln!(
+            out,
             "  {:<24} {:<14} {:>4}  {:>8}  PATH",
-            "NAME",
-            "KIND",
-            "GEN",
-            "RECORDS"
-        )?;
+            "NAME", "KIND", "GEN", "RECORDS"
+        );
         for d in &resp.datasets {
-            outln!(
+            let _ = writeln!(
+                out,
                 "  {:<24} {:<14} {:>4}  {:>8}  {}",
-                d.name,
-                d.kind,
-                d.generation,
-                d.records,
-                d.path
-            )?;
+                d.name, d.kind, d.generation, d.records, d.path
+            );
             if !d.last_error.is_empty() {
-                outln!(
+                let _ = writeln!(
+                    out,
                     "    last refresh FAILED ({}); prior snapshot still serving",
                     d.last_error
-                )?;
+                );
             }
         }
     }
-    Ok(())
+    out
 }
 
 fn policies_to_json(resp: &proto::ListPoliciesResponse) -> Vec<JsonPolicySummary> {
@@ -2141,14 +2178,15 @@ fn outcome_label(outcome: i32) -> &'static str {
 /// still printed first so scripts see the distinct outcome value.
 fn unanswerable_error(outcome: i32, neighbor: &str) -> Option<CliError> {
     match proto::ImportExplainOutcome::try_from(outcome) {
-        Ok(proto::ImportExplainOutcome::CacheDisabled) => Some(CliError::Rpc(
-            "import-decision cache is disabled on this session (the default)\n  \
-             hint: set `enabled = true` in `[policy.explain]`, reload, then wait for a \
-             reconnect or reset the neighbor\n  \
+        Ok(proto::ImportExplainOutcome::CacheDisabled) => Some(CliError::Rpc(format!(
+            "import-decision cache is disabled for this session\n  \
+             hint: if `enabled = true` is already set in `[policy.explain]`, reset the \
+             neighbor to start a new session (`rbgp neighbor {neighbor} reset`); a reload \
+             affects only sessions started after it. Otherwise set it, reload, then reset \
+             the neighbor\n  \
              cost: per session, up to `cache_size` (default 4096) entries of retained \
              decisions"
-                .to_string(),
-        )),
+        ))),
         Ok(proto::ImportExplainOutcome::NoSession) => {
             Some(CliError::Rpc(format!("no live session with {neighbor}")))
         }
@@ -4445,9 +4483,11 @@ mod tests {
         );
         assert_eq!(
             rendered,
-            "import-decision cache is disabled on this session (the default)\n  \
-             hint: set `enabled = true` in `[policy.explain]`, reload, then wait for a \
-             reconnect or reset the neighbor\n  \
+            "import-decision cache is disabled for this session\n  \
+             hint: if `enabled = true` is already set in `[policy.explain]`, reset the \
+             neighbor to start a new session (`rbgp neighbor 10.0.0.2 reset`); a reload \
+             affects only sessions started after it. Otherwise set it, reload, then reset \
+             the neighbor\n  \
              cost: per session, up to `cache_size` (default 4096) entries of retained \
              decisions"
         );
@@ -4701,6 +4741,7 @@ mod tests {
             Some("fe80:0:0:0:0:0:0:2%eth0"),
             "export",
             false,
+            false,
             true,
         )
         .await
@@ -4715,7 +4756,7 @@ mod tests {
         assert_eq!(captured.peer_address, "fe80:0:0:0:0:0:0:2%eth0");
         assert_eq!(captured.direction, "export");
         let text_conn = connect(&server.addr, None).await.unwrap();
-        stats(text_conn, None, "export", false, false)
+        stats(text_conn, None, "export", false, false, false)
             .await
             .unwrap();
     }
@@ -4727,18 +4768,68 @@ mod tests {
     async fn stats_renders_import_and_both_directions() {
         let server = spawn_mock_server(None).await;
         let json_conn = connect(&server.addr, None).await.unwrap();
-        stats(json_conn, Some("10.0.0.2"), "import", false, true)
+        stats(json_conn, Some("10.0.0.2"), "import", false, false, true)
             .await
             .unwrap();
         let text_conn = connect(&server.addr, None).await.unwrap();
-        stats(text_conn, None, "both", false, false).await.unwrap();
+        stats(text_conn, None, "both", false, false, false)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn stats_text_hides_zero_evaluations_and_term_hits_unless_all() {
+        let chain = |peer: &str, evaluated: u64, term_hits: &[u64]| proto::PolicyChainStats {
+            peer_address: peer.into(),
+            direction: "import".into(),
+            routes_evaluated: evaluated,
+            policy_generation: 3,
+            terms: term_hits
+                .iter()
+                .enumerate()
+                .map(|(index, hits)| proto::PolicyTermStat {
+                    policy: "drop".into(),
+                    term_index: u32::try_from(index).unwrap(),
+                    term: format!("term-{index}"),
+                    hits: *hits,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let response = proto::GetPolicyStatsResponse {
+            chains: vec![chain("10.0.0.1", 0, &[0, 0]), chain("10.0.0.2", 4, &[2, 0])],
+            ..Default::default()
+        };
+        let text = render_stats_text(&response, None, false);
+        assert!(text.contains("10.0.0.2 import chain"), "{text}");
+        assert!(text.contains("term-0") && text.contains(" 2\n"), "{text}");
+        assert!(!text.contains("10.0.0.1"), "{text}");
+        assert!(!text.contains("term-1"), "{text}");
+        assert!(
+            text.contains("Not shown: 1 chain(s), 3 term row(s) with no evaluations or hits; use --all to show them"),
+            "{text}"
+        );
+        let all = render_stats_text(&response, None, true);
+        assert!(all.contains("10.0.0.1 import chain"), "{all}");
+        assert!(all.contains("term-1"), "{all}");
+        assert!(!all.contains("Not shown:"), "{all}");
+        // Zeros for one named neighbor are its answer, not noise.
+        let one = render_stats_text(&response, Some("10.0.0.1"), false);
+        assert!(one.contains("10.0.0.1 import chain"), "{one}");
+        assert!(one.contains("term-1"), "{one}");
+        assert!(!one.contains("Not shown:"), "{one}");
+        // JSON stays the full response; `--all` is a text view option only.
+        assert_eq!(stats_to_json(&response, None).chains.len(), 2);
     }
 
     #[tokio::test]
     async fn stats_partial_opt_in_and_incomplete_addresses_are_visible() {
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
-        stats(connection, None, "both", true, false).await.unwrap();
+        stats(connection, None, "both", true, false, false)
+            .await
+            .unwrap();
         let request = server
             .state
             .last_get_policy_stats

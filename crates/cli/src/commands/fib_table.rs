@@ -269,6 +269,10 @@ pub async fn set(
         .transpose()
         .map_err(CliError::Argument)?;
     let requested_policy = policy.clone();
+    let families = families
+        .iter()
+        .map(|family| output::family_filter(family, output::UNICAST_FAMILIES).map(str::to_string))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut client = connection.rib_listing_client();
     let resp = mutation_rpc(
         "SetFibTable",
@@ -473,7 +477,7 @@ mod tests {
             200,
             Some(201),
             Some("kernel-only".to_string()),
-            vec!["ipv4_unicast".to_string()],
+            vec!["ipv4".to_string()],
             vec![],
             vec![],
             Some(50_000),

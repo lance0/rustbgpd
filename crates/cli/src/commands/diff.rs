@@ -689,15 +689,10 @@ fn validate_ignore_attributes(raw: &[String]) -> Result<Vec<String>, CliError> {
 fn parse_family_filter(families: &[String]) -> Result<Vec<FamilyId>, CliError> {
     let mut parsed = Vec::new();
     for family in families {
-        let id = match family.as_str() {
-            "ipv4_unicast" | "ipv4" => FamilyId::IPV4_UNICAST,
-            "ipv6_unicast" | "ipv6" => FamilyId::IPV6_UNICAST,
-            other => {
-                return Err(CliError::Argument(format!(
-                    "unsupported family {other:?}; diff advertised supports ipv4_unicast \
-                     and ipv6_unicast"
-                )));
-            }
+        let id = match output::family_filter(family, output::UNICAST_FAMILIES)? {
+            "ipv4_unicast" => FamilyId::IPV4_UNICAST,
+            "ipv6_unicast" => FamilyId::IPV6_UNICAST,
+            _ => unreachable!("unicast family filter returned another family"),
         };
         if !parsed.contains(&id) {
             parsed.push(id);

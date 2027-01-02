@@ -1228,6 +1228,7 @@ fn last_reload_to_json(record: &SighupReloadRecord) -> serde_json::Value {
         "reason_code": if record.reason_code.is_empty() { None } else { Some(record.reason_code.as_str()) },
         "failure_bucket": if record.failure_bucket.is_empty() { None } else { Some(record.failure_bucket.as_str()) },
         "failure_target": if record.failure_target.is_empty() { None } else { Some(record.failure_target.as_str()) },
+        "failure_detail": if record.failure_detail.is_empty() { None } else { Some(record.failure_detail.as_str()) },
         "applied_count": record.applied_total,
         "applied": effects(&record.applied),
         "applied_omitted": record.applied_omitted,
@@ -1419,7 +1420,7 @@ fn history_index_marker(entry: &crate::proto::ConfigHistoryEntry) -> &'static st
     if entry.index == 0 {
         " (newest, not necessarily running)"
     } else if rollback_eligible(entry) {
-        " (preview)"
+        " (can roll back)"
     } else {
         ""
     }
@@ -2022,6 +2023,7 @@ mod tests {
                 "reason_code": "step_rejected",
                 "failure_bucket": "neighbors.reconcile",
                 "failure_target": "192.0.2.1",
+                "failure_detail": null,
                 "applied_count": 33,
                 "applied": [{"bucket": "policy.add", "target": "edge"}],
                 "applied_omitted": 32,
@@ -2070,10 +2072,11 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(
+        assert_eq!(
             last_reload_to_json(&explained)
                 .get("failure_detail")
-                .is_none()
+                .and_then(serde_json::Value::as_str),
+            Some("config.toml:2:1: unknown field `asnn`\n")
         );
         // Another step's failure is not in what `--check` reports.
         assert!(!rendered("neighbors.reconcile").contains("hint:"));
@@ -4187,18 +4190,18 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
     }
 
     #[test]
-    fn only_older_recorded_rows_offer_a_preview() {
+    fn only_older_recorded_rows_can_roll_back() {
         let mut entry = crate::proto::ConfigHistoryEntry {
             provenance_status: crate::proto::ConfigHistoryProvenanceStatus::Recorded as i32,
             ..Default::default()
         };
-        assert!(!history_index_marker(&entry).contains("preview"));
+        assert!(!history_index_marker(&entry).contains("can roll back"));
         entry.index = 1;
-        assert!(history_index_marker(&entry).contains("preview"));
+        assert!(history_index_marker(&entry).contains("can roll back"));
         entry.provenance_status = crate::proto::ConfigHistoryProvenanceStatus::MetadataOnly as i32;
-        assert!(!history_index_marker(&entry).contains("preview"));
+        assert!(!history_index_marker(&entry).contains("can roll back"));
         entry.provenance_status = 999;
-        assert!(!history_index_marker(&entry).contains("preview"));
+        assert!(!history_index_marker(&entry).contains("can roll back"));
     }
 
     #[test]

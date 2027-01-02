@@ -282,24 +282,29 @@ fn ctx(stack: &[Frame]) -> Ctx {
 struct Constants(HashMap<String, Option<String>>);
 
 impl Constants {
-    fn record(&mut self, text: &str) {
+    /// Record one `define`; true when it is a unique literal scalar that the
+    /// importer can resolve in BGP settings. Anything else stays a report
+    /// entry because it is genuinely not translated.
+    fn record(&mut self, text: &str) -> bool {
         let Some((name, value)) = text.strip_prefix("define").and_then(|s| s.split_once('='))
         else {
-            return;
+            return false;
         };
         let name = name.trim();
         if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            return;
+            return false;
         }
         let value = value.trim();
         let literal = value.parse::<IpAddr>().is_ok()
             || (value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u32>().is_ok());
-        self.0
-            .entry(name.to_owned())
-            .and_modify(|entry| *entry = None)
-            .or_insert_with(|| literal.then(|| value.to_owned()));
+        if !literal || self.0.contains_key(name) {
+            self.0.insert(name.to_owned(), None);
+            return false;
+        }
+        self.0.insert(name.to_owned(), Some(value.to_owned()));
+        true
     }
 
     fn resolve<'a>(&'a self, token: &'a str) -> &'a str {
@@ -459,14 +464,15 @@ fn top_stmt(model: &mut Model, constants: &mut Constants, line: usize, text: &st
         // structural stanza.
         "filter" | "function" => skip(model, line, text, RPOL_GUIDANCE),
         "define" => {
-            constants.record(text);
-            skip(
-                model,
-                line,
-                &redacted_define_stanza(text),
-                "only literal AS numbers and IP addresses are resolved in BGP settings; \
-                 translate filter constants to .rpol by hand",
-            );
+            if !constants.record(text) {
+                skip(
+                    model,
+                    line,
+                    &redacted_define_stanza(text),
+                    "only literal AS numbers and IP addresses are resolved in BGP settings; \
+                     translate filter constants to .rpol by hand",
+                );
+            }
         }
         _ => skip(model, line, text, GENERIC_GUIDANCE),
     }
