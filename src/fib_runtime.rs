@@ -4376,14 +4376,14 @@ fn write_owned_state(
 /// table's owned-state file never gets a second, file-sized in-memory copy.
 const OWNED_STATE_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
-// Test-only: this thread cannot read the boot ID.
+// Test-only: what this thread reads as the boot ID. An empty text is none.
 #[cfg(test)]
-thread_local! { static NO_BOOT_ID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { static BOOT_ID: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) }; }
 
 fn current_boot_id() -> Option<String> {
     #[cfg(test)]
-    if NO_BOOT_ID.get() {
-        return None;
+    if let Some(text) = BOOT_ID.get() {
+        return crate::gr_restart_marker::canonical_boot_id(text).ok();
     }
     let value = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     crate::gr_restart_marker::canonical_boot_id(value.trim()).ok()

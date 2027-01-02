@@ -1410,12 +1410,13 @@ mod tests {
     /// so the lines have to survive that restart.
     #[test]
     fn lines_over_a_record_without_a_boot_id_survive_a_host_crash() {
+        const BOOT: &str = "00000000-0000-4000-8000-000000000001";
         let removed = route(2, "192.0.2.2");
         for unknown in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (config, _) = base_and_journal(dir.path());
             let sidecar = sidecar_path(config.owned_state_path.as_deref().unwrap());
-            super::super::NO_BOOT_ID.set(unknown);
+            super::super::BOOT_ID.set(Some(if unknown { "" } else { BOOT }));
             SYNCED.set(0);
             let (lengths, states) = journal_with_two_batches(&config);
             let file = std::fs::OpenOptions::new().write(true).open(&sidecar);
@@ -1428,7 +1429,7 @@ mod tests {
                 assert_eq!(loaded.routes, states[2].routes);
                 assert!(!loaded.routes.contains_key(&removed.key));
                 // The boot ID can be read again: only a full record names it.
-                super::super::NO_BOOT_ID.set(false);
+                super::super::BOOT_ID.set(Some(BOOT));
                 let ops = [FibOp::Remove(route(3, "192.0.2.3"))];
                 let error = Journal::default()
                     .stage(&config, &loaded, &ops)
@@ -1438,6 +1439,7 @@ mod tests {
                 Journal::default().stage(&config, &loaded, &ops).unwrap();
             }
         }
+        super::super::BOOT_ID.set(None);
     }
 
     #[test]
