@@ -40,12 +40,14 @@ pub(crate) fn route_receipt(vrf: &str) -> String {
 
 /// Withdraw the kernel routes that a prepared stop kept for a VRF that is not
 /// in `config` any more. Call this before a route writer starts: the kernel
-/// table can belong to another VRF or to the global table now.
+/// table can belong to another VRF or to the global table now. `losses` reads
+/// the lost routes recorded for a VRF, and deletes a record that ran out.
 #[cfg(target_os = "linux")]
 pub(crate) async fn withdraw_removed(
     config: &crate::config::Config,
     state_directory: Option<&Arc<crate::PinnedRuntimeStateDirectory>>,
     rib: (&mpsc::Sender<RibUpdate>, &mpsc::Sender<RibUpdate>),
+    losses: impl Fn(&str) -> crate::forwarding_state::RestartLoss,
 ) {
     let directory = config.runtime_state_dir();
     let Ok(files) = std::fs::read_dir(&directory) else {
@@ -70,7 +72,9 @@ pub(crate) async fn withdraw_removed(
                 multipath_relax: false,
                 link_bandwidth_weighted: false,
             },
-            None,
+            Some(Arc::new(
+                ForwardingState::for_vrf(&[]).with_restart_loss(losses(vrf)),
+            )),
             None,
         );
         let writer = crate::fib_runtime::spawn(
@@ -360,8 +364,13 @@ impl VrfRuntimes {
         );
     }
 
+    /// The VRFs of the configuration. A parked one has recorded its lost
+    /// routes already.
     pub(crate) fn tables(&self) -> Vec<(Arc<str>, VrfTable)> {
-        (self.lock().running.iter())
+        let vrfs = self.lock();
+        let shown = vrfs.status.borrow();
+        (vrfs.running.iter())
+            .filter(|(name, _)| shown.contains_key(*name))
             .map(|(name, vrf)| (name.clone(), vrf.table()))
             .collect()
     }

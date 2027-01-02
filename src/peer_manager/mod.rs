@@ -1585,6 +1585,31 @@ impl PeerManager {
         }
     }
 
+    /// Before the last neighbors of a VRF are deleted, and its kernel routes
+    /// with them: record the loss of these routes. A neighbor that returns to
+    /// the VRF after a restart must not hear that forwarding went on.
+    async fn record_vrf_losses(&self, removed: &[PeerKey], added: &[PeerManagerNeighborConfig]) {
+        let mut emptied: HashSet<Arc<str>> = (removed.iter())
+            .filter(|peer| self.peers.contains_key(peer))
+            .filter_map(|peer| peer.vrf.clone())
+            .collect();
+        if emptied.is_empty() {
+            return;
+        }
+        let removed: HashSet<_> = removed.iter().collect();
+        let kept = self.peers.keys().filter(|peer| !removed.contains(peer));
+        let vrfs = (kept.map(|peer| peer.vrf.as_deref()))
+            .chain(added.iter().map(|next| next.vrf.as_deref()));
+        for vrf in vrfs.flatten() {
+            emptied.remove(vrf);
+        }
+        let writes = emptied.iter().map(|vrf| {
+            let state = self.forwarding_state_of(Some(vrf));
+            async move { state.record_removal([true, true, false, false]).await }
+        });
+        futures::future::join_all(writes).await;
+    }
+
     /// What a planned restart leaves forwarding for the neighbors of `vrf`.
     fn forwarding_state_of(
         &self,

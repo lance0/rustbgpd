@@ -2455,6 +2455,8 @@ impl PeerManager {
                         && neighbor.vrf_name() == peer.vrf.as_deref()
                 })
             });
+        self.record_vrf_losses(std::slice::from_ref(&peer), &[])
+            .await;
         let deleted = self.delete_peer(peer.clone(), sync_config_snapshot).await?;
         if !undone {
             self.end_dead_lettered_pending(&peer);
