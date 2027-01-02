@@ -46,16 +46,20 @@ pub(super) fn directory(dir: &tempfile::TempDir) -> Arc<PinnedRuntimeStateDirect
     Arc::new(PinnedRuntimeStateDirectory::prepare(dir.path()).unwrap())
 }
 
+fn forwarding() -> Arc<ForwardingState> {
+    Arc::new(ForwardingState::new(&toml::from_str(SOURCE).unwrap()))
+}
+
 #[tokio::test]
 async fn disabled_waits_without_kernel_state_or_a_vpn_subscription() {
     let dir = tempfile::tempdir().unwrap();
     let (rib, mut rx) = mpsc::channel(1);
     let (_tx, plans) = watch::channel(Arc::new(plan("")));
     let pinned = directory(&dir);
-    let state = crate::forwarding_state::ForwardingState::new(&toml::from_str(SOURCE).unwrap());
+    let state = forwarding();
     let recover = check_startup_receipts(&state, &pinned);
     assert!(!recover);
-    let mut owner = spawn(plans, recover, &rib, &pinned);
+    let mut owner = spawn(plans, recover, &state, &rib, &pinned);
     assert!(owner.withdraw().await);
     assert!(owner.cleanup(true).await);
     assert!(rx.try_recv().is_err());
@@ -1640,7 +1644,7 @@ async fn netns_replaced_vrf_inner() {
         assert!(rows(&mut kernel).await.contains(&ours), "survives its VRF");
         if configured {
             let (_plans, plans) = watch::channel(Arc::new(with_red.clone()));
-            let mut owner = spawn(plans, true, &empty_vpn_rib(), &pinned);
+            let mut owner = spawn(plans, true, &forwarding(), &empty_vpn_rib(), &pinned);
             let ready = tokio::time::timeout(
                 Duration::from_secs(20),
                 owner.status.wait_for(|rows| rows.iter().any(|v| v.ready)),
@@ -1735,7 +1739,11 @@ async fn startup_shows_a_locked_orphan_until_the_last_receipt_is_gone() {
     let (rib, _rx) = mpsc::channel(1);
     let empty = Arc::new(plan(""));
     let (tx, plans) = watch::channel(empty.clone());
-    let mut owner = spawn(plans, true, &rib, &pinned);
+    let state = forwarding();
+    let vpn = || rustbgpd_transport::LocalForwardingState::kernel_families(&*state).len();
+    // What the last VRF left behind when it was removed at run time.
+    state.set_srv6(true);
+    let mut owner = spawn(plans, true, &state, &rib, &pinned);
     tokio::time::timeout(
         Duration::from_secs(5),
         owner.status.wait_for(|rows| {
@@ -1748,12 +1756,21 @@ async fn startup_shows_a_locked_orphan_until_the_last_receipt_is_gone() {
     .await
     .unwrap()
     .unwrap();
+    assert_eq!(vpn(), 2, "a SID may still be there");
     receipts.forget(&claim).unwrap();
     tx.send_replace(empty);
     tokio::time::timeout(Duration::from_secs(5), owner.status.wait_for(Vec::is_empty))
         .await
         .unwrap()
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while vpn() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("nothing of the last VRF is left, so a later stop ends no VPN forwarding");
+    assert_eq!(state.shutdown_families(), [false; 4]);
     assert!(owner.withdraw().await);
     assert!(owner.cleanup(true).await);
 }

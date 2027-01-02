@@ -1846,6 +1846,7 @@ chain, etc.).
 | Neighbor add/delete via gRPC | Config file (atomic write) | Serialized with SIGHUP. A staging refusal leaves the peer alone. If publication fails after the peer change, the [daemon stops](#runtime-changes-rewrite-the-config-file) | Deletes the whole config file, not only this change: the running daemon keeps its configuration but refuses reloads and config writes, and the next start fails |
 | Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Same as neighbor add/delete, including a stop if publication fails after the range changes | Same as above |
 | GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown; read at startup | The next start is a cold start: no restart bit, and route selection does not wait for End-of-RIB |
+| Forwarding loss | `<runtime_state_dir>/gr-loss-{ipv4,ipv6,evpn,vpn}.toml` | When the daemon stops, or cleans up at startup, and it forwarded for the family; keeps the forwarding bits clear while neighbors may hold the old routes | If the table, EVPN instance or VRF is also gone from the config, the next OPEN claims that forwarding survived |
 | Config plan uploads | `<runtime_state_dir>/stream-plan-v1/` | Created at startup, mode `0700`. Holds the candidate of `rbgp config plan` or `rbgp config apply` while the daemon reads it, in a file that is already unlinked. After a restart the folder is used again; its plan tokens are forgotten. An empty `.candidate-*` file left by a crash is never read | While stopped: created again at start. While running: these commands fail until the daemon restarts |
 | Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot | No effect on routing or startup |
 | General FIB receipt | `<runtime_state_dir>/fib-owned.json` | [Kernel route records](configuration.md#kernel-route-records), including pending installs and replacements | Without the receipt, the next start treats remaining routes as foreign |
@@ -2108,7 +2109,19 @@ daemon, drain traffic before stopping it. See
 [Planned restart](#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
 and [Graceful shutdown](#graceful-shutdown-daemon-exit). On the next start, the daemon advertises `R=1` to static peers, asking them to retain
 eligible routes while sessions rebuild. Configured kernel
-installers still advertise `forwarding_preserved = false`; control-plane-only
+installers still advertise `forwarding_preserved = false`. Removing an
+installer from the file while the daemon is down does not restore forwarding.
+The daemon records affected families in `gr-loss-{ipv4,ipv6,evpn,vpn}.toml`
+in the runtime state directory before teardown or recovery cleanup. Keep
+these files with the restart marker. A second crash does not erase the
+record. Each loss lasts as long as a neighbor may hold the old routes:
+`gr_restart_time` plus `llgr_stale_time`, the longest of all neighbors. A
+later stop, a host reboot or shorter timers in the new config never shorten
+it. Until
+then `rbgp prepare-restart` shows `routes installed in the kernel` for
+neighbors with such a family, also after the table is gone. A loss file alone
+never sets `R=1`. Older versions ignore these files, and a stop on an older
+version leaves no record of what it removed. Other control-plane-only
 families advertise F=1 under the [role rules](rfc-notes.md#3--graceful-restart-capability).
 This is not a forwarding-continuity guarantee.
 Use a drained route-server pair or another traffic-shift procedure when

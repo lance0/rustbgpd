@@ -1640,18 +1640,22 @@ restarting-speaker behavior is described in §4.1 and ADR-0040.
   `forwarding_preserved`.
 - The daemon sets the GR Forwarding State bit and LLGR F bit independently of
   Restart State, using one committed local-role snapshot per OPEN. Both bits
-  are set for families with no configured kernel installer, following the
+  are normally set for families with no configured kernel installer, following the
   control-plane-only guidance in [RFC 9494 §5](https://www.rfc-editor.org/rfc/rfc9494.html#section-5).
   They remain clear for each unicast family selected by `fib_tables`, for both
   unicast families when `honor_blackhole` and `install_blackhole_discard` are
   enabled, for EVPN when an L2 instance or IP-VRF is configured, and for VPNv4
   and VPNv6 when an SRv6 VRF is configured. This does
   not claim kernel-state preservation or restore.
-- If startup recovers routes to withdraw from a removed FIB table, or from
-  a family removed from a table, both bits stay clear for those routes’
-  address families until the next start. This includes writes with an
-  unknown outcome. A plain offline edit that leaves the routes untouched
-  does not trigger this rule.
+- Both bits stay clear as long as a neighbor may hold the old routes (Restart
+  Time plus Long-Lived Stale Time, the longest of all neighbors) for families
+  the daemon drained at shutdown, even if the operator removed the table, EVPN instance
+  or SRv6 VRF while it was down. An SRv6 edge covers both VPN families.
+  The same rule applies when startup recovers routes to withdraw from a
+  removed table or family (including writes with an unknown outcome), or
+  finds SRv6 cleanup records. The loss survives another crash even after
+  cleanup emptied the ownership file. It does not set Restart State.
+  On expiry, current roles and any unresolved effects decide the bits.
 - Committed role changes and rollback affect the next OPEN, including an
   already-running session's reconnect. Staged candidates do not change these
   bits or restart unchanged peers. Restart-required blackhole settings stay

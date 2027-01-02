@@ -1376,10 +1376,10 @@ impl PeerManager {
                 .current_config
                 .resolve_srv6()
                 .expect("validated runtime SRv6 configuration");
-            if !next.vrfs.is_empty() {
-                self.local_forwarding_state.remember_srv6();
-            }
             tx.send_if_modified(|current| {
+                if !next.vrfs.is_empty() {
+                    self.local_forwarding_state.set_srv6(true);
+                }
                 if **current == next {
                     return false;
                 }

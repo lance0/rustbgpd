@@ -454,6 +454,176 @@ struct GrRestartMarkerStore {
     io_lock: Arc<Mutex<()>>,
     /// The name that writes and removals use.
     file_name: &'static str,
+    /// The loss files have their own lock: a disk that hangs on one of them
+    /// must not hold up the marker, which keeps the routes at the neighbors.
+    loss_lock: Arc<Mutex<()>>,
+}
+
+/// The longest time a neighbor may hold our routes after the end of its
+/// session. A forwarding loss lasts that long, not only for the restart
+/// window: with LLGR a neighbor can return hours later. Dynamic neighbors have
+/// no planned-restart roster, but can retain routes after a close, too.
+fn loss_retention(config: &Config) -> Duration {
+    let dynamic = config
+        .dynamic_neighbors
+        .iter()
+        .filter_map(|range| config.peer_groups.get(&range.peer_group))
+        .filter(|group| group.graceful_restart.unwrap_or(true))
+        .map(|group| {
+            gr_retention_secs(
+                group.gr_restart_time.unwrap_or(120),
+                group.llgr_stale_time.unwrap_or(0),
+            )
+        })
+        .max();
+    Duration::from_secs(
+        dynamic
+            .max(max_gr_seconds(config, gr_retention_secs))
+            .unwrap_or(0),
+    )
+}
+
+// Independent expiries: a second crash can lose a different family. These
+// files never grant Restart State or bind a checkpoint. Older daemons ignore
+// them, and the strict gr-restart.toml schema stays unchanged.
+const LOSS_FILES: [&str; 4] = [
+    "gr-loss-ipv4.toml",
+    "gr-loss-ipv6.toml",
+    "gr-loss-evpn.toml",
+    "gr-loss-vpn.toml",
+];
+
+/// Time left of a loss, and whether the wall clock was set back since its
+/// write. Only then can more than the whole recorded time be left; the loss
+/// then begins again, at most for that time. The timers of the present config
+/// don't count. `unrecorded` is the limit for a file without that time.
+fn loss_remaining(marker: &ValidGrRestartMarker, unrecorded: Duration) -> Option<(Duration, bool)> {
+    let loss = resolve_gr_restart_marker(
+        marker,
+        SystemTime::now(),
+        sample_gr_restart_clock(),
+        Some(u64::MAX),
+    )?;
+    let whole = marker.duration.unwrap_or(unrecorded);
+    let clock_changed = loss.authority == GrRestartExpiryAuthority::Wall && loss.remaining > whole;
+    Some(if clock_changed {
+        (whole, true)
+    } else {
+        (loss.remaining, false)
+    })
+}
+
+fn warn_late_forwarding_loss(deadline: Duration) {
+    warn!(
+        deadline_secs = deadline.as_secs(),
+        "writing the forwarding loss took too long; the next OPEN may overstate forwarding preservation"
+    );
+}
+
+impl forwarding_state::RecoveryWriter for GrRestartMarkerStore {
+    fn record(&self, families: [bool; 4], until: StdInstant) {
+        self.record_within(GR_MARKER_IO_DEADLINE, families, until);
+    }
+}
+
+impl GrRestartMarkerStore {
+    fn loss_file(&self, file_name: &'static str) -> Self {
+        Self {
+            file_name,
+            io_lock: Arc::clone(&self.loss_lock),
+            ..self.clone()
+        }
+    }
+
+    /// [`persist_forwarding_loss`] for callers that cannot await. A late write
+    /// goes on and can only extend a record.
+    fn record_within(&self, deadline: Duration, families: [bool; 4], until: StdInstant) {
+        let remaining = until.saturating_duration_since(StdInstant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let writer = self.clone();
+        let (reply, done) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("gr-marker-io".to_string())
+            .spawn(move || {
+                writer.record_losses(families, remaining);
+                let _ = reply.send(());
+            });
+        if started.is_err() || done.recv_timeout(deadline).is_err() {
+            warn_late_forwarding_loss(deadline);
+        }
+    }
+
+    fn record_losses(&self, families: [bool; 4], duration: Duration) {
+        for (name, lost) in LOSS_FILES.into_iter().zip(families) {
+            if lost && let Err(error) = self.loss_file(name).extend_loss(duration) {
+                warn!(name, %error, "could not persist forwarding loss; the next OPEN may overstate forwarding preservation");
+            }
+        }
+    }
+
+    /// A loss on disk is only ever extended, never shortened, until its own
+    /// end: a neighbor still down since then uses the timers of its old OPEN.
+    fn extend_loss(&self, duration: Duration) -> Result<(), String> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| "forwarding-loss I/O lock was poisoned".to_string())?;
+        if let Ok(Some(marker)) = self.read_locked()
+            && loss_remaining(&marker, duration).is_some_and(|(remaining, _)| remaining >= duration)
+        {
+            return Ok(());
+        }
+        self.write_locked(
+            duration,
+            None,
+            MarkerFaultPoint::None,
+            SystemTime::now(),
+            sample_gr_restart_clock(),
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    }
+
+    fn restart_loss(&self, until: StdInstant) -> forwarding_state::RestartLoss {
+        let inherited = LOSS_FILES.map(|name| {
+            let file = self.loss_file(name);
+            let marker = match file.read() {
+                Ok(Some(marker)) => marker,
+                Ok(None) => return None,
+                Err(error) => {
+                    // Assume the loss and give it a time. Left as it is, the
+                    // file would clear the bits at every start.
+                    let remaining = until.saturating_duration_since(StdInstant::now());
+                    let replaced = file.write_inner(remaining, None, MarkerFaultPoint::None);
+                    warn!(name, %error, replaced = replaced.is_ok(), "unreadable forwarding loss; keeping forwarding bits clear while neighbors may hold routes");
+                    return Some(until);
+                }
+            };
+            let now = StdInstant::now();
+            let limit = until.saturating_duration_since(now);
+            let Some((remaining, clock_changed)) = loss_remaining(&marker, limit) else {
+                if let Err(error) = file.remove_if_matches(&marker) {
+                    warn!(name, %error, "could not remove expired forwarding loss");
+                }
+                return None;
+            };
+            // Bind the loss to this boot, so that the next start does not
+            // begin it again.
+            if clock_changed
+                && let Err(error) = file.write_inner(remaining, None, MarkerFaultPoint::None)
+            {
+                warn!(name, %error, "could not rewrite forwarding loss after a clock change");
+            }
+            Some(now + remaining)
+        });
+        forwarding_state::RestartLoss {
+            inherited,
+            until,
+            writer: Box::new(self.clone()),
+        }
+    }
 }
 
 impl GrRestartMarkerStore {
@@ -462,6 +632,7 @@ impl GrRestartMarkerStore {
             directory,
             io_lock: Arc::new(Mutex::new(())),
             file_name: GR_RESTART_MARKER_FILE,
+            loss_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -527,7 +698,11 @@ impl GrRestartMarkerStore {
     }
 
     fn read_locked(&self) -> Result<Option<ValidGrRestartMarker>, String> {
-        read_gr_restart_marker_file(&self.directory)
+        if self.file_name == GR_RESTART_MARKER_FILE {
+            read_gr_restart_marker_file(&self.directory)
+        } else {
+            gr_restart_marker::read_named_marker(&self.directory, self.file_name)
+        }
     }
 
     fn write_selected(
@@ -567,6 +742,27 @@ impl GrRestartMarkerStore {
         wall_now: SystemTime,
         clock_sample: Result<GrRestartClockSample, String>,
     ) -> Result<GrRestartMarkerWriteOutcome, GrRestartMarkerWriteError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| std::io::Error::other("restart-marker I/O lock was poisoned"))?;
+        self.write_locked(
+            restart_duration,
+            checkpoint_generation,
+            fault,
+            wall_now,
+            clock_sample,
+        )
+    }
+
+    fn write_locked(
+        &self,
+        restart_duration: Duration,
+        checkpoint_generation: Option<&str>,
+        fault: MarkerFaultPoint,
+        wall_now: SystemTime,
+        clock_sample: Result<GrRestartClockSample, String>,
+    ) -> Result<GrRestartMarkerWriteOutcome, GrRestartMarkerWriteError> {
         use nix::fcntl::{OFlag, openat, renameat};
         use nix::sys::stat::Mode;
         use nix::unistd::{UnlinkatFlags, unlinkat};
@@ -586,12 +782,15 @@ impl GrRestartMarkerStore {
             .duration_since(UNIX_EPOCH)
             .map_err(|e| std::io::Error::other(e.to_string()))?
             .as_secs();
-        let (marker, outcome) = build_gr_restart_marker(
+        let (mut marker, outcome) = build_gr_restart_marker(
             expires_at_unix,
             restart_duration,
             checkpoint_generation,
             clock_sample,
         );
+        if LOSS_FILES.contains(&self.file_name) {
+            marker.duration_ms = u64::try_from(restart_duration.as_millis()).ok();
+        }
         let encoded = encode_gr_restart_marker(&marker).map_err(std::io::Error::other)?;
         let sequence = MARKER_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp_name = format!(
@@ -600,10 +799,6 @@ impl GrRestartMarkerStore {
             std::process::id(),
             sequence
         );
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| std::io::Error::other("restart-marker I/O lock was poisoned"))?;
         let mut renamed = false;
         let result = (|| -> std::io::Result<()> {
             marker_fail_if(fault, MarkerFaultPoint::Write)?;
@@ -818,6 +1013,28 @@ async fn renew_gr_restart_marker(
             "the GR restart marker could not be written again before the sessions close; it runs out earlier"
         );
     })
+}
+
+/// Write the forwarding losses of a stop. They come after the marker and have
+/// their own time limit, so a slow disk costs at most the record of a loss,
+/// never the restart. A late writer goes on while the daemon stops.
+async fn persist_forwarding_loss(
+    store: Option<&GrRestartMarkerStore>,
+    families: [bool; 4],
+    retention: Duration,
+) {
+    let Some(store) = store.filter(|_| families.contains(&true) && !retention.is_zero()) else {
+        return;
+    };
+    let writer = store.clone();
+    if bounded_gr_marker_io(GR_MARKER_IO_DEADLINE, move || {
+        writer.record_losses(families, retention);
+    })
+    .await
+    .is_none()
+    {
+        warn_late_forwarding_loss(GR_MARKER_IO_DEADLINE);
+    }
 }
 
 /// Discovery can register a peer before the configured roster starts.
@@ -1377,6 +1594,7 @@ fn build_gr_restart_marker(
         boottime_offset_secs: None,
         boottime_offset_nanos: None,
         expires_at_boottime_ms: None,
+        duration_ms: None,
     };
 
     let domain = clock_sample.and_then(|sample| {
@@ -6055,8 +6273,13 @@ async fn run<T>(
 
     let runtime_config_settlement = RuntimeConfigSettlementWatchdog::new();
     runtime_config_settlement.register_metrics(metrics.registry());
+    let losses = gr_restart_marker_store
+        .as_ref()
+        .expect("pinned runtime state")
+        .restart_loss(start_time.into_std() + loss_retention(&config));
     let local_forwarding_state = Arc::new(
         forwarding_state::ForwardingState::new(&config)
+            .with_restart_loss(losses)
             .with_settlement(runtime_config_settlement.clone()),
     );
 
@@ -7028,6 +7251,7 @@ async fn run<T>(
     let mut srv6_owner = Some(srv6_edge::spawn(
         srv6_rx,
         srv6_recover,
+        &local_forwarding_state,
         &rib_tx,
         runtime_state_directory
             .as_ref()
@@ -8361,6 +8585,14 @@ async fn run<T>(
         );
     }
 
+    let lost_families = local_forwarding_state.shutdown_families();
+    let loss_retention = accepted_rx
+        .as_ref()
+        .map_or_else(
+            || loss_retention(&config),
+            |accepted| loss_retention(accepted.borrow().config_ref()),
+        )
+        .max(Duration::from_secs(restart_time_secs.unwrap_or(0)));
     let mut written_marker = None;
     if !initial_peer_boot_failed && let Some(restart_time_secs) = restart_time_secs {
         let restart_duration = Duration::from_secs(restart_time_secs);
@@ -8450,6 +8682,14 @@ async fn run<T>(
             }
         }
     }
+    // Unlike the marker also after a failed start: the teardown below is the
+    // same, and removes kernel routes that a crash had left behind.
+    persist_forwarding_loss(
+        gr_restart_marker_store.as_ref(),
+        lost_families,
+        loss_retention,
+    )
+    .await;
     // ADR-0080: fence in-flight EVPN runtime applies out of the teardown.
     // Applies run on detached tasks (a dropped or aborted caller cannot
     // cancel them mid-converge), so taking the apply lock here waits for
@@ -8628,6 +8868,12 @@ async fn run<T>(
         let renewed = renew_gr_restart_marker(store, duration, generation).await;
         marker_renewed = renewed.is_ok();
     }
+    persist_forwarding_loss(
+        gr_restart_marker_store.as_ref(),
+        lost_families,
+        loss_retention,
+    )
+    .await;
     // Without the marker the next start is not a restart to the neighbors, so
     // they must not keep routes for it.
     if restart_prepared && !marker_renewed {
@@ -13334,6 +13580,236 @@ mod tests {
         std::env::temp_dir().join(format!("rustbgpd-{name}-{suffix}.toml"))
     }
 
+    #[test]
+    fn forwarding_loss_survives_renewal_and_offline_edge_removal() {
+        use forwarding_state::ForwardingState;
+        use rustbgpd_transport::LocalForwardingState;
+        let empty: Config = toml::from_str("[global]\nasn=65001\nrouter_id='10.0.0.1'\nlisten_port=179\n[global.telemetry]\nlog_format='json'").unwrap();
+        let (_dir, store) = marker_store();
+        let running = ForwardingState::new(&empty);
+        running.publish_evpn(true);
+        #[cfg(target_os = "linux")]
+        running.set_srv6(true);
+        store.record_losses(running.shutdown_families(), Duration::ZERO);
+        store
+            .write_selected(Duration::from_mins(2), Some("checkpoint"))
+            .unwrap();
+        store.record_losses(running.shutdown_families(), Duration::from_mins(2));
+        let cold = GrRestartMarkerStore::new(store.directory.clone());
+        let until = StdInstant::now() + Duration::from_secs(10);
+        let after = ForwardingState::new(&empty).with_restart_loss(cold.restart_loss(until));
+        assert_eq!(after.kernel_families(), running.kernel_families());
+        assert_eq!(after.shutdown_families(), [false; 4]);
+        assert_eq!(
+            cold.read()
+                .unwrap()
+                .unwrap()
+                .checkpoint_generation
+                .as_deref(),
+            Some("checkpoint")
+        );
+        for name in LOSS_FILES {
+            cold.loss_file(name)
+                .write_inner(Duration::ZERO, None, MarkerFaultPoint::None)
+                .unwrap();
+        }
+        let expired = ForwardingState::new(&empty).with_restart_loss(cold.restart_loss(until));
+        assert_eq!(expired.kernel_families(), []);
+    }
+
+    /// A prepared restart on a disk that hangs while a loss file is written:
+    /// the stop goes on, and the renewal of the marker does not wait for it.
+    #[tokio::test]
+    async fn a_hanging_loss_write_holds_up_neither_the_stop_nor_the_marker() {
+        let (_dir, store) = marker_store();
+        let duration = Duration::from_mins(2);
+        store.write_selected(duration, None).unwrap();
+        let first = store.read().unwrap().unwrap();
+        let hanging = store.loss_file(LOSS_FILES[1]);
+        let (holds, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let disk = std::thread::spawn(move || {
+            let _guard = hanging.io_lock.lock().unwrap();
+            holds.send(()).unwrap();
+            let _ = released.recv();
+        });
+        held.recv().unwrap();
+        // Nothing but the time limit ends this wait.
+        tokio::time::pause();
+        persist_forwarding_loss(Some(&store), [false, true, false, false], duration).await;
+        tokio::time::resume();
+        renew_gr_restart_marker(&store, duration * 2, None)
+            .await
+            .expect("the marker is written while the loss file hangs");
+        assert_ne!(store.read().unwrap().unwrap(), first);
+        drop(release);
+        disk.join().unwrap();
+    }
+
+    #[test]
+    fn forwarding_loss_lasts_as_long_as_neighbors_may_hold_the_routes() {
+        let global = "[global]\nasn=65001\nrouter_id='10.0.0.1'\nlisten_port=179\n[global.telemetry]\nlog_format='json'\n";
+        let llgr = "graceful_restart=true\ngr_restart_time=120\nllgr_stale_time=3600\n";
+        let retention = Duration::from_mins(62);
+        for neighbors in [
+            format!("[[neighbors]]\naddress='192.0.2.1'\nremote_asn=65002\n{llgr}"),
+            format!(
+                "[peer_groups.g]\n{llgr}[[dynamic_neighbors]]\nprefix='192.0.2.0/24'\npeer_group='g'\nremote_asn=65002\n"
+            ),
+        ] {
+            let config: Config = toml::from_str(&format!("{global}{neighbors}")).unwrap();
+            assert_eq!(loss_retention(&config), retention, "{neighbors}");
+        }
+        // The neighbors count by the OPEN of the old session, so a shorter
+        // time in the new config does not end the loss.
+        let (_dir, store) = marker_store();
+        store.record_losses([false, true, false, false], retention);
+        for _ in 0..2 {
+            let start = StdInstant::now();
+            let loss = store.restart_loss(start + Duration::from_mins(2));
+            let end = loss.inherited[1].unwrap();
+            assert!(end + Duration::from_secs(30) > start + retention);
+            assert!(end <= StdInstant::now() + retention);
+            assert_eq!(loss.inherited[0], None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_stop_cannot_shorten_an_earlier_forwarding_loss() {
+        use forwarding_state::RecoveryWriter as _;
+        let (_dir, store) = marker_store();
+        let long = Duration::from_mins(62);
+        let short = Duration::from_mins(2);
+        // Not there at the start: the cleanup of this run records it, before a
+        // reload takes LLGR away.
+        let start = store.restart_loss(StdInstant::now() + long);
+        assert_eq!(start.inherited, [None; 4]);
+        store.record([false, true, false, false], start.until);
+        let first = store.loss_file(LOSS_FILES[1]).read().unwrap().unwrap();
+        // The old IPv6 neighbor is still down. The new session has no LLGR.
+        let both = [true, true, false, false];
+        persist_forwarding_loss(Some(&store), both, short).await;
+        assert_eq!(store.loss_file(LOSS_FILES[1]).read().unwrap(), Some(first));
+        let next = store.restart_loss(StdInstant::now() + long);
+        assert!(next.inherited[0].unwrap() <= StdInstant::now() + short);
+        assert!(next.inherited[1].unwrap() > StdInstant::now() + short);
+
+        // A longer renewal must still extend the short IPv4 loss.
+        persist_forwarding_loss(Some(&store), both, long).await;
+        let renewed = store.restart_loss(StdInstant::now() + long);
+        assert!(renewed.inherited[0].unwrap() > StdInstant::now() + short);
+    }
+
+    #[test]
+    fn a_reboot_with_shorter_timers_keeps_the_forwarding_loss() {
+        let (_dir, store) = marker_store();
+        let long = Duration::from_mins(62);
+        let file = store.loss_file(LOSS_FILES[1]);
+        let mut old_boot = sample_gr_restart_clock().unwrap();
+        old_boot.boot_id = "12345678-1234-4abc-8def-1234567890ab".to_owned();
+        file.write_inner_with_sample(
+            long,
+            None,
+            MarkerFaultPoint::None,
+            SystemTime::now(),
+            Ok(old_boot),
+        )
+        .unwrap();
+        let written = file.read().unwrap();
+        for _ in 0..2 {
+            let now = StdInstant::now();
+            let end = store.restart_loss(now + Duration::from_mins(2)).inherited[1].unwrap();
+            assert!(end > now + Duration::from_mins(61));
+            assert!(end <= StdInstant::now() + long);
+            assert_eq!(file.read().unwrap(), written);
+        }
+    }
+
+    /// The FIB task and the startup record a loss without a runtime to wait on.
+    #[test]
+    fn a_hanging_disk_holds_up_the_record_of_a_recovery_only_briefly() {
+        let (dir, store) = marker_store();
+        let file = store.loss_file(LOSS_FILES[1]);
+        let hanging = file.clone();
+        let (holds, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let disk = std::thread::spawn(move || {
+            let _guard = hanging.io_lock.lock().unwrap();
+            holds.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(5));
+        });
+        held.recv().unwrap();
+        let families = [false, true, false, false];
+        let until = StdInstant::now() + Duration::from_mins(2);
+        store.record_within(Duration::from_millis(20), families, until);
+        assert!(!dir.path().join(LOSS_FILES[1]).exists(), "it has waited");
+        drop(release);
+        disk.join().unwrap();
+        // The late write still lands.
+        let deadline = StdInstant::now() + Duration::from_secs(30);
+        while file.read().unwrap().is_none() {
+            assert!(StdInstant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_clock_set_back_over_a_reboot_cannot_prolong_a_forwarding_loss() {
+        let (_dir, store) = marker_store();
+        let day = Duration::from_hours(24);
+        store
+            .loss_file(LOSS_FILES[1])
+            .write_inner_with_sample(
+                Duration::from_millis(1500),
+                None,
+                MarkerFaultPoint::None,
+                SystemTime::now() + day,
+                Err("another boot".to_owned()),
+            )
+            .unwrap();
+        // Its own recorded time is the limit, not the timers of this config.
+        let first = store.restart_loss(StdInstant::now() + day).inherited[1].unwrap();
+        assert!(first <= StdInstant::now() + Duration::from_millis(1500));
+        std::thread::sleep(Duration::from_millis(1600));
+        let second = store.restart_loss(StdInstant::now() + day).inherited[1];
+        assert_eq!(second, None);
+    }
+
+    #[test]
+    fn an_unreadable_forwarding_loss_ends_like_any_other() {
+        let (dir, store) = marker_store();
+        // For example the format of a later version.
+        std::fs::write(dir.path().join(LOSS_FILES[0]), "version = 4\n").unwrap();
+        let until = StdInstant::now() + Duration::from_millis(50);
+        assert_eq!(
+            store.restart_loss(until).inherited,
+            [Some(until), None, None, None]
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        let later = StdInstant::now() + Duration::from_mins(2);
+        assert_eq!(store.restart_loss(later).inherited, [None; 4]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn forwarding_loss_absent_for_legacy_marker_and_control_plane_shutdown() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, store) = marker_store();
+        let path = dir.path().join(GR_RESTART_MARKER_FILE);
+        std::fs::write(
+            &path,
+            include_bytes!("../tests/fixtures/state/v0.90.4/gr-restart.toml"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(store.read().unwrap().unwrap().version, GR_RESTART_MARKER_V3);
+        let end = StdInstant::now() + Duration::from_mins(2);
+        assert_eq!(store.restart_loss(end).inherited, [None; 4]);
+        store.write_selected(Duration::from_mins(2), None).unwrap();
+        assert_eq!(store.restart_loss(end).inherited, [None; 4]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     fn marker_store() -> (tempfile::TempDir, GrRestartMarkerStore) {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -13614,6 +14090,7 @@ mod tests {
                 boottime_offset_nanos: 500_000_000,
                 expires_at_boottime_ms,
             }),
+            duration: None,
             storage_sha256: None,
         }
     }

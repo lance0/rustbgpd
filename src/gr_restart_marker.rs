@@ -36,6 +36,9 @@ pub(crate) struct GrRestartMarker {
     pub(crate) boottime_offset_nanos: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) expires_at_boottime_ms: Option<i64>,
+    /// Only in the forwarding-loss files: the whole time from write to expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +60,7 @@ pub(crate) struct ValidGrRestartMarker {
     /// behavior.
     pub(crate) checkpoint_generation: Option<String>,
     pub(crate) clock_domain: Option<GrRestartClockDomain>,
+    pub(crate) duration: Option<Duration>,
     /// SHA-256 of the exact bounded bytes read from the pinned marker entry.
     /// `None` only for values validated directly in unit tests before storage.
     pub(crate) storage_sha256: Option<[u8; 32]>,
@@ -177,6 +181,7 @@ pub(crate) fn validate_gr_restart_marker(
         expires_at,
         checkpoint_generation: marker.checkpoint_generation,
         clock_domain,
+        duration: marker.duration_ms.map(Duration::from_millis),
         storage_sha256: None,
     })
 }
@@ -195,6 +200,13 @@ pub(crate) fn encode_gr_restart_marker(marker: &GrRestartMarker) -> Result<Strin
 pub(crate) fn read_gr_restart_marker_file(
     directory: &PinnedRuntimeStateDirectory,
 ) -> Result<Option<ValidGrRestartMarker>, String> {
+    read_named_marker(directory, GR_RESTART_MARKER_FILE)
+}
+
+pub(crate) fn read_named_marker(
+    directory: &PinnedRuntimeStateDirectory,
+    name: &str,
+) -> Result<Option<ValidGrRestartMarker>, String> {
     use nix::errno::Errno;
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
@@ -202,7 +214,7 @@ pub(crate) fn read_gr_restart_marker_file(
 
     let fd = match openat(
         &directory.file,
-        GR_RESTART_MARKER_FILE,
+        name,
         OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
         Mode::empty(),
     ) {
