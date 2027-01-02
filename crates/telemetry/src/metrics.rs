@@ -1388,6 +1388,7 @@ struct BgpMetricsInner {
     fib_routes_withdrawn: IntCounter,
     fib_routes_rejected: IntCounterVec,
     fib_routes_unresolved: IntGauge,
+    fib_next_hop_lookup_failing: IntGauge,
     fib_kernel_failures: IntCounterVec,
     fib_owned_state_persist_failures: IntCounter,
     fib_consecutive_planning_failures: IntGauge,
@@ -3094,6 +3095,12 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
+        let fib_next_hop_lookup_failing = IntGauge::new(
+            "bgp_fib_next_hop_lookup_failing",
+            "1 while the kernel next-hop lookup for [[fib_tables]] with resolve_via_table fails and its last answers stay in use, otherwise 0.",
+        )
+        .expect("valid metric definition");
+
         let fib_kernel_failures = IntCounterVec::new(
             Opts::new(
                 "bgp_fib_kernel_failures_total",
@@ -4660,6 +4667,9 @@ impl BgpMetrics {
             .register(Box::new(fib_routes_unresolved.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(fib_next_hop_lookup_failing.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(fib_kernel_failures.clone()))
             .expect("metric not already registered");
         registry
@@ -5174,6 +5184,7 @@ impl BgpMetrics {
             fib_routes_withdrawn,
             fib_routes_rejected,
             fib_routes_unresolved,
+            fib_next_hop_lookup_failing,
             fib_kernel_failures,
             fib_owned_state_persist_failures,
             fib_consecutive_planning_failures,
@@ -7663,6 +7674,12 @@ impl BgpMetrics {
         self.0
             .fib_routes_unresolved
             .set(i64::try_from(count).unwrap_or(i64::MAX));
+    }
+
+    /// Set whether the kernel next-hop lookup of the general FIB fails, so
+    /// that routes follow its last complete answers.
+    pub fn set_fib_next_hop_lookup_failing(&self, failing: bool) {
+        self.0.fib_next_hop_lookup_failing.set(i64::from(failing));
     }
 
     /// Record a kernel apply failure for general unicast FIB state.

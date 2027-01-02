@@ -8,3 +8,5 @@
   `rbgp rib fib`; an unreachable next hop is `unresolved` and logged. The
   lookup never uses a default route, and a lookup table may equal the
   destination `table_id`. Linux forwarding remains alpha.
+- `bgp_fib_next_hop_lookup_failing` and the doctor check `fib.next_hop_lookup`
+  report that this lookup fails and routes keep their last gateways.

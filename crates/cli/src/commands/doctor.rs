@@ -1695,7 +1695,7 @@ fn fib_kernel_check(metrics: &str) -> Option<Check> {
 /// Reasons that leave a wanted route out of Linux until somebody acts. Filters
 /// the operator configured, holds that end by themselves, and own routes injected
 /// without a gateway are not listed.
-const FIB_REJECTIONS: [(&str, &str); 6] = [
+const FIB_REJECTIONS: [(&str, &str); 10] = [
     (
         "route_limit_exceeded",
         "the table reached max_routes and is frozen: new routes and next-hop changes are not \
@@ -1710,6 +1710,24 @@ const FIB_REJECTIONS: [(&str, &str); 6] = [
         "another program changed the route. rustbgpd leaves it alone",
     ),
     ("next_hop_unresolved", "Linux has no route to the next hop"),
+    (
+        "next_hop_no_route",
+        "the table in resolve_via_table has no route to the next hop",
+    ),
+    (
+        "next_hop_default_route",
+        "the table in resolve_via_table has only a default route to the next hop",
+    ),
+    (
+        "next_hop_non_unicast",
+        "the route to the next hop in resolve_via_table is not a unicast route: it discards \
+         packets, for example, or delivers them to this host",
+    ),
+    (
+        "next_hop_unusable",
+        "the route to the next hop in resolve_via_table has no gateway or interface that \
+         rustbgpd can copy. That is so for a route with MPLS or another encapsulation",
+    ),
     (
         "next_hop_family_unsupported",
         "the table does not install this next-hop family",
@@ -1769,7 +1787,7 @@ async fn fib_table_checks(
         .collect();
     for (reason, meaning) in FIB_REJECTIONS {
         let request = ListFibRoutesRequest {
-            // No state: `next_hop_unresolved` is `unresolved`, the others are
+            // No state: a missing next hop is `unresolved`, the others are
             // `rejected`.
             reason: reason.into(),
             page_size: 1,
@@ -1790,6 +1808,21 @@ async fn fib_table_checks(
         }
     }
     Ok(checks)
+}
+
+fn fib_next_hop_lookup_check(metrics: &str) -> Option<Check> {
+    metrics
+        .lines()
+        .any(|line| line.trim_end() == "bgp_fib_next_hop_lookup_failing 1")
+        .then(|| Check {
+            name: "fib.next_hop_lookup".into(),
+            status: CheckStatus::Warn,
+            detail: "the daemon cannot read the Linux routing table in resolve_via_table. \
+                     Installed routes keep their last gateway, also if that path is gone, \
+                     and new next hops stay unresolved. The daemon tries again every few \
+                     seconds; the log names the error"
+                .into(),
+        })
 }
 
 /// Daemon-lifetime fallbacks caused by the fixed recovery caps or allocation
@@ -6837,6 +6870,7 @@ async fn run_with_deadlines(
                     bundle.add("system/metrics.prom", redact_text(&text).into_bytes());
                     for check in [
                         fib_kernel_check(&text),
+                        fib_next_hop_lookup_check(&text),
                         update_group_recovery_check(Some(&text)),
                         bmp_switch_pending_check(Some(&text)),
                         retained_dynamic_neighbors_check(Some(&text), now_unix_seconds()),
@@ -14638,12 +14672,16 @@ paths = ["x"]
         assert!(fib_kernel_check(zero).is_none());
         assert!(fib_kernel_check("bgp_fib_kernel_failures_total_extra 1\n").is_none());
         *server.state.metrics_text.lock().await = Some(format!(
-            "{zero}bgp_fib_kernel_failures_total{{action=\"install\"}} 1\n"
+            "{zero}bgp_fib_kernel_failures_total{{action=\"install\"}} 1\n\
+             bgp_fib_next_hop_lookup_failing 1\n"
         ));
         let (code, manifest) =
             run_doctor(&server.addr, &dir.path().join("bundle.tar.gz"), None).await;
         assert_eq!(code, 0);
         assert_eq!(manifest_check(&manifest, "daemon.healthy")["status"], "ok");
+        assert!(fib_next_hop_lookup_check("bgp_fib_next_hop_lookup_failing 0\n").is_none());
+        let warning = manifest_check(&manifest, "fib.next_hop_lookup");
+        assert_eq!(warning["status"], "warn");
         let warning = manifest_check(&manifest, "fib.kernel_failures");
         assert_eq!(warning["status"], "warn");
         let detail = warning["detail"].as_str().unwrap();
