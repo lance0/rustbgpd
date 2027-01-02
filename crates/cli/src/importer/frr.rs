@@ -7,14 +7,15 @@
 //! attachments) are reported for `.rpol` hand-translation, never
 //! guessed at.
 
-use std::collections::{HashMap, HashSet, hash_map};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map};
 use std::net::IpAddr;
 
 use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix};
 
 use super::{
-    FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model,
-    Neighbor, RPOL_GUIDANCE, RemoteAsn, Skip,
+    BfdAttachment, BfdProfile, BmpCollector, FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group,
+    LimitNote, MaxPrefixAction, Model, Neighbor, RPOL_GUIDANCE, RemoteAsn, RpkiCache, Skip,
+    host_port,
 };
 
 /// Top-level daemon boilerplate with no BGP-structural content.
@@ -52,6 +53,15 @@ const POLICY_LINE_TOP: &[&str] = &[
     "ip as-path access-list",
 ];
 
+const BFD_KEYWORDS: &[&str] = &[
+    "profile",
+    "peer",
+    "detect-multiplier",
+    "receive-interval",
+    "transmit-interval",
+    "shutdown",
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Af {
     V4,
@@ -83,6 +93,27 @@ impl Af {
 enum Block {
     Af(Af),
     Nested,
+    BmpTarget,
+}
+
+#[derive(Default)]
+struct BmpTarget {
+    line: usize,
+    name: String,
+    /// A `bmp connect` line was read, usable or not.
+    connects: bool,
+    /// Address and longest retry delay in seconds.
+    collectors: Vec<(String, u64)>,
+    /// rustbgpd view and family of each `bmp monitor` line.
+    views: Vec<(&'static str, &'static str)>,
+    stats_ms: Option<u64>,
+}
+
+/// The open block inside `bfd`.
+enum BfdBlock {
+    Profile(usize),
+    /// Reported once by its `peer` line.
+    Peer,
 }
 
 /// One peer or group's active address families in source order.
@@ -152,6 +183,16 @@ struct ParseState {
     allow_outbound_policy: bool,
     /// Cleared by `no bgp network import-check`.
     network_import_check: bool,
+    /// `neighbor X bfd` by neighbor or group, with the profile if one is named.
+    bfd: HashMap<String, Option<String>>,
+    /// Profiles with `shutdown`.
+    bfd_shutdown: HashSet<String>,
+    /// Neighbors and groups with `ebgp-multihop` or `ttl-security`.
+    multihop: HashSet<String>,
+    bmp_targets: Vec<BmpTarget>,
+    /// Polling period, retry interval and expire interval of all caches.
+    rpki_intervals: [Option<u64>; 3],
+    rpki_preferences: HashSet<String>,
 }
 
 impl ParseState {
@@ -194,7 +235,15 @@ pub fn parse(input: &str) -> Model {
         out_route_maps: Vec::new(),
         allow_outbound_policy: false,
         network_import_check: true,
+        bfd: HashMap::new(),
+        bfd_shutdown: HashSet::new(),
+        multihop: HashSet::new(),
+        bmp_targets: Vec::new(),
+        rpki_intervals: [None; 3],
+        rpki_preferences: HashSet::new(),
     };
+    let mut in_bfd = false;
+    let mut bfd_block: Option<BfdBlock> = None;
 
     for (idx, raw) in input.lines().enumerate() {
         let line = idx + 1;
@@ -219,10 +268,7 @@ pub fn parse(input: &str) -> Model {
                 continue;
             }
             if text == "exit" {
-                if blocks.pop().is_some() {
-                    continue;
-                }
-                in_bgp = false;
+                in_bgp = blocks.pop().is_some();
                 continue;
             }
             if text == "end" {
@@ -238,6 +284,12 @@ pub fn parse(input: &str) -> Model {
             } else {
                 if matches!(blocks.last(), Some(Block::Nested)) {
                     skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE);
+                    continue;
+                }
+                if matches!(blocks.last(), Some(Block::BmpTarget)) {
+                    if let Some(target) = state.bmp_targets.last_mut() {
+                        bmp_line(&mut model, line, text, target);
+                    }
                     continue;
                 }
                 if let Some(rest) = text.strip_prefix("address-family ") {
@@ -270,8 +322,24 @@ pub fn parse(input: &str) -> Model {
                 if matches!(blocks.last(), Some(Block::Af(Af::Unsupported))) {
                     continue; // body of an already-reported address family
                 }
-                if blocks.is_empty() && opens_bgp_nested_block(text) {
-                    skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE);
+                if blocks.is_empty()
+                    && let Some(name) = text.strip_prefix("bmp targets ")
+                {
+                    state.bmp_targets.push(BmpTarget {
+                        line,
+                        name: name.trim().to_owned(),
+                        ..BmpTarget::default()
+                    });
+                    blocks.push(Block::BmpTarget);
+                    continue;
+                }
+                if blocks.is_empty() && text.starts_with("segment-routing ") {
+                    skip(
+                        &mut model,
+                        line,
+                        text.to_owned(),
+                        "BGP segment-routing is not read by the importer; configure [srv6], [[srv6_locators]] and [[vrfs]] by hand",
+                    );
                     blocks.push(Block::Nested);
                     continue;
                 }
@@ -284,6 +352,22 @@ pub fn parse(input: &str) -> Model {
             }
         }
 
+        if in_bfd {
+            if text == "exit" {
+                in_bfd = bfd_block.take().is_some();
+                continue;
+            }
+            // FRR also reads the block without indentation.
+            let keyword = text.trim_start_matches("no ").split(' ').next();
+            if raw.starts_with(char::is_whitespace)
+                || keyword.is_some_and(|word| BFD_KEYWORDS.contains(&word))
+            {
+                bfd_line(&mut model, line, text, &mut bfd_block, &mut state);
+                continue;
+            }
+            in_bfd = false;
+        }
+
         if let Some(rest) = text.strip_prefix("router bgp ") {
             let mut instance = rest.split_whitespace();
             let asn = instance.next().and_then(|word| word.parse::<u32>().ok());
@@ -292,7 +376,7 @@ pub fn parse(input: &str) -> Model {
                     &mut model,
                     line,
                     text.to_owned(),
-                    "BGP VRF/view instance: rustbgpd runs one global instance per daemon",
+                    "BGP VRF/view instance: rustbgpd runs one global instance per daemon and has no VRF neighbors; migrate this session by hand",
                 );
                 swallow_top = true;
                 continue;
@@ -330,6 +414,18 @@ pub fn parse(input: &str) -> Model {
             // Adjacent route-map entries need not have a `!` separator.
             swallow_top = false;
         }
+        if text == "bfd" {
+            in_bfd = true;
+            bfd_block = None;
+            continue;
+        }
+        if text == "rpki" {
+            continue;
+        }
+        if text.starts_with("rpki ") {
+            rpki_line(&mut model, line, text, &mut state);
+            continue;
+        }
         if let Some(profile) = text.strip_prefix("frr defaults ") {
             match profile.trim() {
                 "traditional" => state.default_hold = 180,
@@ -348,11 +444,6 @@ pub fn parse(input: &str) -> Model {
                     "unknown FRR profile; check hold_time",
                 ),
             }
-            continue;
-        }
-        if text == "rpki" || text.starts_with("rpki ") {
-            skip(&mut model, line, text.to_owned(), super::RPKI_GUIDANCE);
-            swallow_top = true; // the indented cache lines belong to this entry
             continue;
         }
         if BENIGN_TOP.iter().any(|p| text.starts_with(p)) {
@@ -376,8 +467,27 @@ pub fn parse(input: &str) -> Model {
             );
             continue;
         }
-        if text.starts_with("router ") || text.starts_with("vrf ") || text.starts_with("interface ")
-        {
+        if text == "segment-routing" || text.starts_with("segment-routing ") {
+            skip(
+                &mut model,
+                line,
+                text.to_owned(),
+                "top-level segment-routing is not read by the importer; configure [srv6], [[srv6_locators]] and [[vrfs]] by hand",
+            );
+            swallow_top = true;
+            continue;
+        }
+        if text.starts_with("vrf ") {
+            skip(
+                &mut model,
+                line,
+                text.to_owned(),
+                "VRF configuration: rustbgpd has no VRF neighbors or per-VRF BGP instances; migrate VRF sessions by hand",
+            );
+            swallow_top = true;
+            continue;
+        }
+        if text.starts_with("router ") || text.starts_with("interface ") {
             skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE);
             swallow_top = true;
             continue;
@@ -386,6 +496,9 @@ pub fn parse(input: &str) -> Model {
     }
 
     finalize_families(&mut model, &state);
+    finalize_bfd(&mut model, &state);
+    finalize_bmp(&mut model, &state);
+    finalize_rpki(&mut model, &state);
     note_reflected_route_maps(&mut model, &state);
     if state.network_import_check && !model.networks.is_empty() {
         model.warnings.push(
@@ -471,10 +584,6 @@ fn is_bgp_root_command(text: &str) -> bool {
     ]
     .iter()
     .any(|prefix| text.starts_with(prefix))
-}
-
-fn opens_bgp_nested_block(text: &str) -> bool {
-    text.starts_with("bmp targets") || text.starts_with("segment-routing ")
 }
 
 fn finalize_groups(
@@ -756,6 +865,10 @@ fn reflector_line(
 
 /// One line inside `router bgp` (global part or a supported
 /// address-family block).
+#[expect(
+    clippy::too_many_lines,
+    reason = "BGP root statements stay together in one dispatch"
+)]
 fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: &mut ParseState) {
     let words: Vec<&str> = text.split_whitespace().collect();
 
@@ -842,14 +955,21 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
         }
         _ => {}
     }
-    if matches!(words.first(), Some(&"network" | &"redistribute")) {
+    if matches!(words.as_slice(), ["network", _, "route-map", ..]) {
         skip(
             model,
             line,
             text.to_owned(),
-            "announce fixed prefixes with [[networks]], which can set communities, \
-             LOCAL_PREF, MED and next hop; for routes that come and go, use `rbgp rib add` and \
-             `rbgp rib delete`. Export policy does not originate routes",
+            "FRR `network ... route-map` applies a route-map when originating; rustbgpd [[networks]] can set communities, LOCAL_PREF, MED and next hop per entry but not arbitrary route-map match/set or the source-table condition; translate static attributes into the entry and conditions into export policy",
+        );
+        return;
+    }
+    if matches!(words.as_slice(), ["network", _] | ["redistribute", ..]) {
+        skip(
+            model,
+            line,
+            text.to_owned(),
+            "FRR redistribution is not translated; announce fixed prefixes with [[networks]] (communities, LOCAL_PREF, MED, next hop), or use `rbgp rib add` / `rbgp rib delete` for changing routes. [[fib_tables]] is the opposite direction (BGP best routes into Linux), and export policy does not originate routes",
         );
         return;
     }
@@ -906,6 +1026,15 @@ fn bgp_guidance(words: &[&str]) -> &'static str {
         ["no", "bgp", "reject-as-sets"] => {
             "rustbgpd treats a route with an AS_SET as withdrawn and has no switch to accept it; \
              replace such aggregates with ordinary AS sequences"
+        }
+        ["distance", ..] => {
+            "FRR administrative distance ranks BGP against other protocols in one RIB; rustbgpd is BGP-only and has no distance setting. [[fib_tables]].metric is the Linux kernel metric for installed BGP routes, not route selection"
+        }
+        ["table-map", ..] => {
+            "FRR table-map applies a route-map to attributes of routes sent to the FIB; rustbgpd [[fib_tables]].policy is a .rpol filter that selects BGP best routes to install and cannot rewrite attributes — translate by hand"
+        }
+        ["default-metric", ..] => {
+            "FRR default-metric supplies MED to routes redistributed from other protocols; rustbgpd redistributes nothing into BGP — set med per [[networks]] entry or in policy by hand"
         }
         ["bgp", "bestpath", "med", options @ ..] if options.contains(&"missing-as-worst") => {
             "rustbgpd counts a missing MED as zero; in import policy, set MED 4294967295 on \
@@ -1166,6 +1295,12 @@ fn neighbor_line(
         return;
     }
 
+    if matches!(attr.as_slice(), ["ebgp-multihop", ttl @ ..] if ttl != ["1"])
+        || attr.first() == Some(&"ttl-security")
+    {
+        state.multihop.insert(canonical_peer_key(&peer));
+    }
+
     match attr.as_slice() {
         ["remote-as", value] => match value.parse::<u32>() {
             Ok(asn) => entry(model, state, &peer, line).remote_asn(RemoteAsn::Number(asn)),
@@ -1248,6 +1383,47 @@ fn neighbor_line(
             let description = attr[1..].join(" ");
             entry(model, state, &peer, line).description(description);
         }
+        ["bfd"] => {
+            entry(model, state, &peer, line);
+            state.bfd.entry(canonical_peer_key(&peer)).or_default();
+        }
+        ["bfd", "profile", name] => {
+            entry(model, state, &peer, line);
+            state
+                .bfd
+                .insert(canonical_peer_key(&peer), Some((*name).to_owned()));
+        }
+        ["ttl-security", "hops", hops] => skip(
+            model,
+            line,
+            text.to_owned(),
+            format!(
+                "set ttl_security = true and ttl_security_hops = {hops} by hand; a neighbor that \
+                 uses ttl-security too refuses the session without it"
+            ),
+        ),
+        ["bfd", "strict", ..] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "set strict = true in the neighbor's bfd table by hand to withhold BGP until BFD is \
+             up; it has no hold-time, and unlike FRR it allows BGP while the peer has BFD \
+             administratively down",
+        ),
+        ["bfd", "check-control-plane-failure"] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "rustbgpd does not evaluate the BFD control-plane-independent bit; a BFD failure \
+             always ends the session",
+        ),
+        ["bfd", ..] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "define a [[bfd_profiles]] entry with these timers and attach it with \
+             bfd = { profile = ... } by hand",
+        ),
         // FRR's `timers connect <N>` sets the TCP connect-retry timer, not
         // the keepalive/hold pair.
         ["timers", "connect", secs] => {
@@ -1448,6 +1624,480 @@ fn neighbor_line(
             skip(model, line, text.to_owned(), RPOL_GUIDANCE);
         }
         _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
+    }
+}
+
+fn bfd_line(
+    model: &mut Model,
+    line: usize,
+    text: &str,
+    block: &mut Option<BfdBlock>,
+    state: &mut ParseState,
+) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match words.as_slice() {
+        ["profile", name] => {
+            let position = model.bfd_profiles.iter().position(|p| p.name == *name);
+            *block = Some(BfdBlock::Profile(position.unwrap_or_else(|| {
+                model
+                    .bfd_profiles
+                    .push(default_bfd_profile((*name).to_owned()));
+                model.bfd_profiles.len() - 1
+            })));
+            return;
+        }
+        ["peer", ..] => {
+            *block = Some(BfdBlock::Peer);
+            skip(
+                model,
+                line,
+                text.to_owned(),
+                "BFD outside a BGP neighbor is not supported. If this address is a BGP neighbor, \
+                 FRR uses the settings below this line for it: copy them to a [[bfd_profiles]] \
+                 entry and attach it with bfd = { profile = ... }",
+            );
+            return;
+        }
+        _ => {}
+    }
+    let Some(BfdBlock::Profile(index)) = *block else {
+        if block.is_none() {
+            skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
+        }
+        return;
+    };
+    let profile = &mut model.bfd_profiles[index];
+    let (key, value) = match words.as_slice() {
+        ["shutdown"] => {
+            state.bfd_shutdown.insert(profile.name.clone());
+            return;
+        }
+        ["no", "shutdown"] => {
+            state.bfd_shutdown.remove(&profile.name);
+            return;
+        }
+        ["no", "passive-mode" | "echo-mode"] => return,
+        [
+            key @ ("detect-multiplier" | "receive-interval" | "transmit-interval"),
+            value,
+        ] => (*key, *value),
+        _ => {
+            skip(
+                model,
+                line,
+                text.to_owned(),
+                "no [[bfd_profiles]] setting: rustbgpd has no BFD echo, passive mode, minimum TTL \
+                 or authentication",
+            );
+            return;
+        }
+    };
+    let value = value.parse::<u32>().unwrap_or_default();
+    let accepted = match key {
+        "detect-multiplier" => {
+            let multiplier = u8::try_from(value).ok().filter(|value| *value >= 2);
+            multiplier
+                .inspect(|value| profile.multiplier = *value)
+                .is_some()
+        }
+        _ if !(100..=4_294_967).contains(&value) => false,
+        "receive-interval" => {
+            profile.min_rx_interval = value;
+            true
+        }
+        _ => {
+            profile.min_tx_interval = value;
+            true
+        }
+    };
+    if !accepted {
+        let name = &profile.name;
+        model.warnings.push(format!(
+            "line {line}: BFD profile {name:?}: `{text}` is outside what rustbgpd accepts \
+             (multiplier 2 to 255, intervals 100 to 4294967 ms); emitted with FRR's default \
+             instead. Choose a value and check how fast a failure is detected"
+        ));
+    }
+}
+
+fn default_bfd_profile(name: String) -> BfdProfile {
+    BfdProfile {
+        name,
+        min_tx_interval: 300,
+        min_rx_interval: 300,
+        multiplier: 3,
+    }
+}
+
+/// The profile for a neighbor whose FRR configuration names none.
+fn frr_default_bfd(model: &mut Model) -> String {
+    let mut name = "frr-default".to_owned();
+    while let Some(profile) = model.bfd_profiles.iter().find(|p| p.name == name) {
+        if *profile == default_bfd_profile(name.clone()) {
+            return name;
+        }
+        name.push_str("-2");
+    }
+    model.bfd_profiles.push(default_bfd_profile(name.clone()));
+    name
+}
+
+/// Attach BFD to each neighbor. A group's attachment is resolved here and not
+/// emitted on the group: FRR lets a member keep the group's profile next to
+/// its own plain `bfd`, and picks single-hop or multihop per neighbor.
+fn finalize_bfd(model: &mut Model, state: &ParseState) {
+    // Each note once, with the neighbors that it applies to.
+    let mut notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for index in 0..model.neighbors.len() {
+        let neighbor = &model.neighbors[index];
+        let address = neighbor.address.clone();
+        let group_name = neighbor.peer_group.clone();
+        let group = group_name
+            .as_ref()
+            .and_then(|name| model.groups.iter().find(|group| group.name == *name));
+        let keys = || [Some(&address), group_name.as_ref()].into_iter().flatten();
+        if !keys().any(|key| state.bfd.contains_key(key)) {
+            continue;
+        }
+        let Some(remote) = neighbor
+            .remote_asn
+            .or_else(|| group.and_then(|group| group.remote_asn))
+        else {
+            continue; // not emitted
+        };
+        let internal = [
+            model.local_asn,
+            neighbor.local_asn,
+            group.and_then(|group| group.local_asn),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|local| remote == RemoteAsn::Number(local));
+        let multihop = !internal && keys().any(|key| state.multihop.contains(key));
+        let link_local = address
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|address| address.is_unicast_link_local());
+        let mut note = |text: String| notes.entry(text).or_default().push(address.clone());
+
+        let named = keys().find_map(|key| state.bfd.get(key)?.clone());
+        let profile = match named {
+            Some(name) if model.bfd_profiles.iter().any(|p| p.name == name) => name,
+            Some(name) => {
+                note(format!(
+                    "profile {name:?} is not defined in the source. FRR then uses its default \
+                     timers; emitted a profile with the same timers"
+                ));
+                frr_default_bfd(model)
+            }
+            None => frr_default_bfd(model),
+        };
+        let shutdown = state.bfd_shutdown.contains(&profile);
+        if shutdown {
+            note(format!(
+                "profile {profile:?} is shut down in FRR; emitted bfd with enabled = false"
+            ));
+        } else if internal && !link_local {
+            note(format!(
+                "not emitted for iBGP. FRR uses single-hop BFD if the neighbor is on a connected \
+                 subnet and multihop BFD if not, and the source does not show which. Add \
+                 bfd = {{ profile = {profile:?} }} by hand, with multihop = true if the neighbor \
+                 is not on a connected subnet"
+            ));
+            continue;
+        } else if multihop && link_local {
+            note(
+                "not emitted. FRR uses multihop BFD here, which rustbgpd does not have for a \
+                 link-local neighbor"
+                    .to_owned(),
+            );
+            continue;
+        } else if multihop {
+            note(
+                "`ebgp-multihop` or `ttl-security` makes FRR use multihop BFD; emitted \
+                 multihop = true. Unlike FRR, rustbgpd does not limit the hops that a received \
+                 BFD packet took. To send from a loopback address, set [global].listen_addresses"
+                    .to_owned(),
+            );
+        }
+        model.neighbors[index].bfd = Some(BfdAttachment {
+            profile,
+            shutdown,
+            multihop: multihop && !shutdown,
+        });
+    }
+    for (text, neighbors) in notes {
+        let neighbors = neighbors.join(", ");
+        model
+            .warnings
+            .push(format!("BFD of neighbors {neighbors}: {text}"));
+    }
+}
+
+fn rpki_line(model: &mut Model, line: usize, text: &str, state: &mut ParseState) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match words.as_slice() {
+        [
+            "rpki",
+            key @ ("polling_period" | "retry_interval" | "expire_interval"),
+            value,
+        ] => {
+            let index = match *key {
+                "polling_period" => 0,
+                "retry_interval" => 1,
+                _ => 2,
+            };
+            let value = value.parse().ok().filter(|value| *value > 0);
+            if value.is_none() {
+                skip(model, line, text.to_owned(), super::RPKI_GUIDANCE);
+            }
+            state.rpki_intervals[index] = value;
+        }
+        ["rpki", "cache", "tcp", host, port, rest @ ..] => {
+            let port = port.parse().ok().filter(|port| *port != 0);
+            let Some(address) = port.and_then(|port| host_port(host, port)) else {
+                skip(
+                    model,
+                    line,
+                    text.to_owned(),
+                    "set [[rpki.cache_servers]].address by hand to an address or host name with \
+                     a port number",
+                );
+                return;
+            };
+            for option in rest.chunks(2) {
+                match option {
+                    ["preference", value] => {
+                        state.rpki_preferences.insert((*value).to_owned());
+                    }
+                    ["source", source] => model.warnings.push(format!(
+                        "line {line}: RPKI cache {address}: rustbgpd cannot set the source \
+                         address ({source} in FRR); check that the cache accepts the address \
+                         that the routing table selects"
+                    )),
+                    _ => skip(model, line, text.to_owned(), super::RPKI_GUIDANCE),
+                }
+            }
+            if !model.rpki_caches.iter().any(|c| c.address == address) {
+                model.rpki_caches.push(RpkiCache {
+                    address,
+                    ..RpkiCache::default()
+                });
+            }
+        }
+        ["rpki", "cache", "ssh", ..] => skip(
+            model,
+            line,
+            "rpki cache ssh ...".to_owned(),
+            "rustbgpd RTR is plain TCP only (no SSH transport); configure a TCP [[rpki.cache_servers]] entry by hand",
+        ),
+        _ => skip(model, line, text.to_owned(), super::RPKI_GUIDANCE),
+    }
+}
+
+fn finalize_rpki(model: &mut Model, state: &ParseState) {
+    if model.rpki_caches.is_empty() {
+        return;
+    }
+    if state.rpki_preferences.len() > 1 {
+        model.warnings.push(
+            "RPKI cache `preference` is not translated: FRR uses the most preferred caches that \
+             work, rustbgpd connects to every [[rpki.cache_servers]] entry and uses the records \
+             of all"
+                .to_owned(),
+        );
+    }
+    let [mut refresh, retry, mut expire] = state.rpki_intervals;
+    // FRR's and rustbgpd's defaults are the same.
+    let (period, limit) = (refresh.unwrap_or(3600), expire.unwrap_or(7200));
+    if period > limit {
+        model.warnings.push(format!(
+            "RPKI polling_period {period} is longer than the expire interval {limit}, which \
+             rustbgpd refuses; emitted neither. Set refresh_interval and expire_interval by hand"
+        ));
+        (refresh, expire) = (None, None);
+    }
+    for cache in &mut model.rpki_caches {
+        cache.refresh_interval = refresh;
+        cache.retry_interval = retry;
+        cache.expire_interval = expire;
+    }
+}
+
+fn bmp_line(model: &mut Model, line: usize, text: &str, target: &mut BmpTarget) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match words.as_slice() {
+        ["bmp", "connect", host, "port", port, rest @ ..] => {
+            target.connects = true;
+            let port = port.parse().ok().filter(|port| *port != 0);
+            let (Some(port), Ok(address)) = (port, host.parse::<IpAddr>()) else {
+                skip(
+                    model,
+                    line,
+                    text.to_owned(),
+                    "[[bmp.collectors]].address takes a numeric address and port, not a host \
+                     name; add the collector by hand",
+                );
+                return;
+            };
+            let address = std::net::SocketAddr::new(address, port).to_string();
+            // FRR's defaults, in milliseconds.
+            let (mut min, mut max) = (30_000_u64, 720_000_u64);
+            for option in rest.chunks(2) {
+                match option {
+                    ["min-retry", value] => min = value.parse().unwrap_or(min),
+                    ["max-retry", value] => max = value.parse().unwrap_or(max),
+                    ["source-interface", _] => model.warnings.push(format!(
+                        "line {line}: BMP collector {address}: rustbgpd has no source-interface; \
+                         the routing table selects the source address"
+                    )),
+                    _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
+                }
+            }
+            let reconnect = max.div_ceil(1000).max(1);
+            if min != 1000 || max % 1000 != 0 {
+                model.warnings.push(format!(
+                    "line {line}: BMP collector {address}: FRR waits {min} ms after a failed \
+                     connection and at most {max} ms; rustbgpd starts at 1 second and doubles \
+                     the wait up to reconnect_interval = {reconnect}"
+                ));
+            }
+            target.collectors.push((address, reconnect));
+        }
+        ["bmp", "monitor", afi, safi, policy] => {
+            let family = match (*afi, *safi) {
+                ("ipv4", "unicast") => Af::V4,
+                ("ipv6", "unicast") => Af::V6,
+                ("ipv4", "vpn") => Af::V4Vpn,
+                ("ipv6", "vpn") => Af::V6Vpn,
+                ("l2vpn", "evpn") => Af::Evpn,
+                _ => Af::Unsupported,
+            };
+            let view = match *policy {
+                "pre-policy" => Some("rib_in_pre"),
+                "post-policy" if family != Af::Evpn => Some("rib_in_post"),
+                "loc-rib" if family != Af::Evpn => Some("loc_rib"),
+                _ => None,
+            };
+            if let (Some(view), Some(family)) = (view, family.family()) {
+                target.views.push((view, family));
+            } else {
+                skip(
+                    model,
+                    line,
+                    text.to_owned(),
+                    "rustbgpd does not send this view of this family: rib_in_post and loc_rib \
+                     cover IPv4 and IPv6 unicast and VPN",
+                );
+            }
+        }
+        ["bmp", "stats"] => target.stats_ms = Some(60_000),
+        ["bmp", "stats", "interval", value] => target.stats_ms = value.parse().ok(),
+        ["bmp", "mirror", ..] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "BMP route mirroring is not supported; only route-monitoring streams map to [[bmp.collectors]].monitor",
+        ),
+        ["bmp", "listener", ..] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "rustbgpd does not listen for collectors, it connects to them; add each one as \
+             [[bmp.collectors]] by hand",
+        ),
+        _ => skip(
+            model,
+            line,
+            text.to_owned(),
+            "FRR BMP target option is not translated; configure [bmp] and [[bmp.collectors]] by hand",
+        ),
+    }
+}
+
+fn finalize_bmp(model: &mut Model, state: &ParseState) {
+    const ROUTE_VIEWS: [&str; 4] = [
+        "ipv4_unicast",
+        "ipv6_unicast",
+        "l3vpn_ipv4_unicast",
+        "l3vpn_ipv6_unicast",
+    ];
+    let used: BTreeSet<String> = model
+        .neighbors
+        .iter()
+        .filter_map(|neighbor| state.peers.get(&neighbor.address))
+        .flat_map(ActiveFamilies::members)
+        .collect();
+    for target in &state.bmp_targets {
+        let name = &target.name;
+        if target.collectors.is_empty() || target.views.is_empty() {
+            // An unusable `bmp connect` has its own entry.
+            if !target.connects || !target.collectors.is_empty() {
+                skip(
+                    model,
+                    target.line,
+                    format!("bmp targets {name}"),
+                    "a [[bmp.collectors]] entry needs an address and at least one monitor view \
+                     (rib_in_pre, rib_in_post, rib_out_post, loc_rib), and this target lacks one \
+                     of them; add the collector by hand",
+                );
+            }
+            continue;
+        }
+        let mut monitor: Vec<&'static str> = Vec::new();
+        for (view, _) in &target.views {
+            if !monitor.contains(view) {
+                monitor.push(view);
+            }
+        }
+        let mut extra = Vec::new();
+        for view in &monitor {
+            for family in used.iter().map(String::as_str) {
+                let sent = *view == "rib_in_pre" || ROUTE_VIEWS.contains(&family);
+                if sent && !target.views.iter().any(|(v, f)| v == view && *f == family) {
+                    extra.push(format!("{view} of {family}"));
+                }
+            }
+        }
+        if !extra.is_empty() {
+            model.warnings.push(format!(
+                "bmp targets {name}: a rustbgpd monitor view covers all address families; these \
+                 collectors also receive {}",
+                extra.join(", ")
+            ));
+        }
+        if target.stats_ms != Some(60_000) {
+            let frr = target.stats_ms.map_or_else(
+                || "sends none here".to_owned(),
+                |interval| format!("sends them every {interval} ms here"),
+            );
+            model.warnings.push(format!(
+                "bmp targets {name}: rustbgpd sends BMP statistics every 60 seconds and has no \
+                 setting for it; FRR {frr}"
+            ));
+        }
+        for (address, reconnect_interval) in &target.collectors {
+            if let Some(collector) = model
+                .bmp_collectors
+                .iter_mut()
+                .find(|collector| collector.address == *address)
+            {
+                for view in &monitor {
+                    if !collector.monitor.contains(view) {
+                        collector.monitor.push(view);
+                    }
+                }
+                model.warnings.push(format!(
+                    "bmp targets {name}: collector {address} is also in another target; rustbgpd \
+                     accepts it once, emitted with the views of both"
+                ));
+                continue;
+            }
+            model.bmp_collectors.push(BmpCollector {
+                address: address.clone(),
+                monitor: monitor.clone(),
+                reconnect_interval: *reconnect_interval,
+            });
+        }
     }
 }
 

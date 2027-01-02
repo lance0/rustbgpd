@@ -80,7 +80,7 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
                 input,
                 key,
                 key,
-                "kernel/FIB export: configure rustbgpd [[fib_tables]] by hand",
+                "GoBGP zebra exports selected BGP routes to Zebra; rustbgpd [[fib_tables]] installs Loc-RIB best BGP routes into Linux tables with table_id, metric, preferred_sources (one IPv4/IPv6 source list per table), allowed_neighbors or allowed_peer_groups, max_routes and policy. redistribute-route-type-list, URL and import routes are not translated — carry over by hand",
             ),
             "policy-definitions" | "defined-sets" => {
                 skip_key(&mut model, input, key, key, RPOL_GUIDANCE);
@@ -100,6 +100,13 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
                 super::DYNAMIC_GUIDANCE,
             ),
             "rpki-servers" => skip_key(&mut model, input, key, key, super::RPKI_GUIDANCE),
+            "bmp-servers" => skip_key(
+                &mut model,
+                input,
+                key,
+                key,
+                "GoBGP BMP servers are not mapped automatically: configure [bmp] and [[bmp.collectors]] with numeric address IP:port and monitor views (rib_in_pre, rib_in_post, rib_out_post, loc_rib) by hand; statistics-timeout is fixed at 60 seconds and route mirroring is unsupported",
+            ),
             _ => skip_key(&mut model, input, key, key, GENERIC_GUIDANCE),
         }
     }
@@ -279,6 +286,13 @@ fn global(model: &mut Model, source: &str, value: &toml::Value) {
                 "global.apply-policy",
                 RPOL_GUIDANCE,
             ),
+            "rpki-servers" => skip_key(
+                model,
+                source,
+                "rpki-servers",
+                "global.rpki-servers",
+                super::RPKI_GUIDANCE,
+            ),
             "route-selection-options" => skip_key(
                 model,
                 source,
@@ -286,7 +300,8 @@ fn global(model: &mut Model, source: &str, value: &toml::Value) {
                 "global.route-selection-options",
                 "rustbgpd always compares AS path length, MED across neighboring ASes and router IDs \
                  on tied eBGP paths, and ignores IGP cost; set LOCAL_PREF in import policy where \
-                 the source chose otherwise",
+                 the source chose otherwise. [global.next_hop_tracking] withholds routes from listed \
+                 next-hop ranges whose Linux main-table route disappears; it cannot map route-selection-options",
             ),
             other => skip_key(
                 model,
@@ -332,6 +347,10 @@ const SECONDARY_ROUTE_GUIDANCE: &str = "review route_server_client on eBGP neigh
      route_server_client = true) or Add-Path send by hand, and set \
      rs_control_communities = false for transparent relay";
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one session dispatcher keeps neighbor and peer-group mapping together"
+)]
 fn session(
     model: &mut Model,
     source: &str,
@@ -397,6 +416,13 @@ fn session(
                 &format!("[{header}.apply-policy"),
                 &format!("{label}: apply-policy"),
                 RPOL_GUIDANCE,
+            ),
+            "bfd" => skip_key(
+                model,
+                source,
+                "bfd",
+                &format!("{label}: bfd"),
+                "GoBGP BFD settings are not mapped automatically: define [[bfd_profiles]] in milliseconds (GoBGP uses microseconds; its defaults are 1000 ms and multiplier 3) and attach bfd = { profile = ..., multihop = ... } per neighbor or group; check peer-group timer inheritance by hand",
             ),
             "route-reflector" => route_reflector(model, source, label, val, &mut s),
             "as-path-options" => as_path_options(model, source, label, val, &mut s),
@@ -500,6 +526,10 @@ fn transport(
 const TRANSPORT_GUIDANCE: &str = "only transport.config.local-address, remote-port and passive-mode \
      are translated; review other transport settings by hand";
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one config dispatcher keeps the neighbor and peer-group field mapping visible"
+)]
 fn session_config(
     model: &mut Model,
     source: &str,
@@ -544,6 +574,20 @@ fn session_config(
             "peer-as" => {
                 s.remote_asn = u32_field(model, &format!("{label}: config.peer-as"), cval);
             }
+            "local-as" => skip_key(
+                model,
+                source,
+                "local-as",
+                &format!("{label}: config.local-as"),
+                "GoBGP local-as is not mapped automatically: set local_asn and local_asn_mode (replace) by hand; rustbgpd local_asn is eBGP-only and its inbound loop check also rejects paths containing the global AS, while GoBGP checks only local-as",
+            ),
+            "vrf" => skip_key(
+                model,
+                source,
+                "vrf",
+                &format!("{label}: config.vrf"),
+                "GoBGP VRF neighbor: rustbgpd has no VRF neighbors; run a separate daemon or global instance and configure [[vrfs]] by hand where applicable",
+            ),
             "description" => {
                 s.description = string_field(model, &format!("{label}: config.description"), cval);
             }
@@ -1098,6 +1142,7 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         auth_present: s.auth_present,
         admin_down: s.admin_down,
         admin_down_reason: None,
+        bfd: None,
     });
 }
 

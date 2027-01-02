@@ -1014,7 +1014,8 @@ enum ConfigAction {
     /// router-id, neighbors (address, remote AS, description), peer
     /// groups, address families, hold timers, graceful restart, max-prefix
     /// limits, route reflector clients, cluster IDs, administrative-down
-    /// state (`admin_down`) and BIRD route-server client settings.
+    /// state (`admin_down`), BIRD route-server client settings, and FRR
+    /// BFD, BMP and RPKI settings.
     /// Routing POLICY IS NEVER translated — BIRD filters, FRR
     /// route-maps/prefix-lists, and GoBGP policy-definitions are listed,
     /// with source line numbers, in the import report (stderr; stdout
