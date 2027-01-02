@@ -78,6 +78,10 @@ hop behind every reachable or unknown one; `stale_preference` and
 `configured_network`, RPKI, or ASPA step. Its response carries the canonical
 `route_distinguisher` (CLI JSON adds `route_distinguisher` when non-empty);
 route rows carry the same next-hop, stale, label-agnostic path attributes.
+During restart selection deferral, explain shows only the VPN path still
+selected in the Loc-RIB, even if its source withdrew it. If there was no
+selected path, the query returns `NOT_FOUND`. Check `rbgp rib vpn received
+<peer>` for updates waiting for selection.
 RFC 4684 RT-Constrain filters a destination's export, not best-path selection:
 to see whether an RT filter hides a path from a peer, run
 `rbgp rib --prefix <cidr> advertised <peer> --explain --rd <rd>` and read the

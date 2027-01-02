@@ -1511,13 +1511,25 @@ impl RibManager {
                 .values()
                 .flat_map(|rib| rib.iter_vpn_for_nlri(&nlri_key))
         };
-        let winner = paths()
-            .filter(|r| crate::srv6::vpn_eligible(r))
-            .min_by(|a, b| compare(a, b, None).0);
+        // During restart the Loc-RIB can still hold a withdrawn path. The
+        // current inputs explain neither its selection nor any runner-up.
+        let family = crate::route::VpnRibRouteKey {
+            nlri_key,
+            path_id: 0,
+        }
+        .afi_safi();
+        let (winner, alternatives) = if self.selection_deferred(family) {
+            (self.loc_rib.get_vpn(&nlri_key), None)
+        } else {
+            let winner = paths()
+                .filter(|r| crate::srv6::vpn_eligible(r))
+                .min_by(|a, b| compare(a, b, None).0);
+            (winner, Some(paths()))
+        };
         let best = winner.map(view);
         let mut candidates = Vec::new();
         let mut second = None;
-        for path in paths() {
+        for path in alternatives.into_iter().flatten() {
             if winner.is_some_and(|w| (w.peer, w.path_id) == (path.peer, path.path_id)) {
                 continue;
             }

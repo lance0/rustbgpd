@@ -780,6 +780,7 @@ async fn run_loop<F>(
                     .wave(|prefix| deltas.enqueue(Some(prefix), &mut window));
             }
         }
+        let mut read = None;
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {
@@ -1086,12 +1087,16 @@ async fn run_loop<F>(
                     }
                 }
             },
-            Some(query) = reads.recv() => {
-                #[cfg(target_os = "linux")]
-                unresolved.resolution.index.read(query);
-                #[cfg(not(target_os = "linux"))]
-                query.answer(std::iter::empty());
-            }
+            Some(query) = reads.recv() => read = Some(query),
+        }
+        // A steady stream of notices wins the biased select. Serve at most
+        // one cached page per turn, even when a notice won. The receive arm
+        // above still wakes an idle worker.
+        if let Some(query) = read.or_else(|| reads.try_recv().ok()) {
+            #[cfg(target_os = "linux")]
+            unresolved.resolution.index.read(query);
+            #[cfg(not(target_os = "linux"))]
+            query.answer(std::iter::empty());
         }
     }
 }
@@ -11082,6 +11087,69 @@ policy by-next-hop { default-action accept term t { if route.next-hop == 192.0.2
 
     fn wide_prefix(index: u32) -> Prefix {
         Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(index), 32))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_hop_reads_and_candidate_changes_make_progress_together() {
+        // Sample the backlog when the worker replies, not when the executor
+        // happens to poll the client again (the queue may be empty by then).
+        struct AtReply {
+            events: broadcast::Sender<Option<Prefix>>,
+            remaining: mpsc::UnboundedSender<usize>,
+        }
+        impl std::task::Wake for AtReply {
+            fn wake(self: Arc<Self>) {
+                self.remaining.send(self.events.len()).unwrap();
+            }
+        }
+
+        let (events, _) = broadcast::channel(64);
+        let state = Arc::new(std::sync::Mutex::new(WideRib::default()));
+        let (mut handle, _status, _guards) =
+            spawn_wide(&state, &events, Vec::new(), "by-community");
+        handle.progress.wait_for(|s| s.initialized).await.unwrap();
+        for i in 0..64 {
+            events.send(Some(wide_prefix(i))).unwrap();
+        }
+        let (remaining, mut counts) = mpsc::unbounded_channel();
+        let waker = std::task::Waker::from(Arc::new(AtReply {
+            events: events.clone(),
+            remaining,
+        }));
+        let mut replies = Vec::new();
+        for _ in 0..4 {
+            let (reply, mut rx) = oneshot::channel();
+            handle
+                .next_hops
+                .try_send(rustbgpd_api::rib_service::NextHopQuery {
+                    address: None,
+                    after: None,
+                    reply,
+                })
+                .unwrap();
+            assert!(
+                Pin::new(&mut rx)
+                    .poll(&mut std::task::Context::from_waker(&waker))
+                    .is_pending()
+            );
+            replies.push(rx);
+        }
+        let first = tokio::time::timeout(Duration::from_secs(1), counts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut last = first;
+        for _ in 1..replies.len() {
+            last = tokio::time::timeout(Duration::from_secs(1), counts.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert!(
+            last > 0 && last < first,
+            "backlog at replies: {first} → {last}"
+        );
+        handle.shutdown().await;
     }
 
     /// One table with one of the history policies.
