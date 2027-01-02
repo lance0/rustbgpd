@@ -23,7 +23,9 @@ pub(crate) fn keep_fib_maximum_paths(next: &mut Option<u32>, running: Option<u32
 /// [`keep_running_form`] for `[[fib_tables]]`.
 pub(crate) fn keep_fib_tables(next: &mut [FibTableConfig], running: &[FibTableConfig]) {
     for next in next {
-        if let Some(prior) = running.iter().find(|t| t.table_id == next.table_id) {
+        if let Some(prior) =
+            (running.iter()).find(|t| t.table_id == next.table_id && t.vrf == next.vrf)
+        {
             keep_fib_maximum_paths(&mut next.maximum_paths, prior.maximum_paths);
         }
     }

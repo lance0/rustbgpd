@@ -86,7 +86,7 @@ async fn static_neighbor_refuses_inbound_on_wrong_local_address_and_accepts_matc
         "127.0.0.3".parse::<IpAddr>().unwrap()
     );
 
-    mgr.accept_inbound(wrong_server, wrong_peer_addr, None, None)
+    mgr.accept_inbound(wrong_server, wrong_peer_addr, None, None, None)
         .await;
 
     assert_eq!(
@@ -105,7 +105,7 @@ async fn static_neighbor_refuses_inbound_on_wrong_local_address_and_accepts_matc
     // and begin BGP OPEN exchange.
     let (mut ok_client, ok_server, ok_peer_addr) = connected_loopback_pair("127.0.0.2").await;
     assert_eq!(ok_peer_addr.ip(), peer_ip);
-    mgr.accept_inbound(ok_server, ok_peer_addr, None, None)
+    mgr.accept_inbound(ok_server, ok_peer_addr, None, None, None)
         .await;
 
     assert_eq!(
@@ -147,7 +147,8 @@ async fn neighbor_without_local_address_accepts_inbound_on_any_local_address() {
 
     // Arriving on 127.0.0.3 works because local_address is unset.
     let (mut client, server, peer_addr) = connected_loopback_pair("127.0.0.3").await;
-    mgr.accept_inbound(server, peer_addr, None, None).await;
+    mgr.accept_inbound(server, peer_addr, None, None, None)
+        .await;
 
     assert_eq!(
         inbound_drops(&metrics, InboundConnectionDropReason::Unconfigured),
@@ -213,7 +214,7 @@ remote_asn = 65002
     // Wrong local address 127.0.0.3 -> dropped, no dynamic peer created.
     let (mut wrong_client, wrong_server, wrong_peer_addr) =
         connected_loopback_pair("127.0.0.3").await;
-    mgr.accept_inbound(wrong_server, wrong_peer_addr, None, None)
+    mgr.accept_inbound(wrong_server, wrong_peer_addr, None, None, None)
         .await;
     assert_eq!(mgr.dynamic_peer_count, 0);
     assert_eq!(
@@ -231,7 +232,7 @@ remote_asn = 65002
 
     // Matching local address 127.0.0.2 -> accepted, dynamic peer carries local_address.
     let (mut ok_client, ok_server, ok_peer_addr) = connected_loopback_pair("127.0.0.2").await;
-    mgr.accept_inbound(ok_server, ok_peer_addr, None, None)
+    mgr.accept_inbound(ok_server, ok_peer_addr, None, None, None)
         .await;
     assert_eq!(mgr.dynamic_peer_count, 1);
     let key = key(ok_peer_addr.ip());

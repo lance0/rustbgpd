@@ -1325,7 +1325,7 @@ const RESTORE_PROGRESS_LOG_INTERVAL: std::time::Duration = std::time::Duration::
 )]
 async fn restore_export_policies_in_rib(
     observation: Option<(ReloadPolicyBatches, BgpMetrics)>,
-    rib_tx: tokio::sync::mpsc::Sender<RibUpdate>,
+    ribs: Vec<tokio::sync::mpsc::Sender<RibUpdate>>,
     replacements: Vec<PeerExportPolicyReplacement>,
     labels: Vec<(usize, String)>,
     enqueued: oneshot::Sender<()>,
@@ -1335,14 +1335,16 @@ async fn restore_export_policies_in_rib(
     let started = tokio::time::Instant::now();
     let execution: Vec<PeerExportPolicyReplacement> = replacements.into_iter().rev().collect();
     let labels: Vec<_> = labels.into_iter().rev().collect();
+    // The RIB of each member: one batch goes to one RIB.
+    let ribs: Vec<_> = ribs.into_iter().rev().collect();
     let members = execution.len();
-    // Members by the prior chain they return to, in execution order.
+    // Members by RIB and the prior chain they return to, in execution order.
     let mut shapes: Vec<Vec<usize>> = Vec::new();
     for (index, replacement) in execution.iter().enumerate() {
-        match shapes
-            .iter_mut()
-            .find(|shape| execution[shape[0]].export_policy == replacement.export_policy)
-        {
+        match shapes.iter_mut().find(|shape| {
+            execution[shape[0]].export_policy == replacement.export_policy
+                && ribs[shape[0]].same_channel(&ribs[index])
+        }) {
             Some(shape) => shape.push(index),
             None => shapes.push(vec![index]),
         }
@@ -1404,6 +1406,7 @@ async fn restore_export_policies_in_rib(
     // batches, newest members first, so no one restore turn grows with the
     // pair: the bound the forward walk keeps for the same reason.
     for shape in &batches {
+        let rib_tx = &ribs[shape[0]];
         // The RIB executes a batch in reverse supplied order.
         let batch = shape
             .iter()
@@ -1967,7 +1970,7 @@ impl PeerManager {
         if expired() {
             return Err(timed_out());
         }
-        let rib_tx = self.rib_tx.clone();
+        let rib_tx = self.rib_of(rib_peer);
         let round_trip = async {
             let (reply_tx, reply_rx) = oneshot::channel();
             let permit = rib_tx
@@ -2681,7 +2684,7 @@ impl PeerManager {
             return;
         };
         warn!(
-            peer = %peer_key.address,
+            peer = %peer_key.log_name(),
             knob,
             %error,
             "honor knob: policy committed but its retained-route purge was not admitted"
@@ -2904,7 +2907,6 @@ impl PeerManager {
             return 0;
         }
         let deadline = budget.deadline();
-        let tx = self.rib_tx.clone();
         let mut additional = 0;
         let mut ends = Vec::with_capacity(claims.len());
         for (key, (peer, through)) in claims {
@@ -2912,7 +2914,7 @@ impl PeerManager {
                 continue;
             };
             additional += usize::from(!counted);
-            let rib_tx = &tx;
+            let rib_tx = self.rib_for(&key);
             ends.push(async move {
                 let end = async {
                     let (reply, answer) = oneshot::channel();
@@ -2938,7 +2940,7 @@ impl PeerManager {
                         RetainedImportOwner::Retired(registration) => {
                             registration.delivered().await;
                             admit_rib_command_before(
-                                rib_tx,
+                                &rib_tx,
                                 deadline,
                                 RibUpdate::EndRetainedThrough {
                                     peer,
@@ -3602,7 +3604,11 @@ impl PeerManager {
         target: &'a ResolvedPeerPolicy,
     ) -> Option<(&'a Option<PolicyChain>, &'a Option<PolicyChain>)> {
         let peer_key = target.key();
-        if self.rfc8212_import_presence_transition(&peer_key, target.import_policy.as_ref()) {
+        // One batch is one command to one RIB, the global one. A neighbor in
+        // a VRF moves by the per-peer command, in the RIB of its VRF.
+        if peer_key.vrf.is_some()
+            || self.rfc8212_import_presence_transition(&peer_key, target.import_policy.as_ref())
+        {
             return None;
         }
         let managed = self.peers.get(&peer_key)?;
@@ -5808,7 +5814,7 @@ impl PeerManager {
         if expired() {
             return Err(timed_out());
         }
-        let rib_tx = self.rib_tx.clone();
+        let rib_tx = self.rib_of(rib_peer);
         let round_trip = async {
             let (reply_tx, reply_rx) = oneshot::channel();
             let permit = rib_tx
@@ -5962,6 +5968,7 @@ impl PeerManager {
         let mut concrete = BTreeSet::new();
         let mut replacements = Vec::new();
         let mut labels = Vec::new();
+        let mut ribs = Vec::new();
         for plan in plans.iter().rev() {
             if matches!(plan.export_restore, PlannedExport::Unchanged) {
                 continue;
@@ -5974,6 +5981,7 @@ impl PeerManager {
                     return Err(RuntimeConfigPolicyFailureCode::RollbackBatchDuplicate);
                 }
                 replacements.push(replacement.clone());
+                ribs.push(self.rib_for(&plan.peer_key));
                 labels.push(
                     (context.forward_labels.get(&replacement.peer))
                         .cloned()
@@ -5992,7 +6000,7 @@ impl PeerManager {
             self.reload_policy_batches
                 .clone()
                 .map(|b| (b, self.metrics.clone())),
-            self.rib_tx.clone(),
+            ribs,
             replacements,
             labels,
             enqueued_tx,
@@ -6147,7 +6155,7 @@ impl PeerManager {
                 }
                 Err(failure) => {
                     warn!(
-                        peer = %plan.peer_key.address,
+                        peer = %plan.peer_key.log_name(),
                         error = %failure.error,
                         session = ?failure.session,
                         "route refresh failed during policy rollback; retained safe pending state"
@@ -6667,7 +6675,7 @@ impl PeerManager {
                                     if plan.accepts_export_absence(self) =>
                                 {
                                     info!(
-                                        peer = %plan.peer_key.address,
+                                        peer = %plan.peer_key.log_name(),
                                         "policy rollback acknowledged absent RIB registration; the restored session policy is authoritative when the peer registers"
                                     );
                                 }
@@ -7469,11 +7477,42 @@ impl PeerManager {
         operator_reads: OperatorReadAdmission,
         swaps: Option<Vec<rustbgpd_rib::DatasetSwap>>,
     ) -> Result<(), DatasetRefreshFailure> {
+        // Every RIB keeps output that read the old contents.
+        for vrf in self.rib_tables() {
+            let peers = peers.iter().filter(|peer| peer.vrf == vrf);
+            let peers = peers.cloned().collect();
+            self.reevaluate_dataset_exports_in(
+                vrf.as_deref(),
+                peers,
+                operator_reads,
+                swaps.clone(),
+            )
+            .await
+            .map_err(|failure| match failure {
+                // The tables before this one have moved already.
+                DatasetRefreshFailure::Rejected(message) if vrf.is_some() => {
+                    DatasetRefreshFailure::Ambiguous(message)
+                }
+                failure => failure,
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn reevaluate_dataset_exports_in(
+        &mut self,
+        vrf: Option<&str>,
+        peers: Vec<PeerKey>,
+        operator_reads: OperatorReadAdmission,
+        swaps: Option<Vec<rustbgpd_rib::DatasetSwap>>,
+    ) -> Result<(), DatasetRefreshFailure> {
+        let Some(rib_tx) = self.rib_in(vrf).map(|(tx, _)| tx.clone()) else {
+            return Ok(());
+        };
         let rib_peers: Vec<PeerId> = peers
             .into_iter()
             .map(|peer| self.rib_peer_of(&peer))
             .collect();
-        let rib_tx = self.rib_tx.clone();
         let permit = if rib_peers.is_empty() {
             self.await_with_readiness(rib_tx.reserve(), operator_reads)
                 .await
@@ -7962,7 +8001,7 @@ impl PeerManager {
         }
         let import_apply_failed = if let Err(error) = &import_apply_result {
             warn!(
-                peer = %address,
+                peer = %peer_key.log_name(),
                 error = %error,
                 "failed to hot-apply import policy to peer session; retaining prior policy in daemon bookkeeping for retry"
             );
@@ -8026,7 +8065,7 @@ impl PeerManager {
         }
         let export_apply_failed = if let Err(error) = &export_apply_result {
             warn!(
-                peer = %address,
+                peer = %peer_key.log_name(),
                 error = %error,
                 "failed to hot-apply export policy to peer session; retaining prior policy in daemon bookkeeping for retry"
             );
@@ -8407,7 +8446,7 @@ impl PeerManager {
                         self.peers.get_mut(&peer_key).unwrap().pending_export_apply = true;
                     }
                     info!(
-                        peer = %address,
+                        peer = %peer_key.log_name(),
                         %error,
                         rollback = is_rollback,
                         "policy apply found no RIB outbound registration; the accepted session policy is authoritative when the peer registers"
@@ -8515,7 +8554,7 @@ impl PeerManager {
                             managed.pending_refresh = true;
                         }
                         warn!(
-                            peer = %address,
+                            peer = %peer_key.log_name(),
                             error = %error,
                             "route refresh failed during policy rollback; armed pending_refresh"
                         );
@@ -8525,7 +8564,7 @@ impl PeerManager {
                             managed.pending_refresh = pending_refresh;
                         }
                         warn!(
-                            peer = %address,
+                            peer = %peer_key.log_name(),
                             error = %error,
                             "route refresh failed while restoring a failed policy apply; restored prior pending_refresh state"
                         );
@@ -9279,7 +9318,7 @@ impl PeerManager {
                 // fatal because they indicate the event itself is broken.
                 Err(error) if is_dynamic => {
                     warn!(
-                        peer = %address,
+                        peer = %peer_key.log_name(),
                         %error,
                         "catalog change: dynamic peer chains unresolvable; \
                          session keeps its prior chains"
@@ -9339,6 +9378,7 @@ impl PeerManager {
             min_hold_time: None,
             address: address.to_string(),
             interface: managed.transport_config.peer_interface.clone(),
+            vrf: None,
             remote_asn: if managed.transport_config.peer.remote_asn_external {
                 crate::config::RemoteAsn::External
             } else {
@@ -9585,7 +9625,6 @@ impl PeerManager {
         let mut window = CleanStateQueryWindow::default();
         let mut stores = crate::config::ChunkedSetStore::default();
         for peer_key in targets {
-            let address = peer_key.address;
             let Some(managed) = self.peers.get(&peer_key) else {
                 continue;
             };
@@ -9613,7 +9652,7 @@ impl PeerManager {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(
-                        peer = %address,
+                        peer = %peer_key.log_name(),
                         error = %e,
                         "honor_graceful_shutdown: failed to resolve effective chain — skipping peer"
                     );
@@ -9658,7 +9697,7 @@ impl PeerManager {
             if let Err(e) = apply_res {
                 self.record_refused_honor(&peer_key, step, &e);
                 warn!(
-                    peer = %address,
+                    peer = %peer_key.log_name(),
                     error = %e,
                     "honor_graceful_shutdown: failed to hot-apply on peer — desired snapshot \
                      advances anyway; the next SIGHUP retargets it"
@@ -9666,7 +9705,7 @@ impl PeerManager {
                 failures.push((peer_key.clone(), format!("hot-apply: {e}")));
             } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
                 warn!(
-                    peer = %address,
+                    peer = %peer_key.log_name(),
                     owed,
                     "honor_graceful_shutdown: peer took the new chain but still owes follow-up work"
                 );
@@ -9765,7 +9804,6 @@ impl PeerManager {
         let mut window = CleanStateQueryWindow::default();
         let mut stores = crate::config::ChunkedSetStore::default();
         for peer_key in targets {
-            let address = peer_key.address;
             let Some(managed) = self.peers.get(&peer_key) else {
                 continue;
             };
@@ -9793,7 +9831,7 @@ impl PeerManager {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(
-                        peer = %address,
+                        peer = %peer_key.log_name(),
                         error = %e,
                         "honor_blackhole: failed to resolve effective chain — skipping peer"
                     );
@@ -9838,7 +9876,7 @@ impl PeerManager {
             if let Err(e) = apply_res {
                 self.record_refused_honor(&peer_key, step, &e);
                 warn!(
-                    peer = %address,
+                    peer = %peer_key.log_name(),
                     error = %e,
                     "honor_blackhole: failed to hot-apply on peer — desired snapshot \
                      advances anyway; the next SIGHUP retargets it"
@@ -9846,7 +9884,7 @@ impl PeerManager {
                 failures.push((peer_key.clone(), format!("hot-apply: {e}")));
             } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
                 warn!(
-                    peer = %address,
+                    peer = %peer_key.log_name(),
                     owed,
                     "honor_blackhole: peer took the new chain but still owes follow-up work"
                 );

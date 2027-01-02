@@ -1,12 +1,12 @@
-reviewed: 7d00d31131efbe6b
+reviewed: ed954181f59fb71e
 src/config/mod.rs plan_reload_peer_actions ee8c591a3f20010e
 src/config/mod.rs transport_session_change da112f6d8a173c1d
 src/config/mod.rs PreparedDatasetGeneration::rebind 19174dabff867814
 src/config/mod.rs StagedDatasetCommit::commit f3f6e45039e39f55
 src/config/mod.rs DatasetRollback::restore fb2431e3c5955c09
 src/peer_manager/generation.rs PeerManager::dataset_change_needs_new_handles 2dd066fc08988680
-src/peer_manager/generation.rs PeerManager::apply_resolved_generation 356f3b03b569b3bc
-src/peer_manager/generation.rs PeerManager::set_export_reload_holds c23784028f7135b5
+src/peer_manager/generation.rs PeerManager::apply_resolved_generation c0f95db935fa5971
+src/peer_manager/generation.rs PeerManager::set_export_reload_holds 6446c8aaca8792fe
 src/peer_manager/generation.rs PeerManager::fail_reload_generation 4c237fb3887a00e2
 src/peer_manager/generation.rs PeerManager::unwind_reload_generation 2481a778086f3af9
 src/peer_manager/unnumbered.rs PeerManager::binding_needs_replacement 9a9879b0641be7ad
@@ -18,7 +18,7 @@ src/peer_manager/lifecycle.rs ImportLimitPair::for_install e819cde10112258d
 src/peer_manager/lifecycle.rs copy_import_limits b9d83d3b4911e295
 src/peer_manager/conditional.rs PeerManager::conditional_set_with_bindings 731f5e9359dd0b69
 src/peer_manager/conditional.rs pair_gates e42ee83498e88372
-src/peer_manager/notifications.rs PeerManager::handle_session_task_exit bbb3b3a75b11c2d4
+src/peer_manager/notifications.rs PeerManager::handle_session_task_exit 2b46ea3a1285949e
 crates/rib/src/manager/outbound_credit.rs RibManager::export_reload_held d22a06fd63697d73
 crates/policy/src/datasets.rs consistent 95871208bf0a4474
 crates/policy/src/datasets.rs DatasetHandle::retirement_copy da021679fdae153f

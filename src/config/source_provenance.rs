@@ -1448,6 +1448,7 @@ import_policy_chain = ["inbound"]
         fib_only.fib_tables.push(super::super::FibTableConfig {
             name: "edge".to_string(),
             table_id: 100,
+            vrf: None,
             metric: 100,
             protocol: super::super::DEFAULT_FIB_PROTOCOL,
             resolve_via_table: None,

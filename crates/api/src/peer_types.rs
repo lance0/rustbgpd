@@ -1635,6 +1635,9 @@ pub enum PeerManagerCommand {
         /// Listener generation that reconciled this protected child. `None`
         /// for plaintext/MD5 accepts.
         tcp_ao_generation: Option<rustbgpd_transport::TcpAoRotationGeneration>,
+        /// VRF of the listener that accepted the connection, `None` for the
+        /// global table.
+        vrf: Option<Arc<str>>,
     },
     /// Apply the established-session portion of one globally preflighted
     /// ordered TCP-AO rotation generation.

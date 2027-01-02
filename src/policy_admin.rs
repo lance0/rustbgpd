@@ -488,6 +488,7 @@ pub(crate) fn fib_table_snapshot_to_config(snapshot: &FibTableSnapshot) -> FibTa
     FibTableConfig {
         name: snapshot.name.clone(),
         table_id: snapshot.table_id,
+        vrf: None,
         metric: snapshot.metric,
         protocol: snapshot.protocol,
         resolve_via_table: snapshot.resolve_via_table,
@@ -573,6 +574,7 @@ fn raw_neighbor(raw: &PresenceAwareNeighborCreate) -> Result<Neighbor, ConfigErr
         tcp_mss: None,
         address,
         interface: raw.interface.clone(),
+        vrf: None,
         remote_asn: match raw.remote_asn_mode {
             rustbgpd_api::peer_types::RemoteAsnMode::Numeric => raw.remote_asn.into(),
             rustbgpd_api::peer_types::RemoteAsnMode::External => crate::config::RemoteAsn::External,
@@ -1033,7 +1035,9 @@ fn apply_config_event_unvalidated(
             // trailing structural validation re-checks it (`validate_fib_tables`)
             // before the caller commits the snapshot, so a malformed event
             // cannot poison the persisted config.
-            config.fib_tables = snapshots.iter().map(fib_table_snapshot_to_config).collect();
+            config.set_global_fib_tables(
+                snapshots.iter().map(fib_table_snapshot_to_config).collect(),
+            );
         }
         ConfigEvent::ConfigTransactionCommitted { candidate_toml, .. } => {
             *config =
@@ -2049,6 +2053,7 @@ peer_group = "edge"
         config.fib_tables.push(FibTableConfig {
             name: "edge".to_string(),
             table_id: 1000,
+            vrf: None,
             metric: 200,
             protocol: crate::config::DEFAULT_FIB_PROTOCOL,
             resolve_via_table: None,

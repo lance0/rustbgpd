@@ -3180,7 +3180,7 @@ only the intended routes. Otherwise omit that table. Do not remove the
 filter from the running table as an intermediate step.
 
 Version 0.90.4 also rejects `table_id = 254`: omit that entry, or give it a
-table of its own.
+table of its own. Omit entries and neighbors with `vrf`, too.
 
 1. Write down every combination of `table_id`, `metric` and `protocol` used
    since the upgrade, also for tables you removed (protocol 186 if you never
@@ -3278,7 +3278,7 @@ the locator in the new directory.
 | Path | Purpose | Survives restart |
 |---|---|---|
 | `gr-restart.toml` | Graceful Restart coordination marker. With GR enabled, the daemon attempts to write it at shutdown. A valid, unexpired marker allows the next process to set the R-bit in OPEN. | Yes |
-| `gr-loss-ipv4.toml`, `gr-loss-ipv6.toml`, `gr-loss-evpn.toml`, `gr-loss-vpn.toml` | Address families whose forwarding ended with an earlier stop or cleanup, and until when a neighbor may hold the old routes. Written only if the daemon forwarded for the family. If deleted: after a change of the config, the next OPEN can claim that forwarding survived. | Yes; removed by the first start after their time |
+| `gr-loss-ipv4.toml`, `gr-loss-ipv6.toml`, `gr-loss-evpn.toml`, `gr-loss-vpn.toml`, `gr-loss-{ipv4,ipv6}-vrf-NAME.toml` | Address families whose forwarding ended with an earlier stop or cleanup, and until when a neighbor may hold the old routes. Written only if the daemon forwarded for the family. If deleted: after a change of the config, the next OPEN can claim that forwarding survived. | Yes; removed by the first start after their time |
 | `gr-restart-check.toml` | `prepare-restart` tests whether it can write a marker. This file cannot activate Graceful Restart. | Normally removed after the check |
 | `stream-plan-v1/` | Private folder for the candidates of `rbgp config plan` and `rbgp config apply`, each in a file that is unlinked before it is written. A crash can leave an empty `.candidate-*` file, which is never read. | Yes, but plan tokens do not; created again at start if missing |
 | `warm-bundle-v1/` | Optional owner-private shutdown checkpoint (`manifest.json` plus a content-addressed MRT artifact). Published only when `warm_cache_checkpoint_on_shutdown = true`; not restored on startup. | Yes |

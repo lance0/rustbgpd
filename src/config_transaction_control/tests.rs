@@ -2036,6 +2036,7 @@ async fn fake_typed_transaction_manager_actor(
         }
         match command {
             InternalCommand::PendingStops { .. }
+            | InternalCommand::ResetVrf { .. }
             | InternalCommand::SequentialCatalogDelete { .. } => {
                 panic!("unexpected sequential reload deletion")
             }
@@ -4749,6 +4750,7 @@ families = ["ipv4_unicast"]
         while let Some(command) = internal_rx.recv().await {
             match command {
                 InternalCommand::PendingStops { .. }
+                | InternalCommand::ResetVrf { .. }
                 | InternalCommand::FinishTransactionLimits { .. }
                 | InternalCommand::SequentialCatalogDelete { .. } => {
                     panic!("unexpected sequential reload deletion")

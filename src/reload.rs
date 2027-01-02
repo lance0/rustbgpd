@@ -4758,7 +4758,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         }
         for n in &diff.changed {
             if config_only.contains_key(&config::neighbor_key(n)) {
-                info!(peer = %n.address, "neighbor changed (configuration only)");
+                info!(peer = %n.log_name(), "neighbor changed (configuration only)");
                 continue;
             }
             let old_n = old_map.get(&config::neighbor_key(n)).copied();
@@ -4771,7 +4771,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     .map(config::FieldChange::render)
                     .collect();
                 info!(
-                    peer = %n.address,
+                    peer = %n.log_name(),
                     changes = %changes.join(", "),
                     apply = if hot { "hot-apply in place" } else { "session rebuild" },
                     "neighbor changed"
@@ -4786,7 +4786,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             "reconciling neighbors after config reload"
         );
         for n in &diff.added {
-            info!(peer = %n.address, asn = %n.remote_asn, "neighbor added");
+            info!(peer = %n.log_name(), asn = %n.remote_asn, "neighbor added");
         }
         for addr in &diff.removed {
             info!(peer = %addr, "neighbor removed");
@@ -4868,7 +4868,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             {
                 *entry = n.clone();
             }
-            info!(peer = %n.address, "reload: neighbor hot-applied in place");
+            info!(peer = %n.log_name(), "reload: neighbor hot-applied in place");
         }
 
         let needs_rebuild_pass =
@@ -5083,14 +5083,18 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 };
                 progress.begin_mutation();
                 permit.send(FibRuntimeCommand::OwnedReplaceTables {
-                    tables: new_config.fib_tables.clone(),
+                    tables: new_config.global_fib_tables(),
                     reply: reply_tx,
                 });
                 match reply_rx.await {
                     Ok(OwnedFibReplaceOutcome::Applied) => {
                         progress.record_applied("fib_tables.apply", "[[fib_tables]]");
                         working_config.fib_tables.clone_from(&new_config.fib_tables);
-                        match set_pm_fib_tables_snapshot(peer_mgr_tx, &new_config.fib_tables).await
+                        match set_pm_fib_tables_snapshot(
+                            peer_mgr_tx,
+                            &new_config.global_fib_tables(),
+                        )
+                        .await
                         {
                             ReloadDispatch::Replied(()) => {
                                 progress.mark_accepted_effect();
@@ -5158,7 +5162,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     }
                 }
             }
-            None if current.fib_tables.is_empty() => {
+            None if current.global_fib_tables().is_empty() => {
                 error!(
                     "[[fib_tables]] added from an empty config: the FIB reconciler is not \
                      running (it is spawned only when at least one table is present at \

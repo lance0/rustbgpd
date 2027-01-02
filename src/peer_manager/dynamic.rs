@@ -318,7 +318,8 @@ impl PeerManager {
             )));
         }
         if self.current_config.neighbors.iter().any(|neighbor| {
-            neighbor.tcp_ao.is_some()
+            neighbor.vrf.is_none()
+                && neighbor.tcp_ao.is_some()
                 && neighbor.address.parse::<IpAddr>().is_ok_and(|address| {
                     crate::config::dynamic_prefixes_intersect(
                         key,
@@ -691,7 +692,7 @@ impl PeerManager {
             // so this session may not have reported its loss until now.
             self.unregister_session(*session_id);
             self.reap_deleted_peer_metric_series_for_key(peer_key);
-            self.release_dynamic_bfd(peer_key.address);
+            self.release_dynamic_bfd(peer_key);
             self.dynamic_peer_count = self.dynamic_peer_count.saturating_sub(1);
             self.refresh_dynamic_neighbor_capacity_metrics();
             info!(
@@ -753,8 +754,13 @@ impl PeerManager {
     /// not when the add of that neighbor is undone.
     pub(super) fn take_dead_lettered_pending(
         &mut self,
-        peer_addr: IpAddr,
+        peer: &PeerKey,
     ) -> Option<DeadLetteredPending> {
+        // Every dynamic neighbor is in the global table.
+        if peer.vrf.is_some() {
+            return None;
+        }
+        let peer_addr = peer.address;
         let saved = self.dead_lettered_pending.remove(&peer_addr)?;
         self.dead_lettered_pending_order
             .retain(|candidate| *candidate != peer_addr);
@@ -764,10 +770,10 @@ impl PeerManager {
     /// A runtime delete of the static neighbor at `peer_addr`, or a member
     /// that another range accepted there, ends the intent saved there, or marks
     /// it while a transaction can still be undone.
-    pub(super) fn end_dead_lettered_pending(&mut self, peer_addr: IpAddr) {
-        if self.limit_trial.is_none() {
-            self.take_dead_lettered_pending(peer_addr);
-        } else if let Some(saved) = self.dead_lettered_pending.get_mut(&peer_addr) {
+    pub(super) fn end_dead_lettered_pending(&mut self, peer: &PeerKey) {
+        if self.limit_trial.is_none() || peer.vrf.is_some() {
+            self.take_dead_lettered_pending(peer);
+        } else if let Some(saved) = self.dead_lettered_pending.get_mut(&peer.address) {
             saved.ends_with_trial = true;
         }
     }
@@ -802,11 +808,11 @@ impl PeerManager {
             managed.remote_asn,
             self.undoing_trial().is_some(),
         ) {
-            self.end_dead_lettered_pending(peer_addr);
+            self.end_dead_lettered_pending(&peer_key);
             return;
         }
         (managed.handle()).set_desired_graceful_shutdown(prev.graceful_shutdown);
-        let Some(prev) = self.take_dead_lettered_pending(peer_addr) else {
+        let Some(prev) = self.take_dead_lettered_pending(&peer_key) else {
             return;
         };
         let Some(managed) = self.peers.get_mut(&peer_key) else {

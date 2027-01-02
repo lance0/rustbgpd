@@ -3841,7 +3841,7 @@ async fn commit_fib_transaction(
             )
         })?
         .map_err(fib_error_to_apply_error)?;
-    let staged_tables = candidate.fib_tables.clone();
+    let staged_tables = candidate.global_fib_tables();
     progress.begin_mutation();
     let staged = stage_candidate_config(permit, candidate_toml, progress).await?;
     let rollback = stage_preloaded_config_snapshot(

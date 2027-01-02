@@ -462,6 +462,7 @@ fn dataset_path_change_is_visible_and_transaction_unsupported() {
     fib_current.fib_tables.push(FibTableConfig {
         name: "edge".to_string(),
         table_id: 1000,
+        vrf: None,
         metric: 200,
         protocol: DEFAULT_FIB_PROTOCOL,
         resolve_via_table: None,

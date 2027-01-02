@@ -184,6 +184,7 @@ impl Lab {
                 peer_addr: sock(PEER),
                 tcp_ao_info: None,
                 tcp_ao_generation: None,
+                vrf: None,
             })
             .await
             .unwrap();

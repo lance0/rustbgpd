@@ -13,8 +13,8 @@ use tokio::sync::oneshot;
 use super::{OperatorReadAdmission, PeerManager, RIB_REPLY_TIMEOUT};
 
 impl PeerManager {
-    /// Send `commands` in order on the primary RIB lane, then await
-    /// `response`. Mailbox admission and the acknowledgement share one
+    /// Send `commands` in order on the primary lane of `peer`'s RIB, then
+    /// await `response`. Mailbox admission and the acknowledgement share one
     /// `RIB_REPLY_TIMEOUT` deadline.
     ///
     /// The acknowledgement queues behind every earlier primary-lane update,
@@ -23,11 +23,12 @@ impl PeerManager {
     /// not yet been acknowledged against the RIB's capacity block.
     async fn rib_control<T>(
         &mut self,
+        peer: &PeerKey,
         commands: Vec<RibUpdate>,
         response: oneshot::Receiver<T>,
         what: &'static str,
     ) -> Result<T, PeerLifecycleError> {
-        let rib_tx = self.rib_tx.clone();
+        let rib_tx = self.rib_for(peer);
         let round_trip = async move {
             for command in commands {
                 rib_tx
@@ -91,13 +92,14 @@ impl PeerManager {
             managed.pending_inbound.take()
         };
         self.publish_peer_admin_enabled_metric(&peer, false);
-        self.set_bfd_peer_disabled(peer.address, true);
+        self.set_bfd_peer_disabled(&peer, true);
         if let Some(pending) = pending {
             let session_id = pending.session_id;
             pending.handle.abort_for_transport_safety_and_wait().await;
             self.unregister_session(session_id);
             if self
-                .send_rib_update(
+                .send_rib_update_in(
+                    peer.vrf.as_deref(),
                     RibUpdate::PeerDown {
                         peer: self.rib_peer_of(&peer),
                         session_id,
@@ -120,6 +122,7 @@ impl PeerManager {
         let (reply, response) = oneshot::channel();
         match self
             .rib_control(
+                &peer,
                 vec![RibUpdate::QueryLocRibCount { reply }],
                 response,
                 "RIB capacity-disable barrier",
@@ -178,6 +181,7 @@ impl PeerManager {
         let (reply, response) = oneshot::channel();
         let receipt = match self
             .rib_control(
+                &peer,
                 vec![RibUpdate::PrepareDampeningEnable {
                     source,
                     reason,
@@ -207,6 +211,7 @@ impl PeerManager {
         let (reply, response) = oneshot::channel();
         match self
             .rib_control(
+                &peer,
                 vec![RibUpdate::CompleteDampeningEnable {
                     receipt,
                     enabled: enabled.is_ok(),

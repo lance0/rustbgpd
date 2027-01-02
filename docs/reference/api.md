@@ -643,6 +643,26 @@ History reads (`ListRouteEvents`, `ListSessionEvents`, `ListPolicyEvents` and
 then match recorded event identities. The selected neighbor need not remain
 in the current roster, even when another interface now uses its address.
 
+### Neighbors in a VRF
+
+Alpha. Two route tables can have a neighbor at the same address, so a neighbor
+[in a VRF](configuration.md#bgp-neighbors-in-a-vrf) is named by its address and
+the optional `vrf` field beside it. Address strings never contain the VRF.
+
+- **Requests.** `GetNeighborState`, `EnableNeighbor`, `DisableNeighbor`,
+  `SoftResetIn`, `RefreshOutbound`, `ResetNeighbor` and `SetGracefulShutdown`
+  act on the neighbor of that VRF. The `ListRoutes` family,
+  `ExplainAdvertisedRoute`, `ExplainBestPath` and `LookupBestPath` read its
+  route table. Without `vrf` they mean the global table, and a neighbor in a VRF
+  is never selected instead. A VRF without a route table is `NOT_FOUND`.
+- **Responses.** `NeighborConfig`, `SessionEvent`, `NotificationEvent` and
+  `PolicyEvent` name the VRF. `ListNeighbors` returns the neighbors of every
+  table.
+- **Not covered.** `AddNeighbor` refuses `vrf`, `DeleteNeighbor` and
+  `ReplayOutbound` have no such field, and a neighbor comparison inside a VRF is
+  refused. Route events, policy counters and export dispositions leave these
+  neighbors out.
+
 ---
 
 ## gnmi.gNMI

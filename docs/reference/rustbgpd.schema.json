@@ -1307,16 +1307,22 @@
           }
         },
         "table_id": {
-          "description": "Linux route table id. 254 is the main table of the host and has extra\nrequirements: `max_routes`, `allowed_neighbors` or\n`allowed_peer_groups`, and no `install_blackhole_discard`. The other\nreserved ids (0, 252, 253, 255) are rejected.",
+          "description": "Linux route table id. 254 is the main table of the host and has extra\nrequirements: `max_routes`, `allowed_neighbors` or\n`allowed_peer_groups`, and no `install_blackhole_discard`. The other\nreserved ids (0, 252, 253, 255) are rejected.\nRequired without `vrf`.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1
+        },
+        "vrf": {
+          "description": "Install the best routes of this VRF's neighbors into the VRF's table\n(alpha), instead of naming a `table_id`: the name of a `[[vrfs]]`\nentry without `SRv6` settings.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
       "required": [
         "name",
-        "table_id",
         "metric"
       ]
     },
@@ -2964,6 +2970,13 @@
           "format": "uint8",
           "maximum": 255,
           "minimum": 1
+        },
+        "vrf": {
+          "description": "VRF of the neighbor (alpha): the name of a `[[vrfs]]` entry\nwithout `SRv6` settings. Its sessions, routes and kernel routes\nstay apart from those of the global table, so two VRFs can have\na neighbor at the same address. Omitted: the global table.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,

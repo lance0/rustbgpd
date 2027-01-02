@@ -255,7 +255,7 @@ impl Config {
         let mut devices = std::collections::HashSet::new();
         let mut table_ids: std::collections::HashMap<u32, String> =
             std::collections::HashMap::new();
-        for table in &self.fib_tables {
+        for table in self.fib_tables.iter().filter(|table| table.vrf.is_none()) {
             table_ids.insert(
                 table.table_id,
                 format!("[[fib_tables]] entry {:?}", table.name),
@@ -345,6 +345,10 @@ impl Config {
                         ),
                     });
                 }
+            }
+            // Checked like the others, but no part of the VPN edge.
+            if cfg.is_plain() {
+                continue;
             }
             parsed.push((
                 cfg,
@@ -446,12 +450,12 @@ pub(crate) fn validate_srv6_supported_on(
         });
     }
     let mut rds: HashMap<RouteDistinguisher, &str> = HashMap::new();
-    for (cfg, vrf) in config.vrfs.iter().zip(&resolved.vrfs) {
+    for (cfg, vrf) in config.srv6_vrfs().zip(&resolved.vrfs) {
         let field = format!("vrfs[{}]", cfg.name);
         if cfg.locator.is_none() {
             return Err(ConfigError::InvalidVrf {
                 reason: format!(
-                    "{field}.locator: a bare VRF without a locator is not supported yet; an SRv6 VPN edge VRF needs a locator, rd, and export_route_targets"
+                    "{field}.locator: an SRv6 VPN edge VRF needs a locator, rd, and export_route_targets; a VRF for neighbors only has none of them"
                 ),
             });
         }
@@ -477,7 +481,7 @@ pub(crate) fn validate_srv6_supported_on(
     }
     if !resolved.vrfs.is_empty() && resolved.source_address.is_none() {
         return Err(ConfigError::InvalidSrv6 {
-            reason: "srv6.source_address: required as the VPN next hop when [[vrfs]] is configured"
+            reason: "srv6.source_address: required as the VPN next hop when a [[vrfs]] entry has a locator"
                 .to_string(),
         });
     }
@@ -818,14 +822,23 @@ pub(crate) fn pin_srv6_runtime_fields(
     new_config: &mut Config,
     current: &Config,
 ) -> Srv6RuntimeChangeClass {
+    let plain_changed = super::vrf::pin_plain_vrfs(new_config, current);
+    let mut change = pin_srv6_edge(new_config, current);
+    if plain_changed {
+        change.vrfs = change_class(change.vrfs.is_live(), true);
+    }
+    change
+}
+
+fn pin_srv6_edge(new_config: &mut Config, current: &Config) -> Srv6RuntimeChangeClass {
     if current.vrfs == new_config.vrfs
         && current.srv6 == new_config.srv6
         && current.srv6_locators == new_config.srv6_locators
     {
         return Srv6RuntimeChangeClass::default();
     }
-    let tables: std::collections::HashSet<_> = current.vrfs.iter().map(|v| v.table_id).collect();
-    let retained = new_config.vrfs.iter().any(|v| tables.contains(&v.table_id));
+    let tables: std::collections::HashSet<_> = current.srv6_vrfs().map(|v| v.table_id).collect();
+    let retained = (new_config.srv6_vrfs()).any(|v| tables.contains(&v.table_id));
     let (pinned, live, restart) =
         pin_global_srv6(current.srv6.as_ref(), new_config.srv6.as_ref(), retained);
     new_config.srv6 = pinned;

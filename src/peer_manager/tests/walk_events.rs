@@ -1591,6 +1591,7 @@ async fn commands_queued_mid_walk_wait_for_it_while_events_are_served() {
             peer_addr,
             tcp_ao_info: None,
             tcp_ao_generation: None,
+            vrf: None,
         })
         .await
         .unwrap();

@@ -294,6 +294,18 @@ async fn neighbors_at_one_address_in_two_tables_are_found_apart() {
         std::slice::from_ref(&blue)
     );
     assert_ne!(mgr.rib_peer_of(&global), mgr.rib_peer_of(&blue));
+    assert!(!mgr.left_out_of_bmp(&global));
+    assert!(mgr.left_out_of_bmp(&blue), "BMP cannot name the VRF");
+
+    // An update in place reaches the neighbor it names.
+    let changed = PeerManagerNeighborConfig {
+        vrf: Some("blue".into()),
+        description: "customer".into(),
+        ..make_config(addr, 65002)
+    };
+    mgr.hot_update_peer(changed).await.unwrap();
+    assert_eq!(mgr.peers[&blue].description, "customer");
+    assert_ne!(mgr.peers[&global].description, "customer");
 
     mgr.delete_peer(global.clone(), false).await.unwrap();
     assert!(!mgr.peers.contains_key(&global));

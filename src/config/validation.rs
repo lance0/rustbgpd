@@ -489,7 +489,8 @@ fn validate_connect_retry_time(address: &str, value: Option<u16>) -> Result<(), 
 }
 
 /// A passive neighbor must be able to reach `local_address`. That its address
-/// family has a listener at all is checked for every neighbor.
+/// family has a listener at all is checked for every neighbor. A VRF has its
+/// own listener, on every address of the VRF.
 fn validate_passive(
     neighbor: &Neighbor,
     group: Option<&PeerGroupConfig>,
@@ -500,7 +501,9 @@ fn validate_passive(
         .or_else(|| group.and_then(|g| g.local_address.as_deref()))
         .and_then(|raw| raw.parse::<IpAddr>().ok());
     match (local, listen_addresses) {
-        (Some(local), Some(bound)) if passive == Some(true) && !bound.contains(&local) => {
+        (Some(local), Some(bound))
+            if passive == Some(true) && neighbor.vrf.is_none() && !bound.contains(&local) =>
+        {
             Err(ConfigError::InvalidNeighborConfig {
                 address: neighbor.label(),
                 field: "passive".to_string(),
@@ -1002,13 +1005,14 @@ impl Config {
     /// interface for the last two, so a group of only those may differ
     /// there (`validate_shared_address_features`).
     fn validate_same_address_neighbors(&self) -> Result<(), ConfigError> {
-        let mut by_address: std::collections::BTreeMap<IpAddr, Vec<&Neighbor>> =
+        let mut by_address: std::collections::BTreeMap<_, Vec<&Neighbor>> =
             std::collections::BTreeMap::new();
         for neighbor in &self.neighbors {
             if let Ok(addr) = neighbor.address.parse::<IpAddr>()
                 && neighbor.interface.is_some()
             {
-                by_address.entry(addr).or_default().push(neighbor);
+                let table = neighbor.vrf_name();
+                by_address.entry((table, addr)).or_default().push(neighbor);
             }
         }
         by_address
@@ -1018,7 +1022,10 @@ impl Config {
     }
 
     fn validate_same_address_group(&self, group: &[&Neighbor]) -> Result<(), ConfigError> {
-        if self.bmp_identity_conflict() == Some(BmpIdentityConflict::Refuse) {
+        // BMP leaves the neighbors of a VRF out.
+        if group.iter().all(|neighbor| neighbor.vrf.is_none())
+            && self.bmp_identity_conflict() == Some(BmpIdentityConflict::Refuse)
+        {
             let names = same_address_names(group);
             return Err(ConfigError::InvalidNeighborConfig {
                 address: names.clone(),
@@ -2563,15 +2570,16 @@ impl Config {
         // on either side both owners share the kernel selector so the range's
         // key shadows the neighbor's. Broader ranges keep longest-prefix
         // ownership and stay allowed.
+        // Ranges accept in the global table only: a neighbor in a VRF at a
+        // covered address is no part of them.
+        let global_neighbors = || (self.neighbors.iter()).filter(|n| n.vrf.is_none());
         for (i, dn) in self.dynamic_neighbors.iter().enumerate() {
             let (network, len) = parsed_dynamic_prefixes[i];
             let host_len = if network.is_ipv4() { 32 } else { 128 };
             if len != host_len {
                 continue;
             }
-            if let Some(neighbor) = self
-                .neighbors
-                .iter()
+            if let Some(neighbor) = global_neighbors()
                 .find(|neighbor| neighbor.address.parse::<IpAddr>().ok() == Some(network))
             {
                 return Err(ConfigError::InvalidDynamicNeighbor {
@@ -2641,7 +2649,7 @@ impl Config {
                 }
             }
 
-            for neighbor in &self.neighbors {
+            for neighbor in global_neighbors() {
                 let Ok(address) = neighbor.address.parse::<IpAddr>() else {
                     continue;
                 };
@@ -2703,7 +2711,7 @@ impl Config {
                     ),
                 });
             }
-            for neighbor in &self.neighbors {
+            for neighbor in global_neighbors() {
                 let Ok(address) = neighbor.address.parse::<IpAddr>() else {
                     continue;
                 };
@@ -2816,6 +2824,7 @@ impl Config {
         let resolved_srv6 = self.resolve_srv6()?;
         self.validate_srv6_supported(&resolved_srv6)?;
         let _ = self.resolve_networks()?;
+        self.validate_vrf_members()?;
         validate_bfd(self)?;
         // Every named chain (global, group, neighbor) already went through
         // `resolve_chain_with_store` above, which charges the same node budget, so only
@@ -2876,10 +2885,6 @@ impl Config {
     /// countable (the `--check --strict` exit code is that count),
     /// printable wherever the caller does have an output channel, and
     /// testable without standing up a subscriber.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "advisory assembly keeps every startup warning in one ordered pass"
-    )]
     pub(crate) fn advisories(&self) -> Vec<ConfigAdvisory> {
         let mut advisories = Vec::new();
 
@@ -2918,11 +2923,7 @@ impl Config {
         // the session withholds IPv6 unicast from export for its lifetime.
         let v6_without_next_hop = self.ebgp_ipv6_unicast_without_next_hop();
         if !v6_without_next_hop.is_empty() {
-            let neighbors = v6_without_next_hop
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let neighbors = v6_without_next_hop.join(", ");
             advisories.push(ConfigAdvisory {
                 headline: "ipv6_unicast is configured toward eBGP neighbors on IPv4 transport \
                            with no local_ipv6_nexthop.",
@@ -2944,11 +2945,7 @@ impl Config {
         // the session an IPv6 next hop instead.
         let v4_on_v6 = self.ebgp_ipv4_unicast_on_ipv6_transport();
         if !v4_on_v6.is_empty() {
-            let neighbors = v4_on_v6
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let neighbors = v4_on_v6.join(", ");
             advisories.push(ConfigAdvisory {
                 headline: "ipv4_unicast is configured toward eBGP neighbors on IPv6 transport.",
                 detail: format!(
@@ -3009,7 +3006,8 @@ impl Config {
             return;
         };
         let mut unreachable = Vec::new();
-        for neighbor in &self.neighbors {
+        // A VRF has its own listener, on every address of the VRF.
+        for neighbor in self.neighbors.iter().filter(|n| n.vrf.is_none()) {
             let group = self.peer_group_for_neighbor(neighbor).ok().flatten();
             let Some(raw) = neighbor
                 .local_address
@@ -3288,7 +3286,7 @@ impl Config {
     /// hop, so it withholds the family from export. Route-server clients are
     /// exempt (they keep the received next hop), and so is a neighbor whose
     /// export chain denies everything, such as a route collector's.
-    pub(crate) fn ebgp_ipv6_unicast_without_next_hop(&self) -> Vec<IpAddr> {
+    pub(crate) fn ebgp_ipv6_unicast_without_next_hop(&self) -> Vec<String> {
         self.exporting_neighbors(|neighbor| {
             let tc = &neighbor.transport_config;
             sends_own_next_hop(tc) && ipv6_unicast_without_address(tc)
@@ -3302,11 +3300,7 @@ impl Config {
         if neighbors.is_empty() {
             return None;
         }
-        let neighbors = neighbors
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let neighbors = neighbors.join(", ");
         Some(ConfigAdvisory {
             headline: "export policy sets next-hop self on ipv6_unicast routes toward \
                        neighbors on IPv4 transport with no local_ipv6_nexthop.",
@@ -3325,7 +3319,7 @@ impl Config {
     /// Static iBGP neighbors and route-server clients on IPv4 transport that
     /// negotiate `ipv6_unicast`, have no `local_ipv6_nexthop`, and whose TOML
     /// export policy sends an ordinary IPv6 route with next-hop self.
-    fn ipv6_next_hop_self_without_address(&self) -> Vec<IpAddr> {
+    fn ipv6_next_hop_self_without_address(&self) -> Vec<String> {
         self.exporting_neighbors(|neighbor| {
             let tc = &neighbor.transport_config;
             !sends_own_next_hop(tc)
@@ -3340,7 +3334,7 @@ impl Config {
     /// the received next hop and are exempt, as is an export-nothing chain.
     /// Interface-bound (link-local) neighbors are exempt too: without
     /// Extended Next Hop they withhold IPv4 unicast for another reason.
-    pub(crate) fn ebgp_ipv4_unicast_on_ipv6_transport(&self) -> Vec<IpAddr> {
+    pub(crate) fn ebgp_ipv4_unicast_on_ipv6_transport(&self) -> Vec<String> {
         self.exporting_neighbors(|neighbor| {
             let tc = &neighbor.transport_config;
             sends_own_next_hop(tc)
@@ -3353,12 +3347,12 @@ impl Config {
         })
     }
 
-    /// Addresses of static neighbors that match `filter`, other than those
+    /// Names of static neighbors that match `filter`, other than those
     /// whose export chain denies everything.
     fn exporting_neighbors(
         &self,
         filter: impl Fn(&super::ResolvedNeighbor) -> bool,
-    ) -> Vec<IpAddr> {
+    ) -> Vec<String> {
         // A chain stops at the first Deny, so one TOML member that can only
         // deny makes the whole chain export nothing.
         let exports_nothing = |chain: &rustbgpd_policy::PolicyChain| {
@@ -3379,7 +3373,7 @@ impl Config {
             .into_iter()
             .filter(|neighbor| !neighbor.export_policy.as_ref().is_some_and(exports_nothing))
             .filter(filter)
-            .map(|neighbor| neighbor.transport_config.remote_addr.ip())
+            .map(|neighbor| neighbor.transport_config.peer_label())
             .collect()
     }
 }
@@ -3547,7 +3541,12 @@ fn validate_listen_addresses(config: &Config) -> Result<(), ConfigError> {
         }
         *family_seen = true;
     }
-    for neighbor in &config.neighbors {
+    // A VRF has its own listener, on every address of the VRF.
+    let global = config
+        .neighbors
+        .iter()
+        .filter(|neighbor| neighbor.vrf.is_none());
+    for neighbor in global {
         let address = neighbor.address.parse::<IpAddr>().map_err(|error| {
             ConfigError::InvalidNeighborAddress {
                 value: neighbor.label(),
@@ -4501,9 +4500,30 @@ pub(crate) fn validate_next_hop_tracking_on(
     Ok(())
 }
 
+/// What a `[[fib_tables]]` entry with `vrf` cannot have.
+fn validate_vrf_fib_table(table: &super::FibTableConfig, vrf: &str) -> Result<(), ConfigError> {
+    let reason = if table.table_id != 0 {
+        format!("vrf {vrf:?} already names the kernel table; remove table_id")
+    } else if table.policy.is_some() {
+        "policy is not supported on the table of a VRF".to_string()
+    } else if table.resolve_via_table.is_some() {
+        "resolve_via_table is not supported on the table of a VRF".to_string()
+    } else if table.allow_default_route {
+        "allow_default_route is only for the main table; the table of a VRF takes a default \
+         route without it"
+            .to_string()
+    } else {
+        return Ok(());
+    };
+    Err(ConfigError::InvalidFibTable {
+        reason: format!("name {:?}: {reason}", table.name),
+    })
+}
+
 fn validate_fib_tables(config: &Config) -> Result<(), ConfigError> {
     let mut names = std::collections::HashSet::new();
     let mut table_ids = std::collections::HashSet::new();
+    let mut vrfs = std::collections::HashSet::new();
 
     for table in &config.fib_tables {
         if table.name.trim().is_empty() {
@@ -4530,12 +4550,20 @@ fn validate_fib_tables(config: &Config) -> Result<(), ConfigError> {
                 reason: format!("duplicate name {:?}", table.name),
             });
         }
-        if !table_ids.insert(table.table_id) {
+        if let Some(vrf) = &table.vrf {
+            if !vrfs.insert(vrf) {
+                return Err(ConfigError::InvalidFibTable {
+                    reason: format!("name {:?}: duplicate vrf {vrf:?}", table.name),
+                });
+            }
+            validate_vrf_fib_table(table, vrf)?;
+        } else if !table_ids.insert(table.table_id) {
             return Err(ConfigError::InvalidFibTable {
                 reason: format!("duplicate table_id {}", table.table_id),
             });
         }
         match table.table_id {
+            0 if table.vrf.is_some() => {}
             0 | 252 | 253 | 255 => {
                 return Err(ConfigError::InvalidFibTable {
                     reason: format!(

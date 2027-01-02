@@ -53,6 +53,7 @@ fn fixture_fib_table() -> FibTableConfig {
         protocol: crate::config::DEFAULT_FIB_PROTOCOL,
         resolve_via_table: None,
         table_id: 1000,
+        vrf: None,
         metric: 200,
         families: vec!["ipv4_unicast".to_string()],
         allowed_peer_groups: Vec::new(),

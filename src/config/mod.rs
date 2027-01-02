@@ -27,6 +27,7 @@ pub use unnumbered::{
 mod validation;
 pub use networks::NetworkDiff;
 pub(crate) use networks::rib_updates as network_rib_updates;
+mod vrf;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use srv6::validate_srv6_supported_on;
 #[allow(
@@ -7879,7 +7880,8 @@ pub fn diff_config_running(
         inbound_admission_changed: old.inbound_admission != new.inbound_admission,
         flowspec_changed: old.flowspec != new.flowspec,
         fib_tables_changed: fib_tables_changed(old, new),
-        fib_tables_requires_restart: old.fib_tables.is_empty() && !new.fib_tables.is_empty(),
+        fib_tables_requires_restart: old.global_fib_tables().is_empty()
+            && !reload_new.global_fib_tables().is_empty(),
         fib_policy_order: fib_policy_reload_order(old, new),
         dynamic_neighbors_changed: old.dynamic_neighbors != new.dynamic_neighbors,
         dynamic_neighbors_reload_applied_changed,
@@ -8085,7 +8087,7 @@ pub(crate) fn fib_policy_reload_order(old: &Config, new: &Config) -> Vec<String>
 
 /// Whether the `[[fib_tables]]` rows differ. Their order means nothing.
 pub(crate) fn fib_tables_changed(old: &Config, new: &Config) -> bool {
-    !same_rows(&old.fib_tables, &new.fib_tables, |row| {
+    !same_rows(&old.global_fib_tables(), &new.global_fib_tables(), |row| {
         (row.table_id, row.metric, row.name.clone())
     })
 }
@@ -8506,6 +8508,7 @@ fn srv6_table_handoff_error(new: &Config, running: &Config) -> Option<String> {
     fn owners(c: &Config) -> impl Iterator<Item = (u32, (&'static str, &str))> {
         c.fib_tables
             .iter()
+            .filter(|v| v.vrf.is_none())
             .map(|v| (v.table_id, ("fib_tables", v.name.as_str())))
             .chain(
                 c.evpn_ip_vrfs
@@ -8864,8 +8867,9 @@ fn refuse_md5_loss_under_first_keys(
         .filter_map(|range| effective_prefix_str(&range.prefix));
     let hosts = (current.neighbors.iter())
         .filter(|neighbor| {
-            (neighbor.md5_password.is_some()
-                || neighbor.peer_group.as_ref().is_some_and(group_has_md5))
+            neighbor.vrf.is_none()
+                && (neighbor.md5_password.is_some()
+                    || neighbor.peer_group.as_ref().is_some_and(group_has_md5))
                 && !kept.contains(&neighbor_key(neighbor))
         })
         .filter_map(|neighbor| {

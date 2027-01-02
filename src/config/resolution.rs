@@ -1536,18 +1536,19 @@ impl Config {
         transport.bmp_rib_out = bmp_monitor(BmpMonitorView::RibOutPost);
         transport.local_forwarding_state =
             Some(rustbgpd_transport::ForwardingStateSource::Configured(
-                crate::forwarding_state::configured_kernel_families(self),
+                self.kernel_families_of(neighbor.vrf_name()),
             ));
         let configured_local_address = neighbor
             .local_address
             .as_ref()
             .or_else(|| group.and_then(|g| g.local_address.as_ref()))
             .map(|s| s.parse::<IpAddr>().expect("validated in Config::load"));
-        transport.local_address =
-            configured_local_address.or_else(|| self.active_source_for(peer_addr));
+        transport.local_address = configured_local_address
+            .or_else(|| self.active_source_in(neighbor.vrf_name(), peer_addr));
         transport.session_options = session_options;
         transport.peer_interface = peer_interface;
         transport.vrf = neighbor.vrf();
+        transport.vrf_device = self.vrf_device(neighbor.vrf_name());
         transport.peer_scope_id = peer_scope_id;
         transport.max_prefixes = neighbor
             .max_prefixes
@@ -1817,6 +1818,7 @@ impl Config {
             min_hold_time: None,
             address: addr.to_string(),
             interface: None,
+            vrf: None,
             remote_asn: super::RemoteAsn::Asn(remote_asn),
             description: Some(description.to_string()),
             peer_group: Some(peer_group_name.to_string()),
@@ -2130,6 +2132,8 @@ impl Config {
                 rustbgpd_telemetry::interface_peer_label(
                     neighbor.interface.as_deref().unwrap_or_default(),
                 )
+            } else if neighbor.vrf.is_some() {
+                neighbor.label()
             } else {
                 neighbor
                     .address

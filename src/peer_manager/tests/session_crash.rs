@@ -663,7 +663,7 @@ async fn a_dynamic_peer_that_crashes_on_every_reconnect_is_latched() {
     let client = tokio::spawn(async move { TcpStream::connect(listener_addr).await.unwrap() });
     let (server, remote) = listener.accept().await.unwrap();
     let mut client = client.await.unwrap();
-    mgr.accept_inbound(server, remote, None, None).await;
+    mgr.accept_inbound(server, remote, None, None, None).await;
     let mut buf = [0_u8; 64];
     let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
         .await

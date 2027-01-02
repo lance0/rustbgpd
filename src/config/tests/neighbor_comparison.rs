@@ -181,8 +181,8 @@ fn every_neighbor_and_group_setting_counts_as_a_change() {
         rows.concat().iter().map(|row| row.0.to_string()).collect()
     };
     let mut own = listed(&[SHARED, NEIGHBOR_ONLY]);
-    // These two name the neighbor, so an edit is a removal and an addition.
-    own.extend(["address".to_string(), "interface".to_string()]);
+    // These name the neighbor, so an edit is a removal and an addition.
+    own.extend(["address", "interface", "vrf"].map(str::to_string));
     assert_eq!(fields::<Neighbor>(), own);
     assert_eq!(fields::<PeerGroupConfig>(), listed(&[SHARED]));
 

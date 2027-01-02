@@ -1741,6 +1741,39 @@ impl Routes {
         Ok(())
     }
 
+    /// Check the named VRF device and its table, without the underlay and
+    /// strict mode that `SRv6` needs. Returns the device's index.
+    ///
+    /// # Errors
+    /// Invalid arguments for a missing, mismatched or down device, an
+    /// incomplete link dump or netlink failure.
+    pub async fn check_vrf_device(&mut self, device: &str, table: u32) -> Result<u32, Error> {
+        let probe = self.links(Some(device), None).await?;
+        Self::usable_vrf(&probe, device, table)
+    }
+
+    fn usable_vrf(probe: &DeviceProbe, device: &str, table: u32) -> Result<u32, Error> {
+        let Some(vrf) = probe.observations.snapshot_for(device, "").vrf else {
+            return Err(Error::InvalidArgument(if probe.device.is_some() {
+                format!("device {device} is not a VRF device")
+            } else {
+                format!("VRF device {device} not found")
+            }));
+        };
+        if vrf.table_id != table {
+            return Err(Error::InvalidArgument(format!(
+                "VRF device {device} uses table {}, not {table}",
+                vrf.table_id
+            )));
+        }
+        if !vrf.up {
+            return Err(Error::InvalidArgument(format!(
+                "VRF device {device} is administratively down"
+            )));
+        }
+        Ok(vrf.ifindex)
+    }
+
     /// Check the named VRF device, table, kernel strict mode and underlay
     /// device. Returns `(underlay_ifindex, vrf_ifindex)`; the kernel pins the
     /// VRF ifindex into the SID when it creates the End.DT route.
@@ -1761,24 +1794,7 @@ impl Routes {
         for (table, ifindex) in std::mem::take(&mut probe.vrfs) {
             self.vrf_devices.insert(table, Some(ifindex));
         }
-        let Some(vrf) = probe.observations.snapshot_for(device, "").vrf else {
-            return Err(Error::InvalidArgument(if probe.device.is_some() {
-                format!("device {device} is not a VRF device")
-            } else {
-                format!("VRF device {device} not found")
-            }));
-        };
-        if vrf.table_id != table {
-            return Err(Error::InvalidArgument(format!(
-                "VRF device {device} uses table {}, not {table}",
-                vrf.table_id
-            )));
-        }
-        if !vrf.up {
-            return Err(Error::InvalidArgument(format!(
-                "VRF device {device} is administratively down"
-            )));
-        }
+        let vrf_ifindex = Self::usable_vrf(&probe, device, table)?;
         Self::check_strict_mode()?;
         let Some(link) = probe.underlay else {
             return Err(Error::InvalidArgument(format!(
@@ -1795,7 +1811,7 @@ impl Routes {
                 "underlay device {underlay} has no carrier"
             )));
         }
-        Ok((link.ifindex, vrf.ifindex))
+        Ok((link.ifindex, vrf_ifindex))
     }
 
     async fn local_address_taken(&mut self, sid: Ipv6Addr) -> Result<bool, Error> {
