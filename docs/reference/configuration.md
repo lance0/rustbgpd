@@ -2812,9 +2812,15 @@ leave a group's setting.
   on its side does the same without any setting at the sites.
 
 Other names for it are `allowas-in` (FRR; 3 when no number is given),
-`allow local as N` (BIRD) and `allow-own-as` (GoBGP). The
-[importer](../cookbook/route-server-migration.md) translates all three. Junos
-`loops N` counts one higher: `loops 2` is `allow_own_as = 1`.
+`allow local as N` (BIRD), `allow-own-as` (GoBGP and SR Linux) and Junos
+`loops N`. The [importer](../cookbook/route-server-migration.md) translates
+FRR, BIRD and GoBGP. On Junos, `autonomous-system ... loops N` and
+`local-as ... loops N` count one higher (`loops 2` is `allow_own_as = 1`),
+while `family ... loops N` uses the same count (`loops 1` is
+`allow_own_as = 1`). That is a count conversion only: `allow_own_as` applies
+to every address family on the session, so a single setting cannot preserve
+different Junos per-family limits (for example, `allow_own_as = 1` on a
+dual-stack session allows one occurrence for both IPv4 and IPv6).
 
 ### AS override on export (`as_override`)
 
