@@ -578,9 +578,78 @@ impl FibStatusRows {
         Some(builder.finish())
     }
 
+    /// Patch a clean publication with two sorted runs after the rejections:
+    /// installed rows, then unresolved next hops. A change can move a key
+    /// between runs without rebuilding either one.
+    #[must_use]
+    pub fn patch_forwarding(
+        &self,
+        changes: &BTreeMap<(u32, u32, IpAddr, u8), Option<FibRuntimeStatus>>,
+    ) -> Option<Self> {
+        let mut builder = FibStatusRowsBuilder::new();
+        let mut cursor = 0;
+        for row in self
+            .iter()
+            .take_while(|r| r.state == FibRuntimeState::Rejected)
+        {
+            // A row that leaves another run can be rejected in the same step.
+            if matches!(changes.get(&status_key(row)), Some(Some(_))) {
+                return None;
+            }
+            cursor += 1;
+        }
+        builder.add_reuse_range(self, 0, cursor);
+        for state in [FibRuntimeState::Installed, FibRuntimeState::Unresolved] {
+            let mut end = self.len;
+            let mut start = cursor;
+            while start < end {
+                let mid = start + (end - start) / 2;
+                if self.get(mid)?.state == state {
+                    start = mid + 1;
+                } else {
+                    end = mid;
+                }
+            }
+            for (key, change) in changes {
+                let (index, found) = self.find_in_range(*key, cursor, end);
+                if index > cursor {
+                    builder.add_reuse_range(self, cursor, index - cursor);
+                }
+                if let Some(row) = change {
+                    if status_key(row) != *key
+                        || !matches!(
+                            row.state,
+                            FibRuntimeState::Installed | FibRuntimeState::Unresolved
+                        )
+                    {
+                        return None;
+                    }
+                    if row.state == state {
+                        builder.push_new(row.clone());
+                    }
+                }
+                cursor = index + usize::from(found);
+            }
+            if cursor < end {
+                builder.add_reuse_range(self, cursor, end - cursor);
+            }
+            cursor = end;
+        }
+        (cursor == self.len).then(|| builder.finish())
+    }
+
     fn find_key(&self, key: (u32, u32, IpAddr, u8), lower: usize) -> (usize, bool) {
+        self.find_in_range(key, lower, self.len)
+    }
+
+    fn find_in_range(
+        &self,
+        key: (u32, u32, IpAddr, u8),
+        lower: usize,
+        upper: usize,
+    ) -> (usize, bool) {
         let mut lo = lower;
-        let mut hi = self.len;
+        let mut hi = upper;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let row = self.get(mid).expect("midpoint lies in publication");
@@ -1517,6 +1586,16 @@ mod tests {
         );
         let none = before.with_rejections(vec![]);
         assert_eq!(none, FibStatusRows::from(vec![installed(0), installed(4)]));
+
+        // The same beside unresolved next hops: 4 had none, and is rejected.
+        let mut unresolved = (*value).clone();
+        unresolved.state = FibRuntimeState::Unresolved;
+        let unresolved = installed_row(base + 4, &Arc::new(unresolved));
+        let after = FibStatusRows::from(vec![installed(0), unresolved])
+            .with_rejections(vec![rejected(4)])
+            .patch_forwarding(&BTreeMap::from([(status_key(&installed(4)), None)]))
+            .unwrap();
+        assert_eq!(after, FibStatusRows::from(vec![rejected(4), installed(0)]));
     }
 
     #[test]

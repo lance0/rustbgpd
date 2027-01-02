@@ -7162,6 +7162,15 @@ totals can be missing for that pass and are corrected on the next pass.
   has accepted no best path for the prefix yet. rustbgpd withdraws it if none
   comes by the [end of replay](configuration.md#start-after-a-crash), or sooner
   if a current route needs its slot.
+- `unresolved` with [recursive lookup](configuration.md#resolving-a-next-hop-through-another-table):
+  `next_hop_lookup_pending` means the first answer is outstanding;
+  `next_hop_no_route` means the selected table had no match, apart from routes
+  that `[[fib_tables]]` installed itself. `next_hop_default_route` and
+  `next_hop_non_unicast` identify a default or a non-forwarding route such as a
+  blackhole. `next_hop_unusable` means there was no usable
+  gateway or interface; `next_hop_too_many_members` means more than 256
+  distinct gateways. Check the BGP next hop shown here against `ip route
+  show table TABLE`. After installation the row shows the kernel gateways.
 - `unresolved` / `next_hop_unresolved`: Linux returned the family-specific
   route-level unreachable errno while applying a target made entirely of
   unscoped, same-family, non-link-local next hops, or `ENETDOWN` while applying
@@ -7232,6 +7241,8 @@ rbgp fib-table delete edge
 
 `set` is create-or-replace by name and carries the full table definition (not
 a patch). For custom protocols, [include `--protocol` on each set](configuration.md#changing-the-route-protocol).
+For a next hop that another table resolves, include `--resolve-via-table` on
+each set; omission disables it ([details](configuration.md#resolving-a-next-hop-through-another-table)).
 Optional ECMP caps are `--maximum-paths`, `--maximum-paths-ebgp`,
 and `--maximum-paths-ibgp`. Edits hot-apply through the running ADR-0061
 reconciler and persist to the TOML config (atomic write). Changing `--table-id`

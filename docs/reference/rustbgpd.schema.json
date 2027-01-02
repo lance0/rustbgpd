@@ -1273,6 +1273,20 @@
             ]
           }
         },
+        "resolve_via_table": {
+          "description": "Optional Linux routing table used to resolve a next hop that is not\ndirectly connected. Unset disables recursive resolution (the default).\n`1` through `254` and `256` through `4294967295` are accepted; `255`\n(`local`) is rejected. May equal `table_id`. The lookup never uses a\ndefault route.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "not": {
+            "enum": [
+              255
+            ]
+          }
+        },
         "table_id": {
           "description": "Linux route table id. Reserved tables are rejected at config\nvalidation time; use an explicit non-reserved table for the\nfirst general-FIB tranche.",
           "type": "integer",

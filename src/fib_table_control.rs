@@ -886,12 +886,18 @@ fn proto_to_config(table: proto::FibTableConfig) -> Result<FibTableConfig, FibTa
         .transpose()
         .map_err(FibTableControlError::InvalidArgument)?
         .unwrap_or(crate::config::DEFAULT_FIB_PROTOCOL);
+    let resolve_via_table = table
+        .resolve_via_table
+        .map(|value| crate::config::fib_resolve_via_table(value, &table.name))
+        .transpose()
+        .map_err(FibTableControlError::InvalidArgument)?;
     Ok(FibTableConfig {
         name: table.name,
         table_id: table.table_id,
         metric: table.metric,
         families,
         protocol,
+        resolve_via_table,
         allowed_peer_groups: table.allowed_peer_groups,
         allowed_neighbors: table.allowed_neighbors,
         max_routes: table.max_routes,
@@ -908,6 +914,7 @@ fn config_to_proto(table: &FibTableConfig) -> proto::FibTableConfig {
         table_id: table.table_id,
         metric: table.metric,
         protocol: Some(u32::from(table.protocol)),
+        resolve_via_table: table.resolve_via_table,
         families: table.families.clone(),
         allowed_peer_groups: table.allowed_peer_groups.clone(),
         allowed_neighbors: table.allowed_neighbors.clone(),
@@ -925,6 +932,7 @@ fn config_to_snapshot(table: &FibTableConfig) -> FibTableSnapshot {
         table_id: table.table_id,
         metric: table.metric,
         protocol: table.protocol,
+        resolve_via_table: table.resolve_via_table,
         families: table.families.clone(),
         allowed_peer_groups: table.allowed_peer_groups.clone(),
         allowed_neighbors: table.allowed_neighbors.clone(),
@@ -2531,6 +2539,60 @@ metric = 200
             config_to_snapshot(&explicit).policy.as_deref(),
             Some("kernel-only")
         );
+    }
+
+    #[test]
+    fn proto_resolve_via_table_round_trips_and_rejects_zero_or_local() {
+        let default = proto_to_config(proto::FibTableConfig {
+            name: "edge".to_string(),
+            table_id: 1000,
+            metric: 200,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(default.resolve_via_table, None);
+        assert_eq!(config_to_proto(&default).resolve_via_table, None);
+        assert_eq!(config_to_snapshot(&default).resolve_via_table, None);
+        for value in [1, 254, 256, 1000, u32::MAX] {
+            let table = proto_to_config(proto::FibTableConfig {
+                name: "edge".to_string(),
+                table_id: 1000,
+                metric: 200,
+                resolve_via_table: Some(value),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(table.resolve_via_table, Some(value));
+            assert_eq!(config_to_proto(&table).resolve_via_table, Some(value));
+            assert_eq!(config_to_snapshot(&table).resolve_via_table, Some(value));
+        }
+        // A lookup table may equal the destination table.
+        let same_table = proto_to_config(proto::FibTableConfig {
+            name: "edge".to_string(),
+            table_id: 1000,
+            metric: 200,
+            resolve_via_table: Some(1000),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(same_table.resolve_via_table, Some(1000));
+        assert_eq!(same_table.table_id, 1000);
+        for value in [0, 255] {
+            let error = proto_to_config(proto::FibTableConfig {
+                name: "edge".to_string(),
+                table_id: 1000,
+                metric: 200,
+                resolve_via_table: Some(value),
+                ..Default::default()
+            })
+            .expect_err("invalid resolve_via_table must be rejected");
+            let message = error.to_string();
+            assert!(
+                matches!(error, FibTableControlError::InvalidArgument(_))
+                    && message.contains("resolve_via_table"),
+                "{value}: {error}"
+            );
+        }
     }
 
     #[expect(

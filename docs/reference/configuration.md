@@ -822,17 +822,19 @@ as in forwarding. A qualifying static route can mask an IGP failure. The
 reader ignores policy routing and VRF tables and does not check neighbors,
 labels or SIDs.
 
-The reader lists the whole main table every 500 ms and gives a complete read
-three seconds, so it suits a host whose main table holds the IGP, not a full
-Internet table. A lost next hop must stay lost for about one second, so clients
-hear of it about 1 to 2 seconds after Linux drops the route, plus the time the
-IGP needs and the time to send the changed routes. A next hop that returns must
-stay up for about five seconds before its routes move back, and another loss
-starts that wait over; a failed read does not. An exit that keeps flapping
-therefore moves its routes away once. Neither time can be set. Right after a
-daemon start, or when reads work again after an expired answer, the first
-complete read applies at once. The RIB coalesces changes during a walk and
-waits at least one second after it ends before starting another.
+The reader lists the whole main table, then rests for three times as long as
+that took, at least 500 ms and at most four seconds. A complete read may take
+five seconds. It suits a host whose main table holds the IGP, not a full
+Internet table, where the times below grow by several seconds. A lost next hop
+must stay lost for about one second, so clients hear of it about 1 to 2
+seconds after Linux drops the route, plus the time the IGP needs and the time
+to send the changed routes. A next hop that returns must stay up for about
+five seconds before its routes move back, and another loss starts that wait
+over; a failed read does not. An exit that keeps flapping therefore moves its
+routes away once. Neither time can be set. Right after a daemon start, or when
+reads work again after an expired answer, the first complete read applies at
+once. The RIB coalesces changes during a walk and waits at least one second
+after it ends before starting another.
 
 On read failure or reader exit, `bgp_next_hop_tracking_degraded` rises to 1.
 The last complete answer expires after ten seconds without renewal. Unknown
@@ -7408,8 +7410,9 @@ Each full pass reads all best routes. With a full Internet table, a
 permitted change then reaches Linux after a second or so instead of a few
 hundredths of a second, and constant route changes can keep up to half of
 one CPU core busy.
-After a change to any other route or interface on the host, even in an
-unrelated table, the next update is a full pass.
+An interface change also requires a full pass. With recursive lookup enabled,
+a route change outside all reserved table and metric pairs need not trigger a
+full pass. Without it, even a route change in an unrelated table does.
 The 30-second periodic check remains independent of these updates.
 
 ### Kernel route records
@@ -7451,6 +7454,64 @@ while a different one is configured.
 A default-only receipt uses v5 (implicit 186). A custom table or an
 outstanding route with another protocol requires v6 (explicit protocols).
 Before downgrading, follow [Rollback with kernel route tables](../how-to/deployment.md#rollback-with-kernel-route-tables).
+
+### Resolving a next hop through another table
+
+A BGP next hop is often not directly connected: an iBGP loopback or a far border
+address reached by an IGP or a static route. Linux refuses to install a route
+whose gateway has no path, so such a route stays missing. Set
+`resolve_via_table` to a Linux routing table that holds that path:
+
+```toml
+[[fib_tables]]
+name = "edge"
+table_id = 1000
+metric = 200
+resolve_via_table = 254
+```
+
+The daemon asks the kernel for the gateway, output interface, and ECMP members
+that reach each distinct BGP next hop in that table, then installs our route
+with the resolved gateway. It is disabled when omitted, which keeps the old
+behavior. Values are `1` through `254` or `256` through `4294967295`; `255`
+(`local`) is refused. The lookup table may equal the destination `table_id`.
+The lookup never uses a default route. When the covering path changes, routes
+over that next hop are updated in the kernel; when it disappears, they are
+withdrawn until it returns. `rbgp rib fib` shows the resolved gateway in
+`next_hops` and reports `unresolved` when no path exists.
+
+Use `254` for `main` or the VRF's table number. The lookup uses the most
+specific destination route in that table only. It does not follow policy
+rules or try a less specific route if the match is a discard or a default.
+It passes over a path whose interfaces have no carrier.
+It ignores the routes that `[[fib_tables]]` installed itself (same table,
+metric and protocol), so a BGP route can never resolve its own next hop. A
+connected path keeps the original gateway, and the overlapping-subnet
+restriction above still applies to it. A gateway found through another route is
+installed with that route's interface, which `ip route` shows as
+`via GATEWAY dev INTERFACE onlink`: the destination table need not reach the
+gateway by itself. Kernel nexthop objects are followed unless
+`net.ipv4.nexthop_compat_mode` is `0`, which hides their gateways. An IPv4 route
+with a global IPv6 next hop is still not installed.
+
+With several equal-cost paths, those that resolve are installed. One whose
+first answer is outstanding joins them later. Two that share
+a gateway and interface are installed once, keeping the larger weight. The log
+has one warning for each kernel read in which next hops lose their path, with
+the number of next hops and routes. A failed kernel read
+keeps the last answer until a complete read succeeds.
+
+Each lookup reads the whole table, every half second or, when a read takes
+longer than about 0.2 seconds, after a pause of three times its duration (at
+most four seconds). Prefer a lookup table without the BGP routes when there are
+hundreds of thousands. Every route over a changed next hop is written again. Up
+to 16,384 routes are written in steps with other updates between them. Beyond
+that one full pass writes the rest, and other route updates for the kernel wait
+until it ends.
+
+Changing `resolve_via_table` alone keeps ownership records valid. On
+upgrade from 0.90.4, keep `fib-owned.json`: the recorded gateways identify
+the old routes even if the new lookup returns different ones.
 
 ### Next-hop retries
 
@@ -7815,6 +7876,7 @@ programs' routes at any metric.
 | `table_id` | u32 | yes | -- | Linux route table id. Must be unique and cannot be `0`, `252`, `253`, `254` (`main`), or `255` |
 | `metric` | u32 | yes | -- | Kernel route metric, `1` through `4294967295`. Part of the daemon-owned route identity. Linux treats `0` as unset: IPv6 uses `1024`, and an IPv4 delete can match any metric |
 | `protocol` | u8 | no | `186` | Linux route protocol (`bgp` by default). Use `5` through `255` except `197`, reserved for SRv6. Check for conflicts on the host |
+| `resolve_via_table` | u32 | no | unset | Optional Linux routing table for recursive next-hop lookup. Use `1` through `254` or `256` through `4294967295`; `255` (`local`) is refused. May equal `table_id`. Omitted disables recursive resolution; the lookup never uses a default route |
 | `families` | string[] | no | `["ipv4_unicast", "ipv6_unicast"]` | Address families eligible for install. Only IPv4 and IPv6 unicast are accepted |
 | `allowed_peer_groups` | string[] | no | `[]` | Optional source peer-group allow-list. Entries must reference existing `[peer_groups.NAME]` blocks |
 | `allowed_neighbors` | string[] | no | `[]` | Optional source neighbor-address allow-list. Entries must parse as bare IPv4 or IPv6 addresses (a shared link-local address matches on every interface; use `allowed_peer_groups` for a per-neighbor limit) |
@@ -7826,7 +7888,7 @@ programs' routes at any metric.
 
 **SIGHUP hot-reload** (when the FIB runtime is running): edits to
 `[[fib_tables]]` — adding or removing a table, or changing a table's
-`protocol`, `allowed_neighbors`, `allowed_peer_groups`, `policy`, `max_routes`, ECMP caps, or
+`protocol`, `resolve_via_table`, `allowed_neighbors`, `allowed_peer_groups`, `policy`, `max_routes`, ECMP caps, or
 `families` — are applied to the running reconciler on SIGHUP **without a
 restart**, provided at least one table was present at startup (so the
 reconciler actor is alive). The reconciler swaps to the new desired set and
@@ -7862,7 +7924,9 @@ again.
 exposes `SetFibTable` (create-or-replace by name — the request carries the full
 table definition, not a patch), `DeleteFibTable`, and `ListFibTables`, surfaced
 as `rbgp fib-table {list,set,delete}`. See [Changing the route protocol](#changing-the-route-protocol)
-before replacing a custom table. A `set` that changes `table_id` or
+before replacing a custom table. For recursive next-hop resolution, pass
+`--resolve-via-table` on every `set`; omission disables it. Upgrade the daemon
+first: older servers ignore the new field. A `set` that changes `table_id` or
 `metric` for an existing name is a table-key move: the old kernel rows withdraw
 and the new table back-fills. The candidate is validated against the live config
 (reserved/duplicate ids, families, ECMP caps, peer-group references) before it
@@ -9523,6 +9587,7 @@ quoting it:
 | `[[fib_tables]].table_id` must be unique and must not be `0`, `252`, `253`, `254`, or `255` | `invalid FIB table config: duplicate table_id` / `table_id ... is reserved` |
 | `[[fib_tables]].metric` must be 1 through 4294967295 | `Linux treats metric 0 as unset` |
 | `[[fib_tables]].protocol` must be 5 through 255 except 197 | `Linux reserves 0 to 4` / `protocol 197 is reserved for SRv6 edge` |
+| `[[fib_tables]].resolve_via_table` must be 1 through 254 or 256 through 4294967295, not 255 | `resolve_via_table ... must be in 1..=254 or 256..=4294967295; 255 (local) is reserved` |
 | `[[fib_tables]].families` must be non-empty, contain no duplicates, and contain only `ipv4_unicast` / `ipv6_unicast` | `families must not be empty` / `duplicate family` / `unsupported family` |
 | `[[fib_tables]].allowed_peer_groups` entries must reference existing peer groups and contain no duplicates | `allowed_peer_groups references undefined peer_group` / `duplicate allowed_peer_groups entry` |
 | `[[fib_tables]].allowed_neighbors` entries must parse as IP addresses and contain no duplicates | `invalid allowed_neighbors entry` / `duplicate allowed_neighbors entry` |

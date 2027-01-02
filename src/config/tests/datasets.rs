@@ -464,6 +464,7 @@ fn dataset_path_change_is_visible_and_transaction_unsupported() {
         table_id: 1000,
         metric: 200,
         protocol: DEFAULT_FIB_PROTOCOL,
+        resolve_via_table: None,
         families: vec!["ipv4_unicast".to_string()],
         allowed_peer_groups: Vec::new(),
         allowed_neighbors: Vec::new(),

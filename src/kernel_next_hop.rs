@@ -26,6 +26,25 @@ pub struct Key {
     pub addr: IpAddr,
 }
 
+/// Routes of this daemon at one key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnRows {
+    pub table: u32,
+    pub metric: u32,
+    pub protocol: u8,
+}
+
+/// Routes that never answer. By default only those that Linux skips too.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Ignore {
+    /// An installed route that covers its own next hop would otherwise
+    /// withdraw itself, and return as soon as it is gone.
+    pub own: Vec<OwnRows>,
+    /// Routes whose links have all lost their carrier. Linux itself uses them
+    /// unless `ignore_routes_with_linkdown` is set.
+    pub no_carrier: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Member {
     /// A connected leg uses the queried address itself.
@@ -71,11 +90,15 @@ type Matches = BTreeMap<Key, Option<Cover>>;
 /// Dropping the request sender ends the reader. Consumers decide which
 /// covers to accept and how long to trust an old answer.
 #[must_use]
-pub fn spawn() -> (watch::Sender<Requests>, watch::Receiver<Snapshot>) {
+pub fn spawn(ignore: Ignore) -> (watch::Sender<Requests>, watch::Receiver<Snapshot>) {
     let (keys, mut requested) = watch::channel(Requests::default());
     let (published, updates) = watch::channel(Snapshot::default());
     tokio::spawn(async move {
-        let mut timer = tokio::time::interval(Duration::from_millis(500));
+        // Together below the ten seconds after which a consumer may drop an
+        // answer.
+        let (pause, longest_pause) = (Duration::from_millis(500), Duration::from_secs(4));
+        let limit = Duration::from_secs(5);
+        let mut timer = tokio::time::interval(pause);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut socket = None;
         loop {
@@ -91,11 +114,18 @@ pub fn spawn() -> (watch::Sender<Requests>, watch::Receiver<Snapshot>) {
                 published.send_if_modified(Snapshot::clear);
                 continue;
             }
-            let result = tokio::time::timeout(Duration::from_secs(3), read(&mut socket, &keys))
+            let started = Instant::now();
+            let result = tokio::time::timeout(limit, read(&mut socket, &keys, &ignore))
                 .await
                 .unwrap_or_else(|_| Err("kernel next-hop lookup timed out".to_owned()));
+            // Reading a full table takes about a second of one core: rest for
+            // three times as long.
+            timer.reset_after((started.elapsed() * 3).clamp(pause, longest_pause));
             match result {
                 Ok(routes) => {
+                    if published.borrow().degraded {
+                        tracing::info!("kernel next-hop answers are current again");
+                    }
                     published.send_replace(Snapshot {
                         routes: Arc::new(routes),
                         completed: Some(Instant::now()),
@@ -120,6 +150,7 @@ pub fn spawn() -> (watch::Sender<Requests>, watch::Receiver<Snapshot>) {
 async fn read(
     socket: &mut Option<(RequestSocket, RouteDumpCapability)>,
     keys: &HashSet<Key>,
+    ignore: &Ignore,
 ) -> Result<HashMap<Key, Option<Cover>>, String> {
     let (socket, capability) = match socket {
         Some(pair) => pair,
@@ -148,7 +179,7 @@ async fn read(
             &mut matches,
             |row, matches| {
                 if let RouteNetlinkMessage::NewRoute(row) = row {
-                    observe(matches, row);
+                    observe(matches, row, ignore);
                 }
             },
         )
@@ -158,7 +189,7 @@ async fn read(
     Ok(matches.into_iter().collect())
 }
 
-fn observe(matches: &mut Matches, row: &RouteMessage) {
+fn observe(matches: &mut Matches, row: &RouteMessage, ignore: &Ignore) {
     let h = &row.header;
     if h.tos != 0 || h.source_prefix_length != 0 || h.flags.contains(RouteFlags::Cloned) {
         return;
@@ -170,6 +201,13 @@ fn observe(matches: &mut Matches, row: &RouteMessage) {
     }
     let event = parse_kernel_route_event(KernelRouteEventKind::New, row);
     let Some(prefix) = event.prefix else { return };
+    if ignore.own.contains(&OwnRows {
+        table: event.table_id,
+        metric: event.metric,
+        protocol: event.protocol,
+    }) {
+        return;
+    }
     let (first, last) = match prefix {
         Prefix::V4(p) => (
             IpAddr::V4(p.addr),
@@ -196,6 +234,9 @@ fn observe(matches: &mut Matches, row: &RouteMessage) {
             continue;
         }
         let (live, members) = legs(row, event.oif);
+        if ignore.no_carrier && h.kind == RouteType::Unicast && !live {
+            return;
+        }
         *existing = Some(Cover {
             prefix_len: prefix.prefix_len(),
             metric: event.metric,
@@ -314,11 +355,11 @@ mod tests {
         dead.flags = RouteNextHopFlags::Dead;
         row.attributes
             .push(RouteAttribute::MultiPath(vec![dead, hop]));
-        observe(&mut answers, &row);
+        observe(&mut answers, &row, &Ignore::default());
         let default = RouteMessageBuilder::<Ipv4Addr>::new()
             .table_id(1001)
             .build();
-        observe(&mut answers, &default);
+        observe(&mut answers, &default, &Ignore::default());
         assert_eq!(
             answers[&key].as_ref().unwrap().members,
             [Member {
@@ -333,9 +374,43 @@ mod tests {
             .priority(10)
             .kind(RouteType::BlackHole)
             .build();
-        observe(&mut answers, &reject);
-        observe(&mut answers, &row);
+        observe(&mut answers, &reject, &Ignore::default());
+        observe(&mut answers, &row, &Ignore::default());
         assert_eq!(answers[&key].as_ref().unwrap().kind, RouteType::BlackHole);
+        // A route whose link lost its carrier does not hide the next metric.
+        let mut lost = row.clone();
+        lost.attributes.pop();
+        lost.attributes.push(RouteAttribute::Oif(7));
+        lost.header.flags |= RouteFlags::Linkdown;
+        lost.header.destination_prefix_length = 25;
+        let no_carrier = Ignore {
+            no_carrier: true,
+            ..Ignore::default()
+        };
+        observe(&mut answers, &lost, &no_carrier);
+        assert_eq!(answers[&key].as_ref().unwrap().prefix_len, 24);
+        // Our own more specific route is not an answer. Another program's
+        // route at the same metric is.
+        let mut specific = RouteMessageBuilder::<Ipv4Addr>::new()
+            .table_id(1001)
+            .destination_prefix(Ipv4Addr::new(192, 0, 2, 1), 32)
+            .output_interface(9)
+            .priority(200)
+            .protocol(RouteProtocol::Bgp)
+            .build();
+        let own = Ignore {
+            own: vec![OwnRows {
+                table: 1001,
+                metric: 200,
+                protocol: 186,
+            }],
+            ..Ignore::default()
+        };
+        observe(&mut answers, &specific, &own);
+        assert_eq!(answers[&key].as_ref().unwrap().prefix_len, 24);
+        specific.header.protocol = RouteProtocol::Ospf;
+        observe(&mut answers, &specific, &own);
+        assert_eq!(answers[&key].as_ref().unwrap().prefix_len, 32);
         assert_eq!(answers[&other], None);
     }
 
@@ -354,7 +429,7 @@ mod tests {
         };
         let mut answers = BTreeMap::from([(key, None)]);
         for row in rows {
-            observe(&mut answers, row);
+            observe(&mut answers, row, &Ignore::default());
         }
         answers.remove(&key).unwrap()
     }

@@ -102,6 +102,17 @@ pub(crate) fn fib_protocol(value: u32, name: &str) -> Result<u8, String> {
     }
 }
 
+/// Validate an optional recursive next-hop lookup table before narrowing.
+pub(crate) fn fib_resolve_via_table(value: u32, name: &str) -> Result<u32, String> {
+    if value == 0 || value == 255 {
+        Err(format!(
+            "name {name:?}: resolve_via_table {value} must be in 1..=254 or 256..=4294967295; 255 (local) is reserved"
+        ))
+    } else {
+        Ok(value)
+    }
+}
+
 /// Map entries in sorted name order so validation diagnostics and
 /// persistence-side checks do not depend on `HashMap` seed order.
 fn sorted_by_name<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {

@@ -216,6 +216,7 @@ The models also leave out:
 - Real time: the 90 seconds of a stop, the pauses between reads and the 500 seconds before unclaimed discards are removed.
 - EVPN routes, neighbors and nexthop objects, which have their own workers.
 - The delta path has two keys, one per table, a batch of one key, and a notification stream that drops one pending key on a fault. It models the complete dump and uninterrupted notifications as an atomic observation of the touched key; the read-to-write window above remains, and a foreign row, alias, drift or missing owned row seen before a send invalidates delta instead of writing. Unknown or refused replies stop delta and force a full pass.
+- With recursive resolution, a gateway change or loss changes the desired route just like a BGP update. The model starts at that resolved target, not at the lookup. A notification outside every reserved table and metric cannot change a modeled key, except the removal of a host address: Linux can flush the routes over its interface without naming them, so it also requires the continuity check. A gap, ambiguous message or change inside a reservation still requires the continuity check.
 - Protocol numbers: only the default 186 and one custom value 201 are modeled. The allowed range 5..255, configuration and protobuf schema output, status and metric fields, and the real kernel's mixed IPv4/IPv6 row ordering beyond the observed atomic replace and mismatched-delete rejection are outside the model.
 
 `Capacity` uses the two keys as prefixes in one table with `max_routes = 1`.

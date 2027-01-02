@@ -238,6 +238,78 @@ fn fib_tables_protocol_change_is_hot_applied_and_transactional() {
 }
 
 #[test]
+fn fib_tables_resolve_via_table_defaults_and_validates_range() {
+    let table_toml = |line: Option<&str>| {
+        let line = line.map_or_else(String::new, |value| format!("{value}\n"));
+        format!(
+            "{}\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n{line}",
+            valid_toml()
+        )
+    };
+    assert_eq!(
+        parse(&table_toml(None)).unwrap().fib_tables[0].resolve_via_table,
+        None
+    );
+    for value in [1, 254, 256, 1000, u32::MAX] {
+        let line = format!("resolve_via_table = {value}");
+        assert_eq!(
+            parse(&table_toml(Some(line.as_str()))).unwrap().fib_tables[0].resolve_via_table,
+            Some(value),
+            "resolve_via_table {value}"
+        );
+    }
+    let same = parse(&table_toml(Some("resolve_via_table = 1000"))).unwrap();
+    assert_eq!(same.fib_tables[0].table_id, 1000);
+    assert_eq!(same.fib_tables[0].resolve_via_table, Some(1000));
+    for value in [0, 255] {
+        let line = format!("resolve_via_table = {value}");
+        let error = parse(&table_toml(Some(line.as_str()))).unwrap_err();
+        let ConfigError::InvalidFibTable { reason } = error else {
+            panic!("expected InvalidFibTable for resolve_via_table {value}, got {error}");
+        };
+        assert!(reason.contains("resolve_via_table"), "{value}: {reason}");
+    }
+    for value in [-1_i64, 4_294_967_296] {
+        let line = format!("resolve_via_table = {value}");
+        assert!(
+            matches!(
+                parse(&table_toml(Some(line.as_str()))).unwrap_err(),
+                ConfigError::Parse(_)
+            ),
+            "out-of-range resolve_via_table {value} must fail deserialization"
+        );
+    }
+}
+
+#[test]
+fn fib_tables_resolve_via_table_change_is_hot_applied_and_transactional() {
+    let with_table = |line: Option<&str>| {
+        let line = line.map_or_else(String::new, |value| format!("{value}\n"));
+        parse(&format!(
+            "{}\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\nfamilies = [\"ipv4_unicast\"]\n{line}",
+            valid_toml()
+        ))
+        .unwrap()
+    };
+    let disabled = with_table(None);
+    let enabled = with_table(Some("resolve_via_table = 254"));
+    assert_eq!(disabled.fib_tables[0].resolve_via_table, None);
+    assert_eq!(enabled.fib_tables[0].resolve_via_table, Some(254));
+    for (old, new) in [(&disabled, &enabled), (&enabled, &disabled)] {
+        let diff = diff_config(old, new);
+        assert!(diff.fib_tables_changed);
+        assert!(!diff.fib_tables_requires_restart);
+        assert!(diff.has_reload_applied_changes());
+        assert!(!diff.has_restart_required_changes());
+        let class = classify_config_transaction_v1(&diff);
+        assert_eq!(class.supported_sections, vec!["[[fib_tables]]"]);
+        assert!(class.is_committable());
+    }
+    let same = with_table(Some("resolve_via_table = 254"));
+    assert!(!diff_config(&enabled, &same).has_any_changes());
+}
+
+#[test]
 fn fib_tables_parse_guardrails() {
     let toml = format!(
         r#"

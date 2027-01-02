@@ -15,7 +15,8 @@ use tokio::time::Instant;
 
 use crate::kernel_next_hop::{self, Cover, Key, Snapshot};
 
-// One and five seconds of reads every 500 ms. The margin keeps a read that
+// One and five seconds of reads every 500 ms; a large table is read less often
+// and takes longer. The margin keeps a read that
 // ends a little early from costing another one.
 const LOSS_HOLD: Duration = Duration::from_millis(900);
 /// Longer than the loss, so an exit that flaps moves its routes once.
@@ -234,7 +235,7 @@ pub fn attach(manager: RibManager, ranges: Vec<Prefix>, metrics: &BgpMetrics) ->
     let gauges = metrics.register_next_hop_tracking();
     let (inventory, watched) = watch::channel(Inventory::default());
     let (answers, latest) = watch::channel(NextHopVerdicts::default());
-    let (requests, snapshots) = kernel_next_hop::spawn();
+    let (requests, snapshots) = kernel_next_hop::spawn(kernel_next_hop::Ignore::default());
     tokio::spawn(run(watched, answers, requests, snapshots, gauges));
     manager.with_next_hop_tracking(ranges, inventory, latest)
 }

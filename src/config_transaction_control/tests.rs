@@ -1270,6 +1270,7 @@ fn snapshot(table: &FibTableConfig) -> FibTableSnapshot {
         table_id: table.table_id,
         metric: table.metric,
         protocol: table.protocol,
+        resolve_via_table: table.resolve_via_table,
         families: table.families.clone(),
         allowed_peer_groups: table.allowed_peer_groups.clone(),
         allowed_neighbors: table.allowed_neighbors.clone(),

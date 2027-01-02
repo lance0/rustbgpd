@@ -1514,6 +1514,10 @@ enum FibTableAction {
         /// Omitted installs every route that passes the filters.
         #[arg(long)]
         policy: Option<String>,
+        /// Linux routing table id for recursive next-hop lookup (1..=254 or
+        /// 256..=4294967295, except 255 local). Omitted disables.
+        #[arg(long, value_parser = commands::fib_table::parse_fib_resolve_via_table)]
+        resolve_via_table: Option<u32>,
         /// Address families (comma-separated, e.g. ipv4_unicast,ipv6_unicast).
         /// Empty defaults to both unicast families.
         #[arg(long, value_delimiter = ',')]
@@ -6786,6 +6790,7 @@ async fn run_fib_table(cli: Cli, connection: connection::Connection) -> Result<(
                 metric,
                 protocol,
                 policy,
+                resolve_via_table,
                 families,
                 allowed_peer_groups,
                 allowed_neighbors,
@@ -6801,6 +6806,7 @@ async fn run_fib_table(cli: Cli, connection: connection::Connection) -> Result<(
                     metric,
                     protocol,
                     policy,
+                    resolve_via_table,
                     families,
                     allowed_peer_groups,
                     allowed_neighbors,

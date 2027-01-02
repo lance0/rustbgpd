@@ -618,6 +618,10 @@ impl FibRoute {
         changed
     }
 
+    pub(crate) fn set_target(&mut self, target: FibRouteTarget) {
+        Arc::make_mut(&mut self.value).target = target;
+    }
+
     pub(crate) fn restore_peer_scope(&mut self, scope: AspaContextId) {
         Arc::make_mut(&mut self.value).peer_scope = scope;
     }
@@ -716,10 +720,10 @@ pub(crate) struct FibRouteHops {
     best: FibNextHop,
 }
 
-/// Linux output-interface scope for a link-local next-hop.
+/// Output interface that a gateway is bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct FibNextHopScope {
-    /// Kernel interface index required to resolve an IPv6 link-local gateway.
+    /// Kernel interface index.
     pub ifindex: u32,
 }
 
@@ -733,7 +737,8 @@ pub(crate) struct FibNextHopScope {
 pub(crate) struct FibNextHop {
     /// Gateway / next-hop address (primary sort key).
     pub addr: IpAddr,
-    /// Output interface required for scoped link-local gateways.
+    /// Output interface: required for an IPv6 link-local gateway, and set for
+    /// one that a recursive lookup found (installed as `dev X onlink`).
     pub scope: Option<FibNextHopScope>,
     /// Kernel multipath weight, `1..=256` (`1` = equal cost).
     pub weight: u16,
@@ -1946,7 +1951,9 @@ impl FibIntentBuilder {
                 let prior = owned
                     .as_deref_mut()
                     .filter(|owned| !owned.limit_undecided(table.table, &projected))
-                    .and_then(|owned| owned.accept_best(&key));
+                    .and_then(|owned| owned.accept_best(&key))
+                    // Compare the installed gateway only after resolving the BGP input.
+                    .filter(|_| table.table.resolve_via_table.is_none());
                 state.intent.insert_projected(
                     projected,
                     prior,
