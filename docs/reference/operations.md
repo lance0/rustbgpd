@@ -2574,11 +2574,24 @@ then get a fresh table dump closed by End-of-RIB. For `rib_in_pre`, enable
 `retain_pre_policy` on the neighbor to recover its IPv4 and IPv6 unicast
 table, including rejected routes. Without retention, `rib_in_pre` resumes
 live updates only. The `rib_out_post` view always resumes live updates only.
-If the shared BMP queue drops a live change of the `loc_rib` or `rib_in_post`
-view, the daemon closes the connection of every collector of that view, at most
-about once per second while losses continue. A collector that also monitors
-`rib_in_pre` or `rib_out_post` then loses any history outside those tables. For established
-IPv4/IPv6 unicast sessions, the experimental
+
+Use the drop counters to distinguish two queues:
+
+- All neighbors and views share one queue of 4,096 live events *before*
+  the daemon sends them to collectors. Check `bmp_source_drops_total` and
+  `bmp_loc_rib_source_drops_total`. Splitting views across collectors
+  does not isolate them at this queue.
+- Each collector connection has its own queue of 4,096 messages for all
+  its views. Table dumps and held changes wait when that queue is half
+  full. Live messages outside the dump go straight to the queue without
+  waiting. A burst can fill it even if the collector reads without delay.
+  Check `bmp_collector_drops_total{phase="fan_out"}`.
+
+If the shared queue drops a live change of the `loc_rib` or `rib_in_post`
+view, the daemon closes the connection of every collector of that view.
+A collector that also monitors `rib_in_pre` or `rib_out_post` then loses
+any history outside those tables. For established IPv4/IPv6 unicast
+sessions, the experimental
 [`replay-out` operation](api.md#replay-one-peers-unicast-routes-with-terminal-eors)
 can rebuild an eligible collector's outbound inventory by reannouncing routes
 on the live BGP session. The CLI confirms scheduling; terminal BMP EoRs are
@@ -4426,7 +4439,7 @@ and the daemon logs are the durable record.
 | `bmp_stream_diverged{peer}` | 1 while Peer Up is pending or a dropped Route Monitoring event requires a Peer Down/Peer Up reset. Clears when Peer Up is queued or the session ends. Removed when the peer is deleted |
 | `bmp_switch_pending` | 1 from the moment a SIGHUP or config transaction accepts a changed BMP collector set until the background switch applies the newest settings to the RIB, BGP sessions and BMP manager; 0 at startup and once settled. Exported on every instance. A reload or transaction reports configuration success while it is 1; `rbgp doctor` reports the same state as `bmp.switch_pending` |
 | `bmp_loc_rib_source_drops_total{event,reason}` | Loc-RIB source losses across all collectors. `route_monitoring` with `encode_error` counts each live or dump announcement that could not be encoded. A withdrawal replaces it, but the selected route still counts in statistics. A failed live handoff (`channel_full` or `channel_closed`) invalidates Loc-RIB collector connections so they can restart with a fresh dump. A `stats` loss skips one periodic report only. |
-| `bmp_collector_drops_total{collector,phase,reason}` | A bounded collector queue or table dump failure. `phase="loc_rib_dump"` ends that view until the next reconnect; `phase="rib_in_post_dump"`, which also covers the `rib_in_pre` table, closes the connection, and the client gets a fresh table when it reconnects. `phase="fan_out"` with `channel_full` or `channel_closed` automatically fences only that collector generation: TCP closes without BMP Termination, the client retries after one second, cached Peer Up state is replayed, and configured Loc-RIB state is rebuilt through a fresh dump and EoR before live deltas. Healthy collectors are unaffected. Repeated increases identify a collector that cannot drain at the live event rate |
+| `bmp_collector_drops_total{collector,phase,reason}` | A queue or table dump failure on one collector. `phase="fan_out"` with `channel_full` or `channel_closed` closes that connection without BMP Termination. The client retries after one second. `phase="rib_in_post_dump"` covers both Adj-RIB-In tables and closes the connection on failure. `phase="loc_rib_dump"` suspends that view until reconnect, except that `live_buffer_full` closes the connection. On reconnect the daemon replays Peer Up and rebuilds the configured [tables](#bmp-collector-unreachable). Live changes can arrive before End-of-RIB |
 | `bmp_control_event_drops_total{collector,kind,reason}` | Collector lifecycle transitions that failed to reach the BMP manager. `kind` is `collector_connected`, `collector_bootstrap_complete`, or `collector_disconnected`; `reason` is `channel_full`, `channel_closed`, or (for the connected and bootstrap kinds only) `channel_timeout`. Any increase means manager state may not match the collector connection lifecycle |
 | `bmp_replay_attempts_total{collector}` | Peer Up cache replay attempts on a collector's initial connection and each reconnect, including attempts with an empty cache |
 

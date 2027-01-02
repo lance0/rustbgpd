@@ -1755,14 +1755,7 @@ impl PeerSession {
     /// peer's final Adj-RIB-Out is the same as in strict order.
     /// `tests/held_route_overtake.rs` compares all three orders.
     pub(super) fn send_to_rib_ahead_of_held_routes(&mut self, update: RibUpdate) -> Result<(), ()> {
-        let only_routes = !self.rib_backlog.is_empty()
-            && self.rib_backlog.iter().all(|(held, _)| {
-                matches!(
-                    held.unmetered(),
-                    RibUpdate::RoutesReceived { .. } | RibUpdate::WireRoutesReceived(_)
-                )
-            });
-        if !only_routes {
+        if self.rib_backlog.is_empty() || !self.holds_only_routes() {
             return self.send_to_rib_then(update, OnRibAdmission::Nothing);
         }
         match self.rib_tx.try_send(update) {
@@ -1772,6 +1765,16 @@ impl PeerSession {
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(()),
         }
+    }
+
+    /// Whether nothing waits for the RIB but this session's own route input.
+    pub(super) fn holds_only_routes(&self) -> bool {
+        self.rib_backlog.iter().all(|(held, _)| {
+            matches!(
+                held.unmetered(),
+                RibUpdate::RoutesReceived { .. } | RibUpdate::WireRoutesReceived(_)
+            )
+        })
     }
 
     /// Whether anything other than this session's own outbound control updates
@@ -1946,6 +1949,9 @@ impl PeerSession {
     /// Deliver every held message, waiting for channel capacity, before the
     /// session task ends.
     pub(super) async fn flush_rib_backlog(&mut self) {
+        // Nothing polls this reservation any more, but it would still take the
+        // next free place.
+        self.cancel_bmp_context();
         // The head goes through the queued reservation, keeping its place
         // among waiting senders. Cancel-safe for every message: each stays
         // in the backlog until its slot is reserved, so a task cancelled

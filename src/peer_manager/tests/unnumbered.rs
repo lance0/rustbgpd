@@ -1666,6 +1666,35 @@ async fn a_static_neighbor_at_a_learned_address_is_excluded_when_every_collector
     assert!(!h.mgr.bmp_excluded.contains(&swp1_key(2)));
 }
 
+/// The session of a removed interface-only neighbor ends only after the
+/// commit, so it still counts when the same change makes a collector refuse.
+#[tokio::test]
+async fn a_removed_interface_only_neighbor_still_blocks_a_refusing_collector() {
+    let mut h = harness_with(
+        &["swp1"],
+        &[("swp1", 7, true)],
+        "",
+        &format!("{BMP_EXCLUDING_COLLECTORS}{STATIC_PLAIN_NEIGHBOR}"),
+        None,
+    );
+    let mut static_peer = make_config(IpAddr::V6(ll(2)), 65002);
+    static_peer.interface = Some("eth9".into());
+    static_peer.scope_id = Some(9);
+    h.mgr.add_peer(static_peer).await.unwrap();
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert_eq!(h.peers_at(ll(2)).len(), 2);
+    let mut candidate = h.mgr.current_config.clone();
+    for collector in &mut candidate.bmp.as_mut().unwrap().collectors {
+        collector.on_identity_conflict = crate::config::BmpIdentityConflict::Refuse;
+    }
+    candidate.neighbors = vec![eth9_record(&mut candidate).clone()].into();
+    let error = h
+        .mgr
+        .validate_live_shared_addresses(&candidate)
+        .unwrap_err();
+    assert!(error.contains("bmp_identity_conflict"), "{error}");
+}
+
 #[tokio::test]
 async fn learned_and_static_admission_refuse_each_other_while_bmp_monitors() {
     let mut h = harness_with(
