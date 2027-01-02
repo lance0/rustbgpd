@@ -1,0 +1,61 @@
+# VRF edge lab: one rustbgpd edge router, two Linux VRFs, one FRR customer
+# in each VRF advertising the same prefix over a different link.
+#
+# The links are separate Compose networks, so each customer sits on its own
+# interface of the edge. edge-setup.sh moves the two edge interfaces into
+# vrf-blue and vrf-red and installs an unreachable default per VRF.
+services:
+  edge:
+    build:
+      context: ../..
+      target: dev
+    entrypoint: ["/bin/sh", "/etc/vrf-edge/edge-setup.sh"]
+    volumes:
+      - ./rustbgpd.toml:/etc/rustbgpd/config.toml:ro
+      - ./edge-setup.sh:/etc/vrf-edge/edge-setup.sh:ro
+    networks:
+      blue:
+        ipv4_address: 10.213.0.1
+      red:
+        ipv4_address: 10.214.0.1
+    cap_add: [NET_ADMIN]
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 524288
+
+  customer-blue:
+    image: quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+    volumes:
+      - ../../examples/docker-compose/frr-daemons:/etc/frr/daemons:ro
+      - ./customer-blue.conf:/etc/frr/frr.conf:ro
+      - ./vtysh.conf:/etc/frr/vtysh.conf:ro
+    networks:
+      blue:
+        ipv4_address: 10.213.0.2
+    cap_add: [NET_ADMIN, NET_RAW, SYS_ADMIN]
+
+  customer-red:
+    image: quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+    volumes:
+      - ../../examples/docker-compose/frr-daemons:/etc/frr/daemons:ro
+      - ./customer-red.conf:/etc/frr/frr.conf:ro
+      - ./vtysh.conf:/etc/frr/vtysh.conf:ro
+    networks:
+      red:
+        ipv4_address: 10.214.0.2
+    cap_add: [NET_ADMIN, NET_RAW, SYS_ADMIN]
+
+networks:
+  blue:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.213.0.0/24
+          gateway: 10.213.0.254
+  red:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.214.0.0/24
+          gateway: 10.214.0.254

@@ -1,0 +1,66 @@
+# rustbgpd edge router for the VRF lab.
+#
+# Two plain Linux VRFs, each with one eBGP customer advertising the same
+# prefix 198.51.100.0/24. Each [[fib_tables]] entry installs a VRF's best
+# route only in that VRF's kernel table; nothing enters the main table.
+
+config_epoch = 2
+
+[global]
+asn = 65010
+router_id = "10.255.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "text"
+
+# One customer per VRF. Accept only the lab prefix and export nothing.
+[policy.definitions.customer]
+default_action = "deny"
+
+[[policy.definitions.customer.statements]]
+prefix = "198.51.100.0/24"
+action = "permit"
+
+[policy.definitions.no-export]
+default_action = "deny"
+
+[policy]
+import_chain = ["customer"]
+export_chain = ["no-export"]
+
+[[vrfs]]
+name = "blue"
+device = "vrf-blue"
+table_id = 4101
+
+[[vrfs]]
+name = "red"
+device = "vrf-red"
+table_id = 4102
+
+[[neighbors]]
+address = "10.213.0.2"
+remote_asn = 65101
+vrf = "blue"
+description = "customer-blue"
+hold_time = 30
+
+[[neighbors]]
+address = "10.214.0.2"
+remote_asn = 65102
+vrf = "red"
+description = "customer-red"
+hold_time = 30
+
+[[fib_tables]]
+name = "blue"
+vrf = "blue"
+metric = 200
+families = ["ipv4_unicast"]
+
+[[fib_tables]]
+name = "red"
+vrf = "red"
+metric = 200
+families = ["ipv4_unicast"]
