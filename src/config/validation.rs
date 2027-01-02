@@ -2939,6 +2939,7 @@ impl Config {
             });
         }
 
+        advisories.extend(self.link_local_export_advisory());
         advisories.extend(self.ipv6_next_hop_self_advisory());
 
         // Conditional: Extended Next Hop, which `--check` cannot see, gives
@@ -3293,6 +3294,35 @@ impl Config {
         })
     }
 
+    /// Capability 77 depends on the peer's OPEN. Warn only when we cannot offer it.
+    fn link_local_export_advisory(&self) -> Option<ConfigAdvisory> {
+        if !self.neighbors.all().any(|n| n.interface.is_some()) {
+            return None;
+        }
+        let peers = self.exporting_neighbors(|neighbor| {
+            let tc = &neighbor.transport_config;
+            tc.peer_interface.is_some()
+                && sends_own_next_hop(tc)
+                && !tc.peer.link_local_next_hop
+                && tc.local_ipv6_nexthop.is_none()
+                && tc
+                    .peer
+                    .families
+                    .contains(&(rustbgpd_wire::Afi::Ipv6, rustbgpd_wire::Safi::Unicast))
+        });
+        (!peers.is_empty()).then(|| ConfigAdvisory {
+            headline: "No usable IPv6 next hop for link-local eBGP neighbors.",
+            detail: format!(
+                "Neighbors: {}.\n\
+                 If negotiated, ipv6_unicast is withheld from export. Set local_ipv6_nexthop\n\
+                 to a reachable local IPv6 address, or set link_local_next_hop = true\n\
+                 if both ends support Link-Local Next Hop (capability 77).",
+                peers.join(", ")
+            )
+            .into(),
+        })
+    }
+
     /// The same missing address on a session that keeps the received next hop
     /// matters only when export policy asks for next-hop self.
     fn ipv6_next_hop_self_advisory(&self) -> Option<ConfigAdvisory> {
@@ -3371,6 +3401,10 @@ impl Config {
         self.resolved_neighbors_for_comparison()
             .unwrap_or_default()
             .into_iter()
+            .chain(
+                self.interface_only_resolved_for_comparison()
+                    .unwrap_or_default(),
+            )
             .filter(|neighbor| !neighbor.export_policy.as_ref().is_some_and(exports_nothing))
             .filter(filter)
             .map(|neighbor| neighbor.transport_config.peer_label())

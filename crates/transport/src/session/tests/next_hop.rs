@@ -2990,6 +2990,46 @@ async fn hot_apply_local_ipv6_nexthop(session: &mut PeerSession, value: Option<I
     done.await.unwrap().unwrap()
 }
 
+#[tokio::test]
+async fn query_state_distinguishes_ipv6_negotiation_from_export_after_reload() {
+    let mut config = PeerConfig::new(65001, 65002, Ipv4Addr::LOCALHOST);
+    config.families = vec![(Afi::Ipv6, Safi::Unicast)];
+    let mut session = make_test_session_with_peer_config(config);
+    let (tx, _rx) = mpsc::channel(64);
+    session.rib_tx = tx;
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    session
+        .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_identifier: Ipv4Addr::new(192, 0, 2, 7),
+            capabilities: vec![Capability::MultiProtocol {
+                afi: Afi::Ipv6,
+                safi: Safi::Unicast,
+            }],
+        }))
+        .await;
+    session.drive_fsm(Event::KeepaliveReceived).await;
+    for withheld in [true, false] {
+        if !withheld {
+            assert!(
+                hot_apply_local_ipv6_nexthop(&mut session, Some("2001:db8::1".parse().unwrap()))
+                    .await
+            );
+        }
+        let (reply, state) = oneshot::channel();
+        let _ = session
+            .handle_command(PeerCommand::QueryState { reply })
+            .await;
+        let negotiated = state.await.unwrap().negotiated_session.unwrap();
+        assert_eq!(negotiated.families, [(Afi::Ipv6, Safi::Unicast)]);
+        assert_eq!(negotiated.ipv6_unicast_withheld, withheld);
+    }
+}
+
 /// A full RIB mailbox must not fail or stall the unlock. The handler answers
 /// at once, keeps `PeerFamilySendable` in the session's ordered backlog, and
 /// delivers it once the mailbox has room.

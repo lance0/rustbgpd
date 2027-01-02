@@ -2217,6 +2217,22 @@ fn reflector_check(
     })
 }
 
+fn ipv6_export_check(identity: &str, neighbor: &crate::proto::NeighborState) -> Option<Check> {
+    if neighbor.stale
+        || neighbor.state != crate::proto::SessionState::Established as i32
+        || neighbor.negotiated_session.as_ref()?.ipv6_unicast_withheld != Some(true)
+    {
+        return None;
+    }
+    Some(Check {
+        name: format!("peer.{identity}.ipv6_export"),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "peer {identity} negotiated ipv6_unicast but export is withheld: no usable IPv6 next hop; set local_ipv6_nexthop to a reachable local IPv6 address"
+        ),
+    })
+}
+
 fn inbound_prefix_bound_check(
     identity: &str,
     neighbor: &crate::proto::NeighborState,
@@ -7469,6 +7485,7 @@ async fn run_with_deadlines(
                                 &identity,
                                 &n.inbound_prefix_limits,
                             ))
+                            .chain(ipv6_export_check(&identity, n))
                             .chain(inbound_prefix_bound_check(&identity, n, local_asn))
                             .chain(evpn_inbound_prefix_bound_check(
                                 &identity,
@@ -9793,6 +9810,29 @@ remote_asn = 65003
         );
         assert!(inbound_prefix_limit_checks("fe80::1%eth1", &[nonblocking]).is_empty());
         assert!(inbound_prefix_limit_checks("fe80::1%eth1", &[]).is_empty());
+    }
+
+    #[test]
+    fn ipv6_export_warning_needs_current_session_evidence() {
+        let mut peer = bound_peer(&["ipv6_unicast"], &[]);
+        let name = "vrf=green/fe80::2%p31";
+        for withheld in [None, Some(false), Some(true)] {
+            peer.negotiated_session
+                .as_mut()
+                .unwrap()
+                .ipv6_unicast_withheld = withheld;
+            let check = ipv6_export_check(name, &peer);
+            assert_eq!(check.is_some(), withheld == Some(true));
+            if let Some(check) = check {
+                assert_eq!(check.status, CheckStatus::Warn);
+                assert!(check.detail.contains(name) && check.detail.contains("local_ipv6_nexthop"));
+            }
+        }
+        peer.stale = true;
+        assert!(ipv6_export_check(name, &peer).is_none());
+        peer.stale = false;
+        peer.state = crate::proto::SessionState::Idle as i32;
+        assert!(ipv6_export_check(name, &peer).is_none());
     }
 
     #[test]

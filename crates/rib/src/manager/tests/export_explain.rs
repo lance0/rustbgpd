@@ -626,6 +626,289 @@ async fn family_gate_stops_route_for_family_mismatch() {
     handle.await.unwrap();
 }
 
+/// IPv6 unicast withheld by the authoritative session record for lack of
+/// a next hop names `local_ipv6_nexthop` in both the family gate and the
+/// reason text, on the normal dry-run path and the single-best carve-outs.
+#[tokio::test]
+async fn withheld_ipv6_explain_names_local_ipv6_nexthop_across_paths() {
+    use crate::orr::fixtures::{A, X};
+    use crate::update::{ExactExportErrorCode, ExplainDecision, RouteSourceIdentity};
+
+    let (tx, rx) = mpsc::channel(64);
+    let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 100));
+    let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let feed = Ipv4Addr::new(10, 9, 9, 9);
+    tx.send(registering_peer_up(peer_v4(feed), 0))
+        .await
+        .unwrap();
+    feed_square_topology(&tx, feed).await;
+    let _ = query_orr_status(&tx).await;
+    let vantage = IpAddr::V4(Ipv4Addr::new(10, 0, A, X));
+
+    let source = peer_v4(Ipv4Addr::new(198, 51, 100, 70));
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+    let v6_prefix = Ipv6Prefix::new("2001:db8:70::".parse().unwrap(), 48);
+    let prefix = Prefix::V6(v6_prefix);
+    let mut route = make_v6_route(v6_prefix, "2001:db8:9::1".parse().unwrap());
+    set_peer(&mut route, source);
+    feed_routes(&tx, source, vec![route]).await;
+
+    let v6 = (Afi::Ipv6, Safi::Unicast);
+    for (name, octet, orr, per_client_best, add_path_limit) in [
+        ("normal", 71u8, false, false, 0u32),
+        ("add_path", 72, false, false, 2),
+        ("per_client", 73, false, true, 0),
+        ("orr", 74, true, false, 0),
+    ] {
+        let target = peer_v4(Ipv4Addr::new(192, 0, 2, octet));
+        tx.send(RibUpdate::SetPeerWithheldFamilies {
+            peer: target,
+            session_id: 0,
+            families: vec![(v6, ExactExportErrorCode::MissingIpv6NextHop)],
+        })
+        .await
+        .unwrap();
+        let (out_tx, _out_rx) = mpsc::channel(64);
+        let mut up = super::lifecycle::test_peer_up(target, 0, out_tx);
+        if let RibUpdate::PeerUp {
+            is_ebgp,
+            route_reflector_client,
+            orr_vantage,
+            per_client_best: pcb,
+            add_path_send_families,
+            ..
+        } = &mut up
+        {
+            if orr {
+                *is_ebgp = false;
+                *route_reflector_client = true;
+                *orr_vantage = Some(vantage);
+            }
+            *pcb = per_client_best;
+            if add_path_limit != 0 {
+                *add_path_send_families = add_path_limits([v6], add_path_limit);
+            }
+        }
+        tx.send(up).await.unwrap();
+        let explain = if add_path_limit != 0 {
+            query_explain_advertised_source(
+                &tx,
+                target,
+                prefix,
+                RouteSourceIdentity {
+                    peer: source,
+                    path_id: 0,
+                },
+            )
+            .await
+            .unwrap()
+        } else {
+            query_explain_advertised_route(&tx, target, prefix).await
+        };
+        assert_eq!(
+            explain.decision,
+            ExplainDecision::UnsupportedFamily,
+            "{name}"
+        );
+        let stop = stopped_gate(&explain).unwrap_or_else(|| panic!("{name}: ladder must stop"));
+        assert_eq!(
+            (stop.gate, stop.code),
+            ("family", "family_not_sendable"),
+            "{name}"
+        );
+        assert!(
+            stop.detail.contains("local_ipv6_nexthop"),
+            "{name}: gate detail must name the setting, got {:?}",
+            stop.detail
+        );
+        assert_eq!(explain.reasons[0].code, "family_not_sendable", "{name}");
+        assert!(
+            explain.reasons[0].message.contains("local_ipv6_nexthop"),
+            "{name}: reason text must name the setting, got {:?}",
+            explain.reasons[0].message
+        );
+    }
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// The withheld-next-hop wording is limited to IPv6 unicast stopped at the
+/// family gate. An unnegotiated family, another withheld cause, or an
+/// earlier gate keeps its existing explanation.
+#[tokio::test]
+async fn withheld_ipv6_explain_keeps_generic_text_elsewhere() {
+    use crate::update::{ExactExportErrorCode, ExplainDecision};
+
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let source = peer_v4(Ipv4Addr::new(198, 51, 100, 80));
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+    let v6_prefix = Ipv6Prefix::new("2001:db8:80::".parse().unwrap(), 48);
+    let prefix = Prefix::V6(v6_prefix);
+    let mut route = make_v6_route(v6_prefix, "2001:db8:a::1".parse().unwrap());
+    set_peer(&mut route, source);
+    feed_routes(&tx, source, vec![route]).await;
+
+    let v6 = (Afi::Ipv6, Safi::Unicast);
+    let generic = "peer cannot receive ipv6 unicast routes";
+
+    // Truly unnegotiated family, on both the dry-run and single-best branches.
+    for (octet, per_client_best) in [(81u8, false), (82, true)] {
+        let target = peer_v4(Ipv4Addr::new(192, 0, 2, octet));
+        let (out_tx, _out_rx) = mpsc::channel(64);
+        let mut up = super::lifecycle::test_peer_up(target, 0, out_tx);
+        if let RibUpdate::PeerUp {
+            per_client_best: pcb,
+            ..
+        } = &mut up
+        {
+            *pcb = per_client_best;
+        }
+        tx.send(up).await.unwrap();
+        let explain = query_explain_advertised_route(&tx, target, prefix).await;
+        assert_eq!(explain.decision, ExplainDecision::UnsupportedFamily);
+        let stop = stopped_gate(&explain).expect("ladder must stop");
+        assert_eq!((stop.gate, stop.code), ("family", "family_not_sendable"));
+        assert_eq!(stop.detail, generic);
+        assert_eq!(explain.reasons[0].code, "family_not_sendable");
+        assert_eq!(explain.reasons[0].message, generic);
+    }
+
+    // Another withheld reason keeps the generic family stop.
+    let other = peer_v4(Ipv4Addr::new(192, 0, 2, 83));
+    tx.send(RibUpdate::SetPeerWithheldFamilies {
+        peer: other,
+        session_id: 0,
+        families: vec![(v6, ExactExportErrorCode::Encoding)],
+    })
+    .await
+    .unwrap();
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    tx.send(super::lifecycle::test_peer_up(other, 0, out_tx))
+        .await
+        .unwrap();
+    let explain = query_explain_advertised_route(&tx, other, prefix).await;
+    let stop = stopped_gate(&explain).expect("ladder must stop");
+    assert_eq!((stop.gate, stop.code), ("family", "family_not_sendable"));
+    assert_eq!(stop.detail, generic);
+    assert_eq!(explain.reasons[0].message, generic);
+
+    // An earlier ORF-pending gate stays decisive even though the session
+    // also withholds IPv6 unicast for lack of a next hop.
+    let gated = peer_v4(Ipv4Addr::new(192, 0, 2, 84));
+    tx.send(RibUpdate::SetPeerWithheldFamilies {
+        peer: gated,
+        session_id: 0,
+        families: vec![(v6, ExactExportErrorCode::MissingIpv6NextHop)],
+    })
+    .await
+    .unwrap();
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    let mut up = super::lifecycle::test_peer_up(gated, 0, out_tx);
+    if let RibUpdate::PeerUp {
+        negotiated_orf_recv,
+        ..
+    } = &mut up
+    {
+        *negotiated_orf_recv = vec![v6];
+    }
+    tx.send(up).await.unwrap();
+    let explain = query_explain_advertised_route(&tx, gated, prefix).await;
+    assert_eq!(explain.decision, ExplainDecision::Deny);
+    let stop = stopped_gate(&explain).expect("ladder must stop");
+    assert_eq!((stop.gate, stop.code), ("orf_gate", "orf_pending"));
+    assert!(!stop.detail.contains("local_ipv6_nexthop"));
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// The withheld-next-hop explanation reads the registered session record,
+/// so a live family unlock clears it and a departing session leaves none.
+#[tokio::test]
+async fn withheld_ipv6_explain_clears_on_family_unlock_and_peer_down() {
+    use crate::update::{ExactExportErrorCode, ExplainAdvertisedRouteError, ExplainDecision};
+
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let source = peer_v4(Ipv4Addr::new(198, 51, 100, 90));
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+    let v6_prefix = Ipv6Prefix::new("2001:db8:90::".parse().unwrap(), 48);
+    let prefix = Prefix::V6(v6_prefix);
+    let mut route = make_v6_route(v6_prefix, "2001:db8:b::1".parse().unwrap());
+    set_peer(&mut route, source);
+    feed_routes(&tx, source, vec![route]).await;
+
+    let v6 = (Afi::Ipv6, Safi::Unicast);
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 91));
+    tx.send(RibUpdate::SetPeerWithheldFamilies {
+        peer: target,
+        session_id: 0,
+        families: vec![(v6, ExactExportErrorCode::MissingIpv6NextHop)],
+    })
+    .await
+    .unwrap();
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    tx.send(super::lifecycle::test_peer_up(target, 0, out_tx))
+        .await
+        .unwrap();
+
+    let explain = query_explain_advertised_route(&tx, target, prefix).await;
+    let stop = stopped_gate(&explain).expect("ladder must stop");
+    assert_eq!((stop.gate, stop.code), ("family", "family_not_sendable"));
+    assert!(stop.detail.contains("local_ipv6_nexthop"));
+
+    // Transport's local_ipv6_nexthop reload unlocks the live session.
+    tx.send(RibUpdate::PeerFamilySendable {
+        peer: target,
+        session_id: 0,
+        family: v6,
+        add_path_send_limit: None,
+    })
+    .await
+    .unwrap();
+    let explain = query_explain_advertised_route(&tx, target, prefix).await;
+    assert_eq!(explain.decision, ExplainDecision::Advertise);
+    assert!(
+        !explain
+            .gates
+            .iter()
+            .any(|step| step.gate == "family" && step.code == "family_not_sendable"),
+        "the unlocked family must pass the family gate"
+    );
+
+    tx.send(RibUpdate::PeerDown {
+        peer: target,
+        session_id: 0,
+    })
+    .await
+    .unwrap();
+    let after_down = query_explain_advertised_source(
+        &tx,
+        target,
+        prefix,
+        crate::update::RouteSourceIdentity {
+            peer: source,
+            path_id: 0,
+        },
+    )
+    .await;
+    assert!(
+        matches!(after_down, Err(ExplainAdvertisedRouteError::NotFound(_))),
+        "a departed session carries no withheld family: {after_down:?}"
+    );
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn split_horizon_gate_stops_route_to_its_source() {
     let (tx, rx) = mpsc::channel(64);

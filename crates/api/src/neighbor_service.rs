@@ -1432,6 +1432,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
             .as_ref()
             .map(|negotiated| proto::NegotiatedSessionState {
                 remote_asn: info.negotiated_remote_asn,
+                ipv6_unicast_withheld: Some(negotiated.ipv6_unicast_withheld),
                 local_address: negotiated.local_address.map(|address| address.to_string()),
                 hold_time_seconds: Some(u32::from(negotiated.hold_time)),
                 keepalive_interval_seconds: Some(u32::from(negotiated.keepalive_interval)),
@@ -7363,6 +7364,7 @@ mod tests {
             prepared_restart: rustbgpd_transport::PreparedRestartClose::default(),
             restart_negotiated: false,
             bmp_peer_up_pending: false,
+            ipv6_unicast_withheld: true,
             local_address: Some("127.0.0.1".parse().unwrap()),
             import_next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {
                 ipv4: Some("127.0.0.1".parse().unwrap()),
@@ -7398,6 +7400,7 @@ mod tests {
         assert_eq!(negotiated.remote_router_id.as_deref(), Some("192.0.2.7"));
         assert_eq!(negotiated.four_octet_as, Some(false));
         assert_eq!(negotiated.families, vec!["ipv6_unicast"]);
+        assert_eq!(negotiated.ipv6_unicast_withheld, Some(true));
         assert_eq!(negotiated.peer_route_refresh, Some(false));
         assert_eq!(negotiated.peer_enhanced_route_refresh, Some(false));
         assert_eq!(negotiated.peer_extended_message, Some(false));

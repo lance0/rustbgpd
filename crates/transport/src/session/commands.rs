@@ -1824,6 +1824,7 @@ impl PeerSession {
                     restart_negotiated: self.restart_negotiated(negotiated),
                     prepared_restart: self.prepared_restart_close(negotiated),
                     bmp_peer_up_pending: self.bmp_peer_up_pending(),
+                    ipv6_unicast_withheld: self.ipv6_unicast_withheld,
                     local_address: self.export_encoder.snapshot().local_addr(),
                     import_next_hop_self: self.pre_policy_next_hop_self(),
                     hold_time: negotiated.hold_time,
