@@ -213,7 +213,7 @@ def main(out):
         raise RuntimeError('assertions required')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cases', nargs='*')
-    parser.add_argument('--bin', type=Path, default=ROOT / 'target/ci')
+    parser.add_argument('--bin', type=Path, default=ROOT / 'target/write-recovery/ci')
     parser.add_argument('--library', type=Path)
     parser.add_argument('--mode', choices=['trace', 'before', 'after', 'error', 'power'])
     parser.add_argument('--all', action='store_true')
