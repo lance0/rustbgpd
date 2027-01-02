@@ -38,7 +38,7 @@ topology:
         CPTX_COSIM: BX
     frr:
       kind: linux
-      image: quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+      image: ${FRR_IMAGE:=quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2}
       binds:
         - ./configs/frr-daemons-bfd:/etc/frr/daemons:ro
         - ${CLIENT_FRR}:/etc/frr/frr.conf:ro

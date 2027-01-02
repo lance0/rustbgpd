@@ -26,10 +26,10 @@ source "$SCRIPT_DIR/test-lib.sh"
 BIRD="clab-${TOPO}-bird"
 FRR="clab-${TOPO}-frr"
 BIRD_IMAGE="bird:m101"
-FRR_IMAGE="quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2"
+FRR_IMAGE="${FRR_IMAGE:-quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2}"
 BIRD_SOURCE_VERSION=$("$SCRIPT_DIR/../../../.github/scripts/archive-pin.sh" --bird3-version)
 BIRD_VERSION="BIRD version ${BIRD_SOURCE_VERSION}"
-FRR_VERSION="bgpd version 10.7.1_git"
+FRR_VERSION_RE='^bgpd version (10\.7\.1(_git)?|10\.8(\.[0-9]+)?(_git|-dev|-rc[0-9]+)?)$'
 BIRD_ADDR="10.101.1.2"
 FRR_ADDR="10.101.2.2"
 RS_FRR_ADDR="10.101.2.1"
@@ -126,16 +126,23 @@ require_sleeping_identity() {
         echo "ERROR: $container is not the required sleeping container: $command" >&2
         return 1
     }
-    [ "$version" = "$expected_version" ] || {
-        echo "ERROR: $container runtime '$version' (want '$expected_version')" >&2
-        return 1
-    }
-    log "$container identity: $expected_image -> $local_image; runtime $expected_version"
+    if [[ "$expected_version" == ^* ]]; then
+        grep -Eq "$expected_version" <<< "$version" || {
+            echo "ERROR: $container runtime '$version' (want pattern '$expected_version')" >&2
+            return 1
+        }
+    else
+        [ "$version" = "$expected_version" ] || {
+            echo "ERROR: $container runtime '$version' (want '$expected_version')" >&2
+            return 1
+        }
+    fi
+    log "$container identity: $expected_image -> $local_image; runtime $version"
 }
 
 preflight_identities_and_configs() {
     require_sleeping_identity "$BIRD" "$BIRD_IMAGE" bird "$BIRD_VERSION"
-    require_sleeping_identity "$FRR" "$FRR_IMAGE" /usr/lib/frr/bgpd "$FRR_VERSION"
+    require_sleeping_identity "$FRR" "$FRR_IMAGE" /usr/lib/frr/bgpd "$FRR_VERSION_RE"
     docker exec "$BIRD" bird -p -c /etc/bird/bird.conf >/dev/null 2>&1 || {
         echo "ERROR: BIRD ${BIRD_SOURCE_VERSION} rejected the M101 configuration" >&2
         return 1

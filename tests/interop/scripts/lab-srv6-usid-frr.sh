@@ -561,9 +561,9 @@ assert_status_host() { # tag host rd_red rd_blue red_sid blue_dt4_sid blue_dt6_s
 host_route_lines() { # host family table
   local host=$1 family=$2 table=$3
   if [ "$family" = v4 ]; then
-    timeout 10 docker exec "$host" ip route show table "$table" 2>/dev/null
+    timeout 10 docker exec "$host" ip -o route show table "$table" 2>/dev/null
   else
-    timeout 10 docker exec "$host" ip -6 route show table "$table" 2>/dev/null
+    timeout 10 docker exec "$host" ip -o -6 route show table "$table" 2>/dev/null
   fi
 }
 
@@ -737,8 +737,8 @@ frr_start() { # config path host
     || fail "FRR rejected config $cfg"
   timeout 10 docker exec "$FRR" /usr/lib/frr/bgpd --version \
     >"$ARTIFACT_DIR/$SCENARIO-$ENCAP-frr-version.txt" 2>&1 || true
-  grep -q '^bgpd version 10\.7\.1' "$ARTIFACT_DIR/$SCENARIO-$ENCAP-frr-version.txt" \
-    || fail "FRR bgpd version is not 10.7.1"
+  grep -Eq '^bgpd version (10\.7\.1(_git)?|10\.8(\.[0-9]+)?(_git|-dev|-rc[0-9]+)?)$' "$ARTIFACT_DIR/$SCENARIO-$ENCAP-frr-version.txt" \
+    || fail "FRR bgpd version is not 10.7.1 or 10.8"
   timeout 15 docker exec "$FRR" /usr/lib/frr/frrinit.sh start \
     || fail "FRR failed to start"
   wait_for 20 "FRR vtysh ready ($SCENARIO $ENCAP)" frr_ready

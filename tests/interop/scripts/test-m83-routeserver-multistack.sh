@@ -679,8 +679,8 @@ BIRD="clab-${TOPO}-bird"
 GOBGP="clab-${TOPO}-gobgp"
 FRR="clab-${TOPO}-frr"
 STAYRTR="clab-${TOPO}-stayrtr"
-FRR_IMAGE="quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2"
-FRR_VERSION="bgpd version 10.7.1_git"
+FRR_IMAGE="${FRR_IMAGE:-quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2}"
+FRR_VERSION_RE='^bgpd version (10\.7\.1(_git)?|10\.8(\.[0-9]+)?(_git|-dev|-rc[0-9]+)?)$'
 
 RS_BIRD_ADDR="10.83.1.1"
 RS_GOBGP_ADDR="10.83.2.1"
@@ -945,11 +945,11 @@ preflight_incumbent_versions() {
         echo "ERROR: M83 FRR container image ID '$frr_container_image_id' (want '$frr_image_id' from $FRR_IMAGE)" >&2
         return 1
     }
-    [ "$frr_version" = "$FRR_VERSION" ] || {
-        echo "ERROR: M83 requires $FRR_VERSION, got: $frr_version" >&2
+    grep -Eq "$FRR_VERSION_RE" <<< "$frr_version" || {
+        echo "ERROR: M83 requires FRR 10.7.1 or 10.8, got: $frr_version" >&2
         return 1
     }
-    log "Runtime preflight: BIRD 2.20.1, GoBGP 4.13.0, and FRR 10.7.1 exact identities confirmed"
+    log "Runtime preflight: BIRD 2.20.1, GoBGP 4.13.0, and $frr_version exact identities confirmed"
 }
 
 stop_capture() {

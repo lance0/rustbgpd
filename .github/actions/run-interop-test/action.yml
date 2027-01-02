@@ -98,6 +98,10 @@ runs:
         deadline=$((SECONDS + pull_budget))
         # shellcheck disable=SC2013
         for image in $(awk '$1 == "image:" { gsub(/["\047]/, "", $2); print $2 }' "$topology" | sort -u); do
+          if [[ "$image" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*):[-=](.*)\}$ ]]; then
+            var="${BASH_REMATCH[1]}"
+            image="${!var:-${BASH_REMATCH[2]}}"
+          fi
           docker image inspect "$image" >/dev/null 2>&1 && continue
           left=$((deadline - SECONDS))
           [ "$left" -gt 0 ] && RETRY_DELAY_SECONDS=10 timeout "$left" .github/scripts/retry-docker-image.sh timeout --foreground 60 docker pull "$image" >/dev/null \

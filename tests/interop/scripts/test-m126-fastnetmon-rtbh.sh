@@ -140,7 +140,11 @@ if [ "$RUN_TOPO_FILE" != "$TOPO_FILE" ]; then
     sed "s/^name: $TOPO\$/name: $M126_LAB/" "$TOPO_FILE" >"$RUN_TOPO_FILE"
 fi
 containerlab destroy -t "$RUN_TOPO_FILE" --cleanup >/dev/null 2>&1 || true
-containerlab deploy -t "$RUN_TOPO_FILE" >"$WORK/deploy.log" 2>&1 || { cat "$WORK/deploy.log" >&2; exit 1; }
+DEPLOY_ARGS=(-t "$RUN_TOPO_FILE")
+if [ -n "${M126_MGMT_SUBNET:-}" ]; then
+    DEPLOY_ARGS+=(--network "${M126_MGMT_NETWORK:-$M126_LAB}" --ipv4-subnet "$M126_MGMT_SUBNET")
+fi
+containerlab deploy "${DEPLOY_ARGS[@]}" >"$WORK/deploy.log" 2>&1 || { cat "$WORK/deploy.log" >&2; exit 1; }
 docker exec "$FRR" touch /etc/frr/vtysh.conf # keep vtysh JSON clean
 
 python3 -I "$LAB_DIR/make_attack_pcap.py" "$WORK/attack.pcap"

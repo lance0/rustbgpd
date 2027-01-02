@@ -23,7 +23,7 @@ cargo build --quiet --locked --manifest-path "$repo/Cargo.toml" -p rustbgpctl --
 cargo build --quiet --locked --manifest-path "$repo/Cargo.toml" -p birdwatcher-adapter
 socket=$tmp/rustbgpd.sock
 aliases=$tmp/protocol-aliases
-mkdir -p "$tmp/runtime"
+mkdir -m 700 -p "$tmp/runtime"
 printf '%s\n' 'pb_as64496=192.0.2.1@master4' >"$aliases"
 cat >"$tmp/rustbgpd.toml" <<EOF
 [global]

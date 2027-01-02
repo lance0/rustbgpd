@@ -133,7 +133,7 @@ start_announcer "$announcer_b" oracle-announcer-as64497.conf 198.51.100.4 2001:d
 # Live: same ASN, router ID, descriptions, and accept-all policy as the oracle.
 socket=$tmp/rustbgpd.sock
 aliases=$tmp/protocol-aliases
-mkdir -p "$tmp/runtime"
+mkdir -m 700 -p "$tmp/runtime"
 printf '%s\n' \
   'pb_as64496=198.51.100.2@master4' \
   'pb6_as64496=2001:db8:5100::2@master6' \

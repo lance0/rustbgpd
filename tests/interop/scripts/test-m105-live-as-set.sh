@@ -79,10 +79,10 @@ gobgp_identity() {
 }
 
 frr_identity() {
-    local image='quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2'
+    local image="${FRR_IMAGE:-quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2}"
     configured_image_is_local "$FRR" "$image" \
-        && [ "$(docker exec "$FRR" /usr/lib/frr/bgpd --version 2>&1 | sed -n 1p)" \
-            = "bgpd version 10.7.1_git" ]
+        && docker exec "$FRR" /usr/lib/frr/bgpd --version 2>&1 | sed -n 1p \
+            | grep -Eq '^bgpd version (10\.7\.1(_git)?|10\.8(\.[0-9]+)?(_git|-dev|-rc[0-9]+)?)$'
 }
 
 preflight_receivers() {

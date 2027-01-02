@@ -15,7 +15,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-FRR = "quay.io/frrouting/frr:10.7.1"
+FRR = os.getenv("FRR_IMAGE", "quay.io/frrouting/frr:10.7.1")
 RUST = "rust:1.99.1-trixie"
 RR = (1, 2)
 A, B, CLIENT = 11, 12, 13
