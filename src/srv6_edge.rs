@@ -250,7 +250,15 @@ impl Owner {
                 Ok(None) => {
                     startup = false;
                     // The last VRF is gone: its routes are withdrawn and no
-                    // SID or receipt is left.
+                    // SID or receipt is left. Record the loss before the role
+                    // ends, and off this worker: it syncs files.
+                    if self.plans.borrow().vrfs.is_empty() {
+                        let forwarding = self.forwarding.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            forwarding.record_srv6_removal();
+                        })
+                        .await;
+                    }
                     let current = self.plans.borrow();
                     if current.vrfs.is_empty() {
                         self.forwarding.set_srv6(false);

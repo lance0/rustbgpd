@@ -200,7 +200,14 @@ pub(crate) fn encode_gr_restart_marker(marker: &GrRestartMarker) -> Result<Strin
 pub(crate) fn read_gr_restart_marker_file(
     directory: &PinnedRuntimeStateDirectory,
 ) -> Result<Option<ValidGrRestartMarker>, String> {
-    read_named_marker(directory, GR_RESTART_MARKER_FILE)
+    let marker = read_named_marker(directory, GR_RESTART_MARKER_FILE)?;
+    if marker
+        .as_ref()
+        .is_some_and(|marker| marker.duration.is_some())
+    {
+        return Err("restart marker must not carry duration_ms".to_string());
+    }
+    Ok(marker)
 }
 
 pub(crate) fn read_named_marker(

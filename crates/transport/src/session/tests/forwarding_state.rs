@@ -8,12 +8,17 @@ use std::sync::{
 pub(super) struct CommittedRoles {
     pub(super) kernel: RwLock<Vec<(Afi, Safi)>>,
     reads: AtomicUsize,
+    retention: RwLock<Duration>,
 }
 
 impl crate::LocalForwardingState for CommittedRoles {
     fn kernel_families(&self) -> Vec<(Afi, Safi)> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.kernel.read().unwrap().clone()
+    }
+
+    fn advertise_retention(&self, retention: Duration) {
+        *self.retention.write().unwrap() = retention;
     }
 }
 
@@ -25,6 +30,7 @@ fn forwarding_session() -> PeerSession {
         (Afi::Ipv4, Safi::FlowSpec),
         (Afi::L2Vpn, Safi::Evpn),
     ];
+    config.gr_restart_time = 90;
     config.llgr_stale_time = 120;
     config.graceful_restart = true;
     make_test_session_with_peer_config(config)
@@ -138,6 +144,7 @@ async fn forwarding_state_running_reconnect_samples_committed_roles_once() {
         ],
         false,
     );
+    assert_eq!(*roles.retention.read().unwrap(), Duration::from_secs(210));
     session.drive_fsm(Event::ManualStop { reason: None }).await;
     *roles.kernel.write().unwrap() = vec![(Afi::Ipv6, Safi::Unicast)];
     let second = outgoing_open(&mut session).await;

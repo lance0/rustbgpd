@@ -1,4 +1,5 @@
 use super::*;
+use rustbgpd_transport::LocalForwardingState;
 use rustbgpd_wire::Ipv4Prefix;
 use std::sync::Mutex;
 
@@ -44,6 +45,17 @@ pub(super) fn directory(dir: &tempfile::TempDir) -> Arc<PinnedRuntimeStateDirect
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     Arc::new(PinnedRuntimeStateDirectory::prepare(dir.path()).unwrap())
+}
+
+type Record = ([bool; 4], std::time::Instant);
+
+#[derive(Clone, Debug, Default)]
+struct Records(Arc<Mutex<Vec<Record>>>);
+
+impl crate::forwarding_state::RecoveryWriter for Records {
+    fn record(&self, families: [bool; 4], until: std::time::Instant) {
+        self.0.lock().unwrap().push((families, until));
+    }
 }
 
 pub(super) fn forwarding() -> Arc<ForwardingState> {
@@ -1811,8 +1823,20 @@ async fn startup_shows_a_locked_orphan_until_the_last_receipt_is_gone() {
     let (rib, _rx) = mpsc::channel(1);
     let empty = Arc::new(plan(""));
     let (tx, plans) = watch::channel(empty.clone());
-    let state = forwarding();
-    let vpn = || rustbgpd_transport::LocalForwardingState::kernel_families(&*state).len();
+    let start = std::time::Instant::now();
+    let records = Records::default();
+    let state = Arc::new(
+        ForwardingState::new(&toml::from_str(SOURCE).unwrap()).with_restart_loss(
+            crate::forwarding_state::RestartLoss {
+                inherited: [None; 4],
+                until: start,
+                writer: Box::new(records.clone()),
+            },
+        ),
+    );
+    let vpn = || LocalForwardingState::kernel_families(&*state).len();
+    let retention = Duration::from_mins(62);
+    LocalForwardingState::advertise_retention(&*state, retention);
     // What the last VRF left behind when it was removed at run time.
     state.set_srv6(true);
     let mut owner = spawn(plans, true, &state, &rib, &pinned);
@@ -1836,13 +1860,21 @@ async fn startup_shows_a_locked_orphan_until_the_last_receipt_is_gone() {
         .unwrap()
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while vpn() != 0 {
+        while state.shutdown_families()[3] {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("nothing of the last VRF is left, so a later stop ends no VPN forwarding");
     assert_eq!(state.shutdown_families(), [false; 4]);
+    // A neighbor that was down meanwhile missed the withdrawals.
+    assert_eq!(vpn(), 2, "its next OPEN must not claim the SIDs");
+    let records = records.0.lock().unwrap().clone();
+    let [(families, until)] = records[..] else {
+        panic!("{records:?}");
+    };
+    assert_eq!(families, [false, false, false, true]);
+    assert!(until >= start + retention);
     assert!(owner.withdraw().await);
     assert!(owner.cleanup(true).await);
 }
