@@ -6,18 +6,20 @@ Start with the closest workload below, then test the memory limit with your own 
 
 ## Small routers with full Internet feeds
 
-These are **measured examples, not minimum requirements**. Each row covers one Debian 13 VM on a shared host, with two vCPUs, no swap and one Linux routing table. RAM covers **the whole VM**, including kernel routes. Both development builds kept at least 100 MiB available at every sample.
+**Test a peer reconnect during a policy reload.** That's when we saw the least available memory in both runs below. With one feed, we had 167 MiB available at the low point of the first load but only 101 MiB when the peer reconnected during reload.
 
-| Full feeds | Installed IPv4 / IPv6 routes | RAM | Lowest `MemAvailable` | When | Build |
-|---:|---:|---:|---:|---|---|
-| 1 | 1,082,684 / 257,449 | 2 GiB | 126 MiB | First load | `757d34406d` |
-| 2 overlapping | 1,083,163 / 257,750 | 3 GiB | 197 MiB | First peer reconnected | `c875eb3a3c` |
+| Full feeds | Installed IPv4 / IPv6 routes | RAM | Lowest `MemAvailable` | First full kernel counts after load / reconnect during reload |
+|---:|---:|---:|---:|---:|
+| 1 | 1,082,684 / 257,449 | 2 GiB | 101 MiB | 42 s / 84 s |
+| 2 overlapping | 1,083,163 / 257,750 | 3 GiB | 125 MiB | 68 s / 104 s |
 
-Both runs used [`ManageForeignRoutes=no`](../reference/configuration.md#hosts-that-run-systemd-networkd). Check whether other services rely on networkd managing foreign routes before changing it. With the default setting, a shorter two-feed test on 3 GiB left only 76 MiB during reload. That run skipped peer loss and return.
+These are **measured examples, not minimum requirements**. We ran development build `18eacfb2d1` in Debian 13 VMs on a shared host, with two vCPUs, no swap and one Linux routing table. RAM covers **the whole VM**, including kernel routes. We timed each phase from its start until we saw both kernel counts. Check next hops too: after one peer dropped, 22,571 IPv6 routes still pointed to the wrong peer in one dump despite the right count. The next dump matched.
 
-**Test a restart without rebooting the host.** Even after a clean stop, the next install can leave less memory available than the first. On `c875eb3a3c`, the one-feed VM had 104 MiB available on first load but only 90 MiB after restart, below our 100 MiB reserve.
+Both runs used [`ManageForeignRoutes=no`](../reference/configuration.md#hosts-that-run-systemd-networkd). With stock networkd, the 2 GiB VM restored the routes but hit zero available memory. Check whether other services rely on networkd managing foreign routes before changing it.
 
-Both runs in the table included peer loss and return, a simple policy reload, a daemon restart and an hour of route changes. We did not test complex policies, more than two peers or VPN routes on these VMs.
+**Leave room above the sizes you test.** Our one-feed run cleared the 100 MiB reserve by just 1 MiB. We sampled roughly every 50 ms, with gaps up to 7.7 seconds across the two runs. At 1.5 GiB, the one-feed VM stalled during installation. At 2.5 GiB with two feeds, Linux killed rustbgpd during the reconnect on reload.
+
+We tested peer loss and return, a simple export policy reload, a reconnect during a second reload, a daemon restart without rebooting the VM and an hour of route changes. We did not test complex policies, more than two peers or VPN routes on these VMs.
 
 Check `MemAvailable` through the second installation, not just daemon RSS at rest. If routes must stop forwarding, [withdraw the table and check both families](../reference/configuration.md#shutdown-and-table-retirement) before stopping rustbgpd. A full table can outlast the 90-second cleanup budget.
 
@@ -41,7 +43,12 @@ The [measurements](../perf/artifacts/host-sizing-2026-12/README.md) show the hig
 
 **CPU:** Start with two cores for a small exchange and four for the other examples. Only the synthetic exchanges ran on one, two, four and eight cores. Loading 150 members took about 1.4 seconds on one core and 0.9 seconds on four. Eight gave no clear gain. Reloads took about 0.9 seconds at all four settings.
 
-**One neighbor only:** The one-feed row is from before rustbgpd stopped keeping a shared export table for an only neighbor. It now needs less, but keep the limit in the table until we have measured it on a small host. The saving applies if exactly one neighbor and no dynamic range is configured when rustbgpd starts. If you remove the other neighbors later, restart rustbgpd to get it. A neighbor that you add later doesn't change the first one; `rbgp neighbor ADDRESS` shows `sole_neighbor` for it.
+The one-feed measurement **without kernel routes** predates private export for a sole neighbor.
+With one configured neighbor and no dynamic ranges or retained dynamic
+peers, a new session avoids storing a shared export table of its own
+routes. Adding or removing a neighbor does not change an existing
+session's choice. If you remove the other neighbors, the saving applies
+from the next session the peer manager creates, not at policy reload.
 
 ## Size for many neighbors
 
