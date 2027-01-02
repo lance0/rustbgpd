@@ -723,6 +723,82 @@ fn with_allow_policy(toml: String) -> String {
 }
 
 #[test]
+fn ttl_networks_gobgp_and_bird_mappings_pass_strict_check() {
+    let frr = "router bgp 65000
+ bgp router-id 192.0.2.10
+ neighbor G peer-group
+ neighbor G ttl-security hops 3
+ neighbor 192.0.2.2 peer-group G
+ neighbor 192.0.2.2 remote-as 65001
+ neighbor 192.0.2.3 remote-as 65000
+ neighbor 192.0.2.3 ttl-security hops 254
+ network 198.51.100.0/24 route-map TAG
+exit
+!
+route-map TAG permit 10
+ set local-preference 200
+ set metric 50
+ set community 65000:1 no-export no-advertise local-AS no-peer blackhole graceful-shutdown
+ set large-community 65000:1:2
+ set extcommunity rt 65000:70000 192.0.2.1:7 70000:8
+exit
+";
+    let gobgp = "[global.config]
+as = 65000
+router-id = \"192.0.2.10\"
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = \"G\"
+local-as = 65002
+[peer-groups.bfd.config]
+enabled = true
+desired-minimum-tx-interval = 4294967000
+required-minimum-receive = 100000
+detection-multiplier = 255
+[[neighbors]]
+[neighbors.config]
+neighbor-address = \"192.0.2.2\"
+peer-group = \"G\"
+peer-as = 65001
+[[neighbors]]
+[neighbors.config]
+neighbor-address = \"192.0.2.3\"
+peer-group = \"G\"
+peer-as = 65000
+[neighbors.bfd.config]
+multihop = true
+[[bmp-servers]]
+[bmp-servers.config]
+address = \"192.0.2.40\"
+route-monitoring-policy = \"all\"
+[[rpki-servers]]
+[rpki-servers.config]
+address = \"192.0.2.50\"
+record-lifetime = 60
+";
+    let bird = "router id 192.0.2.10;
+protocol rpki r1 { remote 192.0.2.60; refresh 86400; retry 7200; }
+protocol rpki r2 { remote \"rtr.example.net\" port 3323; refresh 1; retry 1; expire 600; }
+protocol bgp edge { local as 65000; neighbor 192.0.2.2 as 65001; ipv4 { import all; export all; }; }
+";
+    for (format, source, expected) in [
+        (SourceFormat::Frr, frr, "ttl_security_hops = 254"),
+        (SourceFormat::Gobgp, gobgp, "multiplier = 255"),
+        (SourceFormat::Bird, bird, "expire_interval = 600"),
+    ] {
+        let imported = import_source(format, "source", source).expect("import");
+        assert!(imported.config_toml.contains(expected));
+        let config = with_allow_policy(imported.config_toml);
+        let (code, stdout, stderr) = run_strict_check(&config);
+        assert_eq!(
+            code,
+            Some(0),
+            "rustbgpd --check --strict rejected the import\nstdout:\n{stdout}\nstderr:\n{stderr}\nconfig:\n{config}"
+        );
+    }
+}
+
+#[test]
 fn new_import_mappings_pass_strict_check() {
     let source = "rpki\n rpki polling_period 86400\n rpki retry_interval 7200\n \
         rpki cache tcp rtr.example.net 3323 preference 1\nexit\n!\n\

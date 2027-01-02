@@ -47,10 +47,12 @@ closest actions (BIRD `block`/`warn`/`disable` and FRR `warning-only`; BIRD
 emit a review warning), administrative-down state (BIRD `disabled`, FRR
 `neighbor X shutdown [message ...]`, GoBGP `admin-down`). FRR BFD profiles,
 BMP collectors and RPKI caches are mapped as described
-[below](#frr-bfd-bmp-and-rpki). BIRD and GoBGP BFD, BMP and RPKI statements
-are reported with the rustbgpd settings to apply by hand. Plain FRR
-`network` prefixes become
-[`[[networks]]`](../reference/configuration.md#networks).
+[below](#frr-bfd-bmp-and-rpki), and so are
+[GoBGP BFD, BMP and RPKI and BIRD RPKI](#gobgp-and-bird-session-settings).
+BIRD BFD and BMP statements are reported with the rustbgpd settings to apply
+by hand. FRR `network` prefixes become
+[`[[networks]]`](../reference/configuration.md#networks), with the attributes
+of their route-map if it does [nothing else](#frr-ttl-security-networks-and-vrfs).
 MD5/auth presence is flagged but secrets are never imported. BIRD filters,
 FRR route-maps/prefix-lists, and GoBGP policy-definitions are deliberately
 not translated — a wrong mechanical policy translation would be worse than
@@ -66,17 +68,18 @@ the rustbgpd setting, if there is one. OpenBGPD has no importer.
 | rustbgpd setting | FRR | BIRD | GoBGP |
 |---|---|---|---|
 | `passive`, `remote_port`, `connect_retry_time`, `local_address` | yes | yes | yes |
-| `local_asn`, `local_asn_mode` | yes, except `dual-as` | yes | by hand |
+| `local_asn`, `local_asn_mode` | yes, except `dual-as` | yes | yes |
+| `ttl_security`, `ttl_security_hops` | yes | by hand | by hand |
 | `allow_own_as` | yes | yes | yes |
 | `as_override` | yes | no such statement | yes |
-| `[[networks]]` | plain `network` lines | by hand | no such statement |
-| `[[bfd_profiles]]`, `bfd` | yes | by hand | by hand |
-| `[[bmp.collectors]]` | yes | by hand | by hand |
-| `[[rpki.cache_servers]]` | yes | by hand | by hand |
+| `[[networks]]` | `network` lines, with a route-map that only sets fixed values | by hand | no such statement |
+| `[[bfd_profiles]]`, `bfd` | yes | by hand | yes |
+| `[[bmp.collectors]]` | yes | by hand | yes |
+| `[[rpki.cache_servers]]` | yes | yes | yes |
 | `[global.next_hop_tracking]` | noted in the report | by hand | by hand |
 | `[[fib_tables]]` | by hand | by hand | by hand |
-| `[srv6]`, `[[srv6_locators]]`, `[[vrfs]]` | by hand | not read | not read |
-| VRF neighbors | not supported | not supported | not supported |
+| `[srv6]`, `[[srv6_locators]]` | by hand | not read | not read |
+| `[[vrfs]]`, `vrf` of a neighbor | by hand | by hand | by hand |
 
 ### FRR BFD, BMP and RPKI
 
@@ -110,6 +113,48 @@ RPKI:
   interval, so such a pair is left out and reported.
 - rustbgpd connects to all caches and uses the records of all. It has no
   `preference` and no source address per cache. SSH caches are reported.
+
+### FRR TTL security, networks and VRFs
+
+- `neighbor X ttl-security hops N` sets `ttl_security = true` and
+  `ttl_security_hops = N` on the neighbor or peer group. As in FRR, the
+  `no` form on a member brings back the value of its group.
+- `network P route-map NAME` sets `communities`, `med` and `local_pref` of the
+  `[[networks]]` entry if `NAME` is one permit entry that only sets fixed
+  values: communities, large communities, route targets, metric, local
+  preference and `origin igp`. With a `match`, a second entry, a relative
+  value such as `set metric +10`, or any other statement, the prefix is left
+  out, and the report names the `network` line and the route-map.
+- A route-map that is also used elsewhere is still reported, because only its
+  use on `network` lines is translated.
+- `router bgp AS vrf NAME` is not read. rustbgpd can run
+  [BGP neighbors in a VRF](../reference/configuration.md#bgp-neighbors-in-a-vrf)
+  (alpha). Add them by hand with `[[vrfs]]`, `vrf` on each neighbor and a
+  `[[fib_tables]]` entry for the table of the VRF. If the instance has its own
+  AS, set it as `local_asn`.
+
+### GoBGP and BIRD session settings
+
+- rustbgpd accepts `local_asn` on eBGP sessions only. The importer leaves it
+  off for iBGP neighbors and reflector clients, and says so. GoBGP looks only
+  for the local AS in received paths. rustbgpd also looks for the global AS;
+  `allow_own_as` can permit it.
+- GoBGP BFD: a neighbor takes each value that it does not set from its peer
+  group. The profile has the intervals in milliseconds. rustbgpd takes whole
+  milliseconds from 100, a multiplier from 2 to 255, and port 3784, or 4784
+  for multihop. With other values the neighbor comes without BFD, and the
+  report says why.
+- GoBGP `bmp-servers`: `route-monitoring-policy` sets `monitor`. A server with
+  `both` is left out, because GoBGP 4 sends it no routes. rustbgpd sends
+  statistics every 60 seconds.
+- GoBGP `rpki-servers`: address and port. `record-lifetime` is not translated.
+  It counts from the loss of the cache, while `expire_interval` counts from
+  the last complete update.
+- BIRD `protocol rpki`: `remote`, `port`, `refresh`, `retry` and `expire`. A
+  cache with SSH, an MD5 password, a VRF or a template is left out, because
+  rustbgpd would not reach it in the same way. rustbgpd has one table of
+  records for all caches.
+- BIRD and GoBGP neighbors in a VRF are left out. See the FRR VRF note above.
 
 Compare the reported neighbor count with your source. A file can translate
 even if some sessions do not. For example, an unsupported VRF or address

@@ -8,14 +8,14 @@
 //! guessed at.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix};
 
 use super::{
     BfdAttachment, BfdProfile, BmpCollector, FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group,
-    LimitNote, MaxPrefixAction, Model, Neighbor, RPOL_GUIDANCE, RemoteAsn, RpkiCache, Skip,
-    host_port,
+    LimitNote, MaxPrefixAction, Model, Neighbor, Network, RPOL_GUIDANCE, RemoteAsn, RpkiCache,
+    Skip, host_port,
 };
 
 /// Top-level daemon boilerplate with no BGP-structural content.
@@ -51,6 +51,17 @@ const POLICY_LINE_TOP: &[&str] = &[
     "ip extcommunity-list",
     "bgp as-path access-list",
     "ip as-path access-list",
+];
+
+/// First words of the lines inside a route-map entry.
+const ROUTE_MAP_KEYWORDS: &[&str] = &[
+    "match",
+    "set",
+    "call",
+    "continue",
+    "on-match",
+    "description",
+    "exit",
 ];
 
 /// First words of the lines inside FRR's `bfd` block.
@@ -201,6 +212,17 @@ struct ParseState {
     /// Polling period, retry interval and expire interval of all caches.
     rpki_intervals: [Option<u64>; 3],
     rpki_preferences: HashSet<String>,
+    route_maps: HashMap<String, Vec<RouteMapEntry>>,
+    /// Line, text, prefix and route-map of each `network ... route-map`.
+    mapped_networks: Vec<(usize, String, String, String)>,
+}
+
+/// One sequence number of a route-map.
+struct RouteMapEntry {
+    line: usize,
+    text: String,
+    /// What the entry sets; `None` if it can do anything else.
+    sets: Option<Network>,
 }
 
 impl ParseState {
@@ -249,9 +271,12 @@ pub fn parse(input: &str) -> Model {
         bmp_targets: Vec::new(),
         rpki_intervals: [None; 3],
         rpki_preferences: HashSet::new(),
+        route_maps: HashMap::new(),
+        mapped_networks: Vec::new(),
     };
     let mut in_bfd = false;
     let mut bfd_block: Option<BfdBlock> = None;
+    let mut route_map: Option<String> = None;
 
     for (idx, raw) in input.lines().enumerate() {
         let line = idx + 1;
@@ -376,16 +401,51 @@ pub fn parse(input: &str) -> Model {
             in_bfd = false;
         }
 
+        if let Some(rest) = text.strip_prefix("route-map ") {
+            route_map = rest.split_whitespace().next().map(str::to_owned);
+            route_map_entry(&mut state, line, text, rest);
+            swallow_top = false;
+            continue;
+        }
+        if let Some(name) = &route_map {
+            // FRR also reads the entry without indentation.
+            let keyword = text.trim_start_matches("no ").split(' ').next();
+            if raw.starts_with(char::is_whitespace)
+                || keyword.is_some_and(|word| ROUTE_MAP_KEYWORDS.contains(&word))
+            {
+                let entry = state
+                    .route_maps
+                    .get_mut(name)
+                    .and_then(|map| map.last_mut());
+                if text == "exit" {
+                    route_map = None;
+                } else if let Some(entry) = entry
+                    && !text.starts_with("description ")
+                {
+                    entry.sets = (entry.sets.take()).and_then(|sets| route_map_set(sets, text));
+                }
+                continue;
+            }
+            route_map = None;
+        }
+        if let Some(name) = text.strip_prefix("no route-map ") {
+            // Falls through to the report.
+            state
+                .route_maps
+                .remove(name.split(' ').next().unwrap_or(name));
+        }
         if let Some(rest) = text.strip_prefix("router bgp ") {
             let mut instance = rest.split_whitespace();
             let asn = instance.next().and_then(|word| word.parse::<u32>().ok());
-            if instance.next().is_some() {
-                skip(
-                    &mut model,
-                    line,
-                    text.to_owned(),
-                    "BGP VRF/view instance: rustbgpd runs one global instance per daemon and has no VRF neighbors; migrate this session by hand",
-                );
+            if let Some(kind) = instance.next() {
+                let guidance = if kind == "vrf" {
+                    format!("BGP instance of a VRF, not read. {}", super::VRF_GUIDANCE)
+                } else {
+                    "BGP view instance: rustbgpd runs one global instance per daemon and has no \
+                     views; migrate this session by hand"
+                        .to_owned()
+                };
+                skip(&mut model, line, text.to_owned(), guidance);
                 swallow_top = true;
                 continue;
             }
@@ -461,11 +521,6 @@ pub fn parse(input: &str) -> Model {
             skip(&mut model, line, text.to_owned(), RPOL_GUIDANCE);
             continue;
         }
-        if text.starts_with("route-map ") {
-            skip(&mut model, line, text.to_owned(), RPOL_GUIDANCE);
-            swallow_top = true; // match/set body lines belong to this entry
-            continue;
-        }
         if text.starts_with("ip route") || text.starts_with("ipv6 route") {
             skip(
                 &mut model,
@@ -490,7 +545,8 @@ pub fn parse(input: &str) -> Model {
                 &mut model,
                 line,
                 text.to_owned(),
-                "VRF configuration: rustbgpd has no VRF neighbors or per-VRF BGP instances; migrate VRF sessions by hand",
+                "VRF settings are not read. [[vrfs]] uses an existing Linux VRF device; it creates \
+                 none and has no static routes",
             );
             swallow_top = true;
             continue;
@@ -503,24 +559,25 @@ pub fn parse(input: &str) -> Model {
         skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE);
     }
 
+    finalize_networks(&mut model, &state, input);
     finalize_families(&mut model, &state);
     finalize_bfd(&mut model, &state);
     finalize_bmp(&mut model, &state);
     finalize_rpki(&mut model, &state);
     note_reflected_route_maps(&mut model, &state);
-    if state.network_import_check && !model.networks.is_empty() {
+    let networks = model.networks.len() + model.attributed_networks.len();
+    if state.network_import_check && networks > 0 {
         model.warnings.push(
             "networks: FRR announces a `network` prefix only while its routing table has the \
              same prefix; rustbgpd always announces it. Remove a prefix that must follow a route"
                 .to_owned(),
         );
     }
-    if model.networks.len() > MAX_NETWORK_PREFIXES {
+    if networks > MAX_NETWORK_PREFIXES {
         model.warnings.push(format!(
-            "networks: the source lists {} `network` prefixes and rustbgpd accepts at most \
+            "networks: the source lists {networks} `network` prefixes and rustbgpd accepts at most \
              {MAX_NETWORK_PREFIXES}, so it refuses this config. All are kept in the output: \
-             remove or aggregate prefixes",
-            model.networks.len()
+             remove or aggregate prefixes"
         ));
     }
     model
@@ -894,6 +951,12 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
             model.router_id = Some((*id).to_owned());
             return;
         }
+        ["no", "neighbor", peer, "ttl-security", ..] => {
+            // A group member goes back to the value of its group.
+            entry(model, state, peer, line).options().ttl_security_hops = None;
+            state.multihop.remove(&canonical_peer_key(peer));
+            return;
+        }
         ["no", "neighbor", peer, "activate"] => {
             if let Some(family) = af.and_then(|af| af.family()) {
                 deactivate_family(model, state, peer, family, line, text);
@@ -946,9 +1009,15 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
             state.network_import_check = false;
             return;
         }
-        ["network", prefix] => {
+        ["network", prefix, rest @ ..] if matches!(rest, [] | ["route-map", _]) => {
             if let Some(prefix) = network_prefix(af.copied().unwrap_or(Af::V4), prefix) {
-                if !model.networks.contains(&prefix) {
+                // The last line for a prefix counts.
+                (state.mapped_networks).retain(|(_, _, listed, _)| *listed != prefix);
+                if let [_, name] = rest {
+                    model.networks.retain(|listed| *listed != prefix);
+                    let mapped = (line, text.to_owned(), prefix, (*name).to_owned());
+                    state.mapped_networks.push(mapped);
+                } else if !model.networks.contains(&prefix) {
                     model.networks.push(prefix);
                 }
                 return;
@@ -996,6 +1065,116 @@ fn network_prefix(af: Af, prefix: &str) -> Option<String> {
             Some(format!("{}/{len}", Ipv6Prefix::new(address, len).addr))
         }
         _ => None,
+    }
+}
+
+/// Records `route-map NAME permit|deny SEQ`.
+fn route_map_entry(state: &mut ParseState, line: usize, text: &str, rest: &str) {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let permit = matches!(words.as_slice(), [_, "permit", _]);
+    let map = (state.route_maps).entry(words.first().map_or_else(String::new, ToString::to_string));
+    map.or_default().push(RouteMapEntry {
+        line,
+        text: text.to_owned(),
+        sets: permit.then(Network::default),
+    });
+}
+
+/// Adds one line of a route-map entry; `None` if `[[networks]]` cannot express it.
+fn route_map_set(mut sets: Network, text: &str) -> Option<Network> {
+    // `+10` and `-10` change a value and do not set it.
+    fn number<T: std::str::FromStr>(word: &str) -> Option<T> {
+        word.starts_with(|c: char| c.is_ascii_digit())
+            .then(|| word.parse().ok())?
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let repeated = |prefix: Option<&str>| {
+        let kind = |value: &String| ["LC:", "RT:"].into_iter().find(|p| value.starts_with(p));
+        sets.communities.iter().any(|value| kind(value) == prefix)
+    };
+    match words.as_slice() {
+        ["set", "origin", "igp"] => {}
+        ["set", "metric", value] => sets.med = Some(number(value)?),
+        ["set", "local-preference", value] => sets.local_pref = Some(number(value)?),
+        ["set", "community", values @ ..] if !repeated(None) => {
+            for value in values {
+                let known = match value.to_ascii_lowercase().as_str() {
+                    "no-export" => "NO_EXPORT",
+                    "no-advertise" => "NO_ADVERTISE",
+                    "local-as" => "NO_EXPORT_SUBCONFED",
+                    "blackhole" => "BLACKHOLE",
+                    "graceful-shutdown" => "GRACEFUL_SHUTDOWN",
+                    "no-peer" => "65535:65284",
+                    _ => {
+                        let (asn, local) = value.split_once(':')?;
+                        number::<u16>(asn)?;
+                        number::<u16>(local)?;
+                        value
+                    }
+                };
+                sets.communities.push(known.to_owned());
+            }
+        }
+        ["set", "large-community", values @ ..] if !repeated(Some("LC:")) => {
+            for value in values {
+                let parts: Vec<u32> = value.split(':').map(number).collect::<Option<_>>()?;
+                (parts.len() == 3).then_some(())?;
+                sets.communities.push(format!("LC:{value}"));
+            }
+        }
+        ["set", "extcommunity", "rt", values @ ..] if !repeated(Some("RT:")) => {
+            for value in values {
+                let (admin, local) = value.split_once(':')?;
+                let two_octet = number::<u16>(admin).is_some();
+                let wide = number::<u32>(admin).is_some() || admin.parse::<Ipv4Addr>().is_ok();
+                let fits = u16::try_from(number::<u32>(local)?).is_ok();
+                (two_octet || wide && fits).then_some(())?;
+                sets.communities.push(format!("RT:{value}"));
+            }
+        }
+        _ => return None,
+    }
+    Some(sets)
+}
+
+/// Resolves `network ... route-map` and reports every route-map with another use.
+fn finalize_networks(model: &mut Model, state: &ParseState, input: &str) {
+    let mut translated = HashSet::new();
+    for (line, text, prefix, name) in &state.mapped_networks {
+        if let Some([entry]) = state.route_maps.get(name).map(Vec::as_slice)
+            && let Some(sets) = &entry.sets
+        {
+            model.attributed_networks.push(Network {
+                prefix: prefix.clone(),
+                ..sets.clone()
+            });
+            translated.insert(name.as_str());
+        } else {
+            skip(
+                model,
+                *line,
+                text.clone(),
+                "not announced: the importer reads a `network` route-map only if it is one permit \
+                 entry that sets fixed communities, MED or LOCAL_PREF. Add the prefix to \
+                 [[networks]] with its attributes, and put conditions into export policy",
+            );
+        }
+    }
+    // A name in any other line can be a use of the route-map.
+    for (index, text) in input.lines().enumerate() {
+        let read = (state.mapped_networks.iter()).any(|(line, ..)| *line == index + 1);
+        if !read && !text.trim_start().starts_with("route-map ") {
+            for word in text.split_whitespace() {
+                translated.remove(word);
+            }
+        }
+    }
+    for (name, entries) in &state.route_maps {
+        if !translated.contains(name.as_str()) {
+            for entry in entries {
+                skip(model, entry.line, entry.text.clone(), RPOL_GUIDANCE);
+            }
+        }
     }
 }
 
@@ -1401,15 +1580,19 @@ fn neighbor_line(
                 .bfd
                 .insert(canonical_peer_key(&peer), Some((*name).to_owned()));
         }
-        ["ttl-security", "hops", hops] => skip(
-            model,
-            line,
-            text.to_owned(),
-            format!(
-                "set ttl_security = true and ttl_security_hops = {hops} by hand; a neighbor that \
-                 uses ttl-security too refuses the session without it"
-            ),
-        ),
+        ["ttl-security", "hops", hops] => {
+            let hops = hops.parse().ok().filter(|hops| (1..=254).contains(hops));
+            if hops.is_none() {
+                skip(
+                    model,
+                    line,
+                    text.to_owned(),
+                    "set ttl_security = true and ttl_security_hops by hand; a neighbor that uses \
+                     ttl-security too refuses the session without it",
+                );
+            }
+            entry(model, state, &peer, line).options().ttl_security_hops = hops;
+        }
         ["bfd", "strict", ..] => skip(
             model,
             line,
@@ -1919,20 +2102,13 @@ fn finalize_rpki(model: &mut Model, state: &ParseState) {
                 .to_owned(),
         );
     }
-    let [mut refresh, retry, mut expire] = state.rpki_intervals;
-    // FRR's and rustbgpd's defaults are the same.
-    let (period, limit) = (refresh.unwrap_or(3600), expire.unwrap_or(7200));
-    if period > limit {
-        model.warnings.push(format!(
-            "RPKI polling_period {period} is longer than the expire interval {limit}, which \
-             rustbgpd refuses; emitted neither. Set refresh_interval and expire_interval by hand"
-        ));
-        (refresh, expire) = (None, None);
-    }
     for cache in &mut model.rpki_caches {
-        cache.refresh_interval = refresh;
-        cache.retry_interval = retry;
-        cache.expire_interval = expire;
+        *cache = super::rpki_cache(
+            &mut model.warnings,
+            std::mem::take(&mut cache.address),
+            "polling_period",
+            state.rpki_intervals,
+        );
     }
 }
 

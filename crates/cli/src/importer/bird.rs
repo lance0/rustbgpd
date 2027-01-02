@@ -7,13 +7,13 @@
 //! `import filter { ... }`, `export where ...`) is reported for `.rpol`
 //! hand-translation, never guessed at.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 
 use super::{
     FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model,
-    Neighbor, RPOL_GUIDANCE, Skip,
+    Neighbor, RPOL_GUIDANCE, Skip, VRF_GUIDANCE, host_port,
 };
 
 const INCLUDE_GUIDANCE: &str = "BIRD imports are deliberately single-file; flatten all referenced \
@@ -26,7 +26,6 @@ const BGP_BFD_GUIDANCE: &str = "BIRD BGP bfd uses the separate protocol bfd inte
 const KERNEL_GUIDANCE: &str = "BIRD protocol kernel exports its routing table through export filters and can set per-route krt_prefsrc; rustbgpd [[fib_tables]] installs only selected Loc-RIB best BGP routes into a Linux table using table_id, metric, preferred_sources (one IPv4/IPv6 source list per table), allowed_neighbors or allowed_peer_groups, max_routes and policy, with no per-route preferred source — carry over by hand";
 const STATIC_GUIDANCE: &str = "BIRD protocol static routes feed BIRD's routing table and can feed IGP or export filters; rustbgpd [[networks]] originates fixed prefixes with communities, local_pref, med and next_hop and has no static-route install or route-table condition — carry over by hand";
 const NEXT_HOP_GUIDANCE: &str = "BIRD resolves next hops through its IGP table and gateway mode; rustbgpd can watch Linux main-table routes for listed next-hop ranges in [global.next_hop_tracking] (IPv4/IPv6 ranges; pure Linux route reflector only, refused with route_server_client or [[fib_tables]]). BIRD tables and gateway mode are not inferred; set the ranges and any policy by hand";
-const VRF_GUIDANCE: &str = "BIRD VRF session: rustbgpd has no VRF neighbors; run a separate daemon or global instance and configure [[vrfs]] by hand where applicable";
 const BMP_GUIDANCE: &str = "BIRD BMP monitoring is not mapped automatically: configure [bmp] and [[bmp.collectors]] with numeric address IP:port and monitor views (rib_in_pre, rib_in_post, rib_out_post, loc_rib) by hand; BIRD tx buffer limit has no rustbgpd setting";
 
 #[derive(Debug)]
@@ -255,12 +254,41 @@ struct BgpAcc {
     admin_down: Option<bool>,
     /// At least one source channel block or statement named an unsupported family.
     unsupported_channel: bool,
+    /// `vrf "NAME"` is true, `vrf default` false.
+    vrf: Option<bool>,
+}
+
+/// One `protocol rpki`.
+#[derive(Default)]
+struct RpkiAcc {
+    line: usize,
+    name: String,
+    host: Option<String>,
+    port: Option<u16>,
+    /// Refresh, retry and expire.
+    intervals: [Option<u64>; 3],
+    disabled: bool,
+    /// Why this cache cannot be emitted.
+    refused: Option<String>,
+    tables: BTreeSet<String>,
+}
+
+impl RpkiAcc {
+    fn set_port(&mut self, port: &str) {
+        self.port = port.parse().ok().filter(|port| *port > 0);
+        if self.port.is_none() {
+            self.refused = Some("its port is not a plain number".to_owned());
+        }
+    }
 }
 
 enum Frame {
     Bgp(Box<BgpAcc>),
     /// `ipv4`/`ipv6` channel inside a bgp body; true = IPv6.
     Channel(bool),
+    Rpki(Box<RpkiAcc>),
+    /// `transport tcp` block or table channel inside a rpki body.
+    RpkiBlock,
     /// Body of an already-reported (or benign) block.
     Ignore,
 }
@@ -272,6 +300,8 @@ enum Ctx {
     Top,
     Bgp,
     Channel(bool),
+    Rpki,
+    RpkiBlock,
     Ignore,
 }
 
@@ -280,6 +310,8 @@ fn ctx(stack: &[Frame]) -> Ctx {
         None => Ctx::Top,
         Some(Frame::Bgp(_)) => Ctx::Bgp,
         Some(Frame::Channel(ipv6)) => Ctx::Channel(*ipv6),
+        Some(Frame::Rpki(_)) => Ctx::Rpki,
+        Some(Frame::RpkiBlock) => Ctx::RpkiBlock,
         Some(Frame::Ignore) => Ctx::Ignore,
     }
 }
@@ -327,6 +359,8 @@ impl Constants {
 pub fn parse(input: &str) -> Model {
     let mut model = Model::default();
     let mut stack: Vec<Frame> = Vec::new();
+    let mut vrf_templates: HashSet<String> = HashSet::new();
+    let mut roa_tables: BTreeSet<String> = BTreeSet::new();
     let mut constants = Constants::default();
 
     for event in scan(input) {
@@ -359,7 +393,19 @@ pub fn parse(input: &str) -> Model {
                         skip(&mut model, line, &format!("{header} {{ ... }}"), guidance);
                         Frame::Ignore
                     }
-                    Ctx::Ignore => Frame::Ignore,
+                    Ctx::Rpki => match header.as_str() {
+                        "transport tcp" | "roa4" | "roa6" | "aspa" => Frame::RpkiBlock,
+                        _ => {
+                            if let Some(Frame::Rpki(acc)) = stack.last_mut() {
+                                acc.refused = Some(format!(
+                                    "`{header}` is not translated, nor are its user and keys; \
+                                     rustbgpd connects to caches over plain TCP only"
+                                ));
+                            }
+                            Frame::Ignore
+                        }
+                    },
+                    Ctx::RpkiBlock | Ctx::Ignore => Frame::Ignore,
                 };
                 stack.push(frame);
             }
@@ -377,14 +423,35 @@ pub fn parse(input: &str) -> Model {
                         bgp_stmt(&mut model, acc, &constants, line, &text);
                     }
                     Ctx::Channel(ipv6) => channel_stmt(&mut model, &mut stack, ipv6, line, &text),
+                    Ctx::Rpki | Ctx::RpkiBlock => {
+                        let acc = stack.iter_mut().rev().find_map(|frame| match frame {
+                            Frame::Rpki(acc) => Some(acc),
+                            _ => None,
+                        });
+                        if let Some(acc) = acc {
+                            rpki_stmt(&mut model, acc, &constants, line, &text);
+                        }
+                    }
                     Ctx::Ignore => {}
                 }
             }
-            Event::Close => {
-                if let Some(Frame::Bgp(acc)) = stack.pop() {
+            Event::Close => match stack.pop() {
+                Some(Frame::Bgp(mut acc)) => {
+                    let inherited = acc.from.as_ref().is_some_and(|t| vrf_templates.contains(t));
+                    if !acc.vrf.unwrap_or(inherited) {
+                        acc.vrf = None;
+                    } else if acc.template {
+                        vrf_templates.insert(acc.name.clone());
+                    } else {
+                        let stanza = format!("{}: session in a VRF", scope(&acc));
+                        skip(&mut model, acc.line, &stanza, VRF_GUIDANCE);
+                        continue;
+                    }
                     finalize_bgp(&mut model, *acc);
                 }
-            }
+                Some(Frame::Rpki(acc)) => finalize_rpki(&mut model, *acc, &mut roa_tables),
+                _ => {}
+            },
         }
     }
     model
@@ -426,15 +493,17 @@ fn top_open(model: &mut Model, line: usize, header: &str) -> Frame {
         }
         // Pure interface-scanner boilerplate; nothing to translate.
         ["protocol", "device", ..] => Frame::Ignore,
-        ["protocol", "rpki", ..] => {
-            skip(
-                model,
-                line,
-                &format!("protocol rpki {}", words.get(2).unwrap_or(&"")),
-                super::RPKI_GUIDANCE,
-            );
-            Frame::Ignore
-        }
+        ["protocol", "rpki", rest @ ..] => Frame::Rpki(Box::new(RpkiAcc {
+            line,
+            name: rest
+                .first()
+                .copied()
+                .map(unquote_symbol)
+                .unwrap_or_default(),
+            refused: (rest.contains(&"from"))
+                .then(|| "the settings of its template are not read".to_owned()),
+            ..RpkiAcc::default()
+        })),
         ["protocol", "bmp", ..] => {
             skip(
                 model,
@@ -666,7 +735,6 @@ fn bgp_guidance(words: &[&str]) -> &'static str {
              \"route_server_client\", for a session to a route server, turns this check off"
         }
         ["bfd", ..] => BGP_BFD_GUIDANCE,
-        ["vrf", ..] => VRF_GUIDANCE,
         ["flow4" | "flow6", ..] => FLOWSPEC_GUIDANCE,
         _ => GENERIC_GUIDANCE,
     }
@@ -769,6 +837,7 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: us
         ["rr", "cluster", "id", value] => {
             acc.cluster_id = Some(constants.resolve(value).to_owned());
         }
+        ["vrf", name] => acc.vrf = Some(*name != "default"),
         ["rs", "client", ..] | ["interpret", "communities", ..] => {
             community_switch(model, acc, line, &words);
         }
@@ -888,6 +957,15 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
         ["import" | "export", ..] => {
             skip(model, line, &format!("{acc_scope}: {text}"), RPOL_GUIDANCE);
         }
+        ["table", "master4"] if !ipv6 => {}
+        ["table", "master6"] if ipv6 => {}
+        ["table", _] => skip(
+            model,
+            line,
+            &format!("{acc_scope}: {text}"),
+            "rustbgpd has one table for all neighbors outside VRFs, so the routes of this table \
+             mix with those of the others; keep them apart with policy",
+        ),
         ["gateway", ..] | ["igp", "table", ..] => skip(
             model,
             line,
@@ -901,6 +979,130 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
             GENERIC_GUIDANCE,
         ),
     }
+}
+
+/// A statement of `protocol rpki`, its `transport tcp` block or its table channels.
+fn rpki_stmt(model: &mut Model, acc: &mut RpkiAcc, constants: &Constants, line: usize, text: &str) {
+    let scope = format!("protocol rpki {}", acc.name);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let guidance = match words.as_slice() {
+        ["disabled"] | ["disabled", "yes" | "on" | "true"] => {
+            acc.disabled = true;
+            return;
+        }
+        ["disabled", "no" | "off" | "false"] => {
+            acc.disabled = false;
+            return;
+        }
+        ["transport", "tcp"]
+        | ["authentication", "none"]
+        | ["vrf", "default"]
+        | ["roa4" | "roa6" | "aspa"]
+        | ["import", "all"]
+        | ["debug" | "description", ..]
+        | ["ignore", "max", "length", "no" | "off" | "false"] => return,
+        ["table", table] => {
+            acc.tables.insert((*table).to_owned());
+            return;
+        }
+        ["remote", host, rest @ ..] if matches!(rest, [] | ["port", _]) => {
+            acc.host = Some(unquote(constants.resolve(host)));
+            if let [_, port] = rest {
+                acc.set_port(constants.resolve(port));
+            }
+            return;
+        }
+        ["port", port] => {
+            acc.set_port(constants.resolve(port));
+            return;
+        }
+        [name @ ("refresh" | "retry" | "expire"), rest @ ..] => {
+            let (keep, value) = match rest {
+                ["keep", value] => (true, *value),
+                [value] => (false, *value),
+                _ => (false, ""),
+            };
+            let value = constants.resolve(value).parse().ok().filter(|v| *v > 0);
+            if value.is_none() {
+                acc.refused = Some(format!("`{text}`: the interval is not a plain number"));
+            }
+            let index = usize::from(*name != "refresh") + usize::from(*name == "expire");
+            acc.intervals[index] = value;
+            if !keep {
+                return;
+            }
+            "value used, but not `keep`: an interval that the cache sends replaces it in \
+             rustbgpd. max_expire_interval can shorten the expiry"
+        }
+        ["vrf", ..] => {
+            acc.refused = Some("rustbgpd connects to caches outside VRFs only".to_owned());
+            return;
+        }
+        ["authentication" | "password", ..] => {
+            acc.refused = Some(
+                "the cache uses TCP MD5; secrets are never imported. Add the cache to \
+                 [[rpki.cache_servers]] with md5_password by hand"
+                    .to_owned(),
+            );
+            return;
+        }
+        ["local", "address", ..] => {
+            "rustbgpd cannot set the source address; check that the cache accepts the address \
+             that the routing table selects"
+        }
+        ["min" | "max", "version", ..] => {
+            "rustbgpd offers RTR version 2, falls back to version 1 and has no setting for it"
+        }
+        ["ignore", "max", "length", ..] => {
+            "rustbgpd always applies the maximum length of a ROA, so more routes can be invalid \
+             than in BIRD"
+        }
+        ["import", ..] => "rustbgpd uses every record that the cache sends; it has no filter here",
+        _ => GENERIC_GUIDANCE,
+    };
+    skip(model, line, &format!("{scope}: {text}"), guidance);
+}
+
+fn finalize_rpki(model: &mut Model, acc: RpkiAcc, roa_tables: &mut BTreeSet<String>) {
+    let stanza = format!("protocol rpki {}", acc.name);
+    let address = acc
+        .host
+        .and_then(|host| host_port(&host, acc.port.unwrap_or(323)));
+    let refused = if acc.disabled {
+        Some("disabled in BIRD, so the cache is not emitted".to_owned())
+    } else {
+        acc.refused
+    };
+    let (None, Some(address)) = (&refused, address) else {
+        let guidance = refused.map_or_else(
+            || super::RPKI_GUIDANCE.to_owned(),
+            |reason| format!("cache not emitted: {reason}"),
+        );
+        skip(model, acc.line, &stanza, guidance);
+        return;
+    };
+    if model.rpki_caches.is_empty() {
+        *roa_tables = acc.tables;
+    } else if *roa_tables != acc.tables {
+        skip(
+            model,
+            acc.line,
+            &stanza,
+            "fills other tables than the first cache. rustbgpd validates with the records of all \
+             caches together and cannot keep them apart",
+        );
+    }
+    if model
+        .rpki_caches
+        .iter()
+        .any(|cache| cache.address == address)
+    {
+        let guidance = format!("cache {address} is also in another protocol; emitted once");
+        skip(model, acc.line, &stanza, guidance);
+        return;
+    }
+    let cache = super::rpki_cache(&mut model.warnings, address, "refresh", acc.intervals);
+    model.rpki_caches.push(cache);
 }
 
 fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
