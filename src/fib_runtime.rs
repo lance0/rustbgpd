@@ -59,6 +59,7 @@ mod delta;
 mod policy;
 pub(crate) use policy::Policies;
 mod delta_receipt;
+mod resolution;
 mod restart;
 use crate::fib::FibRecovery;
 pub(crate) use restart::RestartWindow;
@@ -686,6 +687,8 @@ async fn run_loop<F>(
     let mut cmd_open = true;
     let mut accepted = config.accepted.take();
 
+    #[cfg(target_os = "linux")]
+    let mut lookup = resolution::Source::default();
     let mut deltas = delta::Queue::default();
     let mut candidate_changes = subscribe_fib_candidate_changes(&rib_tx, &shutdown).await;
     let mut kernel_route_events = fib.take_kernel_route_events();
@@ -715,6 +718,15 @@ async fn run_loop<F>(
     fib.worker_progress().complete_pass();
 
     loop {
+        #[cfg(target_os = "linux")]
+        {
+            lookup.sync(&config, &mut unresolved.resolution);
+            if !deltas.pending() {
+                unresolved
+                    .resolution
+                    .wave(|prefix| deltas.enqueue(Some(prefix), &mut window));
+            }
+        }
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {
@@ -970,6 +982,17 @@ async fn run_loop<F>(
                 }
                 fib.worker_progress().complete_pass();
             }
+            snapshot = async {
+                #[cfg(target_os = "linux")]
+                { lookup.next().await }
+                #[cfg(not(target_os = "linux"))]
+                { std::future::pending::<()>().await }
+            } => {
+                #[cfg(target_os = "linux")]
+                if let Some(snapshot) = snapshot {
+                    unresolved.resolution.update(snapshot);
+                }
+            }
             notice = async {
                 tokio::select! {
                     change = recv_fib_candidate_change(&mut candidate_changes) => Notice::Candidate(change),
@@ -1074,22 +1097,21 @@ fn kernel_route_drift_wakes(
                 || event.on_link
                     && event.route_type == KernelRouteType::Unicast
                     && event.prefix.is_some_and(|prefix| {
-                        any_next_hop(&|next_hop| {
-                            next_hop.scope.is_none() && prefix_contains_addr(prefix, next_hop.addr)
+                        any_next_hop(&|next_hop| match next_hop.scope {
+                            None => prefix_contains_addr(prefix, next_hop.addr),
+                            // No subnet has to hold a gateway that is bound
+                            // to its link.
+                            Some(scope) => {
+                                event.oif == Some(scope.ifindex)
+                                    && !is_ipv6_link_local(next_hop.addr)
+                            }
                         })
                     })
         }
-        KernelRouteEventKind::LinkUp => event.oif.is_some_and(|oif| {
-            any_next_hop(&|nh| {
-                is_scoped_ipv6_link_local(nh) && nh.scope.is_some_and(|s| s.ifindex == oif)
-            })
-        }),
+        KernelRouteEventKind::LinkUp => event
+            .oif
+            .is_some_and(|oif| any_next_hop(&|nh| nh.scope.is_some_and(|s| s.ifindex == oif))),
     }
-}
-
-fn is_scoped_ipv6_link_local(next_hop: &FibNextHop) -> bool {
-    next_hop.scope.is_some()
-        && matches!(next_hop.addr, IpAddr::V6(addr) if addr.is_unicast_link_local())
 }
 
 /// Held routes whose next-hop may now be installable because of `event`:
@@ -1117,10 +1139,7 @@ fn matching_unresolved_holds(
                     .target
                     .next_hops
                     .iter()
-                    .any(|next_hop| {
-                        is_scoped_ipv6_link_local(next_hop)
-                            && next_hop.scope.is_some_and(|scope| scope.ifindex == oif)
-                    })
+                    .any(|next_hop| next_hop.scope.is_some_and(|scope| scope.ifindex == oif))
                     .then_some(*key)
             })
             .collect();
@@ -1137,13 +1156,13 @@ fn matching_unresolved_holds(
                 .next_hops
                 .iter()
                 .any(|next_hop| {
-                    if is_scoped_ipv6_link_local(next_hop) {
+                    if next_hop.scope.is_some() {
                         event.kind == KernelRouteEventKind::New
                             && event.oif.is_some()
                             && event.oif == next_hop.scope.map(|scope| scope.ifindex)
                             && prefix_contains_addr(prefix, next_hop.addr)
                     } else {
-                        next_hop.scope.is_none() && prefix_contains_addr(prefix, next_hop.addr)
+                        prefix_contains_addr(prefix, next_hop.addr)
                     }
                 })
                 .then_some(*key)
@@ -1511,6 +1530,7 @@ where
     // must still reconcile to flush them.)
     if config.tables.is_empty() && owned.routes.is_empty() && owned.in_flight.is_empty() {
         unresolved.routes.clear();
+        unresolved.resolution = resolution::Resolution::default();
         metrics.set_fib_routes_unresolved(0);
         status_tx.send_replace(Arc::default());
         return ReconcilePassOutcome::ReachedApply;
@@ -1656,6 +1676,8 @@ where
                     )
                 })
                 .collect();
+            // Keep the rows as they are: with a recursive lookup they name kernel
+            // gateways, which must not be looked up as BGP next hops.
             for (key, route) in &owned.routes {
                 if let Some(table) = group_tables.get(&key.table_key())
                     && table_allows_prefix(table, key.prefix)
@@ -1664,11 +1686,7 @@ where
                     && !intent.routes.contains_key(key)
                     && !intent.retained_keys.contains(key)
                 {
-                    if intent.frozen_tables.contains_key(&key.table_key()) {
-                        intent.retained_keys.insert(*key);
-                    } else {
-                        intent.routes.insert(*key, route.clone());
-                    }
+                    intent.retained_keys.insert(*key);
                 }
             }
         }
@@ -1683,6 +1701,10 @@ where
             return ReconcilePassOutcome::PlanningFailed;
         }
     }
+    #[cfg(target_os = "linux")]
+    unresolved
+        .resolution
+        .project(config, &mut intent, owned, None);
     // Exact answers can restore best paths missed during the page walk.
     // Do not turn an omitted page entry into a withdrawal hold.
     restart::retain_missing(owned, config, &intent);
@@ -1910,6 +1932,7 @@ where
         && plan.drops.is_empty()
         && outcome.failures.is_empty()
         && unresolved.routes.is_empty()
+        && unresolved.resolution.blocked.is_empty()
         && intent.routes.is_empty()
         && owned
             .routes
@@ -2140,6 +2163,7 @@ async fn reconcile_once<F>(
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct UnresolvedHolds {
+    resolution: resolution::Resolution,
     routes: BTreeMap<FibRouteKey, UnresolvedHold>,
 }
 
@@ -2597,7 +2621,8 @@ where
     for (action, error, routes) in failed_actions {
         warn!(action, %error, routes, "failed to apply general FIB route op");
     }
-    metrics.set_fib_routes_unresolved(unresolved.routes.len());
+    metrics
+        .set_fib_routes_unresolved(unresolved.routes.len() + unresolved.resolution.blocked.len());
     outcome
 }
 
@@ -2872,6 +2897,7 @@ fn tables_to_dump(config: &FibRuntimeConfig, owned: &FibOwnedState) -> Vec<FibTa
             tables.push(FibTableConfig {
                 name: String::new(),
                 protocol: DEFAULT_FIB_PROTOCOL,
+                resolve_via_table: None,
                 table_id: key.table_id,
                 metric: key.metric,
                 families: vec![family.to_string()],
@@ -3311,7 +3337,6 @@ impl From<&FibRoute> for PersistedFibRoute {
                 .target
                 .primary_next_hop()
                 .scope
-                .filter(|_| is_ipv6_link_local(route.target.primary()))
                 .map(|scope| scope.ifindex),
             next_hops: route.target.next_hops.iter().map(|nh| nh.addr).collect(),
             // ADR-0068: persist weights positionally aligned with `next_hops`.
@@ -3321,11 +3346,7 @@ impl From<&FibRoute> for PersistedFibRoute {
                 .target
                 .next_hops
                 .iter()
-                .map(|nh| {
-                    nh.scope
-                        .filter(|_| is_ipv6_link_local(nh.addr))
-                        .map_or(0, |scope| scope.ifindex)
-                })
+                .map(|nh| nh.scope.map_or(0, |scope| scope.ifindex))
                 .collect(),
             peer: route.peer,
             peer_interface: route
@@ -3364,6 +3385,7 @@ impl From<PersistedFibTableSignature> for FibTableConfig {
         Self {
             name: signature.name,
             protocol: DEFAULT_FIB_PROTOCOL,
+            resolve_via_table: None,
             table_id: signature.table_id,
             metric: signature.metric,
             families: signature.families,
@@ -3408,8 +3430,7 @@ impl PersistedFibRoute {
             .map(|((&addr, &weight), &ifindex)| FibNextHop {
                 addr,
                 weight,
-                scope: (ifindex != 0 && is_ipv6_link_local(addr))
-                    .then_some(FibNextHopScope { ifindex }),
+                scope: (ifindex != 0).then_some(FibNextHopScope { ifindex }),
             })
             .filter(|next_hop| fib_next_hop_installable(prefix, next_hop).is_ok())
             .collect();
@@ -3421,7 +3442,6 @@ impl PersistedFibRoute {
         // the scalar is absent or was filtered out by the family/scope check.
         let best_scope = self
             .next_hop_ifindex
-            .filter(|_| self.next_hop.is_some_and(is_ipv6_link_local))
             .filter(|ifindex| *ifindex != 0)
             .map(|ifindex| FibNextHopScope { ifindex });
         let best = self
@@ -4356,7 +4376,14 @@ fn build_statuses<'a>(
         })
     };
 
-    drops.chain(owned_rows).chain(unresolved_rows)
+    drops.chain(owned_rows).chain(unresolved_rows).chain(
+        unresolved
+            .resolution
+            .blocked
+            .iter()
+            .filter(|(key, _)| !failed_keys.contains(key) && !owned.routes.contains_key(key))
+            .map(|(_, row)| row.clone()),
+    )
 }
 
 fn status_route_key(status: &FibRuntimeStatus) -> FibRouteKey {
@@ -4940,7 +4967,7 @@ impl UnicastFib for LinuxUnicastFib {
                 .request_handle()
                 .map_err(|error| format!("open NETLINK_ROUTE request socket: {error}"))?;
             self.continuity = if matches!(scope, DumpScope::Compare(..)) {
-                continuity::Continuity::subscribe()
+                continuity::Continuity::subscribe(tables)
                     .map_err(|error| debug!(%error, "FIB continuity subscription unavailable"))
                     .ok()
             } else {
@@ -5100,7 +5127,7 @@ fn is_next_hop_unresolved(op: &FibOp, error: &rtnetlink::Error) -> bool {
 #[cfg(target_os = "linux")]
 fn next_hop_unresolved_for_raw_errno(route: &FibRoute, raw_errno: i32) -> bool {
     if raw_errno == -libc::ENETDOWN {
-        return route.target.next_hops.iter().any(is_scoped_ipv6_link_local);
+        return route.target.next_hops.iter().any(|hop| hop.scope.is_some());
     }
     match route.key.prefix {
         Prefix::V4(_) if raw_errno == -libc::ENETUNREACH => {
@@ -5244,7 +5271,8 @@ fn build_route_message(
 ) -> Result<netlink_packet_route::route::RouteMessage, String> {
     use netlink_packet_route::AddressFamily;
     use netlink_packet_route::route::{
-        RouteAttribute, RouteFlags, RouteHeader, RouteNextHop, RouteProtocol, RouteScope, RouteType,
+        RouteAttribute, RouteFlags, RouteHeader, RouteNextHop, RouteNextHopFlags, RouteProtocol,
+        RouteScope, RouteType,
     };
 
     let family = match route.key.prefix {
@@ -5301,8 +5329,13 @@ fn build_route_message(
         [next_hop] => {
             msg.attributes
                 .push(route_next_hop_attribute(route.key.prefix, next_hop));
-            if let Some(scope) = next_hop.scope.filter(|_| is_ipv6_link_local(next_hop.addr)) {
+            if let Some(scope) = next_hop.scope {
                 msg.attributes.push(RouteAttribute::Oif(scope.ifindex));
+                // The lookup already names the link. The destination table
+                // need not reach the gateway by itself.
+                if !is_ipv6_link_local(next_hop.addr) {
+                    msg.header.flags |= RouteFlags::Onlink;
+                }
             }
         }
         // Two or more program a kernel RTA_MULTIPATH (ECMP). Each hop carries
@@ -5323,10 +5356,12 @@ fn build_route_message(
                     // `weight - 1` always fits a u8; the saturating fallback
                     // is unreachable defense.
                     hop.hops = u8::try_from(next_hop.weight.saturating_sub(1)).unwrap_or(u8::MAX);
-                    hop.interface_index = next_hop
-                        .scope
-                        .filter(|_| is_ipv6_link_local(next_hop.addr))
-                        .map_or(0, |scope| scope.ifindex);
+                    if let Some(scope) = next_hop.scope {
+                        hop.interface_index = scope.ifindex;
+                        if !is_ipv6_link_local(next_hop.addr) {
+                            hop.flags |= RouteNextHopFlags::Onlink;
+                        }
+                    }
                     hop.attributes
                         .push(route_next_hop_attribute(route.key.prefix, next_hop));
                     hop
@@ -5516,7 +5551,8 @@ fn extract_gateway(msg: &netlink_packet_route::route::RouteMessage) -> Option<Fi
 fn extract_gateway_and_order(
     msg: &netlink_packet_route::route::RouteMessage,
 ) -> Option<(FibRouteTarget, bool)> {
-    use netlink_packet_route::route::RouteAttribute;
+    use netlink_packet_route::route::{RouteAttribute, RouteFlags};
+    let onlink = msg.header.flags.contains(RouteFlags::Onlink);
     let oif = msg.attributes.iter().find_map(|attr| match attr {
         RouteAttribute::Oif(ifindex) if *ifindex != 0 => Some(*ifindex),
         _ => None,
@@ -5543,7 +5579,9 @@ fn extract_gateway_and_order(
             RouteAttribute::Gateway(addr) => {
                 if let Some(next_hop) = route_address_ip(addr) {
                     return Some((
-                        FibRouteTarget::from_next_hops([next_hop_from_dump(next_hop, 1, oif)]),
+                        FibRouteTarget::from_next_hops([next_hop_from_dump(
+                            next_hop, 1, oif, onlink,
+                        )]),
                         false,
                     ));
                 }
@@ -5551,7 +5589,9 @@ fn extract_gateway_and_order(
             RouteAttribute::Via(via) => {
                 if let Some(next_hop) = route_via_ip(via) {
                     return Some((
-                        FibRouteTarget::from_next_hops([next_hop_from_dump(next_hop, 1, oif)]),
+                        FibRouteTarget::from_next_hops([next_hop_from_dump(
+                            next_hop, 1, oif, onlink,
+                        )]),
                         false,
                     ));
                 }
@@ -5568,7 +5608,7 @@ fn extract_gateway_and_order(
 /// the reconcile diff weight-stable.
 #[cfg(target_os = "linux")]
 fn next_hop_gateway(hop: &netlink_packet_route::route::RouteNextHop) -> Option<FibNextHop> {
-    use netlink_packet_route::route::RouteAttribute;
+    use netlink_packet_route::route::{RouteAttribute, RouteNextHopFlags};
     let addr = hop.attributes.iter().find_map(|attr| match attr {
         RouteAttribute::Gateway(addr) => route_address_ip(addr),
         RouteAttribute::Via(via) => route_via_ip(via),
@@ -5578,14 +5618,17 @@ fn next_hop_gateway(hop: &netlink_packet_route::route::RouteNextHop) -> Option<F
         addr,
         u16::from(hop.hops) + 1,
         (hop.interface_index != 0).then_some(hop.interface_index),
+        hop.flags.contains(RouteNextHopFlags::Onlink),
     ))
 }
 
 #[cfg(target_os = "linux")]
-fn next_hop_from_dump(addr: IpAddr, weight: u16, ifindex: Option<u32>) -> FibNextHop {
+fn next_hop_from_dump(addr: IpAddr, weight: u16, ifindex: Option<u32>, onlink: bool) -> FibNextHop {
+    // Linux reports an interface for every gateway. It is part of the route
+    // only where the request named it.
     FibNextHop {
         addr,
-        scope: if is_ipv6_link_local(addr) {
+        scope: if onlink || is_ipv6_link_local(addr) {
             ifindex.map(|ifindex| FibNextHopScope { ifindex })
         } else {
             None
@@ -5668,6 +5711,9 @@ mod tests {
     use std::num::NonZeroI32;
     #[cfg(target_os = "linux")]
     use std::process::Command;
+
+    #[cfg(target_os = "linux")]
+    mod recursive;
 
     type ApplyHook = Box<dyn FnMut(&FibOp) + Send>;
     type CapturedFiles = Arc<std::sync::Mutex<Vec<Option<Vec<u8>>>>>;
@@ -11721,7 +11767,7 @@ metric = 200
     }
 
     #[test]
-    fn owned_state_load_ignores_non_link_local_ifindex() {
+    fn owned_state_load_keeps_the_interface_of_a_resolved_gateway() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fib-owned.json");
         let mut config = config();
@@ -11765,8 +11811,8 @@ metric = 200
 
         let route = loaded.routes.values().next().unwrap();
         assert_eq!(
-            route.target.next_hops[0].scope, None,
-            "an old scope must not pin a non-link-local gateway to an interface"
+            route.target.next_hops[0],
+            FibNextHop::scoped(ip("192.0.2.1"), 7)
         );
     }
 
@@ -17121,6 +17167,7 @@ metric = 200
 
     fn unresolved_with(route: FibRoute) -> UnresolvedHolds {
         UnresolvedHolds {
+            resolution: resolution::Resolution::default(),
             routes: BTreeMap::from([(
                 route.key,
                 UnresolvedHold {
@@ -17252,6 +17299,7 @@ metric = 200
         let (status_tx, status_rx) = watch::channel(Arc::new(FibStatusRows::default()));
         let (event_tx, mut event_rx) = broadcast::channel(16);
         let mut unresolved = UnresolvedHolds {
+            resolution: resolution::Resolution::default(),
             routes: BTreeMap::from([
                 (
                     group_add.key,
@@ -18197,6 +18245,19 @@ metric = 200
         let wakes = |event, owned| kernel_route_drift_wakes(&event, &config().tables, owned);
         assert!(wakes(back, &owned));
         assert!(!wakes(back, &nothing_owned));
+        for (link, expected) in [(7, true), (8, false)] {
+            let mut bound = fib_route(v4(24), ip("10.255.0.9"));
+            bound.set_target(FibRouteTarget::from_next_hops([FibNextHop::scoped(
+                ip("10.255.0.9"),
+                link,
+            )]));
+            let mut owned = FibOwnedState::default();
+            owned.routes.insert(bound.key, bound);
+            assert_eq!(
+                kernel_route_drift_wakes(&back, &config().tables, &owned),
+                expected
+            );
+        }
         // A container bridge, an IPv6 subnet and a message without a prefix.
         for prefix in [subnet(172, 17, 0, 16), Some(v6(64)), None] {
             assert!(!wakes(event(prefix), &owned));
@@ -20935,8 +20996,8 @@ metric = 200
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn build_route_message_ignores_non_link_local_scope() {
-        use netlink_packet_route::route::RouteAttribute;
+    fn build_route_message_binds_a_resolved_gateway_to_its_link() {
+        use netlink_packet_route::route::{RouteAttribute, RouteFlags};
         let route = FibRoute::new(
             key(v4(24)),
             "edge".to_string(),
@@ -20954,11 +21015,12 @@ metric = 200
         let msg = build_route_message(&route).unwrap();
 
         assert!(
-            !msg.attributes
+            msg.attributes
                 .iter()
-                .any(|attr| matches!(attr, RouteAttribute::Oif(_))),
-            "non-link-local scope metadata must not emit RTA_OIF"
+                .any(|attr| matches!(attr, RouteAttribute::Oif(7)))
         );
+        assert!(msg.header.flags.contains(RouteFlags::Onlink));
+        assert_eq!(extract_gateway(&msg).as_ref(), Some(&route.target));
     }
 
     #[cfg(target_os = "linux")]

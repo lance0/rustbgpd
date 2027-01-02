@@ -1450,6 +1450,7 @@ import_policy_chain = ["inbound"]
             table_id: 100,
             metric: 100,
             protocol: super::super::DEFAULT_FIB_PROTOCOL,
+            resolve_via_table: None,
             families: super::super::default_fib_families(),
             allowed_peer_groups: Vec::new(),
             allowed_neighbors: Vec::new(),

@@ -2739,6 +2739,9 @@ pub struct FibTableSnapshot {
     pub metric: u32,
     /// Linux route protocol number stamped on daemon-owned kernel rows.
     pub protocol: u8,
+    /// Optional Linux routing table used to resolve non-direct next hops.
+    /// `None` disables recursive resolution.
+    pub resolve_via_table: Option<u32>,
     /// Address families eligible for install (empty = both unicast families).
     pub families: Vec<String>,
     /// Optional peer-group allow-list (empty = all peer groups).

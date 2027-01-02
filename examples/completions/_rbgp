@@ -4816,6 +4816,7 @@ _arguments "${_arguments_options[@]}" : \
 '--metric=[Kernel route metric / priority for daemon-owned rows]:METRIC:_default' \
 '--protocol=[Linux route protocol number (5..=255, except 197 reserved for \`SRv6\`). Omitted uses the daemon default 186 (bgp)]:PROTOCOL:_default' \
 '--policy=[Optional decision-only rpol policy name evaluated on the selected best route. Omitted installs every route that passes the filters]:POLICY:_default' \
+'--resolve-via-table=[Linux routing table id for recursive next-hop lookup (1..=254 or 256..=4294967295, except 255 local). Omitted disables]:RESOLVE_VIA_TABLE:_default' \
 '*--families=[Address families (comma-separated, e.g. ipv4_unicast,ipv6_unicast). Empty defaults to both unicast families]:FAMILIES:_default' \
 '*--allowed-peer-group=[Peer-group allow-list (repeatable / comma-separated). Empty = all]:ALLOWED_PEER_GROUPS:_default' \
 '*--allowed-neighbor=[Neighbor-address allow-list (repeatable / comma-separated). Empty = all]:ALLOWED_NEIGHBORS:_default' \

@@ -3829,6 +3829,11 @@ message FibTableConfig {
   // evaluated on the selected best route for each eligible table and prefix.
   // Permit installs the row; deny leaves it out. Absent means no policy filter.
   optional string policy = 12;
+  // Optional Linux routing table used to resolve a next hop that is not
+  // directly connected. Absent disables recursive resolution. Values 1..=254
+  // and 256..=4294967295 are accepted; 255 (local) is rejected. May equal
+  // table_id. Responses carry the configured value when set.
+  optional uint32 resolve_via_table = 14;
 }
 
 message SetFibTableRequest {

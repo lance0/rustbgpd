@@ -52,6 +52,52 @@ fn fib_table_protocol_persists_only_when_non_default_and_round_trips() {
 }
 
 #[test]
+fn fib_table_resolve_via_table_persists_only_when_set_and_round_trips() {
+    let base = || {
+        format!(
+            "{}\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n\
+             families = [\"ipv4_unicast\"]\n",
+            valid_toml()
+        )
+    };
+    let disabled = parse(&base()).unwrap();
+    assert_eq!(disabled.fib_tables[0].resolve_via_table, None);
+    let mut disabled_bounded = disabled.clone();
+    let disabled_document = persisted_config_document_bounded(&mut disabled_bounded).unwrap();
+    assert_eq!(
+        disabled_document,
+        persisted_config_document(&disabled).unwrap()
+    );
+    assert!(
+        !disabled_document.contains("resolve_via_table"),
+        "unset resolve_via_table must stay out of the persisted config:\n{disabled_document}"
+    );
+    let disabled_raw = toml::to_string_pretty(&disabled).unwrap();
+    assert!(!disabled_raw.contains("resolve_via_table"));
+    let reloaded: Config = toml::from_str(&disabled_document).unwrap();
+    assert_eq!(reloaded.fib_tables[0].resolve_via_table, None);
+
+    let enabled = parse(&format!("{}resolve_via_table = 254\n", base())).unwrap();
+    assert_eq!(enabled.fib_tables[0].resolve_via_table, Some(254));
+    let mut enabled_bounded = enabled.clone();
+    let enabled_document = persisted_config_document_bounded(&mut enabled_bounded).unwrap();
+    assert_eq!(
+        enabled_document,
+        persisted_config_document(&enabled).unwrap()
+    );
+    assert!(
+        enabled_document.contains("resolve_via_table = 254"),
+        "set resolve_via_table must persist:\n{enabled_document}"
+    );
+    let enabled_raw = toml::to_string_pretty(&enabled).unwrap();
+    assert!(enabled_raw.contains("resolve_via_table = 254"));
+    for document in [&enabled_document, &enabled_raw] {
+        let reloaded: Config = toml::from_str(document).unwrap();
+        assert_eq!(reloaded.fib_tables[0].resolve_via_table, Some(254));
+    }
+}
+
+#[test]
 fn runtime_snapshot_token_is_stable_and_changes_with_config() {
     let old = parse(valid_toml()).unwrap();
     let mut new = old.clone();

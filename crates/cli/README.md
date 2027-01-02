@@ -561,7 +561,8 @@ Upgrade the daemon first: an older daemon can ignore the field and install
 unfiltered routes before the CLI reports the mismatch.
 
 In `fib-table list --json`, `families: []` means both unicast families and an
-empty `allowed_*` list means every peer or group.
+empty `allowed_*` list means every peer or group. `resolve_via_table` is `null`
+when recursive next-hop resolution is disabled.
 
 `drop` means `rate=0`. To rate-limit a rule instead, repeat the add with
 the same family and match components and replace `--action drop` with
@@ -1313,7 +1314,9 @@ Version 1.9 adds these fields:
 
 - `protocol` on each table in `fib-table` and each route in `rib fib`.
   The CLI reports `186` (BGP) when an older daemon omits the Linux route
-  protocol number.
+  protocol number. `resolve_via_table` on each table in `fib-table` is `null`
+  when recursive next-hop resolution is disabled; an older daemon omits the
+  protobuf field and the CLI reports `null`.
 - `enabled` on `gshut`, `peer_group` on `peer-group attach`, and
   `effective_expire_seconds` on the `accepted` data of `rpki caches` (`null`
   when an older daemon does not report the lifetime).

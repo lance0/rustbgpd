@@ -2809,7 +2809,7 @@ route changes through `EventService.WatchEvents`.
 | `ListBlackholeDiscards` | RFC 7999 BLACKHOLE kernel-discard install status when `[global] honor_blackhole = true` and `[global] install_blackhole_discard = true` |
 | `ListFibRoutes` | ADR-0061 general unicast Linux FIB route status for configured `[[fib_tables]]` |
 | `ListFibTables` | List the committed `[[fib_tables]]` and whether the FIB reconciler was started with an open command channel; `UNAVAILABLE` if that channel has closed. Served without querying the reconciler, so `runtime_available = true` is not a responsiveness guarantee. `lookups` says for each table whether an `ip rule` looks it up (`sensitive_read`) |
-| `SetFibTable` | Create-or-replace a `[[fib_tables]]` entry by name (upsert; full definition, not a patch) at runtime; `metric` must be 1 through 4294967295 (0, which is also what an omitted field sends, returns `INVALID_ARGUMENT`); optional `policy` names a decision-only `.rpol` policy (omission clears it); optional `protocol` defaults to 186 on every set, accepts 5 through 255 except 197, and replaces owned rows at the same key; hot-applies through the reconciler and persists. Requires the reconciler running (≥1 table at startup) else `FAILED_PRECONDITION` (`mutating`). Validation failures return `INVALID_ARGUMENT`; persistence back-pressure or unavailability returns `UNAVAILABLE`; an internal fault that leaves nothing changed returns `INTERNAL`. A change that can be neither confirmed nor undone ends without a gRPC status (the daemon fences and exits 70) |
+| `SetFibTable` | Create-or-replace a `[[fib_tables]]` entry by name (upsert; full definition, not a patch) at runtime; `metric` must be 1 through 4294967295 (0, which is also what an omitted field sends, returns `INVALID_ARGUMENT`); optional `resolve_via_table` is absent when disabled, accepts 1 through 254 or 256 through 4294967295 except 255, may equal `table_id`, and is rejected with `INVALID_ARGUMENT` otherwise; optional `policy` names a decision-only `.rpol` policy (omission clears it); optional `protocol` defaults to 186 on every set, accepts 5 through 255 except 197, and replaces owned rows at the same key; hot-applies through the reconciler and persists. Requires the reconciler running (≥1 table at startup) else `FAILED_PRECONDITION` (`mutating`). Validation failures return `INVALID_ARGUMENT`; persistence back-pressure or unavailability returns `UNAVAILABLE`; an internal fault that leaves nothing changed returns `INTERNAL`. A change that can be neither confirmed nor undone ends without a gRPC status (the daemon fences and exits 70) |
 | `DeleteFibTable` | Remove a `[[fib_tables]]` entry by name at runtime; `NOT_FOUND` if absent (`mutating`). An empty name returns `INVALID_ARGUMENT`; persistence back-pressure or unavailability returns `UNAVAILABLE`; an internal fault that leaves nothing changed returns `INTERNAL`. A change that can be neither confirmed nor undone ends without a gRPC status (the daemon fences and exits 70) |
 | `ListRouteEvents` | Recent unicast route add / withdraw / best-change / export-policy-filtered event history from the bounded in-memory RIB ring |
 
@@ -4480,6 +4480,16 @@ For tables it is the configured value. For routes it describes the intended
 or recorded route, not the protocol of a conflicting foreign row. The CLI
 shows 186 for older servers that omit it. Upgrade the daemon before using
 `--protocol`: an older server can accept the change but ignore this field.
+
+`SetFibTable` carries optional `resolve_via_table` (absent disables recursive
+resolution; 1 through 254 or 256 through 4294967295, never 255). `ListFibTables`
+returns it when set; table JSON reports `resolve_via_table` as `null` when
+disabled, and the human table shows `RESOLVE_VIA`. Use `--resolve-via-table` on
+`rbgp fib-table set`, on every set for a table that needs it because omission
+disables it. An older server accepts the call but ignores the field; upgrade
+the daemon first. When recursive resolution is configured, `ListFibRoutes`
+`next_hops` carries the kernel gateway and an unreachable next hop has state
+`unresolved`.
 
 `table_id`, `metric`, `protocol`, `prefix`, `prefix_length`, `next_hop`, and `next_hops`
 describe the route identity and forwarding value. `next_hop` is the selected

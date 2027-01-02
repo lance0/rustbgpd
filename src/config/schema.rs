@@ -4175,6 +4175,14 @@ pub struct FibTableConfig {
         extend("not" = {"enum": [197]})
     )]
     pub protocol: u8,
+    /// Optional Linux routing table used to resolve a next hop that is not
+    /// directly connected. Unset disables recursive resolution (the default).
+    /// `1` through `254` and `256` through `4294967295` are accepted; `255`
+    /// (`local`) is rejected. May equal `table_id`. The lookup never uses a
+    /// default route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1), extend("not" = {"enum": [255]}))]
+    pub resolve_via_table: Option<u32>,
     /// Address families eligible for install. Defaults to both IPv4
     /// and IPv6 unicast when the `[[fib_tables]]` block itself is
     /// present.

@@ -6,8 +6,8 @@
 //! using the result. The coalesced drift channel cannot serve this purpose:
 //! it discards messages on overflow and does not carry forwarding values.
 
-use netlink_packet_route::RouteNetlinkMessage;
-use netlink_packet_route::route::RouteAttribute;
+use netlink_packet_route::route::{RouteAttribute, RouteType};
+use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
 use rtnetlink::sys::{Socket, protocols::NETLINK_ROUTE};
 
@@ -19,10 +19,12 @@ use crate::kernel_route_notify::{RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV6_ROUTE, RTNLGRP
 pub(super) struct Continuity {
     socket: Socket,
     buffer: Vec<u8>,
+    // Only recursive mode needs to tolerate IGP churn between exact reads.
+    reservations: Vec<(u32, u32)>,
 }
 
 impl Continuity {
-    pub(super) fn subscribe() -> std::io::Result<Self> {
+    pub(super) fn subscribe(tables: &[super::FibTableConfig]) -> std::io::Result<Self> {
         let mut socket = Socket::new(NETLINK_ROUTE)?;
         socket.bind_auto()?;
         socket.add_membership(RTNLGRP_IPV4_ROUTE)?;
@@ -32,15 +34,21 @@ impl Continuity {
         Ok(Self {
             socket,
             buffer: vec![0; 16 * 1024],
+            reservations: if tables.iter().any(|t| t.resolve_via_table.is_some()) {
+                tables.iter().map(|t| (t.table_id, t.metric)).collect()
+            } else {
+                Vec::new()
+            },
         })
     }
 
     /// A successful write must have exactly one matching multicast echo
     /// before its ACK. A second row, even a BGP alias at the same key, an
-    /// unrelated mutation, ENOBUFS, truncation, or a missing echo invalidates
-    /// the whole proof. Bound the work to one datagram and an empty read.
+    /// ENOBUFS, truncation, link change or missing echo invalidates the proof.
+    /// A route outside every reservation cannot be one of the aliases we
+    /// compared. Bound the drain even under continuous unrelated traffic.
     pub(super) fn current(&mut self, mut expected: Option<&FibOp>) -> bool {
-        loop {
+        for _ in 0..256 {
             let mut destination = self.buffer.as_mut_slice();
             match self
                 .socket
@@ -48,19 +56,43 @@ impl Continuity {
             {
                 Err(e) => return e.kind() == std::io::ErrorKind::WouldBlock && expected.is_none(),
                 Ok((size, sender)) => {
-                    let Some(op) = expected.take() else {
+                    if sender.port_number() != 0 || size > self.buffer.len() {
                         return false;
-                    };
-                    if sender.port_number() != 0
-                        || size > self.buffer.len()
-                        || !matches_echo(&self.buffer[..size], op)
+                    }
+                    let bytes = &self.buffer[..size];
+                    if !self.reservations.is_empty()
+                        && outside_reservations(bytes, &self.reservations)
                     {
+                        continue;
+                    }
+                    if !expected.take().is_some_and(|op| matches_echo(bytes, op)) {
                         return false;
                     }
                 }
             }
         }
+        false
     }
+}
+
+fn outside_reservations(bytes: &[u8], reservations: &[(u32, u32)]) -> bool {
+    let Ok(message) = NetlinkMessage::<RouteNetlinkMessage>::deserialize(bytes) else {
+        return false;
+    };
+    if (message.header.length as usize).next_multiple_of(4) != bytes.len() {
+        return false;
+    }
+    let (row, removed) = match message.payload {
+        NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(row)) => (row, false),
+        NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelRoute(row)) => (row, true),
+        _ => return false,
+    };
+    // Removing an interface's last IPv4 address also flushes the routes over
+    // it. Linux reports only the address's own routes, as with `ip addr del`.
+    let address_removed = removed
+        && row.header.kind == RouteType::Local
+        && row.header.address_family == AddressFamily::Inet;
+    !address_removed && !reservations.contains(&(extract_table_id(&row), extract_metric(&row)))
 }
 
 fn matches_echo(bytes: &[u8], op: &FibOp) -> bool {
@@ -92,4 +124,33 @@ fn matches_echo(bytes: &[u8], op: &FibOp) -> bool {
             .any(|a| matches!(a, RouteAttribute::NhId(_)))
         && extract_gateway_and_order(&row)
             .is_some_and(|(target, reordered)| !reordered && target == route.target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netlink_packet_route::route::RouteMessage;
+
+    #[test]
+    fn only_unrelated_routes_keep_the_proof() {
+        let keeps = |table, kind, family, message: fn(RouteMessage) -> RouteNetlinkMessage| {
+            let mut row = RouteMessage::default();
+            row.header.address_family = family;
+            row.header.table = table;
+            row.header.kind = kind;
+            let mut message = NetlinkMessage::from(message(row));
+            message.finalize();
+            let mut bytes = vec![0; message.buffer_len()];
+            message.serialize(&mut bytes);
+            outside_reservations(&bytes, &[(100, 0)])
+        };
+        let (v4, v6) = (AddressFamily::Inet, AddressFamily::Inet6);
+        let (added, removed) = (RouteNetlinkMessage::NewRoute, RouteNetlinkMessage::DelRoute);
+        assert!(keeps(254, RouteType::Unicast, v4, removed));
+        assert!(!keeps(100, RouteType::Unicast, v4, removed));
+        // An address left: Linux may have dropped our routes without a word.
+        assert!(!keeps(255, RouteType::Local, v4, removed));
+        assert!(keeps(255, RouteType::Local, v4, added));
+        assert!(keeps(255, RouteType::Local, v6, removed));
+    }
 }

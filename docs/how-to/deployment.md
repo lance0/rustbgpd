@@ -1161,6 +1161,26 @@ writers, EVPN, blackhole discards or SRv6. Check both families after
 a restart and see [FIB recovery and downgrade](../reference/configuration.md#fib_tables)
 before changing the daemon version.
 
+#### Routes whose next hop is not directly connected
+
+When iBGP next hops are loopbacks or reachable only through an IGP, name the
+Linux table that holds those paths:
+
+```toml
+[[fib_tables]]
+name = "edge"
+table_id = 1001
+metric = 20
+resolve_via_table = 254
+```
+
+`resolve_via_table` is disabled when omitted. It accepts 1 through 254 or 256
+through 4294967295 (255 local is refused), may equal `table_id`, and never
+resolves through a default route. Check the resolved gateways with
+`rbgp rib fib` and `ip -N -4 route show table 1001`; the route shows
+`unresolved` while no covering path exists. See
+[Resolving a next hop through another table](../reference/configuration.md#resolving-a-next-hop-through-another-table).
+
 #### Reserved nexthop-ID ranges (EVPN dataplane)
 
 When the EVPN VTEP/IRB dataplane is enabled, rustbgpd **exclusively

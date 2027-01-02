@@ -41,9 +41,9 @@ struct Denied {
 pub(super) struct Queue {
     armed: bool,
     excluded: BTreeSet<Prefix>,
-    /// For each table with a policy, its installed routes plus those rejected
-    /// for another reason. The policy rejected every other best route, so
-    /// nothing needs to remember which ones.
+    /// For each table with a policy, its installed and unresolved routes plus
+    /// those rejected for another reason. The policy rejected every other best
+    /// route, so nothing needs to remember which ones.
     accounted: BTreeMap<FibTableKey, usize>,
     dirty: BTreeSet<Prefix>,
     deadline: Option<tokio::time::Instant>,
@@ -73,7 +73,10 @@ impl Queue {
         // Local-origin rows with unspecified next hops, for example, must
         // not force an unrelated remote change to scan the whole table.
         // Never infer absence from a sampled rejection list.
-        let Some(rejections) = status.len().checked_sub(owned.routes.len()) else {
+        let installed_end = status
+            .len()
+            .saturating_sub(unresolved.resolution.blocked.len());
+        let Some(rejections) = installed_end.checked_sub(owned.routes.len()) else {
             return;
         };
         if !complete
@@ -88,7 +91,7 @@ impl Queue {
             || rejections > delta_receipt::DELTA_CAPACITY
             || (!owned.routes.is_empty()
                 && (status[rejections].state != FibRuntimeState::Installed
-                    || status[status.len() - 1].state != FibRuntimeState::Installed))
+                    || status[installed_end - 1].state != FibRuntimeState::Installed))
             || !fib.delta_current()
         {
             return;
@@ -126,7 +129,11 @@ impl Queue {
             self.excluded.insert(row.prefix);
         }
         if !self.accounted.is_empty() {
-            for key in owned.routes.keys() {
+            for key in owned
+                .routes
+                .keys()
+                .chain(unresolved.resolution.blocked.keys())
+            {
                 if let Some(count) = self.accounted.get_mut(&key.table_key()) {
                     *count += 1;
                 }
@@ -200,10 +207,16 @@ impl Queue {
         // An unchanged answer writes nothing to the kernel but ends the hold
         // that the status reports.
         let mut answered: Vec<_> = held_keys(config, &dirty, owned).collect();
+        answered.extend(blocked_keys(config, &dirty, unresolved));
+        for (&table, count) in &mut self.accounted {
+            *count -= count_in(table, &dirty, |key| {
+                owned.routes.contains_key(key) || unresolved.resolution.blocked.contains_key(key)
+            });
+        }
         let Some((intent, mut plan, mut denied)) = (tokio::select! {
             biased;
             () = shutdown.cancelled() => return false,
-            result = project(config, rib, &dirty, owned) => result,
+            result = project(config, rib, &dirty, owned, &mut unresolved.resolution) => result,
         }) else {
             return false;
         };
@@ -219,9 +232,26 @@ impl Queue {
                 .get(key)
                 .is_some_and(|row| owned.awaits_best(row))
         });
+        answered.extend(blocked_keys(config, &dirty, unresolved));
+        for (&table, count) in &mut self.accounted {
+            *count += count_in(table, &dirty, |key| {
+                intent.routes.contains_key(key)
+                    || intent.retained_keys.contains(key)
+                    || unresolved.resolution.blocked.contains_key(key)
+            });
+        }
         if plan.ops.is_empty() {
+            metrics.set_fib_routes_unresolved(unresolved.resolution.blocked.len());
             return fib.delta_current()
-                && self.publish(status, config, owned, &dirty, &denied, answered.into_iter());
+                && self.publish(
+                    status,
+                    config,
+                    owned,
+                    unresolved,
+                    &dirty,
+                    &denied,
+                    answered.into_iter(),
+                );
         }
         if !fib.delta_current() {
             return false;
@@ -243,9 +273,6 @@ impl Queue {
             owned.receipt_pending = persist_owned_state(config, owned, metrics).is_err();
             return false;
         }
-        self.accounted
-            .iter_mut()
-            .for_each(|(table, count)| *count -= installed(*table, &dirty, owned));
         let mut outcome = apply_plan(
             config,
             fib,
@@ -276,19 +303,21 @@ impl Queue {
         {
             return false;
         }
-        self.accounted
-            .iter_mut()
-            .for_each(|(table, count)| *count += installed(*table, &dirty, owned));
         let keys = ops.iter().map(|op| op_route(op).key).chain(answered);
-        self.publish(status, config, owned, &dirty, &denied, keys)
+        self.publish(status, config, owned, unresolved, &dirty, &denied, keys)
     }
 
     /// Show a finished batch. False asks for a full pass.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the batch and the state it changed, as in apply"
+    )]
     fn publish(
         &self,
         status: &watch::Sender<Arc<FibStatusRows>>,
         config: &FibRuntimeConfig,
         owned: &FibOwnedState,
+        unresolved: &UnresolvedHolds,
         dirty: &BTreeSet<Prefix>,
         denied: &Denied,
         keys: impl Iterator<Item = FibRouteKey>,
@@ -304,7 +333,7 @@ impl Queue {
         if let Some(rows) = rejections {
             current = Arc::new(current.with_rejections(rows));
         }
-        let Some(updated) = patch_status(&current, keys, owned) else {
+        let Some(updated) = patch_status(&current, keys, owned, unresolved) else {
             return false;
         };
         status.send_replace(Arc::new(updated));
@@ -395,17 +424,46 @@ impl Queue {
     }
 }
 
-fn installed(table: FibTableKey, dirty: &BTreeSet<Prefix>, owned: &FibOwnedState) -> usize {
+fn count_in(
+    table: FibTableKey,
+    dirty: &BTreeSet<Prefix>,
+    has: impl Fn(&FibRouteKey) -> bool,
+) -> usize {
     dirty
         .iter()
         .filter(|&&prefix| {
-            owned.routes.contains_key(&FibRouteKey {
+            has(&FibRouteKey {
                 table_id: table.table_id,
                 metric: table.metric,
                 prefix,
             })
         })
         .count()
+}
+
+fn blocked_keys<'a>(
+    config: &'a FibRuntimeConfig,
+    dirty: &'a BTreeSet<Prefix>,
+    unresolved: &'a UnresolvedHolds,
+) -> impl Iterator<Item = FibRouteKey> + 'a {
+    config
+        .tables
+        .iter()
+        .filter(|t| t.resolve_via_table.is_some())
+        .flat_map(move |table| {
+            dirty.iter().filter_map(move |&prefix| {
+                let key = FibRouteKey {
+                    table_id: table.table_id,
+                    metric: table.metric,
+                    prefix,
+                };
+                unresolved
+                    .resolution
+                    .blocked
+                    .contains_key(&key)
+                    .then_some(key)
+            })
+        })
 }
 
 fn held_keys<'a>(
@@ -432,6 +490,7 @@ async fn project(
     rib: &mpsc::Sender<RibUpdate>,
     dirty: &BTreeSet<Prefix>,
     owned: &mut FibOwnedState,
+    resolution: &mut super::resolution::Resolution,
 ) -> Option<(FibIntent, FibPlan, Denied)> {
     let mut builder = FibIntentBuilder::new_exact(&config.tables, &BTreeMap::new())
         .with_policies(&config.policies.chains)
@@ -469,6 +528,8 @@ async fn project(
     {
         return None;
     }
+    #[cfg(target_os = "linux")]
+    resolution.project(config, &mut intent, owned, Some(dirty));
     // No global map walks: these receipts are also exact kernel evidence
     // only while the subscriber remains current. Clones reset pass marks.
     let mut prior = FibOwnedState::default();
@@ -485,6 +546,7 @@ async fn project(
                 && !intent.routes.contains_key(&key)
                 && !intent.retained_keys.contains(&key)
                 && !denials.contains_key(&key)
+                && !resolution.blocked.contains_key(&key)
             {
                 return None;
             }
@@ -537,6 +599,7 @@ fn patch_status(
     current: &FibStatusRows,
     keys: impl Iterator<Item = FibRouteKey>,
     owned: &FibOwnedState,
+    unresolved: &UnresolvedHolds,
 ) -> Option<FibStatusRows> {
     let mut changes = BTreeMap::new();
     let mut last: Option<FibRuntimeStatus> = None;
@@ -582,8 +645,16 @@ fn patch_status(
                 prefix_addr(key.prefix),
                 key.prefix.prefix_len(),
             ),
-            status,
+            status.or_else(|| unresolved.resolution.blocked.get(&key).cloned()),
         );
     }
-    current.patch_installed(&changes)
+    if !unresolved.resolution.blocked.is_empty()
+        || current
+            .get(current.len().saturating_sub(1))
+            .is_some_and(|r| r.state == FibRuntimeState::Unresolved)
+    {
+        current.patch_forwarding(&changes)
+    } else {
+        current.patch_installed(&changes)
+    }
 }

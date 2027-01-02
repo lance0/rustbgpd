@@ -46,12 +46,31 @@ pub(crate) fn validate_fib_protocol(protocol: u32) -> Result<u32, String> {
     Ok(protocol)
 }
 
+/// Parse `--resolve-via-table` before any RPC so invalid tables never reach a daemon.
+pub(crate) fn parse_fib_resolve_via_table(raw: &str) -> Result<u32, String> {
+    let value = raw.parse::<u32>().map_err(|_| {
+        "resolve_via_table must be an integer in 1..=254 or 256..=4294967295 (255 local is reserved; omit to disable)".to_string()
+    })?;
+    validate_fib_resolve_via_table(value)
+}
+
+/// Validate a recursive next-hop lookup table; 0 and 255 (`local`) are refused.
+pub(crate) fn validate_fib_resolve_via_table(table: u32) -> Result<u32, String> {
+    if table == 0 || table == 255 {
+        return Err(format!(
+            "resolve_via_table {table} is invalid; use 1..=254 or 256..=4294967295 (255 local is reserved; omit to disable)"
+        ));
+    }
+    Ok(table)
+}
+
 #[derive(Debug, Serialize)]
 struct JsonFibTable {
     name: String,
     table_id: u32,
     metric: u32,
     protocol: u32,
+    resolve_via_table: Option<u32>,
     families: Vec<String>,
     allowed_peer_groups: Vec<String>,
     allowed_neighbors: Vec<String>,
@@ -148,6 +167,7 @@ impl JsonFibTable {
             table_id: t.table_id,
             metric: t.metric,
             protocol: effective_fib_table_protocol(t.protocol),
+            resolve_via_table: t.resolve_via_table,
             families: t.families.clone(),
             allowed_peer_groups: t.allowed_peer_groups.clone(),
             allowed_neighbors: t.allowed_neighbors.clone(),
@@ -187,11 +207,12 @@ fn render(resp: &ListFibTablesResponse, json: bool) -> Result<(), CliError> {
         return Ok(());
     }
     outln!(
-        "{:<16} {:<9} {:<8} {:<7} {:<24} {:<10} POLICY",
+        "{:<16} {:<9} {:<8} {:<7} {:<11} {:<24} {:<10} POLICY",
         "NAME",
         "TABLE_ID",
         "PROTOCOL",
         "METRIC",
+        "RESOLVE_VIA",
         "FAMILIES",
         "MAX_ROUTES"
     )?;
@@ -205,12 +226,16 @@ fn render(resp: &ListFibTablesResponse, json: bool) -> Result<(), CliError> {
             .max_routes
             .map_or_else(|| "-".to_string(), |m| m.to_string());
         let policy = t.policy.as_deref().unwrap_or("-");
+        let resolve_via = t
+            .resolve_via_table
+            .map_or_else(|| "-".to_string(), |table| table.to_string());
         outln!(
-            "{:<16} {:<9} {:<8} {:<7} {:<24} {:<10} {}",
+            "{:<16} {:<9} {:<8} {:<7} {:<11} {:<24} {:<10} {}",
             t.name,
             t.table_id,
             effective_fib_table_protocol(t.protocol),
             t.metric,
+            resolve_via,
             families,
             max_routes,
             policy
@@ -255,6 +280,7 @@ pub async fn set(
     metric: u32,
     protocol: Option<u32>,
     policy: Option<String>,
+    resolve_via_table: Option<u32>,
     families: Vec<String>,
     allowed_peer_groups: Vec<String>,
     allowed_neighbors: Vec<String>,
@@ -273,6 +299,10 @@ pub async fn set(
         .iter()
         .map(|family| output::family_filter(family, output::UNICAST_FAMILIES).map(str::to_string))
         .collect::<Result<Vec<_>, _>>()?;
+    let resolve_via_table = resolve_via_table
+        .map(validate_fib_resolve_via_table)
+        .transpose()
+        .map_err(CliError::Argument)?;
     let mut client = connection.rib_listing_client();
     let resp = mutation_rpc(
         "SetFibTable",
@@ -285,6 +315,7 @@ pub async fn set(
                 metric,
                 protocol,
                 policy,
+                resolve_via_table,
                 families,
                 allowed_peer_groups,
                 allowed_neighbors,
@@ -315,6 +346,16 @@ pub async fn set(
     {
         return Err(CliError::Rpc(format!(
             "daemon did not confirm policy {requested} for FIB table {name}; the table may have changed. Check `rbgp fib-table list` and the daemon version"
+        )));
+    }
+    if let Some(requested) = resolve_via_table
+        && !resp
+            .tables
+            .iter()
+            .any(|table| table.name == name && table.resolve_via_table == Some(requested))
+    {
+        return Err(CliError::Rpc(format!(
+            "daemon did not confirm resolve_via_table {requested} for FIB table {name}; the table may have changed. Check `rbgp fib-table list` and the daemon version"
         )));
     }
     if json {
@@ -370,6 +411,7 @@ mod tests {
             table_id: 1000,
             metric: 200,
             protocol: Some(201),
+            resolve_via_table: Some(254),
             families: vec!["ipv6_unicast".into(), "ipv4_unicast".into()],
             allowed_peer_groups: vec!["customers".into()],
             allowed_neighbors: vec!["fe80::1%eth0".into()],
@@ -388,6 +430,7 @@ mod tests {
             serde_json::to_value(json_fib_tables(&response)).unwrap(),
             serde_json::json!({
                 "runtime_available": false, "tables": [{"name":"edge", "table_id":1000, "metric":200, "protocol":201,
+                    "resolve_via_table":254,
                     "families":["ipv6_unicast","ipv4_unicast"], "allowed_peer_groups":["customers"],
                     "allowed_neighbors":["fe80::1%eth0"], "max_routes":u32::MAX, "maximum_paths":8,
                     "maximum_paths_ebgp":4, "maximum_paths_ibgp":2, "policy":"kernel-only",
@@ -399,6 +442,7 @@ mod tests {
             serde_json::to_value(json_fib_tables(&response)).unwrap(),
             serde_json::json!({
                 "runtime_available":false, "tables":[{"name":"", "table_id":0, "metric":0, "protocol":186,
+                    "resolve_via_table":null,
                     "families":[], "allowed_peer_groups":[], "allowed_neighbors":[], "max_routes":null,
                     "maximum_paths":null, "maximum_paths_ebgp":null, "maximum_paths_ibgp":null, "policy":null,
                     "lookup_rule":{"ipv4_unicast":"unknown", "ipv6_unicast":"unknown"}}]
@@ -477,6 +521,7 @@ mod tests {
             200,
             Some(201),
             Some("kernel-only".to_string()),
+            Some(254),
             vec!["ipv4".to_string()],
             vec![],
             vec![],
@@ -500,6 +545,7 @@ mod tests {
         assert_eq!(table.table_id, 1000);
         assert_eq!(table.metric, 200);
         assert_eq!(table.protocol, Some(201));
+        assert_eq!(table.resolve_via_table, Some(254));
         assert_eq!(table.families, vec!["ipv4_unicast"]);
         assert_eq!(table.allowed_peer_groups, Vec::<String>::new());
         assert_eq!(table.allowed_neighbors, Vec::<String>::new());
@@ -537,6 +583,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fib_resolve_via_table_parser_refuses_zero_and_local() {
+        assert_eq!(parse_fib_resolve_via_table("1"), Ok(1));
+        assert_eq!(parse_fib_resolve_via_table("254"), Ok(254));
+        assert_eq!(parse_fib_resolve_via_table("256"), Ok(256));
+        assert_eq!(parse_fib_resolve_via_table("4294967295"), Ok(u32::MAX));
+        for raw in ["0", "255", "not-a-number", "4294967296"] {
+            let error = parse_fib_resolve_via_table(raw).unwrap_err();
+            assert!(error.contains("resolve_via_table"), "{raw}: {error}");
+        }
+    }
+
     #[tokio::test]
     async fn set_rejects_invalid_protocol_before_rpc() {
         let server = spawn_mock_server(None).await;
@@ -548,6 +606,7 @@ mod tests {
                 1000,
                 200,
                 Some(protocol),
+                None,
                 None,
                 vec![],
                 vec![],
@@ -572,6 +631,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_rejects_invalid_resolve_via_table_before_rpc() {
+        let server = spawn_mock_server(None).await;
+        for table in [0, 255] {
+            let connection = connect(&server.addr, None).await.unwrap();
+            let error = set(
+                connection,
+                "edge",
+                1000,
+                200,
+                None,
+                None,
+                Some(table),
+                vec![],
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&error, CliError::Argument(message) if message.contains("resolve_via_table")),
+                "{table}: {error}"
+            );
+            assert!(
+                server.state.last_set_fib_table.lock().await.is_none(),
+                "resolve_via_table {table} reached the daemon"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn set_does_not_report_a_custom_protocol_ignored_by_an_older_daemon() {
         let server = spawn_mock_server(None).await;
         *server.state.fib_table_response.lock().await =
@@ -590,6 +684,7 @@ mod tests {
             200,
             Some(201),
             None,
+            None,
             vec![],
             vec![],
             vec![],
@@ -605,6 +700,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_does_not_report_a_resolve_via_table_ignored_by_an_older_daemon() {
+        let server = spawn_mock_server(None).await;
+        *server.state.fib_table_response.lock().await =
+            Some(rustbgpd_api::proto::ListFibTablesResponse {
+                tables: vec![rustbgpd_api::proto::FibTableConfig {
+                    name: "edge".into(),
+                    ..Default::default()
+                }],
+                runtime_available: true,
+                lookups: vec![],
+            });
+        let error = set(
+            connect(&server.addr, None).await.unwrap(),
+            "edge",
+            1000,
+            200,
+            None,
+            None,
+            Some(254),
+            vec![],
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, CliError::Rpc(reason) if reason.contains("resolve_via_table 254")));
+    }
+
+    #[tokio::test]
     async fn set_without_protocol_leaves_field_unset_for_older_daemons() {
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
@@ -613,6 +742,7 @@ mod tests {
             "edge",
             1000,
             200,
+            None,
             None,
             None,
             vec![],
@@ -657,6 +787,7 @@ mod tests {
             200,
             None,
             Some("kernel-only".to_string()),
+            None,
             vec![],
             vec![],
             vec![],

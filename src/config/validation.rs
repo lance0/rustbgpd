@@ -4554,6 +4554,10 @@ fn validate_fib_tables(config: &Config) -> Result<(), ConfigError> {
         }
         super::fib_protocol(u32::from(table.protocol), &table.name)
             .map_err(|reason| ConfigError::InvalidFibTable { reason })?;
+        if let Some(resolve_via_table) = table.resolve_via_table {
+            super::fib_resolve_via_table(resolve_via_table, &table.name)
+                .map_err(|reason| ConfigError::InvalidFibTable { reason })?;
+        }
         if table.families.is_empty() {
             return Err(ConfigError::InvalidFibTable {
                 reason: format!("name {:?}: families must not be empty", table.name),
