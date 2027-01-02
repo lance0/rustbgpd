@@ -24185,21 +24185,25 @@ metric = 200
 
     #[cfg(target_os = "linux")]
     fn ours_in_main() -> BTreeSet<String> {
+        our_gateways_in_main().into_keys().collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn our_gateways_in_main() -> BTreeMap<String, String> {
         let show = |family| {
-            run(
-                "ip",
-                &[
-                    family, "-o", "route", "show", "table", "main", "proto", "201",
-                ],
-            )
+            let args = [
+                family, "-o", "route", "show", "table", "main", "proto", "201",
+            ];
+            String::from_utf8(run("ip", &args).stdout).unwrap()
         };
         [show("-4"), show("-6")]
-            .iter()
-            .flat_map(|out| {
-                String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .filter_map(|row| row.split_whitespace().next().map(str::to_string))
-                    .collect::<Vec<_>>()
+            .concat()
+            .lines()
+            .map(|row| {
+                let words: Vec<_> = row.split_whitespace().collect();
+                let via = words.iter().position(|word| *word == "via");
+                let gateway = via.map_or("", |via| words[via + 1]);
+                (words[0].to_string(), gateway.to_string())
             })
             .collect()
     }
