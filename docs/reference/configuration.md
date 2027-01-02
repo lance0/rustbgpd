@@ -824,21 +824,27 @@ labels or SIDs.
 
 The reader lists the whole main table every 500 ms and gives a complete read
 three seconds, so it suits a host whose main table holds the IGP, not a full
-Internet table. Loss and recovery each need confirmation at least one second
-later. Clients therefore hear of a lost exit about 1.5 to 2 seconds after
-Linux drops the route, plus the time the IGP needs and the time to send the
-changed routes. Shorter flaps change nothing; a longer one moves the routes
-each time, at most once per second. The RIB coalesces changes during a walk
-and waits at least one second after it ends before starting another.
+Internet table. A lost next hop must stay lost for about one second, so clients
+hear of it about 1 to 2 seconds after Linux drops the route, plus the time the
+IGP needs and the time to send the changed routes. A next hop that returns must
+stay up for about five seconds before its routes move back, and another loss
+starts that wait over; a failed read does not. An exit that keeps flapping
+therefore moves its routes away once. Neither time can be set. Right after a
+daemon start, or when reads work again after an expired answer, the first
+complete read applies at once. The RIB coalesces changes during a walk and
+waits at least one second after it ends before starting another.
 
 On read failure or reader exit, `bgp_next_hop_tracking_degraded` rises to 1.
 The last complete answer expires after ten seconds without renewal. Unknown
-ranks with reachable, also after a daemon start until the first confirmed
-answer. `bgp_next_hop_tracking_watched` and
-`bgp_next_hop_tracking_unreachable` count the next hops, and each change logs
-the addresses. When every watched next hop is unreachable, the order is the
-ordinary one and a `WARN` says so: this is normal while the IGP starts, and
-otherwise points at the ranges or at this host's own routes.
+ranks with reachable, also after a daemon start until the first complete
+read. `bgp_next_hop_tracking_watched` and
+`bgp_next_hop_tracking_unreachable` count the next hops. Both give the state
+that selection uses: a returned next hop counts as unreachable until its wait
+is over, and none does once the answer has expired. Each loss or return logs
+up to eight of the addresses; an expired answer logs only how many were
+unreachable. A `WARN` says when every watched next hop is unreachable.
+This is normal while the IGP starts, and otherwise points at the ranges or at
+this host's own routes.
 
 A known-down next hop loses to any reachable path, even one retained by
 long-lived graceful restart. If all paths are down, ordinary ranking still

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustbgpd_rib::route::{AspaContextId, PathStatus, RouteOrigin, VpnRibRoute, VpnRibRouteKey};
-use rustbgpd_rib::{AttrSet, PeerId, RibManager, RibUpdate, Route};
+use rustbgpd_rib::{AttrSet, OutboundRouteUpdate, PeerId, RibManager, RibUpdate, Route};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::{
     AspaValidation, Ipv4Prefix, MplsLabelEntry, PathAttribute, Prefix, RpkiValidation, VpnNlri,
@@ -20,7 +20,14 @@ use super::tests::route;
 use super::*;
 
 /// Discovery, one read, the hold, the walk gap and every poll in between.
-const SETTLED: Duration = Duration::from_secs(6);
+fn settled_after(up: bool) -> Duration {
+    Duration::from_secs(if up { 10 } else { 6 })
+}
+/// A read every 500 ms sees every outage this long.
+const SEEN: Duration = Duration::from_millis(750);
+/// The holds, less 200 ms for the age of a read.
+const LOSS: Duration = Duration::from_millis(700);
+const RECOVERY: Duration = Duration::from_millis(4_700);
 
 struct Rng(u64);
 impl Rng {
@@ -36,7 +43,35 @@ impl Rng {
 struct Link {
     up: bool,
     since: Instant,
-    longest_loss: Duration,
+    /// Some answer may still call it down.
+    maybe_down: bool,
+    /// Every answer calls it down, until `returned` is a recovery ago.
+    surely_down: bool,
+    returned: Instant,
+}
+
+impl Link {
+    fn new(up: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            up,
+            since: now,
+            maybe_down: false,
+            surely_down: false,
+            returned: now,
+        }
+    }
+
+    fn flip(&mut self) {
+        let now = Instant::now();
+        if !self.up {
+            self.maybe_down |= now - self.since >= LOSS;
+            if now - self.since >= SEEN {
+                self.returned = now;
+            }
+        }
+        (self.up, self.since) = (!self.up, now);
+    }
 }
 
 struct Kernel {
@@ -100,6 +135,8 @@ async fn reader(
     out: watch::Sender<Snapshot>,
 ) {
     let mut timer = tokio::time::interval(Duration::from_millis(500));
+    // No answer may stand from before `first`, so the next applies at once.
+    let (mut last, mut first) = (None, Instant::now());
     loop {
         tokio::select! {
             biased;
@@ -109,10 +146,21 @@ async fn reader(
         let wanted = keys.borrow_and_update().clone();
         if wanted.is_empty() {
             out.send_replace(Snapshot::default());
+            last = None;
             continue;
         }
         let (routes, works, lag) = {
-            let kernel = kernel.lock().unwrap();
+            let mut kernel = kernel.lock().unwrap();
+            let now = Instant::now();
+            if kernel.reads_work {
+                if last.is_none_or(|at| now - at + Duration::from_secs(2) > NEXT_HOP_EXPIRY) {
+                    first = now;
+                }
+                last = Some(now);
+                for link in kernel.links.values_mut() {
+                    link.maybe_down |= !link.up && now - first < Duration::from_secs(2);
+                }
+            }
             let routes = wanted.iter().map(|&key| {
                 let up = key.table == 254 && kernel.links[&key.addr].up;
                 (key, up.then(route))
@@ -169,79 +217,137 @@ async fn selected(
     all
 }
 
-#[allow(clippy::too_many_lines, reason = "one history reads top to bottom")]
-async fn history(seed: u64) -> (u64, u64) {
-    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let start = Instant::now();
-    let link = |up| Link {
-        up,
-        since: start,
-        longest_loss: Duration::ZERO,
-    };
-    let kernel = Arc::new(Mutex::new(Kernel {
-        links: (1..=6).map(|n| (hop(n), link(n % 3 != 0))).collect(),
-        reads_work: true,
-        since: start,
-        lag: 5,
-    }));
-    let (inventory, watched) = watch::channel(Inventory::default());
-    let (answers, latest) = watch::channel(NextHopVerdicts::default());
-    let (requests, keys) = watch::channel(Arc::default());
-    let (found, snapshots) = watch::channel(Snapshot::default());
-    let metrics = BgpMetrics::new();
-    let gauges = metrics.register_next_hop_tracking();
-    tokio::spawn(reader(Arc::clone(&kernel), keys, found));
-    tokio::spawn(run(watched, answers, requests, snapshots, gauges));
-    let (tx, rx) = mpsc::channel(64);
-    let (_queries, query_rx) = mpsc::channel(1);
-    let range = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 239, 0, 0), 24));
-    tokio::spawn(
-        RibManager::new(rx, query_rx, None, None, metrics)
-            .with_next_hop_tracking(vec![range], inventory, latest)
-            .run(),
-    );
+struct Bed {
+    kernel: Arc<Mutex<Kernel>>,
+    tx: mpsc::Sender<RibUpdate>,
+    gauges: NextHopTrackingGauges,
+    _queries: mpsc::Sender<RibUpdate>,
+    _sessions: Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+}
 
-    let mut sessions = vec![];
-    for peer in 0..4 {
-        let (route, _) = paths(peer, 0, hop(1), 100);
-        let (outbound_tx, outbound) = mpsc::channel(1);
-        sessions.push(outbound);
-        tx.send(RibUpdate::PeerUp {
-            supersedes: None,
-            peer: route.peer,
-            session_id: 0,
-            peer_asn: 65000,
-            peer_router_id: route.peer_router_id,
-            outbound_tx,
-            export_policy: None,
-            sendable_families: vec![],
-            is_ebgp: false,
-            route_reflector_client: true,
-            orr_vantage: None,
-            per_client_best: false,
-            interpret_rfc1997: true,
-            add_path_send_families: vec![],
-            negotiated_orf_recv: vec![],
-            negotiated_llgr_families: vec![],
-        })
-        .await
-        .unwrap();
+impl Bed {
+    /// A RIB, the tracking task and a fake reader over six links.
+    async fn new(up: impl Fn(u64) -> bool) -> Self {
+        let kernel = Arc::new(Mutex::new(Kernel {
+            links: (1..=6).map(|n| (hop(n), Link::new(up(n)))).collect(),
+            reads_work: true,
+            since: Instant::now(),
+            lag: 5,
+        }));
+        let (inventory, watched) = watch::channel(Inventory::default());
+        let (answers, latest) = watch::channel(NextHopVerdicts::default());
+        let (requests, keys) = watch::channel(Arc::default());
+        let (found, snapshots) = watch::channel(Snapshot::default());
+        let metrics = BgpMetrics::new();
+        let gauges = metrics.register_next_hop_tracking();
+        tokio::spawn(reader(Arc::clone(&kernel), keys, found));
+        tokio::spawn(run(watched, answers, requests, snapshots, gauges.clone()));
+        let (tx, rx) = mpsc::channel(64);
+        let (queries, query_rx) = mpsc::channel(1);
+        let range = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 239, 0, 0), 24));
+        tokio::spawn(
+            RibManager::new(rx, query_rx, None, None, metrics)
+                .with_next_hop_tracking(vec![range], inventory, latest)
+                .run(),
+        );
+
+        let mut sessions = vec![];
+        for peer in 0..4 {
+            let (route, _) = paths(peer, 0, hop(1), 100);
+            let (outbound_tx, outbound) = mpsc::channel(1);
+            sessions.push(outbound);
+            tx.send(RibUpdate::PeerUp {
+                supersedes: None,
+                peer: route.peer,
+                session_id: 0,
+                peer_asn: 65000,
+                peer_router_id: route.peer_router_id,
+                outbound_tx,
+                export_policy: None,
+                sendable_families: vec![],
+                is_ebgp: false,
+                route_reflector_client: true,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: vec![],
+                negotiated_orf_recv: vec![],
+                negotiated_llgr_families: vec![],
+            })
+            .await
+            .unwrap();
+        }
+
+        Self {
+            kernel,
+            tx,
+            gauges,
+            _queries: queries,
+            _sessions: sessions,
+        }
     }
 
+    async fn receive(&self, peer: u64, prefix: u64, next_hop: IpAddr, withdraw: bool) {
+        let (unicast, vpn) = paths(peer, prefix, next_hop, pref(peer));
+        let (mut up, mut vpn_up) = (vec![], vec![]);
+        let (mut gone, mut vpn_gone) = (vec![], vec![]);
+        let sender = unicast.peer;
+        if withdraw {
+            gone.push((unicast.prefix, 0));
+            vpn_gone.push(VpnRibRouteKey {
+                nlri_key: vpn.nlri.key(),
+                path_id: 0,
+            });
+        } else {
+            up.push(unicast);
+            vpn_up.push(vpn);
+        }
+        for update in [
+            RibUpdate::RoutesReceived {
+                peer: sender,
+                session_id: 0,
+                announced: up,
+                withdrawn: gone,
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            },
+            RibUpdate::VpnRoutesReceived {
+                peer: sender,
+                session_id: 0,
+                announced: vpn_up,
+                withdrawn: vpn_gone,
+            },
+        ] {
+            self.tx.send(update).await.unwrap();
+        }
+    }
+
+    fn flip(&self, n: u64) {
+        let mut kernel = self.kernel.lock().unwrap();
+        kernel.links.get_mut(&hop(n)).unwrap().flip();
+    }
+}
+
+fn pref(peer: u64) -> u32 {
+    100 + u32::try_from(peer).unwrap()
+}
+
+#[allow(clippy::too_many_lines, reason = "one history reads top to bottom")]
+async fn history(seed: u64) -> [u64; 3] {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let bed = Bed::new(|n| n % 3 != 0).await;
+    let (kernel, tx) = (&bed.kernel, &bed.tx);
+    let mut watched: HashMap<IpAddr, Instant> = HashMap::new();
     let mut model = Model::new();
-    let (mut lost, mut held) = (0, 0);
+    let (mut lost, mut held, mut waited) = (0, 0, 0);
     for step in 0..220 {
         let now = Instant::now();
         // The last steps only wait, so every history ends settled.
         match if step < 200 { rng.below(10) } else { 9 } {
-            0..=3 => {
-                let mut kernel = kernel.lock().unwrap();
-                let link = kernel.links.get_mut(&hop(1 + rng.below(6))).unwrap();
-                if !link.up {
-                    link.longest_loss = link.longest_loss.max(now - link.since);
-                }
-                (link.up, link.since) = (!link.up, now);
-            }
+            0..=3 => bed.flip(1 + rng.below(6)),
             4 => {
                 let mut kernel = kernel.lock().unwrap();
                 // Reads fail for a while now and then, sometimes past expiry.
@@ -253,62 +359,52 @@ async fn history(seed: u64) -> (u64, u64) {
             }
             5..=7 => {
                 let (peer, prefix) = (rng.below(4), rng.below(5));
-                let pref = 100 + u32::try_from(peer).unwrap();
                 let next_hop = hop(1 + rng.below(6));
-                let (unicast, vpn) = paths(peer, prefix, next_hop, pref);
                 let withdraw = rng.below(4) == 0;
                 let entry = model.entry(prefix).or_default();
-                let (mut up, mut vpn_up) = (vec![], vec![]);
-                let (mut gone, mut vpn_gone) = (vec![], vec![]);
-                let sender = unicast.peer;
                 if withdraw {
-                    entry.remove(&pref);
-                    gone.push((unicast.prefix, 0));
-                    vpn_gone.push(VpnRibRouteKey {
-                        nlri_key: vpn.nlri.key(),
-                        path_id: 0,
-                    });
+                    entry.remove(&pref(peer));
                 } else {
-                    entry.insert(pref, (peer, next_hop, now));
-                    up.push(unicast);
-                    vpn_up.push(vpn);
+                    entry.insert(pref(peer), (peer, next_hop, now));
                 }
-                tx.send(RibUpdate::RoutesReceived {
-                    peer: sender,
-                    session_id: 0,
-                    announced: up,
-                    withdrawn: gone,
-                    flowspec_announced: vec![],
-                    flowspec_withdrawn: vec![],
-                    evpn_announced: vec![],
-                    evpn_withdrawn: vec![],
-                    validated_with: None,
-                })
-                .await
-                .unwrap();
-                tx.send(RibUpdate::VpnRoutesReceived {
-                    peer: sender,
-                    session_id: 0,
-                    announced: vpn_up,
-                    withdrawn: vpn_gone,
-                })
-                .await
-                .unwrap();
+                bed.receive(peer, prefix, next_hop, withdraw).await;
             }
             _ => {}
         }
         let wait = [30, 300, 900, 2500][usize::try_from(rng.below(4)).unwrap()];
         sleep(Duration::from_millis(if step < 200 { wait } else { 1000 })).await;
 
-        let mut best = selected(&tx, &model).await;
+        let mut best = selected(tx, &model).await;
         // A walk publishes unicast and VPN in separate turns.
         if best.iter().any(|(_, [unicast, vpn])| unicast != vpn) {
             sleep(Duration::from_millis(1)).await;
-            best = selected(&tx, &model).await;
+            best = selected(tx, &model).await;
         }
         let now = Instant::now();
+        let used: HashSet<_> = model
+            .values()
+            .flat_map(|paths| paths.values().map(|path| path.1))
+            .collect();
+        watched.retain(|hop, _| used.contains(hop));
+        for &hop in &used {
+            watched.entry(hop).or_insert(now);
+        }
         let (links, works, reader_since) = {
-            let kernel = kernel.lock().unwrap();
+            let mut kernel = kernel.lock().unwrap();
+            let (works, reader_since) = (kernel.reads_work, kernel.since);
+            for (hop, link) in &mut kernel.links {
+                let stood = now - link.since.max(reader_since);
+                if link.up && works && stood > settled_after(true) {
+                    link.maybe_down = false;
+                }
+                link.maybe_down |= !link.up && now - link.since >= LOSS;
+                let known = watched.get(hop).map(|&at| stood.min(now - at));
+                if !works || known.is_none() || link.up && now - link.returned >= RECOVERY {
+                    link.surely_down = false;
+                } else if !link.up && known > Some(settled_after(false)) {
+                    link.surely_down = true;
+                }
+            }
             (kernel.links.clone(), kernel.reads_work, kernel.since)
         };
         for (&prefix, candidates) in &model {
@@ -328,20 +424,12 @@ async fn history(seed: u64) -> (u64, u64) {
                     && link.up == up
                     && [reader_since, *learned, link.since]
                         .iter()
-                        .all(|&since| now - since > SETTLED)
+                        .all(|&since| now - since > settled_after(up))
             };
             for better in candidates.range(chosen.0 + 1..) {
-                let link = links[&better.1.1];
-                let current = if link.up {
-                    Duration::ZERO
-                } else {
-                    now - link.since
-                };
-                let outage = current.max(link.longest_loss);
-                // Two reads a second apart, each up to 200 ms old, saw it gone.
                 assert!(
-                    outage >= Duration::from_millis(800),
-                    "seed {seed} step {step}: {better:?} lost after only {outage:?}"
+                    links[&better.1.1].maybe_down,
+                    "seed {seed} step {step}: {better:?} lost without a confirmed outage"
                 );
                 assert!(
                     !settled(better.1, true),
@@ -353,27 +441,96 @@ async fn history(seed: u64) -> (u64, u64) {
                 );
                 lost += 1;
             }
-            if settled(chosen.1, false) {
+            let link = links[&chosen.1.1];
+            if settled(chosen.1, false) || link.surely_down {
                 assert!(
                     !candidates.values().any(|path| settled(path, true)),
-                    "seed {seed} step {step}: a dead exit keeps the prefix"
+                    "seed {seed} step {step}: a dead or held exit has the prefix"
                 );
                 held += 1;
+                waited += u64::from(link.up);
             }
         }
     }
-    (lost, held)
+    [lost, held, waited]
+}
+
+/// Peer 3 is preferred and uses link 1. Peer 2 is the backup on link 2.
+async fn two_exits(up: bool) -> Bed {
+    let bed = Bed::new(|n| n != 1 || up).await;
+    bed.receive(3, 0, hop(1), false).await;
+    bed.receive(2, 0, hop(2), false).await;
+    bed
+}
+
+/// Watch the selection this long. Returns when it moved and to which peer.
+async fn watch(bed: &Bed, millis: u64) -> Vec<(u128, u64)> {
+    let start = Instant::now();
+    let model = Model::from([(0, BTreeMap::new())]);
+    let (mut last, mut moves) = (None, vec![]);
+    while start.elapsed() < Duration::from_millis(millis) {
+        let [unicast, vpn] = selected(&bed.tx, &model).await[&0];
+        sleep(Duration::from_millis(10)).await;
+        if unicast != vpn {
+            continue; // between the two turns of a walk
+        }
+        let peer = [2, 3].into_iter().find(|&p| unicast == Some(source(p)));
+        let peer = peer.expect("one of the two exits");
+        if last.replace(peer).is_some_and(|last| last != peer) {
+            moves.push((start.elapsed().as_millis(), peer));
+            // The gauge says what selection does.
+            assert_eq!(bed.gauges.unreachable.get(), i64::from(peer == 2));
+        }
+    }
+    moves
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flapping_exit_moves_its_routes_once() {
+    let bed = two_exits(true).await;
+    assert_eq!(watch(&bed, 5_000).await, []);
+    for _ in 0..20 {
+        bed.flip(1);
+        assert_eq!(watch(&bed, 450).await, [], "too short to count");
+    }
+    assert_eq!(watch(&bed, 3_000).await, []);
+    // A minute of 2.5 s down, 2.5 s up. Only the first loss moves anything.
+    let mut moves = vec![];
+    for _ in 0..24 {
+        bed.flip(1);
+        moves.extend(watch(&bed, 2_500).await);
+    }
+    assert!(matches!(moves[..], [(900..=1_800, 2)]), "{moves:?}");
+    // The last flip brought it back 2.5 s ago, and it stays.
+    let back = watch(&bed, 10_000).await;
+    assert!(matches!(back[..], [(2_300..=3_900, 3)]), "{back:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_answer_applies_at_once_at_start_and_after_expiry() {
+    let bed = two_exits(false).await;
+    let start = watch(&bed, 8_000).await;
+    // The first census ran before the routes came, and the next waits a
+    // second. A held loss would take a second more.
+    assert!(matches!(start[..], [(0..=1_400, 2)]), "{start:?}");
+    bed.kernel.lock().unwrap().reads_work = false;
+    let expired = watch(&bed, 20_000).await;
+    assert!(matches!(expired[..], [(9_400..=10_400, 3)]), "{expired:?}");
+    bed.kernel.lock().unwrap().reads_work = true;
+    let again = watch(&bed, 8_000).await;
+    assert!(matches!(again[..], [(0..=900, 2)]), "{again:?}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn random_kernel_histories_follow_the_timeline() {
     let count = std::env::var("NEXT_HOP_HISTORIES").map_or(40, |n| n.parse().unwrap());
-    let (mut lost, mut held) = (0, 0);
+    let mut seen = [0; 3];
     for seed in 1..=count {
-        let (a, b) = history(seed).await;
-        (lost, held) = (lost + a, held + b);
+        for (sum, n) in seen.iter_mut().zip(history(seed).await) {
+            *sum += n;
+        }
     }
-    // Both outcomes have to occur, or the checks above proved nothing.
-    assert!(lost > 0 && held > 0, "{lost} {held}");
-    eprintln!("{count} histories: {lost} preferred paths lost, {held} prefixes had no live exit");
+    // A preferred path lost, a dead one avoided, a returned one held: each has
+    // to occur, or the checks above proved nothing.
+    assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
 }

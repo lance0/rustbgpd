@@ -15,7 +15,11 @@ use tokio::time::Instant;
 
 use crate::kernel_next_hop::{self, Cover, Key, Snapshot};
 
-const HOLD: Duration = Duration::from_secs(1);
+// One and five seconds of reads every 500 ms. The margin keeps a read that
+// ends a little early from costing another one.
+const LOSS_HOLD: Duration = Duration::from_millis(900);
+/// Longer than the loss, so an exit that flaps moves its routes once.
+const RECOVERY_HOLD: Duration = Duration::from_millis(4_900);
 type Inventory = Arc<HashMap<IpAddr, u8>>;
 
 const MAIN: u32 = 254;
@@ -60,9 +64,17 @@ impl Hold {
         }
     }
 
+    fn all_down(&self, wanted: &Inventory) -> bool {
+        !wanted.is_empty() && self.stable.down.len() == wanted.len()
+    }
+
     fn observe(&mut self, wanted: &Inventory, snapshot: &Snapshot, since: Instant) -> bool {
         if snapshot.degraded {
-            self.pending.clear();
+            // A failed read is no evidence. It starts a loss over, but not a
+            // recovery: route churn can interrupt a dump every few seconds,
+            // and would hold a good next hop down for as long.
+            self.pending
+                .retain(|addr, _| self.stable.down.contains(addr));
             return false;
         }
         let Some(at) = snapshot.completed else {
@@ -84,11 +96,15 @@ impl Hold {
         {
             *self = Self::default();
         }
+        // At start and after an expired answer nothing is known yet: take what
+        // Linux has now. An address that joins later waits like the rest.
+        let first = self.stable.completed.is_none();
         for (&addr, &len) in wanted.as_ref() {
+            let wait = |lost| if lost { LOSS_HOLD } else { RECOVERY_HOLD };
             let lost = !reachable(snapshot, addr, len);
             if lost == self.stable.down.contains(&addr) {
                 self.pending.remove(&addr);
-            } else if at >= *self.pending.entry(addr).or_insert(at) + HOLD {
+            } else if first || at >= *self.pending.entry(addr).or_insert(at) + wait(lost) {
                 self.pending.remove(&addr);
                 let down = Arc::make_mut(&mut self.stable.down);
                 if lost {
@@ -113,6 +129,7 @@ async fn run(
     let mut wanted = Inventory::default();
     let mut since = Instant::now();
     let mut hold = Hold::default();
+    let mut reading = true;
     loop {
         tokio::select! {
             biased;
@@ -122,17 +139,28 @@ async fn run(
                 let next = inventory.borrow_and_update().clone();
                 if next == wanted { continue; }
                 since = Instant::now();
+                let was_all_down = hold.all_down(&wanted);
                 wanted = next;
                 hold.retain(&wanted);
-                if wanted.is_empty() { gauges.degraded.set(0); hold = Hold::default(); }
+                // The last reachable one may have left with its routes.
+                if !was_all_down && hold.all_down(&wanted) {
+                    log_changes(&HashSet::new(), &hold.stable.down, wanted.len());
+                }
+                if wanted.is_empty() {
+                    gauges.degraded.set(0);
+                    hold = Hold::default();
+                } else if !reading {
+                    gauges.degraded.set(1);
+                }
                 gauges.publish(wanted.len(), hold.stable.down.len());
                 answers.send_replace(hold.stable.clone());
                 requests.send_replace(Arc::new(wanted.keys().copied().flat_map(keys).collect()));
             }
-            changed = snapshots.changed() => {
+            changed = snapshots.changed(), if reading => {
                 if changed.is_err() {
                     gauges.degraded.set(i64::from(!wanted.is_empty()));
-                    return; // The RIB expires the last answer independently.
+                    reading = false;
+                    continue;
                 }
                 let snapshot = snapshots.borrow_and_update().clone();
                 if wanted.is_empty() { continue; }
@@ -143,6 +171,21 @@ async fn run(
                     log_changes(&before, &hold.stable.down, wanted.len());
                     answers.send_replace(hold.stable.clone());
                 } else if snapshot.degraded { gauges.degraded.set(1); }
+            }
+            // The RIB drops the answer at this moment by itself. Say so.
+            () = tokio::time::sleep_until(
+                hold.stable.completed.unwrap_or(since) + NEXT_HOP_EXPIRY
+            ), if hold.stable.completed.is_some() => {
+                let unreachable = std::mem::take(&mut hold).stable.down.len();
+                gauges.publish(wanted.len(), 0);
+                answers.send_replace(hold.stable.clone());
+                if unreachable > 0 {
+                    tracing::warn!(
+                        watched = wanted.len(),
+                        unreachable,
+                        "kernel next-hop reads keep failing, so unreachable next hops count as reachable again"
+                    );
+                }
             }
         }
     }
@@ -165,7 +208,7 @@ fn log_changes(before: &HashSet<IpAddr>, after: &HashSet<IpAddr>, watched: usize
         tracing::warn!(
             watched,
             ?lost,
-            "every tracked next hop is unreachable, so tracking changes no selection; \
+            "every tracked next hop is unreachable; \
              check this host's routes and the [global.next_hop_tracking] ranges"
         );
     } else {
@@ -266,48 +309,76 @@ mod tests {
     }
 
     #[test]
-    fn losses_and_recoveries_need_confirmation_and_errors_do_not_renew_them() {
+    fn a_loss_waits_one_second_and_a_recovery_five() {
         let addr = "192.0.2.1".parse().unwrap();
         let wanted = Arc::new(HashMap::from([(addr, 24)]));
         let start = Instant::now();
         let mut hold = Hold::default();
-        let round = |n, cover| Snapshot {
-            routes: seen(addr, cover),
-            completed: Some(start + HOLD * n),
+        let read = |ms, up: bool| Snapshot {
+            routes: seen(addr, up.then(route)),
+            completed: Some(start + Duration::from_millis(ms)),
             degraded: false,
         };
         assert!(!hold.observe(&wanted, &Snapshot::default(), start));
-        assert!(!hold.observe(&wanted, &round(0, None), start + HOLD));
-        for (n, cover) in [(1, None), (2, Some(route())), (3, None)] {
-            assert!(hold.observe(&wanted, &round(n, cover), start));
-            assert!(hold.stable.down.is_empty());
+        assert!(!hold.observe(&wanted, &read(0, false), start + LOSS_HOLD));
+        assert!(hold.stable.completed.is_none());
+        // Reads from, to (inclusive), what they see; then whether the address
+        // is down before the last of them, and after it.
+        for (from, to, up, before, after) in [
+            (0, 0, false, true, true), // the first answer applies at once
+            (500, 5_000, true, true, true),
+            (5_500, 5_500, false, true, true), // starts the recovery over
+            (6_000, 11_000, true, true, false),
+            (11_500, 12_000, false, false, false),
+            (12_500, 12_500, true, false, false), // starts the loss over
+            (13_000, 14_000, false, false, true),
+        ] {
+            for ms in (from..=to).step_by(500) {
+                assert!(hold.observe(&wanted, &read(ms, up), start));
+                let down = if ms == to { after } else { before };
+                assert_eq!(hold.stable.down.contains(&addr), down, "{ms}");
+            }
         }
-        assert!(hold.observe(&wanted, &round(4, None), start));
-        assert!(hold.stable.down.contains(&addr));
+        // A failed read renews nothing. A recovery goes on, a loss starts over.
         let stable = hold.stable.clone();
-        assert!(!hold.observe(
-            &wanted,
-            &Snapshot {
+        let fail = |hold: &mut Hold, ms| {
+            let failed = Snapshot {
                 degraded: true,
-                ..round(5, Some(route()))
-            },
-            start
-        ));
-        assert_eq!(hold.stable.completed, stable.completed);
-        assert!(hold.observe(&wanted, &round(6, Some(route())), start));
-        assert!(Arc::ptr_eq(&stable.down, &hold.stable.down));
-        assert!(hold.observe(&wanted, &round(7, Some(route())), start));
+                ..read(ms, true)
+            };
+            let last = hold.stable.completed;
+            assert!(!hold.observe(&wanted, &failed, start));
+            assert_eq!(hold.stable.completed, last);
+        };
+        for ms in (14_500..19_500).step_by(1_000) {
+            assert!(hold.observe(&wanted, &read(ms, true), start));
+            assert!(Arc::ptr_eq(&stable.down, &hold.stable.down), "{ms}");
+            fail(&mut hold, ms + 500);
+        }
+        assert!(hold.observe(&wanted, &read(19_500, true), start));
         assert!(hold.stable.down.is_empty());
-        assert!(hold.observe(&wanted, &round(8, None), start));
-        assert!(hold.observe(&wanted, &round(9, None), start));
+        assert!(hold.observe(&wanted, &read(20_000, false), start));
+        fail(&mut hold, 20_500);
+        for ms in [21_000, 21_500, 22_000] {
+            assert!(hold.observe(&wanted, &read(ms, false), start));
+            assert_eq!(hold.stable.down.contains(&addr), ms == 22_000);
+        }
+        // After an expired answer nothing stands: take the new one at once.
+        assert!(hold.observe(&wanted, &read(32_000, true), start));
+        assert!(hold.stable.down.is_empty());
+        assert!(hold.observe(&wanted, &read(42_000, false), start));
         assert!(hold.stable.down.contains(&addr));
-        assert!(hold.observe(&wanted, &round(20, None), start));
-        assert!(
-            hold.stable.down.is_empty(),
-            "an expired answer needs a fresh hold"
-        );
+        // An address that joins later waits for its loss.
+        let late = "192.0.2.2".parse().unwrap();
+        let both = Arc::new(HashMap::from([(addr, 24), (late, 24)]));
+        for ms in [42_500, 43_000, 43_500] {
+            let mut read = read(ms, false);
+            Arc::make_mut(&mut read.routes).extend(keys(late).map(|key| (key, None)));
+            assert!(hold.observe(&both, &read, start));
+            assert_eq!(hold.stable.down.contains(&late), ms == 43_500);
+        }
         hold.retain(&Inventory::default());
-        assert!(hold.pending.is_empty());
+        assert!(hold.pending.is_empty() && hold.stable.down.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -324,21 +395,82 @@ mod tests {
         wanted.changed().await.unwrap();
         assert_eq!(wanted.borrow().as_ref(), &HashSet::from(keys(addr)));
         latest.changed().await.unwrap();
-        for _ in 0..2 {
-            tokio::time::advance(HOLD).await;
-            source.send_replace(Snapshot {
-                routes: seen(addr, None),
-                completed: Some(Instant::now()),
-                degraded: false,
-            });
-            latest.changed().await.unwrap();
-        }
+        source.send_replace(Snapshot {
+            routes: seen(addr, None),
+            completed: Some(Instant::now()),
+            degraded: false,
+        });
+        latest.changed().await.unwrap();
         let at = latest.borrow().completed;
         assert!(latest.borrow().down.contains(&addr));
         drop(source);
-        owner.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(9_999)).await;
         assert_eq!(gauges.degraded.get(), 1);
         assert_eq!(latest.borrow().completed, at);
         assert!(latest.borrow().down.contains(&addr));
+        // The gauge follows what selection still uses.
+        assert_eq!(gauges.unreachable.get(), 1);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(latest.borrow().completed.is_none() && latest.borrow().down.is_empty());
+        assert_eq!((gauges.watched.get(), gauges.unreachable.get()), (1, 0));
+        assert_eq!(gauges.degraded.get(), 1);
+        drop(latest);
+        owner.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_last_reachable_next_hop_with_its_routes_warns_once() {
+        let (log, _guard) = crate::test_support::capture_json_log();
+        let warnings = || {
+            crate::test_support::json_log_rows(&log)
+                .into_iter()
+                .filter(|row| row["level"] == "WARN")
+                .map(|row| row["fields"].clone())
+                .collect::<Vec<_>>()
+        };
+        let [a, b, c] = ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map(|ip| ip.parse().unwrap());
+        let watch_only = |addrs: &[IpAddr]| {
+            Arc::new(
+                addrs
+                    .iter()
+                    .map(|&addr| (addr, 24))
+                    .collect::<HashMap<_, _>>(),
+            )
+        };
+        let (inventory, watched) = watch::channel(Inventory::default());
+        let (answers, mut latest) = watch::channel(NextHopVerdicts::default());
+        let (requests, _wanted) = watch::channel(Arc::default());
+        let (source, snapshots) = watch::channel(Snapshot::default());
+        let gauges = BgpMetrics::new().register_next_hop_tracking();
+        let owner = tokio::spawn(run(watched, answers, requests, snapshots, gauges));
+        inventory.send_replace(watch_only(&[a, b, c]));
+        latest.changed().await.unwrap();
+        let mut routes = HashMap::new();
+        for (addr, main) in [(a, None), (b, Some(route())), (c, None)] {
+            routes.extend(seen(addr, main).as_ref().clone());
+        }
+        source.send_replace(Snapshot {
+            routes: Arc::new(routes),
+            completed: Some(Instant::now()),
+            degraded: false,
+        });
+        latest.changed().await.unwrap();
+        assert_eq!(latest.borrow().down.as_ref(), &HashSet::from([a, c]));
+        assert_eq!(warnings(), Vec::<serde_json::Value>::new());
+        // The last route over B goes: what is left is all down.
+        inventory.send_replace(watch_only(&[a, c]));
+        latest.changed().await.unwrap();
+        let seen = warnings();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0]["watched"], 2);
+        assert_eq!(seen[0]["lost"], "[192.0.2.1, 192.0.2.3]");
+        // Still all down, so nothing new to say. Nor without any next hop.
+        for left in [&[a][..], &[]] {
+            inventory.send_replace(watch_only(left));
+            latest.changed().await.unwrap();
+        }
+        assert_eq!(warnings().len(), 1);
+        drop(latest);
+        owner.await.unwrap();
     }
 }
