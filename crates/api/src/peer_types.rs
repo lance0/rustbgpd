@@ -2761,6 +2761,8 @@ pub struct FibTableSnapshot {
     pub policy: Option<String>,
     /// Main table only: install a default route learned from BGP.
     pub allow_default_route: bool,
+    /// Preferred source addresses, at most one per address family.
+    pub preferred_sources: Vec<std::net::IpAddr>,
 }
 
 /// Why a config event never reached the config file. Either way nothing was

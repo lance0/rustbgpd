@@ -63,6 +63,7 @@ fn fixture_fib_table() -> FibTableConfig {
         maximum_paths_ibgp: None,
         policy: None,
         allow_default_route: false,
+        preferred_sources: Vec::new(),
     }
 }
 

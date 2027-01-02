@@ -505,6 +505,30 @@ fn main_table_names_all_missing_settings_at_once() {
 }
 
 #[test]
+fn preferred_sources_take_one_address_per_family() {
+    let with = |list: &str| {
+        let table = "name = \"edge\"\ntable_id = 1000\nmetric = 200";
+        let toml = format!(
+            "{}\n[[fib_tables]]\n{table}\npreferred_sources = [{list}]\n",
+            valid_toml()
+        );
+        parse(&toml).map(|config| config.fib_tables[0].clone())
+    };
+    let table = with(r#""203.0.113.7", "2001:db8::7""#).unwrap();
+    assert_eq!(table.preferred_source(true), "203.0.113.7".parse().ok());
+    assert_eq!(table.preferred_source(false), "2001:db8::7".parse().ok());
+    for (list, reason) in [
+        (r#""203.0.113.7", "203.0.113.8""#, "the second one"),
+        (r#""203.0.113.7", "203.0.113.7""#, "the second one"),
+        (r#""0.0.0.0""#, "not usable as a source"),
+        (r#""fe80::1""#, "not usable as a source"),
+    ] {
+        let error = with(list).unwrap_err().to_string();
+        assert!(error.contains(reason), "{list}: {error}");
+    }
+}
+
+#[test]
 fn fib_tables_per_class_maximum_paths_round_trip() {
     let toml = format!(
         r#"

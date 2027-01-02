@@ -2368,6 +2368,7 @@ fn warn_kept_out(drops: &[FibDrop], known: &mut BTreeMap<FibRouteKey, KeptOut>) 
     };
     let mut foreign = Vec::new();
     let mut covers = Vec::new();
+    let mut missing = Vec::new();
     for (key, why) in &now {
         if known.get(key) == Some(why) || *why == at_our_metric(*key) || drifted(key, why) {
             continue;
@@ -2375,7 +2376,19 @@ fn warn_kept_out(drops: &[FibDrop], known: &mut BTreeMap<FibRouteKey, KeptOut>) 
         match why {
             KeptOut::Foreign(row) => foreign.push((key, row)),
             KeptOut::CoversOwn(addr) => covers.push((key, addr)),
+            KeptOut::SourceMissing(addr) => missing.push((key, addr)),
         }
+    }
+    if let Some((key, addr)) = missing.first() {
+        warn!(
+            table_id = key.table_id,
+            metric = key.metric,
+            prefix = %key.prefix,
+            address = %addr,
+            routes = missing.len(),
+            "the preferred source address is not on this host; the table gets no route of this \
+             address family until it is"
+        );
     }
     if let Some((key, row)) = foreign.first() {
         warn!(
@@ -2787,9 +2800,9 @@ where
                         );
                     }
                 }
-                // Repair reinstalled the receipt itself. Replacing it with a
-                // clone would discard the pass mark used to publish status.
-                if let PendingOp::Repair(key) = pending {
+                // These two sent the receipt itself. Replacing it with a clone
+                // would discard the pass mark used to publish status.
+                if let PendingOp::Repair(key) | PendingOp::Resource(key) = pending {
                     if let Some(row) = owned.routes.get(&key) {
                         row.set_seen(true);
                     }
@@ -3143,6 +3156,7 @@ fn tables_to_dump(config: &FibRuntimeConfig, owned: &FibOwnedState) -> Vec<FibTa
                 allowed_peer_groups: Vec::new(),
                 policy: None,
                 allow_default_route: false,
+                preferred_sources: Vec::new(),
                 allowed_neighbors: Vec::new(),
                 max_routes: None,
                 maximum_paths: None,
@@ -3160,6 +3174,7 @@ fn pending_install(op: PendingOp) -> Option<(FibRouteKey, UnresolvedOpKind)> {
         PendingOp::Replace(key) => Some((key, UnresolvedOpKind::Replace)),
         // A repair reinstalls the recorded value, not an alternate.
         PendingOp::Repair(_)
+        | PendingOp::Resource(_)
         | PendingOp::Adopt(_)
         | PendingOp::Remove(_)
         | PendingOp::Forget(_) => None,
@@ -3635,6 +3650,7 @@ impl From<PersistedFibTableSignature> for FibTableConfig {
             // describe the old table, never its admission rules.
             policy: None,
             allow_default_route: false,
+            preferred_sources: Vec::new(),
             max_routes: signature.max_routes,
             maximum_paths: signature.maximum_paths,
             maximum_paths_ebgp: signature.maximum_paths_ebgp,
@@ -4468,6 +4484,7 @@ fn drop_reason(drop: &FibDrop) -> &'static str {
         FibDrop::KeptOut { why, .. } => match why {
             KeptOut::Foreign(_) => "foreign_route_exists",
             KeptOut::CoversOwn(_) => "covers_neighbor_or_next_hop",
+            KeptOut::SourceMissing(_) => "preferred_source_missing",
         },
         FibDrop::RouteLimitExceeded { .. } => "route_limit_exceeded",
     }
@@ -4829,7 +4846,7 @@ fn status_for_drop(
                         reserved_metric(row.metric)
                     ),
                     KeptOut::Foreign(row) => describe_foreign_row(row, devices),
-                    KeptOut::CoversOwn(addr) => addr.to_string(),
+                    KeptOut::CoversOwn(addr) | KeptOut::SourceMissing(addr) => addr.to_string(),
                 }
                 .into(),
             );
@@ -5156,6 +5173,9 @@ struct LinuxUnicastFib {
     route_dump_capability: RouteDumpCapability,
     /// Held while this process may write to the main table.
     main_hold: Option<std::os::unix::net::UnixListener>,
+    /// Tables that have or had preferred sources while this process runs, as
+    /// of the last full read. In other tables the source is left alone.
+    sources: Vec<FibTableConfig>,
 }
 
 /// Name of the abstract socket that stands for the main table. Linux keeps
@@ -5193,6 +5213,7 @@ impl LinuxUnicastFib {
             kernel_route_events,
             route_dump_capability,
             main_hold: None,
+            sources: Vec::new(),
         })
     }
 
@@ -5238,6 +5259,7 @@ impl LinuxUnicastFib {
             kernel_route_events: None,
             route_dump_capability,
             main_hold: None,
+            sources: Vec::new(),
         }
     }
 }
@@ -5299,8 +5321,27 @@ impl UnicastFib for LinuxUnicastFib {
             } else {
                 None
             };
+            if matches!(scope, DumpScope::Compare(..)) {
+                self.sources = (tables.iter())
+                    .filter(|table| {
+                        !table.preferred_sources.is_empty() || {
+                            let id = (table.table_id, table.metric);
+                            (self.sources.iter()).any(|old| (old.table_id, old.metric) == id)
+                        }
+                    })
+                    .cloned()
+                    .collect();
+            }
+            let sources = &self.sources;
             let read = async {
-                let result = dump_configured_routes(&handle, tables, capability, scope).await;
+                let mut result = dump_configured_routes(&handle, tables, capability, scope).await;
+                if let Ok(snapshot) = &mut result {
+                    snapshot.wrong_source.retain(|key| {
+                        (sources.iter()).any(|table| {
+                            (table.table_id, table.metric) == (key.table_id, key.metric)
+                        })
+                    });
+                }
                 if matches!(&result, Err(error) if error.retires_socket()) {
                     self.requests = None;
                 }
@@ -5336,7 +5377,11 @@ impl UnicastFib for LinuxUnicastFib {
                 self.hold_main(true).map_err(FibApplyError::Other)?;
             }
             let (handle, _capability) = self.request_handle().map_err(FibApplyError::Other)?;
-            let outcome = request_route_op(&handle, op).await;
+            let key = op_route(op).key;
+            let source = (self.sources.iter())
+                .find(|table| table.table_id == key.table_id && table.metric == key.metric)
+                .and_then(|table| table.preferred_source(matches!(key.prefix, Prefix::V4(_))));
+            let outcome = request_route_op(&handle, op, source).await;
             if outcome.retires_socket() {
                 self.requests = None;
             }
@@ -5377,13 +5422,17 @@ fn apply_outcome(outcome: RequestOutcome, op: &FibOp) -> Result<(), FibApplyErro
 
 #[cfg(all(target_os = "linux", test))]
 async fn apply_linux_op(handle: &rtnetlink::Handle, op: &FibOp) -> Result<(), FibApplyError> {
-    apply_outcome(request_route_op(handle, op).await, op)
+    apply_outcome(request_route_op(handle, op, None).await, op)
 }
 
 /// Build the netlink message for `op`; the shared request path owns the ACK
 /// requirement.
 #[cfg(target_os = "linux")]
-async fn request_route_op(handle: &rtnetlink::Handle, op: &FibOp) -> RequestOutcome {
+async fn request_route_op(
+    handle: &rtnetlink::Handle,
+    op: &FibOp,
+    source: Option<IpAddr>,
+) -> RequestOutcome {
     use netlink_packet_route::RouteNetlinkMessage;
     use rtnetlink::packet_core::{
         NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage,
@@ -5397,11 +5446,18 @@ async fn request_route_op(handle: &rtnetlink::Handle, op: &FibOp) -> RequestOutc
         FibOp::Remove(route) => (route, 0, "del"),
         FibOp::Adopt(_) | FibOp::Forget(_) => return RequestOutcome::Confirmed,
     };
-    let route = match build_route_message(route) {
+    let mut route = match build_route_message(route) {
         Ok(route) => route,
         Err(error) => return RequestOutcome::Build(error),
     };
     let delete = matches!(op, FibOp::Remove(_));
+    // A delete with a source would miss a row that lost it.
+    if let Some(source) = source.filter(|_| !delete) {
+        let source = ip_to_route_address(source);
+        (route.attributes).push(netlink_packet_route::route::RouteAttribute::PrefSource(
+            source,
+        ));
+    }
     let mut message = NetlinkMessage::from(if delete {
         RouteNetlinkMessage::DelRoute(route)
     } else {
@@ -5475,6 +5531,33 @@ fn next_hop_unresolved_for_raw_errno(route: &FibRoute, raw_errno: i32) -> bool {
     }
 }
 
+/// Whether an interface of this host has the address. An IPv6 address that
+/// Linux still checks for duplicates does not count: a route can't use it yet.
+#[cfg(target_os = "linux")]
+fn address_on_host(addr: IpAddr) -> bool {
+    use socket2::{Domain, Socket, Type};
+    // This also works for an absent address if the sysctl ip_nonlocal_bind is
+    // set. Then Linux refuses the routes one by one.
+    if std::net::UdpSocket::bind((addr, 0)).is_ok() {
+        return true;
+    }
+    // Linux binds to an address in a VRF only on its interface.
+    let local = std::net::SocketAddr::new(addr, 0);
+    let bind_on = |interface: &str| {
+        let socket = Socket::new(Domain::for_address(local), Type::DGRAM, None)?;
+        socket.bind_device(Some(interface.as_bytes()))?;
+        socket.bind(&local.into())
+    };
+    nix::ifaddrs::getifaddrs().is_ok_and(|mut interfaces| {
+        interfaces.any(|interface| {
+            let found = interface.address.and_then(|address| {
+                let v4 = address.as_sockaddr_in().map(|v4| IpAddr::V4(v4.ip()));
+                v4.or_else(|| address.as_sockaddr_in6().map(|v6| IpAddr::V6(v6.ip())))
+            });
+            found == Some(addr) && bind_on(&interface.interface_name).is_ok()
+        })
+    })
+}
 #[cfg(target_os = "linux")]
 async fn dump_configured_routes(
     handle: &rtnetlink::Handle,
@@ -5485,6 +5568,21 @@ async fn dump_configured_routes(
     use rtnetlink::RouteMessageBuilder;
 
     let mut snapshot = FibKernelSnapshot::default();
+    if matches!(scope, DumpScope::Compare(..)) {
+        for table in tables {
+            for &addr in &table.preferred_sources {
+                if !address_on_host(addr) {
+                    let key = FibTableKey {
+                        table_id: table.table_id,
+                        metric: table.metric,
+                    };
+                    snapshot.missing_sources.push((key, addr));
+                    // No small updates: they would try each route.
+                    snapshot.untracked = true;
+                }
+            }
+        }
+    }
 
     match route_dump_plan(tables, capability) {
         RouteDumpPlan::GlobalFamilies => {
@@ -5753,7 +5851,7 @@ fn ingest_route_with_previous(
         metric,
         prefix,
     };
-    let configured = tables.iter().any(|table| {
+    let configured = tables.iter().find(|table| {
         table.table_id == table_id && table.metric == metric && table_allows_prefix(table, prefix)
     });
     let in_main = match scope {
@@ -5761,7 +5859,7 @@ fn ingest_route_with_previous(
         _ => None,
     };
     let recorded = match scope {
-        DumpScope::Compare(owned, _) if configured => owned.routes.get(&key),
+        DumpScope::Compare(owned, _) if configured.is_some() => owned.routes.get(&key),
         _ => None,
     };
     if let Some((owned, intent)) = in_main
@@ -5769,9 +5867,9 @@ fn ingest_route_with_previous(
     {
         observe_main_row(msg, prefix, metric, tables, owned, intent, snapshot);
     }
-    if !configured {
+    let Some(table) = configured else {
         return;
-    }
+    };
     let expected = match scope {
         DumpScope::Full => None,
         DumpScope::Retry(keys) => {
@@ -5826,6 +5924,15 @@ fn ingest_route_with_previous(
     };
     let row = FibKernelRoute { target, protocol };
     snapshot.observe(key, row, reordered, nexthop_object, expected);
+    let source = (msg.attributes.iter()).find_map(|attr| match attr {
+        netlink_packet_route::route::RouteAttribute::PrefSource(addr) => route_address_ip(addr),
+        _ => None,
+    });
+    if source != table.preferred_source(matches!(prefix, Prefix::V4(_)))
+        && !snapshot.aliases.contains_key(&key)
+    {
+        snapshot.wrong_source.insert(key);
+    }
 }
 
 /// Compare a row of the main table with what we want there, unless it is ours.
@@ -23927,6 +24034,153 @@ metric = 200
                 row.prefix.to_string()
             })
             .collect()
+    }
+
+    /// The source on installed routes, after Linux or another program took it
+    /// out, while its address is missing, and without the setting.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_general_unicast_fib_preferred_source_follows_the_address() {
+        if !netns_gate() {
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("source");
+            setup_ipv6_unicast_netns(&ns);
+            run_inner_netns(
+                &ns,
+                "netns_general_unicast_fib_preferred_source_follows_the_address",
+            );
+            return;
+        }
+        let address = |verb: &str| {
+            for addr in ["203.0.113.7/32", "2001:db8:7::7/128"] {
+                run("ip", &["addr", verb, addr, "dev", "lo"]);
+            }
+        };
+        let sources = || {
+            let show = |family| run("ip", &[family, "route", "show", "table", "1000"]).stdout;
+            let rows = String::from_utf8([show("-4"), show("-6")].concat()).unwrap();
+            (
+                rows.lines().count(),
+                rows.matches("src 203.0.113.7").count() + rows.matches("src 2001:db8:7::7").count(),
+            )
+        };
+        address("add");
+        let mut fib = LinuxUnicastFib::connect(metrics()).unwrap();
+        let mut config = config();
+        let families = ["ipv4_unicast", "ipv6_unicast"];
+        config.tables = vec![table("edge", 1000, 200, &families)];
+        config.tables[0].preferred_sources = vec![ip("203.0.113.7"), ip("2001:db8:7::7")];
+        let mut owned = FibOwnedState::default();
+        let (status, rows) = watch::channel(Arc::default());
+        let token = CancellationToken::new();
+        let routes = || {
+            let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8:9::".parse().unwrap(), 48));
+            vec![route(v4(24), ip("192.0.2.1")), route(v6, ip("2001:db8::1"))]
+        };
+        for (step, expected) in [
+            ("install", (2, 2)),
+            ("another program", (2, 2)),
+            ("address gone", (0, 0)),
+            ("address back", (2, 2)),
+            ("no setting", (2, 0)),
+            ("never set, by hand", (2, 1)),
+        ] {
+            match step {
+                "another program" => {
+                    run(
+                        "ip",
+                        &[
+                            "-6",
+                            "route",
+                            "replace",
+                            "2001:db8:9::/48",
+                            "via",
+                            "2001:db8::1",
+                            "table",
+                            "1000",
+                            "metric",
+                            "200",
+                            "proto",
+                            "186",
+                        ],
+                    );
+                    assert_eq!(sources(), (2, 1), "{step}");
+                }
+                "address gone" => address("del"),
+                "address back" => address("add"),
+                "no setting" => config.tables[0].preferred_sources.clear(),
+                "never set, by hand" => {
+                    // A new process doesn't know the former setting.
+                    fib = LinuxUnicastFib::connect(metrics()).unwrap();
+                    let row = "203.0.113.0/24 via 192.0.2.1 table 1000 metric 200 proto 186";
+                    let mut replace = vec!["route", "replace"];
+                    replace.extend(row.split(' '));
+                    replace.extend(["src", "203.0.113.7"]);
+                    run("ip", &replace);
+                }
+                _ => {}
+            }
+            reconcile_once(
+                &config,
+                &rib_with_routes(routes()),
+                &mut fib,
+                &metrics(),
+                &status,
+                &mut owned,
+                &token,
+            )
+            .await;
+            assert_eq!(sources(), expected, "{step}");
+            let reason = match step {
+                "address gone" => "preferred_source_missing",
+                _ => OWNED_REASON,
+            };
+            let reasons: Vec<_> = (rows.borrow().iter())
+                .map(|row| row.reason.to_string())
+                .collect();
+            assert_eq!(reasons, [reason; 2], "{step}");
+        }
+    }
+
+    /// Linux binds an address in a VRF only on its interface.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn netns_general_unicast_fib_finds_a_source_in_a_vrf() {
+        if !netns_gate() {
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("source-vrf");
+            run_inner_netns(&ns, "netns_general_unicast_fib_finds_a_source_in_a_vrf");
+            return;
+        }
+        for args in [
+            "link add red type vrf table 1000",
+            "link set red up",
+            "link set lo up",
+            "link add lan type veth peer name lan-peer",
+            "link set lan master red",
+            "link set lan up",
+            "link set lan-peer up",
+            "addr add 203.0.113.7/32 dev red",
+            "addr add 198.51.100.7/24 dev lan",
+            "addr add 2001:db8:7::7/64 dev lan nodad",
+            "addr add 192.0.2.7/32 dev lo",
+        ] {
+            run("ip", &args.split(' ').collect::<Vec<_>>());
+        }
+        for (addr, expected) in [
+            ("203.0.113.7", true),
+            ("198.51.100.7", true),
+            ("2001:db8:7::7", true),
+            ("192.0.2.7", true),
+            ("203.0.113.8", false),
+            ("2001:db8:7::8", false),
+        ] {
+            assert_eq!(address_on_host(ip(addr)), expected, "{addr}");
+        }
     }
 
     /// Random changes by another program and by BGP against the real kernel.

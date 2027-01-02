@@ -80,6 +80,7 @@ struct JsonFibTable {
     maximum_paths_ibgp: Option<u32>,
     policy: Option<String>,
     allow_default_route: bool,
+    preferred_sources: Vec<String>,
     /// Per family of the table: does an `ip rule` look it up?
     lookup_rule: BTreeMap<&'static str, &'static str>,
 }
@@ -187,6 +188,7 @@ impl JsonFibTable {
             maximum_paths_ibgp: t.maximum_paths_ibgp,
             policy: t.policy.clone(),
             allow_default_route: t.allow_default_route,
+            preferred_sources: t.preferred_sources.clone(),
             lookup_rule: lookup_rules(resp, t)
                 .map(|((name, ..), rule)| {
                     let rule = match rule {
@@ -300,6 +302,7 @@ pub async fn set(
     maximum_paths_ebgp: Option<u32>,
     maximum_paths_ibgp: Option<u32>,
     allow_default_route: bool,
+    preferred_sources: Vec<std::net::IpAddr>,
     json: bool,
 ) -> Result<(), CliError> {
     let protocol = protocol
@@ -315,6 +318,8 @@ pub async fn set(
         .map(validate_fib_resolve_via_table)
         .transpose()
         .map_err(CliError::Argument)?;
+    let preferred_sources: Vec<String> =
+        preferred_sources.iter().map(ToString::to_string).collect();
     let mut client = connection.rib_listing_client();
     let resp = mutation_rpc(
         "SetFibTable",
@@ -336,6 +341,7 @@ pub async fn set(
                 maximum_paths_ebgp,
                 maximum_paths_ibgp,
                 allow_default_route,
+                preferred_sources: preferred_sources.clone(),
             }),
         }),
     )
@@ -369,6 +375,13 @@ pub async fn set(
     {
         return Err(CliError::Rpc(format!(
             "daemon did not confirm resolve_via_table {requested} for FIB table {name}; the table may have changed. Check `rbgp fib-table list` and the daemon version"
+        )));
+    }
+    if !(resp.tables.iter())
+        .any(|table| table.name == name && table.preferred_sources == preferred_sources)
+    {
+        return Err(CliError::Rpc(format!(
+            "daemon did not confirm the preferred sources for FIB table {name}; the table may have changed. Check `rbgp fib-table list` and the daemon version"
         )));
     }
     if json {
@@ -434,6 +447,7 @@ mod tests {
             maximum_paths_ibgp: Some(2),
             policy: Some("kernel-only".into()),
             allow_default_route: false,
+            preferred_sources: Vec::new(),
         };
         let mut response = ListFibTablesResponse {
             runtime_available: false,
@@ -447,7 +461,7 @@ mod tests {
                     "resolve_via_table":254,
                     "families":["ipv6_unicast","ipv4_unicast"], "allowed_peer_groups":["customers"],
                     "allowed_neighbors":["fe80::1%eth0"], "max_routes":u32::MAX, "maximum_paths":8,
-                    "maximum_paths_ebgp":4, "maximum_paths_ibgp":2, "policy":"kernel-only", "allow_default_route":false,
+                    "maximum_paths_ebgp":4, "maximum_paths_ibgp":2, "policy":"kernel-only", "allow_default_route":false, "preferred_sources":[],
                     "lookup_rule":{"ipv4_unicast":"unknown", "ipv6_unicast":"unknown"}}]
             })
         );
@@ -458,7 +472,7 @@ mod tests {
                 "runtime_available":false, "tables":[{"name":"", "table_id":0, "metric":0, "protocol":186,
                     "resolve_via_table":null,
                     "families":[], "allowed_peer_groups":[], "allowed_neighbors":[], "max_routes":null,
-                    "maximum_paths":null, "maximum_paths_ebgp":null, "maximum_paths_ibgp":null, "policy":null, "allow_default_route":false,
+                    "maximum_paths":null, "maximum_paths_ebgp":null, "maximum_paths_ibgp":null, "policy":null, "allow_default_route":false, "preferred_sources":[],
                     "lookup_rule":{"ipv4_unicast":"unknown", "ipv6_unicast":"unknown"}}]
             })
         );
@@ -544,6 +558,7 @@ mod tests {
             None,
             None,
             false,
+            vec![],
             true,
         )
         .await
@@ -631,6 +646,7 @@ mod tests {
                 None,
                 None,
                 false,
+                vec![],
                 true,
             )
             .await
@@ -667,6 +683,7 @@ mod tests {
                 None,
                 None,
                 false,
+                vec![],
                 true,
             )
             .await
@@ -710,6 +727,7 @@ mod tests {
             None,
             None,
             false,
+            vec![],
             true,
         )
         .await
@@ -745,6 +763,7 @@ mod tests {
             None,
             None,
             false,
+            vec![],
             true,
         )
         .await
@@ -772,6 +791,7 @@ mod tests {
             None,
             None,
             false,
+            vec![],
             true,
         )
         .await
@@ -816,6 +836,7 @@ mod tests {
             None,
             None,
             false,
+            vec![],
             true,
         )
         .await

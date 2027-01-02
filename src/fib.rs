@@ -1062,6 +1062,9 @@ pub(crate) enum KeptOut {
     /// to this neighbor or next hop and would take it over: the session that
     /// the route came from could then end through it.
     CoversOwn(IpAddr),
+    /// The preferred source address of the table is not on this host. Linux
+    /// would refuse the route.
+    SourceMissing(IpAddr),
 }
 
 /// Observed kernel route snapshot for the Linux FIB actor.
@@ -1089,6 +1092,12 @@ pub(crate) struct FibKernelSnapshot {
     /// Main table only: length of the host's longest route to each protected
     /// address.
     pub(crate) host_routes: BTreeMap<IpAddr, u8>,
+    /// Keys whose first row has another preferred source than the table. The
+    /// source is not part of a row's identity: Linux takes it out of an IPv6
+    /// route by itself when the address goes.
+    pub(crate) wrong_source: BTreeSet<FibRouteKey>,
+    /// Preferred sources that are not on this host.
+    pub(crate) missing_sources: Vec<(FibTableKey, IpAddr)>,
 }
 
 impl FibKernelRoute {
@@ -1208,8 +1217,16 @@ impl FibKernelSnapshot {
                 }
             }
         }
-        // An exact match left no row. The withdrawal needs it.
-        for key in self.kept_out.keys() {
+        for &(table, addr) in &self.missing_sources {
+            for key in owned.routes.keys().chain(intent.routes.keys()) {
+                if key.table_key() == table && matches!(key.prefix, Prefix::V4(_)) == addr.is_ipv4()
+                {
+                    (self.kept_out.entry(*key)).or_insert(KeptOut::SourceMissing(addr));
+                }
+            }
+        }
+        // An exact match left no row. The withdrawal or the repair needs it.
+        for key in self.kept_out.keys().chain(&self.wrong_source) {
             if let Some(route) = owned.routes.get(key)
                 && route.confirmed()
             {
@@ -1223,6 +1240,15 @@ impl FibKernelSnapshot {
                 );
             }
         }
+    }
+
+    /// Whether the row needs another preferred source and a replace reaches it:
+    /// REPLACE takes the first alias.
+    fn needs_source(&self, owned: &FibRoute) -> bool {
+        self.wrong_source.contains(&owned.key)
+            && (self.routes.get(&owned.key)).is_some_and(|first| first.matches(owned))
+            && !(self.aliases.get(&owned.key))
+                .is_some_and(|rows| rows.iter().any(|row| row.matches(owned)))
     }
 
     /// Owned keys where ownership would end although the read shows neither
@@ -1562,6 +1588,8 @@ pub(crate) enum PendingOp {
     Add(FibRouteKey),
     Repair(FibRouteKey),
     Replace(FibRouteKey),
+    /// Send an owned row again, for its preferred source.
+    Resource(FibRouteKey),
     Adopt(FibRouteKey),
     Remove(FibRouteKey),
     Forget(FibRouteKey),
@@ -1575,6 +1603,10 @@ impl PendingOp {
             Self::Replace(key) => FibOp::Replace {
                 previous: owned.routes[&key].clone(),
                 desired: intent.routes[&key].clone(),
+            },
+            Self::Resource(key) => FibOp::Replace {
+                previous: owned.routes[&key].clone(),
+                desired: owned.routes[&key].clone(),
             },
             Self::Adopt(key) => FibOp::Adopt(intent.routes[&key].clone()),
             Self::Remove(key) => FibOp::Remove(owned.routes[&key].clone()),
@@ -2643,6 +2675,23 @@ pub(crate) fn ordered_lookup<'a, V>(
     }
 }
 
+/// Keep an owned row that no new best route changes.
+fn plan_unchanged(plan: &mut FibPlan, kernel: &FibKernelSnapshot, owned_route: &FibRoute) {
+    if owned_route.confirmed() {
+        return;
+    }
+    let key = owned_route.key;
+    match kernel.routes.get(&key) {
+        Some(first) if !kernel.contains_owned(first, owned_route) => {
+            push_owned_route_drifted(plan, owned_route);
+        }
+        None if owned_route.held() => plan.ops.push(PendingOp::Forget(key)),
+        None => plan.ops.push(PendingOp::Repair(key)),
+        Some(_) if kernel.needs_source(owned_route) => plan.ops.push(PendingOp::Resource(key)),
+        Some(_) => {}
+    }
+}
+
 /// Compute the route operations needed to converge owned state to intent.
 #[must_use]
 pub(crate) fn compute_fib_diff(
@@ -2678,17 +2727,7 @@ pub(crate) fn compute_fib_diff(
             || intent.retained_keys.contains(key)
             || (intent.frozen_tables.contains_key(&key.table_key()) && desired(key).is_some())
         {
-            if owned_route.confirmed() {
-                continue;
-            }
-            match kernel.routes.get(key) {
-                Some(first) if !kernel.contains_owned(first, owned_route) => {
-                    push_owned_route_drifted(&mut plan, owned_route);
-                }
-                None if owned_route.held() => plan.ops.push(PendingOp::Forget(*key)),
-                None => plan.ops.push(PendingOp::Repair(*key)),
-                Some(_) => {}
-            }
+            plan_unchanged(&mut plan, kernel, owned_route);
             continue;
         }
         if desired(key).is_some() {
@@ -2746,6 +2785,9 @@ pub(crate) fn compute_fib_diff(
                     plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
                     continue;
                 }
+                plan.ops.push(PendingOp::Replace(*key));
+            }
+            (Some(previous), Some(_)) if kernel.needs_source(previous) => {
                 plan.ops.push(PendingOp::Replace(*key));
             }
             (Some(owned_route), Some(_)) => {
@@ -6101,6 +6143,58 @@ mod tests {
                 expected,
                 "{host:?} {ours}"
             );
+        }
+    }
+
+    /// Whether the best route is unchanged or has a new next hop, for a row
+    /// that Linux shows with another source, and for a missing address.
+    #[test]
+    fn a_preferred_source_is_repaired_and_a_missing_one_empties_the_family() {
+        let ours = one_route(key(v4_prefix(2, 24)), "203.0.113.1");
+        let other = one_route(key(v4_prefix(3, 24)), "203.0.113.1");
+        let moved = one_route(ours.key, "203.0.113.2");
+        let mut owned = FibOwnedState::default();
+        owned.routes.insert(ours.key, ours.clone());
+        let replace = |desired: &FibRoute| FibOp::Replace {
+            previous: ours.clone(),
+            desired: desired.clone(),
+        };
+        for (desired, wrong, missing, expected) in [
+            (&ours, false, false, vec![]),
+            (&ours, true, false, vec![replace(&ours)]),
+            (&moved, true, false, vec![replace(&moved)]),
+            (&moved, false, true, vec![FibOp::Remove(ours.clone())]),
+        ] {
+            let intent = FibIntent {
+                routes: BTreeMap::from([(desired.key, desired.clone())]),
+                ..FibIntent::default()
+            };
+            let mut shown = FibKernelSnapshot::default();
+            shown
+                .routes
+                .insert(ours.key, kernel("203.0.113.1", ours.protocol));
+            if wrong {
+                shown.wrong_source.insert(ours.key);
+            }
+            if missing {
+                (shown.missing_sources).push((ours.key.table_key(), ip("192.0.2.7")));
+            }
+            shown.settle_kept_out(&[], &owned, &intent);
+            let plan = compute_fib_diff(&intent, &owned, &shown);
+            assert_eq!(plan.ops, expected, "{desired:?} {wrong} {missing}");
+            assert_eq!(plan.drops.len(), usize::from(missing));
+        }
+        // Not owned yet, and a family whose address is there.
+        for (addr, expected) in [("192.0.2.7", 0), ("2001:db8::7", 1)] {
+            let intent = FibIntent {
+                routes: BTreeMap::from([(other.key, other.clone())]),
+                ..FibIntent::default()
+            };
+            let mut shown = FibKernelSnapshot::default();
+            (shown.missing_sources).push((other.key.table_key(), ip(addr)));
+            shown.settle_kept_out(&[], &FibOwnedState::default(), &intent);
+            let plan = compute_fib_diff(&intent, &FibOwnedState::default(), &shown);
+            assert_eq!(plan.ops.len(), expected, "{addr}");
         }
     }
 

@@ -1078,6 +1078,7 @@ async fn independent_external_reparse_noop_and_pure_fib_have_zero_update_group_i
         maximum_paths_ibgp: None,
         policy: None,
         allow_default_route: false,
+        preferred_sources: Vec::new(),
     });
     let noop_candidate = toml::to_string_pretty(&current).unwrap();
     let mut fib_candidate = current.clone();
@@ -2161,6 +2162,7 @@ log_format = "json"
         maximum_paths_ibgp: None,
         policy: None,
         allow_default_route: false,
+        preferred_sources: Vec::new(),
     });
     let live_posture = current.rfc8212_posture();
     assert!(live_posture.policy_effective);

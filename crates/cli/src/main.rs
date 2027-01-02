@@ -1544,6 +1544,10 @@ enum FibTableAction {
         /// Main table (254) only: install a default route learned from BGP.
         #[arg(long)]
         allow_default_route: bool,
+        /// Preferred source address of installed routes (`src` in `ip route`):
+        /// at most one IPv4 and one IPv6 address (repeatable / comma-separated)
+        #[arg(long = "preferred-source", value_delimiter = ',')]
+        preferred_sources: Vec<std::net::IpAddr>,
     },
     /// Delete a FIB table by name
     Delete {
@@ -6803,6 +6807,7 @@ async fn run_fib_table(cli: Cli, connection: connection::Connection) -> Result<(
                 maximum_paths_ebgp,
                 maximum_paths_ibgp,
                 allow_default_route,
+                preferred_sources,
             } => {
                 commands::fib_table::set(
                     connection,
@@ -6820,6 +6825,7 @@ async fn run_fib_table(cli: Cli, connection: connection::Connection) -> Result<(
                     maximum_paths_ebgp,
                     maximum_paths_ibgp,
                     allow_default_route,
+                    preferred_sources,
                     json,
                 )
                 .await

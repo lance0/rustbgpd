@@ -36,6 +36,7 @@ fn table(name: &str, table_id: u32, metric: u32, allowed_neighbors: &[PeerId]) -
         maximum_paths_ibgp: None,
         policy: None,
         allow_default_route: false,
+        preferred_sources: Vec::new(),
     }
 }
 

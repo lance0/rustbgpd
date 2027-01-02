@@ -3846,6 +3846,9 @@ message FibTableConfig {
   // and 256..=4294967295 are accepted; 255 (local) is rejected. May equal
   // table_id. Responses carry the configured value when set.
   optional uint32 resolve_via_table = 14;
+  // Preferred source address of installed routes (`src` in `ip route`), at
+  // most one IPv4 and one IPv6 address.
+  repeated string preferred_sources = 15;
 }
 
 message SetFibTableRequest {

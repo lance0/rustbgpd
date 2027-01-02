@@ -891,6 +891,15 @@ fn proto_to_config(table: proto::FibTableConfig) -> Result<FibTableConfig, FibTa
         .map(|value| crate::config::fib_resolve_via_table(value, &table.name))
         .transpose()
         .map_err(FibTableControlError::InvalidArgument)?;
+    let preferred_sources = (table.preferred_sources.iter())
+        .map(|addr| {
+            addr.parse().map_err(|_| {
+                FibTableControlError::InvalidArgument(format!(
+                    "preferred_sources: {addr:?} is not an IP address"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
     Ok(FibTableConfig {
         name: table.name,
         table_id: table.table_id,
@@ -906,6 +915,7 @@ fn proto_to_config(table: proto::FibTableConfig) -> Result<FibTableConfig, FibTa
         maximum_paths_ibgp: table.maximum_paths_ibgp,
         policy: table.policy,
         allow_default_route: table.allow_default_route,
+        preferred_sources,
     })
 }
 
@@ -925,6 +935,11 @@ fn config_to_proto(table: &FibTableConfig) -> proto::FibTableConfig {
         maximum_paths_ibgp: table.maximum_paths_ibgp,
         policy: table.policy.clone(),
         allow_default_route: table.allow_default_route,
+        preferred_sources: table
+            .preferred_sources
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
     }
 }
 
@@ -944,6 +959,7 @@ fn config_to_snapshot(table: &FibTableConfig) -> FibTableSnapshot {
         maximum_paths_ibgp: table.maximum_paths_ibgp,
         policy: table.policy.clone(),
         allow_default_route: table.allow_default_route,
+        preferred_sources: table.preferred_sources.clone(),
     }
 }
 

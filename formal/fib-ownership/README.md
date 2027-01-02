@@ -215,6 +215,7 @@ The models also leave out:
 - The receipt runs isolate a foreign nexthop-object alias ahead of an owned row before planning. They do not combine the blocked withdrawal with apply failures or duplicate BGP aliases.
 - Each table has one prefix, so a new prefix cannot displace a waiting one under `max_routes`. The model distinguishes no answer from a rejected best path, but not the source or rejection reason. A withdrawal before the worker observes any best path is indistinguishable from a prefix that has not replayed.
 - In the main table, a route that stays out because it covers the address of a neighbor or next hop. It takes the same branch of `Diff` as another program's route.
+- The preferred source address. A table whose address is missing takes the same branch of `Diff`, also outside the main table. A wrong source on a row read as ours leads to the same replace as another next hop.
 - Neighbor failure during the hold: the model does not send link or next-hop loss events; the kernel's own removal of a link-down route appears as a missing row that the hold must not repair without demand.
 - Which next hops can be reached, weights, multipath sets and interface scopes. A next hop is one of two values.
 - How the kernel orders IPv6 rows and merges them into multipath routes. The rows are kept in the way of IPv4.

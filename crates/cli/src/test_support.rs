@@ -3223,6 +3223,7 @@ fn mock_fib_table() -> server_proto::FibTableConfig {
         maximum_paths_ibgp: None,
         policy: None,
         allow_default_route: false,
+        preferred_sources: Vec::new(),
     }
 }
 

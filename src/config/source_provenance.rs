@@ -1460,6 +1460,7 @@ import_policy_chain = ["inbound"]
             maximum_paths_ibgp: None,
             policy: None,
             allow_default_route: false,
+            preferred_sources: Vec::new(),
         });
         let derived = snapshot
             .derive_config(fib_only)

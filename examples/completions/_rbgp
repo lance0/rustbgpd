@@ -4824,6 +4824,7 @@ _arguments "${_arguments_options[@]}" : \
 '--maximum-paths=[Global ECMP cap (1..=256). Unset/1 = single next-hop]:MAXIMUM_PATHS:_default' \
 '--maximum-paths-ebgp=[Per-class eBGP ECMP cap (overrides maximum_paths for eBGP)]:MAXIMUM_PATHS_EBGP:_default' \
 '--maximum-paths-ibgp=[Per-class iBGP ECMP cap (overrides maximum_paths for iBGP)]:MAXIMUM_PATHS_IBGP:_default' \
+'*--preferred-source=[Preferred source address of installed routes (\`src\` in \`ip route\`)\: at most one IPv4 and one IPv6 address (repeatable / comma-separated)]:PREFERRED_SOURCES:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
