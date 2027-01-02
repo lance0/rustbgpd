@@ -1752,6 +1752,16 @@ impl Routes {
         Self::usable_vrf(&probe, device, table)
     }
 
+    /// The kernel table of the VRF device `device`, if there is such a device.
+    ///
+    /// # Errors
+    /// An incomplete link dump or netlink failure.
+    pub async fn vrf_device_table(&mut self, device: &str) -> Result<Option<u32>, Error> {
+        let probe = self.links(Some(device), None).await?;
+        let vrf = probe.observations.snapshot_for(device, "").vrf;
+        Ok(vrf.map(|vrf| vrf.table_id))
+    }
+
     fn usable_vrf(probe: &DeviceProbe, device: &str, table: u32) -> Result<u32, Error> {
         let Some(vrf) = probe.observations.snapshot_for(device, "").vrf else {
             return Err(Error::InvalidArgument(if probe.device.is_some() {

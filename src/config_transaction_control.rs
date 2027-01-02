@@ -3293,6 +3293,22 @@ async fn apply_config_transaction_locked_with_preloaded(
                 .to_string(),
         )
     })?;
+    // An automatic rollback is never held up: its VRFs ran before.
+    #[cfg(target_os = "linux")]
+    if install == ImportPolicyInstall::Change
+        && (plan.supported_sections.iter()).any(|s| s == crate::config::TRANSACTION_VRF_SECTION)
+        && let Some(accepted) = deps.accepted_rx.as_ref().map(|rx| rx.borrow().clone())
+        && let Some(Some(error)) = before_pre_effect_deadline(
+            progress.pre_effect_deadline(),
+            crate::vrf_runtime::wrong_device_table(accepted.config_ref(), &candidate),
+        )
+        .await
+    {
+        return Err(ConfigTransactionApplyError::FailedPrecondition(format!(
+            "{error}; nothing was applied"
+        ))
+        .into());
+    }
     // Post-commit token comes from the plan (computed under the peer-manager's
     // key); the apply path can't recompute a key-consistent token itself.
     let post_commit_runtime_snapshot_token = plan.post_commit_runtime_snapshot_token;
@@ -5684,7 +5700,7 @@ fn confirm_abort_rollback_error(
 
 fn srv6_apply_summary(vrfs: usize, locators: usize) -> String {
     format!(
-        "Committed SRv6 VPN-edge runtime config transaction.\n{vrfs} VRF(s), {locators} locator(s) configured. The Linux devices were not checked; `rbgp vrf` shows if each VRF is ready.\n"
+        "Committed VRF and SRv6 runtime config transaction.\n{vrfs} VRF(s), {locators} locator(s) configured. `rbgp vrf` shows if each VRF is ready.\n"
     )
 }
 

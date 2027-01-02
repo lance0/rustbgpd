@@ -8529,10 +8529,11 @@ warns at start.
 `[[fib_tables]]` entry, or remove them. Another device or table for a running
 VRF, and another `[[fib_tables]]` entry for it, wait for a restart. This also
 holds for a VRF that was removed and comes back differently, also under another
-name: the reload is refused. A removed VRF keeps some memory until the restart.
-A configuration transaction takes the VRF and its neighbors in two steps: add the
-VRF first, remove it last. An SRv6 VRF that loses its SRv6 settings stops at once,
-and the next reload can add it as a VRF with neighbors.
+name: the reload is refused. A reload or transaction is also refused if it adds a
+VRF whose device exists with another table. A removed VRF keeps some memory until
+the restart. A configuration transaction takes the VRF and its neighbors in two
+steps: add the VRF first, remove it last. An SRv6 VRF that loses its SRv6 settings
+stops at once, and the next reload can add it as a VRF with neighbors.
 
 **Limits.** A neighbor in a VRF has the `ipv4_unicast` and `ipv6_unicast`
 families only. The daemon refuses these settings for it, also from its peer

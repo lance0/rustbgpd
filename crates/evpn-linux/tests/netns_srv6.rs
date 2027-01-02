@@ -406,6 +406,10 @@ async fn srv6_inner() {
         );
     }
 
+    for (device, table) in [("red", Some(1001)), ("uplink", None), ("missing0", None)] {
+        assert_eq!(routes.vrf_device_table(device).await.unwrap(), table);
+    }
+
     assert_eq!(routes.local_state(&dt4).await.unwrap(), LocalState::Missing);
 
     run(Command::new("ip").args(["-6", "addr", "add", "fd00:1::99/128", "dev", "lo", "nodad"]));
