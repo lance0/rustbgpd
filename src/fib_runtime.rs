@@ -9933,7 +9933,30 @@ mod tests {
             keep_for_next_start(&writer, &mut one_owned_route(), &metrics());
         }
         let (rib, _, _) = rib_with_events(Vec::new());
-        crate::vrf_runtime::withdraw_removed(&config, None, (&rib, &rib)).await;
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let owner = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(dir.path(), owner).unwrap();
+        }
+        let pinned = crate::PinnedRuntimeStateDirectory::prepare(dir.path()).unwrap();
+        let store = crate::GrRestartMarkerStore::new(Arc::new(pinned));
+        let losses = |vrf: &str| {
+            let until = std::time::Instant::now() + Duration::from_mins(2);
+            store.for_vrf(vrf).restart_loss(until)
+        };
+        // A loss of an earlier stop that has run out.
+        let expired = dir.path().join("gr-loss-ipv6-vrf-red.toml");
+        (store.for_vrf("red").loss_file(crate::LOSS_FILES[1]))
+            .write_inner(Duration::ZERO, None, crate::MarkerFaultPoint::None)
+            .unwrap();
+        assert!(expired.exists());
+        crate::vrf_runtime::withdraw_removed(&config, None, (&rib, &rib), losses).await;
+        assert!(!expired.exists());
+        assert!(
+            losses("red").inherited.get().unwrap()[0].is_some(),
+            "its IPv4 routes are lost"
+        );
+        assert_eq!(losses("blue").inherited.get(), Some(&[None; 4]));
         let waits = |vrf| {
             let saved = std::fs::read_to_string(receipt(vrf)).unwrap();
             saved.contains("kept_on_purpose")

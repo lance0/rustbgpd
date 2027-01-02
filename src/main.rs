@@ -6608,6 +6608,10 @@ async fn run<T>(
         &config,
         runtime_state_directory.as_ref(),
         (&rib_tx, &rib_query_tx),
+        |vrf| {
+            let until = start_time.into_std() + loss_retention(&config);
+            (loss_store.for_vrf(vrf)).restart_loss_within(GR_MARKER_IO_DEADLINE, until)
+        },
     )
     .await;
     let (vrf_runtimes, mut vrf_ended) = vrf_runtime::VrfRuntimes::new(
@@ -14126,6 +14130,10 @@ mod tests {
             [2, 62, 2].map(Duration::from_mins)
         );
         persist_forwarding_loss(losses).await;
+        let written = (store.for_vrf("blue").loss_file(LOSS_FILES[0]).read())
+            .unwrap()
+            .unwrap();
+        assert_eq!(written.duration, Some(Duration::from_mins(62)));
         let later = StdInstant::now() + Duration::from_mins(90);
         let inherited = store.for_vrf("blue").inherited_losses(later);
         assert!(inherited[0].unwrap() > StdInstant::now() + Duration::from_mins(61));
@@ -14143,6 +14151,10 @@ mod tests {
             |store: &GrRestartMarkerStore| store.loss_file(LOSS_FILES[1]).read().unwrap().is_some();
         assert!(recorded(&store.for_vrf("red")));
         assert!(!recorded(&store.for_vrf("blue")) && !recorded(&store));
+        // A removed VRF recorded its loss when its neighbors went.
+        before.1.park("blue");
+        let losses = forwarding_losses(&store, &with_table, &before.0, &before.1, Duration::ZERO);
+        assert_eq!(losses.len(), 2);
     }
 
     /// A prepared restart on a disk that hangs while a loss file is written:

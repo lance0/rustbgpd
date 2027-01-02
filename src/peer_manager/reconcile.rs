@@ -149,6 +149,7 @@ impl PeerManager {
             })
             .collect();
 
+        self.record_vrf_losses(&removed, &added).await;
         // Detach removed peers, and changed peers for delete-then-re-add,
         // then stop their sessions together (`bounded_fan_out`): sessions
         // that stopped draining commands cost one delete window per 64 of

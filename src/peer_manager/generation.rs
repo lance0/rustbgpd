@@ -1049,6 +1049,8 @@ impl PeerManager {
             }
         }
 
+        self.record_vrf_losses(&resolved.remove, &resolved.add)
+            .await;
         // 4. Removals first, each captured with its admin and gshut state,
         //    so a later replacement or addition failure re-adds them. Every
         //    removed peer is detached, then their sessions stop together

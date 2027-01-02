@@ -1857,7 +1857,7 @@ chain, etc.).
 | Neighbor add/delete via gRPC | Config file (atomic write) | Serialized with SIGHUP. A staging refusal leaves the peer alone. If publication fails after the peer change, the [daemon stops](#runtime-changes-rewrite-the-config-file) | Deletes the whole config file, not only this change: the running daemon keeps its configuration but refuses reloads and config writes, and the next start fails |
 | Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Same as neighbor add/delete, including a stop if publication fails after the range changes | Same as above |
 | GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown; read at startup | The next start is a cold start: no restart bit, and route selection does not wait for End-of-RIB |
-| Forwarding loss | `<runtime_state_dir>/gr-loss-{ipv4,ipv6,evpn,vpn}.toml`, and `gr-loss-{ipv4,ipv6}-vrf-NAME.toml` for a VRF with BGP neighbors | When the daemon stops, or cleans up at startup, and it forwarded for the family; keeps the forwarding bits clear while neighbors may hold the old routes | If the table, EVPN instance or VRF is also gone from the config, the next OPEN claims that forwarding survived |
+| Forwarding loss | `<runtime_state_dir>/gr-loss-{ipv4,ipv6,evpn,vpn}.toml`, and `gr-loss-{ipv4,ipv6}-vrf-NAME.toml` for a VRF with BGP neighbors | When the daemon stops, or cleans up at startup, and it forwarded for the family, and when the last neighbors of a VRF are deleted; keeps the forwarding bits clear while neighbors may hold the old routes | If the table, EVPN instance or VRF is also gone from the config, the next OPEN claims that forwarding survived |
 | GR write check | `<runtime_state_dir>/gr-restart-check.toml` | Temporary write by `prepare-restart` | No restart state. Startup reads only `gr-restart.toml` |
 | Config plan uploads | `<runtime_state_dir>/stream-plan-v1/` | Created at startup, mode `0700`. Holds the candidate of `rbgp config plan` or `rbgp config apply` while the daemon reads it, in a file that is already unlinked. After a restart the folder is used again; its plan tokens are forgotten. An empty `.candidate-*` file left by a crash is never read | While stopped: created again at start. While running: these commands fail until the daemon restarts |
 | Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot | No effect on routing or startup |
@@ -2135,16 +2135,18 @@ long as a neighbor may hold the old routes: `gr_restart_time` plus
 that the daemon sent in that VRF or outside VRFs since its start. A later stop,
 a host reboot or shorter timers in the new config never shorten it. After a
 crash only the timers of the new config are known. Removing the last FIB table
-of a family, EVPN instance or SRv6 VRF while the daemon runs records such a
-loss too: a neighbor that is down then misses the withdrawals. The daemon
-writes it before it removes the routes, and such a loss lasts 10 minutes
-longer, for sessions that end during the removal. If the files can't be read
-within 5 seconds at the start, the daemon goes on, and every family counts as
-lost until the read ends. While a loss lasts, `rbgp prepare-restart` shows
+of a family, EVPN instance or SRv6 VRF, or the last neighbor in a VRF, while the
+daemon runs records such a loss too: a neighbor that is down then misses the
+withdrawals, and one in a VRF can come back after a restart. The daemon writes
+it before it removes the routes, and such a loss lasts 10 minutes longer, for
+sessions that end during the removal. If the files can't be read within 5
+seconds at the start, the daemon goes on, and every family counts as lost until
+the read ends. While a loss lasts, `rbgp prepare-restart` shows
 `routes installed in the kernel` for neighbors with such a family, also after
 the table is gone. A loss file alone never sets `R=1`. Older versions ignore
 these files, and a stop on an older version leaves no record of what it
-removed. Other control-plane-only families advertise F=1 under the [role rules](rfc-notes.md#3--graceful-restart-capability).
+removed. Other control-plane-only families advertise F=1 under the
+[role rules](rfc-notes.md#3--graceful-restart-capability).
 This is not a forwarding-continuity guarantee.
 Use a drained route-server pair or another traffic-shift procedure when
 forwarding continuity matters.

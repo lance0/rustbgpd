@@ -478,3 +478,74 @@ async fn a_reload_refused_after_its_preflight_closes_the_new_vrf() {
     drop(internal_tx);
     task.await.unwrap();
 }
+
+/// The last neighbors of a VRF take its kernel routes with them. That loss is
+/// on disk for the longest time that an OPEN in this VRF let one of them hold our
+/// routes, and 10 minutes for the removal. A VRF that keeps or gains a neighbor
+/// records none.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_last_neighbors_of_a_vrf_record_its_forwarding_loss() {
+    use rustbgpd_transport::LocalForwardingState as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+    let [first, second, other] = [2, 3, 4].map(|host| IpAddr::V4(Ipv4Addr::new(10, 0, 0, host)));
+    for by_reload in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pinned = crate::PinnedRuntimeStateDirectory::prepare(dir.path()).unwrap();
+        let store = crate::GrRestartMarkerStore::new(Arc::new(pinned));
+        let lost = |vrf: &str| {
+            let until = Instant::now() + Duration::from_secs(1);
+            store.for_vrf(vrf).inherited_losses(until)
+        };
+        let (mut mgr, _global_rx, _vrf_rx) = manager(&[("blue", 64), ("red", 64)]);
+        for vrf in ["blue", "red"] {
+            let ipv4 = [(Afi::Ipv4, Safi::Unicast)];
+            let state = crate::forwarding_state::ForwardingState::for_vrf(&ipv4)
+                .with_restart_loss(store.for_vrf(vrf).restart_loss(Instant::now()));
+            state.advertise_retention(Duration::from_mins(62));
+            mgr.vrf_ribs.0.get_mut(vrf).unwrap().forwarding_state = Arc::new(state);
+            for address in [first, second] {
+                mgr.add_peer(config(address, Some(vrf))).await.unwrap();
+            }
+        }
+        let [blue, red] = ["blue", "red"].map(|vrf| [in_vrf(first, vrf), in_vrf(second, vrf)]);
+        if by_reload {
+            let next = vec![config(other, Some("red"))];
+            let removed = [&blue[..1], &red].concat();
+            mgr.reconcile_peers(next, removed, Vec::new()).await;
+            assert_eq!((lost("blue"), lost("red")), ([None; 4], [None; 4]));
+            mgr.reconcile_peers(Vec::new(), blue[1..].to_vec(), Vec::new())
+                .await;
+        } else {
+            mgr.delete_peer_runtime(blue[0].clone(), false)
+                .await
+                .unwrap();
+            assert_eq!(lost("blue"), [None; 4]);
+            mgr.delete_peer_runtime(blue[1].clone(), false)
+                .await
+                .unwrap();
+        }
+        let [Some(end), None, None, None] = lost("blue") else {
+            panic!("{:?}", lost("blue"));
+        };
+        let left = end.saturating_duration_since(Instant::now()).as_secs();
+        assert!((4290..=4320).contains(&left), "{left}");
+        assert_eq!(lost("red"), [None; 4]);
+    }
+}
+
+/// A new VRF device resets a passive neighbor as well: it stays passive and
+/// enabled, and waits for the next connection.
+#[tokio::test]
+async fn a_new_device_resets_a_passive_neighbor() {
+    let (mut mgr, _global_rx, _vrf_rx) = manager(&[("blue", 64)]);
+    let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let mut neighbor = config(address, Some("blue"));
+    neighbor.session_options.passive = Some(true);
+    mgr.add_peer(neighbor).await.unwrap();
+    mgr.reset_vrf("blue").await;
+    let managed = &mgr.peers[&in_vrf(address, "blue")];
+    assert!(managed.enabled && managed.transport_config.peer.passive);
+}
