@@ -7077,10 +7077,11 @@ impl RibManager {
                     selection.peer_snapshot_with_counts(peer, counts)
                 }),
             outbound_prefix_limits,
+            // The filter merges memberships that differ only in the origin AS.
             rtc_memberships: self
                 .peer_rt_membership
-                .get(&peer)
-                .map(super::RtcMembership::entry_count),
+                .contains_key(&peer)
+                .then(|| self.ribs.get(&peer).map_or(0, AdjRibIn::rtc_len)),
         }
     }
 }
