@@ -83,7 +83,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Reload`, `Adopt`, `AdoptUnclear` | `run_config_bridge_accepted` in `src/reload.rs`; `ConfigMutation::AdoptReloadSnapshot` in `src/config_persister.rs` acknowledges adoption without rewriting the file |
 | `Tidy`, `WriteJournal`, `SyncJournal`, `WriteLocator`, `SyncLocator`, `JournalFails`, `LocatorUnclear` | `LaunchIdentity::publish_with` and `Entry::publish_with` in `src/confirm_journal/v3.rs` |
 | `Stage`, `StageFails` | `stage_candidate_config`; `stage` in `src/config_persister.rs` |
-| `Half`, `Live`, `LiveFails`, `HalfFails`, `LiveUnclear` | `commit_apply_family` and the function of each family that it calls |
+| `Half`, `Live`, `LiveFails`, `HalfFails`, `LiveUnclear` | `commit_apply_family` and the function of each family that it calls. For a transaction of more than one family that is `commit_generation_locked` in `src/config_transaction_control/generation.rs`. Its peer manager reports `Live` before the file is published, and waits; `PublishFails` and its undo run there, as the [reload model](../reload/README.md) shows step by step. |
 | `Publish`, `PublishFails`, `PublishUnclear`, `Sync`, `SyncUnclear` | `verify_on_disk` and `commit_staged` in `src/config_persister.rs`; `StagedWrite` in `src/confirm_journal.rs` |
 | `Ack`, `AckLost` | `StagedCandidateConfig::commit` |
 | `Unlink`, `UnlinkUnclear`, `SyncUnlink`, `SyncUnlinkUnclear` | `remove_locator_authority` in `src/confirm_journal/v3.rs`; `remove_pending_after_rollback` |

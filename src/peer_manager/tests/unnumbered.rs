@@ -17,6 +17,7 @@ use crate::ra_discovery::{Command, DiscoveryEvent, Endpoint, LinkEvent, LinkStat
 #[path = "unnumbered_mutation_state.rs"]
 mod mutation_state;
 
+mod combined_transaction;
 mod scoped_honor_identity;
 mod transaction_limit;
 
@@ -5221,8 +5222,9 @@ async fn a_binding_between_plan_and_stage_refuses_the_static_add() {
     rib.abort();
 }
 
-/// On different links these peers can coexist without BMP. A transaction
-/// adding a private catalog still requires the bare address to be free.
+/// On different links these peers can coexist without BMP. The executor that
+/// adds neighbors with their own catalog still requires the bare address to
+/// be free. One generation does not.
 #[tokio::test]
 async fn a_binding_between_plan_and_stage_refuses_the_mixed_new_neighbor_catalog() {
     use rustbgpd_api::peer_types::RuntimeConfigTransactionStatus as Status;
@@ -5248,13 +5250,23 @@ async fn a_binding_between_plan_and_stage_refuses_the_mixed_new_neighbor_catalog
     h.mgr.unnumbered_preflight(&candidate).unwrap();
     let fresh = h
         .mgr
-        .plan_preloaded_config_transaction(&mut candidate, None, false)
+        .plan_preloaded_config_transaction(
+            &mut candidate,
+            Some(&plan.runtime_snapshot_token),
+            false,
+        )
         .await
         .unwrap();
-    assert_eq!(fresh.status, Status::Rejected, "{fresh:?}");
+    // The token covers a learned session once it is established. Until then an
+    // apply plans the same change again and, as a reload does, takes it.
+    assert_eq!(fresh.status, Status::Committable, "{fresh:?}");
+    assert!(!plan.generation && fresh.generation);
     let result = h
         .mgr
-        .stage_transaction_config(candidate, TransactionConfigScope::NewNeighborCatalog)
+        .stage_transaction_config(
+            candidate.clone(),
+            TransactionConfigScope::NewNeighborCatalog,
+        )
         .await;
     assert!(
         matches!(&result, Err(ConfigTransactionApplyError::FailedPrecondition(message))
@@ -5271,6 +5283,16 @@ async fn a_binding_between_plan_and_stage_refuses_the_mixed_new_neighbor_catalog
             .is_some()
     );
     assert_eq!(h.peers_at(ll(2)), [swp1_key(2)]);
+
+    let first = h.session(&swp1_key(2));
+    let before = h.mgr.current_config.clone();
+    combined_transaction::transact(&mut h, candidate, false).await;
+    let added = PeerKey::new(IpAddr::V6(ll(2)), Some("lo".into()), None);
+    assert!(h.mgr.peers.contains_key(&added));
+    assert_eq!(h.session(&swp1_key(2)), first);
+    combined_transaction::transact(&mut h, before, true).await;
+    assert_eq!(h.peers_at(ll(2)), [swp1_key(2)]);
+    assert_eq!(h.session(&swp1_key(2)), first);
     rib.abort();
 }
 

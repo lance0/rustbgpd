@@ -774,10 +774,7 @@ impl PeerManager {
             .map(crate::config::NeighborAddSummary::key)
             .chain(
                 operational_diff
-                    .neighbors
-                    .changed
-                    .iter()
-                    .filter(|neighbor| !neighbor.transaction_keeps_session())
+                    .transaction_resets()
                     .map(crate::config::NeighborChangeSummary::key),
             )
             .chain(
@@ -848,12 +845,16 @@ impl PeerManager {
                     operational_diff.peer_groups.added.iter(),
                 )
         };
-        let conflict = (private_catalog && !restore)
+        let conflict = (classification.is_mixed() && !restore)
             .then(|| operational_diff.existing_catalog_reference(&self.current_config))
             .flatten();
         if private_catalog && conflict.is_none() {
             classification.unsupported_sections.clear();
         }
+        let generation = !private_catalog
+            && conflict.is_none()
+            && classification.admit_generation(operational_diff)
+            && classification.is_committable();
         if writes_file && classification.is_noop() {
             classification.supported_sections = self.file_only_sections(restore);
             crate::config::fence_external_policy_inputs(
@@ -938,6 +939,7 @@ impl PeerManager {
             post_commit_runtime_snapshot_token,
             committed_candidate,
             diff,
+            generation,
             supported_sections: classification.supported_sections,
             unsupported_sections: classification.unsupported_sections,
             restart_required_sections: classification.restart_required_sections,

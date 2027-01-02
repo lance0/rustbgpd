@@ -641,10 +641,6 @@ pub(crate) enum InternalCommand {
     },
     /// Apply a config transaction, or undo one, as an owned runtime
     /// generation. It waits for its config file inside `transaction`.
-    #[expect(
-        dead_code,
-        reason = "the config transaction coordinator does not send it yet"
-    )]
     ApplyTransactionGeneration {
         candidate: Box<Config>,
         transaction: generation::GenerationTransaction,

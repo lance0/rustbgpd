@@ -1,4 +1,4 @@
-reviewed: 8abe35cf7fd0e3f2
+reviewed: 48430f4aab1a8456
 src/confirm_journal/v3.rs PendingFiles::record_undo_document e170e84a9ee12017
 src/confirm_journal/v3.rs Entry::read_config_with_digest c95dcb18d940df56
 src/config_transaction_control.rs ConfigTransactionController::rollback_with_context d0a0947b1700a028
@@ -10,7 +10,7 @@ src/config_transaction_control.rs ConfigTransactionController::accepted_prior_sn
 src/config_transaction_control.rs ConfigTransactionController::reject_if_pending fe3f74984e84d5e1
 src/config_transaction_control.rs ConfigTransactionController::confirm_locked 4841dc19ba01bd53
 src/config_transaction_control.rs ConfigTransactionController::abort_locked f34070c832c43670
-src/config_transaction_control.rs ConfigTransactionController::auto_revert b9795fa470544f57
+src/config_transaction_control.rs ConfigTransactionController::auto_revert ca46aff1229d56ee
 src/config_transaction_control.rs ConfigTransactionController::rollback_pending_locked 7604457ab038d1d8
 src/config_transaction_control.rs ConfigTransactionController::cleanup_uncommitted_authority 4c0e1c56408eb1d6
 src/config_transaction_control.rs ConfigTransactionController::remove_pending_after_rollback 2f5d48dc114a2da3
@@ -32,10 +32,10 @@ src/confirm_journal/v3.rs save_candidate_aside 5901901c1788d1bc
 src/gnmi_set_bridge.rs apply_transaction_to_config daf659f8b0d03981
 src/config/mod.rs ConfigDiff::normalize_running_fib 7bb3a18a7fbf3166
 src/peer_manager/reconcile.rs PeerManager::verified_external_inputs b844e801dd673261
-src/peer_manager/reconcile.rs PeerManager::finish_config_transaction_plan e4b7be873020da5e
+src/peer_manager/reconcile.rs PeerManager::finish_config_transaction_plan 8ed73e261f8f9255
 src/config_transaction_control.rs ConfigTransactionController::apply_confirmed_locked 77e5a4a00e80a3ef
-src/config/mod.rs classify_config_transaction_v1 9d492f726961b30c
+src/config/mod.rs classify_config_transaction_v1 6e126f817db415b3
 src/config_transaction_control.rs resolve_static_neighbors 369012f1cec92103
-src/config_transaction_control.rs resolve_peer_session_reshape_targets b42e568d259e39d0
+src/config_transaction_control.rs resolve_peer_session_reshape_targets 6944a5e55bc298c7
 src/config_history.rs verify_retained_sources 97cdaa87c504d992
 src/config/resolution.rs Config::resolve_transaction_neighbor e9ccfd8d29419d60

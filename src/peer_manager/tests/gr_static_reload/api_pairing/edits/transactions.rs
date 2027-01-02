@@ -10,6 +10,7 @@ use rustbgpd_api::peer_types::{
 use rustbgpd_api::proto;
 use rustbgpd_api::server::{ConfigErrorReason, ConfigTransactionApplyError};
 
+mod combined;
 mod deleted_holds;
 mod disable_timeout;
 mod dynamic_limit;
@@ -33,6 +34,11 @@ pub(super) struct Daemon {
 }
 
 pub(super) fn run(f: Retained) -> Daemon {
+    run_with(f, false)
+}
+
+/// [`run`]. With `limits` the controller installs outbound maxima in the RIB.
+fn run_with(f: Retained, limits: bool) -> Daemon {
     let Retained {
         mut mgr,
         rib_tx,
@@ -50,7 +56,7 @@ pub(super) fn run(f: Retained) -> Daemon {
         local_forwarding_state: None,
         fib_cmd_tx: None,
         peer_mgr_tx: peers.clone(),
-        rib_tx: None,
+        rib_tx: limits.then(|| rib_tx.clone()),
         config_tx: Some(config_tx),
         lock: crate::RuntimeConfigCoordinator::new(),
         config_mutation_gate: None,
@@ -434,18 +440,12 @@ async fn abort_every_edit(range: Option<&str>) {
             }
             let session = has(0) || has(1);
             let policy = (has(2) || has(3)) && !session && range.is_some();
-            // Policy moves and session changes of different members.
+            // Policy moves and session changes of different members take one
+            // generation, the other edits a single-family executor.
             let mixed = (policy && has(4)) || (session && range.is_some() && has(5) && !has(4));
-            let status = daemon.plan(&next).await.status;
-            let expected = if mixed {
-                Status::Rejected
-            } else {
-                Status::Committable
-            };
-            assert_eq!(status, expected, "{context}");
-            if mixed {
-                continue;
-            }
+            let plan = daemon.plan(&next).await;
+            assert_eq!(plan.status, Status::Committable, "{context}");
+            assert_eq!(plan.generation, mixed, "{context}");
             daemon.apply(&next, "undo", async { true }).await.unwrap();
             if session && range == Some("127.0.0.0/25") {
                 // The range still covers the member, so it was reset.

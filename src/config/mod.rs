@@ -2805,6 +2805,7 @@ pub(crate) const TRANSACTION_VRF_SECTION: &str = "[[vrfs]]";
 pub(crate) const TRANSACTION_SRV6_SECTION: &str = "[srv6]";
 pub(crate) const TRANSACTION_SRV6_LOCATOR_SECTION: &str = "[[srv6_locators]]";
 const TRANSACTION_MIXED_FAMILIES: &str = "mixed transaction families";
+const TRANSACTION_MIXED_IMPACT: &str = "effective neighbor inheritance impact";
 pub(crate) const TRANSACTION_DYNAMIC_SECTION: &str = "[[dynamic_neighbors]]";
 pub(crate) const TRANSACTION_NEIGHBOR_ADD_SECTION: &str = "[[neighbors]] add";
 pub(crate) const TRANSACTION_NEIGHBOR_DELETE_SECTION: &str = "[[neighbors]] delete";
@@ -4361,7 +4362,7 @@ impl ConfigDiff {
                 .min()?;
             Some(format!(
                 "New {kind} {name:?} is already referenced by the running configuration. \
-                 Resolve the existing reference before adding neighbors."
+                 Resolve the existing reference first."
             ))
         }
 
@@ -4580,21 +4581,31 @@ impl ConfigDiff {
         self.reset_counts().0
     }
 
+    /// The neighbors whose own edit makes a config transaction reset their
+    /// session. A new policy goes to the running one.
+    pub(crate) fn transaction_resets(&self) -> impl Iterator<Item = &NeighborChangeSummary> {
+        let new_policy: HashSet<NeighborKey<'_>> = (self.effective_neighbor_impact.iter())
+            .filter(|impact| impact.kind.is_policy_chain() && !impact.is_dynamic_range)
+            .map(EffectiveNeighborImpact::key)
+            .collect();
+        (self.neighbors.changed.iter()).filter(move |change| {
+            !change.transaction_keeps_session() && !new_policy.contains(&change.key())
+        })
+    }
+
     /// A dynamic range can have zero or many live members at commit.
     fn reset_counts(&self) -> (usize, usize) {
-        let mut entries: std::collections::BTreeSet<NeighborKey<'_>> = self
-            .neighbors
-            .changed
-            .iter()
-            .filter(|change| {
-                if self.applied_by_transaction {
-                    !change.transaction_keeps_session()
-                } else {
-                    change.resets_session
-                }
-            })
-            .map(NeighborChangeSummary::key)
-            .collect();
+        let mut entries: std::collections::BTreeSet<NeighborKey<'_>> =
+            if self.applied_by_transaction {
+                (self.transaction_resets())
+                    .map(NeighborChangeSummary::key)
+                    .collect()
+            } else {
+                let changed = self.neighbors.changed.iter();
+                (changed.filter(|change| change.resets_session))
+                    .map(NeighborChangeSummary::key)
+                    .collect()
+            };
         let mut ranges = 0;
         for impact in &self.effective_neighbor_impact {
             let reset = if self.applied_by_transaction {
@@ -6102,9 +6113,9 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
         // moves use the live-policy executor. Session reshapes use the peer
         // reconfigure executor: static members are reconfigured in place with
         // captured priors, and live dynamic sessions are gracefully reset
-        // after persist so they re-accept under the committed config. Mixed
-        // policy/session impacts remain rejected until they have a combined
-        // rollback story.
+        // after persist so they re-accept under the committed config. The
+        // planner admits mixed policy/session impacts only as one generation
+        // (`admit_generation`).
         let all_policy_chain = diff
             .effective_neighbor_impact
             .iter()
@@ -6124,15 +6135,13 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
         {
             class
                 .unsupported_sections
-                .push("effective neighbor inheritance impact".to_string());
+                .push(TRANSACTION_MIXED_IMPACT.to_string());
         }
     }
     // A direct edit that resets sessions is named like an inherited one.
     let reshape = TRANSACTION_SESSION_RESHAPE_SECTION.to_string();
     if !class.supported_sections.contains(&reshape)
-        && (!diff.interface_only_rebinds.is_empty()
-            || (diff.neighbors.changed.iter())
-                .any(|neighbor| !neighbor.transaction_keeps_session()))
+        && (!diff.interface_only_rebinds.is_empty() || diff.transaction_resets().next().is_some())
     {
         class.supported_sections.push(reshape);
     }
@@ -6408,8 +6417,6 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
             (name, fields.collect())
         })
         .collect();
-    let own_policy = (changed.iter().flat_map(|(_, fields)| fields))
-        .any(|field| field.starts_with("import_policy") || field.starts_with("export_policy"));
     let added =
         (diff.neighbors.added.iter()).map(|new| scoped_neighbor_label(new.key()) + " (added)");
     let removed = (diff.neighbors.removed.iter()).map(|old| format!("{old} (removed)"));
@@ -6424,18 +6431,6 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
             "Apply the SRv6 VPN-edge sections ([[vrfs]], [srv6], [[srv6_locators]]) \
              separately from other runtime changes.\n",
         );
-    } else if !diff.neighbors.added.is_empty()
-        && (!diff.peer_groups.added.is_empty()
-            || !diff.policy.definitions_added.is_empty()
-            || !diff.policy.neighbor_sets_added.is_empty())
-    {
-        note.push_str(
-            "Add only numbered static neighbors. Use distinct, unoccupied addresses outside dynamic \
-             ranges. Check all links and retained dynamic members. Each new group, policy and \
-             neighbor set must be used by a new neighbor, directly or by inheritance. \
-             Remove unused groups and policies hidden by overrides. Leave existing records \
-             and global chains unchanged.\n",
-        );
     }
     if !neighbors.is_empty() {
         note.push_str("Neighbors in this change: ");
@@ -6445,40 +6440,11 @@ pub(crate) fn mixed_transaction_note(diff: &ConfigDiff, unsupported: &[String]) 
         }
         note.push('\n');
     }
-    note.push_str(if own_policy {
-        "A transaction cannot change a neighbor's own policy or chain alone. To change the \
-         assignment, edit the daemon's config file and run `rbgp reload`. See \
-         docs/reference/operations.md, \"The transactional quartet\".\n"
-    } else if !diff.neighbors.removed.is_empty()
-        && (!diff.peer_groups.removed.is_empty()
-            || !diff.policy.definitions_removed.is_empty()
-            || !diff.policy.neighbor_sets_removed.is_empty())
-    {
-        "Delete only the neighbors first. Then remove the unused groups, policies and neighbor \
-         sets together, or run `rbgp config history`, find the same entry and retry the \
-         rollback at its new index.\n"
-    } else {
-        let catalog_changed = !diff.peer_groups.added.is_empty()
-            || !diff.peer_groups.removed.is_empty()
-            || !diff.peer_groups.changed.is_empty()
-            || !diff.policy.definitions_added.is_empty()
-            || !diff.policy.definitions_removed.is_empty()
-            || !diff.policy.definitions_changed.is_empty()
-            || !diff.policy.neighbor_sets_added.is_empty()
-            || !diff.policy.neighbor_sets_removed.is_empty()
-            || !diff.policy.neighbor_sets_changed.is_empty()
-            || !diff.policy.conditional_advertisements_changed.is_empty()
-            || diff.policy.import_chain_changed
-            || diff.policy.export_chain_changed;
-        if !diff.neighbors.changed.is_empty() && catalog_changed {
-            "A change of an existing neighbor and a change of policies, neighbor sets, peer \
-             groups or global chains need one transaction each. Add a group or policy before \
-             a neighbor uses it, and delete one after no neighbor uses it. Or edit the \
-             daemon's config file and run `rbgp reload`.\n"
-        } else {
-            "Apply them one after the other, or edit the daemon's config file and run `rbgp reload`.\n"
-        }
-    });
+    note.push_str(
+        "One transaction takes neighbors, peer groups and inline policy together. Every other \
+         section needs its own. Apply them one after the other, or edit the daemon's config file \
+         and run `rbgp reload`.\n",
+    );
     note
 }
 
@@ -6568,10 +6534,13 @@ pub(crate) fn materialize_rfc8212_transaction_candidate(
     // change, and this helper must not reject the candidate for it.
     operational_diff.normalize_running_cluster_id(running_cluster_id);
     operational_diff.normalize_running_fib(fib_reconciler_running);
-    let mutation = classify_config_transaction_v1(&operational_diff);
+    let mut mutation = classify_config_transaction_v1(&operational_diff);
     candidate.config_epoch = candidate_raw.0;
     candidate.global.ebgp_requires_policy = candidate_raw.1;
-    if !mutation.is_committable() && !mutation.new_neighbor_catalog(&operational_diff, candidate) {
+    let committable = mutation.is_committable()
+        || mutation.new_neighbor_catalog(&operational_diff, candidate)
+        || (mutation.admit_generation(&operational_diff) && mutation.is_committable());
+    if !committable {
         return None;
     }
 
@@ -6640,6 +6609,51 @@ impl ConfigTransactionSectionClassification {
     pub(crate) fn only_mixed_families(&self) -> bool {
         self.unsupported_sections == [TRANSACTION_MIXED_FAMILIES]
             && self.restart_required_sections.is_empty()
+    }
+
+    /// Whether a single-family executor cannot apply these sections together.
+    pub(crate) fn is_mixed(&self) -> bool {
+        (self.unsupported_sections.iter()).any(|section| {
+            section == TRANSACTION_MIXED_FAMILIES || section == TRANSACTION_MIXED_IMPACT
+        })
+    }
+
+    /// Let one generation apply a mix of neighbors, their peer groups and
+    /// inline policy. FIB tables, dynamic ranges, BFD profiles and the `SRv6`
+    /// VPN edge have owners outside a generation, so a mix with one of them
+    /// stays refused, and so does every other refusal. Returns whether the mix
+    /// is one that a generation applies.
+    pub(crate) fn admit_generation(&mut self, diff: &ConfigDiff) -> bool {
+        let together = self.supported_sections.iter().all(|section| {
+            let section = section.as_str();
+            TRANSACTION_CATALOG_SECTIONS.contains(&section)
+                || TRANSACTION_NEXT_SESSION_SECTIONS.contains(&section)
+                || matches!(
+                    section,
+                    TRANSACTION_NEIGHBOR_ADD_SECTION
+                        | TRANSACTION_NEIGHBOR_DELETE_SECTION
+                        | TRANSACTION_NEIGHBOR_MODIFY_SECTION
+                        | TRANSACTION_SESSION_RESHAPE_SECTION
+                )
+        });
+        if !together || !self.is_mixed() {
+            return false;
+        }
+        (self.unsupported_sections).retain(|section| {
+            section != TRANSACTION_MIXED_FAMILIES && section != TRANSACTION_MIXED_IMPACT
+        });
+        // A mixed impact had no section of its own.
+        for impact in &diff.effective_neighbor_impact {
+            let section = if impact.kind.is_policy_chain() {
+                TRANSACTION_POLICY_LIVE_IMPACT_SECTION
+            } else {
+                TRANSACTION_SESSION_RESHAPE_SECTION
+            };
+            if !(self.supported_sections.iter()).any(|known| known == section) {
+                self.supported_sections.push(section.to_string());
+            }
+        }
+        true
     }
 
     /// Check that the new neighbors use every addition, taking account of

@@ -138,13 +138,6 @@ pub(crate) struct GenerationTransaction {
 }
 
 /// The coordinator's side of a [`GenerationTransaction`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the config transaction coordinator does not use it yet"
-    )
-)]
 pub(crate) struct GenerationPublication {
     /// Every step has landed: publish the file now, not before. Dropped when
     /// the generation ended without asking for the file.
@@ -154,13 +147,6 @@ pub(crate) struct GenerationPublication {
 }
 
 impl GenerationTransaction {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the config transaction coordinator does not use it yet"
-        )
-    )]
     pub(crate) fn new(undo: bool) -> (Self, GenerationPublication) {
         let (ready, asked) = oneshot::channel();
         let (answer, published) = oneshot::channel();

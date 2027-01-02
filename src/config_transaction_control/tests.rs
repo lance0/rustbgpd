@@ -222,6 +222,7 @@ fn owned_transaction_phase_boundaries_are_closed() {
 
     let source = include_str!("../config_transaction_control.rs");
     let live_policy_impact = include_str!("live_policy_impact.rs");
+    let generation = include_str!("generation.rs");
     let apply = body(
         source,
         "async fn apply_config_transaction_locked_with_preloaded",
@@ -459,6 +460,12 @@ fn owned_transaction_phase_boundaries_are_closed() {
             "async fn commit_peer_session_reshape_locked(",
             "async fn send_bounce_dynamic_range_peers(",
             "stage_preloaded_config_snapshot(",
+        ),
+        (
+            generation,
+            "async fn commit_generation_locked(",
+            "async fn settle_sessions(",
+            "InternalCommand::ApplyTransactionGeneration",
         ),
     ] {
         let owned = body(family_source, start, end);
@@ -1698,6 +1705,7 @@ fn plan(
         post_commit_runtime_snapshot_token: "kv1:new:2".to_string(),
         committed_candidate: None,
         diff: diff(),
+        generation: false,
         supported_sections,
         unsupported_sections: Vec::new(),
         restart_required_sections: Vec::new(),
@@ -3623,20 +3631,18 @@ async fn apply_requires_snapshot_token() {
 async fn apply_rejects_cross_family_candidate_without_mutation() {
     let (peer_tx, peer_rx) = mpsc::channel(8);
     let staged = Arc::new(Mutex::new(Vec::new()));
-    tokio::spawn(fake_peer_manager(
-        peer_rx,
-        plan(
-            RuntimeConfigTransactionStatus::Committable,
-            vec![
-                "[[dynamic_neighbors]]".to_string(),
-                "[[fib_tables]]".to_string(),
-            ],
-        ),
-        staged.clone(),
-    ));
+    let mixed = plan(
+        RuntimeConfigTransactionStatus::Committable,
+        vec![
+            "[[dynamic_neighbors]]".to_string(),
+            "[[fib_tables]]".to_string(),
+        ],
+    );
+    tokio::spawn(fake_peer_manager(peer_rx, mixed.clone(), staged.clone()));
+    let internal = spawn_typed_transaction_manager(Arc::new(Mutex::new(base_toml(""))), mixed);
     let (config_tx, mut config_rx) = mpsc::channel(1);
 
-    let response = apply_config_transaction(
+    let response = apply_config_transaction_with_internal(
         deps(None, peer_tx, Some(config_tx), Vec::new()),
         proto::ApplyConfigTransactionRequest {
             candidate_toml: base_toml(
@@ -3654,6 +3660,7 @@ peer_group = "ix-members"
             confirm_id: String::new(),
             confirm_timeout_seconds: 0,
         },
+        internal,
     )
     .await
     .unwrap();
@@ -5579,6 +5586,128 @@ async fn confirmed_apply_outbound_limit_drift_retains_journal_and_fences_mutatio
     );
     rib_task.await.unwrap();
     ack_task.abort();
+}
+
+/// Plan the same candidate twice, apply it as a generation that ends with
+/// `outcome`, and return the answer and what the RIB was asked to do with the
+/// outbound prefix maxima.
+async fn apply_as_generation(
+    first_plan_combined: bool,
+    outcome: crate::peer_manager::generation::ReloadGenerationOutcome,
+) -> (ConfigTransactionApplyError, Vec<&'static str>) {
+    use rustbgpd_rib::RibUpdate;
+    let combined = |combined| RuntimeConfigTransactionPlan {
+        generation: combined,
+        ..plan(
+            RuntimeConfigTransactionStatus::Committable,
+            vec!["[[neighbors]] add".to_string()],
+        )
+    };
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    let peers = tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        combined(first_plan_combined),
+        Arc::new(Mutex::new(base_toml(""))),
+        Arc::new(Mutex::new(Vec::new())),
+    ));
+    let (config_tx, config_rx) = mpsc::channel(8);
+    let persister = tokio::spawn(ack_config_transaction_commits(config_rx));
+    let (rib_tx, mut rib_rx) = mpsc::channel(8);
+    let rib = tokio::spawn(async move {
+        let mut steps = Vec::new();
+        while let Some(update) = rib_rx.recv().await {
+            let (step, answered) = match update {
+                RibUpdate::PrepareOutboundPrefixLimits { reply, .. } => {
+                    ("prepare", reply.send(Ok(())).is_ok())
+                }
+                RibUpdate::StageOutboundPrefixLimits { reply, .. } => {
+                    ("stage", reply.send(Ok(())).is_ok())
+                }
+                RibUpdate::ApplyOutboundPrefixLimits {
+                    activate, reply, ..
+                } => {
+                    let step = if activate { "activate" } else { "discard" };
+                    (step, reply.send(Ok(())).is_ok())
+                }
+                _ => panic!("unexpected RIB update"),
+            };
+            assert!(answered, "{step}");
+            steps.push(step);
+        }
+        steps
+    });
+    let (internal, mut commands) = mpsc::channel(8);
+    let manager = tokio::spawn(async move {
+        let Some(InternalCommand::PlanTransactionConfig {
+            candidate, reply, ..
+        }) = commands.recv().await
+        else {
+            panic!("expected the plan of the loaded candidate");
+        };
+        let document = crate::config::persisted_config_document(&candidate).unwrap();
+        let plan = attach_committed_candidate(combined(true), &document);
+        let planned = PlannedTransactionConfig { plan, candidate };
+        assert!(reply.send(Ok(planned)).is_ok());
+        let Some(InternalCommand::ApplyTransactionGeneration { reply, .. }) = commands.recv().await
+        else {
+            panic!("expected the combined generation");
+        };
+        assert!(reply.send(outcome).is_ok());
+        if let Some(InternalCommand::FinishTransactionLimits { reply, .. }) = commands.recv().await
+        {
+            reply.send(String::new()).unwrap();
+        }
+    });
+    let deps = FibTableControlDeps {
+        rib_tx: Some(rib_tx),
+        ..deps_value(None, peer_tx, Some(config_tx), Vec::new())
+    };
+    let request = proto::ApplyConfigTransactionRequest {
+        expected_runtime_snapshot_token: "kv1:old:1".to_string(),
+        candidate_toml: dynamic_candidate_toml(),
+        ..Default::default()
+    };
+    let failure = apply_config_transaction_locked(
+        &deps,
+        request,
+        None,
+        Some(&internal),
+        &RuntimeConfigMutationProgress::default(),
+        true,
+    )
+    .await
+    .unwrap_err();
+    drop((deps, internal));
+    manager.await.unwrap();
+    peers.abort();
+    persister.abort();
+    (failure.error, rib.await.unwrap())
+}
+
+/// An interface learns a new neighbor's address between the two plans of one
+/// apply. The second plan then needs a generation, and it picks the executor.
+#[tokio::test]
+async fn the_last_plan_of_a_transaction_picks_the_executor() {
+    use crate::peer_manager::generation::ReloadGenerationOutcome::RejectedNoEffect;
+    let (error, steps) = apply_as_generation(false, RejectedNoEffect("refused".into())).await;
+    assert!(
+        matches!(&error, ConfigTransactionApplyError::FailedPrecondition(text) if text == "refused"),
+        "{error:?}"
+    );
+    assert_eq!(steps, ["prepare", "stage", "discard"]);
+}
+
+/// After a generation with an unknown outcome, sessions can still run the
+/// candidate. The tighter outbound prefix maxima stay until the daemon stops.
+#[tokio::test]
+async fn a_fenced_generation_keeps_the_tighter_outbound_maxima() {
+    use crate::peer_manager::generation::ReloadGenerationOutcome::CompensationAmbiguous;
+    let (error, steps) = apply_as_generation(true, CompensationAmbiguous("unknown".into())).await;
+    assert!(
+        matches!(&error, ConfigTransactionApplyError::Internal(text) if text == "unknown"),
+        "{error:?}"
+    );
+    assert_eq!(steps, ["prepare", "stage"]);
 }
 
 /// LAN-277 window (b): the persistence acknowledgement was lost — the
