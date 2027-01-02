@@ -2423,8 +2423,8 @@ fn warn_kept_out(drops: &[FibDrop], known: &mut BTreeMap<FibRouteKey, KeptOut>) 
             prefix = %key.prefix,
             address = %addr,
             routes = missing.len(),
-            "the preferred source address is not on this host; the table gets no route of this \
-             address family until it is"
+            "the preferred source address is not on this host, or not in the VRF of this table; the \
+             table gets no route of this address family until it is"
         );
     }
     if let Some((key, row)) = foreign.first() {
@@ -5223,6 +5223,8 @@ struct LinuxUnicastFib {
     /// read. `None`: the setting is gone, and its source is being taken out of
     /// the routes. Where there is no entry, the source is left alone.
     sources: BTreeMap<(FibTableKey, bool), Option<IpAddr>>,
+    /// The VRF device whose table this writes, `None` for the global tables.
+    vrf_device: Option<String>,
 }
 
 /// Name of the abstract socket that stands for the main table. Linux keeps
@@ -5261,6 +5263,7 @@ impl LinuxUnicastFib {
             route_dump_capability,
             main_hold: None,
             sources: BTreeMap::new(),
+            vrf_device: None,
         })
     }
 
@@ -5307,6 +5310,7 @@ impl LinuxUnicastFib {
             route_dump_capability,
             main_hold: None,
             sources: BTreeMap::new(),
+            vrf_device: None,
         }
     }
 }
@@ -5431,7 +5435,13 @@ impl UnicastFib for LinuxUnicastFib {
             let (handle, _capability) = self.request_handle().map_err(FibApplyError::Other)?;
             let key = op_route(op).key;
             let source = self.sources.get(&key.table_family()).copied().flatten();
-            let outcome = request_route_op(&handle, op, source).await;
+            let interfaces = match (&self.vrf_device, op) {
+                (Some(device), FibOp::Add(route) | FibOp::Replace { desired: route, .. }) => {
+                    vrf_next_hop_interfaces(&handle, device, route).await?
+                }
+                _ => Vec::new(),
+            };
+            let outcome = request_route_op(&handle, op, source, &interfaces).await;
             if outcome.retires_socket() {
                 self.requests = None;
             }
@@ -5472,16 +5482,124 @@ fn apply_outcome(outcome: RequestOutcome, op: &FibOp) -> Result<(), FibApplyErro
 
 #[cfg(all(target_os = "linux", test))]
 async fn apply_linux_op(handle: &rtnetlink::Handle, op: &FibOp) -> Result<(), FibApplyError> {
-    apply_outcome(request_route_op(handle, op, None).await, op)
+    apply_outcome(request_route_op(handle, op, None, &[]).await, op)
+}
+
+/// The output interface of each next hop of `route` inside the VRF of `device`.
+///
+/// Linux looks for a gateway that the VRF's table does not reach in the main
+/// table too, and would install the route through an interface outside the VRF.
+/// So ask which table answers, accept a directly connected gateway in the
+/// route's own table alone, and name its interface in the route. Any other
+/// answer is [`FibApplyError::Unresolved`]: the route waits for the gateway.
+#[cfg(target_os = "linux")]
+async fn vrf_next_hop_interfaces(
+    handle: &rtnetlink::Handle,
+    device: &str,
+    route: &FibRoute,
+) -> Result<Vec<u32>, FibApplyError> {
+    let Ok(vrf) = nix::net::if_::if_nametoindex(device) else {
+        return Err(FibApplyError::Unresolved);
+    };
+    let mut interfaces = Vec::with_capacity(route.target.next_hops.len());
+    for next_hop in &route.target.next_hops {
+        // The session learned a link-local address on an interface of the VRF,
+        // but the interface can have left the VRF since.
+        let asked = match next_hop.scope {
+            Some(scope) if is_ipv6_link_local(next_hop.addr) => scope.ifindex,
+            _ => vrf,
+        };
+        interfaces.push(
+            connected_gateway_interface(handle, asked, route.key.table_id, next_hop.addr)
+                .await?
+                .ok_or(FibApplyError::Unresolved)?,
+        );
+    }
+    Ok(interfaces)
+}
+
+/// The interface that connects `gateway` in `table`, asked as the device
+/// `asked` asks: a VRF device, or an interface for its link-local addresses.
+/// `None` when another table answers or none does.
+#[cfg(target_os = "linux")]
+async fn connected_gateway_interface(
+    handle: &rtnetlink::Handle,
+    asked: u32,
+    table: u32,
+    gateway: IpAddr,
+) -> Result<Option<u32>, FibApplyError> {
+    use netlink_packet_route::route::RouteFlags;
+
+    let mut flags = RouteFlags::FibMatch;
+    if gateway.is_ipv4() {
+        // Without it, IPv4 replies always name the main table.
+        flags |= RouteFlags::LookupTable;
+    }
+    let found = lookup_route(handle, gateway, Some(asked), flags)
+        .await
+        .map_err(|error| FibApplyError::Other(error.to_string()))?;
+    Ok(found.and_then(|found| connected_interface(&found, table)))
+}
+
+/// The output interface of `found` if it is a connected route of `table`.
+#[cfg(target_os = "linux")]
+fn connected_interface(
+    found: &netlink_packet_route::route::RouteMessage,
+    table: u32,
+) -> Option<u32> {
+    use netlink_packet_route::route::{RouteAttribute, RouteType};
+
+    let mut answered = u32::from(found.header.table);
+    let mut interface = None;
+    for attribute in &found.attributes {
+        match attribute {
+            RouteAttribute::Table(id) => answered = *id,
+            RouteAttribute::Oif(index) => interface = Some(*index),
+            RouteAttribute::Gateway(_) | RouteAttribute::Via(_) | RouteAttribute::MultiPath(_) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    interface.filter(|_| answered == table && found.header.kind == RouteType::Unicast)
+}
+
+/// Name the output interface of each next hop, in the order of the route's.
+#[cfg(target_os = "linux")]
+fn pin_next_hop_interfaces(
+    message: &mut netlink_packet_route::route::RouteMessage,
+    interfaces: &[u32],
+) {
+    use netlink_packet_route::route::RouteAttribute;
+
+    let hops = message.attributes.iter_mut().find_map(|attribute| {
+        if let RouteAttribute::MultiPath(hops) = attribute {
+            Some(hops)
+        } else {
+            None
+        }
+    });
+    if let Some(hops) = hops {
+        for (hop, interface) in hops.iter_mut().zip(interfaces) {
+            hop.interface_index = *interface;
+        }
+    } else if let [interface] = interfaces {
+        message
+            .attributes
+            .retain(|attribute| !matches!(attribute, RouteAttribute::Oif(_)));
+        message.attributes.push(RouteAttribute::Oif(*interface));
+    }
 }
 
 /// Build the netlink message for `op`; the shared request path owns the ACK
-/// requirement.
+/// requirement. `interfaces` pins the next hops of a VRF route, and is empty
+/// for the global tables, where the kernel finds them.
 #[cfg(target_os = "linux")]
 async fn request_route_op(
     handle: &rtnetlink::Handle,
     op: &FibOp,
     source: Option<IpAddr>,
+    interfaces: &[u32],
 ) -> RequestOutcome {
     use netlink_packet_route::RouteNetlinkMessage;
     use rtnetlink::packet_core::{
@@ -5500,6 +5618,7 @@ async fn request_route_op(
         Ok(route) => route,
         Err(error) => return RequestOutcome::Build(error),
     };
+    pin_next_hop_interfaces(&mut route, interfaces);
     let delete = matches!(op, FibOp::Remove(_));
     // A delete with a source would miss a row that lost it.
     if let Some(source) = source.filter(|_| !delete) {
@@ -5591,10 +5710,10 @@ async fn address_on_host(
     addr: IpAddr,
     table_id: u32,
 ) -> Result<bool, DumpError> {
-    use netlink_packet_route::route::RouteType;
+    use netlink_packet_route::route::{RouteFlags, RouteType};
 
     let is_local = |asked| async move {
-        let found = lookup_route(handle, addr, asked).await?;
+        let found = lookup_route(handle, addr, asked, RouteFlags::empty()).await?;
         Ok::<_, DumpError>(found.is_some_and(|route| route.header.kind == RouteType::Local))
     };
     if addr.is_ipv4() && is_local(None).await? {
@@ -5619,9 +5738,10 @@ async fn lookup_route(
     handle: &rtnetlink::Handle,
     addr: IpAddr,
     asked: Option<u32>,
+    flags: netlink_packet_route::route::RouteFlags,
 ) -> Result<Option<netlink_packet_route::route::RouteMessage>, DumpError> {
     use netlink_packet_route::RouteNetlinkMessage;
-    use netlink_packet_route::route::{RouteFlags, RouteProtocol, RouteType};
+    use netlink_packet_route::route::{RouteProtocol, RouteType};
     use rtnetlink::packet_core::{NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
 
     let failed = |error: &dyn std::fmt::Display| format!("look up the route to {addr}: {error}");
@@ -5636,7 +5756,7 @@ async fn lookup_route(
     query.header.table = 0;
     query.header.protocol = RouteProtocol::Unspec;
     query.header.kind = RouteType::Unspec;
-    query.header.flags = RouteFlags::empty();
+    query.header.flags = flags;
     let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(query));
     message.header.flags = NLM_F_REQUEST;
     let mut replies =
@@ -22073,6 +22193,165 @@ metric = 200
         let msg = build_route_message(&route).unwrap();
 
         assert_eq!(extract_gateway(&msg).as_ref(), Some(&route.target));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vrf_next_hops_name_their_interface_and_global_ones_stay_as_they_were() {
+        use netlink_packet_route::route::RouteAttribute;
+        let route = |hops: &[&str]| {
+            let hops = hops.iter().map(|hop| FibNextHop::equal(ip(hop)));
+            FibRoute::new(
+                key(v4(24)),
+                "blue".to_string(),
+                FibRouteTarget::from_next_hops(hops),
+                ip("198.51.100.1"),
+                AspaContextId::DEFAULT,
+                RouteOrigin::Ebgp,
+                0,
+            )
+        };
+        let single = build_route_message(&route(&["192.0.2.1"])).unwrap();
+        let multipath = build_route_message(&route(&["192.0.2.1", "192.0.2.2"])).unwrap();
+        for message in [&single, &multipath] {
+            let mut global = message.clone();
+            pin_next_hop_interfaces(&mut global, &[]);
+            assert_eq!(&global, message);
+        }
+
+        let mut pinned = single;
+        pin_next_hop_interfaces(&mut pinned, &[7]);
+        assert!(pinned.attributes.contains(&RouteAttribute::Oif(7)));
+        let mut pinned = multipath;
+        pin_next_hop_interfaces(&mut pinned, &[7, 8]);
+        let interfaces = pinned.attributes.iter().find_map(|attribute| {
+            let RouteAttribute::MultiPath(hops) = attribute else {
+                return None;
+            };
+            Some(
+                hops.iter()
+                    .map(|hop| hop.interface_index)
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(interfaces, Some(vec![7, 8]));
+    }
+
+    /// A gateway that only the main table connects must not carry a VRF's
+    /// routes: the same address can belong to another customer there.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn netns_vrf_route_waits_for_a_gateway_inside_the_vrf() {
+        if !netns_gate() {
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("vrf-gateway");
+            // The gateways' subnets are on fib0, in the main table.
+            setup_ipv6_unicast_netns(&ns);
+            for line in [
+                "link add vrf-blue type vrf table 1000",
+                "link set vrf-blue up",
+                "link add vrf-red type vrf table 1002",
+                "link set vrf-red up",
+                "link add blue0 type veth peer name blue1",
+                "link set blue0 master vrf-blue",
+                "link set blue0 up",
+                "link set blue1 up",
+            ] {
+                ns.exec("ip", &line.split(' ').collect::<Vec<_>>());
+            }
+            run_inner_netns(&ns, "netns_vrf_route_waits_for_a_gateway_inside_the_vrf");
+            return;
+        }
+
+        let route = |prefix, hops: &[&str]| {
+            let hops = hops.iter().map(|hop| FibNextHop::equal(ip(hop)));
+            FibRoute::new(
+                key(prefix),
+                "blue".to_string(),
+                FibRouteTarget::from_next_hops(hops),
+                ip("198.51.100.1"),
+                AspaContextId::DEFAULT,
+                RouteOrigin::Ebgp,
+                0,
+            )
+        };
+        let routes = [
+            route(v4(24), &["192.0.2.9"]),
+            route(v6(64), &["2001:db8::9"]),
+            route(v4(25), &["192.0.2.9", "192.0.2.10"]),
+        ];
+        let installed = || {
+            ["-4", "-6"]
+                .map(|family| {
+                    let out = run(
+                        "ip",
+                        &[family, "route", "show", "table", "1000", "proto", "bgp"],
+                    );
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                })
+                .concat()
+        };
+        let mut fib = LinuxUnicastFib::connect(metrics()).unwrap();
+
+        // What the kernel does when nobody names the interface.
+        fib.apply(&FibOp::Add(routes[0].clone())).await.unwrap();
+        assert!(installed().contains("dev fib0"), "{}", installed());
+        fib.apply(&FibOp::Remove(routes[0].clone())).await.unwrap();
+
+        fib.vrf_device = Some("vrf-blue".to_string());
+        for route in &routes {
+            let error = fib.apply(&FibOp::Add(route.clone())).await.unwrap_err();
+            assert!(matches!(error, FibApplyError::Unresolved), "{error}");
+        }
+        assert_eq!(installed(), "");
+
+        run("ip", &["addr", "add", "192.0.2.3/24", "dev", "blue0"]);
+        run(
+            "ip",
+            &[
+                "-6",
+                "addr",
+                "add",
+                "2001:db8::3/64",
+                "dev",
+                "blue0",
+                "nodad",
+            ],
+        );
+        for route in &routes {
+            fib.apply(&FibOp::Add(route.clone())).await.unwrap();
+        }
+        let table = installed();
+        assert_eq!(table.matches("dev blue0").count(), 4, "{table}");
+        assert!(!table.contains("fib0"), "{table}");
+        for route in &routes {
+            fib.apply(&FibOp::Remove(route.clone())).await.unwrap();
+        }
+        assert_eq!(installed(), "");
+
+        // A link-local gateway is asked on its own interface, and only while
+        // that one is in the VRF: every interface can have the same address.
+        let index = nix::net::if_::if_nametoindex("blue0").unwrap();
+        let mut link_local = route(v6(64), &["2001:db8::9"]);
+        link_local.target =
+            FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::9"), index)]);
+        fib.apply(&FibOp::Add(link_local.clone())).await.unwrap();
+        assert!(installed().contains("via fe80::9 dev blue0"));
+        fib.apply(&FibOp::Remove(link_local.clone())).await.unwrap();
+        for moved in ["nomaster", "master vrf-red"] {
+            let moved = format!("link set blue0 {moved}");
+            run("ip", &moved.split(' ').collect::<Vec<_>>());
+            let error = (fib.apply(&FibOp::Add(link_local.clone())).await).unwrap_err();
+            assert!(matches!(error, FibApplyError::Unresolved), "{error}");
+            assert_eq!(installed(), "");
+        }
+
+        // A VRF without its device has no gateway either.
+        run("ip", &["link", "del", "vrf-blue"]);
+        let error = fib.apply(&FibOp::Add(routes[0].clone())).await.unwrap_err();
+        assert!(matches!(error, FibApplyError::Unresolved), "{error}");
     }
 
     #[cfg(target_os = "linux")]
