@@ -1424,6 +1424,10 @@ impl PeerManager {
                 if **current == next {
                     return false;
                 }
+                // Reload, transaction, abort and timer rollback all pass here.
+                for line in crate::config::srv6_traffic_loss_lines(current, &next) {
+                    warn!("{line}");
+                }
                 *current = Arc::new(next);
                 true
             });

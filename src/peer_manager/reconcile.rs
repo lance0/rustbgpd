@@ -899,6 +899,10 @@ impl PeerManager {
             &classification.unsupported_sections,
         ));
         if status == RuntimeConfigTransactionStatus::Committable {
+            for line in &operational_diff.srv6_traffic_loss {
+                human_text.push_str(line);
+                human_text.push('\n');
+            }
             human_text.push_str(&crate::config::plan_summary_line(operational_diff));
             human_text.push('\n');
         }

@@ -189,7 +189,8 @@ class CandidateTests(unittest.TestCase):
 
     def test_outer_netns_success_cannot_hide_a_skipped_inner_test(self):
         ends = {"srv6": ["srv6_inner", "forwarded_inner"], "vrf_routes": ["vrf_routes_inner"],
-                "replaced_vrf": ["srv6_edge::tests::netns_replaced_vrf_inner"]}
+                "replaced_vrf": ["srv6_edge::tests::netns_replaced_vrf_inner"],
+                "locator_change": ["srv6_edge::imports::tests::netns_locator_change_inner"]}
         good = {inner: f"test {inner} ... ok\n" for inners in ends.values() for inner in inners}
 
         def lab(rows):

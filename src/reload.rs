@@ -17300,19 +17300,83 @@ remote_asn = 65002
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
-    async fn reload_pins_srv6_restart_fields_and_reports_them_on_a_second_reload() {
-        let srv6 = |device: &str, rd: &str| {
+    async fn reload_applies_srv6_live_bindings_without_restart() {
+        let srv6 = |device: &str, rd: &str, prefix: &str, source: &str, underlay: &str| {
             format!(
-                "{}\n[srv6]\nsource_address = \"fd00:111::1\"\nunderlay_device = \"lo\"\n\
+                "{}\n[srv6]\nsource_address = \"{source}\"\nunderlay_device = \"{underlay}\"\n\
                  encapsulation = \"reduced\"\n\n[[srv6_locators]]\nname = \"loc1\"\n\
-                 prefix = \"fd00:1:1::/48\"\n\n[[vrfs]]\nname = \"red\"\n\
+                 prefix = \"{prefix}\"\n\n[[vrfs]]\nname = \"red\"\n\
                  device = \"{device}\"\ntable_id = 4200\nrd = \"{rd}\"\n\
                  export_route_targets = [\"{rd}\"]\nlocator = \"loc1\"\n",
                 baseline_toml()
             )
         };
-        let initial = srv6("vrf-red", "65001:4200");
-        let new_toml = srv6("vrf-blue", "65001:4300");
+        let initial = srv6(
+            "vrf-red",
+            "65001:4200",
+            "fd00:1:1::/48",
+            "fd00:111::1",
+            "lo",
+        );
+        let new_toml = srv6(
+            "vrf-blue",
+            "65001:4300",
+            "fd00:2:2::/48",
+            "fd00:222::2",
+            "lo",
+        );
+        let trace: SighupReloadTraceHandle = Arc::default();
+        let (mut outcomes, tags) =
+            drive_reloads_traced(&initial, &new_toml, 1, Some(trace.clone())).await;
+        assert!(
+            tags.is_empty(),
+            "SRv6 edit must not touch sessions: {tags:?}"
+        );
+        let returned = outcomes
+            .pop()
+            .unwrap()
+            .expect("live SRv6 device, locator and source reload should acknowledge");
+        assert_eq!(returned.vrfs.len(), 1);
+        assert_eq!(returned.vrfs[0].device, "vrf-blue");
+        let srv6 = returned.srv6.as_ref().expect("srv6 global section");
+        assert_eq!(srv6.source_address, "fd00:222::2");
+        assert_eq!(returned.srv6_locators[0].prefix, "fd00:2:2::/48");
+        assert!(
+            !config::diff_config(&returned, &returned.desired).has_any_changes(),
+            "the live runtime snapshot adopts device, locator, SID and source edits"
+        );
+        let trace = trace.lock().unwrap();
+        assert!(trace.pending_restart_required_fields.is_empty());
+        let applied = &trace.srv6_effects_pending;
+        for (bucket, target) in [
+            ("vrf.change", "red"),
+            ("srv6_locator.change", "loc1"),
+            ("srv6.change", "[srv6]"),
+        ] {
+            assert!(
+                applied
+                    .iter()
+                    .any(|effect| effect.bucket == bucket && effect.target == target),
+                "{bucket} must name {target}: {applied:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn reload_pins_srv6_underlay_device_and_reports_it_on_a_second_reload() {
+        let srv6 = |underlay: &str| {
+            format!(
+                "{}\n[srv6]\nsource_address = \"fd00:111::1\"\nunderlay_device = \"{underlay}\"\n\
+                 encapsulation = \"reduced\"\n\n[[srv6_locators]]\nname = \"loc1\"\n\
+                 prefix = \"fd00:1:1::/48\"\n\n[[vrfs]]\nname = \"red\"\n\
+                 device = \"vrf-red\"\ntable_id = 4200\nrd = \"65001:4200\"\n\
+                 export_route_targets = [\"65001:4200\"]\nlocator = \"loc1\"\n",
+                baseline_toml()
+            )
+        };
+        let initial = srv6("lo");
+        let new_toml = srv6("uplink0");
         let trace: SighupReloadTraceHandle = Arc::default();
         let (outcomes, tags) =
             drive_reloads_traced(&initial, &new_toml, 2, Some(trace.clone())).await;
@@ -17324,41 +17388,44 @@ remote_asn = 65002
         for outcome in &outcomes {
             let returned = outcome
                 .as_ref()
-                .expect("mixed SRv6 reload should acknowledge");
+                .expect("pinned SRv6 underlay reload should acknowledge");
             assert_eq!(returned.vrfs.len(), 1);
             assert_eq!(
-                returned.vrfs[0].device, "vrf-red",
-                "the retained table keeps its running device"
+                returned
+                    .srv6
+                    .as_ref()
+                    .expect("srv6 global section")
+                    .underlay_device,
+                "lo",
+                "the retained table keeps its running underlay device"
             );
             assert_eq!(
-                returned.vrfs[0].rd.as_deref(),
-                Some("65001:4300"),
-                "the live RD change applies"
+                returned
+                    .desired
+                    .srv6
+                    .as_ref()
+                    .expect("desired srv6 section")
+                    .underlay_device,
+                "uplink0"
             );
-            assert_eq!(returned.desired.vrfs[0].device, "vrf-blue");
             let remaining = config::diff_config(returned, &returned.desired);
-            assert!(remaining.vrfs_changed);
+            assert!(remaining.srv6_changed);
             assert!(!remaining.has_reload_applied_changes());
             assert!(remaining.has_restart_required_changes());
-            assert!(remaining.srv6_runtime_change.vrfs.is_restart_required());
-            assert!(!remaining.srv6_runtime_change.vrfs.is_live());
+            assert!(remaining.srv6_runtime_change.srv6.is_restart_required());
+            assert!(!remaining.srv6_runtime_change.srv6.is_live());
             let class = config::classify_config_transaction_v1(&remaining);
             assert_eq!(class.supported_sections, Vec::<String>::new());
-            assert_eq!(class.restart_required_sections, ["[[vrfs]]"]);
+            assert_eq!(class.restart_required_sections, ["[srv6]"]);
         }
         let trace = trace.lock().unwrap();
         let pending = &trace.pending_restart_required_fields;
         assert!(
-            pending.iter().any(|field| field == "[[vrfs]]"),
-            "missing [[vrfs]] in {pending:?}"
+            pending.iter().any(|field| field == "[srv6]"),
+            "missing [srv6] in {pending:?}"
         );
-        let applied = trace.srv6_effects_pending.clone();
-        assert!(
-            applied
-                .iter()
-                .any(|effect| effect.bucket == "vrf.change" && effect.target == "red"),
-            "live RD change must be listed by VRF name: {applied:?}"
-        );
+        let applied = &trace.srv6_effects_pending;
+        assert!(applied.is_empty(), "nothing was applied: {applied:?}");
     }
 
     #[tokio::test]

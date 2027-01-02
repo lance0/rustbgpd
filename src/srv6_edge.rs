@@ -5,6 +5,8 @@ mod imports;
 mod live;
 use live::Active;
 mod receipt;
+mod rotation;
+use rotation::Rotation;
 #[cfg(test)]
 mod tests;
 
@@ -658,8 +660,12 @@ struct Vrf {
     targets: Vec<ExtendedCommunity>,
     next_hop: Ipv6Addr,
     structure: Srv6SidStructure,
+    locator: crate::config::ResolvedSrv6Locator,
     services: Vec<(Ipv6Addr, Behavior)>,
     claims: Vec<Claim>,
+    wanted: Option<Box<Self>>,
+    rotation: Option<Box<Rotation>>,
+    former: Vec<Self>,
     observer: Option<VrfRouteObserver>,
     announced: BTreeSet<Prefix>,
     retiring: std::collections::BTreeMap<RouteDistinguisher, BTreeSet<Prefix>>,
@@ -742,7 +748,7 @@ impl Vrf {
     // RD is part of a VPN key. Keep the old acknowledgements until every
     // new key has been accepted. An RT-only edit replaces attributes on
     // the existing key: withdrawing it afterwards would delete the update.
-    fn retarget(&mut self, next: Self) {
+    fn retarget(&mut self, mut next: Self) {
         if self.rd != next.rd {
             let previous = std::mem::take(&mut self.announced);
             if !previous.is_empty() {
@@ -755,24 +761,29 @@ impl Vrf {
             }
             self.republish = true;
             self.rd = next.rd;
-            self.status.rd = next.status.rd;
+            std::mem::swap(&mut self.status.rd, &mut next.status.rd);
         }
-        self.status.name = next.status.name;
-        self.status.device = next.status.device;
-        self.status.export_route_targets = next.status.export_route_targets;
-        self.status.import_route_targets = next.status.import_route_targets;
-        self.status.locator = next.status.locator;
-        self.status.functions = next.status.functions;
-        self.status.sid_behavior = next.status.sid_behavior;
+        // `next` can stay as a set of SIDs, so leave it whole.
+        let (shown, configured) = (&mut self.status, &mut next.status);
+        std::mem::swap(&mut shown.name, &mut configured.name);
+        std::mem::swap(&mut shown.device, &mut configured.device);
+        std::mem::swap(
+            &mut shown.export_route_targets,
+            &mut configured.export_route_targets,
+        );
+        std::mem::swap(
+            &mut shown.import_route_targets,
+            &mut configured.import_route_targets,
+        );
+        std::mem::swap(&mut shown.locator, &mut configured.locator);
+        std::mem::swap(&mut shown.functions, &mut configured.functions);
+        std::mem::swap(&mut shown.sid_behavior, &mut configured.sid_behavior);
         if self.targets != next.targets {
             self.republish = true;
-            self.targets = next.targets;
-        }
-        if self.structure != next.structure {
-            self.republish = true;
-            self.structure = next.structure;
+            std::mem::swap(&mut self.targets, &mut next.targets);
         }
         self.importing = next.importing;
+        self.want_sids(next);
         if !self.importing {
             self.local_changes.clear();
             self.status.imported_routes = 0;
@@ -885,8 +896,12 @@ impl Vrf {
                         16,
                         locator.prefix.len,
                     ),
+                    locator: locator.clone(),
                     services,
                     claims: Vec::new(),
+                    wanted: None,
+                    rotation: None,
+                    former: Vec::new(),
                     observer: None,
                     announced: BTreeSet::new(),
                     retiring: std::collections::BTreeMap::new(),
@@ -1074,8 +1089,10 @@ impl Vrf {
         underlay: &str,
         rib: &Rib,
     ) -> Result<(), String> {
+        let retiring = self.keep_retiring(kernel, underlay).await;
         self.check_sids(kernel, underlay, rib).await?;
-        self.withdraw_missing_prefixes(kernel, rib).await
+        self.withdraw_missing_prefixes(kernel, rib).await?;
+        retiring
     }
 
     async fn withdraw_missing_prefixes(
@@ -1167,7 +1184,32 @@ impl Vrf {
         rib: &Rib,
         stop: &CancellationToken,
     ) -> Result<(), String> {
-        self.check_sids(kernel, underlay, rib).await?;
+        let former = self.advance_rotation(kernel).await;
+        let retiring = self.keep_retiring(kernel, underlay).await;
+        let published = self.publish(kernel, underlay, rib, stop).await;
+        let reasons: Vec<_> = [published, retiring, former]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+        if reasons.is_empty() {
+            Ok(())
+        } else {
+            Err(reasons.join("; "))
+        }
+    }
+
+    async fn publish(
+        &mut self,
+        kernel: &mut impl Kernel,
+        underlay: &str,
+        rib: &Rib,
+        stop: &CancellationToken,
+    ) -> Result<(), String> {
+        if matches!(self.rotation.as_deref(), Some(Rotation::Installing(_))) {
+            self.install_replacement(kernel, underlay, rib).await?;
+        } else {
+            self.check_sids(kernel, underlay, rib).await?;
+        }
         let fresh = self.subscribe(kernel).await?;
         // Kernel reads above do not use up the time of the RIB. What a timeout
         // leaves over is sent by the next turn, which does not start again.
@@ -1181,7 +1223,7 @@ impl Vrf {
             && self.status.ready
             && matches!(observer.has_changed(), Ok(false))
         {
-            return Ok(());
+            return self.finish_rotation();
         }
         // Release the watch borrow before awaiting the RIB. A failed dump is
         // not a withdrawal instruction, even following an event overrun.
@@ -1223,7 +1265,8 @@ impl Vrf {
             self.settle(deadline).await?;
         }
         self.withdraw_absent(rib, deadline).await?;
-        self.retire_keys(rib, deadline).await
+        self.retire_keys(rib, deadline).await?;
+        self.finish_rotation()
     }
 
     /// Withdraw a key under the current RD or one that retires. The caller has
@@ -1325,7 +1368,15 @@ impl Vrf {
     }
 
     async fn drain(&mut self, kernel: &mut impl Kernel, rib: &Rib) -> Result<(), String> {
+        let published = self.drain_published(kernel, rib).await;
+        let former = self.remove_former(kernel).await;
+        published.and(former)
+    }
+
+    async fn drain_published(&mut self, kernel: &mut impl Kernel, rib: &Rib) -> Result<(), String> {
         self.withdraw_all(rib).await?;
+        self.wanted = None;
+        self.set_aside();
         self.drain_sids(kernel, false).await
     }
 

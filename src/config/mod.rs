@@ -34,10 +34,13 @@ pub(crate) use srv6::validate_srv6_supported_on;
     reason = "public config resolution surface used by tests and the next SRv6 slice"
 )]
 pub use srv6::{
-    ResolvedSrv6, ResolvedVrf, Srv6Encapsulation, Srv6RuntimeChange, Srv6RuntimeChangeClass,
-    VrfSidBehavior, VrfSidRequest, assign_sid_functions,
+    ResolvedSrv6, ResolvedSrv6Locator, ResolvedVrf, Srv6Encapsulation, Srv6RuntimeChange,
+    Srv6RuntimeChangeClass, VrfSidBehavior, VrfSidRequest, VrfSids, assign_sid_functions,
 };
-pub(crate) use srv6::{pin_srv6_runtime_fields, srv6_sections_changed};
+pub(crate) use srv6::{
+    pin_srv6_runtime_fields, srv6_sections_changed, srv6_traffic_loss_lines,
+    srv6_traffic_loss_lines_for_configs,
+};
 #[cfg(test)]
 pub(crate) use validation::credential_read_probe;
 #[cfg(all(test, target_os = "linux"))]
@@ -3856,16 +3859,15 @@ pub struct ConfigDiff {
     /// startup and reconciles it through the Linux dataplane actor; live
     /// lifecycle changes are restart-required.
     pub managed_netdevs_changed: bool,
-    /// `[[vrfs]]` changed. Classified by [`Self::srv6_runtime_change`]: metadata
-    /// and VRF add/remove hot-apply; a retained VRF's forwarding identity
-    /// stays pinned until restart.
+    /// `[[vrfs]]` changed. Classified by [`Self::srv6_runtime_change`]: VRF
+    /// add/remove, device, locator and SID behavior hot-apply.
     pub vrfs_changed: bool,
     /// `[srv6]` changed. Classified by [`Self::srv6_runtime_change`]:
-    /// encapsulation hot-applies; source and underlay stay pinned while a VRF
-    /// is retained.
+    /// encapsulation and source address hot-apply; underlay stays pinned
+    /// while a VRF table is retained.
     pub srv6_changed: bool,
     /// `[[srv6_locators]]` changed. Classified by [`Self::srv6_runtime_change`]:
-    /// unused locators hot-apply; a retained VRF's locator stays pinned.
+    /// locator layout changes hot-apply.
     pub srv6_locators_changed: bool,
     /// Per-section live and restart-required classification of the three
     /// `SRv6` VPN-edge sections.
@@ -3873,6 +3875,9 @@ pub struct ConfigDiff {
     pub srv6_runtime_change: Srv6RuntimeChangeClass,
     /// Effect on the originated `[[networks]]`. Applies live.
     pub networks: NetworkDiff,
+    /// User-facing lines naming every retained `SRv6` VRF that loses traffic
+    /// when its device, SID behavior or source address changes.
+    pub srv6_traffic_loss: Vec<String>,
     /// `[security.grpc]` (enforcement mode / principal roles) changed.
     /// The authorization context is built once per listener at startup,
     /// so edits are restart-required and must remain visible in `--diff`.
@@ -6992,6 +6997,9 @@ fn add_diff_details(document: &mut serde_json::Value, diff: &ConfigDiff) {
         document["restart_required"]["managed_svd_binding_changes"] =
             serde_json::json!(&diff.managed_svd_binding_changes);
     }
+    if !diff.srv6_traffic_loss.is_empty() && !diff.reload_refused() {
+        document["srv6_traffic_loss"] = serde_json::json!(&diff.srv6_traffic_loss);
+    }
     document["rpki_changes"] = serde_json::json!(&diff.rpki_changes);
     document["bmp_changes"] = serde_json::json!(&diff.bmp_changes);
     document["mrt_changes"] = serde_json::json!(&diff.mrt_changes);
@@ -7316,6 +7324,9 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
             for prefix in prefixes {
                 let _ = writeln!(out, "  {marker} {TRANSACTION_NETWORKS_SECTION} {prefix}");
             }
+        }
+        for line in &diff.srv6_traffic_loss {
+            let _ = writeln!(out, "  {} {line}", style.change_marker);
         }
     }
 
@@ -7812,6 +7823,11 @@ pub fn diff_config_running(
     let rpki_changes = rpki_restart_required_changes(old.rpki.as_ref(), new.rpki.as_ref());
     let bmp_changes = bmp_reload_changes(old.bmp.as_ref(), new.bmp.as_ref());
     let mrt_changes = mrt_restart_required_changes(old.mrt.as_ref(), new.mrt.as_ref());
+    let srv6_traffic_loss = if reload_validation_error.is_none() {
+        srv6_traffic_loss_lines_for_configs(old, &reload_new)
+    } else {
+        Vec::new()
+    };
     let mut diff = ConfigDiff {
         neighbors,
         effective_neighbor_impact,
@@ -7851,6 +7867,7 @@ pub fn diff_config_running(
         srv6_locators_changed: srv6_changed[2],
         srv6_runtime_change,
         networks: networks::diff_networks(old, new),
+        srv6_traffic_loss,
         security_grpc_changed: old.security != new.security,
         inbound_admission_changed: old.inbound_admission != new.inbound_admission,
         flowspec_changed: old.flowspec != new.flowspec,
