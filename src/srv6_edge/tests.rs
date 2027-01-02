@@ -1831,6 +1831,36 @@ async fn a_prefix_that_returns_while_the_rib_mailbox_is_full_is_not_withdrawn() 
     assert_eq!(vrf.announced.len(), 1);
 }
 
+// A prefix that came back needs no withdrawal, so a mailbox that fills up
+// before the earlier answer does not hold the turn.
+#[tokio::test(start_paused = true)]
+async fn a_returned_prefix_does_not_wait_for_the_rib_mailbox() {
+    let other = Prefix::V4(Ipv4Prefix::new("198.51.100.0".parse().unwrap(), 24));
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let both = VrfPrefixes::Known(BTreeSet::from([prefix(), other]));
+    lab.source.send_replace(both.clone());
+    let mut vrf = Vrf::resolve(plan(EDGE)).remove(0);
+    let rib = lab.rib();
+    step(&mut vrf, &mut lab, &rib).await;
+    let source = lab.source.clone();
+    source.send_replace(VrfPrefixes::Known(BTreeSet::new()));
+    let (tx, mut rx) = mpsc::channel(1);
+    let (filler, _answer) = tokio::sync::oneshot::channel();
+    let key = Vrf::vpn_key(vrf.rd, prefix());
+    let (result, ()) = tokio::join!(vrf.withdraw_lost(&mut lab, "lo", &tx), async {
+        let Some(RibUpdate::WithdrawVpn { reply, .. }) = rx.recv().await else {
+            panic!("missing withdrawal");
+        };
+        source.send_replace(both);
+        let filler = RibUpdate::WithdrawVpn { key, reply: filler };
+        assert!(tx.try_send(filler).is_ok());
+        reply.send(Ok(())).unwrap();
+    });
+    result.unwrap();
+    assert_eq!(vrf.announced.len(), 1);
+}
+
 #[tokio::test]
 async fn startup_shows_a_locked_orphan_until_the_last_receipt_is_gone() {
     let dir = tempfile::tempdir().unwrap();
