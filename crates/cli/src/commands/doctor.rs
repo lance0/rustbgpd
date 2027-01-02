@@ -653,12 +653,13 @@ fn config_has_validation_audience(document: &toml::Value) -> bool {
 }
 
 /// [`config_has_validation_audience`] for a neighbor the daemon lists. A
-/// dynamic neighbor stays connected after its range left the configuration.
+/// dynamic neighbor stays connected after its range left the configuration; a
+/// departed one whose routes are retained has no session.
 fn in_validation_audience(neighbor: &crate::proto::NeighborState, local_asn: Option<u32>) -> bool {
-    neighbor
-        .config
-        .as_ref()
-        .is_none_or(|config| config.route_server_client || is_ibgp(config, local_asn) != Some(true))
+    neighbor.retention_only != Some(true)
+        && neighbor.config.as_ref().is_none_or(|config| {
+            config.route_server_client || is_ibgp(config, local_asn) != Some(true)
+        })
 }
 
 fn validation_policy_posture_checks(
@@ -15317,8 +15318,12 @@ paths = ["x"]
             state.config.as_mut().unwrap().remote_asn = asn;
             state
         };
+        let mut departed = listed(65002);
+        departed.retention_only = Some(true);
         for (config, listed, stalled, status) in [
             (IBGP_ONLY, listed(65001), false, "ok"),
+            // Gone, with only its routes retained.
+            (IBGP_ONLY, departed, false, "ok"),
             // Still connected after its dynamic range was deleted.
             (IBGP_ONLY, listed(65002), false, "warn"),
             // An incomplete neighbor read proves nothing either.
