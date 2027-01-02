@@ -1828,7 +1828,7 @@ async fn startup_shows_a_locked_orphan_until_the_last_receipt_is_gone() {
     let state = Arc::new(
         ForwardingState::new(&toml::from_str(SOURCE).unwrap()).with_restart_loss(
             crate::forwarding_state::RestartLoss {
-                inherited: [None; 4],
+                inherited: Arc::new(std::sync::OnceLock::from([None; 4])),
                 until: start,
                 writer: Box::new(records.clone()),
             },
@@ -1853,6 +1853,9 @@ async fn startup_shows_a_locked_orphan_until_the_last_receipt_is_gone() {
     .unwrap()
     .unwrap();
     assert_eq!(vpn(), 2, "a SID may still be there");
+    // A crash after the last receipt is gone must not hide the removal.
+    let early = records.0.lock().unwrap().clone();
+    let gone = std::time::Instant::now();
     receipts.forget(&claim).unwrap();
     tx.send_replace(empty);
     tokio::time::timeout(Duration::from_secs(5), owner.status.wait_for(Vec::is_empty))
@@ -1870,11 +1873,12 @@ async fn startup_shows_a_locked_orphan_until_the_last_receipt_is_gone() {
     // A neighbor that was down meanwhile missed the withdrawals.
     assert_eq!(vpn(), 2, "its next OPEN must not claim the SIDs");
     let records = records.0.lock().unwrap().clone();
-    let [(families, until)] = records[..] else {
-        panic!("{records:?}");
-    };
-    assert_eq!(families, [false, false, false, true]);
-    assert!(until >= start + retention);
+    assert_eq!(early[0].0, [false, false, false, true]);
+    for (families, until) in &records {
+        assert_eq!(*families, [false, false, false, true]);
+        assert!(*until >= start + retention);
+    }
+    assert!(records.last().unwrap().1 >= gone + retention);
     assert!(owner.withdraw().await);
     assert!(owner.cleanup(true).await);
 }

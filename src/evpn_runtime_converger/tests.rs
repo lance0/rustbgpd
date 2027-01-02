@@ -320,45 +320,61 @@ async fn removing_the_last_evpn_instance_at_run_time_is_a_loss() {
             model.ethernet_segments().to_vec(),
         ));
         let empty = runtime_candidate_from_toml(minimal_runtime_candidate_toml());
-        let converger = TestRuntimeConverger::ok();
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Semaphore::new(0)),
+        );
+        let converger = GatedRuntimeConverger {
+            entered: entered.clone(),
+            release: release.clone(),
+        };
+        // A crash during the removal must leave a trace of it.
+        let before = async {
+            entered.notified().await;
+            let recorded = log.0.lock().unwrap().clone();
+            release.add_permits(1);
+            recorded
+        };
         let (marks, metrics) = (BTreeSet::new(), BgpMetrics::new());
-        if decomposed {
-            let plan = coordinator.lock().unwrap().plan_candidate(&empty);
-            let steps = crate::evpn_plan_decomposer::DecomposedPlan::from_steps(vec![
-                crate::evpn_plan_decomposer::DecomposedStep::new("remove".into(), empty),
-            ]);
-            apply_decomposed_evpn_runtime_steps(
-                steps,
-                &plan,
-                &coordinator,
-                &converger,
-                &marks,
-                &metrics,
-                Some(&state),
-            )
-            .await
-            .unwrap();
-        } else {
-            apply_evpn_runtime_candidate_locked(
-                empty,
-                false,
-                &coordinator,
-                &converger,
-                &marks,
-                &metrics,
-                || {},
-                Some(&state),
-            )
-            .await
-            .unwrap();
-        }
+        let (recorded, ()) = tokio::join!(before, async {
+            if decomposed {
+                let plan = coordinator.lock().unwrap().plan_candidate(&empty);
+                let steps = crate::evpn_plan_decomposer::DecomposedPlan::from_steps(vec![
+                    crate::evpn_plan_decomposer::DecomposedStep::new("remove".into(), empty),
+                ]);
+                apply_decomposed_evpn_runtime_steps(
+                    steps,
+                    &plan,
+                    &coordinator,
+                    &converger,
+                    &marks,
+                    &metrics,
+                    Some(&state),
+                )
+                .await
+                .unwrap();
+            } else {
+                apply_evpn_runtime_candidate_locked(
+                    empty,
+                    false,
+                    &coordinator,
+                    &converger,
+                    &marks,
+                    &metrics,
+                    || {},
+                    Some(&state),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        assert_eq!(recorded, [[false, false, true, false]]);
         assert_eq!(state.shutdown_families(), [false; 4]);
         assert_eq!(
             state.kernel_families(),
             [(Afi::L2Vpn, Safi::Evpn)],
             "a neighbor that is down can still hold the old routes"
         );
-        assert_eq!(*log.0.lock().unwrap(), [[false, false, true, false]]);
     }
 }
 

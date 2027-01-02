@@ -3648,6 +3648,9 @@ where
     begin_mutation();
     let installs = !candidate.instances().is_empty() || !candidate.ip_vrfs().is_empty();
     let mut forwarding_attempt = forwarding_state.map(|state| state.begin_evpn_attempt(installs));
+    if let Some(state) = forwarding_state {
+        state.record_removal([false, false, !installs, false]).await;
+    }
     if let Err(error) = converger.converge(&current, &candidate, &plan).await {
         // #268: a candidate the dispatch rejects as an unsupported *mixed*
         // composition may still converge as an ordered sequence of
@@ -3811,6 +3814,9 @@ async fn apply_decomposed_evpn_runtime_steps(
             !step.candidate.instances().is_empty() || !step.candidate.ip_vrfs().is_empty();
         let mut forwarding_attempt =
             forwarding_state.map(|state| state.begin_evpn_attempt(installs));
+        if let Some(state) = forwarding_state {
+            state.record_removal([false, false, !installs, false]).await;
+        }
         if let Err(error) = converger
             .converge(&step_current, &step.candidate, &step_plan)
             .await
