@@ -117,6 +117,9 @@ use crate::config::{
     ttl_security_listener_policy_for_dynamic_range, ttl_security_listener_policy_for_neighbor,
 };
 use crate::config_persister::{ConfigMutation, ConfigPersister};
+use crate::forwarding_state::{
+    gr_retention_secs, max_resolved_gr_seconds, planned_restart_neighbors, unseen_retention,
+};
 pub(crate) use crate::gr_restart_marker::{
     GR_RESTART_MARKER_FILE, GR_RESTART_MARKER_V1, GR_RESTART_MARKER_V2, GR_RESTART_MARKER_V3,
     GrRestartClockDomain, GrRestartMarker, ValidGrRestartMarker, canonical_boot_id,
@@ -468,23 +471,8 @@ struct GrRestartMarkerStore {
 /// window: with LLGR a neighbor can return hours later. Dynamic neighbors have
 /// no planned-restart roster, but can retain routes after a close, too.
 fn loss_retention(config: &Config) -> Duration {
-    let dynamic = config
-        .dynamic_neighbors
-        .iter()
-        .filter_map(|range| config.peer_groups.get(&range.peer_group))
-        .filter(|group| group.graceful_restart.unwrap_or(true))
-        .map(|group| {
-            gr_retention_secs(
-                group.gr_restart_time.unwrap_or(120),
-                group.llgr_stale_time.unwrap_or(0),
-            )
-        })
-        .max();
-    Duration::from_secs(
-        dynamic
-            .max(max_gr_seconds(config, gr_retention_secs))
-            .unwrap_or(0),
-    )
+    let configured = max_gr_seconds(config, gr_retention_secs).unwrap_or(0);
+    Duration::from_secs(configured).max(unseen_retention(config))
 }
 
 /// What a stop takes away, and for how long a neighbor may hold routes to it.
@@ -1416,12 +1404,6 @@ fn grpc_principal_roles(config: &Config) -> BTreeMap<String, rustbgpd_api::authz
         .collect()
 }
 
-/// How long after our shutdown a neighbor keeps our routes, by our settings:
-/// the Restart Time plus the Long-Lived Stale Time (RFC 9494 §4.2).
-fn gr_retention_secs(restart_time: u16, llgr_stale_time: u32) -> u64 {
-    u64::from(restart_time) + u64::from(llgr_stale_time)
-}
-
 /// The longest restart window after a start: the Restart Time. A neighbor with
 /// LLGR keeps our routes past a short one, so for it the window lasts at least
 /// as long as End-of-RIB waits for a neighbor that has not returned.
@@ -1432,19 +1414,6 @@ fn gr_restart_window_secs(restart_time: u16, llgr_stale_time: u32) -> u64 {
     } else {
         restart_time
     }
-}
-
-/// The neighbors that take part in a planned restart: every Graceful Restart
-/// neighbor, addressed or interface-only. The selection-deferral roster, the
-/// End-of-RIB grace windows, the interface-only Restart State eligibility and
-/// the restart window are all derived from this one filter.
-fn planned_restart_neighbors<'a>(
-    neighbors: impl IntoIterator<Item = &'a config::ResolvedNeighbor>,
-) -> impl Iterator<Item = &'a rustbgpd_transport::TransportConfig> {
-    neighbors
-        .into_iter()
-        .map(|neighbor| &neighbor.transport_config)
-        .filter(|transport| transport.peer.graceful_restart)
 }
 
 /// The RIB's startup name for a planned-restart neighbor: an addressed
@@ -1828,21 +1797,6 @@ fn max_gr_seconds(config: &Config, seconds: fn(u16, u32) -> u64) -> Option<u64> 
                 .max()
         }
     }
-}
-
-fn max_resolved_gr_seconds(
-    neighbors: &[config::ResolvedNeighbor],
-    seconds: fn(u16, u32) -> u64,
-) -> Option<u64> {
-    planned_restart_neighbors(neighbors)
-        .map(|transport| {
-            seconds(
-                transport.peer.gr_restart_time,
-                transport.peer.llgr_stale_time,
-            )
-        })
-        .filter(|seconds| *seconds > 0)
-        .max()
 }
 
 fn gr_restart_marker_remaining_time(
@@ -6587,21 +6541,21 @@ async fn run<T>(
             .map(|store| async move { load_forwarding_loss(&store, losses_until).await }),
     )
     .await;
-    let losses = vrf_losses.remove(0);
-    let local_forwarding_state = Arc::new(
-        forwarding_state::ForwardingState::new(&config)
-            .with_restart_loss(losses)
-            .with_settlement(runtime_config_settlement.clone()),
-    );
-
-    // FIB and the transaction planner share the accepted external inputs
-    // (ADR-0130). The sender is handed to the config bridge below; without a
-    // config file there is no accepted authority and every candidate stays
-    // unverified (presence-fenced).
+    // The forwarding state, FIB and the transaction planner share the accepted
+    // external inputs (ADR-0130). The sender is handed to the config bridge
+    // below; without a config file there is no accepted authority and every
+    // candidate stays unverified (presence-fenced).
     let mut accepted_watch = config
         .file_path
         .is_some()
         .then(|| watch::channel(Arc::clone(&accepted)));
+
+    let local_forwarding_state = Arc::new(
+        forwarding_state::ForwardingState::new(&config)
+            .with_restart_loss(vrf_losses.remove(0))
+            .with_accepted(accepted_watch.as_ref().map(|(_, rx)| rx.clone()))
+            .with_settlement(runtime_config_settlement.clone()),
+    );
 
     #[cfg(target_os = "linux")]
     vrf_runtime::withdraw_removed(

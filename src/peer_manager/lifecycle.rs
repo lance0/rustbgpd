@@ -2,6 +2,7 @@ use rustbgpd_rib::PeerId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use futures::FutureExt as _;
 use rustbgpd_api::peer_types::{
@@ -12,10 +13,10 @@ use rustbgpd_api::peer_types::{
 };
 use rustbgpd_rib::{RibCommandError, RibUpdate};
 use rustbgpd_transport::handle::{FinalStop, ImportLimits};
+use rustbgpd_transport::{LocalForwardingState as _, PeerHandle, SessionIdentity, TcpAoKeyring};
 use rustbgpd_transport::{
     MaxPrefixAction, PeerCommand, PeerCommandError, PrefixLimitFamily, RefreshAnswer,
 };
-use rustbgpd_transport::{PeerHandle, SessionIdentity, TcpAoKeyring};
 use rustbgpd_wire::{Afi, Safi};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -2181,8 +2182,18 @@ impl PeerManager {
         let held = latch
             .or_else(|| dampening_blocked.then_some("dampening capacity block"))
             .filter(|_| asked);
+        let forwarding_state = self.forwarding_state_of(config.vrf.as_deref());
+        // Before its first OPEN: the same config change can go on to remove
+        // routes that the neighbor gets.
+        if transport.peer.graceful_restart {
+            let seconds = crate::gr_retention_secs(
+                transport.peer.gr_restart_time,
+                transport.peer.llgr_stale_time,
+            );
+            forwarding_state.advertise_retention(Duration::from_secs(seconds));
+        }
         transport.local_forwarding_state = Some(rustbgpd_transport::ForwardingStateSource::Live(
-            self.forwarding_state_of(config.vrf.as_deref()),
+            forwarding_state,
         ));
         let admin_down = config.admin_down.clone();
         let remote_asn = config.remote_asn;
