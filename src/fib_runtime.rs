@@ -124,6 +124,12 @@ impl FibRuntimeConfig {
                 .is_some_and(|chain| chain.requires_peer_group())
     }
 
+    /// Whether a pass has to keep additions out while neighbors come and go.
+    /// The main table protects the address of each connected neighbor.
+    fn follows_neighbors(&self, table: &FibTableConfig) -> bool {
+        table.is_main() || self.uses_peer_groups(table)
+    }
+
     /// Returns true when the actor should run.
     #[must_use]
     pub fn enabled(&self) -> bool {
@@ -1598,11 +1604,10 @@ where
     let mut peer_group_churn = false;
     if !config.tables.is_empty() {
         let planning_deadline = tokio::time::Instant::now() + PLANNING_TIMEOUT;
-        let (peer_groups, first_peer_group_version) = if uses_main
-            || config
-                .tables
-                .iter()
-                .any(|table| config.uses_peer_groups(table))
+        let (peer_groups, first_peer_group_version) = if config
+            .tables
+            .iter()
+            .any(|table| config.follows_neighbors(table))
         {
             match tokio::select! {
                 biased;
@@ -1721,7 +1726,7 @@ where
         peer_group_churn = config
             .tables
             .iter()
-            .any(|table| config.uses_peer_groups(table))
+            .any(|table| config.follows_neighbors(table))
             && seal.peer_groups != first_peer_group_version;
         if peer_group_churn {
             let group_tables: BTreeMap<FibTableKey, &FibTableConfig> = config
@@ -1771,6 +1776,9 @@ where
     // Do not turn an omitted page entry into a withdrawal hold.
     restart::retain_missing(owned, config, &intent);
     if uses_main {
+        // With a recursive lookup the routes name gateways from here on.
+        #[cfg(target_os = "linux")]
+        (intent.protected).extend(unresolved.resolution.next_hops());
         protect_addresses(config, &mut intent, owned);
         unresolved.contested = contested_addresses(config, &intent, owned);
     }
@@ -1834,7 +1842,7 @@ where
     let group_tables: BTreeSet<FibTableKey> = config
         .tables
         .iter()
-        .filter(|table| config.uses_peer_groups(table))
+        .filter(|table| config.follows_neighbors(table))
         .map(|table| FibTableKey {
             table_id: table.table_id,
             metric: table.metric,
@@ -2062,11 +2070,7 @@ fn protect_addresses(config: &FibRuntimeConfig, intent: &mut FibIntent, owned: &
         }
         last = Some(source);
         addresses.insert(route.peer);
-        addresses.extend(
-            (route.target.next_hops.iter())
-                .filter(|hop| hop.scope.is_none())
-                .map(|hop| hop.addr),
-        );
+        addresses.extend(route.target.next_hops.iter().map(|hop| hop.addr));
     }
     addresses.retain(|addr| !addr.is_unspecified() && !is_ipv6_link_local(*addr));
 }
@@ -6244,6 +6248,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::process::Command;
 
+    #[cfg(target_os = "linux")]
+    mod main_protection;
     #[cfg(target_os = "linux")]
     mod recursive;
 
@@ -15095,7 +15101,14 @@ metric = 200
         group: &str,
         churn_enabled: Arc<std::sync::atomic::AtomicBool>,
     ) -> mpsc::Sender<RibUpdate> {
-        let group = group.to_string();
+        rib_with_changing_peer_groups(routes, [(peer, group.to_string())].into(), churn_enabled)
+    }
+
+    fn rib_with_changing_peer_groups(
+        routes: Vec<Route>,
+        groups: BTreeMap<PeerId, String>,
+        churn_enabled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> mpsc::Sender<RibUpdate> {
         let (candidates_tx, _) = broadcast::channel(64);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
         tokio::spawn(async move {
@@ -15111,7 +15124,7 @@ metric = 200
                 match update {
                     RibUpdate::QueryPeerGroupsVersioned { reply, .. } => {
                         let _ = reply.send(Ok(rustbgpd_rib::VersionedPeerGroups {
-                            groups: [(peer, group.clone())].into(),
+                            groups: groups.clone().into_iter().collect(),
                             observed_version: v1,
                         }));
                     }
@@ -24272,9 +24285,16 @@ metric = 200
             } else {
                 // Lower, higher, and what Linux takes when none is given.
                 let default = if family == "-6" { "1024" } else { "0" };
-                let metric = ["50", "900", default][usize::try_from(random(3)).unwrap()];
+                // At our own metric Linux puts an appended IPv4 route beside
+                // ours, and joins an IPv6 route to ours.
+                let own = if family == "-6" { default } else { "200" };
+                let metric = ["50", "900", default, own][usize::try_from(random(4)).unwrap()];
                 let known = theirs.remove(&(index, metric));
-                let verb = if known { "del" } else { "add" };
+                let verb = match (known, metric) {
+                    (true, _) => "del",
+                    (false, "200") => "append",
+                    (false, _) => "add",
+                };
                 let row = [family, "route", verb, &text, "via", other, "metric", metric];
                 run("ip", &row);
                 if !known {

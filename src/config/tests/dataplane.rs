@@ -471,6 +471,13 @@ fn main_table_names_all_missing_settings_at_once() {
         "honor_blackhole = true\ninstall_blackhole_discard = true",
         "table_id = 254\nmetric = 0",
     );
+    let omitted = reason(
+        "honor_blackhole = true\ninstall_blackhole_discard = true",
+        "table_id = 254",
+    );
+    assert_eq!(omitted, all);
+    let own = reason("", "table_id = 1000");
+    assert!(own.contains("choose a metric from 1"), "{own}");
     for part in [
         "254 is the main table",
         "a metric from 1",
