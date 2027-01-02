@@ -3333,3 +3333,65 @@ done
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn vrf_neighbor_recovery_and_removal_require_table_specific_evidence() {
+    let source = fs::read_to_string(interop_path("scripts/lab-vrf-neighbors.sh")).unwrap();
+    let helpers = [
+        "established",
+        "recovered",
+        "no_neighbors",
+        "no_blue",
+        "blue_up",
+    ]
+    .map(|name| extract_shell_function(&source, name))
+    .join("\n");
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            r#"
+set -euo pipefail
+eval "$HELPERS"
+errors=0
+reject() {
+    if "$@"; then echo "false pass: $* ($case)" >&2; errors=$((errors+1)); fi
+}
+all_routes() { return 0; } # kernel routes survived the crash
+metric() {
+    local prefix addr
+    for prefix in '' vrf=blue/ vrf=red/; do
+        for addr in 192.0.2.2 fd00:2::2; do
+            [[ $prefix$addr == "$case" ]] || printf 'bgp_peer_session_established{peer="%s%s"} 1\n' "$prefix" "$addr"
+        done
+    done
+}
+case=none; recovered
+for case in 192.0.2.2 fd00:2::2 vrf=blue/192.0.2.2 vrf=red/fd00:2::2; do reject recovered; done
+rbgp() {
+    echo red
+    if [[ $case == "$1" ]]; then return 124; fi
+    if [[ $case == blue ]]; then echo blue; fi
+}
+case=none; no_blue; no_neighbors
+for case in vrf neighbor blue; do reject no_blue; done
+for case in neighbor blue; do reject no_neighbors; done
+rb() {
+    echo '0 0 192.0.2.1:179 192.0.2.2:40000'
+    echo '0 0 192.0.2.1%vrf-red:179 192.0.2.2:40001'
+    echo '0 0 192.0.2.1%vrf-blue:40002 192.0.2.2:1790'
+}
+case=outbound
+reject blue_up 192.0.2.2 ':179 '
+blue_up 192.0.2.2 ':1790$'
+exit "$errors"
+"#,
+        ])
+        .env("HELPERS", helpers)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
