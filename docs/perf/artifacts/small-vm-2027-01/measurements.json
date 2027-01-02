@@ -1,0 +1,80 @@
+{
+  "commit": "18eacfb2d198567ce2f902fc5e178105af93b6cf",
+  "binary_sha256": "983af9f739b76009a1e2f6837f87e534f68ea3a534c21c757b48632fea81cfdb",
+  "date_utc": "2027-01-02",
+  "sample_target_ms": 50,
+  "reserve_mib": 100,
+  "runs": [
+    {
+      "feeds": 1, "ram_mib": 2048, "networkd": "ManageForeignRoutes=no",
+      "outcome": "completed", "oom_kills": 0,
+      "installed": {"ipv4": 1082684, "ipv6": 257449},
+      "samples": 77624, "longest_gap_s": 5.763,
+      "lowest_sample_kib": 103576, "first_low_utc": "00:23:43.862",
+      "lowest_sample_mib": {"load": 167.441, "overlap": 101.148, "restart": 166.816},
+      "first_full_counts_s": {"load": 41.71, "overlap": 84.45, "restart": 48.96},
+      "clock_pairs_s": {
+        "load": [314515.510983949, 314557.222676153],
+        "overlap": [314677.968970621, 314762.41880915],
+        "restart": [314802.430154735, 314851.389577112]
+      },
+      "overlap_utc": {
+        "sighup_logged": "00:22:24.461050", "config_open_observed": "00:22:24.4616828",
+        "reconnect_attempt_by": "00:22:24.4623117", "reload_complete": "00:22:26.972244",
+        "settled": "00:22:27.441596"
+      }
+    },
+    {
+      "feeds": 2, "ram_mib": 3072, "networkd": "ManageForeignRoutes=no",
+      "outcome": "completed", "oom_kills": 0,
+      "installed": {"ipv4": 1083163, "ipv6": 257750},
+      "samples": 81595, "longest_gap_s": 7.695,
+      "lowest_sample_kib": 128316, "first_low_utc": "03:16:31.736",
+      "lowest_sample_mib": {"load": 506.203, "overlap": 125.309, "restart": 480.008},
+      "first_full_counts_s": {"load": 68.30, "overlap": 103.77, "restart": 50.87},
+      "clock_pairs_s": {
+        "load": [324690.685177837, 324758.987232162],
+        "overlap": [325070.103454379, 325173.870973458],
+        "restart": [325218.670404032, 325269.539322017]
+      },
+      "overlap_utc": {
+        "sighup_logged": "03:15:37.964337", "config_open_observed": "03:15:37.9653676",
+        "reconnect_attempt_by": "03:15:37.966009", "reload_complete": "03:15:47.114292",
+        "settled": "03:15:47.306382"
+      },
+      "peer_1_loss": {"ipv6_wrong_next_hop_at_full_count": 22571, "ipv6_wrong_next_hop_next_dump": 0}
+    },
+    {
+      "feeds": 1, "ram_mib": 1536, "networkd": "ManageForeignRoutes=no",
+      "outcome": "stalled during load; final kernel counts unknown",
+      "sample_source": "partial serial console only", "longest_gap_s": 166.298,
+      "lowest_sample_kib": 0, "first_low_utc": "01:30:04.773"
+    },
+    {
+      "feeds": 2, "ram_mib": 2560, "networkd": "ManageForeignRoutes=no",
+      "outcome": "Linux killed rustbgpd during the reconnect test", "oom_kills": 1,
+      "samples": 8219, "longest_gap_s": 9.265,
+      "lowest_sample_kib": 0, "first_low_utc": "01:58:57.920",
+      "after_kill": {"ipv4": 1077363, "ipv6": 253797}
+    },
+    {
+      "feeds": 1, "ram_mib": 2048, "networkd": "stock",
+      "outcome": "completed below reserve", "oom_kills": 0,
+      "installed": {"ipv4": 1082684, "ipv6": 257449},
+      "samples": 78105, "longest_gap_s": 38.091,
+      "lowest_sample_kib": 0, "first_low_utc": "02:03:30.994",
+      "lowest_sample_mib": {"load": 6.109, "overlap": 0, "restart": 1.574},
+      "first_full_counts_s": {"load": 62.11, "overlap": 121.12, "restart": 51.77},
+      "clock_pairs_s": {
+        "load": [320518.31485882, 320580.422224794],
+        "overlap": [320771.182474239, 320892.301556024],
+        "restart": [320979.019267931, 321030.793871027]
+      },
+      "overlap_utc": {
+        "sighup_logged": "02:03:58.772277", "config_open_observed": "02:03:58.7734315",
+        "reconnect_attempt_by": "02:03:58.777903", "reload_complete": "02:03:58.774579",
+        "settled": "02:03:58.809892"
+      }
+    }
+  ]
+}

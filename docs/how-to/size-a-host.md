@@ -6,22 +6,24 @@ Start with the closest workload below, then test the memory limit with your own 
 
 ## Small routers with full Internet feeds
 
-**Test a peer reconnect during a policy reload.** That's when we saw the least available memory in both runs below. With one feed, we had 167 MiB available at the low point of the first load but only 101 MiB when the peer reconnected during reload.
+**Test a peer reconnect during a policy reload.** In both [VM runs](../perf/artifacts/small-vm-2027-01/README.md), we saw the least available memory while Linux reinstalled routes after that reconnect. With one feed, the lowest sample fell from 167 MiB on first load to 101 MiB during reinstallation.
 
-| Full feeds | Installed IPv4 / IPv6 routes | RAM | Lowest `MemAvailable` | First full kernel counts after load / reconnect during reload |
+| Full feeds | Installed IPv4 / IPv6 routes | RAM | Lowest sampled `MemAvailable` | Elapsed time to first kernel dump with both expected counts (load / reconnect during reload) |
 |---:|---:|---:|---:|---:|
 | 1 | 1,082,684 / 257,449 | 2 GiB | 101 MiB | 42 s / 84 s |
 | 2 overlapping | 1,083,163 / 257,750 | 3 GiB | 125 MiB | 68 s / 104 s |
 
-These are **measured examples, not minimum requirements**. We ran development build `18eacfb2d1` in Debian 13 VMs on a shared host, with two vCPUs, no swap and one Linux routing table. RAM covers **the whole VM**, including kernel routes. We timed each phase from its start until we saw both kernel counts. Check next hops too: after one peer dropped, 22,571 IPv6 routes still pointed to the wrong peer in one dump despite the right count. The next dump matched.
+The load clock started just before the peers connected to the running daemon. The reconnect clock started just before we wrote the second policy change, **before SIGHUP or the peer reset**. Both times include polling and dumping the routes. Check next hops too: after one peer dropped, 22,571 IPv6 routes still pointed to the wrong peer in one dump despite the right count. The next dump matched.
+
+These are **measured examples, not minimum requirements**. We ran development build `18eacfb2d1` in Debian 13 VMs on a shared host, with two vCPUs, no swap and one Linux routing table. RAM covers **the whole VM**, including kernel routes.
 
 Both runs used [`ManageForeignRoutes=no`](../reference/configuration.md#hosts-that-run-systemd-networkd). With stock networkd, the 2 GiB VM restored the routes but hit zero available memory. Check whether other services rely on networkd managing foreign routes before changing it.
 
-**Leave room above the sizes you test.** Our one-feed run cleared the 100 MiB reserve by just 1 MiB. We sampled roughly every 50 ms, with gaps up to 7.7 seconds across the two runs. At 1.5 GiB, the one-feed VM stalled during installation. At 2.5 GiB with two feeds, Linux killed rustbgpd during the reconnect on reload.
+**Leave room above the sizes you test.** The lowest sample on the 2 GiB VM was only 1 MiB above our 100 MiB reserve. We aimed to sample every 50 ms, but gaps reached 5.8 seconds with one feed and 7.7 seconds with two. We could have missed a lower dip. At 1.5 GiB, the one-feed VM stalled during installation. At 2.5 GiB with two feeds, Linux killed rustbgpd during the reconnect test.
 
-We tested peer loss and return, a simple export policy reload, a reconnect during a second reload, a daemon restart without rebooting the VM and an hour of route changes. We did not test complex policies, more than two peers or VPN routes on these VMs.
+**Test a daemon restart without rebooting the host.** After the reconnect test, stop and start rustbgpd. Keep sampling `MemAvailable` until Linux has reinstalled both families and you have checked the next hops. Daemon RSS at rest excludes the kernel routes. If routes must stop forwarding, [withdraw the table and check both families](../reference/configuration.md#shutdown-and-table-retirement) before stopping rustbgpd. A full table can outlast the 90-second cleanup budget.
 
-Check `MemAvailable` through the second installation, not just daemon RSS at rest. If routes must stop forwarding, [withdraw the table and check both families](../reference/configuration.md#shutdown-and-table-retirement) before stopping rustbgpd. A full table can outlast the 90-second cleanup budget.
+Both runs also included separate peer loss and return, a simple export policy reload and an hour of route changes. We did not test complex policies, more than two peers or VPN routes on these VMs.
 
 ## Choose a starting size
 
@@ -44,11 +46,15 @@ The [measurements](../perf/artifacts/host-sizing-2026-12/README.md) show the hig
 **CPU:** Start with two cores for a small exchange and four for the other examples. Only the synthetic exchanges ran on one, two, four and eight cores. Loading 150 members took about 1.4 seconds on one core and 0.9 seconds on four. Eight gave no clear gain. Reloads took about 0.9 seconds at all four settings.
 
 The one-feed measurement **without kernel routes** predates private export for a sole neighbor.
-With one configured neighbor and no dynamic ranges or retained dynamic
-peers, a new session avoids storing a shared export table of its own
-routes. Adding or removing a neighbor does not change an existing
-session's choice. If you remove the other neighbors, the saving applies
-from the next session the peer manager creates, not at policy reload.
+When rustbgpd creates a session task, it checks both the configuration and
+the peers it already manages. It skips the shared export table only if
+there is no other configured or live neighbor, no other retained dynamic
+peer and no configured or active dynamic range. A live neighbor counts
+even before its configuration is published.
+
+After you remove the other neighbors and ranges, a policy reload or a
+reconnect can reuse the old task and its export mode. Restarting rustbgpd
+creates a new task and repeats both checks.
 
 ## Size for many neighbors
 
