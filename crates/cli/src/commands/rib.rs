@@ -410,28 +410,18 @@ async fn walk_route_pages(
     }
 }
 
-// Flush the invariant prefix before the first RPC, so a closed pipe makes
-// no route requests. The first row determines the minor version. Only
+// Flushed before the first RPC, so a closed pipe makes no route requests. Only
 // fixed protocol tokens (never operator or route text) go into this line.
-const JSON_LINES_HEADER_START: &[u8] =
-    br#"{"type":"header","format":"rbgp-rib","format_version":""#;
-
-fn finish_json_lines_header(
-    writer: &mut impl Write,
-    rpc: RouteListRpc,
-    tracked: bool,
-) -> Result<(), CliError> {
+fn write_json_lines_header(writer: &mut impl Write, rpc: RouteListRpc) -> Result<(), CliError> {
     let view = match rpc {
         RouteListRpc::Best => "best",
         RouteListRpc::Received => "received",
         RouteListRpc::Advertised => "advertised",
     };
-    let version = if tracked {
-        JSON_LINES_FORMAT_VERSION
-    } else {
-        "1.2"
-    };
-    writeln!(writer, r#"{version}","view":"{view}"}}"#)?;
+    writeln!(
+        writer,
+        r#"{{"type":"header","format":"rbgp-rib","format_version":"{JSON_LINES_FORMAT_VERSION}","view":"{view}"}}"#
+    )?;
     writer.flush()?;
     Ok(())
 }
@@ -452,8 +442,8 @@ struct JsonLinesEnd {
     next_page_token: String,
 }
 
-/// `rbgp-rib` stream version: 1.3 covers optional next-hop reachability.
-/// Version 1.2 covers the optional route lease.
+/// `rbgp-rib` stream version: 1.3 covers optional next-hop reachability and the
+/// mark of a configured network. Version 1.2 covers the optional route lease.
 const JSON_LINES_FORMAT_VERSION: &str = "1.3";
 
 async fn write_route_json_lines(
@@ -463,31 +453,23 @@ async fn write_route_json_lines(
     request: ListRoutesRequest,
     limit: Option<u32>,
 ) -> Result<(), CliError> {
-    output::write_bytes(writer, JSON_LINES_HEADER_START)?;
-    let mut header_pending = true;
+    write_json_lines_header(writer, rpc)?;
     let mut returned_count = 0;
-    let result = walk_route_pages(client, &rpc, request, limit, |page| {
-        for route in page {
-            if header_pending {
-                header_pending = false;
-                finish_json_lines_header(writer, rpc, route.next_hop_unreachable.is_some())?;
+    let (total_count, next_page_token, _) =
+        walk_route_pages(client, &rpc, request, limit, |page| {
+            for route in page {
+                output::write_json_line(
+                    writer,
+                    &JsonLinesRoute {
+                        r#type: "route",
+                        route: JsonRouteRef(&route),
+                    },
+                )?;
+                returned_count += 1;
             }
-            output::write_json_line(
-                writer,
-                &JsonLinesRoute {
-                    r#type: "route",
-                    route: JsonRouteRef(&route),
-                },
-            )?;
-            returned_count += 1;
-        }
-        Ok(())
-    })
-    .await;
-    if header_pending {
-        finish_json_lines_header(writer, rpc, false)?;
-    }
-    let (total_count, next_page_token, _) = result?;
+            Ok(())
+        })
+        .await?;
     output::write_json_line(
         writer,
         &JsonLinesEnd {
@@ -3991,8 +3973,8 @@ mod tests {
             "a format bump renames the rbgp-rib inventory contract"
         );
         let shapes = &contract["record_json_contracts"];
-        let mut bytes = JSON_LINES_HEADER_START.to_vec();
-        finish_json_lines_header(&mut bytes, RouteListRpc::Received, true).unwrap();
+        let mut bytes = Vec::new();
+        write_json_lines_header(&mut bytes, RouteListRpc::Received).unwrap();
         let header = serde_json::from_slice(&bytes).unwrap();
         assert_json_lines_inventory_shape(&header, &shapes["header"]);
         let mut route = route_for_json(7, "Valid");
@@ -4011,12 +3993,17 @@ mod tests {
         });
         route.lease_remaining_ms = Some(9_500);
         route.next_hop_unreachable = Some(true);
+        route.configured = true;
         let record = serde_json::to_value(JsonLinesRoute {
             r#type: "route",
             route: JsonRouteRef(&route),
         })
         .unwrap();
         assert_eq!(record["route"]["next_hop_unreachable"], true);
+        assert_eq!(record["route"]["configured"], true);
+        assert!(
+            contract["nested_json_contracts"][0]["optional_json_types"]["configured"].is_string()
+        );
         assert_json_lines_inventory_shape(&record, &shapes["route"]);
         assert_json_lines_inventory_shape(&record["route"], &contract["nested_json_contracts"][0]);
         assert_json_lines_inventory_shape(
@@ -4077,6 +4064,7 @@ mod tests {
                         selection_release: None,
                         routes: vec![rustbgpd_api::proto::Route {
                             path_id: 8,
+                            configured: true,
                             ..route
                         }],
                         next_page_token: String::new(),
@@ -4100,14 +4088,12 @@ mod tests {
                     .unwrap();
                 let records = json_lines_records(&bytes);
                 assert_eq!(records[0]["format"], "rbgp-rib");
-                assert_eq!(
-                    records[0]["format_version"],
-                    if rpc == RouteListRpc::Advertised {
-                        "1.2"
-                    } else {
-                        "1.3"
-                    }
-                );
+                // Without tracking too: a field can first appear on a later page.
+                assert_eq!(records[0]["format_version"], "1.3");
+                assert!(records[1]["route"].get("configured").is_none());
+                if limit.is_none() {
+                    assert_eq!(records[2]["route"]["configured"], true);
+                }
                 let lease = records[1]["route"]["lease"].as_object().unwrap();
                 assert_eq!(lease.get("owner"), Some(&serde_json::json!("rtbh-pop1")));
                 assert_eq!(lease.get("generation"), Some(&serde_json::Value::Null));
@@ -4176,6 +4162,7 @@ mod tests {
         .unwrap();
         let records = json_lines_records(&bytes);
         assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["format_version"], "1.3");
         assert_eq!(
             records[1],
             serde_json::json!({
