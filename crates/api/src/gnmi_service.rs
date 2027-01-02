@@ -2930,11 +2930,13 @@ fn build_session_state_on_change(
     if event.session_role.as_deref() == Some("inbound_candidate") {
         return None;
     }
-    let peer = PeerKey::new(
-        event.peer,
-        Some(PeerKey::label_interface(event.peer_label.as_deref()).to_string()),
-        None,
-    );
+    let label = event.peer_label.as_deref();
+    // The paths served here are those of the global table.
+    if PeerKey::label_vrf(label).is_some() {
+        return None;
+    }
+    let interface = PeerKey::label_interface(label).to_string();
+    let peer = PeerKey::new(event.peer, Some(interface), None);
     let targets_peer = plan.paths.iter().any(|query| match query {
         SupportedPath::Neighbor { peer: key, .. } => *key == peer,
         SupportedPath::AllNeighbors { .. } => true,
@@ -3369,12 +3371,15 @@ impl gnmi::g_nmi_server::GNmi for GnmiService {
 }
 
 /// The rows gNMI can key: every one but an unbound interface-only
-/// neighbor's.
+/// neighbor's. The paths are those of the global table, so a neighbor in a
+/// VRF has none.
 fn addressed_peers(mut peers: Vec<PeerInfo>) -> Vec<PeerInfo> {
     peers.retain(|peer| {
-        peer.interface_only
-            .as_ref()
-            .is_none_or(|state| state.learned_address.is_some())
+        peer.vrf.is_none()
+            && peer
+                .interface_only
+                .as_ref()
+                .is_none_or(|state| state.learned_address.is_some())
     });
     peers
 }

@@ -265,6 +265,7 @@ pub(crate) struct MockState {
     pub(crate) last_add_neighbor: Mutex<Option<server_proto::AddNeighborRequest>>,
     pub(crate) add_neighbor_error: Mutex<Option<(Code, String)>>,
     pub(crate) last_get_neighbor_state: Mutex<Option<server_proto::GetNeighborStateRequest>>,
+    pub(crate) neighbor_state_error: Mutex<Option<(tonic::Code, String)>>,
     pub(crate) neighbor_state_response: Mutex<Option<server_proto::NeighborState>>,
     pub(crate) neighbor_rib_status: Mutex<Option<server_proto::NeighborRibStatus>>,
     pub(crate) neighbor_comparison: Mutex<Option<server_proto::UpdateGroupComparison>>,
@@ -1542,6 +1543,9 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
         if self.state.neighbor_read_stall.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        if let Some((code, message)) = self.state.neighbor_state_error.lock().await.clone() {
+            return Err(Status::new(code, message));
+        }
         if let Some(response) = self.state.neighbor_state_response.lock().await.clone() {
             return Ok(Response::new(response));
         }
@@ -1549,6 +1553,7 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
             learned_peer_address: String::new(),
             discovery_state: 0,
             config: Some(server_proto::NeighborConfig {
+                vrf: None,
                 remote_asn_mode: 0,
                 min_hold_time: None,
                 address: "10.0.0.2".to_string(),

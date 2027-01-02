@@ -7369,13 +7369,17 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__gshut)
-            opts="-y -s -j -h --neighbor --all --clear --yes --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-y -s -j -h --neighbor --vrf --all --clear --yes --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
                 --neighbor)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vrf)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -9775,12 +9779,16 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor)
-            opts="-s -j -h --wide --state --peer-group --compare --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help add delete enable disable reset refresh-in refresh-out replay-out prefix-limits help"
+            opts="-s -j -h --vrf --wide --state --peer-group --compare --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help add delete enable disable reset refresh-in refresh-out replay-out prefix-limits help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --state)
                     COMPREPLY=($(compgen -W "established not-established idle connect active open-sent open-confirm" -- "${cur}"))
                     return 0
@@ -10151,7 +10159,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor__subcmd__add)
-            opts="-s -j -h --remote-asn --description --hold-time --min-hold-time --send-hold-time --max-prefixes --peer-group --local-address --local-asn --local-asn-mode --allow-own-as --as-override --no-as-override --remote-port --passive --no-passive --connect-retry-time --max-prefix-restart-seconds --families --required-families --route-server-client --no-route-server-client --per-client-best --no-per-client-best --role --strict-role --no-strict-role --add-path-receive --add-path-send --add-path-send-max --paths-limit-receive-max --no-add-path --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --remote-asn --description --hold-time --min-hold-time --send-hold-time --max-prefixes --peer-group --local-address --local-asn --local-asn-mode --allow-own-as --as-override --no-as-override --remote-port --passive --no-passive --connect-retry-time --max-prefix-restart-seconds --families --required-families --route-server-client --no-route-server-client --per-client-best --no-per-client-best --role --strict-role --no-strict-role --add-path-receive --add-path-send --add-path-send-max --paths-limit-receive-max --no-add-path --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10265,6 +10273,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -10273,7 +10285,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor__subcmd__delete)
-            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10311,6 +10323,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -10319,7 +10335,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor__subcmd__disable)
-            opts="-s -j -h --reason --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --reason --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10361,6 +10377,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -10369,7 +10389,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor__subcmd__enable)
-            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10405,6 +10425,10 @@ _rbgp() {
                     ;;
                 --json-version)
                     COMPREPLY=($(compgen -W "2" -- "${cur}"))
+                    return 0
+                    ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 *)
@@ -10569,7 +10593,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor__subcmd__prefix__subcmd__limits)
-            opts="-s -j -h --clients-yml --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --clients-yml --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10607,6 +10631,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -10615,7 +10643,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor__subcmd__refresh__subcmd__in)
-            opts="-a -s -j -h --family --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-a -s -j -h --family --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10661,6 +10689,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -10669,7 +10701,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor__subcmd__refresh__subcmd__out)
-            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10705,6 +10737,10 @@ _rbgp() {
                     ;;
                 --json-version)
                     COMPREPLY=($(compgen -W "2" -- "${cur}"))
+                    return 0
+                    ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 *)
@@ -10715,7 +10751,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor__subcmd__replay__subcmd__out)
-            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10753,6 +10789,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -10761,7 +10801,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor__subcmd__reset)
-            opts="-s -j -h --reason --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --reason --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10801,6 +10841,10 @@ _rbgp() {
                     ;;
                 --json-version)
                     COMPREPLY=($(compgen -W "2" -- "${cur}"))
+                    return 0
+                    ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 *)
@@ -12912,12 +12956,16 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib)
-            opts="-a -p -l -c -s -j -h --family --prefix --longer --explain --rd --count --age --explain-peer --origin-asn --community --large-community --rpki-state --aspa-state --as-path-contains --limit --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --help lookup received recv advertised sent blackholes fib bgpls bgp-ls vpn labeled rtc add delete help"
+            opts="-a -p -l -c -s -j -h --vrf --family --prefix --longer --explain --rd --count --age --explain-peer --origin-asn --community --large-community --rpki-state --aspa-state --as-path-contains --limit --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --help lookup received recv advertised sent blackholes fib bgpls bgp-ls vpn labeled rtc add delete help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --family)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -13022,7 +13070,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__add)
-            opts="-s -j -h --next-hop --origin --local-pref --med --as-path --communities --large-communities --path-id --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --next-hop --origin --local-pref --med --as-path --communities --large-communities --path-id --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13092,6 +13140,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "1" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -13100,7 +13152,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__advertised)
-            opts="-a -p -l -c -s -j -h --family --count --age --explain --rd --labeled --source-peer --source-path-id --limit --prefix --longer --origin-asn --community --large-community --rpki-state --aspa-state --as-path-contains --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --help"
+            opts="-a -p -l -c -s -j -h --family --count --age --explain --rd --labeled --source-peer --source-path-id --limit --prefix --longer --origin-asn --community --large-community --rpki-state --aspa-state --as-path-contains --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13206,6 +13258,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "auto always never" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -13214,7 +13270,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__bgpls)
-            opts="-a -s -j -h --family --neighbor --nlri-type --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-a -s -j -h --family --neighbor --nlri-type --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13268,6 +13324,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "1" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -13276,7 +13336,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__blackholes)
-            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13314,6 +13374,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "1" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -13322,7 +13386,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__delete)
-            opts="-s -j -h --path-id --allow-missing --owner --override-owner --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --path-id --allow-missing --owner --override-owner --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13368,6 +13432,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "1" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -13376,7 +13444,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__fib)
-            opts="-s -j -h --table --state --reason --prefix --neighbor --limit --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --table --state --reason --prefix --neighbor --limit --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13440,6 +13508,10 @@ _rbgp() {
                     ;;
                 --json-version)
                     COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    return 0
+                    ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 *)
@@ -13716,7 +13788,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__labeled)
-            opts="-a -l -s -j -h --family --neighbor --limit --page-token --prefix --longer --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help received advertised help"
+            opts="-a -l -s -j -h --family --neighbor --limit --page-token --prefix --longer --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help received advertised help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13778,6 +13850,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "1" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -13786,7 +13862,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__labeled__subcmd__advertised)
-            opts="-s -j -a -l -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --family --limit --page-token --prefix --longer --help"
+            opts="-s -j -a -l -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --family --limit --page-token --prefix --longer --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13841,6 +13917,10 @@ _rbgp() {
                     return 0
                     ;;
                 --prefix)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vrf)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -13908,7 +13988,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__labeled__subcmd__received)
-            opts="-s -j -a -l -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --family --limit --page-token --prefix --longer --help"
+            opts="-s -j -a -l -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --family --limit --page-token --prefix --longer --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13966,6 +14046,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -13974,7 +14058,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__lookup)
-            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14012,6 +14096,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "1" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -14020,7 +14108,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__received)
-            opts="-a -p -l -c -s -j -h --family --count --age --rejected --pre-policy --limit --prefix --longer --origin-asn --community --large-community --rpki-state --aspa-state --as-path-contains --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --help"
+            opts="-a -p -l -c -s -j -h --family --count --age --rejected --pre-policy --limit --prefix --longer --origin-asn --community --large-community --rpki-state --aspa-state --as-path-contains --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14114,6 +14202,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "auto always never" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -14122,7 +14214,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__rtc)
-            opts="-s -j -h --neighbor --limit --page-token --route-target --origin-as --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help received advertised help"
+            opts="-s -j -h --neighbor --limit --page-token --route-target --origin-as --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help received advertised help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14180,6 +14272,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "1" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -14188,7 +14284,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__rtc__subcmd__advertised)
-            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --limit --page-token --route-target --origin-as --help"
+            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --limit --page-token --route-target --origin-as --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14239,6 +14335,10 @@ _rbgp() {
                     return 0
                     ;;
                 --origin-as)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vrf)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -14306,7 +14406,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__rtc__subcmd__received)
-            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --limit --page-token --route-target --origin-as --help"
+            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --limit --page-token --route-target --origin-as --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14360,6 +14460,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -14368,7 +14472,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__vpn)
-            opts="-a -l -s -j -h --family --neighbor --limit --page-token --prefix --longer --rd --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help received advertised help"
+            opts="-a -l -s -j -h --family --neighbor --limit --page-token --prefix --longer --rd --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --vrf --help received advertised help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14434,6 +14538,10 @@ _rbgp() {
                     COMPREPLY=($(compgen -W "1" -- "${cur}"))
                     return 0
                     ;;
+                --vrf)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -14442,7 +14550,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__vpn__subcmd__advertised)
-            opts="-s -j -a -l -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --family --limit --page-token --prefix --longer --rd --help"
+            opts="-s -j -a -l -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --family --limit --page-token --prefix --longer --rd --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14501,6 +14609,10 @@ _rbgp() {
                     return 0
                     ;;
                 --rd)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vrf)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -14568,7 +14680,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__vpn__subcmd__received)
-            opts="-s -j -a -l -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --family --limit --page-token --prefix --longer --rd --help"
+            opts="-s -j -a -l -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --family --limit --page-token --prefix --longer --rd --vrf --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14627,6 +14739,10 @@ _rbgp() {
                     return 0
                     ;;
                 --rd)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vrf)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

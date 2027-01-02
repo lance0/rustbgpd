@@ -7366,6 +7366,7 @@ async fn run<T>(
         injection_leases: Arc::clone(&injection_leases),
         rib_readiness_tx: rib_readiness_tx.clone(),
         rib_summary_tx,
+        vrf_ribs: Arc::default(),
         validation_snapshot: {
             let rx = validation_watch_rx.clone();
             // Clone the table Arcs while the watch borrow is scoped to this

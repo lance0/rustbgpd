@@ -1,7 +1,7 @@
 //! gRPC neighbor service — add, remove, enable, disable, and list BGP peers.
 
 use rustbgpd_rib::{PeerId, PeerScope};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -101,6 +101,8 @@ pub struct NeighborService {
     config_mutation_gate: Option<ConfigMutationGateFn>,
     settlement: Option<(RuntimeConfigSettlementWatchdog, DaemonGate)>,
     owned_actor_timeout: Duration,
+    /// The RIBs of the VRFs, for the neighbors in them.
+    vrf_ribs: crate::rib_service::VrfRibs,
     /// Published managed-peer roster, for the scoped candidates a bare
     /// link-local selector's error names.
     roster: Option<crate::import_roster::ImportRosterReader>,
@@ -153,6 +155,7 @@ impl NeighborService {
             config_mutation_gate,
             settlement: None,
             owned_actor_timeout: OWNED_NEIGHBOR_ACTOR_TIMEOUT,
+            vrf_ribs: crate::rib_service::VrfRibs::default(),
             roster: None,
         }
     }
@@ -161,16 +164,13 @@ impl NeighborService {
     #[must_use]
     /// The RIB identity of the managed neighbor `info` describes.
     fn rib_peer(&self, info: &PeerInfo) -> PeerId {
-        crate::peer_selector::rib_peer(
-            self.roster.as_ref(),
-            info.address,
-            info.interface.as_deref(),
-        )
+        let (interface, vrf) = (info.interface.clone(), info.vrf.clone());
+        self.rib_peer_for(&PeerKey::new(info.address, interface, vrf))
     }
 
     /// The RIB identity of the managed neighbor `key`.
     fn rib_peer_for(&self, key: &PeerKey) -> PeerId {
-        crate::peer_selector::rib_peer(self.roster.as_ref(), key.address, key.interface.as_deref())
+        crate::peer_selector::rib_peer(self.roster.as_ref(), key)
     }
 
     /// Whether startup has yet to install the configured neighbors.
@@ -204,6 +204,111 @@ impl NeighborService {
     pub fn with_operator_queries(mut self, tx: mpsc::Sender<EnqueuedOperatorQuery>) -> Self {
         self.operator_tx = Some(tx);
         self
+    }
+
+    /// Report the neighbors in VRFs from their own RIBs.
+    #[must_use]
+    pub fn with_vrf_ribs(mut self, vrf_ribs: crate::rib_service::VrfRibs) -> Self {
+        self.vrf_ribs = vrf_ribs;
+        self
+    }
+
+    /// [`Self::vrf_neighbor_states`] with each row's place in the list: after a
+    /// global neighbor at the same address, by VRF name.
+    async fn vrf_neighbor_rows(
+        &self,
+        infos: &[PeerInfo],
+    ) -> Result<Vec<(NeighborPageKey, proto::NeighborState)>, Status> {
+        let states = self.vrf_neighbor_states(infos).await?;
+        let rows = infos.iter().zip(states).map(|(info, state)| {
+            let interface = info.interface.clone().unwrap_or_default();
+            let vrf = info.vrf.as_deref().unwrap_or_default().to_string();
+            ((0, Some(info.address), interface, vrf), state)
+        });
+        Ok(rows.collect())
+    }
+
+    /// The rows of `infos`, neighbors in VRFs. Each VRF's RIB answers for its
+    /// own; one that does not answer leaves its rows without route counts.
+    async fn vrf_neighbor_states(
+        &self,
+        infos: &[PeerInfo],
+    ) -> Result<Vec<proto::NeighborState>, Status> {
+        let mut states: Vec<_> = infos.iter().map(peer_info_to_proto).collect();
+        let mut members: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (index, info) in infos.iter().enumerate() {
+            members
+                .entry(info.vrf.as_deref().unwrap_or_default())
+                .or_default()
+                .push(index);
+        }
+        let reads = members.iter().map(|(vrf, members)| async {
+            let lanes = self
+                .vrf_ribs
+                .get(*vrf)
+                .ok_or_else(crate::actor_read::roster_pending)?;
+            let peers = members.iter().map(|index| self.rib_peer(&infos[*index]));
+            let (rib, summaries) = (&lanes.queries, Some(&lanes.summaries));
+            let peers: Vec<_> = peers.collect();
+            query_neighbor_rib_snapshots(rib, summaries, peers, None, RetainedRows::None).await
+        });
+        let replies = futures::future::join_all(reads).await;
+        for (members, reply) in members.values().zip(replies) {
+            match reply {
+                Ok(reply) if reply.snapshots.len() == members.len() => {
+                    for (index, snapshot) in members.iter().zip(&reply.snapshots) {
+                        apply_rib_snapshot(&mut states[*index], snapshot);
+                    }
+                }
+                Ok(_) => {
+                    return Err(Status::internal(
+                        "RIB snapshot did not include every requested neighbor",
+                    ));
+                }
+                Err(error) => {
+                    let missing = missing_summary(error)?;
+                    for index in members {
+                        states[*index].rib_status = missing.into();
+                        states[*index].gr_retention_available = Some(false);
+                    }
+                }
+            }
+        }
+        Ok(states)
+    }
+
+    /// [`proto::neighbor_service_server::NeighborService::get_neighbor_state`]
+    /// for the neighbor of `vrf` at the request's address.
+    async fn get_vrf_neighbor_state(
+        &self,
+        req: &proto::GetNeighborStateRequest,
+        vrf: &str,
+    ) -> Result<proto::NeighborState, Status> {
+        if !req.compare_address.is_empty() {
+            return Err(Status::invalid_argument(
+                "compare_address is not available for a neighbor in a VRF",
+            ));
+        }
+        let pending = self.initial_roster_pending();
+        let peer =
+            crate::peer_selector::neighbor_in_vrf("address", &req.address, &req.interface, vrf)?;
+        let info =
+            peer_manager_operator_read(&self.peer_mgr_tx, self.operator_tx.as_ref(), |reply| {
+                PeerManagerOperatorQuery::GetPeerState {
+                    peer: peer.clone(),
+                    reply,
+                }
+            })
+            .await?;
+        let Some(info) = info else {
+            return Err(if pending {
+                crate::actor_read::roster_pending()
+            } else {
+                Status::not_found(format!("peer {peer} not found"))
+            });
+        };
+        let mut states = self.vrf_neighbor_states(&[info]).await?;
+        Ok(states.remove(0))
     }
 
     /// Attach the lane that serves neighbor reads during RIB replacement.
@@ -835,6 +940,11 @@ pub(crate) fn parse_presence_aware_create(
     let config = intent
         .config
         .ok_or_else(|| Status::invalid_argument("intent.config is required"))?;
+    if config.vrf.is_some() {
+        return Err(Status::invalid_argument(
+            "a neighbor in a VRF is added in the configuration file, not with AddNeighbor",
+        ));
+    }
     let mask = intent
         .override_mask
         .ok_or_else(|| Status::invalid_argument("intent.override_mask is required"))?;
@@ -1196,6 +1306,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
             info.address.to_string()
         },
         interface: info.interface.clone().unwrap_or_default(),
+        vrf: info.vrf.as_deref().map(str::to_owned),
         // The configured intent round-trips: a non-numeric mode reports 0,
         // never the resolved or negotiated number.
         remote_asn: match info.remote_asn_mode {
@@ -1719,7 +1830,17 @@ impl NeighborService {
     /// forms: an empty address with an interface, or a scoped `fe80::x%IF`
     /// that no neighbor has exactly, selects that interface's interface-only
     /// neighbor through its bound address.
-    async fn select_neighbor(&self, address: &str, interface: &str) -> Result<PeerKey, Status> {
+    ///
+    /// With `vrf`, the neighbor of that VRF at the address.
+    async fn select_neighbor(
+        &self,
+        address: &str,
+        interface: &str,
+        vrf: Option<&String>,
+    ) -> Result<PeerKey, Status> {
+        if let Some(vrf) = crate::peer_selector::vrf_of_request(vrf)? {
+            return crate::peer_selector::neighbor_in_vrf("address", address, interface, vrf);
+        }
         let interface = interface.trim();
         let row = if address.is_empty() {
             if interface.is_empty() {
@@ -1763,21 +1884,26 @@ fn peer_key(
     crate::peer_selector::require_neighbor("address", address, interface, roster)
 }
 
-fn encode_neighbor_page_key(key: &(u8, Option<IpAddr>, String)) -> String {
+fn encode_neighbor_page_key(key: &NeighborPageKey) -> String {
     let addr = key.1.map_or_else(String::new, |ip| ip.to_string());
-    format!(
-        "{}~{addr}~{}",
-        key.0,
-        crate::list_page::hex_encode(key.2.as_bytes())
-    )
+    let hex = |text: &str| crate::list_page::hex_encode(text.as_bytes());
+    let mut encoded = format!("{}~{addr}~{}", key.0, hex(&key.2));
+    if !key.3.is_empty() {
+        encoded = format!("{encoded}~{}", hex(&key.3));
+    }
+    encoded
 }
 
-fn decode_neighbor_page_key(value: &str) -> Result<(u8, Option<IpAddr>, String), Status> {
+fn decode_neighbor_page_key(value: &str) -> Result<NeighborPageKey, Status> {
     let invalid = || Status::invalid_argument("invalid page_token");
     let mut parts = value.split('~');
-    let (Some(kind), Some(addr), Some(iface_hex), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    let (Some(kind), Some(addr), Some(iface_hex), vrf_hex, None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
         return Err(invalid());
     };
     let kind: u8 = kind.parse().map_err(|_| invalid())?;
@@ -1787,10 +1913,16 @@ fn decode_neighbor_page_key(value: &str) -> Result<(u8, Option<IpAddr>, String),
         _ => return Err(invalid()),
     };
     let iface = crate::list_page::decode_string_key(iface_hex)?;
-    Ok((kind, addr, iface))
+    let vrf = match vrf_hex {
+        None => String::new(),
+        Some("") => return Err(invalid()),
+        Some(hex) => crate::list_page::decode_string_key(hex)?,
+    };
+    Ok((kind, addr, iface, vrf))
 }
 
-type NeighborPageKey = (u8, Option<IpAddr>, String);
+/// Kind, address, interface and VRF (empty for the global table).
+type NeighborPageKey = (u8, Option<IpAddr>, String, String);
 
 fn finalize_neighbor_list_page(
     keyed: Vec<(NeighborPageKey, proto::NeighborState)>,
@@ -1893,7 +2025,9 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
                 Err(interface),
             )
         } else {
-            let peer = self.select_neighbor(&req.address, &req.interface).await?;
+            let peer = self
+                .select_neighbor(&req.address, &req.interface, None)
+                .await?;
             (OwnedNeighborMutation::Delete(peer.clone()), Ok(peer))
         };
 
@@ -1954,6 +2088,8 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
                 PeerManagerOperatorQuery::ListPeers { reply }
             })
             .await?;
+        let (in_vrf, infos): (Vec<_>, Vec<_>) =
+            infos.into_iter().partition(|info| info.vrf.is_some());
         // Interface-only neighbors with no bound address have no RIB
         // identity: they follow the addressed rows, by interface.
         let (mut unbound, mut infos): (Vec<PeerInfo>, Vec<PeerInfo>) =
@@ -1997,33 +2133,36 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
                     0,
                     Some(info.address),
                     info.interface.clone().unwrap_or_default(),
+                    String::new(),
                 ),
                 state,
             ));
         }
-        if !retained.is_empty() {
-            // Merge the retention-only rows into (address, interface) order.
-            // The listed neighbors' own are gone, so no (address, interface)
-            // pair appears twice.
-            for snapshot in &retained {
-                keyed.push((
-                    (
-                        0,
-                        Some(peer_scope.addr(snapshot.peer)),
-                        peer_scope
-                            .endpoint(snapshot.peer)
-                            .and_then(|endpoint| endpoint.interface)
-                            .map(|interface| interface.to_string())
-                            .unwrap_or_default(),
-                    ),
-                    retention_only_neighbor(snapshot, &peer_scope),
-                ));
-            }
-            keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
+        // The listed neighbors' own retained rows are gone, so no (address,
+        // interface) pair appears twice in a table.
+        for snapshot in &retained {
+            keyed.push((
+                (
+                    0,
+                    Some(peer_scope.addr(snapshot.peer)),
+                    peer_scope
+                        .endpoint(snapshot.peer)
+                        .and_then(|endpoint| endpoint.interface)
+                        .map(|interface| interface.to_string())
+                        .unwrap_or_default(),
+                    String::new(),
+                ),
+                retention_only_neighbor(snapshot, &peer_scope),
+            ));
         }
+        if !in_vrf.is_empty() {
+            keyed.extend(self.vrf_neighbor_rows(&in_vrf).await?);
+        }
+        keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
         for info in &unbound {
             let state = peer_info_to_proto(info);
-            keyed.push(((1, None, info.interface.clone().unwrap_or_default()), state));
+            let interface = info.interface.clone().unwrap_or_default();
+            keyed.push(((1, None, interface, String::new()), state));
         }
 
         Ok(Response::new(finalize_neighbor_list_page(
@@ -2044,6 +2183,10 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             return Err(Status::invalid_argument(
                 "compare_interface requires compare_address",
             ));
+        }
+        if let Some(vrf) = crate::peer_selector::vrf_of_request(req.vrf.as_ref())? {
+            let state = self.get_vrf_neighbor_state(&req, vrf).await?;
+            return Ok(Response::new(state));
         }
         // Interface selection can await ListPeers while startup completes.
         let initial_roster_pending = self.initial_roster_pending();
@@ -2187,10 +2330,16 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         let req = request.get_ref();
         set_request_target(
             &request,
-            &[("peer", &req.address), ("interface", &req.interface)],
+            &[
+                ("peer", &req.address),
+                ("interface", &req.interface),
+                ("vrf", &req.vrf.as_deref().unwrap_or_default()),
+            ],
         );
         let req = request.into_inner();
-        let peer = self.select_neighbor(&req.address, &req.interface).await?;
+        let peer = self
+            .select_neighbor(&req.address, &req.interface, req.vrf.as_ref())
+            .await?;
 
         crate::dampening_control::enable_peer_owned(
             self.peer_mgr_tx.clone(),
@@ -2215,10 +2364,16 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         let req = request.get_ref();
         set_request_target(
             &request,
-            &[("peer", &req.address), ("interface", &req.interface)],
+            &[
+                ("peer", &req.address),
+                ("interface", &req.interface),
+                ("vrf", &req.vrf.as_deref().unwrap_or_default()),
+            ],
         );
         let req = request.into_inner();
-        let peer = self.select_neighbor(&req.address, &req.interface).await?;
+        let peer = self
+            .select_neighbor(&req.address, &req.interface, req.vrf.as_ref())
+            .await?;
 
         // Empty means "all configured families" — pass empty vec through.
         // Transport filters to negotiated families before sending.
@@ -2249,10 +2404,16 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         let req = request.get_ref();
         set_request_target(
             &request,
-            &[("peer", &req.address), ("interface", &req.interface)],
+            &[
+                ("peer", &req.address),
+                ("interface", &req.interface),
+                ("vrf", &req.vrf.as_deref().unwrap_or_default()),
+            ],
         );
         let req = request.into_inner();
-        let peer = self.select_neighbor(&req.address, &req.interface).await?;
+        let peer = self
+            .select_neighbor(&req.address, &req.interface, req.vrf.as_ref())
+            .await?;
 
         peer_manager_request(&self.peer_mgr_tx, |reply| {
             PeerManagerCommand::RefreshOutbound { peer, reply }
@@ -2278,7 +2439,9 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             &[("peer", &req.address), ("interface", &req.interface)],
         );
         let req = request.into_inner();
-        let peer = self.select_neighbor(&req.address, &req.interface).await?;
+        let peer = self
+            .select_neighbor(&req.address, &req.interface, None)
+            .await?;
 
         peer_manager_request(&self.peer_mgr_tx, |reply| {
             PeerManagerCommand::ReplayOutbound { peer, reply }
@@ -2301,10 +2464,16 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         let req = request.get_ref();
         set_request_target(
             &request,
-            &[("peer", &req.address), ("interface", &req.interface)],
+            &[
+                ("peer", &req.address),
+                ("interface", &req.interface),
+                ("vrf", &req.vrf.as_deref().unwrap_or_default()),
+            ],
         );
         let req = request.into_inner();
-        let peer = self.select_neighbor(&req.address, &req.interface).await?;
+        let peer = self
+            .select_neighbor(&req.address, &req.interface, req.vrf.as_ref())
+            .await?;
         let reason = shutdown_communication(&req.reason);
 
         peer_manager_request(&self.peer_mgr_tx, |reply| PeerManagerCommand::DisablePeer {
@@ -2339,10 +2508,16 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         let req = request.get_ref();
         set_request_target(
             &request,
-            &[("peer", &req.address), ("interface", &req.interface)],
+            &[
+                ("peer", &req.address),
+                ("interface", &req.interface),
+                ("vrf", &req.vrf.as_deref().unwrap_or_default()),
+            ],
         );
         let req = request.into_inner();
-        let peer = self.select_neighbor(&req.address, &req.interface).await?;
+        let peer = self
+            .select_neighbor(&req.address, &req.interface, req.vrf.as_ref())
+            .await?;
         let reason = shutdown_communication(&req.reason);
 
         peer_manager_request(&self.peer_mgr_tx, |reply| PeerManagerCommand::ResetPeer {
@@ -2516,12 +2691,13 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         }
         let req = request.get_ref();
         // Without a selector the call acts on every neighbor.
-        let every = req.address.is_empty() && req.interface.trim().is_empty();
+        let every = req.address.is_empty() && req.interface.trim().is_empty() && req.vrf.is_none();
         set_request_target(
             &request,
             &[
                 ("peer", if every { &"all" } else { &req.address }),
                 ("interface", &req.interface),
+                ("vrf", &req.vrf.as_deref().unwrap_or_default()),
                 ("enabled", &req.enabled),
             ],
         );
@@ -2529,10 +2705,14 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         // An empty address and interface means every currently-managed peer
         // (planned maintenance on the whole router). Any other selector names
         // one neighbor, including an interface-only one by its interface.
-        let peer = if req.address.is_empty() && req.interface.trim().is_empty() {
+        let peer = if req.address.is_empty() && req.interface.trim().is_empty() && req.vrf.is_none()
+        {
             None
         } else {
-            Some(self.select_neighbor(&req.address, &req.interface).await?)
+            Some(
+                self.select_neighbor(&req.address, &req.interface, req.vrf.as_ref())
+                    .await?,
+            )
         };
 
         peer_manager_request(&self.peer_mgr_tx, |reply| {
@@ -4034,6 +4214,7 @@ mod tests {
             // SetGracefulShutdown { peer: None }.
             let error = svc
                 .set_graceful_shutdown(Request::new(proto::SetGracefulShutdownRequest {
+                    vrf: None,
                     address: String::new(),
                     interface: interface.into(),
                     enabled: true,
@@ -4091,6 +4272,7 @@ mod tests {
             });
             let error = svc
                 .set_graceful_shutdown(Request::new(proto::SetGracefulShutdownRequest {
+                    vrf: None,
                     address: "10.0.0.2".into(),
                     interface: String::new(),
                     enabled: true,
@@ -4357,6 +4539,7 @@ mod tests {
         match action {
             SelectorAction::Enable => svc
                 .enable_neighbor(Request::new(proto::EnableNeighborRequest {
+                    vrf: None,
                     address: String::new(),
                     interface,
                 }))
@@ -4364,6 +4547,7 @@ mod tests {
                 .map(|_| ()),
             SelectorAction::Disable => svc
                 .disable_neighbor(Request::new(proto::DisableNeighborRequest {
+                    vrf: None,
                     address: String::new(),
                     reason: String::new(),
                     interface,
@@ -4372,6 +4556,7 @@ mod tests {
                 .map(|_| ()),
             SelectorAction::Reset => svc
                 .reset_neighbor(Request::new(proto::ResetNeighborRequest {
+                    vrf: None,
                     address: String::new(),
                     reason: String::new(),
                     interface,
@@ -4380,6 +4565,7 @@ mod tests {
                 .map(|_| ()),
             SelectorAction::SoftResetIn => svc
                 .soft_reset_in(Request::new(proto::SoftResetInRequest {
+                    vrf: None,
                     address: String::new(),
                     families: Vec::new(),
                     interface,
@@ -4388,6 +4574,7 @@ mod tests {
                 .map(|_| ()),
             SelectorAction::RefreshOutbound => svc
                 .refresh_outbound(Request::new(proto::RefreshOutboundRequest {
+                    vrf: None,
                     address: String::new(),
                     interface,
                 }))
@@ -4402,6 +4589,7 @@ mod tests {
                 .map(|_| ()),
             SelectorAction::SetGracefulShutdown => svc
                 .set_graceful_shutdown(Request::new(proto::SetGracefulShutdownRequest {
+                    vrf: None,
                     address: String::new(),
                     enabled: true,
                     interface,
@@ -4684,6 +4872,7 @@ mod tests {
             let (rib_tx, mut rib_rx) = mpsc::channel(1);
             let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None);
             let request = Request::new(proto::GetNeighborStateRequest {
+                vrf: None,
                 address: address.into(),
                 interface: interface.into(),
                 compare_address: compare_address.into(),
@@ -5520,6 +5709,7 @@ mod tests {
 
         let err = svc
             .enable_neighbor(Request::new(proto::EnableNeighborRequest {
+                vrf: None,
                 address: "10.0.0.2".into(),
                 interface: String::new(),
             }))
@@ -5529,6 +5719,7 @@ mod tests {
 
         let err = svc
             .disable_neighbor(Request::new(proto::DisableNeighborRequest {
+                vrf: None,
                 address: "10.0.0.2".into(),
                 interface: String::new(),
                 reason: "maintenance".into(),
@@ -5539,6 +5730,7 @@ mod tests {
 
         let err = svc
             .reset_neighbor(Request::new(proto::ResetNeighborRequest {
+                vrf: None,
                 address: "10.0.0.2".into(),
                 interface: String::new(),
                 reason: "maintenance".into(),
@@ -5549,6 +5741,7 @@ mod tests {
 
         let err = svc
             .soft_reset_in(Request::new(proto::SoftResetInRequest {
+                vrf: None,
                 address: "10.0.0.2".into(),
                 interface: String::new(),
                 families: Vec::new(),
@@ -5559,6 +5752,7 @@ mod tests {
 
         let err = svc
             .refresh_outbound(Request::new(proto::RefreshOutboundRequest {
+                vrf: None,
                 address: "10.0.0.2".into(),
                 interface: String::new(),
             }))
@@ -5577,6 +5771,7 @@ mod tests {
 
         let err = svc
             .set_graceful_shutdown(Request::new(proto::SetGracefulShutdownRequest {
+                vrf: None,
                 address: "10.0.0.2".into(),
                 interface: String::new(),
                 enabled: true,
@@ -5668,6 +5863,7 @@ mod tests {
         });
 
         let req = Request::new(proto::SoftResetInRequest {
+            vrf: None,
             address: "10.0.0.2".into(),
             interface: String::new(),
             families: vec![
@@ -5725,6 +5921,7 @@ mod tests {
         });
 
         svc.reset_neighbor(Request::new(proto::ResetNeighborRequest {
+            vrf: None,
             address: "fe80::2".into(),
             interface: "eth1".into(),
             reason: "maintenance window".into(),
@@ -5734,6 +5931,7 @@ mod tests {
 
         let err = svc
             .reset_neighbor(Request::new(proto::ResetNeighborRequest {
+                vrf: None,
                 address: "10.0.0.2".into(),
                 interface: String::new(),
                 reason: String::new(),
@@ -5744,6 +5942,7 @@ mod tests {
 
         let err = svc
             .reset_neighbor(Request::new(proto::ResetNeighborRequest {
+                vrf: None,
                 address: "10.0.0.3".into(),
                 interface: String::new(),
                 reason: String::new(),
@@ -5774,6 +5973,7 @@ mod tests {
 
         let response = svc
             .refresh_outbound(Request::new(proto::RefreshOutboundRequest {
+                vrf: None,
                 address: "fe80::2".into(),
                 interface: "eth1".into(),
             }))
@@ -8109,6 +8309,136 @@ mod tests {
         ] {
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
         }
+    }
+
+    /// Three neighbors at one address: each has its own row, route counts of
+    /// its own table and a place in the pages. A VRF whose RIB is stuck costs
+    /// only its own rows their counts.
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one peer manager and three RIBs serve the list and the single reads"
+    )]
+    async fn neighbors_at_one_address_are_listed_by_vrf() {
+        let address: IpAddr = "192.0.2.1".parse().unwrap();
+        let tables = [None, Some("blue"), Some("red")];
+        let peers =
+            tables.map(|vrf| PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(address, None, vrf)));
+        let rows = tables.iter().zip(peers).map(|(vrf, peer)| {
+            let mut row = roster_peer(address, peer);
+            row.key.vrf = vrf.map(Into::into);
+            row
+        });
+        let publisher = crate::import_roster::test_support::publisher(rows.collect(), vec![]);
+
+        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let info = |vrf: Option<std::sync::Arc<str>>| PeerInfo {
+                vrf,
+                ..peer_info(address)
+            };
+            while let Some(command) = peer_rx.recv().await {
+                match command {
+                    PeerManagerCommand::ListPeers { reply } => {
+                        let rows = tables.iter().rev();
+                        let rows = rows.map(|vrf| info(vrf.map(Into::into)));
+                        let _ = reply.send(rows.collect());
+                    }
+                    PeerManagerCommand::GetPeerState { peer, reply } => {
+                        let known = tables.contains(&peer.vrf.as_deref());
+                        let _ = reply.send(known.then(|| info(peer.vrf.clone())));
+                    }
+                    _ => panic!("only reads are sent"),
+                }
+            }
+        });
+        let answer = |peers: &[PeerId], own: PeerId, count: usize| {
+            assert_eq!(peers, [own], "each RIB is asked for its own neighbor");
+            let mut snapshot = crate::test_support::neighbor_rib_snapshot(own);
+            snapshot.advertised_count = count;
+            NeighborRibSnapshotResponse {
+                snapshots: vec![snapshot],
+                retained: Vec::new(),
+                comparison: None,
+                peer_scope: PeerScope::capture(),
+            }
+        };
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            while let Some(update) = rib_rx.recv().await {
+                let RibUpdate::QueryNeighborRibSnapshots {
+                    peers: asked,
+                    reply,
+                    ..
+                } = update
+                else {
+                    panic!("only snapshots are read");
+                };
+                let _ = reply.send(answer(&asked, peers[0], 10));
+            }
+        });
+        let (blue_tx, mut blue_rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            while let Some(query) = blue_rx.recv().await {
+                let RibSummaryQuery::NeighborRibSnapshots {
+                    peers: asked,
+                    reply,
+                    ..
+                } = query;
+                let _ = reply.send(answer(&asked, peers[1], 20));
+            }
+        });
+        let (red_tx, _red_rx) = mpsc::channel(16);
+        let lanes = [("blue", blue_tx), ("red", red_tx)].map(|(name, summaries)| {
+            let queries = mpsc::channel(1).0;
+            let lanes = crate::rib_service::VrfRibLanes { queries, summaries };
+            (std::sync::Arc::from(name), lanes)
+        });
+        let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None)
+            .with_peer_roster(publisher.reader())
+            .with_vrf_ribs(std::sync::Arc::new(lanes.into()));
+
+        let mut listed = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let request = proto::ListNeighborsRequest {
+                page_size: 1,
+                page_token,
+            };
+            let page = svc.list_neighbors(Request::new(request)).await;
+            let page = page.unwrap().into_inner();
+            assert_eq!((page.total_count, page.neighbors.len()), (3, 1));
+            listed.extend(page.neighbors);
+            page_token = page.next_page_token;
+            if page_token.is_empty() {
+                break;
+            }
+        }
+        let seen: Vec<_> = (listed.iter())
+            .map(|row| (row.vrf(), row.observed_prefixes_sent()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (None, Some(10)),
+                (Some("blue"), Some(20)),
+                (Some("red"), None)
+            ]
+        );
+
+        let get = async |vrf: Option<&str>| {
+            let request = proto::GetNeighborStateRequest {
+                address: address.to_string(),
+                vrf: vrf.map(Into::into),
+                ..Default::default()
+            };
+            let state = svc.get_neighbor_state(Request::new(request)).await;
+            state.map(tonic::Response::into_inner)
+        };
+        assert_eq!(get(None).await.unwrap(), listed[0]);
+        assert_eq!(get(Some("blue")).await.unwrap(), listed[1]);
+        let unknown = get(Some("green")).await.unwrap_err();
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]

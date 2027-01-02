@@ -67,6 +67,16 @@ impl PeerKey {
         )
     }
 
+    /// How log lines name the neighbor in their `peer` field: the address,
+    /// after the VRF if it is in one.
+    #[must_use]
+    pub fn log_name(&self) -> String {
+        match &self.vrf {
+            None => self.address.to_string(),
+            Some(_) => self.label(),
+        }
+    }
+
     /// The RIB endpoint this key names: the key that configured
     /// per-neighbor RIB state (outbound limits, conditional attachments)
     /// uses.
@@ -86,6 +96,16 @@ impl PeerKey {
         label
             .and_then(|label| label.split_once('%'))
             .map_or("", |(_, interface)| interface)
+    }
+
+    /// The VRF in an operator label rendered by [`Self::label`]
+    /// (`vrf=name/address`); `None` for a neighbor of the global table.
+    #[must_use]
+    pub fn label_vrf(label: Option<&str>) -> Option<&str> {
+        let (vrf, _) = label?
+            .strip_prefix(rustbgpd_telemetry::VRF_LABEL_PREFIX)?
+            .split_once('/')?;
+        Some(vrf)
     }
 
     /// Whether an event recorded for `address` with operator label `label`
@@ -3435,6 +3455,10 @@ mod tests {
             for other in &keys {
                 let label = other.label();
                 assert_eq!(key.names_event(address, Some(&label)), key == other);
+                assert_eq!(
+                    super::PeerKey::label_vrf(Some(&label)),
+                    other.vrf.as_deref()
+                );
             }
         }
         assert!(keys[0].names_event(address, None));

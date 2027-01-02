@@ -194,9 +194,11 @@ pub async fn run(connection: Connection, interval: u64, no_color: bool) -> Resul
                     query,
                 } => {
                     let Some(peer_address) = app.request_peer(&peer_address) else {
-                        app.rib_unavailable(
-                            "the interface-only neighbor has no learned address yet",
-                        );
+                        app.rib_unavailable(if peer_address.starts_with("vrf=") {
+                            "use `rbgp rib --vrf` for the routes of a neighbor in a VRF"
+                        } else {
+                            "the interface-only neighbor has no learned address yet"
+                        });
                         continue;
                     };
                     let Some(request_id) =

@@ -181,6 +181,7 @@ fn json_neighbor(n: &crate::proto::NeighborState) -> JsonNeighbor {
     JsonNeighbor {
         address: cfg.map(|c| c.address.clone()).unwrap_or_default(),
         interface: cfg.map(|c| c.interface.clone()).unwrap_or_default(),
+        vrf: cfg.and_then(|c| c.vrf.clone()),
         local_address: cfg
             .and_then(|c| c.local_address.as_deref())
             .filter(|addr| !addr.is_empty())
@@ -283,6 +284,28 @@ enum NeighborListView {
     Json(Vec<JsonNeighbor>),
     Empty(String),
     Table(Vec<crate::proto::NeighborState>),
+}
+
+impl NeighborListView {
+    /// The neighbors of `vrf` only, when one is given.
+    fn in_vrf(self, vrf: Option<&str>) -> Self {
+        let Some(vrf) = vrf else { return self };
+        match self {
+            Self::Json(mut rows) => {
+                rows.retain(|row| row.vrf.as_deref() == Some(vrf));
+                Self::Json(rows)
+            }
+            Self::Table(mut rows) => {
+                rows.retain(|row| row.vrf() == Some(vrf));
+                if rows.is_empty() {
+                    Self::Empty(format!("no matching neighbors in VRF {vrf}"))
+                } else {
+                    Self::Table(rows)
+                }
+            }
+            Self::Empty(_) => Self::Empty(format!("no matching neighbors in VRF {vrf}")),
+        }
+    }
 }
 
 async fn neighbor_list_view(
@@ -416,14 +439,17 @@ async fn fetch_dynamic_neighbor_ranges(
     Ok(ranges)
 }
 
+/// `vrf` lists the neighbors of that VRF only.
 pub async fn list(
     connection: Connection,
+    vrf: Option<&str>,
     json: bool,
     wide: bool,
     state: Option<NeighborStateFilter>,
     peer_group: Option<&str>,
 ) -> Result<(), CliError> {
-    match neighbor_list_view_filtered(connection, json, state, peer_group).await? {
+    let view = neighbor_list_view_filtered(connection, json, state, peer_group).await?;
+    match view.in_vrf(vrf) {
         // `--wide` is display-only: JSON is unaffected by it and may omit
         // optional false healthy-state fields.
         NeighborListView::Json(out) => output::print_json_pretty(&out)?,
@@ -447,7 +473,8 @@ pub async fn list(
 pub(crate) fn rejected_only_note(state: &crate::proto::NeighborState) -> Option<String> {
     let rejected = state.rejected_routes_retained.filter(|count| *count > 0)?;
     let config = state.config.as_ref()?;
-    if state.stale || state.prefixes_received > 0 {
+    // The rejected routes of a neighbor in a VRF cannot be listed.
+    if state.stale || state.prefixes_received > 0 || config.vrf.is_some() {
         return None;
     }
     let address = if config.address.is_empty() {
@@ -537,6 +564,7 @@ enum NeighborShow {
 async fn query_neighbor(
     connection: Connection,
     address: &str,
+    vrf: Option<&str>,
     compare: Option<&str>,
 ) -> Result<NeighborShow, CliError> {
     let mut client = connection.neighbor_listing_client();
@@ -550,6 +578,7 @@ async fn query_neighbor(
             interface,
             compare_address,
             compare_interface,
+            vrf: vrf.map(Into::into),
         }),
     )
     .await?
@@ -582,7 +611,7 @@ pub(super) async fn states(
             NeighborListView::Empty(_) | NeighborListView::Json(_) => Ok(Vec::new()),
         };
     };
-    match query_neighbor(connection, address, None).await? {
+    match query_neighbor(connection, address, None, None).await? {
         NeighborShow::Detail(state) => Ok(vec![*state]),
         NeighborShow::Comparison(_) => unreachable!("no comparison was requested"),
     }
@@ -676,6 +705,7 @@ fn json_neighbor_detail(n: &crate::proto::NeighborState) -> JsonNeighborDetail {
     JsonNeighborDetail {
         address: cfg.map(|c| c.address.clone()).unwrap_or_default(),
         interface: cfg.map(|c| c.interface.clone()).unwrap_or_default(),
+        vrf: cfg.and_then(|c| c.vrf.clone()),
         local_address: cfg
             .and_then(|c| c.local_address.as_deref())
             .filter(|addr| !addr.is_empty())
@@ -852,10 +882,11 @@ fn json_neighbor_detail(n: &crate::proto::NeighborState) -> JsonNeighborDetail {
 pub async fn show(
     connection: Connection,
     address: &str,
+    vrf: Option<&str>,
     compare: Option<&str>,
     json: bool,
 ) -> Result<(), CliError> {
-    let n = match query_neighbor(connection, address, compare).await? {
+    let n = match query_neighbor(connection, address, vrf, compare).await? {
         NeighborShow::Comparison(comparison) => {
             if json {
                 output::print_json_pretty(&comparison)?;
@@ -935,6 +966,9 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     let interface = cfg.map(|c| c.interface.as_str()).unwrap_or("");
     if !interface.is_empty() {
         rows.field(0, "Interface", interface);
+    }
+    if let Some(vrf) = n.vrf() {
+        rows.field(0, "VRF", vrf);
     }
     if !retained
         && let Some(local_addr) = cfg
@@ -1948,6 +1982,7 @@ fn add_neighbor_request(address: &str, opts: AddNeighborOpts) -> AddNeighborRequ
                 add_path_send_max: add_path.send_max,
                 paths_limit_receive_max: u32::from(add_path.paths_limit_receive_max),
                 max_prefix_restart_seconds: opts.max_prefix_restart_seconds,
+                vrf: None,
             }),
             override_mask: Some(prost_types::FieldMask {
                 paths: override_paths,
@@ -2095,6 +2130,41 @@ fn add_next_step(address: &str, connection_options: &str) -> String {
     }
 }
 
+/// Refuse `--vrf` on a daemon without VRF neighbors. It would ignore the
+/// request's VRF and answer for the global table: `disable` would close the
+/// global neighbor at that address. A daemon that knows the field refuses an
+/// empty one.
+pub async fn require_vrf_support(connection: &Connection) -> Result<(), CliError> {
+    let mut client =
+        NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let probe = GetNeighborStateRequest {
+        address: "192.0.2.1".into(),
+        vrf: Some(String::new()),
+        ..GetNeighborStateRequest::default()
+    };
+    match client.get_neighbor_state(probe).await {
+        Err(status) if status.code() == tonic::Code::InvalidArgument => Ok(()),
+        Err(status) if status.code() != tonic::Code::NotFound => Err(status.into()),
+        _ => Err(CliError::Argument(
+            "VRF neighbors are not supported by this daemon".into(),
+        )),
+    }
+}
+
+/// How results name a neighbor: as the daemon's logs and metrics do.
+pub(crate) fn target_label(address: &str, vrf: Option<&str>) -> String {
+    vrf.map_or_else(|| address.to_string(), |vrf| format!("vrf={vrf}/{address}"))
+}
+
+/// The arguments of `rbgp neighbor` that select the neighbor, to copy.
+fn target_arguments(address: &str, vrf: Option<&str>) -> String {
+    let address = shell_quote(address);
+    match vrf {
+        Some(vrf) => format!("{address} --vrf {}", shell_quote(vrf)),
+        None => address,
+    }
+}
+
 pub async fn delete(connection: Connection, address: &str, json: bool) -> Result<(), CliError> {
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
@@ -2117,31 +2187,39 @@ pub async fn delete(connection: Connection, address: &str, json: bool) -> Result
     )
 }
 
-pub async fn enable(connection: Connection, address: &str, json: bool) -> Result<(), CliError> {
+pub async fn enable(
+    connection: Connection,
+    address: &str,
+    vrf: Option<&str>,
+    json: bool,
+) -> Result<(), CliError> {
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
     let (address_only, interface) = split_scoped_address(address);
+    let target = target_label(address, vrf);
     mutation_rpc(
         "EnableNeighbor",
         MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp neighbor {address}`"),
+        &format!("`rbgp neighbor {}`", target_arguments(address, vrf)),
         client.enable_neighbor(EnableNeighborRequest {
             address: address_only,
             interface,
+            vrf: vrf.map(Into::into),
         }),
     )
     .await?;
     output::print_result(
         json,
         "enable_neighbor",
-        address,
-        &format!("Neighbor {address} enabled"),
+        &target,
+        &format!("Neighbor {target} enabled"),
     )
 }
 
 pub async fn disable(
     connection: Connection,
     address: &str,
+    vrf: Option<&str>,
     reason: Option<String>,
     json: bool,
     connection_options: &str,
@@ -2149,28 +2227,30 @@ pub async fn disable(
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
     let (address_only, interface) = split_scoped_address(address);
+    let target = target_label(address, vrf);
     mutation_rpc(
         "DisableNeighbor",
         MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp neighbor {address}`"),
+        &format!("`rbgp neighbor {}`", target_arguments(address, vrf)),
         client.disable_neighbor(DisableNeighborRequest {
             address: address_only,
             reason: reason.unwrap_or_default(),
             interface,
+            vrf: vrf.map(Into::into),
         }),
     )
     .await?;
     output::print_result(
         json,
         "disable_neighbor",
-        address,
-        &format!("Neighbor {address} disabled"),
+        &target,
+        &format!("Neighbor {target} disabled"),
     )?;
     output::print_next_step(
         json,
         &format!(
-            "re-enable when ready: {} enable",
-            neighbor_command(connection_options, address)
+            "re-enable when ready: rbgp{connection_options} neighbor {} enable",
+            target_arguments(address, vrf)
         ),
     );
     Ok(())
@@ -2179,34 +2259,38 @@ pub async fn disable(
 pub async fn reset(
     connection: Connection,
     address: &str,
+    vrf: Option<&str>,
     reason: Option<String>,
     json: bool,
 ) -> Result<(), CliError> {
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
     let (address_only, interface) = split_scoped_address(address);
+    let target = target_label(address, vrf);
     mutation_rpc(
         "ResetNeighbor",
         MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp neighbor {address}`"),
+        &format!("`rbgp neighbor {}`", target_arguments(address, vrf)),
         client.reset_neighbor(ResetNeighborRequest {
             address: address_only,
             reason: reason.unwrap_or_default(),
             interface,
+            vrf: vrf.map(Into::into),
         }),
     )
     .await?;
     output::print_result(
         json,
         "reset_neighbor",
-        address,
-        &format!("Neighbor {address} reset"),
+        &target,
+        &format!("Neighbor {target} reset"),
     )
 }
 
 pub async fn softreset(
     connection: Connection,
     address: &str,
+    vrf: Option<&str>,
     family: Option<String>,
     json: bool,
 ) -> Result<(), CliError> {
@@ -2218,22 +2302,24 @@ pub async fn softreset(
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
     let (address_only, interface) = split_scoped_address(address);
+    let target = target_label(address, vrf);
     mutation_rpc(
         "SoftResetIn",
         MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp neighbor {address}`"),
+        &format!("`rbgp neighbor {}`", target_arguments(address, vrf)),
         client.soft_reset_in(SoftResetInRequest {
             address: address_only,
             families,
             interface,
+            vrf: vrf.map(Into::into),
         }),
     )
     .await?;
     output::print_result(
         json,
         "refresh_inbound",
-        address,
-        &format!("Soft reset requested for {address}"),
+        &target,
+        &format!("Soft reset requested for {target}"),
     )
 }
 
@@ -2253,18 +2339,21 @@ fn refresh_outbound_message(address: &str) -> String {
 pub async fn refresh_outbound(
     connection: Connection,
     address: &str,
+    vrf: Option<&str>,
     json: bool,
 ) -> Result<(), CliError> {
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
     let (address_only, interface) = split_scoped_address(address);
+    let target = target_label(address, vrf);
     let response = mutation_rpc(
         "RefreshOutbound",
         MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp neighbor {address}`"),
+        &format!("`rbgp neighbor {}`", target_arguments(address, vrf)),
         client.refresh_outbound(RefreshOutboundRequest {
             address: address_only,
             interface,
+            vrf: vrf.map(Into::into),
         }),
     )
     .await?
@@ -2275,9 +2364,9 @@ pub async fn refresh_outbound(
         ));
     }
     if json {
-        output::print_json_pretty(&refresh_outbound_json(address, response.scheduled))
+        output::print_json_pretty(&refresh_outbound_json(&target, response.scheduled))
     } else {
-        outln!("{}", refresh_outbound_message(address))?;
+        outln!("{}", refresh_outbound_message(&target))?;
         Ok(())
     }
 }
@@ -2332,6 +2421,7 @@ pub async fn replay_outbound(
 /// named neighbor that would send one is refused instead.
 fn graceful_shutdown_request(
     peer: Option<&str>,
+    vrf: Option<String>,
     enabled: bool,
 ) -> Result<SetGracefulShutdownRequest, CliError> {
     let (address, interface) = peer.map(split_scoped_address).unwrap_or_default();
@@ -2344,6 +2434,7 @@ fn graceful_shutdown_request(
         address,
         enabled,
         interface,
+        vrf,
     })
 }
 
@@ -2353,19 +2444,22 @@ fn graceful_shutdown_request(
 pub async fn set_graceful_shutdown(
     connection: Connection,
     peer: Option<String>,
+    vrf: Option<String>,
     enabled: bool,
     json: bool,
     connection_options: &str,
 ) -> Result<(), CliError> {
-    let request = graceful_shutdown_request(peer.as_deref(), enabled)?;
+    let request = graceful_shutdown_request(peer.as_deref(), vrf.clone(), enabled)?;
+    let arguments = (peer.as_deref()).map(|peer| target_arguments(peer, vrf.as_deref()));
+    let peer = peer.map(|peer| target_label(&peer, vrf.as_deref()));
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
     mutation_rpc(
         "SetGracefulShutdown",
         MUTATION_RPC_TIMEOUT,
-        &peer.as_deref().map_or_else(
+        &arguments.as_deref().map_or_else(
             || "`rbgp neighbor`".to_string(),
-            |peer| format!("`rbgp neighbor {peer}`"),
+            |arguments| format!("`rbgp neighbor {arguments}`"),
         ),
         client.set_graceful_shutdown(request),
     )
@@ -2379,8 +2473,8 @@ pub async fn set_graceful_shutdown(
         Some(("enabled", enabled.into())),
         &format!("GRACEFUL_SHUTDOWN advertise {verb} for {scope}"),
     )?;
-    let status_cmd = match peer.as_deref() {
-        Some(peer) => neighbor_command(connection_options, peer),
+    let status_cmd = match arguments {
+        Some(arguments) => format!("rbgp{connection_options} neighbor {arguments}"),
         None => format!("rbgp{connection_options} neighbor"),
     };
     output::print_next_step(json, &format!("check session status: {status_cmd}"));
@@ -2564,6 +2658,9 @@ mod tests {
         let scoped = add_next_step("fe80::1%a;b", "");
         assert!(scoped.contains("neighbor 'fe80::1%a;b' "), "{scoped}");
         assert!(scoped.contains("watch 'fe80::1%a;b')"), "{scoped}");
+        assert_eq!(target_arguments("a;b", None), "'a;b'");
+        let in_vrf = target_arguments("fe80::1%a;b", Some("b;c"));
+        assert_eq!(in_vrf, "'fe80::1%a;b' --vrf 'b;c'");
     }
 
     #[tokio::test]
@@ -2606,16 +2703,16 @@ mod tests {
     /// and an interface name selects that interface's neighbor.
     #[test]
     fn graceful_shutdown_broadcasts_only_without_a_neighbor() {
-        let all = graceful_shutdown_request(None, true).unwrap();
+        let all = graceful_shutdown_request(None, None, true).unwrap();
         assert_eq!((all.address.as_str(), all.interface.as_str()), ("", ""));
-        let swp1 = graceful_shutdown_request(Some("swp1"), true).unwrap();
+        let swp1 = graceful_shutdown_request(Some("swp1"), None, true).unwrap();
         assert_eq!(
             (swp1.address.as_str(), swp1.interface.as_str()),
             ("", "swp1")
         );
         // Mutation-red: passing the split through sends the broadcast form.
         for empty in ["", " "] {
-            let error = graceful_shutdown_request(Some(empty), true).unwrap_err();
+            let error = graceful_shutdown_request(Some(empty), None, true).unwrap_err();
             assert!(matches!(error, CliError::Argument(_)), "{empty:?}");
         }
     }
@@ -2799,6 +2896,7 @@ mod tests {
             discovery_state: 0,
             learned_peer_address: String::new(),
             config: Some(crate::proto::NeighborConfig {
+                vrf: None,
                 remote_asn_mode: 0,
                 address: "fe80::2".to_string(),
                 remote_asn: 65002,
@@ -3825,6 +3923,7 @@ Last Error:                  last_error-value
             connect(&server.addr, None).await.unwrap(),
             "10.0.0.2",
             None,
+            None,
             true,
         )
         .await
@@ -3848,6 +3947,7 @@ Last Error:                  last_error-value
             connect(&server.addr, None).await.unwrap(),
             "10.0.0.2",
             None,
+            None,
             false,
         )
         .await
@@ -3868,6 +3968,7 @@ Last Error:                  last_error-value
             connect(&server.addr, None).await.unwrap(),
             "10.0.0.2",
             None,
+            None,
             true,
         )
         .await
@@ -3884,6 +3985,7 @@ Last Error:                  last_error-value
             connect(&server.addr, None).await.unwrap(),
             "10.0.0.2",
             None,
+            None,
             false,
         )
         .await
@@ -3896,6 +3998,7 @@ Last Error:                  last_error-value
         show(
             connect(&server.addr, None).await.unwrap(),
             "10.0.0.2",
+            None,
             None,
             true,
         )
@@ -3910,6 +4013,7 @@ Last Error:                  last_error-value
         show(
             connect(&server.addr, None).await.unwrap(),
             "10.0.0.2",
+            None,
             None,
             false,
         )
@@ -4153,6 +4257,32 @@ Last Error:                  last_error-value
         );
     }
 
+    /// A daemon that predates the field answers the probe as if it named the
+    /// global neighbor, whether that one exists or not.
+    #[tokio::test]
+    async fn an_older_daemon_refuses_a_vrf() {
+        let server = spawn_mock_server(None).await;
+        let connection = connect(&server.addr, None).await.unwrap();
+        let answer = async |error: Option<(tonic::Code, &str)>| {
+            *server.state.neighbor_state_error.lock().await =
+                error.map(|(code, text)| (code, text.to_string()));
+            require_vrf_support(&connection).await
+        };
+        for old in [None, Some((tonic::Code::NotFound, "peer not found"))] {
+            assert_eq!(
+                answer(old).await.unwrap_err().to_string(),
+                "VRF neighbors are not supported by this daemon"
+            );
+        }
+        let probe = server.state.last_get_neighbor_state.lock().await.clone();
+        assert_eq!(probe.unwrap().vrf.as_deref(), Some(""));
+        let denied = answer(Some((tonic::Code::PermissionDenied, "no"))).await;
+        assert!(denied.unwrap_err().to_string().contains("no"));
+        answer(Some((tonic::Code::InvalidArgument, "vrf is empty")))
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     #[rustfmt::skip]
     async fn comparison_request_mapping_and_output_branch_are_exact() {
@@ -4171,11 +4301,11 @@ Last Error:                  last_error-value
         // The mock pins CLI scope splitting; daemon scope rejection is tested separately.
         let connection = connect(&server.addr, None).await.unwrap();
         let NeighborShow::Comparison(comparison) = query_neighbor(
-            connection.clone(), "fe80::1%eth0", Some("fe80::2%eth1")).await.unwrap() else {
+            connection.clone(), "fe80::1%eth0", None, Some("fe80::2%eth1")).await.unwrap() else {
             panic!("comparison request selected neighbor detail output");
         };
         let request = server.state.last_get_neighbor_state.lock().await.clone().unwrap();
-        assert_eq!(request, ServerRequest { address: "fe80::1".into(), interface: "eth0".into(),
+        assert_eq!(request, ServerRequest { vrf: None,  address: "fe80::1".into(), interface: "eth0".into(),
             compare_address: "fe80::2".into(), compare_interface: "eth1".into() });
         assert_eq!(comparison, JsonUpdateGroupComparison { primary_neighbor: "fe80::1%eth0".into(),
             comparison_neighbor: "fe80::2%eth1".into(), verdict: "separate".into(),
@@ -4186,9 +4316,9 @@ Last Error:                  last_error-value
             "Update Group Compare: fe80::1%eth0 vs fe80::2%eth1 — separate (add_path_send / slow_peer)\n\
              Differences:          export_policy, session_kind, route_reflector_client, local_role, rfc1997_mode, negotiated_families, llgr_families\n"
         );
-        assert!(matches!(query_neighbor(connection, "192.0.2.1", None).await.unwrap(), NeighborShow::Detail(_)));
+        assert!(matches!(query_neighbor(connection, "192.0.2.1", None, None).await.unwrap(), NeighborShow::Detail(_)));
         *server.state.neighbor_comparison.lock().await = None;
-        let error = query_neighbor(connect(&server.addr, None).await.unwrap(), "192.0.2.1", Some("192.0.2.2")).await.unwrap_err();
+        let error = query_neighbor(connect(&server.addr, None).await.unwrap(), "192.0.2.1", None, Some("192.0.2.2")).await.unwrap_err();
         assert_eq!(error.to_string(), "update-group comparison is not supported by this daemon");
 
         macro_rules! labels {
@@ -4390,6 +4520,7 @@ Last Error:                  last_error-value
         for json in [false, true] {
             list(
                 connect(&server.addr, None).await.unwrap(),
+                None,
                 json,
                 false,
                 None,
@@ -4580,9 +4711,15 @@ Last Error:                  last_error-value
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
 
-        softreset(connection, "10.0.0.2", Some("vpnv6".to_string()), true)
-            .await
-            .unwrap();
+        softreset(
+            connection,
+            "10.0.0.2",
+            None,
+            Some("vpnv6".to_string()),
+            true,
+        )
+        .await
+        .unwrap();
 
         // The daemon accepts only the config label, so the alias is resolved here.
         let request = server.state.last_softreset.lock().await.clone().unwrap();
@@ -4600,6 +4737,7 @@ Last Error:                  last_error-value
         reset(
             connection,
             "fe80::2%eth1",
+            None,
             Some("maintenance window".to_string()),
             true,
         )
@@ -4625,7 +4763,7 @@ Last Error:                  last_error-value
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
 
-        refresh_outbound(connection, "fe80::2%eth1", true)
+        refresh_outbound(connection, "fe80::2%eth1", None, true)
             .await
             .unwrap();
 
@@ -4672,7 +4810,7 @@ Last Error:                  last_error-value
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let connection = connect(&server.addr, None).await.unwrap();
 
-        let error = refresh_outbound(connection, "192.0.2.1", false)
+        let error = refresh_outbound(connection, "192.0.2.1", None, false)
             .await
             .unwrap_err();
         assert_eq!(
@@ -4795,7 +4933,7 @@ Last Error:                  last_error-value
     async fn refresh_and_replay_outbound_human_receipts() {
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
-        refresh_outbound(connection, "192.0.2.1", false)
+        refresh_outbound(connection, "192.0.2.1", None, false)
             .await
             .unwrap();
         let captured = server
@@ -4975,10 +5113,15 @@ Last Error:                  last_error-value
         )
         .await
         .unwrap();
-        let NeighborListView::Empty(message) = view else {
+        let NeighborListView::Empty(message) = &view else {
             panic!("expected empty filtered view");
         };
         assert_eq!(message, "no neighbors match the filter");
+        // The VRF can still have neighbors that the filter left out.
+        let NeighborListView::Empty(message) = view.in_vrf(Some("blue")) else {
+            panic!("expected empty filtered view");
+        };
+        assert_eq!(message, "no matching neighbors in VRF blue");
     }
 
     #[test]

@@ -2899,13 +2899,15 @@ fn metric_peer_label(identity: &str, row: &JsonNeighbor) -> String {
 
 /// A neighbor's identity in check names: its address, scoped for a
 /// link-local neighbor; for an interface-only neighbor (empty address), its
-/// learned address on its interface, or the interface while unbound.
+/// learned address on its interface, or the interface while unbound. A
+/// neighbor in a VRF has the VRF in front, as in its metric labels.
 fn neighbor_identity(config: &crate::proto::NeighborConfig, learned: &str) -> String {
-    match (config.address.is_empty(), learned.is_empty()) {
+    let identity = match (config.address.is_empty(), learned.is_empty()) {
         (true, true) if !config.interface.is_empty() => config.interface.clone(),
         (true, false) => peer_identity(learned, &config.interface),
         _ => peer_identity(&config.address, &config.interface),
-    }
+    };
+    super::neighbor::target_label(&identity, config.vrf.as_deref())
 }
 
 fn peer_identity(address: &str, interface: &str) -> String {
@@ -3026,9 +3028,10 @@ fn gtsm_inventory(value: &toml::Value) -> GtsmInventory {
             .get("interface")
             .and_then(toml::Value::as_str)
             .unwrap_or_default();
+        let vrf = row.get("vrf").and_then(toml::Value::as_str);
         insert_unique(
             &mut inventory.static_peers,
-            peer_identity(address, interface),
+            super::neighbor::target_label(&peer_identity(address, interface), vrf),
             hops,
         );
     }
@@ -3162,9 +3165,9 @@ fn gtsm_advisory_check(
     } else {
         inventory
             .static_peers
-            .get(&peer_identity(
-                &record.support.address,
-                &record.support.interface,
+            .get(&super::neighbor::target_label(
+                &peer_identity(&record.support.address, &record.support.interface),
+                record.support.vrf.as_deref(),
             ))
             .copied()
             .flatten()?
@@ -7499,6 +7502,7 @@ async fn run_with_deadlines(
                         let sent_count = n.observed_prefixes_sent();
                         records.push(NeighborDoctorRecord {
                             support: JsonNeighbor {
+                                vrf: cfg.and_then(|c| c.vrf.clone()),
                                 address: cfg.map(|c| c.address.clone()).unwrap_or_default(),
                                 interface: cfg.map(|c| c.interface.clone()).unwrap_or_default(),
                                 local_address: cfg
@@ -8274,6 +8278,7 @@ mod tests {
     fn gtsm_record(address: &str, interface: &str) -> NeighborDoctorRecord {
         NeighborDoctorRecord {
             support: JsonNeighbor {
+                vrf: None,
                 address: address.to_string(),
                 interface: interface.to_string(),
                 local_address: None,
@@ -8519,6 +8524,33 @@ address = "192.0.2.1"
                 .is_none()
             );
         }
+    }
+
+    /// The VRF's neighbor is judged by its own configuration.
+    #[test]
+    fn gtsm_advisory_tells_the_neighbors_of_vrfs_apart() {
+        let config = "[[neighbors]]\naddress = \"192.0.2.1\"\nttl_security = true\n\
+                      [[neighbors]]\naddress = \"192.0.2.1\"\nvrf = \"blue\"\n";
+        let history =
+            retained_session_evidence_with_admin(None, None, Some(RetainedAdminState::Enabled));
+        let global = gtsm_record("192.0.2.1", "");
+        let mut blue = gtsm_record("192.0.2.1", "");
+        blue.support.vrf = Some("blue".into());
+        blue.identity = "vrf=blue/192.0.2.1".into();
+        let metrics = format!(
+            "{}\n{}",
+            admin_metric("192.0.2.1", "", 1),
+            admin_metric("vrf=blue/192.0.2.1", "", 1)
+        );
+        let advised = |record: &NeighborDoctorRecord, config: &str| {
+            gtsm_check(record, history, Some(config), Some(&metrics)).is_some()
+        };
+        assert!(advised(&global, config));
+        assert!(!advised(&blue, config));
+        let other = config.replace("ttl_security = true\n", "");
+        let other = format!("{other}ttl_security = true\n");
+        assert!(!advised(&global, &other));
+        assert!(advised(&blue, &other));
     }
 
     #[test]

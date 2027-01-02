@@ -2296,7 +2296,7 @@ pub async fn explain(
         }
         "export" => {
             super::rib::explain_advertised(
-                connection, neighbor, prefix, None, false, None, None, json,
+                connection, neighbor, None, prefix, None, false, None, None, json,
             )
             .await
         }

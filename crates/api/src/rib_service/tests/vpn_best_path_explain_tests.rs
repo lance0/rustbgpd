@@ -39,6 +39,7 @@ async fn explain_best_path_rd_uses_vpn_command_and_echoes_rd() {
     let svc = RibService::new(tx);
     let resp = svc
         .explain_best_path(Request::new(proto::ExplainBestPathRequest {
+            vrf: None,
             prefix: "10.1.0.0".to_string(),
             prefix_length: 24,
             peer_address: String::new(),

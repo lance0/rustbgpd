@@ -88,7 +88,8 @@ impl InjectionService {
         self
     }
 
-    /// Every managed peer, as an export destination, for `include_configured`.
+    /// Every managed peer of the global table, as an export destination, for
+    /// `include_configured`.
     fn managed_export_destinations(&self) -> Result<Vec<ExportDestination>, Status> {
         let reader = self
             .roster
@@ -101,6 +102,7 @@ impl InjectionService {
         Ok(roster
             .peers()
             .iter()
+            .filter(|peer| peer.key.vrf.is_none())
             .map(|peer| {
                 (
                     peer.key.address,
@@ -3951,12 +3953,15 @@ mod tests {
         publisher: &mut crate::import_roster::ImportRosterPublisher,
         n: u8,
     ) {
+        // The neighbor of a VRF is never an export destination here.
         let peers = (1..=n)
-            .map(|octet| crate::import_roster::ImportRosterPeer {
+            .map(|octet| (octet, None))
+            .chain([(1, Some("blue".into()))])
+            .map(|(octet, vrf)| crate::import_roster::ImportRosterPeer {
                 key: crate::peer_types::PeerKey::new(
                     IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet)),
                     None,
-                    None,
+                    vrf,
                 ),
                 session_id: u64::from(octet),
                 publication: tokio::sync::watch::channel(None).1,

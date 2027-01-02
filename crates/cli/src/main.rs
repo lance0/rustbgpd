@@ -436,6 +436,10 @@ enum Command {
         #[command(subcommand)]
         action: Option<NeighborAction>,
 
+        /// Alpha: select the neighbor of this VRF, or list only its neighbors
+        #[arg(long, value_name = "NAME", global = true, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        vrf: Option<String>,
+
         /// Append summary columns to the list: Source (static or dynamic),
         /// MsgRcvd, MsgSent, Flaps, RRC (route-reflector client), Slow (`!`
         /// marks a slow peer), and PfxRcd (received prefix count, or `-` when
@@ -484,6 +488,10 @@ enum Command {
     Rib {
         #[command(subcommand)]
         action: Option<RibAction>,
+
+        /// Alpha: read the unicast routes of this VRF instead of the global table
+        #[arg(long, value_name = "NAME", global = true, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        vrf: Option<String>,
 
         /// Address family filter (ipv4_unicast, ipv6_unicast)
         #[arg(short = 'a', long, value_parser = family_value)]
@@ -759,6 +767,10 @@ enum Command {
             value_parser = parse_scope_neighbor
         )]
         neighbor: Option<String>,
+
+        /// Alpha: the VRF the neighbor is in
+        #[arg(long, value_name = "NAME", requires = "neighbor", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        vrf: Option<String>,
 
         /// Toggle every currently-managed peer
         #[arg(long, conflicts_with = "neighbor")]
@@ -3494,6 +3506,66 @@ fn validate_rib_add_delete_route_filters(
     )
 }
 
+/// `--vrf` on a subcommand that has no form for a VRF.
+fn validate_vrf_action(command: &Command) -> Result<(), CliError> {
+    let refused = match command {
+        Command::Neighbor {
+            vrf: Some(_),
+            action,
+            compare,
+            ..
+        } => {
+            compare.is_some()
+                || matches!(
+                    action,
+                    Some(
+                        NeighborAction::Add { .. }
+                            | NeighborAction::Delete
+                            | NeighborAction::ReplayOut
+                            | NeighborAction::PrefixLimits { .. }
+                    )
+                )
+        }
+        Command::Rib {
+            vrf: Some(_),
+            action,
+            rd,
+            ..
+        } => match action {
+            None => rd.is_some(),
+            Some(RibAction::Lookup { .. }) => false,
+            Some(RibAction::Received {
+                rejected,
+                pre_policy,
+                ..
+            }) => *rejected || *pre_policy,
+            Some(RibAction::Advertised { rd, labeled, .. }) => rd.is_some() || *labeled,
+            Some(_) => true,
+        },
+        _ => false,
+    };
+    if refused {
+        return Err(CliError::Argument(
+            "--vrf is not available with this command".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the daemon has to know the `vrf` field of the command's request.
+/// The neighbor list needs no such field: the CLI filters it.
+fn requests_vrf(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Neighbor {
+            vrf: Some(_),
+            address: Some(_),
+            ..
+        } | Command::Rib { vrf: Some(_), .. }
+            | Command::Gshut { vrf: Some(_), .. }
+    )
+}
+
 fn validate_rib_count_action(command: &Command) -> Result<(), CliError> {
     let Command::Rib { action, count, .. } = command else {
         return Ok(());
@@ -5495,16 +5567,32 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
         Command::Neighbor {
             address,
             action,
+            vrf,
             wide,
             compare,
             state,
             peer_group,
         } => match (address, action) {
             (None, None) => {
-                commands::neighbor::list(connection, json, wide, state, peer_group.as_deref()).await
+                commands::neighbor::list(
+                    connection,
+                    vrf.as_deref(),
+                    json,
+                    wide,
+                    state,
+                    peer_group.as_deref(),
+                )
+                .await
             }
             (Some(addr), None) => {
-                commands::neighbor::show(connection, &addr, compare.as_deref(), json).await
+                commands::neighbor::show(
+                    connection,
+                    &addr,
+                    vrf.as_deref(),
+                    compare.as_deref(),
+                    json,
+                )
+                .await
             }
             (
                 Some(addr),
@@ -5601,20 +5689,27 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
                 commands::neighbor::delete(connection, &addr, json).await
             }
             (Some(addr), Some(NeighborAction::Enable)) => {
-                commands::neighbor::enable(connection, &addr, json).await
+                commands::neighbor::enable(connection, &addr, vrf.as_deref(), json).await
             }
             (Some(addr), Some(NeighborAction::Disable { reason })) => {
-                commands::neighbor::disable(connection, &addr, reason, json, &connection_options)
-                    .await
+                commands::neighbor::disable(
+                    connection,
+                    &addr,
+                    vrf.as_deref(),
+                    reason,
+                    json,
+                    &connection_options,
+                )
+                .await
             }
             (Some(addr), Some(NeighborAction::Reset { reason })) => {
-                commands::neighbor::reset(connection, &addr, reason, json).await
+                commands::neighbor::reset(connection, &addr, vrf.as_deref(), reason, json).await
             }
             (Some(addr), Some(NeighborAction::RefreshIn { family })) => {
-                commands::neighbor::softreset(connection, &addr, family, json).await
+                commands::neighbor::softreset(connection, &addr, vrf.as_deref(), family, json).await
             }
             (Some(addr), Some(NeighborAction::RefreshOut)) => {
-                commands::neighbor::refresh_outbound(connection, &addr, json).await
+                commands::neighbor::refresh_outbound(connection, &addr, vrf.as_deref(), json).await
             }
             (Some(addr), Some(NeighborAction::ReplayOut)) => {
                 commands::neighbor::replay_outbound(connection, &addr, json).await
@@ -5653,6 +5748,7 @@ async fn run_rib(
             as_path_contains,
             limit,
             page_token,
+            vrf,
         } => {
             match action {
                 Some(RibAction::Lookup { target }) => {
@@ -5673,7 +5769,7 @@ async fn run_rib(
                             as_path_contains,
                         },
                     )?;
-                    return commands::rib::lookup_best_path(connection, &target, json).await;
+                    return commands::rib::lookup_best_path(connection, vrf, &target, json).await;
                 }
                 Some(RibAction::Fib {
                     table,
@@ -5966,6 +6062,7 @@ async fn run_rib(
                 .collect::<Result<_, _>>()
                 .map_err(CliError::Argument)?;
             let filters = commands::rib::RouteFilterOpts {
+                vrf,
                 prefix,
                 longer,
                 origin_asn,
@@ -6009,6 +6106,7 @@ async fn run_rib(
                         };
                         commands::rib::explain_best_path(
                             connection,
+                            filters.vrf.clone(),
                             prefix,
                             explain_peer.as_deref(),
                             rd.as_deref(),
@@ -6149,6 +6247,7 @@ async fn run_rib(
                         commands::rib::explain_advertised(
                             connection,
                             &address,
+                            filters.vrf.clone(),
                             prefix,
                             rd.as_deref(),
                             labeled,
@@ -7184,6 +7283,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
     }
 
     validate_neighbor_compare_action(&cli.command)?;
+    validate_vrf_action(&cli.command)?;
     validate_rib_count_action(&cli.command)?;
     validate_rib_age_action(&cli.command)?;
     validate_rib_route_view_action(&cli.command)?;
@@ -7289,6 +7389,9 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             .map_err(|_| commands::config::reload_timeout_error(timeout, false))??,
         None => connect.await?,
     };
+    if requests_vrf(&cli.command) {
+        commands::neighbor::require_vrf_support(&connection).await?;
+    }
     let json = cli.json;
     let first_rewrite = (!json && may_rewrite_config(&cli.command))
         .then(|| commands::config::FirstRewrite::before(&connection))
@@ -7370,11 +7473,15 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             std::process::exit(flush_stdout_result(&mut std::io::stdout(), result)?);
         }
         Command::Gshut {
-            neighbor, clear, ..
+            neighbor,
+            vrf,
+            clear,
+            ..
         } => {
             commands::neighbor::set_graceful_shutdown(
                 connection,
                 neighbor,
+                vrf,
                 !clear,
                 json,
                 &connection_options,
@@ -9484,6 +9591,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             Command::Neighbor {
                 address: None,
                 action: None,
+                vrf: None,
                 wide: false,
                 compare: None,
                 state: None,
@@ -9601,6 +9709,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             Command::Neighbor {
                 address: None,
                 action: None,
+                vrf: None,
                 wide: false,
                 compare: None,
                 state: None,
@@ -9617,6 +9726,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             Command::Neighbor {
                 address: None,
                 action: None,
+                vrf: None,
                 wide: true,
                 compare: None,
                 state: None,
@@ -9625,6 +9735,52 @@ printf '%s\n' "${COMPREPLY[@]}"
         ));
         // Display-only list flag: rejected on the per-neighbor detail view.
         assert!(Cli::try_parse_from(["rbgp", "neighbor", "10.0.0.1", "--wide"]).is_err());
+    }
+
+    /// `--vrf` before or after the action, and a refusal where a command has
+    /// no form for a VRF.
+    #[test]
+    fn a_vrf_is_named_or_refused() {
+        let parsed = |line: &str| Cli::try_parse_from(line.split(' ')).unwrap().command;
+        for line in [
+            "rbgp neighbor --vrf blue",
+            "rbgp neighbor 192.0.2.2 --vrf blue",
+            "rbgp neighbor 192.0.2.2 --vrf blue disable",
+            "rbgp neighbor 192.0.2.2 reset --vrf blue",
+            "rbgp rib --vrf blue",
+            "rbgp rib --vrf blue --prefix 198.51.100.0/24 --explain",
+            "rbgp rib lookup 198.51.100.1 --vrf blue",
+            "rbgp rib received 192.0.2.2 --vrf blue",
+            "rbgp rib --vrf blue advertised 192.0.2.2",
+        ] {
+            let command = parsed(line);
+            assert!(
+                matches!(
+                    &command,
+                    Command::Neighbor { vrf: Some(vrf), .. } | Command::Rib { vrf: Some(vrf), .. }
+                        if vrf == "blue"
+                ),
+                "{line}"
+            );
+            validate_vrf_action(&command).unwrap();
+            assert_eq!(requests_vrf(&command), line != "rbgp neighbor --vrf blue");
+        }
+        assert!(requests_vrf(&parsed(
+            "rbgp gshut --neighbor 192.0.2.2 --vrf blue"
+        )));
+        assert!(!requests_vrf(&parsed("rbgp neighbor 192.0.2.2 disable")));
+        for line in [
+            "rbgp neighbor 192.0.2.2 --vrf blue delete",
+            "rbgp neighbor 192.0.2.2 --vrf blue replay-out",
+            "rbgp neighbor 192.0.2.2 --vrf blue --compare 192.0.2.3",
+            "rbgp rib --vrf blue received 192.0.2.2 --rejected",
+            "rbgp rib --vrf blue received 192.0.2.2 --pre-policy",
+            "rbgp rib --vrf blue --prefix 198.51.100.0/24 --explain --rd 65000:1",
+            "rbgp rib --vrf blue vpn",
+            "rbgp rib --vrf blue fib",
+        ] {
+            assert!(validate_vrf_action(&parsed(line)).is_err(), "{line}");
+        }
     }
 
     #[test]
@@ -9680,6 +9836,7 @@ printf '%s\n' "${COMPREPLY[@]}"
         if let Command::Neighbor {
             address,
             action,
+            vrf: None,
             wide,
             compare,
             ..
@@ -10466,6 +10623,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     #[test]
     fn route_view_filters_merge_parent_compatibility_with_natural_flags() {
         let parent = commands::rib::RouteFilterOpts {
+            vrf: None,
             prefix: Some("203.0.113.0/24".to_string()),
             longer: false,
             origin_asn: None,

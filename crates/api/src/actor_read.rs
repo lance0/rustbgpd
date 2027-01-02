@@ -94,6 +94,20 @@ impl KnownPeerQueries {
         if address == crate::injection_service::LOCAL_PEER {
             return Ok(());
         }
+        if key.vrf.is_some() {
+            // Only configured neighbors are in a VRF: the roster has them all.
+            let known = self.roster.as_ref().is_some_and(|roster| {
+                let roster = roster.load();
+                roster.peers().iter().any(|peer| peer.key == *key)
+            });
+            return if known {
+                Ok(())
+            } else if self.daemon_gate.initial_roster_pending() {
+                Err(roster_pending())
+            } else {
+                Err(Status::not_found(format!("neighbor {key} not found")))
+            };
+        }
         // Snapshot before either actor read: completion may race their replies.
         let initial_roster_pending = self.daemon_gate.initial_roster_pending();
         let known = tokio::time::timeout(PEER_MANAGER_READ_TIMEOUT, async {
@@ -113,6 +127,7 @@ impl KnownPeerQueries {
                     let neighbors = roster
                         .peers()
                         .iter()
+                        .filter(|peer| peer.key.vrf.is_none())
                         .map(|peer| (peer.key.address, peer.key.interface.as_deref()));
                     crate::peer_selector::require_current_scope(key, neighbors).is_ok()
                 });
@@ -135,7 +150,8 @@ impl KnownPeerQueries {
     }
 }
 
-/// The RIB identity of the neighbor at `address` for a peer-scoped read.
+/// The RIB identity of the neighbor `key` for a peer-scoped read of `rib`, the
+/// RIB of its table.
 ///
 /// A dynamic neighbor whose routes are kept over a graceful restart has none
 /// in the roster while it is down, or connected with its OPEN still to come.
@@ -144,14 +160,13 @@ impl KnownPeerQueries {
 pub(crate) async fn neighbor_rib_peer(
     rib: &mpsc::Sender<RibUpdate>,
     roster: Option<&ImportRosterReader>,
-    address: IpAddr,
-    interface: Option<&str>,
+    key: &PeerKey,
 ) -> Result<PeerId, Status> {
-    let peer = crate::peer_selector::rib_peer(roster, address, interface);
+    let peer = crate::peer_selector::rib_peer(roster, key);
     if peer != PeerId::UNASSIGNED {
         return Ok(peer);
     }
-    let retained = retained_rib_peer(rib, address, interface).await?;
+    let retained = retained_rib_peer(rib, key.address, key.interface.as_deref()).await?;
     Ok(retained.unwrap_or(PeerId::UNASSIGNED))
 }
 

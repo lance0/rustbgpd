@@ -337,6 +337,8 @@ pub async fn prepare_restart(
     .into_inner();
     for neighbor in &mut prepared.neighbors {
         crate::commands::neighbor::scope_address(&mut neighbor.address, &neighbor.interface);
+        neighbor.address =
+            crate::commands::neighbor::target_label(&neighbor.address, neighbor.vrf.as_deref());
     }
     if json {
         return output::print_json_pretty(&prepared_restart_json(&prepared));
@@ -577,6 +579,7 @@ mod tests {
             reason: reason.to_owned(),
             is_dynamic: Some(address.starts_with("198.51.100.")),
             kernel_routes: Some(["192.0.2.6", "192.0.2.7"].contains(&address)),
+            vrf: None,
         };
         let mut prepared = PrepareRestartResponse {
             valid_seconds: 300,
@@ -677,6 +680,7 @@ mod tests {
                 reason: "graceful restart".to_owned(),
                 is_dynamic: None,
                 kernel_routes: None,
+                vrf: None,
             }],
         };
         let lines = prepared_restart_lines(&prepared, "");

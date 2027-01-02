@@ -1285,6 +1285,8 @@ pub struct ServeConfig {
     pub rib_readiness_tx: mpsc::Sender<RibReadinessQuery>,
     /// Bounded RIB summary lane served during synchronous policy replacement.
     pub rib_summary_tx: mpsc::Sender<RibSummaryQuery>,
+    /// The RIBs of the running VRFs.
+    pub vrf_ribs: crate::rib_service::VrfRibs,
     /// Narrow synchronous reader for the latest authoritative validation snapshot.
     /// The closure clones its table Arcs and releases its watch borrow before
     /// returning. An absent table means no authoritative data for that table.
@@ -1951,6 +1953,7 @@ async fn run_listener(
     let export_roster = config.export_roster;
     let injection_leases = config.injection_leases;
     let rib_readiness_tx = config.rib_readiness_tx;
+    let vrf_ribs = config.vrf_ribs;
     let rib_summary_tx = config.rib_summary_tx;
     let validation_snapshot = config.validation_snapshot;
     let rpki_cache_queries = config.rpki_cache_queries;
@@ -2020,6 +2023,7 @@ async fn run_listener(
                 rib_query_tx,
                 rib_readiness_tx,
                 rib_summary_tx,
+                vrf_ribs,
                 validation_snapshot.clone(),
                 rpki_cache_queries.clone(),
                 bmp_collector_snapshot.clone(),
@@ -2099,6 +2103,7 @@ async fn run_listener(
                 rib_query_tx,
                 rib_readiness_tx,
                 rib_summary_tx,
+                vrf_ribs,
                 validation_snapshot,
                 rpki_cache_queries,
                 bmp_collector_snapshot,
@@ -2185,6 +2190,7 @@ async fn run_tcp_listener(
     rib_query_tx: mpsc::Sender<RibUpdate>,
     rib_readiness_tx: mpsc::Sender<RibReadinessQuery>,
     rib_summary_tx: mpsc::Sender<RibSummaryQuery>,
+    vrf_ribs: crate::rib_service::VrfRibs,
     validation_snapshot: ValidationSnapshotFn,
     rpki_cache_queries: Option<crate::rpki_service::CacheQueries>,
     bmp_collector_snapshot: BmpCollectorSnapshotFn,
@@ -2350,6 +2356,7 @@ async fn run_tcp_listener(
         .with_fib_table_control(max_tier, fib_table_control.clone())
         .with_next_hop_tracking_enabled(next_hop_tracking_enabled, next_hops)
         .with_known_peer_queries(known_peers.clone())
+        .with_vrf_ribs(vrf_ribs.clone())
         .with_injection_leases(Arc::clone(&injection_leases)),
         interceptor.clone(),
     ));
@@ -2401,6 +2408,7 @@ async fn run_tcp_listener(
         )
         .with_operator_queries(peer_mgr_operator_tx.clone())
         .with_rib_summary_queries(rib_summary_tx.clone())
+        .with_vrf_ribs(vrf_ribs.clone())
         .with_runtime_config_settlement(runtime_config_settlement.clone(), daemon_gate.clone())
         .with_peer_roster(import_roster.clone()),
         interceptor.clone(),
@@ -2547,6 +2555,7 @@ async fn run_uds_listener(
     rib_query_tx: mpsc::Sender<RibUpdate>,
     rib_readiness_tx: mpsc::Sender<RibReadinessQuery>,
     rib_summary_tx: mpsc::Sender<RibSummaryQuery>,
+    vrf_ribs: crate::rib_service::VrfRibs,
     validation_snapshot: ValidationSnapshotFn,
     rpki_cache_queries: Option<crate::rpki_service::CacheQueries>,
     bmp_collector_snapshot: BmpCollectorSnapshotFn,
@@ -2659,6 +2668,7 @@ async fn run_uds_listener(
         .with_fib_table_control(max_tier, fib_table_control.clone())
         .with_next_hop_tracking_enabled(next_hop_tracking_enabled, next_hops)
         .with_known_peer_queries(known_peers.clone())
+        .with_vrf_ribs(vrf_ribs.clone())
         .with_injection_leases(Arc::clone(&injection_leases)),
         interceptor.clone(),
     ));
@@ -2710,6 +2720,7 @@ async fn run_uds_listener(
         )
         .with_operator_queries(peer_mgr_operator_tx.clone())
         .with_rib_summary_queries(rib_summary_tx.clone())
+        .with_vrf_ribs(vrf_ribs.clone())
         .with_runtime_config_settlement(runtime_config_settlement.clone(), daemon_gate.clone())
         .with_peer_roster(import_roster.clone()),
         interceptor.clone(),

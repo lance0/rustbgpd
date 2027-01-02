@@ -2021,9 +2021,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         let query_scope = if import {
             let peer = match &peer_key {
                 Some(key) => {
-                    let (roster, interface) =
-                        (self.import_roster.as_ref(), key.interface.as_deref());
-                    let peer = neighbor_rib_peer(rib_tx, roster, key.address, interface);
+                    let peer = neighbor_rib_peer(rib_tx, self.import_roster.as_ref(), key);
                     Some(self.dry_run_setup_read(deadline, "RIB", peer).await?)
                 }
                 None => None,
@@ -2201,11 +2199,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             }
         };
         let target_key = self.require_roster_neighbor("peer", &req.peer)?;
-        let target = crate::peer_selector::rib_peer(
-            self.import_roster.as_ref(),
-            target_key.address,
-            target_key.interface.as_deref(),
-        );
+        let target = crate::peer_selector::rib_peer(self.import_roster.as_ref(), &target_key);
 
         // Compile off the async workers, as TestPolicy does, under one slot
         // for the compile and the whole walk.
@@ -2504,7 +2498,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         let rib_peer = key.as_ref().map(|key| {
             roster.as_deref().map_or_else(
                 || PeerId::from_addr(key.address),
-                |roster| roster.rib_peer(key.address, key.interface.as_deref()),
+                |roster| roster.rib_peer(key.address, key.interface.as_deref(), key.vrf.as_deref()),
             )
         });
         let unavailable =
@@ -8874,6 +8868,28 @@ policy p3 { term t { prepend as 65002 106; accept } }
         assert_eq!(directions, ["export", "import"]);
     }
 
+    /// The counters of a neighbor in a VRF never pass for those of the global
+    /// neighbor at its address.
+    #[tokio::test]
+    async fn policy_stats_leave_out_the_neighbors_of_a_vrf() {
+        let chain = roster_support::chain("live-in", 1);
+        let live = tokio::sync::watch::channel(Some(roster_support::installed(7, Some(&chain))));
+        let twin = tokio::sync::watch::channel(Some(roster_support::installed(9, Some(&chain))));
+        let mut in_vrf = roster_support::peer("10.0.0.1", twin.1);
+        in_vrf.key.vrf = Some("blue".into());
+        let peers = vec![roster_support::peer("10.0.0.1", live.1), in_vrf];
+        let roster = roster_support::publisher(peers, Vec::new());
+        let svc = PolicyService::new(AuthTier::SensitiveRead, mpsc::channel(1).0, None, None)
+            .with_import_roster(roster.reader());
+        for address in ["", "10.0.0.1"] {
+            let request = Request::new(policy_stats_rpc_request(address, "import"));
+            let stats = PolicyServiceRpc::get_policy_stats(&svc, request).await;
+            let generations = stats.unwrap().into_inner().chains;
+            let generations: Vec<_> = generations.iter().map(|c| c.policy_generation).collect();
+            assert_eq!(generations, [7], "{address:?}");
+        }
+    }
+
     /// Every round closes an admitted publication after the read is pending,
     /// then replaces the roster. The read must keep the selected session set.
     #[tokio::test]
@@ -9945,6 +9961,20 @@ policy p3 { term t { prepend as 65002 106; accept } }
             Some(interface),
         );
         route
+    }
+
+    /// A route learned in a VRF never reads the context of the global neighbor
+    /// at the same address.
+    #[test]
+    fn dry_run_source_keeps_its_vrf() {
+        let address = "192.0.2.9".parse().unwrap();
+        for vrf in [None, Some("blue"), Some("red")] {
+            let endpoint = rustbgpd_rib::PeerEndpoint::new(address, None, vrf);
+            let mut route = test_route("198.51.100.0", 24);
+            route.peer = PeerId::allocate(endpoint);
+            let key = route_source_key(&route, &rustbgpd_rib::PeerScope::capture());
+            assert_eq!(key, PeerKey::new(address, None, vrf.map(Into::into)));
+        }
     }
 
     /// A dry-run page evaluated after its source neighbor learned a new

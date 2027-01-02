@@ -1946,7 +1946,7 @@ async fn another_as_candidate_winning_after_the_primary_resolved_has_its_own_ide
         .resolve(|| PeerEndpoint::new(MEMBER, None, None), 65099);
     assert_ne!(own, peer, "the winner has its own handle");
     assert_eq!(
-        mgr.import_roster().load().rib_peer(MEMBER, None),
+        mgr.import_roster().load().rib_peer(MEMBER, None, None),
         own,
         "reads of the neighbor use the winner's handle"
     );
