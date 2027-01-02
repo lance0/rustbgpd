@@ -215,6 +215,7 @@ fn exact_fib_matches_page_and_rejects_path_budget() {
         page.candidates[0].best.prefix
     );
     assert!(exact.candidates[1].is_none());
+    assert_eq!(exact.best_routes, [1, 0]);
 
     let (reply, mut response) = oneshot::channel();
     manager.handle_query_fib_install_candidates_exact(
@@ -229,6 +230,27 @@ fn exact_fib_matches_page_and_rejects_path_budget() {
         response.try_recv().unwrap().unwrap_err(),
         DataplaneExactQueryError::BudgetExceeded
     );
+}
+
+/// A kernel table's policy can read the source neighbor's group. Only a
+/// neighbor with routes needs the whole table read again.
+#[test]
+fn peer_group_change_asks_for_new_kernel_answers_when_routes_remain() {
+    let mut manager = manager(true);
+    let source = peer_v4(peer(0));
+    let mut wake = manager.subscribe_fib_candidate_changes();
+    manager.set_peer_group(source, Some("edge".to_string()));
+    assert!(wake.try_recv().is_err(), "no routes yet");
+    apply_routes(
+        &mut manager,
+        peer(0),
+        vec![route(prefix(1), peer(0), IpAddr::V4(peer(0)), &[64512])],
+    );
+    while wake.try_recv().is_ok() {}
+    for (group, wakes) in [("core", true), ("core", false), ("edge", true)] {
+        manager.set_peer_group(source, Some(group.to_string()));
+        assert_eq!(wake.try_recv() == Ok(None), wakes, "{group}");
+    }
 }
 
 #[test]

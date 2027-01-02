@@ -73,7 +73,7 @@ pub(crate) mod test_probes {
     }
 }
 
-const MAX_SAMPLED_DROPS_PER_TABLE_REASON: usize = 128;
+pub(crate) const MAX_SAMPLED_DROPS_PER_TABLE_REASON: usize = 128;
 
 /// Projection filter rejection kinds bounded to the first
 /// [`MAX_SAMPLED_DROPS_PER_TABLE_REASON`] rows per `(table, reason)` in the
@@ -1329,7 +1329,7 @@ impl FibDrop {
         self.filter_key_and_kind().map(|(_, kind)| kind)
     }
 
-    fn filter_key_and_kind(&self) -> Option<(FibRouteKey, FibFilterDropKind)> {
+    pub(crate) fn filter_key_and_kind(&self) -> Option<(FibRouteKey, FibFilterDropKind)> {
         let (table_key, prefix, kind) = match self {
             Self::PeerNotAllowed {
                 table_key, prefix, ..
@@ -1773,6 +1773,7 @@ pub(crate) struct FibIntentBuilder {
     tables: Vec<FibProjectionState>,
     peer_groups: BTreeMap<PeerId, String>,
     record_filter_drops: bool,
+    report_denials: bool,
 }
 
 impl FibIntentBuilder {
@@ -1811,7 +1812,15 @@ impl FibIntentBuilder {
                 .collect(),
             peer_groups: peer_groups.clone(),
             record_filter_drops,
+            report_denials: false,
         }
+    }
+
+    /// Return every policy rejection in `drops`, unsampled and uncounted. The
+    /// caller bounds the batch.
+    pub(crate) fn reporting_denials(mut self) -> Self {
+        self.report_denials = true;
+        self
     }
 
     /// Bind each table's configured `policy` name to its decision-only chain.
@@ -1888,20 +1897,25 @@ impl FibIntentBuilder {
                         &self.peer_groups,
                     )
                 {
-                    push_filter_drop(
-                        record_filter_drops,
-                        &mut state.intent.drops,
-                        &mut state.filter_drops,
-                        FibFilterDropKind::PolicyDenied,
-                        || FibDrop::PolicyDenied {
-                            table_name: table.name.to_string(),
-                            table_key: table.key,
-                            prefix: route.prefix,
-                            peer: route.peer.addr(),
-                            peer_scope: source_scope(route),
-                            sampling: FibDropSampling::default(),
-                        },
-                    );
+                    let denial = || FibDrop::PolicyDenied {
+                        table_name: table.name.to_string(),
+                        table_key: table.key,
+                        prefix: route.prefix,
+                        peer: route.peer.addr(),
+                        peer_scope: source_scope(route),
+                        sampling: FibDropSampling::default(),
+                    };
+                    if self.report_denials {
+                        state.intent.drops.push(denial());
+                    } else {
+                        push_filter_drop(
+                            record_filter_drops,
+                            &mut state.intent.drops,
+                            &mut state.filter_drops,
+                            FibFilterDropKind::PolicyDenied,
+                            denial,
+                        );
+                    }
                     continue;
                 }
 

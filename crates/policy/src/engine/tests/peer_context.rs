@@ -269,6 +269,7 @@ fn requires_peer_context_true_for_toml_neighbor_set() {
     assert!(chain.requires_peer_context());
     // Second call goes through the cached (OnceLock) compiled chain.
     assert!(chain.requires_peer_context());
+    assert!(!chain.requires_peer_group(), "the set names only an ASN");
 }
 
 #[test]
@@ -314,6 +315,7 @@ policy med-tag {
         Arc::new(compiled),
     )]);
     assert!(chain.requires_peer_context());
+    assert!(chain.requires_peer_group());
 
     let mut store = SetStore::new();
     let compiled = RpolFile::parse(without_peer)

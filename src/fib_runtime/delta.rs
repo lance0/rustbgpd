@@ -3,12 +3,14 @@
 use super::{
     Batch, FibRuntimeConfig, FibRuntimeEvent, FibRuntimeState, FibRuntimeStatus, FibStatusRows,
     FibStatusText, HeldRetry, RIB_QUERY_TIMEOUT, UnicastFib, UnresolvedHolds, apply_plan,
-    delta_receipt, installed_reason, matches_installed, max_install_paths, op_route,
-    persist_owned_state, prefix_addr, query_fib_exact, status_for_route, status_route_key,
+    delta_receipt, filter_drop_sampling, indexed_tables, installed_reason, matches_installed,
+    max_install_paths, op_route, persist_owned_state, prefix_addr, query_fib_exact,
+    status_for_drop, status_for_route, status_route_key,
 };
 use crate::fib::{
-    FibIntent, FibIntentBuilder, FibKernelRoute, FibKernelSnapshot, FibOwnedState, FibPlan,
-    FibRouteKey, compute_fib_diff,
+    FibDrop, FibDropSampling, FibFilterDropKind, FibIntent, FibIntentBuilder, FibKernelRoute,
+    FibKernelSnapshot, FibOwnedState, FibPlan, FibRouteKey, FibTableKey,
+    MAX_SAMPLED_DROPS_PER_TABLE_REASON, compute_fib_diff,
 };
 use crate::fib_common::table_allows_prefix;
 use crate::kernel_route_notify::{KernelRouteEvent, KernelRouteEventKind};
@@ -26,11 +28,23 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 const WINDOW: Duration = Duration::from_millis(25);
+const DENIED: &str = FibFilterDropKind::PolicyDenied.reason_label();
+
+/// What the policy rejected in one batch.
+struct Denied {
+    rows: BTreeMap<FibRouteKey, FibDrop>,
+    /// All best routes after the batch, `[IPv4, IPv6]`, if they can be counted.
+    best_routes: Option<[usize; 2]>,
+}
 
 #[derive(Default)]
 pub(super) struct Queue {
     armed: bool,
     excluded: BTreeSet<Prefix>,
+    /// For each table with a policy, its installed routes plus those rejected
+    /// for another reason. The policy rejected every other best route, so
+    /// nothing needs to remember which ones.
+    accounted: BTreeMap<FibTableKey, usize>,
     dirty: BTreeSet<Prefix>,
     deadline: Option<tokio::time::Instant>,
     journal: delta_receipt::Journal,
@@ -79,14 +93,44 @@ impl Queue {
         {
             return;
         }
+        // A policy rejection is final until the route or the policy changes.
+        // During a restart hold it is no answer for a held row, and held rows
+        // without a best route would spoil the count below.
+        let settled = owned.recovery.is_none();
+        if settled {
+            let with_policy = config.tables.iter().filter(|table| table.policy.is_some());
+            self.accounted = with_policy
+                .map(|table| {
+                    let key = FibTableKey {
+                        table_id: table.table_id,
+                        metric: table.metric,
+                    };
+                    (key, 0)
+                })
+                .collect();
+        }
         for row in status.iter().take(rejections) {
-            if row.state != FibRuntimeState::Rejected
-                || row.sampling.is_some()
-                || owned.routes.contains_key(&status_route_key(row))
-            {
+            let key = status_route_key(row);
+            if row.state != FibRuntimeState::Rejected || owned.routes.contains_key(&key) {
                 return;
             }
+            if settled && row.reason.as_str() == DENIED {
+                continue;
+            }
+            if row.sampling.is_some() {
+                return;
+            }
+            if let Some(count) = self.accounted.get_mut(&key.table_key()) {
+                *count += 1;
+            }
             self.excluded.insert(row.prefix);
+        }
+        if !self.accounted.is_empty() {
+            for key in owned.routes.keys() {
+                if let Some(count) = self.accounted.get_mut(&key.table_key()) {
+                    *count += 1;
+                }
+            }
         }
         self.armed = true;
     }
@@ -141,6 +185,7 @@ impl Queue {
         owned: &mut FibOwnedState,
         unresolved: &mut UnresolvedHolds,
         shutdown: &CancellationToken,
+        candidate_changes: Option<&broadcast::Receiver<Option<Prefix>>>,
     ) -> bool {
         self.deadline = None;
         let started = tokio::time::Instant::now();
@@ -155,13 +200,19 @@ impl Queue {
         // An unchanged answer writes nothing to the kernel but ends the hold
         // that the status reports.
         let mut answered: Vec<_> = held_keys(config, &dirty, owned).collect();
-        let Some((intent, mut plan)) = (tokio::select! {
+        let Some((intent, mut plan, mut denied)) = (tokio::select! {
             biased;
             () = shutdown.cancelled() => return false,
             result = project(config, rib, &dirty, owned) => result,
         }) else {
             return false;
         };
+        // With more changes waiting, the count can include a route that this
+        // batch did not read. The next batch then counts.
+        if candidate_changes.is_some_and(|changes| !changes.is_empty()) {
+            denied.best_routes = None;
+        }
+        metrics.record_fib_routes_rejected(DENIED, denied.rows.len() as u64);
         answered.retain(|key| {
             !owned
                 .routes
@@ -169,7 +220,8 @@ impl Queue {
                 .is_some_and(|row| owned.awaits_best(row))
         });
         if plan.ops.is_empty() {
-            return fib.delta_current() && publish(status, answered.into_iter(), owned);
+            return fib.delta_current()
+                && self.publish(status, config, owned, &dirty, &denied, answered.into_iter());
         }
         if !fib.delta_current() {
             return false;
@@ -191,6 +243,9 @@ impl Queue {
             owned.receipt_pending = persist_owned_state(config, owned, metrics).is_err();
             return false;
         }
+        self.accounted
+            .iter_mut()
+            .for_each(|(table, count)| *count -= installed(*table, &dirty, owned));
         let mut outcome = apply_plan(
             config,
             fib,
@@ -221,12 +276,136 @@ impl Queue {
         {
             return false;
         }
-        publish(
-            status,
-            ops.iter().map(|op| op_route(op).key).chain(answered),
-            owned,
-        )
+        self.accounted
+            .iter_mut()
+            .for_each(|(table, count)| *count += installed(*table, &dirty, owned));
+        let keys = ops.iter().map(|op| op_route(op).key).chain(answered);
+        self.publish(status, config, owned, &dirty, &denied, keys)
     }
+
+    /// Show a finished batch. False asks for a full pass.
+    fn publish(
+        &self,
+        status: &watch::Sender<Arc<FibStatusRows>>,
+        config: &FibRuntimeConfig,
+        owned: &FibOwnedState,
+        dirty: &BTreeSet<Prefix>,
+        denied: &Denied,
+        keys: impl Iterator<Item = FibRouteKey>,
+    ) -> bool {
+        let mut current = status.borrow().clone();
+        let Ok(rejections) = self.rejections(&current, config, owned, dirty, denied) else {
+            return false;
+        };
+        let mut keys = keys.peekable();
+        if keys.peek().is_none() && rejections.is_none() {
+            return true;
+        }
+        if let Some(rows) = rejections {
+            current = Arc::new(current.with_rejections(rows));
+        }
+        let Some(updated) = patch_status(&current, keys, owned) else {
+            return false;
+        };
+        status.send_replace(Arc::new(updated));
+        true
+    }
+
+    /// The leading status rows after a batch, or `None` if they stay. An error
+    /// asks for a full pass: too few examples are left to show.
+    fn rejections(
+        &self,
+        current: &FibStatusRows,
+        config: &FibRuntimeConfig,
+        owned: &FibOwnedState,
+        dirty: &BTreeSet<Prefix>,
+        denied: &Denied,
+    ) -> Result<Option<Vec<FibRuntimeStatus>>, ()> {
+        if self.accounted.is_empty() {
+            return Ok(None);
+        }
+        let tables = indexed_tables(config);
+        let (labels, intent) = (BTreeMap::new(), FibIntent::default());
+        let mut reasons = BTreeMap::new();
+        let mut fresh: BTreeMap<_, _> = denied
+            .rows
+            .iter()
+            .map(|(key, drop)| {
+                let row = status_for_drop(&tables, &labels, &mut reasons, &intent, owned, drop);
+                (*key, row)
+            })
+            .collect();
+        let old = || {
+            current
+                .iter()
+                .take_while(|row| row.state == FibRuntimeState::Rejected)
+        };
+        let mut rows = Vec::new();
+        // Examples and total of each table.
+        let mut shown: BTreeMap<FibTableKey, (usize, usize)> = BTreeMap::new();
+        for row in old() {
+            if row.reason.as_str() != DENIED {
+                rows.push(row.clone());
+                continue;
+            }
+            let key = status_route_key(row);
+            let (examples, total) = shown.entry(key.table_key()).or_default();
+            *total = row.sampling.as_ref().map_or(*total + 1, |sampling| {
+                usize::try_from(sampling.total_rows).unwrap_or(usize::MAX)
+            });
+            let row = if dirty.contains(&row.prefix) {
+                fresh.remove(&key)
+            } else {
+                Some(row.clone())
+            };
+            *examples += usize::from(row.is_some());
+            rows.extend(row);
+        }
+        for (key, row) in fresh {
+            let (examples, _) = shown.entry(key.table_key()).or_default();
+            if *examples < MAX_SAMPLED_DROPS_PER_TABLE_REASON {
+                *examples += 1;
+                rows.push(row);
+            }
+        }
+        for (table, accounted) in &self.accounted {
+            let (examples, total) = shown.entry(*table).or_default();
+            if let Some(best) = denied.best_routes {
+                let families = &tables[table].families;
+                let has = |name: &str| families.iter().any(|family| family == name);
+                let routes = usize::from(has("ipv4_unicast")) * best[0]
+                    + usize::from(has("ipv6_unicast")) * best[1];
+                *total = routes.saturating_sub(*accounted);
+                if *examples < (*total).min(MAX_SAMPLED_DROPS_PER_TABLE_REASON / 2) {
+                    return Err(());
+                }
+            }
+            *total = (*total).max(*examples);
+        }
+        for row in &mut rows {
+            if row.reason.as_str() == DENIED {
+                let (examples, total) = shown[&status_route_key(row).table_key()];
+                let sampling = filter_drop_sampling(&FibDropSampling::new(examples, total as u64));
+                if row.sampling != sampling {
+                    row.sampling = sampling;
+                }
+            }
+        }
+        Ok((!old().eq(&rows)).then_some(rows))
+    }
+}
+
+fn installed(table: FibTableKey, dirty: &BTreeSet<Prefix>, owned: &FibOwnedState) -> usize {
+    dirty
+        .iter()
+        .filter(|&&prefix| {
+            owned.routes.contains_key(&FibRouteKey {
+                table_id: table.table_id,
+                metric: table.metric,
+                prefix,
+            })
+        })
+        .count()
 }
 
 fn held_keys<'a>(
@@ -248,33 +427,17 @@ fn held_keys<'a>(
     })
 }
 
-fn publish(
-    status: &watch::Sender<Arc<FibStatusRows>>,
-    keys: impl Iterator<Item = FibRouteKey>,
-    owned: &FibOwnedState,
-) -> bool {
-    let mut keys = keys.peekable();
-    if keys.peek().is_none() {
-        return true;
-    }
-    let current = status.borrow().clone();
-    let Some(updated) = patch_status(&current, keys, owned) else {
-        return false;
-    };
-    status.send_replace(Arc::new(updated));
-    true
-}
-
 async fn project(
     config: &FibRuntimeConfig,
     rib: &mpsc::Sender<RibUpdate>,
     dirty: &BTreeSet<Prefix>,
     owned: &mut FibOwnedState,
-) -> Option<(FibIntent, FibPlan)> {
+) -> Option<(FibIntent, FibPlan, Denied)> {
     let mut builder = FibIntentBuilder::new_exact(&config.tables, &BTreeMap::new())
-        .with_policies(&config.policies.chains);
+        .with_policies(&config.policies.chains)
+        .reporting_denials();
     let mut present = BTreeSet::new();
-    query_fib_exact(
+    let read = query_fib_exact(
         rib,
         dirty.iter().copied().collect(),
         max_install_paths(config),
@@ -291,8 +454,16 @@ async fn project(
         // An answer changed the saved row although nothing else changes.
         return None;
     }
-    let intent = builder.finish();
-    if !intent.drops.is_empty()
+    let mut intent = builder.finish();
+    let mut denials = BTreeMap::new();
+    for drop in std::mem::take(&mut intent.drops) {
+        match drop.filter_key_and_kind() {
+            Some((key, FibFilterDropKind::PolicyDenied)) => denials.insert(key, drop),
+            _ => return None,
+        };
+    }
+    // While the restart waits, only a full pass counts rejections.
+    if (!denials.is_empty() && owned.recovery.is_some())
         || !intent.filter_drop_totals.is_empty()
         || !intent.frozen_tables.is_empty()
     {
@@ -313,6 +484,7 @@ async fn project(
                 && table_allows_prefix(table, prefix)
                 && !intent.routes.contains_key(&key)
                 && !intent.retained_keys.contains(&key)
+                && !denials.contains_key(&key)
             {
                 return None;
             }
@@ -332,7 +504,11 @@ async fn project(
         }
     }
     let plan = compute_fib_diff(&intent, &prior, &observed);
-    plan.drops.is_empty().then_some((intent, plan))
+    let denied = Denied {
+        rows: denials,
+        best_routes: Some(read.best_routes),
+    };
+    plan.drops.is_empty().then_some((intent, plan, denied))
 }
 
 // An armed queue has a rejected prefix followed by sorted installed rows.

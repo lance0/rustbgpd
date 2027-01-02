@@ -2961,6 +2961,8 @@ pub struct ExactBestRoutes {
 #[derive(Debug, Clone)]
 pub struct ExactFibInstallCandidates {
     pub candidates: Vec<Option<FibInstallCandidate>>,
+    /// All unicast best routes at that moment, `[IPv4, IPv6]`.
+    pub best_routes: [usize; 2],
     pub observed_version: RoutePageVersion,
 }
 
