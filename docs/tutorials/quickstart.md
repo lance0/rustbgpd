@@ -486,7 +486,7 @@ The config is seeded from a read-only template into the writable state volume
 rather than bind-mounted in place. Config persistence rewrites the file with a
 temp-file + rename, so the config's **directory** must be writable by the
 daemon user: mount the file read-only and every mutating command
-(`rbgp neighbor add`, policy edits, gNMI `Set`, `rbgp config apply`) is
+(`rbgp neighbor <address> add`, policy edits, gNMI `Set`, `rbgp config apply`) is
 rejected. Mount it read-write and the write still fails, because the image's
 `/etc/rustbgpd` is root-owned and the daemon runs unprivileged.
 

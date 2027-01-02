@@ -199,7 +199,7 @@ sonic-db-cli ASIC_DB keys '*ROUTE_ENTRY*203.0.113.7/32*'
 ```
 
 and the `ASIC_DB` entry held `SAI_PACKET_ACTION_DROP`. Withdraw the route with
-`rbgp rib delete 203.0.113.7/32`; it leaves `bgpd`, the kernel and both
+`docker exec rustbgpd rbgp rib delete 203.0.113.7/32`; it leaves `bgpd`, the kernel and both
 databases.
 
 Two details decide whether this is safe:
@@ -305,7 +305,7 @@ boot. That case was not tested.
 |---------|-------|
 | Session stays `Active` or `Idle`, FRR sends `Finite State Machine Error` | `src_address` and the rustbgpd neighbor address must be the switch's `Loopback0`, not `127.0.0.1`. Look for `nexthop_set failed` in `/var/log/frr/bgpd.log` |
 | Session stays `Active` after a rustbgpd restart | `graceful_restart = false` is missing. FRR logs `Received an open connection for a peering 127.0.0.2 that we have not fully closed down yet` with neighbor-event debugging on |
-| Route is in `rbgp rib received 0.0.0.0` but not in `bgpd` | Run `rbgp rib --prefix 203.0.113.7/32 advertised 10.1.0.1 --explain`; `NO_ADVERTISE` withholds it |
+| Route is in `docker exec rustbgpd rbgp rib received 0.0.0.0` but not in `bgpd` | Run `docker exec rustbgpd rbgp rib --prefix 203.0.113.7/32 advertised 10.1.0.1 --explain`; `NO_ADVERTISE` withholds it |
 | Route is in `bgpd` but not in `APPL_DB` | `show ip route 203.0.113.7/32` in `vtysh`: the next hop resolves through `eth0`, so the discard route is missing |
 | The switch accepts no IPv4 BGP sessions | `sudo ss -ltnp \| grep ':179 '` must show `bgpd` on `0.0.0.0:179`. If another process holds the port, stop it and restart `bgp` |
 | `config apply-patch` reports `there are still some parts not updated` soon after a boot | Other services were still writing to CONFIG_DB. Run it again when all containers are up |

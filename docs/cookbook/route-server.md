@@ -686,8 +686,8 @@ the starter's special-purpose filter. After a transfer, the same direct
 path has ASPA state `valid` even if the cache supplies no ASPAs:
 
 ```text
-Prefix                 PathId   Reason             Detail                       Next Hop           RPKI       ASPA       AS Path
------------------------------------------------------------------------------------------------------------------------------------
+Prefix                 PathId   Reason             Detail                                   Next Hop           RPKI       ASPA       AS Path
+--------------------------------------------------------------------------------------------------------------------------------------------
 203.0.113.0/24         0        policy_reject      reject-special-purpose:reject-non-global 198.51.100.2       not_found  unknown    64501
 ```
 

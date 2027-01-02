@@ -430,10 +430,12 @@ rbgp policy stats --direction import  # hygiene/client terms firing
 rbgp policy explain --neighbor 198.51.100.2 --prefix 203.0.113.0/24 --direction import
 ```
 
-The last one needs `[policy.explain] enabled = true` — import explain is
-opt-in, since the decision cache is per session and its cost multiplies
-by member count. Without it the query answers `cache_disabled` and names
-the lines to add.
+`rbgp policy stats --direction import` omits zero-hit chains and terms by
+default; pass `--all` to show them. The last command needs
+`[policy.explain] enabled = true` — import explain is opt-in, since the
+decision cache is per session and its cost multiplies by member count.
+Without it the query exits nonzero (`cache_disabled` in `--json`) and
+explains how to enable it, reload, and reset the neighbor.
 
 ## 5. Member support: the filtered-route view
 

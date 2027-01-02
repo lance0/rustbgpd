@@ -231,13 +231,14 @@ Add this table to `config.toml` (the lab profile already has it):
 enabled = true
 ```
 
-Reload and let the session re-establish before asking for an import trace.
-Have customer A announce
+Reload (`rbgp reload`), then reset the neighbor (`rbgp neighbor 192.0.2.10 reset`)
+before asking for an import trace — a reload applies `[policy.explain]` only to
+sessions started after it. Have customer A announce
 `203.0.113.0/26` or substitute a prefix you accepted from it.
 
 ```bash
 # Import: why was this prefix permitted/denied from this peer?
-# Without the decision cache: import-decision cache is disabled (cache_disabled in -j).
+# Without the decision cache: exits 1 with a cache-disabled error (cache_disabled in -j).
 rbgp policy explain --neighbor 192.0.2.10 --prefix 203.0.113.0/26 --direction import
 
 # Export: the full gate ladder toward a peer; the export_policy rung

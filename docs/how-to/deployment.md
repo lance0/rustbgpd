@@ -414,7 +414,7 @@ Linux capabilities follow the same least-privilege split as systemd:
 - **Control-plane only:** `CAP_NET_BIND_SERVICE` (bind TCP port 179 as
   non-root).
 - **Kernel dataplane** (`[[fib_tables]]`, `install_blackhole_discard`, EVPN
-  VTEP/IRB): add `CAP_NET_ADMIN`.
+  VTEP/IRB, SRv6 VPN edge): add `CAP_NET_ADMIN`.
 - **Interface-only (unnumbered) neighbors:** add `CAP_NET_RAW`.
 
 An OpenRC service script is shipped in every release archive at
@@ -569,7 +569,7 @@ sudo systemctl daemon-reload
 `0750 rustbgpd:rustbgpd` (owned by the service user, with no group or
 other write) because the commit-confirmed v3 journal requires a private
 daemon-owned parent directory (`uid == euid`, `mode & 0o022 == 0`), and
-it also lets config-mutating RPCs (`rbgp neighbor add`, `rbgp config
+it also lets config-mutating RPCs (`rbgp neighbor <address> add`, `rbgp config
 apply <FILE> --expected-runtime-snapshot-token <TOKEN> --confirm-id <ID>`,
 gNMI `Set`) stage and atomically rename `config.toml`
 out of the box without manual `chown`. The packaged skeleton
@@ -1104,8 +1104,8 @@ Otherwise networkd can delete the routes that rustbgpd installs. See
 [`[[fib_tables]]`](../reference/configuration.md#fib_tables).
 
 If — and only if — the config programs the kernel (`[[fib_tables]]`
-per ADR-0061, `install_blackhole_discard`, or the EVPN VTEP/IRB
-dataplane), the daemon needs `CAP_NET_ADMIN` for rtnetlink route /
+per ADR-0061, `install_blackhole_discard`, SRv6 VPN edge, or the EVPN
+VTEP/IRB dataplane), the daemon needs `CAP_NET_ADMIN` for rtnetlink route /
 nexthop programming, VXLAN + bridge FDB writes, and the
 `RTNLGRP_NEIGH` subscription behind local-MAC learning. Grant it via
 the shipped drop-in
@@ -1679,7 +1679,7 @@ tags still omit the leading `v`. `RUSTBGPD_IMAGE` must be non-empty and is
 required; the unit checks it before its best-effort pull.
 
 The unit deliberately mounts the config directory read-only. Runtime mutation
-(`rbgp neighbor add`, policy edits, gNMI `Set`, and `rbgp config apply`) is
+(`rbgp neighbor <address> add`, policy edits, gNMI `Set`, and `rbgp config apply`) is
 therefore excluded: those calls cannot persist and are rejected. Supporting
 them requires removing `readonly` from the config bind and keeping the host
 directory writable by uid 999; the shipped unit is for externally managed
@@ -1745,7 +1745,7 @@ container by extending the unit's `docker run` command.
 - **Writable config directory**: mount `/etc/rustbgpd` read-write and
   make it owned by the daemon user (`chown` the host directory to the
   container's `rustbgpd` uid) if you use runtime mutation — `rbgp
-  neighbor add`, policy edits, gNMI `Set`, `rbgp config apply`. Config
+  neighbor <address> add`, policy edits, gNMI `Set`, `rbgp config apply`. Config
   persistence rewrites the file with a temp-file + rename, so the
   *directory*, not just the file, has to be writable, and every mutating
   RPC is rejected without it. Mount the directory, not `config.toml` alone:
@@ -2260,9 +2260,9 @@ These cover the config lifecycle, from bootstrap to reload:
 | `rustbgpd --check --strict <file>` | The same check, but any warning exits 1 instead of 0 — for CI and deployment gates that must not accept a valid-but-risky config. A clean check still exits 0. `--strict` without `--check` is an error (exit 2). |
 | `rbgp policy check [--fail-on-empty] [--deny-lints[=LINT,...]] [-j] <file.rpol>` | Compile a `.rpol` file and run its `test` blocks offline, without a daemon — a CI or editor gate for policy files. Exit 0 = clean, 1 = compile error, 2 = failing test (or no tests under `--fail-on-empty`), 3 = coverage below a requested threshold, 4 = a lint denied by `--deny-lints`. `-j` prints one `rbgp-policy-check/2.0` document with located findings. See [policy check as a CI and editor gate](../../crates/cli/README.md#policy-check-as-a-ci-and-editor-gate). |
 | `rustbgpd --migrate-config <pin-legacy\|prepare-secure> --offline [--dry-run] <file>` | Rewrite the RFC 8212 posture representation in place, offline (Linux only). `pin-legacy` writes epoch 1 + explicit `false`. `prepare-secure` writes epoch 2 + explicit `true`. `--dry-run` performs the same validation proof and discards the stage. `--offline` is an operator assertion, not a daemon probe — stop or quiesce the daemon first. |
-| `rustbgpd --diff <candidate> [<current>]` | Compare a candidate file against the current on-disk config (`<current>` defaults to `/etc/rustbgpd/config.toml`); print per-section change list with expected reload class and the `SIGHUP reload route`. Exit 0 = no actionable changes, 1 = actionable changes, 2 = load error. This is a static file-vs-file compare: once the candidate is installed over `<current>`, it reports no changes. To compare against the running daemon's view, use `rbgp config diff`. |
+| `rustbgpd --diff <candidate> [<current>]` | Compare a candidate file against the current on-disk config (`<current>` defaults to `/etc/rustbgpd/config.toml`); print per-section change list with expected reload class and the `SIGHUP reload route`. Exit 0 = no actionable changes, 1 = actionable changes or a refused SIGHUP reload route, 2 = load error. This is a static file-vs-file compare: once the candidate is installed over `<current>`, it reports no changes. To compare against the running daemon's view, use `rbgp config diff`. |
 | `rustbgpd --check-mrt <recording> [--json] [<file>]` | Report which recorded BGP messages of each neighbor the config's import side accepts, and why it rejects the others. Import only: no RPKI or ASPA state, prefix limits or export. Exit 0 = ran to the end with at least one configured neighbor evaluated, 1 = config rejected, 2 = bad arguments, damaged file, too many routes, or no configured neighbor evaluated. See [Check a config against recorded routes](offline-import-check.md). |
-| `rbgp config diff <candidate>` | Compare a candidate file against the running daemon's config snapshot, with the same reload-class annotations. Run it on the installed file after a reload to see what did not take effect, such as restart-required edits. As with `rustbgpd --diff`, exit 0 = no actionable changes, 1 = actionable changes, 2 = error. |
+| `rbgp config diff <candidate>` | Compare a candidate file against the running daemon's config snapshot, with the same reload-class annotations. Run it on the installed file after a reload to see what did not take effect, such as restart-required edits. As with `rustbgpd --diff`, exit 0 = no actionable changes, 1 = actionable changes (including dataset-only reloads or a refused SIGHUP reload route), 2 = error. |
 | `rbgp config plan <candidate>`, then `rbgp config apply <candidate> --expected-runtime-snapshot-token <token>` | Check the candidate against the running daemon, then apply it and write it to the daemon's config file. The plan prints the full apply command, which applies the file only as it was planned. The written file has no comments; keep your annotated copy elsewhere. See [Plan and apply](../reference/operations.md#config-diff-dry-run-reload). |
 | `rbgp reload` | Reload the edited config file, wait, and print the outcome; the exit status is the outcome. |
 | `systemctl reload rustbgpd` (or `kill -HUP $(pidof rustbgpd)`) | The same reload without the wait or the outcome. Live fields hot-apply; restart-required fields are pinned and logged at `ERROR` (the live values are kept). |
@@ -2387,9 +2387,13 @@ elided when zero.
 
 ### BMP
 
-If `[bmp]` is configured, rustbgpd opens a TCP session to the BMP
-collector and exports per-peer Adj-RIB-In + Peer Up / Peer Down
-events. See [`CONFIGURATION.md`](../reference/configuration.md#bmp) for the schema.
+If `[bmp]` is configured, rustbgpd opens a TCP session to each BMP
+collector and exports the selected views (`rib_in_pre`, `rib_in_post`,
+`loc_rib`, `rib_out_post`) plus Peer Up / Peer Down
+events. Collector edits hot-apply on SIGHUP without restarting the
+daemon; `rbgp doctor` reports if a live collector switch is still
+pending. See [`CONFIGURATION.md`](../reference/configuration.md#bmp) for
+the schema.
 
 ### gNMI
 
@@ -2954,6 +2958,7 @@ once on VPN, labeled and BGP-LS route listings.
    `vxlan100` for an L2VNI and `vni5000` for an L3VNI):
 
    ```sh
+   sudo -u rustbgpd rbgp fib-table list
    sudo -u rustbgpd rbgp rib fib
    ip -N -4 route show table 1000
    ip -N -6 route show table 1000
