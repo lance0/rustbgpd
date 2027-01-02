@@ -59,9 +59,16 @@ structure Route where
   cost : Option Nat
   /-- False when the route carries only unusable SRv6 service SIDs (RFC 9252). -/
   srv6Usable : Bool
+  /-- A local route for a prefix in `[[networks]]`; see `listed`. -/
+  listed : Bool
   deriving DecidableEq, Repr
 
 namespace Route
+
+/-- A route that `[[networks]]` originates has the reserved path identifier,
+which injection refuses. -/
+def configured (r : Route) : Bool :=
+  r.kind = .local && r.pathId = 4294967295
 
 /-- A path is least preferred when this speaker holds it LLGR-stale or when it
 carries the received `LLGR_STALE` community (RFC 9494 sections 4.3, 4.4).
@@ -90,7 +97,7 @@ def id (r : Route) : Nat × Nat := (r.handle, r.pathId)
 end Route
 
 inductive Step
-  | leastPreferred | rpki | aspa | localPref | asPath | origin | med | ebgp
+  | configured | leastPreferred | rpki | aspa | localPref | asPath | origin | med | ebgp
   | orrCost | identifier | clusterList | peer | pathId | handle
   deriving DecidableEq, Repr
 
@@ -104,6 +111,7 @@ def Endpoint.key (e : Endpoint) : Key :=
     | some name => 0 :: name.map Int.ofNat
 
 def Route.key (r : Route) : Step → Key
+  | .configured => [if r.listed then 0 else 1]
   | .leastPreferred => [r.leastPreferredTier]
   | .rpki => [match r.rpki with | .valid => 0 | .notFound => 1 | .invalid => 2]
   | .aspa => [match r.aspa with | .valid | .unknown => 0 | .invalid => 1]
@@ -127,9 +135,10 @@ def Route.key (r : Route) : Step → Key
 
 /-- The decision order. `validation` is `[rpki] rank_by_validation`, off unless
 the operator sets it. `orr` is true only when ranking for a route-reflector
-client with a resolved `orr_vantage`. -/
+client with a resolved `orr_vantage`. Only unicast has configured networks. -/
 def order (f : Family) (validation orr : Bool) : List Step :=
-  .leastPreferred :: (if f = .unicast ∧ validation then [.rpki, .aspa] else []) ++
+  (if f = .unicast then [.configured] else []) ++ [.leastPreferred] ++
+    (if f = .unicast ∧ validation then [.rpki, .aspa] else []) ++
     [.localPref, .asPath, .origin, .med, .ebgp] ++
     (if orr then [.orrCost] else []) ++
     [.identifier, .clusterList, .peer, .pathId, .handle]
@@ -141,6 +150,10 @@ def cmp : List Step → Route → Route → Ordering
 
 /-- Labeled unicast has no SRv6 service encoding, so nothing is filtered. -/
 def eligible (f : Family) (r : Route) : Bool := f = .labeled || r.srv6Usable
+
+/-- Mark the local routes of a prefix while `[[networks]]` originates it. -/
+def mark (candidates : List Route) : List Route :=
+  candidates.map fun r => { r with listed := r.kind = .local && candidates.any (·.configured) }
 
 /-- The first minimum, as `Iterator::min_by` returns it. -/
 def best (ss : List Step) : List Route → Option Route

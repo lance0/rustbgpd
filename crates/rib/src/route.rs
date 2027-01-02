@@ -431,9 +431,10 @@ gr_replay!(
 );
 gr_replay!(RtcRibRoute, is_llgr_stale, nlri, path_id, next_hop);
 
-/// Local LLGR retention and next-hop reachability share the byte selection
-/// already reads. A known outage outweighs LLGR (RFC 9494 §5). A received
-/// `LLGR_STALE` community contributes to selection, not local retention.
+/// Local LLGR retention, membership of `[[networks]]` and next-hop
+/// reachability share the byte selection already reads. A known outage
+/// outweighs LLGR (RFC 9494 §5). A received `LLGR_STALE` community contributes
+/// to selection, not local retention.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct PathStatus(u8);
@@ -446,7 +447,8 @@ impl From<bool> for PathStatus {
 
 impl PathStatus {
     // Bits 0..=2 are reserved for validation in the selection key.
-    pub(crate) const DOWN: u8 = 1 << 4;
+    pub(crate) const DOWN: u8 = 1 << 5;
+    pub(crate) const LISTED: u8 = 1 << 4;
     pub(crate) const LLGR: u8 = 1 << 3;
 
     /// Whether the local helper retained this path in LLGR.
@@ -457,7 +459,7 @@ impl PathStatus {
 
     /// Change retention without losing a next-hop verdict.
     pub fn set_llgr_stale(&mut self, stale: bool) {
-        self.0 = (self.0 & Self::DOWN) | (u8::from(stale) * Self::LLGR);
+        self.set(Self::LLGR, stale);
     }
 
     /// False for an unknown, untracked or reachable next hop.
@@ -468,7 +470,23 @@ impl PathStatus {
 
     /// Change the next-hop reachability rank without losing retention.
     pub fn set_next_hop_down(&mut self, down: bool) {
-        self.0 = (self.0 & Self::LLGR) | (u8::from(down) * Self::DOWN);
+        self.set(Self::DOWN, down);
+    }
+
+    /// Whether this is a local route for a prefix in `[[networks]]`, either
+    /// the configured route itself or an injected one beside it. The RIB keeps
+    /// this up to date for its local routes; no received route has it.
+    #[must_use]
+    pub fn is_listed(self) -> bool {
+        self.0 & Self::LISTED != 0
+    }
+
+    pub(crate) fn set_listed(&mut self, listed: bool) {
+        self.set(Self::LISTED, listed);
+    }
+
+    fn set(&mut self, bit: u8, on: bool) {
+        self.0 = (self.0 & !bit) | (u8::from(on) * bit);
     }
 
     #[inline]

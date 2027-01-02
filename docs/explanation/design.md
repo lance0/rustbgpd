@@ -444,6 +444,8 @@ Best-path rules (implemented), applied in order:
 
 | Step | Rule |
 |------|------|
+| Next hop | Only with [`[global.next_hop_tracking]`](../reference/configuration.md#next-hop-tracking): a path whose next hop is known to be unreachable loses to every other. Local routes have no tracked next hop (reported as `next_hop_unreachable`) |
+| Own prefix | For a prefix in [`[[networks]]`](../reference/configuration.md#networks), the configured route and injected ones win over every received route (reported as `configured_network`). The remaining steps choose between local routes |
 | 0 | Least-preferred stale tier: local LLGR-stale, or any route carrying `LLGR_STALE`. Ordinary GR-stale routes keep normal rank and compare by the remaining steps |
 | 0.5 | Only with `[rpki] rank_by_validation`: RPKI validation, Valid, then NotFound, then Invalid; for one prefix NotFound holds for every path or none, so only Invalid moves down |
 | 0.7 | Only with `[rpki] rank_by_validation`: ASPA path verification, Invalid below Valid and Unknown ([ADR-0148](../adr/0148-aspa-preference-parity.md)); only Invalid moves down |

@@ -5,8 +5,9 @@
 //! injects and deletes routes for the same prefixes.
 //!
 //! At the end the local rows are exactly the last list and the injected
-//! routes, and every client has the table that it would get from a RIB that
-//! started with this configuration and received the same routes.
+//! routes, every prefix of the list has a local route as the best one, and
+//! every client has the table that it would get from a RIB that started with
+//! this configuration and received the same routes.
 
 use std::cell::RefCell;
 
@@ -189,6 +190,19 @@ impl Harness {
         let (wanted, rows) = (render(wanted.collect()), self.local_rows().await);
         if rows != wanted {
             return Err(format!("local: {rows:?}, not {wanted:?}"));
+        }
+        let best = self
+            .ask(|reply| RibUpdate::QueryBestRoutes {
+                deadline: full_snapshot_query_deadline(),
+                reply,
+            })
+            .await;
+        for &key in own.keys() {
+            let prefix = row(key, 0, 0).prefix;
+            let best = best.iter().find(|route| route.prefix == prefix);
+            if best.is_none_or(|best| best.peer != PeerId::LOCAL) {
+                return Err(format!("best of {prefix}: {best:?}"));
+            }
         }
         // The prefix list and the topology belong to the thread.
         if (self.policies.contains(&small_pages::LISTED))

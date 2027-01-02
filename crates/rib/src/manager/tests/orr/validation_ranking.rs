@@ -103,14 +103,18 @@ struct Rig {
     bmp: mpsc::Receiver<rustbgpd_bmp::BmpEvent>,
 }
 
+/// `C` is the route of `[[networks]]`.
 fn path_name(peer: PeerId) -> char {
+    if peer == PeerId::LOCAL {
+        return 'C';
+    }
     let named = PATHS.iter().find(|path| peer_v4(path.1) == peer);
     named.expect("a source of the fixture").0
 }
 
 fn set(paths: impl Iterator<Item = char>) -> String {
     let held: Vec<_> = paths.collect();
-    let named = PATHS.iter().map(|path| path.0);
+    let named = std::iter::once('C').chain(PATHS.iter().map(|path| path.0));
     named.filter(|name| held.contains(name)).collect()
 }
 
@@ -396,7 +400,11 @@ impl Rig {
         .map(|candidates| {
             assert_eq!(candidates.len(), 1, "{:?}", self.shape);
             let hops = candidates[0].next_hops.iter();
-            set(hops.map(|hop| if hop.next_hop == orr_nh_y() { 'E' } else { 'W' }))
+            set(hops.map(|hop| match hop.next_hop {
+                next_hop if next_hop.is_unspecified() => 'C',
+                next_hop if next_hop == orr_nh_y() => 'E',
+                _ => 'W',
+            }))
         });
         assert_eq!((&page, &exact), (&full, &full), "{:?}", self.shape);
         full
@@ -513,8 +521,19 @@ impl Rig {
             assert_eq!(explain.validation_ranking, self.shape.ranking);
             let winner = explain.best.as_ref().unwrap();
             assert_eq!(path_name(winner.peer).to_string(), *best);
-            assert_eq!(explain.candidates.len(), 2);
+            let configured = best == "C";
+            assert_eq!(explain.candidates.len(), 2 + usize::from(configured));
+            assert!(
+                !configured || explain.best_reason == Some(BestPathReason::ConfiguredNetwork),
+                "{peer:?}: {:?}",
+                explain.best_reason
+            );
             for candidate in &explain.candidates {
+                if configured {
+                    assert_eq!(candidate.vs_best_reason, BestPathReason::ConfiguredNetwork);
+                    assert_eq!(candidate.vs_best_detail, "ebgp vs config");
+                    continue;
+                }
                 let source = self.shape.source;
                 let differs = source.state(&candidate.route) != source.state(winner);
                 assert_eq!(
@@ -640,6 +659,72 @@ fn next_hop_per_client_fallback_across_release_join_and_refresh() {
         assert_eq!(rig.view(), want, "join: {shape:?}");
         rig.refresh();
         assert_eq!(rig.view(), want, "refresh: {shape:?}");
+    }
+}
+
+/// A prefix of `[[networks]]` is best for every reader, with the worst
+/// `LOCAL_PREF` and MED there is, and no received change displaces it. Each
+/// reader has its received path back once the prefix leaves the list.
+#[test]
+fn a_configured_network_is_best_for_every_reader() {
+    let configure = |rig: &mut Rig, listed: bool| {
+        let mut route = make_multipath_route(orr_prefix(), Ipv4Addr::UNSPECIFIED, vec![], 0);
+        route.peer = PeerId::LOCAL;
+        route.origin_type = crate::route::RouteOrigin::Local;
+        route.peer_router_id = Ipv4Addr::UNSPECIFIED;
+        route.path_id = crate::route::CONFIGURED_PATH_ID;
+        AttrSet::edit(&mut route.attributes, |attributes| {
+            attributes.push(PathAttribute::Med(u32::MAX));
+        });
+        rig.manager
+            .handle_update(RibUpdate::UpdateConfiguredRoutes {
+                routes: if listed { vec![route] } else { vec![] },
+                withdrawn: if listed {
+                    vec![]
+                } else {
+                    vec![orr_prefix_key().0]
+                },
+            });
+        drain(&mut rig.manager);
+    };
+    for shape in shapes() {
+        for first in [false, true] {
+            let mut rig = Rig::new(shape);
+            rig.cache("EV");
+            if first {
+                configure(&mut rig, true);
+            }
+            for path in PATHS {
+                rig.announce(path);
+            }
+            rig.release();
+            if !first {
+                configure(&mut rig, true);
+            }
+            let (received, second) = match shape.ranking {
+                ValidationRanking::Off => (expected(shape.ranking, "EV"), "CW"),
+                ValidationRanking::On => (expected(shape.ranking, "EV"), "CE"),
+            };
+            let configured = View {
+                loc_rib: "C".into(),
+                single_best: "C".into(),
+                per_client_best: "C".into(),
+                add_path: second.into(),
+                orr: "C".into(),
+                multipath: "C".into(),
+            };
+            assert_eq!(rig.view(), configured, "{shape:?}");
+            for path in PATHS {
+                rig.announce(path);
+            }
+            assert_eq!(rig.view(), configured, "repeated: {shape:?}");
+            rig.join();
+            assert_eq!(rig.view(), configured, "joined: {shape:?}");
+            rig.refresh();
+            assert_eq!(rig.view(), configured, "refreshed: {shape:?}");
+            configure(&mut rig, false);
+            assert_eq!(rig.view(), received, "removed: {shape:?}");
+        }
     }
 }
 

@@ -4,8 +4,8 @@
 #
 # Checks, all read from FRR: both families at start with next-hop self and
 # communities; reload add, change and remove; a rejected reload; a transaction
-# that is aborted; an injected route for the same prefix; and a graceful
-# restart in which no own prefix is ever missing and each goes out ahead of
+# that is aborted; an injected route and a neighbor's better route for the same
+# prefix; and a graceful restart in which no own prefix is ever missing and each goes out ahead of
 # End-of-RIB (tcpdump).
 #
 # A private internal bridge; no host network, module or sysctl changes.
@@ -294,6 +294,24 @@ fi
 rbgp rib delete "$V4_A" >/dev/null || fail 'rib delete'
 wait_for 20 'the configured route again' holds "$EXT" "$V4_A" "$tagged and .metric == null"
 pass 'injected route: wins while present, and the own prefix returns'
+
+# The iBGP neighbor announces an own prefix with a higher LOCAL_PREF.
+twin() { # best_reason number-of-candidates
+  rbgp --json rib --prefix "$V6_A" --explain >"$ARTIFACT_DIR/twin.json" &&
+    jq -e ".best_reason == \"$1\" and (.candidates | length) == $2" "$ARTIFACT_DIR/twin.json" >/dev/null
+}
+frr "$INT" 'configure terminal' "ipv6 route $V6_A Null0" \
+  'route-map better permit 10' 'set local-preference 900' 'exit' \
+  'router bgp 65001' 'address-family ipv6 unicast' \
+  "network $V6_A route-map better" >/dev/null
+wait_for 20 "the neighbor's route" twin configured_network 1
+sleep 1
+holds "$EXT" "$V6_A" '.metric == 7 and .aspath.string == "65001"' ||
+  fail "a neighbor's route displaced an own prefix"
+frr "$INT" 'configure terminal' 'router bgp 65001' 'address-family ipv6 unicast' \
+  "no network $V6_A" >/dev/null
+wait_for 20 "the neighbor's withdrawal" twin only_path 0
+pass "neighbor's better route: kept as a candidate, never announced instead"
 
 [ "$(sessions)" = "$before" ] || fail "a session was reset: $before, now $(sessions)"
 pass 'no session was reset'

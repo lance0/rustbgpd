@@ -5091,7 +5091,9 @@ accepted, and that client gets the route too; see
 reserved for [`[[networks]]`](configuration.md#networks): an add or a
 delete with it is `INVALID_ARGUMENT`. An own prefix and an injected route for
 the same prefix are two routes, so neither call changes the configured one.
-Listings mark it with `configured: true`, except `ListAdvertisedRoutes`, whose
+While the prefix is in `[[networks]]`, [both win over received
+routes](configuration.md#networks).
+Listings mark the configured one with `configured: true`, except `ListAdvertisedRoutes`, whose
 rows carry the outbound path ID.
 
 **Repeating a call:** `AddPath`, `AddFlowSpec` and their leased forms report

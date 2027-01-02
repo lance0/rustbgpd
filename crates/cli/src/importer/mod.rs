@@ -1277,12 +1277,6 @@ fn default_notes(
         "Unlike the source default, rustbgpd compares MED across neighboring ASes. \
          Check best paths and import policy."
     }];
-    if !model.networks.is_empty() {
-        notes.push(
-            "The source always prefers its own `network` route; rustbgpd can prefer a neighbor's \
-             route for the same prefix. Set local_pref in [[networks]] above every import policy.",
-        );
-    }
     if model
         .groups
         .iter()

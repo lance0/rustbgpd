@@ -31,11 +31,14 @@ pub enum ValidationRanking {
 
 const DOWN: u8 = crate::route::PathStatus::DOWN;
 const LLGR: u8 = crate::route::PathStatus::LLGR;
+/// Inverted in the rank, where the lower value wins.
+const LISTED: u8 = crate::route::PathStatus::LISTED;
 
-/// Lower preferred: known down last, then LLGR tier, then
-/// the RPKI state (two bits), then a proven ASPA Invalid (one bit). ASPA
-/// Unknown ties with Valid because it includes iBGP and local routes, where
-/// edge verification does not apply (ADR-0148).
+/// Lower preferred: known down last, then local routes for a prefix in
+/// `[[networks]]` before every other, then the LLGR tier, then the RPKI state
+/// (two bits), then a proven ASPA Invalid (one bit). ASPA Unknown ties with
+/// Valid because it includes iBGP and local routes, where edge verification
+/// does not apply (ADR-0148).
 #[inline]
 pub(crate) fn selection_rank(route: &Route, ranking: ValidationRanking) -> u8 {
     let rpki = match route.validation_state {
@@ -44,7 +47,8 @@ pub(crate) fn selection_rank(route: &Route, ranking: ValidationRanking) -> u8 {
         RpkiValidation::Invalid => 2,
     };
     let aspa = u8::from(route.aspa_state == AspaValidation::Invalid);
-    route.status.rank(route.attributes.summary().llgr_rank) | (((rpki << 1) | aspa) & ranking as u8)
+    (route.status.rank(route.attributes.summary().llgr_rank) ^ LISTED)
+        | (((rpki << 1) | aspa) & ranking as u8)
 }
 
 /// RFC 9494 §4.2: ordinary GR does not change preference. Keep the
@@ -169,6 +173,9 @@ pub enum BestPathReason {
     Srv6SidInvalid,
     /// Known unreachable next hops lose even to a retained path (RFC 9494 §5).
     NextHopUnreachable,
+    /// The prefix is in `[[networks]]`, so a local route wins over every
+    /// received one.
+    ConfiguredNetwork,
     /// Step 0: a locally LLGR-stale route loses within its reachability tier.
     StalePreference,
     /// Step 0: the less preferred route carries an `LLGR_STALE` community
@@ -226,6 +233,7 @@ impl BestPathReason {
         match self {
             Self::Srv6SidInvalid => "srv6_sid_invalid",
             Self::NextHopUnreachable => "next_hop_unreachable",
+            Self::ConfiguredNetwork => "configured_network",
             Self::StalePreference => "stale_preference",
             Self::LlgrStaleCommunity => "llgr_stale_community",
             Self::RpkiPreference => "rpki_preference",
@@ -272,9 +280,11 @@ pub(crate) fn ranked_cmp_with_reason(
     let (rank_a, rank_b) = (selection_rank(a, ranking), selection_rank(b, ranking));
     let cmp = rank_a.cmp(&rank_b);
     if cmp != Ordering::Equal {
-        // The highest differing bits decided: next hop, LLGR, RPKI, then ASPA.
+        // The highest differing bits decided: next hop, `[[networks]]`, LLGR,
+        // RPKI, then ASPA.
         let reason = match rank_a ^ rank_b {
             DOWN.. => BestPathReason::NextHopUnreachable,
+            LISTED.. => BestPathReason::ConfiguredNetwork,
             LLGR.. => {
                 let loser = if cmp == Ordering::Less { b } else { a };
                 stale_tier_reason(loser.status.is_llgr_stale())
@@ -465,6 +475,15 @@ fn origin_name(route: &Route) -> &'static str {
     }
 }
 
+/// [`origin_name`] that tells the two kinds of local routes apart.
+fn source_name(route: &Route) -> &'static str {
+    match route.origin_type {
+        _ if route.is_configured() => "config",
+        RouteOrigin::Local => "injected",
+        _ => origin_name(route),
+    }
+}
+
 /// Render the compared values behind a decisive [`BestPathReason`] for
 /// the pair `(a, b)`, e.g. `"local_pref 100 < 200"` — `a`'s value on
 /// the left, `b`'s on the right.
@@ -491,6 +510,7 @@ pub fn best_path_reason_detail(reason: BestPathReason, a: &Route, b: &Route) -> 
         BestPathReason::NextHopUnreachable => {
             format!("next_hop {} vs {}", a.next_hop, b.next_hop)
         }
+        BestPathReason::ConfiguredNetwork => format!("{} vs {}", source_name(a), source_name(b)),
         BestPathReason::RpkiPreference => {
             format!("rpki {} vs {}", a.validation_state, b.validation_state)
         }
@@ -656,7 +676,11 @@ pub(crate) fn ranked_multipath_eligibility(
 ///
 /// The preferred route sorts `Less`. Decision steps (RFC 4271 §9.1.2):
 /// 0. A known-down next hop loses to every reachable or unknown next hop.
-///    Among paths of equal reachability, local LLGR and received `LLGR_STALE`
+///    For a prefix in `[[networks]]`, the configured route and injected ones
+///    then win over every received route. Both kinds need this: an injected
+///    route that can beat the configured one and lose to a received one would
+///    close a cycle. Local next hops are not tracked, so none is known down.
+///    Among the rest, local LLGR and received `LLGR_STALE`
 ///    rank last (RFC 9494 §4.2–4.4, §5). Ordinary GR does not break ties.
 /// 0.5. RPKI origin validation: Invalid last, only with [`ValidationRanking::On`].
 ///    For a single VRP table, either all paths for the prefix are `NotFound`
@@ -740,8 +764,8 @@ fn cmp_chain(
     rank_b: u8,
     orr_costs: Option<(Option<u64>, Option<u64>)>,
 ) -> Ordering {
-    // Next-hop reachability, then LLGR (RFC 9494 §5), then validation states
-    // when they rank paths. See `selection_rank`.
+    // Next-hop reachability, then `[[networks]]`, then LLGR (RFC 9494 §5),
+    // then validation states when they rank paths. See `selection_rank`.
     let cmp = rank_a.cmp(&rank_b);
     if cmp != Ordering::Equal {
         return cmp;
@@ -3090,6 +3114,55 @@ mod proptests {
                     if xy != Less && yz != Less {
                         let expected = if xy == Equal && yz == Equal { Equal } else { Greater };
                         prop_assert_eq!(xz, expected, "{:?} {:?}", xy, yz);
+                    }
+                }
+            }
+
+            /// For a prefix in `[[networks]]` both local routes, configured and
+            /// injected, win over a received one whatever the other attributes
+            /// say. Between themselves the other steps decide.
+            #[test]
+            fn local_routes_of_a_listed_prefix_win(
+                (a, b, mut received) in prop_oneof![
+                    (arb_route(), arb_route(), arb_route()),
+                    arb_tie_biased_triple(),
+                ],
+                down: bool,
+                costs in any::<[Option<u64>; 2]>(),
+            ) {
+                let unlisted = [(a, crate::route::CONFIGURED_PATH_ID), (b, 0)].map(|(route, id)| {
+                    let mut route = production_local(route);
+                    route.path_id = id;
+                    route
+                });
+                let listed = unlisted.clone().map(|mut route| {
+                    route.status.set_listed(true);
+                    route
+                });
+                received.status.set_next_hop_down(down);
+                let reason = if down {
+                    BestPathReason::NextHopUnreachable
+                } else {
+                    BestPathReason::ConfiguredNetwork
+                };
+                let [x, y] = costs;
+                for ranking in [ValidationRanking::Off, ValidationRanking::On] {
+                    prop_assert_eq!(
+                        super::best_path_cmp_with_reason(&listed[0], &listed[1], ranking),
+                        super::best_path_cmp_with_reason(&unlisted[0], &unlisted[1], ranking)
+                    );
+                    for local in &listed {
+                        prop_assert_eq!(super::best_path_cmp(local, &received, ranking), Ordering::Less);
+                        prop_assert_eq!(super::best_path_cmp(&received, local, ranking), Ordering::Greater);
+                        prop_assert_eq!(
+                            super::best_path_cmp_orr(local, &received, x, y, ranking),
+                            Ordering::Less
+                        );
+                        prop_assert_eq!(
+                            super::best_path_cmp_orr_with_reason(local, &received, x, y, ranking),
+                            (Ordering::Less, reason)
+                        );
+                        prop_assert!(!super::multipath_equal(local, &received, true, ranking));
                     }
                 }
             }

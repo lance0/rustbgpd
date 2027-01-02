@@ -5062,10 +5062,10 @@ Without this section it announces only what it learns and what a controller
 injects, and [injected routes](api.md#unicast-injection-contract) are gone
 after a restart.
 
-This is what `network` does in FRR, with two differences. FRR by default
+This is what `network` does in FRR, with one difference. FRR by default
 announces such a prefix only while its routing table has a matching route; this
-daemon always announces it. FRR also prefers its own route to every other; here
-a neighbor's route for the same prefix can win, as explained below.
+daemon always announces it. As in FRR, your own route wins over a neighbor's
+route for the same prefix.
 
 ```toml
 [[networks]]
@@ -5099,8 +5099,8 @@ export_policy_chain = ["own-only"]
 |---|---|---|
 | `prefixes` | yes | IPv4 and IPv6 prefixes, without host bits. List each prefix once. All entries together can hold 4,096. |
 | `communities` | no | [Communities](#community-formats) to attach: standard, extended and large, in one list. |
-| `local_pref` | no | `LOCAL_PREF`, for iBGP neighbors and for best-path selection here. |
-| `med` | no | MED. Without it, none is sent. |
+| `local_pref` | no | `LOCAL_PREF` for iBGP neighbors, 100 if you set none. |
+| `med` | no | MED for the neighbors. Without it, none is sent. |
 | `next_hop` | no | Next hop to announce. Without it, each neighbor gets this daemon's own address on its session, [chosen per family](api.md#next-hop-self). An IPv6 prefix needs an IPv6 address. |
 
 - **No route check.** The kernel needs no route to the prefixes. Keep a
@@ -5113,15 +5113,22 @@ export_policy_chain = ["own-only"]
   would get an empty AS path, and GoBGP drops such a route.
 - **IPv6 next hop.** An IPv6 prefix over an IPv4 session needs
   `local_ipv6_nexthop` on the neighbor, or `next_hop` here.
-- **A neighbor's route can win.** Own prefixes take part in
-  [best-path selection](operations.md#explain-best-path-selection) like every
-  other route: LOCAL_PREF first, 100 if you set none, and MED before the
-  preference for local routes. If a neighbor announces the same prefix and its route wins, the
-  daemon announces that one instead. An export policy that permits only
-  `local` routes, as above, then withdraws the prefix. Set `local_pref` higher
-  than any import policy does. If two of your routers announce a prefix to each
-  other, give it the same `local_pref` and `med` on both, and set a MED that
-  differs per upstream in export policy (`set_med`).
+- **Your route wins.** If a neighbor announces the same prefix, its route stays
+  in `rbgp rib received` but is never the best one, whatever its LOCAL_PREF, AS
+  path, MED or validation state. So no neighbor can make the daemon withdraw the
+  prefix. Two of your routers can announce one prefix to each other, and each
+  keeps announcing its own route. `local_pref` and `med` do not turn this
+  router into a backup that stays silent: it always announces. Neighbors with
+  Add-Path can get the received route as a further path.
+  `rbgp rib --prefix PREFIX --explain` shows `configured_network` as the
+  [reason](../how-to/explain.md#best-path-explain).
+- **Kernel routes.** A `[[fib_tables]]` table holds the best route, so a
+  prefix in this list no longer uses a neighbor's route there. With `next_hop`,
+  the table gets that next hop. Without it there is nothing to install: a
+  received route that was installed is removed, as in FRR, and
+  [`rbgp rib fib`](operations.md#view-general-fib-route-status) shows
+  `next_hop_unspecified`. If this host reaches the prefix only through a
+  neighbor's BGP route, set `next_hop` or add a static or IGP route first.
 - **Hidden prefixes.** A reload or a transaction applies policy before this
   list. If it removes a prefix together with the rule that denied it to a
   neighbor, that neighbor sees the prefix for a moment. Remove the prefix
@@ -5142,13 +5149,16 @@ export_policy_chain = ["own-only"]
   returning neighbors, they wait too, like every other route.
   [A lab with FRR](../../tests/interop/scripts/lab-networks-frr.sh) checks
   this, reload, undo and injected routes.
-- **Next to injected routes.** A controller can inject the same prefix. Both
-  routes exist and best-path selection picks one; the injected one wins a tie.
+- **Next to injected routes.** A controller can inject the same prefix, for
+  example to send it with a BLACKHOLE community for a while. Both routes exist
+  and the usual [best-path steps](../explanation/design.md#milestone-2-decide-complete)
+  choose between them, so inject it with at least the `local_pref` set here. On a
+  tie, the injected one wins. Either wins over a received route.
   Each side removes only its own: withdrawing the injected route brings the
-  configured one back, and removing the prefix here leaves the injected one.
+  configured one back. After you remove the prefix here, the injected route
+  stays but no longer has precedence over received ones.
 - **Where to see them.** `rbgp rib` and `rbgp rib received 0.0.0.0` show
-  `config` as the path ID, and JSON has `"configured": true`. A
-  `[[fib_tables]]` table installs one only if it has a `next_hop`.
+  `config` as the path ID, and JSON has `"configured": true`.
 
 ---
 

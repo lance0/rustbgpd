@@ -97,6 +97,7 @@ impl Candidate {
             cluster_list,
             cost,
             srv6_usable,
+            listed,
         ] = fields
         else {
             panic!("bad route {fields:?}")
@@ -124,7 +125,7 @@ impl Candidate {
                 Some([255; 6]),
             ));
         }
-        let unicast = Route {
+        let mut unicast = Route {
             prefix: prefix(),
             next_hop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, u8::try_from(index).unwrap())),
             link_local_next_hop: None,
@@ -157,6 +158,7 @@ impl Candidate {
             received_as_path: None,
             aspa_context: AspaContextId::DEFAULT,
         };
+        unicast.status.set_listed(listed == "1");
         macro_rules! same_inputs {
             ($route:expr) => {{
                 let mut route = $route;
@@ -219,8 +221,8 @@ fn register(managers: &mut [RibManager; 2], version: &str, addr: &str, interface
     peer
 }
 
-/// One UPDATE from one neighbor through the production receive path, or the
-/// injection commands for local routes.
+/// One UPDATE from one neighbor through the production receive path. Local
+/// routes come from the configuration or the injection commands.
 fn receive(manager: &mut RibManager, family: &str, withdrawn: &[&Candidate], new: &[&Candidate]) {
     let Some(first) = withdrawn.iter().chain(new).next() else {
         return;
@@ -228,7 +230,20 @@ fn receive(manager: &mut RibManager, family: &str, withdrawn: &[&Candidate], new
     let peer = first.unicast.peer;
     match family {
         "unicast" if peer == LOCAL_PEER => {
-            for route in withdrawn {
+            let configured = |routes: &[&Candidate]| -> Vec<Route> {
+                let routes = routes.iter().map(|route| route.unicast.clone());
+                routes.filter(Route::is_configured).collect()
+            };
+            let (routes, gone) = (configured(new), configured(withdrawn));
+            if !(routes.is_empty() && gone.is_empty()) {
+                manager.handle_update(RibUpdate::UpdateConfiguredRoutes {
+                    withdrawn: gone.iter().map(|route| route.prefix).collect(),
+                    routes,
+                });
+                drain_route_chunks(manager);
+            }
+            let injected = |route: &&&Candidate| !route.unicast.is_configured();
+            for route in withdrawn.iter().filter(injected) {
                 let (reply, mut result) = oneshot::channel();
                 manager.handle_update(RibUpdate::WithdrawInjected {
                     prefix: prefix(),
@@ -241,7 +256,7 @@ fn receive(manager: &mut RibManager, family: &str, withdrawn: &[&Candidate], new
                 drain_route_chunks(manager);
                 assert!(result.try_recv().unwrap().is_ok());
             }
-            for route in new {
+            for route in new.iter().filter(injected) {
                 let (reply, mut result) = oneshot::channel();
                 let route = route.unicast.clone();
                 manager.handle_update(RibUpdate::InjectRoute { route, reply });
@@ -322,7 +337,16 @@ fn select(
     loc_rib.set_validation_ranking(ranking);
     let order = order.iter().map(|&index| &case[index]);
     match family {
-        "unicast" => loc_rib.recompute(prefix(), order.map(|route| &route.unicast)),
+        "unicast" => {
+            // The RIB marks its rows; here only these candidates exist.
+            let mut routes: Vec<_> = order.map(|route| route.unicast.clone()).collect();
+            let listed = routes.iter().any(Route::is_configured);
+            for route in &mut routes {
+                let local = route.origin_type == RouteOrigin::Local;
+                route.status.set_listed(listed && local);
+            }
+            loc_rib.recompute(prefix(), routes.iter())
+        }
         "vpn" => loc_rib.recompute_vpn(case[0].vpn.nlri.key(), order.map(|route| &route.vpn)),
         "labeled" => loc_rib.recompute_labeled(
             case[0].labeled.nlri.key(),

@@ -57,8 +57,8 @@ reject() {
     done
     echo "Rejected: $mutation ($(sed -n 's/^\(.*\): checked .*differed \([1-9][0-9]*\).*/\1 \2/p' "$work/replay.log" | paste -sd, | sed 's/,/, /g'))"
 }
-# Each exchange of two neighboring decision steps, least-preferred/RPKI to path ID/handle.
-for step in {0..12}; do
+# Each exchange of two neighboring decision steps, configured/least-preferred to path ID/handle.
+for step in {0..13}; do
     reject "swap:$step" "unicast pair"
 done
 # The other setting of rank_by_validation.

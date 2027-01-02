@@ -8,7 +8,7 @@ Writes pseudo-random cases with the answers of `BestPath.Spec`, for the replay i
     case <number> <family> <rank_by_validation>
     route <handle> <pathId> <kind> <routerId> <stale> <llgrStale> <llgrCommunity>
           <rpki> <aspa> <localPref> <asPath> <origin> <med> <originatorId>
-          <clusterList> <cost> <srv6Usable>
+          <clusterList> <cost> <srv6Usable> <listed>
     pair <i> <j> <orr> <ordering> <reason>
     update <withdrawn> <announced> <every best route>
     select <candidates in order> <first best route>
@@ -43,6 +43,7 @@ def Mutation.order (m : Mutation) (f : Family) (validation orr : Bool) : List St
 /-- The code `rbgp` prints for the deciding step. -/
 def reason (steps : List Step) (a b : Route) : String :=
   match steps.find? (fun s => compare (a.key s) (b.key s) ≠ .eq) with
+  | some .configured => "configured_network"
   | some .leastPreferred =>
     let loser := if a.leastPreferredTier < b.leastPreferredTier then b else a
     if loser.leastPreferredTier = 1 ∧ ¬ loser.llgrStale then "llgr_stale_community" else "stale_preference"
@@ -88,7 +89,7 @@ instance : Inhabited Route where
     handle := 0, endpoint := ⟨false, 0, none⟩, pathId := 0, kind := .local, routerId := 0
     stale := false, llgrStale := false, llgrCommunity := false, rpki := .notFound, aspa := .unknown
     localPref := none, asPath := none, origin := none, med := none, originatorId := none
-    clusterList := none, cost := none, srv6Usable := true }
+    clusterList := none, cost := none, srv6Usable := true, listed := false }
 
 /-- Redraw one attribute from a small set that mixes absent values with their
 defaults and with other spellings of the same rank. -/
@@ -147,8 +148,10 @@ def genRoutes (f : Family) : Gen (List Route) := do
     let mut r := base
     for _ in [0:← pick [0, 1, 2, 2, 3]] do r ← redraw r
     let s := sessions[← below sessions.size]!
-    routes := routes ++ [s.send (← pick [0, 1, 2]) r]
-  return routes
+    -- A local route is configured or injected by its path identifier.
+    let pathId ← if s.kind = .local then pick [0, 1, 4294967295] else pick [0, 1, 2]
+    routes := routes ++ [s.send pathId r]
+  return mark routes
 
 /-- One UPDATE from one neighbor. A path can be both withdrawn and announced. -/
 def genUpdate (pool : List Route) : Gen (List Nat × List Nat) := do
@@ -180,7 +183,8 @@ def routeLine (r : Route) : String :=
   " ".intercalate ["route", toString r.handle, toString r.pathId, ctor r.kind, toString r.routerId,
     bit r.stale, bit r.llgrStale, bit r.llgrCommunity, ctor r.rpki, ctor r.aspa,
     opt toString r.localPref, opt segments r.asPath, opt ctor r.origin, opt toString r.med,
-    opt toString r.originatorId, opt toString r.clusterList, opt toString r.cost, bit r.srv6Usable]
+    opt toString r.originatorId, opt toString r.clusterList, opt toString r.cost, bit r.srv6Usable,
+    bit r.listed]
 
 def emitCase (m : Mutation) (number : Nat) : StateT StdGen IO Unit := do
   let run {α} (g : Gen α) : StateT StdGen IO α := modifyGet (g.run ·)
@@ -201,10 +205,10 @@ def emitCase (m : Mutation) (number : Nat) : StateT StdGen IO Unit := do
   -- The table holds positions, so equal routes in a case stay apart.
   let route (i : Nat) := pool[i]!
   let bests (table : List Nat) : List Nat :=
-    let live := table.filter (eligible f <| route ·)
-    match best steps (live.map route) with
+    let live := (table.zip (mark (table.map route))).filter (eligible f ·.2)
+    match best steps (live.map (·.2)) with
     | none => []
-    | some b => live.filter fun i => cmp steps (route i) b = .eq
+    | some b => (live.filter fun r => cmp steps r.2 b = .eq).map (·.1)
   let mut table := []
   for _ in [0:2 + (← run (below 7))] do
     let (withdraw, announce) ← run (genUpdate pool)

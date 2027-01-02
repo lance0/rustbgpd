@@ -1259,8 +1259,10 @@ Interpretation decisions:
   session-learned route, and two of them tie, so every route has a
   position and the ordering stays transitive. The daemon's own BGP
   Identifier is not substituted. FRR, BIRD, and GoBGP all prefer local
-  routes over learned ones before this step; rustbgpd keeps them on the
-  same side without moving that preference earlier. RT-Constrain is the
+  routes over learned ones before this step. rustbgpd does that only for a
+  prefix in [`[[networks]]`](configuration.md#networks), where the configured
+  route and injected ones win over received routes before `LOCAL_PREF`. An
+  injected route for any other prefix has precedence only here. RT-Constrain is the
   exception: the reflector prefers its own default membership (`/0`) even
   over a peer's `/0` with higher `LOCAL_PREF`. Export policy still applies.
 - Explain output reports the step as `lower_originator_id` when both

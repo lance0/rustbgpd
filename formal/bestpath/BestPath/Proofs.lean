@@ -184,7 +184,7 @@ theorem best_stale_neutral (f : Family) (validation orr : Bool) (l : List Route)
     rw [fold rs x]
     rfl
 
-/-- Two routes that are not least preferred tie at the first step, whatever
+/-- Two routes that are not least preferred tie at that step, whatever
 their ordinary GR-stale flags. -/
 theorem not_least_preferred_key_eq {a b : Route} (ha : ¬ a.leastPreferred)
     (hb : ¬ b.leastPreferred) :
@@ -211,7 +211,7 @@ private def sample : Route where
   handle := 1; endpoint := ⟨false, 0x0a000001, none⟩; pathId := 0; kind := .ebgp; routerId := 1
   stale := false; llgrStale := false; llgrCommunity := false; rpki := .notFound; aspa := .unknown
   localPref := none; asPath := none; origin := none; med := none; originatorId := none
-  clusterList := none; cost := none; srv6Usable := true
+  clusterList := none; cost := none; srv6Usable := true; listed := false
 
 /-! ## Validation states do not affect rank unless the operator asks -/
 
@@ -232,7 +232,7 @@ theorem best_validation_neutral (f : Family) (orr : Bool) (l : List Route)
     intro a b
     simp [order, cmp, cmp_order_append, Route.revalidated, Route.key, Route.leastPreferredTier,
       Route.leastPreferred, Route.asPathLen, Route.identifier]
-    cases orr <;> rfl
+    cases f <;> cases orr <;> rfl
   have fold : ∀ (rs : List Route) (x : Route),
       (rs.map (·.revalidated rpki aspa)).foldl
           (fun acc r => if cmp (order f false orr) r acc = .lt then r else acc)
@@ -268,36 +268,37 @@ theorem llgr_community_least_preferred (r : Route) (h : r.llgrCommunity) :
     r.leastPreferred := by
   simp [Route.leastPreferred, h]
 
-/-- A least-preferred path loses at the first comparison step to a path that is
-not least preferred. -/
+/-- A least-preferred path loses to a path that is not least preferred, unless it
+is a local route for a prefix in `[[networks]]`. -/
 theorem least_preferred_loses {f : Family} {validation orr : Bool} {a b : Route}
-    (ha : a.leastPreferred) (hb : ¬ b.leastPreferred) :
+    (hc : ¬ a.listed) (ha : a.leastPreferred) (hb : ¬ b.leastPreferred) :
     cmp (order f validation orr) b a = .lt := by
   have h01 : compare (0 : Int) 1 = .lt := by decide
-  simp [order, cmp, Route.key, Route.leastPreferredTier, ha, hb, h01]
+  by_cases h : b.listed <;> cases f <;>
+    simp [order, cmp, Route.key, Route.leastPreferredTier, h, hc, ha, hb, h01]
 
-/-- A locally LLGR-stale path loses at the first comparison step to a path that
-is neither locally LLGR-stale nor carrying `LLGR_STALE`. -/
+/-- A locally LLGR-stale path loses to a path that is neither locally LLGR-stale nor carrying `LLGR_STALE`. -/
 theorem llgr_stale_loses {f : Family} {validation orr : Bool} {a b : Route}
-    (ha : a.llgrStale) (hb : ¬ b.llgrStale) (hc : ¬ b.llgrCommunity) :
+    (hn : ¬ a.listed) (ha : a.llgrStale) (hb : ¬ b.llgrStale) (hc : ¬ b.llgrCommunity) :
     cmp (order f validation orr) b a = .lt :=
-  least_preferred_loses (llgr_stale_least_preferred a ha)
+  least_preferred_loses hn (llgr_stale_least_preferred a ha)
     (by simp [Route.leastPreferred, hb, hc])
 
-/-- A path carrying only the received `LLGR_STALE` community loses at the first
-comparison step to a path without least-preferred state. -/
+/-- A path carrying only the received `LLGR_STALE` community loses to a path
+without least-preferred state. -/
 theorem llgr_community_loses {f : Family} {validation orr : Bool} {a b : Route}
-    (ha : a.llgrCommunity) (hb : ¬ b.llgrStale) (hc : ¬ b.llgrCommunity) :
+    (hn : ¬ a.listed) (ha : a.llgrCommunity) (hb : ¬ b.llgrStale) (hc : ¬ b.llgrCommunity) :
     cmp (order f validation orr) b a = .lt :=
-  least_preferred_loses (llgr_community_least_preferred a ha)
+  least_preferred_loses hn (llgr_community_least_preferred a ha)
     (by simp [Route.leastPreferred, hb, hc])
 
-/-- When both paths are least preferred, normal tie-breaking decides between
-them. -/
+/-- When both paths are least preferred, the other steps decide between them. -/
 theorem least_preferred_tie_falls_through {f : Family} {validation orr : Bool} {a b : Route}
     (ha : a.leastPreferred) (hb : b.leastPreferred) :
-    cmp (order f validation orr) a b = cmp ((order f validation orr).tail) a b := by
-  simp [order, cmp, Route.key, Route.leastPreferredTier, ha, hb]
+    cmp (order f validation orr) a b =
+      cmp ((order f validation orr).filter (· ≠ .leastPreferred)) a b := by
+  cases f <;> cases validation <;> cases orr <;>
+    simp [order, cmp, Route.key, Route.leastPreferredTier, ha, hb]
 
 /-! ## Selection returns a minimum, whatever the arrival order -/
 
@@ -366,6 +367,47 @@ theorem best_order_independent {f : Family} {validation orr : Bool} {l l' : List
       have hb := best_isBest hb
       exact congrArg some <| isBest_unique hd (best_isBest ha)
         ⟨hp.mem_iff.mpr hb.1, fun r hr => hb.2 r (hp.mem_iff.mp hr)⟩
+
+/-! ## Local routes for a prefix in `[[networks]]` win -/
+
+/-- Over every route without that mark, whatever the attributes. -/
+theorem listed_wins {validation orr : Bool} {a b : Route}
+    (ha : a.listed) (hb : ¬ b.listed) :
+    cmp (order .unicast validation orr) a b = .lt := by
+  have h01 : compare (0 : Int) 1 = .lt := by decide
+  simp [order, cmp, Route.key, ha, hb, h01]
+
+/-- While a prefix has a configured route, only a local route can be best. -/
+theorem configured_best_is_local {validation orr : Bool} {l : List Route} {c b : Route}
+    (hc : c ∈ l) (hk : c.configured)
+    (hb : best (order .unicast validation orr) (mark l) = some b) : b.kind = .local := by
+  have ⟨hm, hle⟩ := best_isBest hb
+  obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hm
+  have hany : l.any (·.configured) = true := List.any_eq_true.mpr ⟨c, hc, hk⟩
+  have hlocal : c.kind = .local := by
+    simp only [Route.configured, Bool.and_eq_true, decide_eq_true_eq] at hk
+    exact hk.1
+  cases hkind : r.kind
+  case «local» => simp
+  all_goals
+    have hlt := listed_wins (validation := validation) (orr := orr)
+      (a := { c with listed := c.kind = .local && l.any (·.configured) })
+      (b := { r with listed := r.kind = .local && l.any (·.configured) })
+      (by simp [hlocal, hany]) (by simp [hkind])
+    have := hle _ (List.mem_map.mpr ⟨c, hc, rfl⟩)
+    rw [OrientedCmp.eq_swap (cmp := cmp (order .unicast validation orr)), hlt] at this
+    simp at this
+
+/-- Marking only the configured route would not do: an injected route can beat
+it and lose to a received one, so the three would form a cycle. -/
+theorem marking_only_configured_is_cyclic : ∃ configured injected received : Route,
+    configured.configured ∧ injected.kind = .local ∧ received.kind ≠ .local ∧
+      let lt a b := cmp (order .unicast false false) a b = .lt
+      lt injected { configured with listed := false } ∧ lt configured received ∧
+        lt received injected :=
+  ⟨{ sample with kind := .local, pathId := 4294967295, listed := true },
+    { sample with kind := .local }, { sample with handle := 2, localPref := some 200 },
+    by decide, rfl, by decide, by decide⟩
 
 /-! ## The stored-best shortcut -/
 
