@@ -6847,29 +6847,29 @@ fn frr_shut_down_profile_named_frr_default_stays_with_its_own_neighbors() {
 }
 
 /// `profile` inside a `peer` block attaches one; what follows is the peer's.
+/// Only `exit` closes the block: FRR ignores the indentation.
 #[test]
 fn frr_bfd_peer_options_do_not_change_a_profile() {
     let source = one_peer(
         SourceFormat::Frr,
         " neighbor 192.0.2.2 bfd profile p\n exit\n",
     ) + "bfd\n profile p\n  detect-multiplier 5\n exit\n !\n peer 192.0.2.9\n  \
-         profile p\n  detect-multiplier 9\n exit\n !\n peer 192.0.2.8\n  profile nosuch\n !\n \
-         profile q\n  detect-multiplier 7\n exit\nexit\n";
-    let flat: Vec<&str> = source
-        .lines()
-        .map(str::trim)
-        .filter(|line| *line != "profile nosuch")
-        .collect();
-    let (doc, _, _) = import_frr(&source);
-    let profiles: Vec<_> = doc["bfd_profiles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| (p["name"].as_str().unwrap(), p["multiplier"].as_integer()))
-        .collect();
-    assert_eq!(profiles, [("p", Some(5)), ("q", Some(7))]);
-    let flat = import_frr(&flat.join("\n")).0;
-    assert_eq!(flat["bfd_profiles"][0]["multiplier"].as_integer(), Some(5));
+         profile p\n  detect-multiplier 9\n exit\n !\n peer 192.0.2.8\n  profile nosuch\n exit\n \
+         !\n profile q\n  detect-multiplier 7\n exit\nexit\n";
+    for source in [
+        source.clone(),
+        source.replace("\n  ", "\n "),
+        source.replace("\n  ", "\n").replace("\n ", "\n"),
+    ] {
+        let (doc, _, _) = import_frr(&source);
+        let profiles: Vec<_> = doc["bfd_profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["name"].as_str().unwrap(), p["multiplier"].as_integer()))
+            .collect();
+        assert_eq!(profiles, [("p", Some(5)), ("q", Some(7))], "{source}");
+    }
 }
 
 #[test]
