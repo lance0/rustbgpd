@@ -14,6 +14,7 @@ use std::io::Read;
 
 use serde::Serialize;
 
+use crate::commands::config::neighbor_command;
 use crate::commands::neighbor::{bare_ip_rpc_address, scope_address, scoped_address};
 use crate::commands::policy_input::{JsonPolicyDefinition, load_json};
 use crate::connection::{
@@ -2176,16 +2177,17 @@ fn outcome_label(outcome: i32) -> &'static str {
 /// evaluated" (as opposed to `not_seen`, which is an evaluated answer).
 /// Rendered as errors with a nonzero exit; in JSON mode the response is
 /// still printed first so scripts see the distinct outcome value.
-fn unanswerable_error(outcome: i32, neighbor: &str) -> Option<CliError> {
+fn unanswerable_error(outcome: i32, neighbor: &str, connection_options: &str) -> Option<CliError> {
     match proto::ImportExplainOutcome::try_from(outcome) {
         Ok(proto::ImportExplainOutcome::CacheDisabled) => Some(CliError::Rpc(format!(
             "import-decision cache is disabled for this session\n  \
              hint: if `enabled = true` is already set in `[policy.explain]`, reset the \
-             neighbor to start a new session (`rbgp neighbor {neighbor} reset`); a reload \
+             neighbor to start a new session (`{} reset`); a reload \
              affects only sessions started after it. Otherwise set it, reload, then reset \
              the neighbor\n  \
              cost: per session, up to `cache_size` (default 4096) entries of retained \
-             decisions"
+             decisions",
+            neighbor_command(connection_options, neighbor)
         ))),
         Ok(proto::ImportExplainOutcome::NoSession) => {
             Some(CliError::Rpc(format!("no live session with {neighbor}")))
@@ -2275,9 +2277,20 @@ pub async fn explain(
     path_id: Option<u32>,
     direction: &str,
     json: bool,
+    connection_options: &str,
 ) -> Result<(), CliError> {
     match direction {
-        "import" => explain_import(connection, neighbor, prefix, path_id, json).await,
+        "import" => {
+            explain_import(
+                connection,
+                neighbor,
+                prefix,
+                path_id,
+                json,
+                connection_options,
+            )
+            .await
+        }
         "export" if path_id.is_some() => {
             Err(CliError::Argument(EXPLAIN_EXPORT_PATH_ID_ERROR.into()))
         }
@@ -2299,6 +2312,7 @@ pub async fn explain_import(
     prefix: &str,
     path_id: Option<u32>,
     json: bool,
+    connection_options: &str,
 ) -> Result<(), CliError> {
     let (addr, prefix_length, afi_safi) = parse_cidr(prefix)?;
     let mut client = connection.policy_listing_client();
@@ -2321,7 +2335,7 @@ pub async fn explain_import(
     let unanswerable = resp
         .matches
         .iter()
-        .find_map(|m| unanswerable_error(m.outcome, neighbor));
+        .find_map(|m| unanswerable_error(m.outcome, neighbor, connection_options));
 
     if json {
         output::print_json_pretty(&import_explain_to_json(&resp, neighbor))?;
@@ -4292,9 +4306,16 @@ mod tests {
         // sends a well-formed request with the parsed address + length.
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
-        explain_import(connection, "fe80::1%eth0", "2001:db8::/32", Some(7), true)
-            .await
-            .unwrap();
+        explain_import(
+            connection,
+            "fe80::1%eth0",
+            "2001:db8::/32",
+            Some(7),
+            true,
+            "",
+        )
+        .await
+        .unwrap();
         let captured = server
             .state
             .last_explain_import
@@ -4317,7 +4338,7 @@ mod tests {
     async fn explain_rejects_non_cidr_prefix() {
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
-        let err = explain_import(connection, "192.0.2.1", "192.0.2.0", None, true)
+        let err = explain_import(connection, "192.0.2.1", "192.0.2.0", None, true, "")
             .await
             .unwrap_err();
         assert!(matches!(err, CliError::Argument(_)));
@@ -4329,7 +4350,7 @@ mod tests {
         // arbitrary first hit. The mock returns two paths in that case.
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
-        explain_import(connection, "192.0.2.1", "192.0.2.0/24", None, true)
+        explain_import(connection, "192.0.2.1", "192.0.2.0/24", None, true, "")
             .await
             .unwrap();
         let captured = server
@@ -4362,6 +4383,7 @@ mod tests {
                 None,
                 "export",
                 json,
+                "",
             )
             .await
             .unwrap();
@@ -4396,6 +4418,7 @@ mod tests {
             Some(7),
             "import",
             true,
+            "",
         )
         .await
         .unwrap();
@@ -4421,6 +4444,7 @@ mod tests {
             Some(3),
             "export",
             false,
+            "",
         )
         .await
         .unwrap_err();
@@ -4434,9 +4458,17 @@ mod tests {
     async fn explain_rejects_unknown_direction_before_any_rpc() {
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
-        let err = explain(connection, "192.0.2.1", "192.0.2.0/24", None, "both", false)
-            .await
-            .unwrap_err();
+        let err = explain(
+            connection,
+            "192.0.2.1",
+            "192.0.2.0/24",
+            None,
+            "both",
+            false,
+            "",
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, CliError::Argument(_)), "{err}");
         assert_eq!(
             err.to_string(),
@@ -4452,11 +4484,11 @@ mod tests {
         // multi-match response (permit + deny, modifications present).
         let server = spawn_mock_server(None).await;
         let json_conn = connect(&server.addr, None).await.unwrap();
-        explain_import(json_conn, "192.0.2.1", "192.0.2.0/24", None, true)
+        explain_import(json_conn, "192.0.2.1", "192.0.2.0/24", None, true, "")
             .await
             .unwrap();
         let text_conn = connect(&server.addr, None).await.unwrap();
-        explain_import(text_conn, "192.0.2.1", "192.0.2.0/24", None, false)
+        explain_import(text_conn, "192.0.2.1", "192.0.2.0/24", None, false, "")
             .await
             .unwrap();
     }
@@ -4472,9 +4504,16 @@ mod tests {
         *server.state.explain_import_synthetic_outcome.lock().await =
             Some(rustbgpd_api::proto::ImportExplainOutcome::CacheDisabled);
         let connection = connect(&server.addr, None).await.unwrap();
-        let err = explain_import(connection, "10.0.0.2", "10.0.0.0/24", None, false)
-            .await
-            .unwrap_err();
+        let err = explain_import(
+            connection,
+            "10.0.0.2",
+            "10.0.0.0/24",
+            None,
+            false,
+            " -s host:1",
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, CliError::Rpc(_)));
         let rendered = err.to_string();
         assert!(
@@ -4485,7 +4524,7 @@ mod tests {
             rendered,
             "import-decision cache is disabled for this session\n  \
              hint: if `enabled = true` is already set in `[policy.explain]`, reset the \
-             neighbor to start a new session (`rbgp neighbor 10.0.0.2 reset`); a reload \
+             neighbor to start a new session (`rbgp -s host:1 neighbor 10.0.0.2 reset`); a reload \
              affects only sessions started after it. Otherwise set it, reload, then reset \
              the neighbor\n  \
              cost: per session, up to `cache_size` (default 4096) entries of retained \
@@ -4494,7 +4533,7 @@ mod tests {
         // JSON mode prints the body (distinct outcome value) but still
         // returns the error so the exit code stays nonzero.
         let json_conn = connect(&server.addr, None).await.unwrap();
-        let err = explain_import(json_conn, "10.0.0.2", "10.0.0.0/24", None, true)
+        let err = explain_import(json_conn, "10.0.0.2", "10.0.0.0/24", None, true, "")
             .await
             .unwrap_err();
         assert!(matches!(err, CliError::Rpc(_)));
@@ -4508,12 +4547,12 @@ mod tests {
         *server.state.explain_import_synthetic_outcome.lock().await =
             Some(rustbgpd_api::proto::ImportExplainOutcome::NoSession);
         let connection = connect(&server.addr, None).await.unwrap();
-        let err = explain_import(connection, "10.0.0.2", "10.0.0.0/24", None, false)
+        let err = explain_import(connection, "10.0.0.2", "10.0.0.0/24", None, false, "")
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "no live session with 10.0.0.2");
         let json_conn = connect(&server.addr, None).await.unwrap();
-        let err = explain_import(json_conn, "10.0.0.2", "10.0.0.0/24", None, true)
+        let err = explain_import(json_conn, "10.0.0.2", "10.0.0.0/24", None, true, "")
             .await
             .unwrap_err();
         assert!(matches!(err, CliError::Rpc(_)));
@@ -4527,11 +4566,11 @@ mod tests {
         *server.state.explain_import_synthetic_outcome.lock().await =
             Some(rustbgpd_api::proto::ImportExplainOutcome::NotSeen);
         let connection = connect(&server.addr, None).await.unwrap();
-        explain_import(connection, "10.0.0.2", "10.0.0.0/24", None, false)
+        explain_import(connection, "10.0.0.2", "10.0.0.0/24", None, false, "")
             .await
             .unwrap();
         let json_conn = connect(&server.addr, None).await.unwrap();
-        explain_import(json_conn, "10.0.0.2", "10.0.0.0/24", None, true)
+        explain_import(json_conn, "10.0.0.2", "10.0.0.0/24", None, true, "")
             .await
             .unwrap();
     }

@@ -730,6 +730,23 @@ fn neighbor_action_help_and_tips_put_the_address_before_the_subcommand() {
             vec!["neighbor", "add", "--remote-asn", "65177"],
             "this action needs an address, as in `rbgp neighbor 192.0.2.1 add`",
         ),
+        // The address is right already; the second one is the error.
+        (
+            vec!["neighbor", "192.0.2.1", "disable", "192.0.2.2"],
+            "error: unexpected argument '192.0.2.2' found\n\nUsage:",
+        ),
+        (
+            vec!["neighbor", "--state", "idle", "prefix-limits"],
+            "--state applies only to the neighbor list",
+        ),
+        (
+            vec!["neighbor", "--peer-group", "transit", "prefix-limits"],
+            "--peer-group applies only to the neighbor list",
+        ),
+        (
+            vec!["neighbor", "--wide", "prefix-limits"],
+            "--wide applies only to the neighbor list",
+        ),
     ] {
         let output = run(&args);
         assert_eq!(output.status.code(), Some(USAGE), "{args:?}: {output:?}");

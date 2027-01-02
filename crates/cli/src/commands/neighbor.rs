@@ -1,5 +1,6 @@
 use std::io::Write;
 
+use crate::commands::config::{neighbor_command, shell_quote};
 use crate::connection::{
     Connection, MUTATION_RPC_TIMEOUT, SETTLED_MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc,
 };
@@ -1968,6 +1969,9 @@ fn normalize_neighbor_families(families: &[String]) -> Result<Vec<String>, CliEr
     Ok(normalized)
 }
 
+/// Client wait for the state behind the missing-policy warning of `add`.
+const ADDED_STATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub async fn add(
     connection: Connection,
     address: &str,
@@ -1994,7 +1998,12 @@ pub async fn add(
         address,
         &format!("Neighbor {address} added"),
     )?;
-    if let Ok(state) = fetch_neighbor_state(&connection, address).await
+    // The neighbor is added: a slow answer must not hold up the command.
+    if let Ok(Ok(state)) = tokio::time::timeout(
+        ADDED_STATE_TIMEOUT,
+        fetch_neighbor_state(&connection, address),
+    )
+    .await
         && let Some(warning) = missing_policy_warning(address, &state, connection_options)
     {
         rustbgpctl::report_err!("{warning}");
@@ -2038,11 +2047,12 @@ fn missing_policy_warning(
     if directions.is_empty() {
         return None;
     }
+    let selector = shell_quote(address);
     let commands: Vec<String> = directions
         .iter()
         .map(|direction| {
             format!(
-                "`rbgp{connection_options} policy chain set-{direction} --neighbor {address} POLICY`"
+                "`rbgp{connection_options} policy chain set-{direction} --neighbor {selector} POLICY`"
             )
         })
         .collect();
@@ -2072,12 +2082,14 @@ fn add_refusal(status: tonic::Status) -> CliError {
 /// address, so an interface-only neighbor is checked through
 /// `rbgp neighbor`, which shows its discovery state and session.
 fn add_next_step(address: &str, connection_options: &str) -> String {
+    let command = neighbor_command(connection_options, address);
     if split_scoped_address(address).0.is_empty() {
-        format!("check discovery and the session: rbgp{connection_options} neighbor {address}")
+        format!("check discovery and the session: {command}")
     } else {
         format!(
-            "check the session: rbgp{connection_options} neighbor {address} \
-             (watch route updates: rbgp{connection_options} watch {address})"
+            "check the session: {command} \
+             (watch route updates: rbgp{connection_options} watch {})",
+            shell_quote(address)
         )
     }
 }
@@ -2155,7 +2167,10 @@ pub async fn disable(
     )?;
     output::print_next_step(
         json,
-        &format!("re-enable when ready: rbgp{connection_options} neighbor {address} enable"),
+        &format!(
+            "re-enable when ready: {} enable",
+            neighbor_command(connection_options, address)
+        ),
     );
     Ok(())
 }
@@ -2364,7 +2379,7 @@ pub async fn set_graceful_shutdown(
         &format!("GRACEFUL_SHUTDOWN advertise {verb} for {scope}"),
     )?;
     let status_cmd = match peer.as_deref() {
-        Some(peer) => format!("rbgp{connection_options} neighbor {peer}"),
+        Some(peer) => neighbor_command(connection_options, peer),
         None => format!("rbgp{connection_options} neighbor"),
     };
     output::print_next_step(json, &format!("check session status: {status_cmd}"));
@@ -2529,6 +2544,42 @@ mod tests {
             warning.contains("rbgp -s host:1 policy chain set-export --neighbor 192.0.2.1"),
             "{warning}"
         );
+    }
+
+    /// An interface name may hold any byte but `/`, `:`, `%` and whitespace.
+    #[test]
+    fn printed_neighbor_commands_quote_the_selector() {
+        let mut state = neighbor_projection_fixture();
+        state.rfc8212_import_policy = crate::proto::Rfc8212PolicyStatus::Missing as i32;
+        let warning = missing_policy_warning("o'eth", &state, "").unwrap();
+        assert!(
+            warning.contains(r"set-import --neighbor 'o'\''eth' POLICY"),
+            "{warning}"
+        );
+        assert_eq!(
+            add_next_step("a;b", " -s host:1"),
+            "check discovery and the session: rbgp -s host:1 neighbor 'a;b'"
+        );
+        let scoped = add_next_step("fe80::1%a;b", "");
+        assert!(scoped.contains("neighbor 'fe80::1%a;b' "), "{scoped}");
+        assert!(scoped.contains("watch 'fe80::1%a;b')"), "{scoped}");
+    }
+
+    #[tokio::test]
+    async fn a_slow_neighbor_read_does_not_hold_up_add() {
+        let server = spawn_mock_server(None).await;
+        server
+            .state
+            .neighbor_read_stall
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let connection = connect(&server.addr, None).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            add(connection, "192.0.2.1", base_add_opts(), true, ""),
+        )
+        .await
+        .expect("the added neighbor's state was waited for")
+        .unwrap();
     }
 
     // Exhaustive generated-message literals intentionally avoid Default so new

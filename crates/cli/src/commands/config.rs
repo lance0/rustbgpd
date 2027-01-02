@@ -361,7 +361,15 @@ pub(crate) fn name_argument(name: &str) -> String {
     format!("{end_of_options}{}", shell_quote(name))
 }
 
-fn shell_quote(value: &str) -> String {
+/// The command for one neighbor of the same daemon, for a hint to copy.
+pub(crate) fn neighbor_command(connection_options: &str, selector: &str) -> String {
+    format!(
+        "rbgp{connection_options} neighbor {}",
+        shell_quote(selector)
+    )
+}
+
+pub(crate) fn shell_quote(value: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
     if !value.is_empty() && value.chars().all(plain) {
         value.to_string()
