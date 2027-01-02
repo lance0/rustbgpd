@@ -298,7 +298,7 @@ This hand-written map relates the model to Rust. TLC does not check the mapping 
 | Action | Implementation |
 |---|---|
 | `Apply`, `Save` | `stage_transaction_config`, `begin_limit_trial`, `CommitConfigSnapshotStage` and publication of the configured owners |
-| `TrialDelete`, `AbortDelete` | `note_trial_deletion`, `with_trial_deletion` in `src/peer_manager/lifecycle/transaction_limits.rs` |
+| `TrialDelete`, `AbortDelete` | `note_trial_deletion`, `with_trial_deletion` in `src/peer_manager/lifecycle/transaction_limits.rs`; steps 4 and 6 of `apply_resolved_generation` in `generation.rs` call them for a transaction that runs as a generation |
 | `Refuse`, `Abort`, `Timeout` | Save compensation, `abort_locked` and `auto_revert` in `src/config_transaction_control.rs` |
 | `Confirm` | `confirm_locked` calls `finish_transaction_limits` without restoration |
 | `Breach` | `MaxPrefixExceeded` in `notifications.rs`, `install_max_prefix_latch`, `note_trial_breach` |
@@ -306,11 +306,11 @@ This hand-written map relates the model to Rust. TLC does not check the mapping 
 | `LateNotice`, `RetireDisabled` | `MaxPrefixExceeded` after another stop, `finish_bound_peer_retirement` in `unnumbered.rs` |
 | `Tick`, `TimedSuccess`, `TimedFailure`, `TimedBlocked` | `MaxPrefixLatch.deadline`, `handle_due_max_prefix_restarts`, `restart_max_prefix_peers`, `forfeit_max_prefix_restart` |
 | `Unbind`, `Bind` | `HeldState`, `sync_interface_restart_policy` and the latch transfer in `unnumbered.rs` |
-| `Stage` | `rollback_pending_locked`, `stage_transaction_config` with `FullRestore`, `begin_trial_undo` |
+| `Stage` | `rollback_pending_locked`, `stage_transaction_config` with `FullRestore`, `begin_trial_undo`; `begin_trial_undo_to` before the first step of a generation that undoes |
 | `Replace`, `Adopt` | `reconfigure_peer_classified` and `replace_max_prefix_restart` for a static neighbor; `CommitConfigSnapshotStage`, `sync_unnumbered_ports` and `rebind_reconfigured_port` for a port |
 | `Undo` | `finish_transaction_limits` after compensation or `remove_pending_after_rollback`; `finish_limit_trial`, `restored_trial_peer` and `Breach::covered_by` in `src/peer_manager/lifecycle/transaction_limits.rs` |
 | `Fail`, `Asked`, `Replay` | `rollback_static_and_snapshot`; `reconfigure_peer_classified` with the captured prior, `staged_operator_admin`, `replace_max_prefix_restart` |
-| `SettleFresh`, `MayLift`, `Continue` | `restore_transaction_config`, `cancel_trial_undo`, `settle_trial_limits`, `mark_pending_rollback_failed` |
+| `SettleFresh`, `MayLift`, `Continue` | `restore_transaction_config`, `apply_transaction_generation`, `cancel_trial_undo`, `settle_trial_limits`, `mark_pending_rollback_failed` |
 | `Rearm` | `reset_rollback_duration_locked` |
 | `Reboot` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`, after a stop or a fence |
 | `Enabled`, `Reenables`, `SettleTimer` | `config_admin_enable`, `undo_keeps_disabled`, `replace_max_prefix_restart`, `MaxPrefixLatch::reschedule`, `settle_restored_timers`, `MaxPrefixLatch::settle_deadline` |

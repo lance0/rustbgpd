@@ -1,4 +1,4 @@
-reviewed: 614e4f5ab0c11249
+reviewed: a4c9ff660dbf565d
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_deletion 09c547c32a3c529a
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::with_trial_deletion 755405053c3c3872
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_graceful_shutdown 164e99217c600e67
@@ -21,7 +21,7 @@ src/peer_manager/bfd.rs PeerManager::bfd_down_served_in_generation 45bfe3e356f98
 src/peer_manager/bfd.rs PeerManager::handle_bfd_state_change 848d5feec38ed85c
 src/peer_manager/bfd.rs BfdCoupling::releasable_holds b9933e33246ea8ac
 src/peer_manager/lifecycle.rs PeerManager::install_max_prefix_latch 1507df901009f7f2
-src/peer_manager/lifecycle.rs PeerManager::reconfigure_peer_classified 4aef41a3be1d1209
+src/peer_manager/lifecycle.rs PeerManager::reconfigure_peer_classified b880ad9f9224e469
 src/peer_manager/lifecycle.rs PeerManager::replace_max_prefix_restart e314c1537be46eb5
 src/peer_manager/lifecycle.rs PeerManager::rearm_max_prefix_restart 9f808e7f7ae24b19
 src/peer_manager/lifecycle.rs PeerManager::restore_max_prefix_latch fe657816a0f3b57b
@@ -34,7 +34,7 @@ src/peer_manager/lifecycle/transaction_limits.rs Breach::covered_by fdcbf95fda0f
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::begin_limit_trial 07aca93a1fdc6d27
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_admin 3139fa0de18c69bd
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_breach 3564fd0a785b0a33
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::begin_trial_undo 0f8f5b2a792a706a
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::begin_trial_undo 1886ab147b6d4b10
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::cancel_trial_undo f0727f3f9453232a
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::undo_keeps_disabled 2b501b894eb0a881
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::restored_trial_peer a4a4d391afbb7264
@@ -51,3 +51,5 @@ src/peer_manager/unnumbered.rs PeerManager::held_latches ccf05066388ebf9a
 src/peer_manager/unnumbered.rs PeerManager::rebind_reconfigured_port 260d3ff45eea452e
 src/peer_manager/unnumbered.rs PeerManager::release_held_trial_limit 3a0dbb135634f70a
 src/peer_manager/unnumbered.rs PeerManager::sync_interface_restart_policy c2b8917c6233f525
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::begin_trial_undo_to fd5e29a4dd840fe7
+src/peer_manager/generation.rs PeerManager::apply_transaction_generation 11be45e3cc07ede7

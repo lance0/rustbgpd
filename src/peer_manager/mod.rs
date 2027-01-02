@@ -201,8 +201,8 @@ const READINESS_QUERY_BUDGET_PER_POLICY_STEP: usize = 1;
 const OWNED_WALK_EVENT_BUDGET: usize = 8;
 
 // A new BFD Down can overwrite a queued level without another wake. Slice
-// the existing Prepare timeout rather than consuming a held Up to wake it.
-const PRESTAGE_EVENT_SLICE: Duration = Duration::from_millis(25);
+// the wait rather than consuming a held Up to wake it.
+const OWNED_EVENT_SLICE: Duration = Duration::from_millis(25);
 
 struct RestoredPrimary {
     acknowledged: u64,
@@ -539,7 +539,8 @@ pub(crate) struct PlannedTransactionConfig {
 
 pub(crate) use generation::{ReloadGenerationOutcome, dynamic_group_changed};
 
-/// A debug-build-only, one-shot failure for a controlled SIGHUP regression.
+/// A debug-build-only, one-shot failure for a controlled SIGHUP regression:
+/// `ADDRESS`, or `ADDRESS,N` to let `N` rebuilds of the neighbor pass first.
 #[cfg(all(debug_assertions, not(test)))]
 fn debug_reconfigure_failures() -> std::collections::BTreeMap<PeerKey, u32> {
     const VARIABLE: &str = "RUSTBGPD_TEST_SIGHUP_RECONFIGURE_FAILURE_PEER";
@@ -551,8 +552,12 @@ fn debug_reconfigure_failures() -> std::collections::BTreeMap<PeerKey, u32> {
             return std::collections::BTreeMap::new();
         }
     };
-    match value.parse::<IpAddr>() {
-        Ok(peer) => std::collections::BTreeMap::from([(PeerKey::new(peer, None, None), 0)]),
+    let (address, passes) = value.split_once(',').unwrap_or((value.as_str(), "0"));
+    match address.parse::<IpAddr>() {
+        Ok(peer) => std::collections::BTreeMap::from([(
+            PeerKey::new(peer, None, None),
+            passes.parse().unwrap_or(0),
+        )]),
         Err(error) => {
             tracing::warn!(variable = VARIABLE, %error, "invalid debug-only reconfigure failure peer; injection disabled");
             std::collections::BTreeMap::new()
@@ -632,6 +637,17 @@ pub(crate) enum InternalCommand {
         candidate: Box<Config>,
         actions: Vec<crate::config::ReloadPeerAction>,
         datasets: crate::config::PreparedDatasetGeneration,
+        reply: oneshot::Sender<ReloadGenerationOutcome>,
+    },
+    /// Apply a config transaction, or undo one, as an owned runtime
+    /// generation. It waits for its config file inside `transaction`.
+    #[expect(
+        dead_code,
+        reason = "the config transaction coordinator does not send it yet"
+    )]
+    ApplyTransactionGeneration {
+        candidate: Box<Config>,
+        transaction: generation::GenerationTransaction,
         reply: oneshot::Sender<ReloadGenerationOutcome>,
     },
     /// Open the BFD socket families of the ranges a sequential SIGHUP
@@ -998,7 +1014,8 @@ pub struct PeerManager {
     /// happen; the run loop `debug_assert!`s the depth is zero between steps.
     session_notification_depth: usize,
     /// `Some` while a resolved policy snapshot's walk owns the actor (set and
-    /// cleared by `apply_resolved_policy_snapshot_with_prestage_reads`).
+    /// cleared by `apply_resolved_policy_snapshot_with_prestage_reads`), or a
+    /// transaction waits for its config file (`await_config_publication`).
     /// While it is, the walk serves BFD, link and session events at its
     /// seams ([`Self::serve_owned_walk_events`]); a notification that would
     /// retire a dynamic peer is held. Link changes are served by every
@@ -2098,7 +2115,7 @@ impl PeerManager {
                 && let Some(walk) = &self.owned_walk
             {
                 // Interleaved reads must not restart the service interval.
-                deadline = deadline.min(walk.served_at + PRESTAGE_EVENT_SLICE);
+                deadline = deadline.min(walk.served_at + OWNED_EVENT_SLICE);
             }
             tokio::select! {
                 biased;
@@ -4306,6 +4323,15 @@ impl PeerManager {
                                 // A detached ambiguous compensation may still issue another batch.
                                 batches.complete();
                             }
+                            if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
+                                self.reap_retired_policy_routes(&policy_routes_prior);
+                            }
+                            let _ = reply.send(outcome);
+                        }
+                        Some(InternalCommand::ApplyTransactionGeneration { candidate, transaction, reply }) => {
+                            let policy_routes_prior = self.installed_policy_routes_reachability();
+                            let outcome =
+                                boxed(|| self.apply_transaction_generation(*candidate, transaction)).await;
                             if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
                                 self.reap_retired_policy_routes(&policy_routes_prior);
                             }

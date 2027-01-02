@@ -3758,3 +3758,48 @@ async fn a_refresh_owed_by_a_members_last_session_does_not_block_others() {
     assert_eq!(installed.lock().unwrap().len(), 1);
     rib_task.abort();
 }
+
+/// A config transaction that changes a group's import policy and its hold time
+/// leaves its live members for a later reset. The routes of a member that ended
+/// before the change, or after it and before that reset, came in under the old
+/// policy, so they are withdrawn.
+#[tokio::test]
+async fn a_transaction_withdraws_what_an_ended_member_left_behind() {
+    use crate::peer_manager::generation::{GenerationTransaction, ReloadGenerationOutcome};
+    for ended_before in [true, false] {
+        let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+        let mut client = accept(&mut mgr).await;
+        establish_restarting(&mut mgr, &mut client).await;
+        let peer = mgr.rib_peer_of(&key(MEMBER));
+        announce_burst(&mut client, 1, 1).await;
+        until_retention(&rib_tx, peer, |rows, _| rows == 1).await;
+        let mut client = Some(client);
+        if ended_before {
+            drop_until_idle(&mut mgr, client.take().unwrap()).await;
+            until_retention(&rib_tx, peer, |_, held| held.stale_routes == 1).await;
+        }
+        let mut candidate = mgr.current_config.clone();
+        let group = candidate.peer_groups.get_mut("ix-members").unwrap();
+        group.hold_time = Some(45);
+        group.import_policy =
+            vec![toml::from_str("action = \"deny\"\nmatch_as_path = \"65099\"").unwrap()];
+        let (transaction, publication) = GenerationTransaction::new(false);
+        let apply = Box::pin(mgr.apply_transaction_generation(candidate, transaction));
+        let coordinator = async {
+            publication.ready.await.unwrap();
+            publication.published.send(Ok(())).unwrap();
+        };
+        let (outcome, ()) = tokio::join!(apply, coordinator);
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+            "{outcome:?}"
+        );
+        if let Some(client) = client.take() {
+            drop_until_idle(&mut mgr, client).await;
+            settle(&mut mgr).await;
+            mgr.settle_snapshot_imports().await.unwrap();
+        }
+        until_retention(&rib_tx, peer, |rows, _| rows == 0).await;
+        rib_task.abort();
+    }
+}

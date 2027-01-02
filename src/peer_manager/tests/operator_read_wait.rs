@@ -1093,7 +1093,7 @@ async fn session_replacement_serves_reads_between_neighbors() {
     }
     let actor = tokio::spawn(async move {
         let _ = manager
-            .apply_peer_reshape_snapshot_classified(targets, None, false)
+            .apply_peer_reshape_snapshot_classified(targets, None, false, false)
             .await;
         Box::pin(manager.run()).await;
     });
@@ -1191,7 +1191,7 @@ async fn hold_time_read_during_replacement_undo(
     let actor = tokio::spawn(async move {
         let _ = outcome_tx.send(
             manager
-                .apply_peer_reshape_snapshot_classified(targets, None, false)
+                .apply_peer_reshape_snapshot_classified(targets, None, false, false)
                 .await,
         );
         Box::pin(manager.run()).await;

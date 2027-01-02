@@ -1,6 +1,6 @@
 # Reload generation model
 
-Run `just check-reload-model` from the repository root to check the [reload model](Reload.tla) and the smaller [dataset model](Datasets.tla). The first asks one question: while a reload replaces export policy, dataset contents, conditional advertisements and session settings in separate steps, can a live session ever export under a mix of the old and new configuration? This is a local check, not a CI gate.
+Run `just check-reload-model` from the repository root to check the [reload model](Reload.tla) and the smaller [dataset model](Datasets.tla). The first asks one question: while a reload, or a config transaction that runs as one, replaces export policy, dataset contents, conditional advertisements and session settings in separate steps, can a live session ever export under a mix of the old and new configuration? This is a local check, not a CI gate.
 
 Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 768 MiB heap and a 300-second timeout. The whole recipe takes about two minutes on a machine with eight free cores.
 
@@ -31,7 +31,7 @@ session is live, so `FailStop` clears every session and the invariants do not
 constrain the holds and gates it leaves behind. A compensation that finishes
 while shutdown waits follows the ordinary unwind and rollback path.
 
-TLC explores two sessions through one reload (6,090,967 distinct states, up to swapping the two) and one session through two reloads (7,880,868). It also runs a one-session, one-reload import case (`ImportCase = TRUE`) that lets import policy and inbound limits vary; the other runs pin both to 0. The recipe fails if any action is never taken. Only the first reload adds or removes neighbors; the second keeps the set of the configuration in place. There are no other bounds and no trace-length cutoff.
+TLC explores two sessions through one reload (6,384,822 distinct states, up to swapping the two) and one session through two reloads (8,448,206). It also runs a one-session, one-reload import case (`ImportCase = TRUE`) that lets import policy and inbound limits vary; the other runs pin both to 0. The recipe fails if any action is never taken. Only the first reload adds or removes neighbors; the second keeps the set of the configuration in place. There are no other bounds and no trace-length cutoff.
 
 The recipe then removes one rule at a time, through `Dropped` or by editing a temporary copy. It checks only the named invariant, and TLC must report it and exit with status 12, so a parse error, a timeout or another violation fails the run. One session is enough to find every one of these faults, so these runs use that bound.
 
@@ -55,6 +55,7 @@ The recipe then removes one rule at a time, through `Dropped` or by editing a te
 | A dynamic member awaiting reconnect keeps its chains | `Paired` |
 | Hold survives a reconnect | `Paired` |
 | Hold covers the rollback | `Paired` |
+| A refused config file brings the hold back before the rollback | `Paired` |
 | Changed contents and changed limits on an import reader use fresh handles | `ImportLoaded` |
 | Import policy installs with its limits | `ImportPaired` |
 | Rollback restores import policy and limits together | `ImportPaired`, `RolledBack` |
@@ -125,9 +126,10 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `ReplacePeer` | `apply_peer_reshape_snapshot_classified` in `src/peer_manager/lifecycle.rs` |
 | `AddPeer` | `add_peer` in `src/peer_manager/lifecycle.rs` |
 | `Advance`, `Commit` | step order in `apply_resolved_generation` |
+| `AskFile`, `FilePublished` | `await_config_publication` in `src/peer_manager/generation.rs`, for a config transaction only. Every session has the candidate, so the holds are open while the coordinator renames the file. A refused rename is `Fail`, which takes the holds again; a lost or late answer is `FailStop`. |
 | `CloseGate` | `reconcile_conditional_advertisements` after a commit and `restore_conditional_advertisements` after a rollback, both in `src/peer_manager/conditional.rs`. On success the model closes before `Release`; Rust releases the holds before the loop reconciles pending gates. `Applied` describes the settled model, not the instant Rust replies. |
 | `Fail`, `UndoSession`, `UndoFails`, `UndoContents`, `UndoAdvance` | `fail_reload_generation` and `unwind_reload_generation` in `src/peer_manager/generation.rs`; `reobserve_conditional_advertisement_datasets` and `restore_conditional_advertisements` in `src/peer_manager/conditional.rs` and `crates/rib/src/manager/conditional_advertisement.rs`; `restore_resolved_policies` in `src/peer_manager/policy.rs`; `paired_import_limits` and `ImportLimitPair::for_install` in `src/peer_manager/lifecycle.rs`, `src/peer_manager/generation.rs` and `src/peer_manager/policy.rs`; `DatasetRollback::restore` in `src/config/mod.rs`; `restore_peer_reshape_priors` in `src/peer_manager/lifecycle.rs` |
-| `FailStop` | `ReloadGenerationOutcome::CompensationAmbiguous`; a failed `end_import_retention_scope` or `commit_bfd_reload` in `apply_held_reload_generation` (`src/peer_manager/generation.rs`); a failed `GenerationSideEffects::restore_then_reject` (`src/reload.rs`); an operator-forced or budget fail-stop during shutdown (`drain_runtime_config`, `stop_waiting_on_signal` in `src/main.rs`; `RuntimeConfigSettlementWatchdog` in `crates/api/src/runtime_config_settlement.rs`) |
+| `FailStop` | `ReloadGenerationOutcome::CompensationAmbiguous`, which is also how the undo of a config transaction ends when it fails after its first step, because it never takes `Fail`; a failed `end_import_retention_scope` or `commit_bfd_reload` in `apply_held_reload_generation` (`src/peer_manager/generation.rs`); a failed `GenerationSideEffects::restore_then_reject` (`src/reload.rs`); an operator-forced or budget fail-stop during shutdown (`drain_runtime_config`, `stop_waiting_on_signal` in `src/main.rs`; `RuntimeConfigSettlementWatchdog` in `crates/api/src/runtime_config_settlement.rs`) |
 | `Down`, `Reconnect`, `Accept` | session events outside the generation; for a crashed session task, `handle_session_task_exit` in `src/peer_manager/notifications.rs`, which may delay `Reconnect` until a rollback ends |
 | `Rebind` | `run_due_reconciles` in `src/peer_manager/mod.rs`; `reconcile_unnumbered` and `install_binding_gate` in `src/peer_manager/unnumbered.rs` |
 | `Reload` in `Datasets` | `StagedDatasetCommit::commit` and `DatasetRollback::restore` in `src/config/mod.rs`; `DatasetHandle::refresh_batch` in `crates/policy/src/datasets.rs` |
@@ -147,7 +149,8 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 
 - Routes, policy verdicts and wire bytes. A mixed tuple or import pair is reported even when it would export the same routes or admit the same prefixes.
 - What an import policy or inbound limit does to routes already accepted. `ImportLoaded` checks that the import chain, its limits and the contents it reads belong together, not which route they admit.
-- Catalog edits, config transactions and peer group changes, which use the same gate-then-chain order.
+- Catalog edits, peer group changes and the config transactions of one family, which use the same gate-then-chain order.
+- A config transaction's rules for dynamic members, which it resets after the generation instead of changing them in place. That leaves fewer sessions in the hot step than the model allows.
 - Condition observation and settle time of conditional advertisements. The gate is one versioned value plus the contents that its `advertise_policy` or `condition_policy` reads. After contents change in place, the code keeps a condition's last decision until it observes the condition again and `settle_time` passes; the model applies the new contents at once. On a rejected dataset reload the code captures the condition trackers before publishing the new contents (`capture_conditional_advertisements_reading`), re-observes after the publication, and restores that capture after the contents and chains return (`restore_conditional_advertisements`; a definition the failed generation neither replaced nor published a dataset for keeps its live state). The model's `CloseGate` restores the prior gate and `UndoContents` restores the contents, without decisions or deadlines; an unacknowledged capture is `FailStop`.
 - Batching of the policy walk. Sessions take their chains one at a time in any order, which allows every batch order.
 - Individual policy walks within one export. The RIB takes one dataset snapshot across the active `advertise_policy` predicates and the export chain before it evaluates any of them. `Datasets` models the shared read, not the number or order of predicates. Condition observation remains separate.

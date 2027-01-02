@@ -5917,6 +5917,59 @@ pub(crate) fn plan_reload_peer_actions(
     prior: &Config,
     candidate: &Config,
 ) -> Result<Vec<ReloadPeerAction>, ConfigError> {
+    let (mut prior_stores, mut candidate_stores) =
+        (ChunkedSetStore::default(), ChunkedSetStore::default());
+    plan_peer_actions(prior, candidate, false, |old, new| {
+        let old = prior.resolve_neighbor_for_comparison(old, prior_stores.next_store())?;
+        let new = candidate.resolve_neighbor_for_comparison(new, candidate_stores.next_store())?;
+        Ok(resolved_session_change(&old, &new))
+    })
+}
+
+/// [`plan_reload_peer_actions`] for a config transaction. It rebuilds what
+/// [`ConfigDiff::expect_transaction_resets`] counts as a reset. An `undo`
+/// accepts a missing link-local interface, as a start from the same file does.
+pub(crate) fn plan_transaction_peer_actions(
+    prior: &Config,
+    candidate: &Config,
+    undo: bool,
+) -> Result<Vec<ReloadPeerAction>, ConfigError> {
+    let groups = diff_peer_groups(&prior.peer_groups, &candidate.peer_groups);
+    let groups = groups.affected_names();
+    let mut comparison = NeighborComparison::default();
+    plan_peer_actions(prior, candidate, undo, |old, new| {
+        let (before, after, unchanged) = comparison.compare(prior, old, candidate, new)?;
+        if unchanged {
+            return Ok(None);
+        }
+        let chains_moved = before.import_policy != after.import_policy
+            || before.export_policy != after.export_policy;
+        let inherited = before.peer_group != after.peer_group
+            || (after.peer_group.as_deref()).is_some_and(|name| groups.contains(name));
+        let keeps = if chains_moved || inherited {
+            let session_changed = before.transport_config != after.transport_config
+                || before.peer_group != after.peer_group;
+            effective_impact_kind(chains_moved, session_changed, &before, &after).is_policy_chain()
+        } else {
+            transaction_keeps_session(&describe_neighbor_changes(old, new))
+        };
+        Ok(if keeps {
+            resolved_session_change(&before, &after)
+        } else {
+            Some(ReloadPeerActionKind::Replace)
+        })
+    })
+}
+
+fn plan_peer_actions(
+    prior: &Config,
+    candidate: &Config,
+    undo: bool,
+    mut session_change: impl FnMut(
+        &Neighbor,
+        &Neighbor,
+    ) -> Result<Option<ReloadPeerActionKind>, ConfigError>,
+) -> Result<Vec<ReloadPeerAction>, ConfigError> {
     use rustbgpd_api::peer_types::PeerKey;
 
     let key = |neighbor: &Neighbor| {
@@ -5935,8 +5988,6 @@ pub(crate) fn plan_reload_peer_actions(
         candidate.neighbors.iter().map(|n| (key(n), n)).collect();
 
     let mut actions = Vec::new();
-    let (mut prior_stores, mut candidate_stores) =
-        (ChunkedSetStore::default(), ChunkedSetStore::default());
     for (peer, old) in &prior_by_key {
         let Some(new) = candidate_by_key.get(peer) else {
             actions.push(ReloadPeerAction {
@@ -5945,14 +5996,11 @@ pub(crate) fn plan_reload_peer_actions(
             });
             continue;
         };
-        let old_resolved = prior.resolve_neighbor_for_comparison(old, prior_stores.next_store())?;
-        let new_resolved =
-            candidate.resolve_neighbor_for_comparison(new, candidate_stores.next_store())?;
-        if let Some(kind) = resolved_session_change(&old_resolved, &new_resolved) {
+        if let Some(kind) = session_change(old, new)? {
             if kind == ReloadPeerActionKind::Replace {
                 // Fresh scope validation precedes coordinator side effects,
                 // not just the later manager-owned session mutations.
-                candidate.resolve_neighbor(new)?;
+                candidate.resolve_transaction_neighbor(new, undo)?;
             }
             actions.push(ReloadPeerAction {
                 key: peer.clone(),
@@ -5962,7 +6010,7 @@ pub(crate) fn plan_reload_peer_actions(
     }
     for (peer, neighbor) in &candidate_by_key {
         if !prior_by_key.contains_key(peer) {
-            candidate.resolve_neighbor(neighbor)?;
+            candidate.resolve_transaction_neighbor(neighbor, undo)?;
             actions.push(ReloadPeerAction {
                 key: peer.clone(),
                 kind: ReloadPeerActionKind::Add,

@@ -2127,6 +2127,7 @@ async fn fake_typed_transaction_manager_actor(
             InternalCommand::ReplaceConfigSnapshot { .. }
             | InternalCommand::PreflightReloadGeneration { .. }
             | InternalCommand::OpenDynamicBfdSockets { .. }
+            | InternalCommand::ApplyTransactionGeneration { .. }
             | InternalCommand::ApplyReloadGeneration { .. } => {
                 panic!("unexpected internal command in transaction snapshot fake")
             }
@@ -4811,6 +4812,7 @@ families = ["ipv4_unicast"]
                 InternalCommand::ReplaceConfigSnapshot { .. }
                 | InternalCommand::PreflightReloadGeneration { .. }
                 | InternalCommand::OpenDynamicBfdSockets { .. }
+                | InternalCommand::ApplyTransactionGeneration { .. }
                 | InternalCommand::ApplyReloadGeneration { .. } => {
                     panic!("unexpected private command in v3 FIB harness")
                 }

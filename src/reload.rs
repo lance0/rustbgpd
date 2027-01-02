@@ -10267,6 +10267,9 @@ hold_time = 90
                             added: count(config::ReloadPeerActionKind::Add),
                             removed: count(config::ReloadPeerActionKind::Remove),
                             datasets: bound,
+                            reset_sessions: Vec::new(),
+                            rebuilt: Vec::new(),
+                            prior: None,
                         }))
                     }
                     GenerationReply::RejectedNoEffect(error) => {
