@@ -16,17 +16,18 @@ pub(super) use linux::Source;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::super::{
-        FibIntent, FibOwnedState, FibRuntimeConfig, FibRuntimeState, status_for_route,
+        FibIntent, FibOwnedState, FibRuntimeConfig, FibRuntimeState, matches_route_status,
+        status_for_route, status_for_route_in,
     };
-    use super::{BTreeMap, FibRouteKey, Resolution};
+    use super::{BTreeMap, FibRouteKey, FibRuntimeStatus, Resolution};
     use crate::fib::{
-        FibNextHop, FibNextHopScope, FibRouteTarget, FibRouteValueSharer, FibTableKey,
+        FibNextHop, FibNextHopScope, FibRoute, FibRouteTarget, FibRouteValueSharer, FibTableKey,
         fib_next_hop_installable, is_ipv6_link_local,
     };
     use crate::kernel_next_hop::{self, Cover, Ignore, Key, OwnRows, Snapshot};
     use netlink_packet_route::route::RouteType;
     use rustbgpd_wire::Prefix;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, btree_map::Entry};
     use std::{
         collections::{HashMap, HashSet},
         sync::Arc,
@@ -39,6 +40,8 @@ mod linux {
         users: HashMap<Key, BTreeSet<FibRouteKey>>,
         answers: Arc<HashMap<Key, Option<Cover>>>,
         changed: bool,
+        // A full pass can change which kernel routes are ours.
+        own_changed: bool,
         pending: BTreeSet<Key>,
         walk: Option<(Key, FibRouteKey)>,
         served: Option<Key>,
@@ -57,6 +60,7 @@ mod linux {
         pub(in crate::fib_runtime) fn sync(
             &mut self,
             config: &FibRuntimeConfig,
+            owned: &FibOwnedState,
             resolution: &mut Resolution,
         ) {
             let index = &mut resolution.index;
@@ -71,15 +75,11 @@ mod linux {
                 return;
             }
             index.changed = false;
-            let own: Vec<_> = config
-                .tables
-                .iter()
-                .map(|t| OwnRows {
-                    table: t.table_id,
-                    metric: t.metric,
-                    protocol: t.protocol,
-                })
-                .collect();
+            let own = match &self.0 {
+                Some(sub) if !index.own_changed => sub.own.clone(),
+                _ => own_rows(config, owned),
+            };
+            index.own_changed = false;
             if self.0.as_ref().is_some_and(|sub| sub.own != own) {
                 self.0 = None;
             }
@@ -119,6 +119,31 @@ mod linux {
             }
             Some(sub.updates.borrow_and_update().clone())
         }
+    }
+
+    /// A route can still carry the protocol of an earlier configuration, for
+    /// example after Linux refused its replacement.
+    fn own_rows(config: &FibRuntimeConfig, owned: &FibOwnedState) -> Vec<OwnRows> {
+        let mut own: Vec<_> = config
+            .tables
+            .iter()
+            .map(|t| OwnRows {
+                table: t.table_id,
+                metric: t.metric,
+                protocol: t.protocol,
+            })
+            .collect();
+        for route in owned.routes.values().chain(owned.in_flight.values()) {
+            let row = OwnRows {
+                table: route.key.table_id,
+                metric: route.key.metric,
+                protocol: route.protocol,
+            };
+            if !own.contains(&row) {
+                own.push(row);
+            }
+        }
+        own
     }
 
     impl Resolution {
@@ -212,6 +237,11 @@ mod linux {
     }
 
     impl Index {
+        pub(in crate::fib_runtime) fn recheck_own_rows(&mut self) {
+            self.changed = true;
+            self.own_changed = true;
+        }
+
         fn forget(&mut self, key: FibRouteKey) {
             if let Some((table, target)) = self.inputs.remove(&key) {
                 for hop in &target.next_hops {
@@ -322,6 +352,30 @@ mod linux {
         Ok(resolved)
     }
 
+    /// Most blocked routes differ only in their prefix: share the last value of
+    /// the same table and reason, or at least its labels.
+    fn blocked_status(
+        shown: &mut BTreeMap<(FibTableKey, &'static str), FibRuntimeStatus>,
+        row: &FibRoute,
+        reason: &'static str,
+    ) -> FibRuntimeStatus {
+        let state = FibRuntimeState::Unresolved;
+        let last = shown.entry((row.key.table_key(), reason));
+        let status = match &last {
+            Entry::Occupied(last) if matches_route_status(last.get(), row, state, reason) => {
+                let value = Arc::clone(last.get().shared_value());
+                FibRuntimeStatus::with_shared_value(row.key.prefix, value)
+            }
+            Entry::Occupied(last) => {
+                let last = last.get();
+                status_for_route_in(row, last.table_name.clone(), state, last.reason.clone())
+            }
+            Entry::Vacant(_) => status_for_route(row, state, reason),
+        };
+        last.insert_entry(status.clone());
+        status
+    }
+
     impl Resolution {
         /// A full pass rebuilds the index. Exact reads replace only the named
         /// keys, including withdrawals and changes of BGP next hop.
@@ -354,7 +408,7 @@ mod linux {
                 previous = std::mem::take(&mut self.index.inputs);
                 self.index.users.clear();
                 self.blocked.clear();
-                self.index.changed = true;
+                self.index.recheck_own_rows();
             }
             let lookups: BTreeMap<_, _> = config
                 .tables
@@ -383,6 +437,7 @@ mod linux {
                 }
             }
             let mut values = FibRouteValueSharer::default();
+            let mut shown = BTreeMap::new();
             let mut last: Option<(u32, FibRouteTarget, Result<FibRouteTarget, &'static str>)> =
                 None;
             intent.routes.retain(|&key, row| {
@@ -425,10 +480,8 @@ mod linux {
                         false
                     }
                     Err(reason) => {
-                        self.blocked.insert(
-                            key,
-                            status_for_route(row, FibRuntimeState::Unresolved, reason),
-                        );
+                        self.blocked
+                            .insert(key, blocked_status(&mut shown, row, reason));
                         false
                     }
                 }
@@ -459,7 +512,54 @@ mod linux {
         assert!(!source.failing());
         published.send_modify(|last| last.degraded = true);
         resolution.index.users.clear();
-        source.sync(&crate::fib_runtime::tests::config(), &mut resolution);
+        source.sync(
+            &crate::fib_runtime::tests::config(),
+            &FibOwnedState::default(),
+            &mut resolution,
+        );
         assert!(!source.failing());
+    }
+
+    /// Linux can refuse the replacement after a change of `protocol`. The old
+    /// route stays and may cover its own next hop.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn owned_rows_of_an_earlier_protocol_never_answer() {
+        use crate::test_support::{fib_route_key, ip};
+        let prefix = Prefix::V4(rustbgpd_wire::Ipv4Prefix::new([203, 0, 113, 0].into(), 24));
+        let old = crate::fib::FibRoute::new(
+            fib_route_key(prefix),
+            "edge".to_string(),
+            FibRouteTarget::single(ip("203.0.113.9")),
+            ip("198.51.100.1"),
+            rustbgpd_rib::route::AspaContextId::DEFAULT,
+            rustbgpd_rib::RouteOrigin::Ebgp,
+            0,
+        );
+        let mut config = crate::fib_runtime::tests::config();
+        config.tables[0].resolve_via_table = Some(1000);
+        config.tables[0].protocol = 188;
+        let mut owned = FibOwnedState::default();
+        let row = |protocol| OwnRows {
+            table: 1000,
+            metric: old.key.metric,
+            protocol,
+        };
+        let mut resolution = Resolution::default();
+        let mut source = Source::default();
+        let mut own = |owned: &FibOwnedState| {
+            let mut intent = FibIntent::default();
+            intent.routes.insert(old.key, old.clone());
+            resolution.project(&config, &mut intent, owned, None);
+            source.sync(&config, owned, &mut resolution);
+            source.0.as_ref().unwrap().own.clone()
+        };
+        assert_eq!(own(&owned), [row(188)]);
+        owned.in_flight.insert(old.key, old.clone());
+        assert_eq!(own(&owned), [row(188), row(old.protocol)]);
+        owned.routes = std::mem::take(&mut owned.in_flight);
+        assert_eq!(own(&owned), [row(188), row(old.protocol)]);
+        owned.routes.clear();
+        assert_eq!(own(&owned), [row(188)]);
     }
 }

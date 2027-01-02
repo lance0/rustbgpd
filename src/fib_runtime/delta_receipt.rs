@@ -30,7 +30,8 @@
 //! touched, which replace earlier ones for the same key. Every line is written
 //! before the actor goes on, so a crash of the daemon can only damage the last
 //! one. Lines are not synced: after a crash of the host the boot ID voids the
-//! base receipt and this file with it, and the routes are gone. A damaged
+//! base receipt and this file with it, and the routes are gone. Where the
+//! boot ID cannot be read, every line is synced. A damaged
 //! last line is ignored: its batch never reached the kernel (`stage`), or the
 //! staged entries still describe it (`settled`). Damage before that fails
 //! closed. One case is not noticed: if a line break is lost together with the
@@ -445,12 +446,17 @@ impl Log {
         }
     }
 
-    fn append(&mut self, line: &[u8]) -> io::Result<()> {
+    fn append(&mut self, line: &[u8], sync: bool) -> io::Result<()> {
         let metadata = self.file.metadata()?;
         if metadata.nlink() != 1 || metadata.len() != self.length {
             return Err(io::Error::other("delta receipt was replaced or resized"));
         }
-        let result = write_line(&self.file, line, self.length);
+        let mut result = write_line(&self.file, line, self.length);
+        if sync && result.is_ok() {
+            result = self.file.sync_data();
+            #[cfg(test)]
+            SYNCED.set(self.length + line.len() as u64);
+        }
         if result.is_ok() {
             self.length += line.len() as u64;
         } else {
@@ -465,6 +471,10 @@ impl Log {
 // then report a full disk.
 #[cfg(test)]
 thread_local! { pub(super) static SHORT_APPEND: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
+
+// Test-only: how much of the sidecar its last sync covered.
+#[cfg(test)]
+thread_local! { static SYNCED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
 
 fn write_line(file: &File, line: &[u8], offset: u64) -> io::Result<()> {
     #[cfg(test)]
@@ -525,9 +535,13 @@ fn publish_sidecar(
 
 /// Read only the canonical header. A no-op startup pass need not rewrite a
 /// base that pre-dates a table edit. Never stage against that base: recovery
-/// would discard the new row because its signature is missing. A legacy or
-/// reordered header simply requires one full write first.
-fn read_base_generation(config: &FibRuntimeConfig) -> Result<String, String> {
+/// would discard the new row because its signature is missing. The same holds
+/// for the boot ID: unsynced lines need a base that is void after a reboot.
+/// A legacy or reordered header simply requires one full write first.
+fn read_base_generation(
+    config: &FibRuntimeConfig,
+    boot_id: Option<&str>,
+) -> Result<String, String> {
     let path = config
         .owned_state_path
         .as_deref()
@@ -542,7 +556,8 @@ fn read_base_generation(config: &FibRuntimeConfig) -> Result<String, String> {
     let start = header(super::PROTOCOL_STATE_VERSION);
     let tables = serde_json::to_string(&super::table_signatures(&config.tables))
         .map_err(|error| error.to_string())?;
-    let end = format!("\",\"tables\":{tables},\"routes\":[");
+    let boot_id = boot_id.map_or_else(String::new, |id| format!(",\"boot_id\":\"{id}\""));
+    let end = format!("\"{boot_id},\"tables\":{tables},\"routes\":[");
     let mut buffer = vec![0u8; start.len() + 32 + end.len()];
     file.read_exact(&mut buffer)
         .map_err(|error| error.to_string())?;
@@ -562,7 +577,9 @@ fn read_base_generation(config: &FibRuntimeConfig) -> Result<String, String> {
         .and_then(|token| std::str::from_utf8(token).ok())
         .filter(|token| token.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .map(str::to_owned)
-        .ok_or_else(|| "general FIB base receipt needs current table signatures".to_string())
+        .ok_or_else(|| {
+            "general FIB base receipt needs current table signatures and boot ID".to_string()
+        })
 }
 
 /// Apply the sidecar to a base receipt already validated by
@@ -681,6 +698,8 @@ pub(crate) struct Journal {
     base_generation: String,
     entries: Entries,
     log: Option<Log>,
+    /// The base is not tied to this boot, so appended lines must be synced.
+    sync: bool,
 }
 
 impl Journal {
@@ -707,7 +726,9 @@ impl Journal {
 
     fn ensure_ready(&mut self, config: &FibRuntimeConfig) -> Result<(), String> {
         if !self.initialized {
-            self.load_existing(config, read_base_generation(config)?)?;
+            let boot_id = super::current_boot_id();
+            self.sync = boot_id.is_none();
+            self.load_existing(config, read_base_generation(config, boot_id.as_deref())?)?;
         }
         Ok(())
     }
@@ -721,7 +742,7 @@ impl Journal {
         line.push(b'\n');
         match &mut self.log {
             Some(log) if log.length + line.len() as u64 <= log.compact_at => log
-                .append(&line)
+                .append(&line, self.sync)
                 .map_err(|e| format!("append to delta receipt: {e}")),
             _ => {
                 let log = publish_sidecar(config, &self.base_generation, &self.entries)?;
@@ -1383,6 +1404,40 @@ mod tests {
         journal.settled(&config, owned, &add).unwrap_err();
         let loaded = super::super::load_owned_state(&config);
         assert!(loaded.routes.contains_key(&route(4, "192.0.2.4").key));
+    }
+
+    /// Without a boot ID the next start cannot tell that the host restarted,
+    /// so the lines have to survive that restart.
+    #[test]
+    fn lines_over_a_record_without_a_boot_id_survive_a_host_crash() {
+        let removed = route(2, "192.0.2.2");
+        for unknown in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (config, _) = base_and_journal(dir.path());
+            let sidecar = sidecar_path(config.owned_state_path.as_deref().unwrap());
+            super::super::NO_BOOT_ID.set(unknown);
+            SYNCED.set(0);
+            let (lengths, states) = journal_with_two_batches(&config);
+            let file = std::fs::OpenOptions::new().write(true).open(&sidecar);
+            let synced = usize::try_from(SYNCED.get()).unwrap();
+            assert_eq!(synced, if unknown { lengths[2] } else { 0 });
+            if unknown {
+                // What was not synced is lost.
+                file.unwrap().set_len(SYNCED.get()).unwrap();
+                let loaded = super::super::load_owned_state(&config);
+                assert_eq!(loaded.routes, states[2].routes);
+                assert!(!loaded.routes.contains_key(&removed.key));
+                // The boot ID can be read again: only a full record names it.
+                super::super::NO_BOOT_ID.set(false);
+                let ops = [FibOp::Remove(route(3, "192.0.2.3"))];
+                let error = Journal::default()
+                    .stage(&config, &loaded, &ops)
+                    .unwrap_err();
+                assert!(error.contains("boot ID"), "{error}");
+                super::super::persist_owned_state(&config, &loaded, &BgpMetrics::new()).unwrap();
+                Journal::default().stage(&config, &loaded, &ops).unwrap();
+            }
+        }
     }
 
     #[test]

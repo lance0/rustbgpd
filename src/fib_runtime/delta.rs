@@ -42,10 +42,9 @@ pub(super) struct Queue {
     armed: bool,
     excluded: BTreeSet<Prefix>,
     /// For each table with a policy or a limit, its installed and unresolved
-    /// routes plus those rejected for another reason than the policy. The
-    /// policy rejected every other best route, so nothing needs to remember
-    /// which ones. Some rejected routes do not count against the limit: a full
-    /// pass decides where the table looks full.
+    /// routes: those that the limit counts. The policy rejected every other
+    /// best route that the status does not show as rejected for another reason,
+    /// so nothing needs to remember which ones.
     accounted: BTreeMap<FibTableKey, usize>,
     dirty: BTreeSet<Prefix>,
     deadline: Option<tokio::time::Instant>,
@@ -125,9 +124,6 @@ impl Queue {
             }
             if row.sampling.is_some() {
                 return;
-            }
-            if let Some(count) = self.accounted.get_mut(&key.table_key()) {
-                *count += 1;
             }
             self.excluded.insert(row.prefix);
         }
@@ -414,12 +410,15 @@ impl Queue {
         let mut rows = Vec::new();
         // Examples and total of each table.
         let mut shown: BTreeMap<FibTableKey, (usize, usize)> = BTreeMap::new();
+        // Routes rejected for another reason. The limit does not count them.
+        let mut others: BTreeMap<FibTableKey, usize> = BTreeMap::new();
         for row in old() {
+            let key = status_route_key(row);
             if row.reason.as_str() != DENIED {
+                *others.entry(key.table_key()).or_default() += 1;
                 rows.push(row.clone());
                 continue;
             }
-            let key = status_route_key(row);
             let (examples, total) = shown.entry(key.table_key()).or_default();
             *total = row.sampling.as_ref().map_or(*total + 1, |sampling| {
                 usize::try_from(sampling.total_rows).unwrap_or(usize::MAX)
@@ -449,7 +448,8 @@ impl Queue {
                 let has = |name: &str| families.iter().any(|family| family == name);
                 let routes = usize::from(has("ipv4_unicast")) * best[0]
                     + usize::from(has("ipv6_unicast")) * best[1];
-                *total = routes.saturating_sub(*accounted);
+                let others = others.get(table).copied().unwrap_or_default();
+                *total = routes.saturating_sub(accounted + others);
                 if *examples < (*total).min(MAX_SAMPLED_DROPS_PER_TABLE_REASON / 2) {
                     return Err(());
                 }

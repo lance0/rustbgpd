@@ -727,7 +727,7 @@ async fn run_loop<F>(
     loop {
         #[cfg(target_os = "linux")]
         {
-            lookup.sync(&config, &mut unresolved.resolution);
+            lookup.sync(&config, &owned, &mut unresolved.resolution);
             metrics.set_fib_next_hop_lookup_failing(lookup.failing());
             if !deltas.pending() {
                 unresolved
@@ -838,6 +838,7 @@ async fn run_loop<F>(
                         );
                         owned.transition_empty = previous.is_empty() && !config.tables.is_empty();
                         let signature_write = persist_owned_state(&config, &owned, &metrics);
+                        let resolution = unresolved.resolution.clone();
                         let started = tokio::time::Instant::now();
                         let pass = if signature_write.is_ok() {
                             Some(
@@ -902,6 +903,11 @@ async fn run_loop<F>(
                             // reconcile.
                             let candidate = std::mem::replace(&mut config.tables, previous);
                             config.policies = old_policies;
+                            // The pass dropped next hops that only the previous
+                            // set looks up.
+                            unresolved.resolution = resolution;
+                            #[cfg(target_os = "linux")]
+                            unresolved.resolution.index.recheck_own_rows();
                             if pass.is_some() {
                                 restore_rolled_back_table_names(&config, &mut owned, &mut unresolved, &status_tx);
                             }
@@ -3454,6 +3460,9 @@ struct PersistedFibOwnedState<Rows: ReceiptRows = Vec<PersistedFibRoute>> {
     /// sidecar may apply only to the exact generation it was staged over.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     base_generation: String,
+    /// Before the long rows: the delta sidecar checks it without reading them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<String>,
     tables: Vec<PersistedFibTableSignature>,
     routes: Rows,
     /// Write-ahead alternates for owned keys (see `FibOwnedState::in_flight`).
@@ -3472,8 +3481,6 @@ struct PersistedFibOwnedState<Rows: ReceiptRows = Vec<PersistedFibRoute>> {
     /// older readers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     transition_empty: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    boot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery: Option<FibRecovery>,
     /// See `FibOwnedState::kept_on_purpose`.
@@ -4345,7 +4352,15 @@ fn write_owned_state(
 /// table's owned-state file never gets a second, file-sized in-memory copy.
 const OWNED_STATE_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
+// Test-only: this thread cannot read the boot ID.
+#[cfg(test)]
+thread_local! { static NO_BOOT_ID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 fn current_boot_id() -> Option<String> {
+    #[cfg(test)]
+    if NO_BOOT_ID.get() {
+        return None;
+    }
     let value = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     crate::gr_restart_marker::canonical_boot_id(value.trim()).ok()
 }
@@ -6249,6 +6264,8 @@ mod tests {
         hold_dump: Option<oneshot::Sender<()>>,
         dump_active: bool,
         fail_dump: Option<String>,
+        /// Once set, the next dump fails.
+        fail_next_dump: Option<Arc<std::sync::atomic::AtomicBool>>,
         fail_retry: Option<&'static str>,
         fail_apply: Vec<FibApplyError>,
         fail_apply_signal: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -6314,6 +6331,11 @@ mod tests {
                 }
                 if let Some(error) = &self.fail_dump {
                     return Err(error.clone());
+                }
+                if let Some(fail) = &self.fail_next_dump
+                    && fail.swap(false, Ordering::SeqCst)
+                {
+                    return Err("lost dump".into());
                 }
                 // Like the Linux dump (`ingest_route_message`), report only
                 // routes matching a requested table's id, metric, and family.
@@ -12717,7 +12739,9 @@ metric = 200
 
     #[tokio::test]
     async fn delta_updates_remote_row_beside_local_rejection_but_defers_the_rejected_key() {
-        let config = config();
+        let mut config = config();
+        // The rejected route takes no place in the table.
+        config.tables[0].max_routes = Some(1);
         let mut owned = FibOwnedState::default();
         let mut fib = FakeFib {
             delta_current: true,
