@@ -1308,7 +1308,7 @@ state-changing apply future or restores the token.
   [`[[bfd_profiles]]`](reload-matrix.md#bfd_profiles) alone (add profiles or
   edit or remove unused ones),
   static and interface-only neighbor edits
-  [together with peer groups and policy](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction),
+  [together with peer groups, policy and `[[networks]]`](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction),
   catalog-only `[policy]` / `[peer_groups]` changes with no effective impact on
   static neighbors or dynamic ranges, pure live policy-chain impact for
   static neighbors or accepted dynamic peers, and peer-group/session

@@ -998,7 +998,7 @@ and rolls back if apply or publication fails.
 The live API returns redacted text / JSON diff buckets and never exports the
 daemon's full config snapshot. Transaction apply is intentionally narrower than
 SIGHUP. Edits of static `[[neighbors]]`, peer groups, named policies, neighbor
-sets and global chains
+sets, global chains and [`[[networks]]`](reload-matrix.md#networks)
 [can go together](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction).
 These families need a transaction of their own (`[[fib_tables]]`,
 `[[dynamic_neighbors]]`, the [SRv6 VPN edge](reload-matrix.md#srv6-vpn-edge),
@@ -1011,7 +1011,7 @@ chains back if apply or persistence fails. `[policy.explain]` and
 `[[fib_tables]]` and `[[bfd_profiles]]`. Each neighbor uses them from its
 next session, so reset a neighbor to use them now. `[bmp]` can go alone or with
 [one kind of neighbor, group or policy change](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction).
-[`[[networks]]`](reload-matrix.md#networks) can go alone or with the same
+`[[networks]]` can go alone or with the same
 families as `[policy.explain]`, and applies at once.
 
 One confirmation covers the whole transaction. Peers can exchange routes before the

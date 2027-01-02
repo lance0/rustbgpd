@@ -5,14 +5,15 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use rustbgpd_rib::route::{CONFIGURED_PATH_ID, Route};
+use rustbgpd_rib::{CONFIGURED_ROUTES_PAGE, RibUpdate};
 use rustbgpd_wire::Prefix;
 
 use super::parse::parse_community_values;
 use super::validation::parse_exact_unicast_prefix;
 use super::{Config, ConfigError, NetworkConfig};
 
-/// Most prefixes all `[[networks]]` entries may list together. One RIB
-/// turn originates the whole list.
+/// Most prefixes all `[[networks]]` entries may list together. At startup
+/// one RIB turn stores the whole list.
 pub const MAX_NETWORK_PREFIXES: usize = 4096;
 
 /// What a new configuration does to the own prefixes. Entry order and how
@@ -40,28 +41,79 @@ pub(super) fn diff_networks(old: &Config, new: &Config) -> NetworkDiff {
     if old.networks == new.networks {
         return NetworkDiff::default();
     }
-    // Both sides passed validation, which resolves the same list.
-    let routes = |config: &Config| config.resolve_networks().unwrap_or_default();
+    let change = route_change(&old.networks, &new.networks);
+    let names = |routes: &[Route]| {
+        routes
+            .iter()
+            .map(|route| route.prefix.to_string())
+            .collect()
+    };
+    NetworkDiff {
+        added: names(&change.added),
+        changed: names(&change.changed),
+        removed: change.removed.iter().map(ToString::to_string).collect(),
+    }
+}
+
+/// The routes that differ between two lists, in the order of the new list and
+/// then by prefix.
+#[derive(Default)]
+struct RouteChange {
+    added: Vec<Route>,
+    changed: Vec<Route>,
+    removed: Vec<Prefix>,
+}
+
+/// Both lists passed validation, which resolves the same routes.
+fn route_change(old: &[NetworkConfig], new: &[NetworkConfig]) -> RouteChange {
+    let routes = |entries| resolve(entries).unwrap_or_default();
     let mut old: HashMap<Prefix, Route> = routes(old)
         .into_iter()
         .map(|route| (route.prefix, route))
         .collect();
-    let mut diff = NetworkDiff::default();
+    let mut change = RouteChange::default();
     for route in routes(new) {
         match old.remove(&route.prefix) {
-            None => diff.added.push(route.prefix.to_string()),
+            None => change.added.push(route),
             Some(previous)
                 if previous.next_hop != route.next_hop
                     || previous.attributes != route.attributes =>
             {
-                diff.changed.push(route.prefix.to_string());
+                change.changed.push(route);
             }
             Some(_) => {}
         }
     }
-    diff.removed = old.keys().map(ToString::to_string).collect();
-    diff.removed.sort();
-    diff
+    change.removed = old.into_keys().collect();
+    change.removed.sort();
+    change
+}
+
+/// What the RIB is told when `new` replaces `old`, in messages small enough
+/// for one RIB turn each. All are queued at once: reads get in between them,
+/// later route changes wait for the last one. New routes go first, so that a
+/// prefix split into longer ones stays covered.
+pub(crate) fn rib_updates(old: &[NetworkConfig], new: &[NetworkConfig]) -> Vec<RibUpdate> {
+    let RouteChange {
+        mut added,
+        changed,
+        removed,
+    } = route_change(old, new);
+    added.extend(changed);
+    let stored =
+        added
+            .chunks(CONFIGURED_ROUTES_PAGE)
+            .map(|routes| RibUpdate::UpdateConfiguredRoutes {
+                routes: routes.to_vec(),
+                withdrawn: Vec::new(),
+            });
+    let withdrawn = (removed.chunks(CONFIGURED_ROUTES_PAGE)).map(|withdrawn| {
+        RibUpdate::UpdateConfiguredRoutes {
+            routes: Vec::new(),
+            withdrawn: withdrawn.to_vec(),
+        }
+    });
+    stored.chain(withdrawn).collect()
 }
 
 impl Config {
@@ -71,17 +123,21 @@ impl Config {
     ///
     /// [`ConfigError::InvalidNetworks`] naming the entry and the problem.
     pub fn resolve_networks(&self) -> Result<Vec<Route>, ConfigError> {
-        let mut routes = Vec::new();
-        let mut listed = HashMap::new();
-        for (index, entry) in self.networks.iter().enumerate() {
-            resolve_entry(index, entry, &mut listed, &mut routes).map_err(|reason| {
-                ConfigError::InvalidNetworks {
-                    reason: format!("networks[{index}]: {reason}"),
-                }
-            })?;
-        }
-        Ok(routes)
+        resolve(&self.networks)
     }
+}
+
+fn resolve(entries: &[NetworkConfig]) -> Result<Vec<Route>, ConfigError> {
+    let mut routes = Vec::new();
+    let mut listed = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        resolve_entry(index, entry, &mut listed, &mut routes).map_err(|reason| {
+            ConfigError::InvalidNetworks {
+                reason: format!("networks[{index}]: {reason}"),
+            }
+        })?;
+    }
+    Ok(routes)
 }
 
 fn resolve_entry(

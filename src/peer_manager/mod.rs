@@ -1380,22 +1380,27 @@ impl PeerManager {
         self
     }
 
-    /// Originate what the committed configuration lists. A reload and a
-    /// transaction commit both end here, and an undo is a commit of the earlier
-    /// configuration.
+    /// Originate what the committed configuration lists. A reload, a
+    /// transaction commit and a transaction that runs as a generation all end
+    /// here, and an undo is a commit of the earlier configuration.
     fn publish_networks(&mut self) {
         if self.originated_prefixes == self.current_config.networks {
             return;
         }
-        let routes =
-            (self.current_config.resolve_networks()).expect("validated runtime own prefixes");
+        let updates = crate::config::network_rib_updates(
+            &self.originated_prefixes,
+            &self.current_config.networks,
+        );
         self.originated_prefixes
             .clone_from(&self.current_config.networks);
-        if self
-            .defer_rib_update(None, RibUpdate::ReplaceConfiguredRoutes { routes })
-            .is_err()
-        {
-            warn!("RIB manager exited before the own prefixes were updated");
+        if !updates.is_empty() {
+            info!(messages = updates.len(), "own prefixes changed");
+        }
+        for update in updates {
+            if self.defer_rib_update(None, update).is_err() {
+                warn!("RIB manager exited before the own prefixes were updated");
+                return;
+            }
         }
     }
 

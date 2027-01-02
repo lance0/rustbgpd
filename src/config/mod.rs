@@ -26,6 +26,7 @@ pub use unnumbered::{
 };
 mod validation;
 pub use networks::NetworkDiff;
+pub(crate) use networks::rib_updates as network_rib_updates;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use srv6::validate_srv6_supported_on;
 #[allow(
@@ -6646,8 +6647,8 @@ impl ConfigTransactionSectionClassification {
         })
     }
 
-    /// Let one generation apply a mix of neighbors, their peer groups and
-    /// inline policy. FIB tables, dynamic ranges, BFD profiles and the `SRv6`
+    /// Let one generation apply a mix of neighbors, their peer groups, inline
+    /// policy and own prefixes. FIB tables, dynamic ranges, BFD profiles and the `SRv6`
     /// VPN edge have owners outside a generation, so a mix with one of them
     /// stays refused, and so does every other refusal. Returns whether the mix
     /// is one that a generation applies.
@@ -6658,7 +6659,8 @@ impl ConfigTransactionSectionClassification {
                 || TRANSACTION_NEXT_SESSION_SECTIONS.contains(&section)
                 || matches!(
                     section,
-                    TRANSACTION_NEIGHBOR_ADD_SECTION
+                    TRANSACTION_NETWORKS_SECTION
+                        | TRANSACTION_NEIGHBOR_ADD_SECTION
                         | TRANSACTION_NEIGHBOR_DELETE_SECTION
                         | TRANSACTION_NEIGHBOR_MODIFY_SECTION
                         | TRANSACTION_SESSION_RESHAPE_SECTION

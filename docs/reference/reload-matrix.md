@@ -272,9 +272,9 @@ Changes to neighbors, peer groups and policy can go together; see
 ### Neighbors, groups and policy in one transaction
 
 One transaction can add, change and delete static and interface-only neighbors
-together with peer groups, named policies, neighbor sets and global chains. It
-makes one file write, one history entry and, if requested, one confirmation
-deadline.
+together with peer groups, named policies, neighbor sets, global chains and your
+own prefixes in [`[[networks]]`](#networks). It makes one file write, one
+history entry and, if requested, one confirmation deadline.
 
 - A neighbor whose only change is its resolved policy keeps its session. The
   sections below say which other edits keep it. Combining edits does not change
@@ -1418,12 +1418,14 @@ for withdrawal order and how to check convergence.
 
 | Section | Class | Notes |
 |---|---|---|
-| `[[networks]]` | live | The daemon announces added prefixes, sends changed attributes and withdraws removed prefixes, once the rest of the reload is in place. Sessions and [injected routes](api.md#unicast-injection-contract) stay as they are. Entry order and how prefixes are grouped make no difference. A reload that is rejected, or stops part way, keeps the running list; the next one retries. |
+| `[[networks]]` | live | The daemon announces added prefixes, sends changed attributes and withdraws removed prefixes, once the rest of the reload is in place. Sessions and [injected routes](api.md#unicast-injection-contract) stay as they are. Entry order and how prefixes are grouped make no difference. The daemon works through a long list 32 prefixes at a time and answers reads and readiness checks in between. Routes that neighbors send meanwhile [wait for the whole list](configuration.md#networks). A reload that is rejected, or stops part way, keeps the running list; the next one retries. |
 
-A transaction can change the section alone or with any supported section
-except `[[fib_tables]]` and `[[bfd_profiles]]`. Abort, expiry and `rbgp config rollback`
-announce the earlier list again. Routes already sent cannot be recalled from
-other networks.
+A transaction can change the section alone,
+[with neighbors, peer groups and policy](#neighbors-groups-and-policy-in-one-transaction)
+in any mix, or with one other supported family except `[[fib_tables]]` and
+`[[bfd_profiles]]`. So a new neighbor and the prefix for it can be one change.
+Abort, expiry and `rbgp config rollback` announce the earlier list again. Routes
+already sent cannot be recalled from other networks.
 
 `rbgp config diff` and `rbgp config plan` name each prefix:
 

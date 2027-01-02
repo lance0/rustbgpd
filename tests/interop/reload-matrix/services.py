@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from core import Case
+from core import Case, until
 GNMI = "network-instances/network-instance[name=DEFAULT]/protocols/protocol[identifier=BGP][name=BGP]/bgp"
 G_AS = GNMI + "/global/state/as"
 
@@ -42,6 +42,13 @@ def _gnmi_probe(d, patch):
                          d.rpc("GetMetrics").prometheus_text))
     want = {t["name"] for t in patch.get("gnmi_dialout", {}).get("targets", [])}
     assert got == want, (got, want)
+
+def _networks_probe(d, patch):
+    want = sorted((prefix, entry.get("med")) for entry in patch["networks"] for prefix in entry["prefixes"])
+    def got():
+        return sorted((f"{r.prefix}/{r.prefix_length}", r.med_attr if r.HasField("med_attr") else None)
+                      for r in d.rpc("ListBestRoutes").routes if r.configured)
+    until(lambda: got() == want)
 
 def _mrt_probe(d, patch):
     mrt = patch.get("mrt", {})
@@ -122,6 +129,14 @@ def cases():
                {"bmp": {"sys_name": "speaker",
                         "collectors": [{"address": "127.0.0.6:11019"}]}},
                hup="live", tx="live")
+    # Own prefixes: one added, one changed, one removed. The policy and neighbor
+    # edits beside them make the transaction a combined one.
+    own = {"prefixes": ["198.51.100.0/24"]}
+    policy = {"definitions": {"matrix-own": {"default_action": "permit"}}}
+    yield Case("networks", {"networks": [own, {"prefixes": ["203.0.113.0/24"]}]},
+               {"networks": [own | {"med": 50}, {"prefixes": ["2001:db8:1::/48"]}],
+                "peer": {"description": "own"}, "policy": policy},
+               default={"networks": [own, {"prefixes": ["192.0.2.0/24"]}]}, probe=_networks_probe)
     yield Case("mrt", {"mrt": {"output_dir": "@DIR@/mrt-a"}},
                {"mrt": {"output_dir": "@DIR@/mrt-b", "compress": True}},
                hup="restart", tx="reject", probe=_mrt_probe)

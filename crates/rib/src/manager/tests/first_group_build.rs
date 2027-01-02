@@ -2219,7 +2219,13 @@ async fn primary_reads_and_commands_wait_for_a_retained_session_end() {
             None,
         ),
         (RibUpdate::ExpireInjectionLeases { leases: vec![] }, None),
-        (RibUpdate::ReplaceConfiguredRoutes { routes: vec![] }, None),
+        (
+            RibUpdate::UpdateConfiguredRoutes {
+                routes: vec![],
+                withdrawn: vec![],
+            },
+            None,
+        ),
         (
             RibUpdate::ValidationTables {
                 update: rustbgpd_rpki::RpkiTableUpdate::new(

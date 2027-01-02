@@ -50,6 +50,7 @@ use crate::update::{
 mod contract_pairs;
 mod families;
 mod limited;
+mod own;
 mod restart_histories;
 mod small_pages;
 mod wide;
@@ -250,6 +251,7 @@ enum Op {
     Attach(usize, bool),
     Limit(usize, u8),
     Paged(small_pages::Op),
+    Own(own::Op),
 }
 
 fn addr(peer: usize) -> Ipv4Addr {
@@ -913,6 +915,7 @@ struct Harness {
     paging: usize,
     /// Ended sessions that held more than a new outbound limit.
     outgrown: usize,
+    own: own::State,
 }
 
 impl Harness {
@@ -981,7 +984,9 @@ impl Harness {
             behind: 0,
             paging: 0,
             outgrown: 0,
+            own: own::State::default(),
         };
+        harness.start_own().await;
         harness.install_limits(None).await.expect("no session yet");
         harness.install_conditions().await;
         if config.filler {
@@ -1398,6 +1403,7 @@ impl Harness {
             Op::Sync => self.sync().await,
             Op::Paged(small_pages::Op::Limited(op)) => self.apply_limited(op).await?,
             Op::Paged(op) => self.apply_paged(op).await,
+            Op::Own(op) => self.apply_own(op).await,
             Op::Refresh(client) => {
                 let _ = self
                     .ask(|reply| RibUpdate::RefreshPeerOutbound {
@@ -2074,6 +2080,7 @@ fn run(config: Config, ops: &[Op]) -> Result<Reach, String> {
                 harness.stop().await?;
             } else {
                 harness.check().await?;
+                harness.check_own().await?;
                 if wide::on() {
                     harness.delete_all().await?;
                 }

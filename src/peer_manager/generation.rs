@@ -384,6 +384,11 @@ impl PeerManager {
                 self.finish_snapshot_stage();
                 self.staged_policy_routes_prior = None;
                 self.publish_diagnostics();
+                // A transaction ends here. A reload still has its snapshot
+                // step to come, which also runs when nothing needed this one.
+                if !settles_limits {
+                    self.publish_networks();
+                }
             }
             ReloadGenerationOutcome::FullyCompensated(undone) => {
                 (undone.stops_pending).retain(|peer| self.peers.late_stop_pending(peer));

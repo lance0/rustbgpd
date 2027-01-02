@@ -116,7 +116,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::WithdrawInjected { .. }
         | RibUpdate::InjectLeasedRoute { .. }
         | RibUpdate::ExpireInjectionLeases { .. }
-        | RibUpdate::ReplaceConfiguredRoutes { .. }
+        | RibUpdate::UpdateConfiguredRoutes { .. }
         | RibUpdate::MarkReplayComplete { .. }
         | RibUpdate::EndOfRib { .. }
         | RibUpdate::PeerGracefulRestart { .. }
