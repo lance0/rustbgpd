@@ -1,10 +1,9 @@
 ### Changed
 
-- Linux `[[fib_tables]]` uses less memory for large installs and paged
-  listings. Completed batches release memory during the install. The listing
-  order stays the same, but the first page after a change can take longer.
-  Pages read the latest snapshot, so changes can repeat or skip rows.
-- Small updates can read and record just the changed prefixes, also in a table
-  with `max_routes` while the change stays within the limit. Keep
-  `fib-owned.json.delta` with `fib-owned.json` in the [state
-  directory](../docs/reference/configuration.md#kernel-route-records).
+- Linux `[[fib_tables]]` frees completed batches during large installs and
+  uses less memory for paging. Order stays unchanged. The first page after
+  edits can take longer. Pages use current snapshots: rows can repeat or
+  disappear.
+- Small updates can read and record only changed prefixes, even within
+  `max_routes`. Keep `fib-owned.json.delta` beside `fib-owned.json` in the
+  [state directory](../docs/reference/configuration.md#kernel-route-records).

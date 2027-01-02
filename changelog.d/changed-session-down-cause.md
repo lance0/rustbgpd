@@ -1,7 +1,6 @@
 ### Changed
 
-- The `session down` log line has a new field `cause` with the words of the
-  session event, such as `closed without NOTIFICATION`. `Last Error` and
-  `last_error` now record that close too, instead of keeping an older error;
-  a close before Established leaves the NOTIFICATION of an earlier try. [Flap
+- `session down` adds the event `cause`, e.g. `closed without NOTIFICATION`.
+  `Last Error` and `last_error` record that close unless it precedes
+  Established, preserving an earlier NOTIFICATION. [Flap
   triage](../docs/cookbook/peer-flap-triage.md).

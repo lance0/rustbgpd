@@ -2,7 +2,7 @@
 
 - Set eBGP `local_asn` per neighbor or group, including dynamic and
   route-server clients. OPEN, OTC, `remove_private_as = "replace"`, BMP Peer
-  Up, gNMI `Get`/`Subscribe` and `rbgp neighbor`/`peer-group` use it. Loop
+  Up, gNMI `Get`/`Subscribe` and `rbgp neighbor`/`peer-group` use it; loop
   checks use both ASNs.
 - Choose how to prepend with
   [`local_asn_mode`](../docs/reference/configuration.md#local-asn-override-local_asn-and-local_asn_mode).

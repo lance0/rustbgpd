@@ -1,12 +1,9 @@
 ### Fixed
 
-- BFD honors the full detection time set by the local receive interval
-  and the peer's multiplier, even above 71 minutes. A shorter timeout
-  could tear down BGP and withdraw routes early.
-- BFD sends no control packets for a neighbor that starts administratively
-  down, even in reply to a packet already queued on the socket. This
-  includes an interface-only neighbor that learns or changes its address.
-- On paths with a round trip under two seconds, a late BFD Final for
-  the previous transmit interval no longer ends the next Poll sequence
-  during a quick recovery. Periodic packets continue while BFD waits
-  to start the new sequence.
+- BFD waits the full local receive interval times the peer multiplier, even
+  past 71 minutes, avoiding early BGP teardown and withdrawals.
+- Administratively down peers send no BFD at startup, even for queued packets
+  or interface-only peers learning or changing addresses.
+- Below two seconds round trip, late Finals for the prior interval no longer
+  end the next Poll on quick recovery. Periodic sends continue until the next
+  sequence starts.
