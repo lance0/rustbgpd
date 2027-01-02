@@ -213,6 +213,13 @@ when a `discard_path_attributes` change resets its members. A transaction plan a
 changes that SIGHUP applies in place, except for
 [fields that keep the session](#neighbor-fields-that-keep-the-session).
 
+In diff JSON, `reload_applied.bfd_profiles` lists profile edits. Check
+`restart_required.bfd_profiles` for profiles held until restart and
+`reload_again.bfd_profiles` for those you can apply with another reload.
+For the [SRv6 VPN edge](#srv6-vpn-edge), read `vrfs_changed`, `srv6_changed`
+and `srv6_locators_changed` under both `reload_applied` and `restart_required`.
+One file can include both kinds of change.
+
 ---
 
 ## Transaction overlay
@@ -1109,7 +1116,7 @@ own `ERROR` and `blackhole_fib_discard_changed`), and `ebgp_requires_policy`
 | `blackhole_discard_install_burst` | restart-required | The reconciler captures the install-attempt burst at startup; SIGHUP pins the running value. |
 | `multipath_relax` | restart-required | RIB best-path tie-break behavior; reconciling mid-flight would require an Adj-RIB-Out rebuild. |
 | `link_bandwidth_weighted` | restart-required | Weighted-multipath behavior (ADR-0068). |
-| `next_hop_tracking` | restart-required | Linux route-reflector next-hop watch ranges (`[global.next_hop_tracking]`). The RIB and kernel reader take the lists once at startup; SIGHUP pins the running lists and reports the edit. Validation runs on the pinned candidate, so a mixed edit that leaves tracking enabled while adding a route-server client or `[[fib_tables]]` is refused before any effect. Discard installation also waits for restart. |
+| `next_hop_tracking` | restart-required | Linux route-reflector next-hop watch ranges (`[global.next_hop_tracking]` lists `ipv4` and `ipv6`). The RIB and kernel reader take the lists once at startup; SIGHUP pins the running lists and reports the edit. Validation runs on the pinned candidate, so a mixed edit that leaves tracking enabled while adding a route-server client or `[[fib_tables]]` is refused before any effect. Discard installation also waits for restart. |
 | `fast_external_failover` | restart-required | Daemon-wide default for the neighbor and peer-group knob. SIGHUP pins the running value; set the neighbor or peer-group key to change one session without a restart. |
 | `max_as_path_length` | restart-required | Threaded into each session's transport config when the peer is built; running sessions keep the ceiling they started with. |
 | `dynamic_neighbor_limit` | reload-applied | Admission cap compared live against the dynamic-peer counter (inbound admission and LRU eviction bound); nothing is pre-allocated. SIGHUP updates the admission ceiling immediately; existing dynamic sessions are preserved even if the new limit is below current occupancy, and headroom metrics update on the snapshot swap. |
@@ -1287,8 +1294,8 @@ reload.
 
 | Section | Class | Notes |
 |---|---|---|
-| `[rpki]` | restart-required | RPKI VRP tables + cache connections stand up once at startup, and `rank_by_validation` is read once. |
-| `[bmp]` | reload-applied | SIGHUP and config transactions, including the first and last collector. Only changed collectors reconnect. `sys_name` and `sys_descr` affect all collectors. [Connection and table rules](configuration.md#bmp). |
+| `[rpki]` | restart-required | The daemon reads `rank_by_validation` and `cache_servers` at startup. Editing a cache `address` needs a restart. A DNS change for the same name takes effect on reconnect. |
+| `[bmp]` | reload-applied | SIGHUP and config transactions, including the first and last collector. A `monitor` change such as adding `rib_in_post` reconnects only the changed collector. `sys_name` and `sys_descr` affect all collectors. [Connection and table rules](configuration.md#bmp). |
 | `[mrt]` | restart-required | The MRT manager takes its writer settings, including `max_files`, at startup; the output directory is prepared and checked before each dump. |
 
 For `[rpki]` and `[mrt]`, the SIGHUP error and config diff name the edited field, for example
@@ -1397,10 +1404,11 @@ after the daemon pins the running values.
 
 | Change | When it takes effect |
 |---|---|
-| First or last VRF, add or remove a table, rename a VRF, change an RD or RT, full or reduced encapsulation | Live, without resetting BGP sessions. The Linux device must already exist for forwarding. |
-| Add, remove or change a locator no retained table uses | Live. |
-| Device, SID behavior or locator assignment on a retained table; definition of a locator still in use | Restart. These identify the existing SID or its kernel binding. |
-| Source address or underlay device while retaining a table | Restart. These are shared by the running bindings. |
+| `[[vrfs]]` add or remove a `table_id` (including the first or last VRF), change `name`, `rd`, `import_route_targets` or `export_route_targets` | Live, without resetting BGP sessions. The Linux device must already exist for forwarding. |
+| `[srv6]` `encapsulation` | Live. |
+| `[[srv6_locators]]` add, remove or change `name`, `prefix`, `block_len` or `usid` | Restart if a retained table uses the old locator. Otherwise live. |
+| `[[vrfs]]` `device`, `sid_behavior` or `locator` on a retained `table_id` | Restart. These identify the existing SID or its kernel binding. |
+| `[srv6]` `source_address` or `underlay_device` | Restart while retaining a table. Otherwise live. |
 | Transfer a running table between SRv6 and either FIB or EVPN in one reload | Refused. Release it first and verify cleanup before reuse. |
 
 See [Change a running VRF](../how-to/srv6-vpn-edge.md#change-a-running-vrf)

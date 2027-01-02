@@ -819,7 +819,7 @@ Compare membership with `update_group_comparison`
 and ORR reports `PER_CLIENT_BEST` because it is the primary label; that value
 does not mean its configured ORR vantage is inactive.
 
-In `UpdateGroupComparison`, `primary_membership` describes the requested neighbor and `comparison_membership` describes the neighbor selected by `compare_address` and `compare_interface`. Each comes from that peer's RIB membership, independently of the other peer's state. Without a comparison request, or if the RIB summary is unavailable in a partial response, the comparison message is absent.
+In `UpdateGroupComparison`, `primary_membership` describes the requested neighbor and `comparison_membership` describes the neighbor selected by `compare_address` and `compare_interface`. Each comes from that peer's RIB membership, independently of the other peer's state. Without a comparison request, or if the RIB summary is unavailable in a partial response, the comparison message is absent. `compare_interface` requires a nonempty `compare_address`; a request that sets only `compare_interface` returns `INVALID_ARGUMENT`, including for an unbound interface-only neighbor.
 
 The protobuf enum names share the prefix `UPDATE_GROUP_COMPARISON_MEMBERSHIP_`:
 
@@ -1021,11 +1021,14 @@ recorded for the current session (`peer_limit`, `daemon_limit`,
 `rtc_memberships_received` is set while the session has negotiated `rtc`
 (RFC 4684). Zero means that the neighbor asked for no route target, or that
 import policy denied its memberships: it is sent no VPN or EVPN route although
-the session is Established.
+the session is Established. It is absent from older daemons and while
+`rib_status` is not `AVAILABLE`.
 `prefixes_sent` counts only advertised IPv4 and IPv6 unicast paths, while
 `prefixes_received` counts every family. `prefixes_sent_by_family`
 has the sent count of each family with a route, in AFI/SAFI order, including the
-unicast ones. `prefixes_sent_pending` is true while that count differs from what
+unicast ones; each `FamilyRouteCount` row carries `family` and `count`. The list
+is empty while `rib_status` is not `AVAILABLE` and from older daemons.
+`prefixes_sent_pending` is true while that count differs from what
 the peer is known to hold. The peer is then a grouped member awaiting
 resync, and the count is the update group's desired count, or its resync still
 owes withdrawals for routes that the count leaves out. During the same window,
@@ -1122,6 +1125,13 @@ or abort response. These receive limits do not raise the request limits.
 | `ListConfigHistory` | `sensitive_read`. List up to twenty config history rows, newest at index 0, with the timestamp, principal when recorded, normalized-TOML SHA-256, config-source SHA-256 over that digest and the accepted rpol/dataset roster, provenance status and one-line summary. Never returns config documents (`rbgp config history`). Payloads are `RECORDED`; snapshots above 10 MiB are `METADATA_ONLY` with `normalized_toml_bytes` and `metadata_only_reason`. Corrupt or duplicate-sequence rows are `UNREADABLE` with neither digests nor principal. Retired TOML files are ignored and retained. |
 | `PreviewConfigRollback` | Outside-v1 read-only rollback plan for a retained payload (`rbgp config diff --history N`). Requires index 1 or higher and the same source-provenance checks as rollback. Returns the unchanged redacted `ConfigTransactionPlanResponse`; missing, metadata-only, unreadable, and source-mismatched rows fail without mutation. Available at `sensitive_read` tier. |
 | `RollbackConfigTransaction` | Restore a provenance-verified payload through the same transaction executor as apply — same plan/impact classification and receipts (`rbgp config rollback N`). Metadata-only rows return `FAILED_PRECONDITION` before payload/source access, planning, confirm authority, or mutation; index zero remains `INVALID_ARGUMENT`. Unreadable rows and provenance mismatches fail closed before planning or mutation. |
+
+`GetLastSighupReload` returns `record` fields. `applied_total` and
+`unapplied_total` count every applied and unapplied effect. `applied` and
+`unapplied` carry at most 32 effects each, and `applied_omitted` and
+`unapplied_omitted` count the entries left out. Regenerate clients from the
+current proto to use these total-field names; `rbgp --json config last-reload`
+keeps its previous count-key names.
 
 **Error answers.** The transaction methods carry a reason from the
 [table above](#error-taxonomy). `DiffRuntimeConfig`, `GetEffectiveConfig` and the
@@ -1970,12 +1980,16 @@ report the effective configured or inherited `local_asn` when overridden). Omit
 `local_asn_mode` to inherit any peer-group `local_asn_mode` or default to
 `"replace"` (`"replace"`, `"keep-global"`, or `"prepend-both"`; only valid
 together with `local_asn`; `route_server_client` allows only `"replace"`; reads
-report the effective mode whenever `local_asn` is set). Omit `allow_own_as` (0 to
-10), `as_override` (eBGP only), `remote_port` (1 to 65535), `passive` or
-`connect_retry_time` (1 to 300 seconds) to inherit it; reads show the value in
-effect and omit a default (0, false, 179, false and 5) that the neighbor does not
-write itself. Omit `min_hold_time` and `send_hold_time`
-to inherit. An explicit `min_hold_time` must be 3–65535 seconds and no
+report the effective mode whenever `local_asn` is set). `allow_own_as` accepts
+a received path that holds our own AS up to that many times (0 to 10; 0 refuses
+the loop). `as_override` puts our AS in place of the neighbor's in exported
+paths (eBGP only). `remote_port` selects the TCP port to dial (1 to 65535;
+default 179), `passive` never dials and only accepts the neighbor's connection,
+and `connect_retry_time` is the seconds before dialing again (1 to 300; default
+5), doubled on repeated failures. Omit any of these fields to inherit the peer
+group's value; reads show the value in effect and omit a default (0, false, 179,
+false and 5) that the neighbor does not write itself. Omit `min_hold_time` and
+`send_hold_time` to inherit. An explicit `min_hold_time` must be 3–65535 seconds and no
 greater than the effective hold time, which must be nonzero. It rules out
 a peer proposal of zero. `send_hold_time` defaults to the greater of
 480 seconds and twice the effective hold time. Zero disables it; any other
@@ -2732,6 +2746,11 @@ member, set `families` to `["ipv4_unicast"]` explicitly.
 peer-group CRUD. An empty neighbor list inherits it and cannot clear it; a
 non-empty neighbor list overrides it. Every effective requirement must be a
 subset of the member's effective configured families.
+
+`PeerGroupDefinition` also carries `local_address`, `local_asn`,
+`local_asn_mode`, `allow_own_as`, `as_override`, `remote_port`, `passive` and
+`connect_retry_time`, with the same rules as on `NeighborConfig`; members that
+omit a field inherit the group's value.
 
 **Error answers.** Besides [those of every method](#error-answers-by-service):
 
@@ -4490,6 +4509,16 @@ disables it. An older server accepts the call but ignores the field; upgrade
 the daemon first. When recursive resolution is configured, `ListFibRoutes`
 `next_hops` carries the kernel gateway and an unreachable next hop has state
 `unresolved`.
+
+`ListFibTablesResponse.lookups` has one `FibTableLookup` row per table in
+`tables`, read from the kernel for that response. Each row carries `table_id`,
+`ipv4` and `ipv6`, both `FibLookupRule` values: `FIB_LOOKUP_RULE_PRESENT` when
+an `ip rule` selects the table directly or an `l3mdev` rule selects it
+through a VRF device (the rule may select only part of the traffic),
+`FIB_LOOKUP_RULE_NONE` when no rule looks up the table, and
+`FIB_LOOKUP_RULE_UNSPECIFIED` when the daemon cannot determine the answer.
+Older daemons omit `lookups`. A kernel read that does not finish within 2 seconds reports
+`FIB_LOOKUP_RULE_UNSPECIFIED` for every table.
 
 `table_id`, `metric`, `protocol`, `prefix`, `prefix_length`, `next_hop`, and `next_hops`
 describe the route identity and forwarding value. `next_hop` is the selected
@@ -7172,6 +7201,10 @@ remote `AdminDown`) and non-strict (tear BGP down on BFD-down before the hold
 timer) — is driven by `PeerManager` from these sessions; it is not exposed as a
 separate RPC.
 
+An administratively disabled neighbor runs no BFD session and has no row here;
+enabling it starts BFD when BFD is configured for it. A disabled interface-only
+neighbor stays silent when it learns its first address.
+
 ---
 
 ## RpkiService
@@ -7248,11 +7281,14 @@ table; a `prefix` filter selects VRPs covering that prefix, or, with `below`
 true, entries equal to or more specific than it. `origin_asn` may be combined
 with either and uses presence so AS0 is a real filter value.
 
-`page_size` zero defaults to 100 rows and values above 1000 clamp. Follow
-`next_page_token` until it is empty; the token is signed, process-local, and
-bound to the request filters and the table version. A table change between
-pages returns `ABORTED` and the client starts again with an empty token; a
-malformed, tampered, or foreign token returns `INVALID_ARGUMENT`. No copy of
+`page_size` zero defaults to 100 rows and values above 1000 clamp. The response
+carries the page rows in `vrps` and a continuation in `next_page_token` that is
+empty when the listing is complete. Follow `next_page_token` until it is empty;
+the token is signed, process-local, and bound to the request filters and the
+table version. A table change between pages returns `ABORTED` with a
+`google.rpc.ErrorInfo` reason `WALK_INVALIDATED`, and the client starts again
+with an empty token; a malformed, tampered, or foreign token returns
+`INVALID_ARGUMENT`. No copy of
 the table is kept for a client: each page reads one immutable snapshot, builds
 the page off the async threads without an actor or lock, and examines at most
 4096 effective rows per call. An AS-only filter that matches nothing can return
@@ -7323,6 +7359,54 @@ connecting, and operational RPC failures exit 1.
 The CLI accepts whitespace-separated decimal ASNs and `{ASN ASN}` sets in a
 quoted literal, with a 65536-byte text limit. Both calls use its complete
 30-second unary response deadline. Add `--json` for machine-readable results.
+
+---
+
+## VrfService
+
+Alpha read-only status for configured `[[vrfs]]` on Linux. Outside the
+narrow v1 contract. `ListVrfs` is a `sensitive_read` method. Its request,
+`ListVrfsRequest`, has no fields, and its response carries the `VrfState` rows
+in `vrfs` without paging. A table awaiting startup cleanup still appears,
+even if the file no longer contains any VRFs. A removed table has a name
+like `table-10`, `ready = false` and a reason starting with `startup cleanup
+pending:`. Wait for that row to disappear before reusing the table or SIDs.
+On other operating systems the list is empty.
+The daemon returns its latest
+status snapshot without querying Linux or waiting for reconciliation, so a row
+can lag kernel changes. If the SRv6 owner has stopped, each row reports
+`ready = false` and names that as the reason. Standard listener
+authentication and tier errors apply; the call has no per-VRF error status.
+
+| `VrfState` field | Meaning |
+|---|---|
+| `name` | Configured operator-facing VRF name. |
+| `table_id` | Linux route table id. |
+| `rd` | Route Distinguisher text, or empty when none is configured. |
+| `sids` | Full assigned SID addresses: one End.DT46 SID, or End.DT4 then End.DT6. |
+| `ready` | The daemon verified the Linux devices, table binding and SID routes and reconciled a known prefix snapshot. A VRF can be ready with no routes. |
+| `reason` | Human-readable reason when `ready` is false; empty when ready. |
+| `announced_routes` | VPN routes currently announced for this VRF. This counts local routes submitted to the RIB, including routes awaiting confirmation after a timeout; it does not measure peer receipt. |
+| `imported_routes` | Remote VPN routes selected for import into this VRF, one winner per VRF prefix. |
+| `installed_routes` | Imported SRv6-encapsulated routes currently installed in the VRF's Linux table. Local, connected, static and announced routes are not included. |
+| `waiting_routes` | Selected imports waiting to be installed, for example because the remote SRv6 SID has no route in the main table, a local route takes precedence, or the VRF or underlay source is unavailable. |
+| `rejected_routes` | Route-target matched candidates rejected during import, for example missing or invalid SRv6 service data or an unsupported behavior. |
+| `waiting_reasons` | Map from stable reason token to count of waiting imports. Empty when none wait. Tokens are listed in the [SRv6 VPN edge guide](../how-to/srv6-vpn-edge.md#check-readiness-and-recovery). |
+| `rejected_reasons` | Map from stable reason token to count of rejected candidates. Empty when none are rejected. |
+| `device` | Configured Linux VRF device name. The device can be missing. |
+| `export_route_targets` | Configured Route Targets attached to exported VPN routes. |
+| `import_route_targets` | Configured Route Targets matching imported VPN routes. |
+| `locator` | SID locator name, or empty when none is configured. |
+| `functions` | Assigned 16-bit SID function numbers in behavior order: End.DT46, or End.DT4 then End.DT6 for per-family VRFs. |
+| `sid_behavior` | `dt46` or `per_family`. See [VRF configuration and defaults](configuration.md#srv6-srv6_locators-and-vrfs-linux-alpha). |
+
+```bash
+rbgp vrf
+rbgp vrf --json
+
+grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
+  -d '{}' localhost:50051 rustbgpd.v1.VrfService/ListVrfs
+```
 
 ---
 

@@ -11,3 +11,5 @@
   prevent this and are required for an imported default route.
   [Change VRFs and route targets](../docs/how-to/srv6-vpn-edge.md#change-a-running-vrf)
   with a reload or a confirmed transaction.
+  Keep the `srv6-v1-*` and `srv6-encap-v1-*` files in `runtime_state_dir`
+  after a crash. The daemon needs them to identify its SIDs and tunnels.
