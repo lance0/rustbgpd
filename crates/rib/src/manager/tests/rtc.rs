@@ -1587,6 +1587,20 @@ async fn vpn_advertised_after_matching_rtc_nlri_arrives_without_reset() {
     assert_eq!(second.vpn_announce[0].key(), key_b);
     assert_eq!(second.vpn_withdraw.len(), 0);
 
+    // The same target from another origin AS is one more membership received,
+    // but no new filter entry.
+    let mut other_origin = make_rtc_rib_route(target, 200, 100);
+    other_origin.nlri.origin_as += 1;
+    tx.send(RibUpdate::RtcRoutesReceived {
+        session_id: 0,
+        peer: peer_v4(target),
+        announced: vec![other_origin],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+    assert_eq!(memberships(peer_v4(target)).await, Some(3));
+
     drop(tx);
     handle.await.unwrap();
 }

@@ -805,7 +805,8 @@ impl RtcMembership {
         !self.0.has_default && self.0.exact.is_empty() && self.0.short.is_empty()
     }
 
-    /// The peer's memberships, with its default one.
+    /// The entries of the filter, with the default one.
+    #[cfg(test)]
     fn entry_count(&self) -> usize {
         usize::from(self.0.has_default) + self.0.exact.len() + self.0.short.len()
     }
