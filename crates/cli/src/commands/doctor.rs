@@ -621,22 +621,16 @@ fn config_has_validation_audience(document: &toml::Value) -> bool {
         .and_then(|global| global.get("asn"))
         .and_then(toml::Value::as_integer);
     let route_server_client = |row: &toml::Value| {
-        if row
-            .get("route_server_client")
-            .and_then(toml::Value::as_bool)
-            == Some(true)
-        {
-            return true;
-        }
-        row.get("peer_group")
-            .and_then(toml::Value::as_str)
-            .and_then(|group| {
+        // The neighbor's own setting, also `false`, overrides the group's.
+        row.get("route_server_client")
+            .or_else(|| {
+                let group = row.get("peer_group")?.as_str()?;
                 document
-                    .get("peer_groups")
-                    .and_then(|groups| groups.get(group))
-                    .and_then(|group| group.get("route_server_client"))
-                    .and_then(toml::Value::as_bool)
+                    .get("peer_groups")?
+                    .get(group)?
+                    .get("route_server_client")
             })
+            .and_then(toml::Value::as_bool)
             == Some(true)
     };
     let external = |row: &toml::Value| match row.get("remote_asn") {
@@ -656,6 +650,15 @@ fn config_has_validation_audience(document: &toml::Value) -> bool {
                     .any(|row| route_server_client(row) || external(row))
             })
     })
+}
+
+/// [`config_has_validation_audience`] for a neighbor the daemon lists. A
+/// dynamic neighbor stays connected after its range left the configuration.
+fn in_validation_audience(neighbor: &crate::proto::NeighborState, local_asn: Option<u32>) -> bool {
+    neighbor
+        .config
+        .as_ref()
+        .is_none_or(|config| config.route_server_client || is_ibgp(config, local_asn) != Some(true))
 }
 
 fn validation_policy_posture_checks(
@@ -6713,41 +6716,6 @@ async fn run_with_deadlines(
                 connection.interceptor(),
             );
 
-            let mut config_client = connection.effective_config_client();
-            let effective_result = rpc_with_timeout(
-                "GetEffectiveConfig",
-                effective_config_budget,
-                config_client.get_effective_config(GetEffectiveConfigRequest {}),
-            )
-            .await;
-            let effective_document = effective_result
-                .as_ref()
-                .ok()
-                .and_then(|response| toml::from_str::<toml::Value>(&response.get_ref().toml).ok());
-            if effective_document
-                .as_ref()
-                .is_some_and(|document| !config_has_validation_audience(document))
-            {
-                for name in ["rpki.invalid_route_policy", "aspa.invalid_route_policy"] {
-                    reporter.record(
-                        name,
-                        CheckStatus::Ok,
-                        "not applicable: no eBGP neighbor or route-server client is configured",
-                    )?;
-                }
-            } else {
-                let posture = rpc_with_timeout(
-                    "GetValidationPolicyPosture",
-                    read_budget,
-                    policy.get_validation_policy_posture(GetValidationPolicyPostureRequest {}),
-                )
-                .await
-                .map(|response| response.into_inner());
-                for check in validation_policy_posture_checks(posture) {
-                    reporter.record(check.name, check.status, check.detail)?;
-                }
-            }
-
             // system/health.json + the healthy check. The same probe outcome
             // feeds the daemon.authz.* triage: a PERMISSION_DENIED here is an
             // authorization finding, not a health one.
@@ -6940,6 +6908,7 @@ async fn run_with_deadlines(
 
             // config/effective.toml: the daemon's own redacted, normalized
             // dump (same RPC as `rbgp config effective`). Never the raw file.
+            let mut config_client = connection.effective_config_client();
             match rpc_with_timeout(
                 "GetLastSighupReload",
                 read_budget,
@@ -6962,7 +6931,13 @@ async fn run_with_deadlines(
                     format!("last SIGHUP receipt unavailable: {}", redact_status(&error)),
                 )?,
             }
-            match effective_result {
+            match rpc_with_timeout(
+                "GetEffectiveConfig",
+                effective_config_budget,
+                config_client.get_effective_config(GetEffectiveConfigRequest {}),
+            )
+            .await
+            {
                 Ok(resp) => {
                     let toml_text = resp.into_inner().toml;
                     match toml::from_str::<toml::Value>(&toml_text) {
@@ -7167,6 +7142,38 @@ async fn run_with_deadlines(
                 Ok((neighbors, rib_status))
             }
             .await;
+            if effective_config
+                .as_ref()
+                .is_some_and(|document| !config_has_validation_audience(document))
+                && neighbor_snapshot
+                    .as_ref()
+                    .is_ok_and(|(neighbors, rib_status)| {
+                        !rib_status_incomplete(rib_status)
+                            && !neighbors
+                                .iter()
+                                .any(|neighbor| in_validation_audience(neighbor, local_asn))
+                    })
+            {
+                for name in ["rpki.invalid_route_policy", "aspa.invalid_route_policy"] {
+                    reporter.record(
+                        name,
+                        CheckStatus::Ok,
+                        "not applicable: no eBGP neighbor or route-server client is configured \
+                         or connected",
+                    )?;
+                }
+            } else {
+                let posture = rpc_with_timeout(
+                    "GetValidationPolicyPosture",
+                    read_budget,
+                    policy.get_validation_policy_posture(GetValidationPolicyPostureRequest {}),
+                )
+                .await
+                .map(tonic::Response::into_inner);
+                for check in validation_policy_posture_checks(posture) {
+                    reporter.record(check.name, check.status, check.detail)?;
+                }
+            }
             let dynamic_neighbor_snapshot = match async {
                 let mut ranges = Vec::new();
                 let mut seen_tokens = std::collections::HashSet::new();
@@ -14413,6 +14420,9 @@ paths = ["x"]
         assert!(config_has_validation_audience(&doc(
             "[global]\nasn = 65000\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\nremote_asn = 0\npeer_group = \"members\"\n"
         )));
+        assert!(!config_has_validation_audience(&doc(
+            "[global]\nasn = 65000\n[peer_groups.members]\nroute_server_client = true\n[[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65000\npeer_group = \"members\"\nroute_server_client = false\n"
+        )));
     }
 
     #[test]
@@ -14799,6 +14809,11 @@ paths = ["x"]
         );
         let checks = manifest["checks"].as_array().unwrap();
         assert!(checks.iter().all(|check| check["name"] != "collect.fib"));
+        let last = server.state.last_list_fib.lock().await.clone().unwrap();
+        assert_eq!(
+            last.reason, "owned_route_drifted",
+            "no query after the failed one"
+        );
     }
 
     #[tokio::test]
@@ -15261,19 +15276,65 @@ paths = ["x"]
     }
 
     #[tokio::test]
+    async fn a_slow_effective_config_does_not_hold_up_the_health_result() {
+        let server = spawn_mock_server(None).await;
+        server
+            .state
+            .effective_config_delay_ms
+            .store(600_000, Ordering::SeqCst);
+        let dir = private_tempdir();
+        let bundle_path = dir.path().join("bundle.tar.gz");
+        let options = DoctorOptions {
+            output: Some(&bundle_path),
+            log_file: None,
+            daemon_address: &server.addr,
+            token_file_configured: false,
+            json: true,
+            pre_upgrade: None,
+        };
+        let health = async {
+            while server.state.health_calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _ = run(connect(&server.addr, None).await, &options) => {
+                panic!("doctor ended before the effective config arrived")
+            }
+            result = tokio::time::timeout(Duration::from_secs(20), health) => {
+                result.expect("health waited for the effective config");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn doctor_keeps_the_validation_checks_and_passes_them_without_ebgp() {
-        for (config, status) in [
-            (
-                Some(
-                    "[global]\nasn = 65000\n[[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65000\n",
-                ),
-                "ok",
-            ),
+        const IBGP_ONLY: &str =
+            "[global]\nasn = 65001\n[[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65001\n";
+        let established = rustbgpd_api::proto::SessionState::Established as i32;
+        let listed = |asn: u32| {
+            let mut state = neighbor("192.0.2.2", established, 60, "");
+            state.config.as_mut().unwrap().remote_asn = asn;
+            state
+        };
+        for (config, listed, stalled, status) in [
+            (IBGP_ONLY, listed(65001), false, "ok"),
+            // Still connected after its dynamic range was deleted.
+            (IBGP_ONLY, listed(65002), false, "warn"),
+            // An incomplete neighbor read proves nothing either.
+            (IBGP_ONLY, listed(65001), true, "warn"),
             // No readable config proves nothing about the neighbors.
-            (Some("not toml"), "warn"),
+            ("not toml", listed(65001), false, "warn"),
         ] {
             let server = spawn_mock_server(None).await;
-            *server.state.config_effective_toml.lock().await = config.map(str::to_owned);
+            *server.state.config_effective_toml.lock().await = Some(config.to_owned());
+            *server.state.list_neighbors_response.lock().await = vec![listed];
+            if stalled {
+                server
+                    .state
+                    .list_neighbors_failures_remaining
+                    .store(1, Ordering::SeqCst);
+            }
             let dir = private_tempdir();
             let bundle_path = dir.path().join("bundle.tar.gz");
             run(

@@ -324,6 +324,7 @@ pub async fn prepare_restart(
     connection: Connection,
     cancel: bool,
     json: bool,
+    connection_options: &str,
 ) -> Result<(), CliError> {
     let mut client = connection.control_listing_client();
     let mut prepared = mutation_rpc(
@@ -340,7 +341,7 @@ pub async fn prepare_restart(
     if json {
         return output::print_json_pretty(&prepared_restart_json(&prepared));
     }
-    for line in prepared_restart_lines(&prepared) {
+    for line in prepared_restart_lines(&prepared, connection_options) {
         outln!("{line}")?;
     }
     Ok(())
@@ -378,17 +379,21 @@ fn loses_traffic(neighbor: &PreparedRestartNeighbor) -> bool {
     neighbor.kernel_routes == Some(true) && neighbor.keeps_routes_seconds > 0
 }
 
-fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
+fn prepared_restart_lines(
+    prepared: &PrepareRestartResponse,
+    connection_options: &str,
+) -> Vec<String> {
     if prepared.valid_seconds == 0 {
         return vec!["No restart is prepared. The next stop is an ordinary one.".to_owned()];
     }
     let mut lines = vec![
         format!(
-            "Restart prepared. Stop the daemon with `systemctl restart rustbgpd` or SIGTERM/SIGINT within {}. This is not the time neighbors keep routes.",
+            "Restart prepared. On the daemon's host, stop it with SIGTERM/SIGINT, for example with `systemctl restart rustbgpd`, within {}. This is not the time neighbors keep routes.",
             output::format_duration(prepared.valid_seconds.into())
         ),
-        "`rbgp shutdown` does not use this preparation. `rbgp prepare-restart --cancel` cancels it."
-            .to_owned(),
+        format!(
+            "`rbgp shutdown` does not use this preparation. `rbgp{connection_options} prepare-restart --cancel` cancels it."
+        ),
         String::new(),
         format!("{:<40} {:<13} Reason", "Neighbor", "Keeps routes"),
         "-".repeat(80),
@@ -586,10 +591,10 @@ mod tests {
             ],
         };
         assert_eq!(
-            prepared_restart_lines(&prepared),
+            prepared_restart_lines(&prepared, " -s host:1"),
             [
-                "Restart prepared. Stop the daemon with `systemctl restart rustbgpd` or SIGTERM/SIGINT within 00:05:00. This is not the time neighbors keep routes.",
-                "`rbgp shutdown` does not use this preparation. `rbgp prepare-restart --cancel` cancels it.",
+                "Restart prepared. On the daemon's host, stop it with SIGTERM/SIGINT, for example with `systemctl restart rustbgpd`, within 00:05:00. This is not the time neighbors keep routes.",
+                "`rbgp shutdown` does not use this preparation. `rbgp -s host:1 prepare-restart --cancel` cancels it.",
                 "",
                 "Neighbor                                 Keeps routes  Reason",
                 "--------------------------------------------------------------------------------",
@@ -643,7 +648,7 @@ mod tests {
             .neighbors
             .retain(|neighbor| neighbor.address == "192.0.2.2");
         assert_eq!(
-            prepared_restart_lines(&prepared)[5..],
+            prepared_restart_lines(&prepared, "")[5..],
             [
                 "192.0.2.2                                no            no graceful restart",
                 "",
@@ -651,10 +656,10 @@ mod tests {
             ]
         );
         prepared.neighbors.clear();
-        assert_eq!(prepared_restart_lines(&prepared).len(), 5);
+        assert_eq!(prepared_restart_lines(&prepared, "").len(), 5);
         let canceled = PrepareRestartResponse::default();
         assert_eq!(
-            prepared_restart_lines(&canceled),
+            prepared_restart_lines(&canceled, ""),
             ["No restart is prepared. The next stop is an ordinary one."]
         );
         assert_eq!(prepared_restart_json(&canceled)["prepared"], false);
@@ -674,7 +679,7 @@ mod tests {
                 kernel_routes: None,
             }],
         };
-        let lines = prepared_restart_lines(&prepared);
+        let lines = prepared_restart_lines(&prepared, "");
         assert_eq!(
             lines
                 .iter()
@@ -695,13 +700,15 @@ mod tests {
     async fn prepare_restart_fails_when_the_daemon_refuses() {
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
-        let error = prepare_restart(connection, false, false).await.unwrap_err();
+        let error = prepare_restart(connection, false, false, "")
+            .await
+            .unwrap_err();
         assert!(
             error.to_string().contains("the last start is not finished"),
             "{error}"
         );
         let connection = connect(&server.addr, None).await.unwrap();
-        prepare_restart(connection, true, true).await.unwrap();
+        prepare_restart(connection, true, true, "").await.unwrap();
     }
 
     #[tokio::test]

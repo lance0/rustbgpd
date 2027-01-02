@@ -369,9 +369,9 @@ struct Cli {
     /// Wrap supported JSON documents in a versioned envelope (requires --json;
     /// works on global, neighbor/summary, bfd, rpki, rib, topology, orr,
     /// flowspec, evpn, health, reload, shutdown, gshut, neighbor-set,
-    /// peer-group, dynamic-neighbor, fib-table, vrf, config (except diff/import),
-    /// and policy (except check/fmt); major 2 for neighbor, summary, and
-    /// flowspec; 1 elsewhere)
+    /// peer-group, dynamic-neighbor, fib-table, vrf, config (except
+    /// check/diff/import), and policy (except check/fmt); major 2 for neighbor,
+    /// summary, and flowspec; 1 elsewhere)
     #[arg(long, global = true, value_parser = ["1", "2"], value_name = "MAJOR")]
     json_version: Option<String>,
 
@@ -3925,7 +3925,7 @@ const REMOVED_SPELLINGS: [(&str, &str); 7] = [
 
 /// Keep clap's error and usage, but replace misleading similarity suggestions
 /// for familiar commands and removed spellings.
-fn with_command_tip(mut error: clap::Error) -> clap::Error {
+fn with_command_tip(mut error: clap::Error, args: &[std::ffi::OsString]) -> clap::Error {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     if error.kind() == ErrorKind::InvalidSubcommand {
         // The tips fit `rbgp WORD` only. A nested command's usage names its
@@ -4025,11 +4025,16 @@ fn with_command_tip(mut error: clap::Error) -> clap::Error {
     }
     let change = commands::neighbor::CHANGE_EXISTING;
     let tip = match argument.as_str() {
-        _ if neighbor_action.is_some() && is_address => Some(format!(
-            "the neighbor address comes before the subcommand, as in \
-             `rbgp neighbor {argument} {}`",
-            neighbor_action.unwrap_or_default()
-        )),
+        // Only without a selector before the action is this one misplaced.
+        _ if is_address && let Some(action) = neighbor_action => args
+            .windows(2)
+            .any(|pair| (pair[0] == "neighbor" || pair[0] == "summary") && pair[1] == action)
+            .then(|| {
+                format!(
+                    "the neighbor address comes before the subcommand, as in \
+                         `rbgp neighbor {argument} {action}`"
+                )
+            }),
         _ if !neighbor_list => None,
         "set" | "change" | "edit" | "modify" | "update" => Some(change.to_string()),
         // `rbgp neighbor set 192.0.2.1`: the command was read as the address.
@@ -4062,9 +4067,10 @@ fn with_command_tip(mut error: clap::Error) -> clap::Error {
 
 fn parse_cli(binary_name: &'static str) -> Cli {
     let mut command = cli_command(binary_name);
+    let args: Vec<_> = std::env::args_os().collect();
     command
-        .try_get_matches_from_mut(std::env::args_os())
-        .map_err(with_command_tip)
+        .try_get_matches_from_mut(&args)
+        .map_err(|error| with_command_tip(error, &args))
         .and_then(|matches| Cli::from_arg_matches(&matches))
         .and_then(|cli| {
             if cli.tls.tls_cert.is_some() != cli.tls.tls_key.is_some() {
@@ -4080,15 +4086,24 @@ fn parse_cli(binary_name: &'static str) -> Cli {
                 ));
             }
             if let Command::Neighbor {
-                wide: true,
+                wide,
+                state,
+                peer_group,
                 action: Some(_),
                 ..
             } = &cli.command
             {
-                return Err(command.error(
-                    clap::error::ErrorKind::ArgumentConflict,
-                    "--wide applies only to the neighbor list",
-                ));
+                let list_only = [
+                    ("--wide", *wide),
+                    ("--state", state.is_some()),
+                    ("--peer-group", peer_group.is_some()),
+                ];
+                if let Some((option, _)) = list_only.iter().find(|(_, given)| *given) {
+                    return Err(command.error(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        format!("{option} applies only to the neighbor list"),
+                    ));
+                }
             }
             if let Command::Rib {
                 action:
@@ -5225,10 +5240,13 @@ fn validate_json_version(cli: &Cli) -> Result<(), CliError> {
         | Command::Man => false,
     };
     if !supported {
-        return Err(CliError::Argument(
-            "--json-version is not supported for this command; use its existing output format"
-                .into(),
-        ));
+        return Err(CliError::Argument(json_no_effect(&cli.command).map_or_else(
+            || {
+                "--json-version is not supported for this command; use its existing output format"
+                    .into()
+            },
+            |fixed| format!("--json-version is not supported for this command: {fixed}. Nothing was run"),
+        )));
     }
     if matches!(cli.command, Command::Neighbor { .. }) {
         if version == JSON_VERSION_2 {
@@ -5304,13 +5322,14 @@ async fn run_control(
     command: Command,
     connection: connection::Connection,
     json: bool,
+    connection_options: &str,
 ) -> Result<(), CliError> {
     match command {
         Command::Shutdown { reason, .. } => {
             commands::control::shutdown(connection, reason, json).await
         }
         Command::PrepareRestart { cancel } => {
-            commands::control::prepare_restart(connection, cancel, json).await
+            commands::control::prepare_restart(connection, cancel, json, connection_options).await
         }
         Command::MrtDump => commands::control::mrt_dump(connection, json).await,
         _ => unreachable!("run sends only the three commands above"),
@@ -6562,6 +6581,7 @@ async fn run_flowspec(
 
 async fn run_policy(cli: Cli, connection: connection::Connection) -> Result<(), CliError> {
     let json = cli.json;
+    let connection_options = printed_connection_options(&cli);
     match cli.command {
         Command::Policy { action } => match action {
             PolicyAction::Check { .. } | PolicyAction::Fmt { .. } => {
@@ -6660,8 +6680,16 @@ async fn run_policy(cli: Cli, connection: connection::Connection) -> Result<(), 
                 path_id,
                 direction,
             } => {
-                commands::policy::explain(connection, &neighbor, &prefix, path_id, &direction, json)
-                    .await
+                commands::policy::explain(
+                    connection,
+                    &neighbor,
+                    &prefix,
+                    path_id,
+                    &direction,
+                    json,
+                    &connection_options,
+                )
+                .await
             }
             PolicyAction::Chain { action } => match action {
                 PolicyChainAction::Show { neighbor } => {
@@ -7296,7 +7324,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         Command::Metrics => commands::control::metrics(connection).await,
         command
         @ (Command::Shutdown { .. } | Command::PrepareRestart { .. } | Command::MrtDump) => {
-            Box::pin(run_control(command, connection, json)).await
+            Box::pin(run_control(command, connection, json, &connection_options)).await
         }
         Command::Reload { .. } => {
             let (deadline, timeout) = reload_deadline.expect("set for reload above");
@@ -7563,6 +7591,23 @@ mod tests {
         .to_string();
         assert!(
             error.contains("--json-version is not supported for this command"),
+            "{error}"
+        );
+        // Exit status 1 is also that of an invalid file, so say what happened.
+        let args = [
+            "rbgp",
+            "--json",
+            "--json-version",
+            "1",
+            "config",
+            "check",
+            "a",
+        ];
+        let error = validate_json_version(&Cli::try_parse_from(args).unwrap())
+            .expect_err("a command without JSON output")
+            .to_string();
+        assert!(
+            error.contains("`config check`; output is validator text. Nothing was run"),
             "{error}"
         );
     }
@@ -12583,7 +12628,7 @@ printf '%s\n' "${COMPREPLY[@]}"
                 Ok(_) => panic!("wrong subcommand parsed: {wrong}"),
                 Err(error) => error,
             };
-            let rendered = with_command_tip(error).to_string();
+            let rendered = with_command_tip(error, &[]).to_string();
             assert!(rendered.contains(expected), "{wrong}: {rendered}");
             for stale in ["peer-group", "metrics", "flowspec"] {
                 assert!(
@@ -12606,7 +12651,7 @@ printf '%s\n' "${COMPREPLY[@]}"
                 Err(error) => error,
             };
             let before = error.to_string();
-            assert_eq!(with_command_tip(error).to_string(), before, "{args:?}");
+            assert_eq!(with_command_tip(error, &[]).to_string(), before, "{args:?}");
         }
     }
 
@@ -12614,7 +12659,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     fn changing_a_neighbor_and_a_missing_token_name_the_working_command() {
         let rendered = |args: &[&str]| match cli_command("rbgp").try_get_matches_from(args) {
             Ok(_) => panic!("parsed: {args:?}"),
-            Err(error) => with_command_tip(error).to_string(),
+            Err(error) => with_command_tip(error, &[]).to_string(),
         };
         for action in ["set", "change", "edit", "modify", "update"] {
             let text = rendered(&["rbgp", "neighbor", "192.0.2.1", action]);

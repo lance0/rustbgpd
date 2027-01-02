@@ -20,6 +20,7 @@
 - `rbgp neighbor ADDRESS` shows the configured max-prefix action and the
   restart time on separate lines. An empty rejected-route list names the peer
   state, and a long reject reason no longer shifts the columns after it. The
-  RPKI and ASPA advisories of `rbgp doctor` pass on a config with no eBGP
-  neighbor and no route-server client. `rbgp config import` no longer reports
-  a BIRD `define` of one AS number or IP address as untranslated.
+  RPKI and ASPA advisories of `rbgp doctor` pass when no eBGP neighbor and no
+  route-server client is configured or connected. `rbgp config import` no
+  longer reports a BIRD `define` of one AS number or IP address as
+  untranslated.

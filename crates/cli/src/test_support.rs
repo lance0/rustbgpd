@@ -1509,6 +1509,9 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
         request: Request<server_proto::GetNeighborStateRequest>,
     ) -> Result<Response<server_proto::NeighborState>, Status> {
         *self.state.last_get_neighbor_state.lock().await = Some(request.into_inner());
+        if self.state.neighbor_read_stall.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if let Some(response) = self.state.neighbor_state_response.lock().await.clone() {
             return Ok(Response::new(response));
         }
