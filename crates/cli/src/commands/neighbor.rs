@@ -2152,7 +2152,7 @@ pub async fn require_vrf_support(connection: &Connection) -> Result<(), CliError
         vrf: Some(String::new()),
         ..GetNeighborStateRequest::default()
     };
-    match client.get_neighbor_state(probe).await {
+    match read_rpc("GetNeighborState", client.get_neighbor_state(probe)).await {
         Err(status) if status.code() == tonic::Code::InvalidArgument => Ok(()),
         Err(status) if status.code() != tonic::Code::NotFound => Err(status.into()),
         _ => Err(CliError::Argument(
@@ -4327,6 +4327,13 @@ Last Error:                  last_error-value
         answer(Some((tonic::Code::InvalidArgument, "vrf is empty")))
             .await
             .unwrap();
+
+        // A daemon that never answers does not hold the command.
+        let _held = server.state.neighbor_state_error.lock().await;
+        tokio::time::pause();
+        let probe = require_vrf_support(&connection);
+        let ended = tokio::time::timeout(2 * crate::connection::READ_RPC_TIMEOUT, probe).await;
+        assert!(ended.expect("the probe ends").is_err());
     }
 
     #[tokio::test]
