@@ -1722,6 +1722,51 @@ async fn pending_sid_check_withdraws_only_known_losses_during_an_edit() {
     assert_eq!(*lab.events.lock().unwrap(), ["withdraw", "withdraw"]);
 }
 
+// A pending edit cannot announce a prefix again, so it must not withdraw one
+// that came back while the RIB was slow to answer.
+#[tokio::test]
+async fn a_prefix_that_returns_during_a_rib_wait_is_not_withdrawn() {
+    let other = Prefix::V4(Ipv4Prefix::new("198.51.100.0".parse().unwrap(), 24));
+    for open in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(&dir);
+        let both = VrfPrefixes::Known(BTreeSet::from([prefix(), other]));
+        lab.source.send_replace(both.clone());
+        let mut vrf = Vrf::resolve(plan(EDGE)).remove(0);
+        let rib = lab.rib();
+        step(&mut vrf, &mut lab, &rib).await;
+        assert_eq!(vrf.announced.len(), 2);
+        let (tx, mut rx) = mpsc::channel(8);
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let mut earlier = None;
+        if open {
+            vrf.unanswered = Some(super::Unanswered {
+                rd: vrf.rd,
+                prefix: prefix(),
+                action: super::Action::Inject { fresh: false },
+                answer,
+            });
+            earlier = Some(reply);
+        }
+        let source = lab.source.clone();
+        source.send_replace(VrfPrefixes::Known(BTreeSet::new()));
+        let (result, ()) = tokio::join!(vrf.withdraw_lost(&mut lab, "lo", &tx), async {
+            let reply = match earlier {
+                Some(reply) => reply,
+                None => match rx.recv().await {
+                    Some(RibUpdate::WithdrawVpn { reply, .. }) => reply,
+                    _ => panic!("missing withdrawal"),
+                },
+            };
+            source.send_replace(both);
+            reply.send(Ok(())).unwrap();
+        });
+        result.unwrap();
+        assert!(rx.try_recv().is_err(), "a second withdrawal");
+        assert_eq!(vrf.announced.len(), if open { 2 } else { 1 });
+    }
+}
+
 #[tokio::test]
 async fn startup_shows_a_locked_orphan_until_the_last_receipt_is_gone() {
     let dir = tempfile::tempdir().unwrap();
@@ -2112,6 +2157,28 @@ async fn a_late_answer_does_not_hide_a_newer_change() {
             "{change}"
         );
         assert!(vrf.retiring.is_empty() && vrf.resend.is_empty(), "{change}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_rib_command_holds_only_an_edit_that_withdraws() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let mut red = Vrf::resolve(plan(EDGE)).remove(0);
+    let (tx, mut rx) = mpsc::channel(8);
+    step(&mut red, &mut lab, &tx).await;
+    let Ok(RibUpdate::InjectVpn { reply: _open, .. }) = rx.try_recv() else {
+        panic!("missing injection");
+    };
+    let (rd, table) = (red.rd, red.status.table_id);
+    for (owner, held) in [(table, false), (table + 1, true)] {
+        let owners = std::collections::HashMap::from([(rd, owner)]);
+        let start = tokio::time::Instant::now();
+        let result =
+            super::live::hand_off_conflicts(std::slice::from_mut(&mut red), &owners, &tx).await;
+        assert_eq!(result.is_err(), held);
+        assert_eq!(start.elapsed() == Duration::ZERO, !held);
+        assert!(rx.try_recv().is_err());
     }
 }
 

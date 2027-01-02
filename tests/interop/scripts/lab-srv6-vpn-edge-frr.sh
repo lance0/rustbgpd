@@ -240,8 +240,9 @@ preflight() {
       /usr/local/bin/rbgp --version >/dev/null
     ' || fail "rustbgpd container image $RB_IMAGE cannot run the host binaries or lacks ip/tcpdump (needs glibc >= 2.38)"
 
+  # No grep -q: it closes the pipe early, and docker then fails now and then.
   timeout 20 docker run --rm --pull never --memory 2g --entrypoint /usr/lib/frr/bgpd "$FRR_IMAGE" --version 2>/dev/null \
-    | grep -q '^bgpd version 10\.7\.1' \
+    | grep '^bgpd version 10\.7\.1' >/dev/null \
     || fail "FRR image $FRR_IMAGE is not FRR 10.7.1"
   pass "preflight binaries and images (rustbgpd=$(basename "$RUSTBGPD_BIN"), FRR 10.7.1, runtime $RB_IMAGE)"
 }
@@ -286,7 +287,7 @@ create_lab() {
     -v "$ARTIFACT_DIR:/artifacts:rw" \
     --entrypoint sleep "$RB_IMAGE" infinity >/dev/null
 
-  timeout 30 docker run -d --pull never --name "$FRR" --hostname srv6-frr --privileged \
+  timeout 30 docker run -d --init --pull never --name "$FRR" --hostname srv6-frr --privileged \
     --memory 2g --network "$NET" \
     --sysctl net.ipv6.conf.all.forwarding=1 \
     --sysctl net.ipv4.conf.all.forwarding=1 \

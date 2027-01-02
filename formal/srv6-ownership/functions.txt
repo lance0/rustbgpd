@@ -1,10 +1,10 @@
-reviewed: 313d12616dd55fe3
+reviewed: 5667f2fe056c7ece
 src/srv6_edge.rs Owner::serve daead02ca8e6c30a
 src/srv6_edge.rs Owner::activate 3bc8d9750097b080
 src/srv6_edge.rs planned_stop d5022a95d053f466
 src/srv6_edge.rs Vrf::recover 6f5eeaf20db49031
 src/srv6_edge.rs Vrf::ensure 19324c6e48dfe893
-src/srv6_edge.rs Vrf::reconcile b34aae7ca0380f8d
+src/srv6_edge.rs Vrf::reconcile 1d87e61cdde1879c
 src/srv6_edge.rs Vrf::check_sids b7047c3427ced0bd
 src/srv6_edge.rs Vrf::withdraw 6f02e18cce6408a8
 src/srv6_edge.rs Vrf::settle 8378528e26c8c796
@@ -65,14 +65,14 @@ src/srv6_edge.rs confirm_clear 42e14f3e6bcf42ba
 src/srv6_edge/imports/mod.rs Table::recover_book 3a0d411e65201ed3
 src/srv6_edge.rs Linux::imports_clear 27b99d5e300a242a
 src/srv6_edge.rs Vrf::withdraw_lost 00d60f7d542f7f04
-src/srv6_edge.rs Vrf::withdraw_absent 9c6ca70170a90774
+src/srv6_edge.rs Vrf::withdraw_absent 0221aa644861b56e
 src/srv6_edge.rs Vrf::subscribe a33f1bf3f0acff4f
 src/srv6_edge.rs Vrf::retarget cb9a2729ac2967c1
 src/srv6_edge/live.rs Active::hold_back 61d3193fe2af3c92
 src/srv6_edge/live.rs Vrf::overlaps bb4fab7cc5c81184
 src/srv6_edge/receipt.rs Receipts::unlink a698194302cdd1c1
 src/srv6_edge/imports/mod.rs Table::release_replaced f915d05cc219411e
-src/srv6_edge.rs Vrf::withdraw_missing_prefixes b93806daf1c3f12a
+src/srv6_edge.rs Vrf::withdraw_missing_prefixes 98e917d0ddf0ad54
 src/srv6_edge/imports/mod.rs Table::check_source 23ad366a92415b4e
 src/srv6_edge/imports/write.rs Table::prove 46ae3a3388b71fc9
 src/srv6_edge/live.rs Active::apply_plan cffee24e0384f0a3
