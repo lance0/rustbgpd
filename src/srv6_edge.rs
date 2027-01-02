@@ -1130,6 +1130,9 @@ impl Vrf {
         for (rd, prefix) in obsolete {
             // It can return while an earlier withdrawal waits for its answer
             // or while the mailbox is full, so check after both.
+            if !self.absent(prefix) {
+                continue;
+            }
             let permit = Self::admit_withdrawal(rib, deadline).await?;
             if self.absent(prefix) {
                 self.send_withdrawal(permit, rd, prefix, deadline).await?;

@@ -1,4 +1,4 @@
-reviewed: 23cd73a149de0a8d
+reviewed: 48ed2a644fc58198
 src/srv6_edge.rs Owner::serve 4cb8a5d51f6ca623
 src/srv6_edge.rs Owner::activate 3bc8d9750097b080
 src/srv6_edge.rs planned_stop d5022a95d053f466
@@ -65,7 +65,7 @@ src/srv6_edge.rs confirm_clear 42e14f3e6bcf42ba
 src/srv6_edge/imports/mod.rs Table::recover_book 3a0d411e65201ed3
 src/srv6_edge.rs Linux::imports_clear 27b99d5e300a242a
 src/srv6_edge.rs Vrf::withdraw_lost a74345fc39764748
-src/srv6_edge.rs Vrf::withdraw_absent 96a2f2e8e52250ce
+src/srv6_edge.rs Vrf::withdraw_absent b1f830f6f4286406
 src/srv6_edge.rs Vrf::subscribe a33f1bf3f0acff4f
 src/srv6_edge.rs Vrf::retarget 9e69c0501cb35b12
 src/srv6_edge/live.rs Active::hold_back 2831307cd7f74777
