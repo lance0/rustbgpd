@@ -895,6 +895,10 @@ async fn run_loop<F>(
                         }
                         if accepted {
                             deltas.after_pass(complete, &mut fib, &config, &owned, &unresolved, &status_tx.borrow());
+                            // The caller ends the role after this reply.
+                            if let Some(state) = &forwarding_state {
+                                state.record_fib_removal(&config.tables).await;
+                            }
                             let _ = reply.send(OwnedFibReplaceOutcome::Applied);
                         } else {
                             if pending || reached_apply { window.changed(); }
@@ -14203,6 +14207,68 @@ metric = 200
             "late publication after the terminal fence cannot erase possible effects"
         );
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_table_of_a_family_at_run_time_is_a_loss() {
+        use crate::forwarding_state::{ForwardingState, LossLog};
+        use rustbgpd_transport::LocalForwardingState;
+
+        let both = table("edge", 1000, 200, &["ipv4_unicast", "ipv6_unicast"]);
+        let second = table("second", 1001, 200, &["ipv4_unicast"]);
+        for blackhole in [false, true] {
+            let mut startup: crate::config::Config = toml::from_str(
+                "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+                 [global.telemetry]\nlog_format = \"json\"",
+            )
+            .unwrap();
+            startup.fib_tables = vec![both.clone(), second.clone()];
+            startup.global.honor_blackhole = blackhole;
+            startup.global.install_blackhole_discard = blackhole;
+            let log = LossLog::default();
+            let state = Arc::new(ForwardingState::new(&startup).with_loss_log(log.clone()));
+            let (rib_tx, _count, _candidates) = rib_with_events(vec![
+                route(v4(24), ip("192.0.2.1")),
+                route(v6(64), ip("2001:db8::1")),
+            ]);
+            let handle = spawn_with_fib(
+                config_with(startup.fib_tables.clone()),
+                rib_tx.clone(),
+                rib_tx,
+                FakeFib::default(),
+                metrics(),
+                watch::channel(Arc::default()).0,
+                broadcast::channel(16).0,
+                CancellationToken::new(),
+                Some(state.clone()),
+            );
+            // The second table still has IPv4 when the first one goes.
+            for (tables, lost) in [
+                (vec![second.clone()], [false, true, false, false]),
+                (Vec::new(), [true, false, false, false]),
+            ] {
+                let (reply, response) = oneshot::channel();
+                handle
+                    .command_sender()
+                    .send(FibRuntimeCommand::OwnedReplaceTables {
+                        tables: tables.clone(),
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(response.await.unwrap(), OwnedFibReplaceOutcome::Applied);
+                let recorded = std::mem::take(&mut *log.0.lock().unwrap());
+                state.publish_fib(&tables);
+                assert_eq!(
+                    state.kernel_families(),
+                    [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+                    "a neighbor that is down can still hold the old routes"
+                );
+                // Discard routes stay in the kernel without a table.
+                assert_eq!(recorded, if blackhole { vec![] } else { vec![lost] });
+            }
+            handle.shutdown().await;
+        }
     }
 
     #[tokio::test]

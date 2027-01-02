@@ -304,6 +304,65 @@ async fn forwarding_state_evpn_changes_only_after_converge_commits() {
 }
 
 #[tokio::test]
+async fn removing_the_last_evpn_instance_at_run_time_is_a_loss() {
+    use crate::forwarding_state::{ForwardingState, LossLog};
+    use rustbgpd_transport::LocalForwardingState;
+    use rustbgpd_wire::{Afi, Safi};
+
+    for decomposed in [false, true] {
+        let baseline = load_runtime_test_config(l2vni_runtime_candidate_toml(), "baseline");
+        let log = LossLog::default();
+        let state = Arc::new(ForwardingState::new(&baseline).with_loss_log(log.clone()));
+        let model = runtime_candidate_from_toml(l2vni_runtime_candidate_toml());
+        let coordinator = Mutex::new(rustbgpd_evpn::EvpnRuntimeCoordinator::new(
+            model.instances().clone(),
+            model.ip_vrfs().clone(),
+            model.ethernet_segments().to_vec(),
+        ));
+        let empty = runtime_candidate_from_toml(minimal_runtime_candidate_toml());
+        let converger = TestRuntimeConverger::ok();
+        let (marks, metrics) = (BTreeSet::new(), BgpMetrics::new());
+        if decomposed {
+            let plan = coordinator.lock().unwrap().plan_candidate(&empty);
+            let steps = crate::evpn_plan_decomposer::DecomposedPlan::from_steps(vec![
+                crate::evpn_plan_decomposer::DecomposedStep::new("remove".into(), empty),
+            ]);
+            apply_decomposed_evpn_runtime_steps(
+                steps,
+                &plan,
+                &coordinator,
+                &converger,
+                &marks,
+                &metrics,
+                Some(&state),
+            )
+            .await
+            .unwrap();
+        } else {
+            apply_evpn_runtime_candidate_locked(
+                empty,
+                false,
+                &coordinator,
+                &converger,
+                &marks,
+                &metrics,
+                || {},
+                Some(&state),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(state.shutdown_families(), [false; 4]);
+        assert_eq!(
+            state.kernel_families(),
+            [(Afi::L2Vpn, Safi::Evpn)],
+            "a neighbor that is down can still hold the old routes"
+        );
+        assert_eq!(*log.0.lock().unwrap(), [[false, false, true, false]]);
+    }
+}
+
+#[tokio::test]
 async fn forwarding_state_evpn_failure_preserves_model_and_possible_effects() {
     use rustbgpd_transport::LocalForwardingState;
     use rustbgpd_wire::{Afi, Safi};
@@ -6087,7 +6146,7 @@ async fn apply_evpn_runtime_compensated_failure_preserves_runtime_authority() {
     use rustbgpd_transport::LocalForwardingState;
 
     let baseline = load_runtime_test_config(minimal_runtime_candidate_toml(), "baseline");
-    let state = crate::forwarding_state::ForwardingState::new(&baseline);
+    let state = Arc::new(crate::forwarding_state::ForwardingState::new(&baseline));
     let coordinator = empty_evpn_runtime_coordinator();
     let converger = TestRuntimeConverger::failed("RIB unavailable");
 
@@ -11102,7 +11161,7 @@ async fn forwarding_state_evpn_decomposed_commit_survives_later_failure() {
         ),
     ] {
         let baseline = load_runtime_test_config(baseline_toml, "baseline");
-        let state = crate::forwarding_state::ForwardingState::new(&baseline);
+        let state = Arc::new(crate::forwarding_state::ForwardingState::new(&baseline));
         let model = runtime_candidate_from_toml(baseline_toml);
         let coordinator = Arc::new(Mutex::new(rustbgpd_evpn::EvpnRuntimeCoordinator::new(
             model.instances().clone(),

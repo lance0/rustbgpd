@@ -2126,11 +2126,11 @@ record. Each loss lasts as long as a neighbor may hold the old routes:
 `gr_restart_time` plus `llgr_stale_time`, the longest of all neighbors in the
 config and in the OPENs that the daemon sent since its start. A later stop, a
 host reboot or shorter timers in the new config never shorten it. After a
-crash only the timers of the new config are known. Removing the last SRv6 VRF
-while the daemon runs records such a loss too: a neighbor that is down then
-missed the withdrawals. If the files can't be read within 5 seconds at the
-start, every family counts as lost for that time. Until
-then `rbgp prepare-restart` shows `routes installed in the kernel` for
+crash only the timers of the new config are known. Removing the last FIB table
+of a family, EVPN instance or SRv6 VRF while the daemon runs records such a
+loss too: a neighbor that is down then missed the withdrawals. If the files
+can't be read within 5 seconds at the start, every family counts as lost for
+that time. Until then `rbgp prepare-restart` shows `routes installed in the kernel` for
 neighbors with such a family, also after the table is gone. A loss file alone
 never sets `R=1`. Older versions ignore these files, and a stop on an older
 version leaves no record of what it removed. Other control-plane-only
