@@ -1212,6 +1212,9 @@ message NegotiatedSessionState {
   // families the neighbor itself can preserve. Only present while the enclosing
   // negotiated session exists (an Established session).
   optional bool notification_graceful_restart = 13;
+  // IPv6 unicast was negotiated but export is withheld because the session
+  // has no usable IPv6 next hop. Absent on older daemons.
+  optional bool ipv6_unicast_withheld = 14;
 }
 
 message NegotiatedGracefulRestartState {

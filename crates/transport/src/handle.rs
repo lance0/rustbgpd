@@ -1663,6 +1663,8 @@ pub struct NegotiatedSessionState {
     /// The periodic BMP sampler must not report this connection before Peer Up.
     #[doc(hidden)]
     pub bmp_peer_up_pending: bool,
+    /// Negotiated IPv6 unicast export lacks a usable local next hop.
+    pub ipv6_unicast_withheld: bool,
     /// What a prepared restart would do with this session now.
     #[doc(hidden)]
     pub prepared_restart: PreparedRestartClose,

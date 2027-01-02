@@ -612,6 +612,7 @@ async fn negotiated_snapshot_uses_only_fresh_established_actor_state() {
         prepared_restart: rustbgpd_transport::PreparedRestartClose::default(),
         restart_negotiated: false,
         bmp_peer_up_pending: false,
+        ipv6_unicast_withheld: false,
         local_address: Some("192.0.2.44".parse().unwrap()),
         import_next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {
             ipv4: Some("192.0.2.44".parse().unwrap()),

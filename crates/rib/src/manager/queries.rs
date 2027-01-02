@@ -4147,6 +4147,38 @@ impl RibManager {
         explanation
     }
 
+    /// Name `local_ipv6_nexthop` when the family gate stopped IPv6 unicast
+    /// only because the registered session withheld it for lack of a next
+    /// hop. The code, decision, other gates, other withheld reasons and a
+    /// genuinely unnegotiated family keep their existing explanation.
+    fn annotate_withheld_ipv6_stop(&self, peer: PeerId, explanation: &mut ExplainAdvertisedRoute) {
+        let family = (Afi::Ipv6, Safi::Unicast);
+        if prefix_family(&explanation.prefix) != family
+            || explanation.decision != crate::update::ExplainDecision::UnsupportedFamily
+            || !self.registered_withheld_families(peer).contains(&(
+                family,
+                crate::update::ExactExportErrorCode::MissingIpv6NextHop,
+            ))
+        {
+            return;
+        }
+        let Some(gate) = explanation.gates.iter_mut().find(|step| {
+            step.gate == "family"
+                && step.code == "family_not_sendable"
+                && step.verdict == crate::update::ExportGateVerdict::Stop
+        }) else {
+            return;
+        };
+        let message =
+            "IPv6 unicast export withheld: no usable IPv6 next hop; set local_ipv6_nexthop";
+        message.clone_into(&mut gate.detail);
+        for reason in &mut explanation.reasons {
+            if reason.code == "family_not_sendable" {
+                message.clone_into(&mut reason.message);
+            }
+        }
+    }
+
     /// Apply the live unicast commit gates after the staging dry run.
     fn apply_unicast_export_overlays_to_explain(
         &self,
@@ -4158,6 +4190,7 @@ impl RibManager {
             &ExactExportKey::Unicast(explanation.prefix, explanation.path_id),
             explanation,
         );
+        self.annotate_withheld_ipv6_stop(peer, &mut explanation);
         explanation.prefix_admission = self.outbound_limit_stop(peer, &explanation.prefix);
         if explanation.decision != crate::update::ExplainDecision::Advertise {
             return explanation;

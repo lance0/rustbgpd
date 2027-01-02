@@ -664,6 +664,9 @@ fn emit_neighbor_detail_json(
             .get_mut("negotiated_session")
             .and_then(serde_json::Value::as_object_mut),
     ) {
+        if let Some(withheld) = transport.ipv6_unicast_withheld {
+            session.insert("ipv6_unicast_withheld".into(), withheld.into());
+        }
         if let Some(address) = &transport.local_address {
             session.insert("local_address".to_string(), address.clone().into());
         }
@@ -1095,6 +1098,13 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
             "Negotiated Families",
             negotiated_families_label(&negotiated.families),
         );
+        if negotiated.ipv6_unicast_withheld == Some(true) {
+            rows.field(
+                2,
+                "ipv6_unicast export",
+                "withheld: no usable IPv6 next hop; set local_ipv6_nexthop",
+            );
+        }
         rows.field(
             1,
             "GR When Peer Restarts",
@@ -3042,6 +3052,7 @@ mod tests {
                 peer_extended_message: Some(true),
                 outbound_max_message_bytes: Some(109),
                 notification_graceful_restart: Some(true),
+                ipv6_unicast_withheld: None,
                 local_address: Some("fe80::1".to_string()),
                 keepalive_interval_seconds: Some(0),
             }),
@@ -3242,6 +3253,40 @@ mod tests {
         let mut table = Vec::new();
         output::write_neighbor_table(&mut table, std::slice::from_ref(&state), false).unwrap();
         assert!(!String::from_utf8(table).unwrap().contains('~'));
+    }
+
+    #[test]
+    fn neighbor_detail_keeps_the_negotiated_family_when_export_is_withheld() {
+        let mut state = neighbor_projection_fixture();
+        let negotiated = state.negotiated_session.as_mut().unwrap();
+        negotiated.families = vec!["ipv6_unicast".into()];
+        for withheld in [Some(true), Some(false), None] {
+            state
+                .negotiated_session
+                .as_mut()
+                .unwrap()
+                .ipv6_unicast_withheld = withheld;
+            let text = render_neighbor_detail_human(&state);
+            let json = captured_neighbor_detail(&state);
+            let session = &json["negotiated_session"];
+            assert_eq!(session["families"][0], "ipv6_unicast");
+            assert_eq!(
+                session
+                    .get("ipv6_unicast_withheld")
+                    .and_then(serde_json::Value::as_bool),
+                withheld
+            );
+            assert_eq!(
+                text.contains("local_ipv6_nexthop"),
+                withheld == Some(true),
+                "{text}"
+            );
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("Negotiated Families")
+                        && line.contains("ipv6_unicast"))
+            );
+        }
     }
 
     /// `Prefixes Sent` is unicast only, beside a received count of all families.
@@ -4114,6 +4159,7 @@ Last Error:                  last_error-value
             peer_extended_message: Some(false),
             outbound_max_message_bytes: Some(4096),
             notification_graceful_restart: None,
+            ipv6_unicast_withheld: None,
             graceful_restart: None,
             remote_asn: None,
         });

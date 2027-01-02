@@ -489,7 +489,7 @@ fn ipv4_unicast_on_ipv6_transport_gives_a_conditional_advisory() {
     // Extended Next Hop for another reason (ipv4_requires_extended_next_hop).
     let link_local = CLEAN.replace(
         "address = \"10.0.0.2\"",
-        "address = \"fe80::2\"\ninterface = \"eth0\"",
+        "address = \"fe80::2\"\ninterface = \"eth0\"\nlocal_ipv6_nexthop = \"2001:db8::1\"",
     );
     for configured in [
         format!("{v6}families = [\"ipv6_unicast\"]\n"),
@@ -500,6 +500,91 @@ fn ipv4_unicast_on_ipv6_transport_gives_a_conditional_advisory() {
         assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
         assert!(stdout.contains("config OK"), "{stdout}");
         assert!(!stderr.contains("WARNING"), "{stderr}");
+    }
+}
+
+/// A link-local eBGP neighbor that configures `ipv6_unicast` without a
+/// usable IPv6 next hop withholds the family at establishment. `--check`
+/// warns even though negotiation has not happened, unless the config proves
+/// a way out: a next hop, capability 77, iBGP, route-server client, no
+/// `ipv6_unicast`, a non-link-local session, or a deny-all export chain.
+#[test]
+fn link_local_ebgp_ipv6_unicast_without_next_hop_obeys_check_contract() {
+    let link_local = |extra: &str| {
+        CLEAN.replace(
+            "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002",
+            &format!(
+                "[[neighbors]]\naddress = \"fe80::2\"\ninterface = \"eth0\"\n\
+                 remote_asn = 65002\n{extra}"
+            ),
+        )
+    };
+    let config = link_local("");
+    for (args, expected) in [(&["--check"][..], 0), (&["--check", "--strict"][..], 1)] {
+        let (code, stdout, stderr) = run(&config, args);
+        assert_eq!(code, Some(expected), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            stdout.contains("config VALID, 1 WARNING — NOT a clean check"),
+            "{stdout}"
+        );
+        assert!(stderr.contains("link-local eBGP"), "{stderr}");
+        assert!(stderr.contains("Neighbors: fe80::2%eth0."), "{stderr}");
+        assert!(stderr.contains("withheld") && stderr.contains("ipv6_unicast"));
+        assert!(stderr.contains("local_ipv6_nexthop"), "{stderr}");
+        assert!(stderr.contains("link_local_next_hop = true"), "{stderr}");
+        assert!(stderr.contains("capability 77"), "{stderr}");
+    }
+
+    // The warning keeps the VRF and interface in the peer name.
+    let with_vrf = format!(
+        "{}\n[[vrfs]]\nname = \"blue\"\ndevice = \"vrf-blue\"\ntable_id = 4200\n",
+        link_local("vrf = \"blue\"")
+    );
+    let (code, stdout, stderr) = run(&with_vrf, &["--check"]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("config VALID, 1 WARNING — NOT a clean check"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("Neighbors: vrf=blue/fe80::2%eth0."),
+        "{stderr}"
+    );
+
+    let deny_all = format!(
+        "{}\n[policy.definitions.deny-all]\ndefault_action = \"deny\"\n",
+        link_local("").replace(
+            "export_policy_chain = [\"to-peer\"]",
+            "export_policy_chain = [\"deny-all\"]"
+        )
+    );
+    let clean = [
+        link_local("local_ipv6_nexthop = \"2001:db8::1\""),
+        link_local("").replace("remote_asn = 65002", "remote_asn = 65001"),
+        link_local("route_server_client = true"),
+        link_local("link_local_next_hop = true"),
+        link_local("families = [\"ipv4_unicast\"]"),
+        format!(
+            "{}\n[peer_groups.edge]\nlocal_ipv6_nexthop = \"2001:db8::1\"\n",
+            link_local("peer_group = \"edge\"")
+        ),
+        deny_all,
+        CLEAN.replace(
+            "address = \"10.0.0.2\"",
+            "address = \"2001:db8::2\"\nfamilies = [\"ipv6_unicast\"]",
+        ),
+    ];
+    for config in clean {
+        for args in [&["--check"][..], &["--check", "--strict"][..]] {
+            let (code, stdout, stderr) = run(&config, args);
+            assert_eq!(
+                code,
+                Some(0),
+                "{config}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(stdout.contains("config OK"), "{config}\n{stdout}");
+            assert!(!stderr.contains("WARNING"), "{config}\n{stderr}");
+        }
     }
 }
 

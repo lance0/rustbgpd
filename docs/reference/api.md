@@ -942,6 +942,12 @@ hold time is zero. Both fields and the enclosing negotiated state are absent
 for down or stale responses; older daemons may send the enclosing state while
 omitting these two additive fields. Neither field is a live countdown.
 
+`NegotiatedSessionState.ipv6_unicast_withheld` is true when the family was
+negotiated but the session has no usable next hop for IPv6 unicast export.
+Older daemons omit it. A zero sent count alone does not prove suppression.
+For this case `ExplainAdvertisedRoute` keeps `family_not_sendable` and names
+`local_ipv6_nexthop` in the family gate and the reason.
+
 | `NegotiatedSessionState` field | Value while Established |
 |---|---|
 | `hold_time_seconds` | Smaller of the two OPEN Hold Times in seconds. If either proposes zero, the Hold Timer and periodic KEEPALIVEs are disabled. |

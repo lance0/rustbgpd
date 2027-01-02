@@ -165,6 +165,7 @@ pub(crate) fn negotiated_session(
         prepared_restart: rustbgpd_transport::PreparedRestartClose::default(),
         restart_negotiated: false,
         bmp_peer_up_pending: false,
+        ipv6_unicast_withheld: false,
         local_address: None,
         import_next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {
             ipv4: Some(self_ipv4.parse().unwrap()),
