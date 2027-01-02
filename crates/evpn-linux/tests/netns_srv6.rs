@@ -264,6 +264,29 @@ async fn forwarded_inner() {
         forwarded(&mut routes, &customer, used, route).await;
         ip6("route del", route);
     }
+    // A rule can send the SID to another table although the main table has a
+    // route. Linux then forwards, and the import waits all the same.
+    ip6(
+        "route add",
+        "table 77 fd00:2::/32 via fd00:20::2 dev uplink",
+    );
+    for (select, path) in [
+        ("to fd00:2::/32", SidPath::Missing),
+        ("from fd00:20::1", SidPath::Vrf),
+    ] {
+        for pref in [800, 2000] {
+            let rule = format!("{select} lookup 77 pref {pref}");
+            ip6("rule add", &rule);
+            let found = routes.sid_path(peer, source, ifindex("red")).await;
+            assert_eq!(found.unwrap(), path, "{rule}");
+            ip6("rule del", &rule);
+            forwarded(&mut routes, &customer, SidPath::Underlay, "rule removed").await;
+        }
+    }
+    ip6(
+        "route del",
+        "table 77 fd00:2::/32 via fd00:20::2 dev uplink",
+    );
     // An address of the router in the VRF has a local row there at metric 0.
     // It hides a SID only if it is that SID.
     for (address, path) in [

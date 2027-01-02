@@ -37,6 +37,8 @@ stay until the first answer, but that state cannot authorize a new tunnel.
 An interrupted check on the same binding preserves the previous answer.
 A SID that the VRF table hides counts as unreachable in `Replay`. A recovered
 import that would hide a SID goes like one whose source was lost.
+A SID stays in use as long as a kernel row may have it, so a covering import
+waits for that row's removal as it would for a route to its own SID.
 
 A SID receipt without its whole content proves that no add was sent. `Edge`
 charges such a failure to the event budget and expects the name to go again.

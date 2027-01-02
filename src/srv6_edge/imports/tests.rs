@@ -397,15 +397,21 @@ impl World {
             SidPath::Vrf
         }
     }
-    fn check_write(&self, route: &Route) {
-        if let Route::Encap {
-            prefix, len, sid, ..
-        } = route
-        {
-            assert!(
-                !hides(*prefix, *len, *sid) || holds(&self.known_rules, *sid),
-                "{route:?} would hide its own SID"
-            );
+    // No write may hide the SID of a route, its own or an installed one.
+    fn check_write(&self, route: &Route, rows: &[Route]) {
+        let Route::Encap { prefix, len, .. } = *route else {
+            return;
+        };
+        let others = rows.iter().filter(
+            |row| matches!(row, Route::Encap { prefix: p, len: l, .. } if (*p, *l) != (prefix, len)),
+        );
+        for row in others.chain([route]) {
+            if let Route::Encap { sid, .. } = *row {
+                assert!(
+                    !hides(prefix, len, sid) || holds(&self.known_rules, sid),
+                    "{route:?} would hide the SID of {row:?}"
+                );
+            }
         }
     }
 }
@@ -470,7 +476,7 @@ impl write::KernelIo for MockIo {
         tokio::task::yield_now().await;
         self.log.push("add");
         if let Some(world) = &self.world {
-            world.check_write(route);
+            world.check_write(route, &self.rows);
         }
         self.answer(|io| io.rows.push(*route))
     }
@@ -482,7 +488,7 @@ impl write::KernelIo for MockIo {
         tokio::task::yield_now().await;
         self.log.push("replace");
         if let Some(world) = &self.world {
-            world.check_write(new);
+            world.check_write(new, &self.rows);
         }
         self.answer(|io| {
             io.rows.retain(|row| row != old);
@@ -1588,6 +1594,119 @@ async fn failed_sid_lookups_keep_installed_rows_and_hold_new_ones() {
     flush_table(&mut t, &mut io, &vrf).await;
     assert_eq!(io.rows, []);
     assert_eq!(t.counts.waiting_reasons.get("sid_unreachable"), Some(&4));
+}
+
+/// The answer of a SID lookup belongs to the VRF interface that asked.
+#[tokio::test]
+async fn a_replaced_vrf_asks_again_for_the_path_of_each_sid() {
+    for gap in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut io = MockIo::new(&dir);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let vrf = Vrf::resolve(fixture()).remove(0);
+        let mut t = Table::new(0, 10, Mode::EncapRed);
+        bind(&mut t, &io.receipts, 3);
+        t.select(prefix(1), Some(service()), vec![]);
+        flush_table(&mut t, &mut io, &vrf).await;
+        assert_eq!(io.rows.len(), 1);
+
+        // Linux removes the routes of the old interface with it.
+        io.rows.clear();
+        io.lookup_fails = true;
+        if gap {
+            t.set_binding(None, None);
+            flush_table(&mut t, &mut io, &vrf).await;
+        }
+        t.check_source((2, 9), Ok(()));
+        for _ in 0..2 {
+            t.probe = Some(Unbounded);
+            t.probe_page(&mut io, vrf.next_hop, &stop).await;
+            retry_table(&mut t, &mut io, &vrf).await;
+            assert_eq!(io.rows, [], "gap={gap}: an old answer installs nothing");
+        }
+        assert_eq!(t.entries[&prefix(1)].waiting, Some("sid_check_pending"));
+
+        io.lookup_fails = false;
+        t.probe = Some(Unbounded);
+        t.probe_page(&mut io, vrf.next_hop, &stop).await;
+        flush_table(&mut t, &mut io, &vrf).await;
+        assert_eq!((io.rows.len(), t.counts.waiting_routes), (1, 0));
+    }
+}
+
+/// A route can use a SID that no selected import uses any more: one that
+/// recovery found, or one whose removal or replacement has not worked yet.
+/// A covering import waits until that route is gone.
+#[tokio::test]
+async fn a_covering_import_waits_for_every_route_to_a_sid() {
+    let other: Ipv6Addr = "fd00:3:3:1::".parse().unwrap();
+    let covering = VpnPrefix::v6("fd00:2::".parse().unwrap(), 32).unwrap();
+    for case in ["recovered", "failed removal", "unanswered", "failed change"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = MockHost::new(&dir);
+        host.kernel.world = Some(World {
+            main: BTreeSet::from([service(), other]),
+            ..World::default()
+        });
+        let vrf = Vrf::resolve(fixture()).remove(0);
+        let mut t = Table::new(0, 10, Mode::EncapRed);
+        bind(&mut t, &host.kernel.receipts, 3);
+        t.select(prefix(1), Some(service()), vec![]);
+        turn(&mut t, &mut host.kernel, &vrf).await;
+        assert_eq!(host.kernel.rows.len(), 1);
+
+        match case {
+            "recovered" => {
+                t = Table::new(0, 10, Mode::EncapRed);
+                let mut book = EncapBook::open(&host.kernel.receipts, 10, 3).unwrap();
+                let rows = host.kernel.rows.clone();
+                let found = book.recover(rows.into_iter(), false, &mut host).await;
+                for (row, slot) in found.unwrap() {
+                    t.adopt(row, slot, 3);
+                }
+                t.book = Some(book);
+                t.set_binding(Some((2, 3)), Some(true));
+                t.replay = Some(Instant::now() + REPLAY);
+            }
+            "failed removal" => {
+                host.kernel.unreadable = true;
+                t.select(prefix(1), None, vec![]);
+            }
+            "unanswered" => {
+                t.select(prefix(1), Some(other), vec![]);
+                turn(&mut t, &mut host.kernel, &vrf).await;
+                host.kernel.silent = Some(true);
+                t.select(prefix(1), Some(service()), vec![]);
+                t.flush(&mut host.kernel, Some(&vrf), None).await;
+                assert_eq!(t.unanswered.len(), 1);
+                host.kernel.unreadable = true;
+                t.select(prefix(1), None, vec![]);
+            }
+            _ => {
+                host.kernel.unreadable = true;
+                t.select(prefix(1), Some(other), vec![]);
+            }
+        }
+        // `World` checks that no add hides the SID of another route.
+        t.select(covering, Some(other), vec![]);
+        turn(&mut t, &mut host.kernel, &vrf).await;
+        assert_eq!(host.kernel.rows.len(), 1, "{case}");
+        assert_eq!(
+            t.entries[&covering].waiting,
+            Some("sid_hidden_by_vrf"),
+            "{case}"
+        );
+
+        host.kernel.unreadable = false;
+        if t.replay.take().is_some() {
+            t.sweep();
+        }
+        turn(&mut t, &mut host.kernel, &vrf).await;
+        turn(&mut t, &mut host.kernel, &vrf).await;
+        assert!(t.entries[&covering].installed.is_some(), "{case}");
+        assert_eq!(t.counts.waiting_routes, 0, "{case}");
+        assert!(!t.endpoints.contains_key(&service()), "{case}");
+    }
 }
 
 #[tokio::test]

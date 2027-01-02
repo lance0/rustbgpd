@@ -1273,6 +1273,105 @@ fn slow_vpn_peer_still_gets_its_withdrawal_after_the_hold() {
     }
 }
 
+/// A slow peer still has a received route that left before the hold, and
+/// during the hold it loses a local path with a received one behind it. Its
+/// recovery leaves out the held family and stays open until the release, which
+/// compares its whole table. Every route that is gone then leaves it.
+#[test]
+fn a_slow_vpn_peer_that_loses_a_local_path_during_hold_is_right_after_it() {
+    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 50));
+    let mut manager = deferred_vpn_manager(waiter);
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    manager.handle_update(registering_peer_up(peer_v4(source), 0));
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut up = vpn_receiver_up(target, 0, tx);
+    let RibUpdate::PeerUp {
+        add_path_send_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *add_path_send_families = vec![(V4_VPN, 2)];
+    manager.handle_update(up);
+    drain_initial_eor(&mut rx);
+
+    let received = |manager: &mut RibManager, announced: Vec<VpnRibRoute>, withdrawn| {
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            session_id: 0,
+            peer: peer_v4(source),
+            announced,
+            withdrawn,
+        });
+    };
+    let key = v4_key();
+    let other = |third| VpnRouteKey {
+        prefix: VpnPrefix::v4(Ipv4Addr::new(10, 9, third, 0), 24).unwrap(),
+        ..key
+    };
+    let stale = received_vpn(&other(1), source, 200);
+    // The local path is the best of two.
+    received(
+        &mut manager,
+        vec![received_vpn(&key, source, 50), stale.clone()],
+        vec![],
+    );
+    inject_vpn(&mut manager, own_v4()).unwrap();
+    drop(settle(&mut manager, &mut rx));
+    let rows = &manager.adj_ribs_out[&target];
+    let path = |path_id| VpnRibRouteKey {
+        nlri_key: key,
+        path_id,
+    };
+    assert_eq!(rows.get_vpn(&path(1)).unwrap().peer, PeerId::LOCAL);
+    assert_eq!(rows.get_vpn(&path(2)).unwrap().peer, peer_v4(source));
+
+    // Another route fills the channel. The withdrawal finds no room, and a
+    // refresh turns it into a recovery of the whole table.
+    received(
+        &mut manager,
+        vec![received_vpn(&other(2), source, 200)],
+        vec![],
+    );
+    drain_route_chunks(&mut manager);
+    received(&mut manager, vec![], vec![stale.key()]);
+    drain_route_chunks(&mut manager);
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer: target,
+        reply,
+        done: None,
+    });
+    assert!(manager.dirty_peers.contains(&target));
+    let _waiter_rx = hold_vpn(&mut manager, waiter);
+    // The peer has room again before its recovery runs.
+    assert_eq!(vpn_withdrawn(&take_updates(&mut rx)), []);
+    assert!(manager.dirty_peers.contains(&target));
+    withdraw_vpn(&mut manager, key).unwrap();
+
+    let held = settle(&mut manager, &mut rx);
+    assert!(manager.dirty_peers.contains(&target), "not finished yet");
+    assert!(vpn_announced(&held).is_empty());
+    assert_eq!(
+        vpn_withdrawn(&held),
+        vec![path(1)],
+        "the received paths stay frozen"
+    );
+
+    manager.expire_selection_deferral();
+    let released = settle(&mut manager, &mut rx);
+    assert!(
+        vpn_withdrawn(&released)
+            .iter()
+            .any(|key| key.nlri_key == other(1)),
+        "the peer keeps a route that no longer exists"
+    );
+    let rows = &manager.adj_ribs_out[&target];
+    assert_eq!(rows.get_vpn(&path(1)).unwrap().peer, peer_v4(source));
+    assert!(rows.get_vpn(&path(2)).is_none());
+}
+
 /// An ORR peer with another path to fall back on loses the local one too.
 #[test]
 fn orr_peer_loses_a_local_vpn_path_replaced_during_hold() {

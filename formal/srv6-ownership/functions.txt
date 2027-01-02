@@ -1,12 +1,14 @@
-reviewed: 6e859e8b717cac1f
+reviewed: 313d12616dd55fe3
 src/srv6_edge.rs Owner::serve daead02ca8e6c30a
 src/srv6_edge.rs Owner::activate 3bc8d9750097b080
 src/srv6_edge.rs planned_stop d5022a95d053f466
 src/srv6_edge.rs Vrf::recover 6f5eeaf20db49031
 src/srv6_edge.rs Vrf::ensure 19324c6e48dfe893
-src/srv6_edge.rs Vrf::reconcile 3aa89a01f57653f1
+src/srv6_edge.rs Vrf::reconcile b34aae7ca0380f8d
 src/srv6_edge.rs Vrf::check_sids b7047c3427ced0bd
-src/srv6_edge.rs Vrf::withdraw_key 7a3772b3cc66de40
+src/srv6_edge.rs Vrf::withdraw 6f02e18cce6408a8
+src/srv6_edge.rs Vrf::settle 8378528e26c8c796
+src/srv6_edge.rs Vrf::settle_earlier 058cedd4bc88b8a6
 src/srv6_edge.rs Vrf::withdraw_all b6ead0eec1579899
 src/srv6_edge.rs Vrf::drain e5db2322c81f2f8b
 src/srv6_edge/live.rs Active::change af4af883fe9297d5
@@ -18,17 +20,17 @@ src/srv6_edge/imports/mod.rs Imports::tick a58611d052e5c5b4
 src/srv6_edge/imports/mod.rs Imports::advance 268bf71df8439c9a
 src/srv6_edge/imports/mod.rs drain_table 30090465be684f9b
 src/srv6_edge/imports/mod.rs drain_with fd47cb21777ce1a9
-src/srv6_edge/imports/mod.rs Table::adopt 2c502411afb53d72
-src/srv6_edge/imports/mod.rs Table::select fade20c533a676f1
-src/srv6_edge/imports/mod.rs Table::set_binding 940020d065f3f33f
+src/srv6_edge/imports/mod.rs Table::adopt 8f690503a2166e87
+src/srv6_edge/imports/mod.rs Table::select 02f935c0b30af841
+src/srv6_edge/imports/mod.rs Table::set_binding 8b2771e1e92e7779
 src/srv6_edge/imports/mod.rs Table::queue_page 75e1cacd3a3d6acf
 src/srv6_edge/imports/mod.rs Table::audit 2105862e87d72fa9
 src/srv6_edge/imports/mod.rs next_page 2b86f2c46eeb0786
 src/srv6_edge/imports/mod.rs Table::schedule_retry 82be474ba12c1239
 src/srv6_edge/imports/mod.rs Table::promote_retries 996ce66e3a5cf8dc
 src/srv6_edge/imports/write.rs Table::desired 570ad2632e868179
-src/srv6_edge/imports/write.rs Table::flush bdd27f360639219b
-src/srv6_edge/imports/write.rs Table::write_page d1f9c7832d9f4964
+src/srv6_edge/imports/write.rs Table::flush 62df58bd943b307f
+src/srv6_edge/imports/write.rs Table::write_page f89ad953bf2d7714
 src/srv6_edge/imports/write.rs matches_row e2d004354ae53738
 src/srv6_edge/imports/write.rs update 87228724a9796865
 src/srv6_edge/receipt.rs Receipts::open 238d6caa10bb34bb
@@ -63,7 +65,7 @@ src/srv6_edge.rs confirm_clear 42e14f3e6bcf42ba
 src/srv6_edge/imports/mod.rs Table::recover_book 3a0d411e65201ed3
 src/srv6_edge.rs Linux::imports_clear 27b99d5e300a242a
 src/srv6_edge.rs Vrf::withdraw_lost 00d60f7d542f7f04
-src/srv6_edge.rs Vrf::withdraw_absent b207c7d75fedb039
+src/srv6_edge.rs Vrf::withdraw_absent 9c6ca70170a90774
 src/srv6_edge.rs Vrf::subscribe a33f1bf3f0acff4f
 src/srv6_edge.rs Vrf::retarget cb9a2729ac2967c1
 src/srv6_edge/live.rs Active::hold_back 61d3193fe2af3c92
@@ -72,11 +74,11 @@ src/srv6_edge/receipt.rs Receipts::unlink a698194302cdd1c1
 src/srv6_edge/imports/mod.rs Table::release_replaced f915d05cc219411e
 src/srv6_edge.rs Vrf::withdraw_missing_prefixes b93806daf1c3f12a
 src/srv6_edge/imports/mod.rs Table::check_source 23ad366a92415b4e
-src/srv6_edge/imports/write.rs Table::prove 8eb8e40607602091
+src/srv6_edge/imports/write.rs Table::prove 46ae3a3388b71fc9
 src/srv6_edge/live.rs Active::apply_plan cffee24e0384f0a3
 src/srv6_edge/receipt/orphans.rs Orphans::discover 2ac21d32d1af7259
 src/srv6_edge/receipt/orphans.rs Orphans::available a899cd16955bcebd
 src/srv6_edge/receipt/orphans.rs Orphans::prune 324f9d88184ba980
 src/srv6_edge/live.rs Active::reconfigure_imports fc9f80973e9360a8
-src/srv6_edge.rs Vrf::withdraw_all_until e09adb88d46de9d7
+src/srv6_edge.rs Vrf::withdraw_all_until 7c6fd5f732f840dd
 src/srv6_edge/imports/mod.rs Table::probe_page 71cbf7aec3c784e7
