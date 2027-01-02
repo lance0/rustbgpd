@@ -199,6 +199,10 @@ def problems(selected, images):
         for module in ("grpc", "grpc_tools", "google.rpc"):
             if not module_available(module):
                 issues.append(f"missing Python module: {module}")
+    if selected & {"vrf-neighbors", "networks-frr", "fib-recursive-next-hops"}:
+        tools.update(("python3", "timeout", "awk", "realpath", "od", "tr"))
+    if selected & {"vrf-neighbors", "fib-netns"} and not Path("/proc/sys/net/vrf/strict_mode").exists():
+        issues.append("VRF tests require Linux VRF support")
     srv6 = {row for row in selected if row.startswith("srv6-")}
     if srv6:
         if srv6 - {"srv6-netns"}:

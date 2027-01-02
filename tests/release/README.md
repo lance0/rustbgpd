@@ -24,7 +24,9 @@ Preflight probes TCP ports without reserving them. `everything-on` and `observer
 
 The four SRv6 labs need privileged Docker, Linux VRF strict mode, SRv6 End.DT46 and host `ping`. The packed lab also needs NEXT-CSID. Preflight starts an offline container to check `ip` and `tcpdump` in `RB_IMAGE` (default `frr-run:trixie-10.7.1`), plus `tshark` for uSID. The FRR labs require FRR 10.7.1. The labs check binary compatibility and forwarding at run time.
 
-Build the namespace test image with `docker build -f crates/evpn-linux/tests/docker/Dockerfile -t rustbgpd-netns-tests .`. The namespace row needs Docker `NET_ADMIN` and `SYS_ADMIN` and registry access for Cargo.
+Build the namespace test image with `docker build -f crates/evpn-linux/tests/docker/Dockerfile -t rustbgpd-netns-tests .`. Both namespace rows need Docker `NET_ADMIN` and `SYS_ADMIN`. `srv6-netns` needs registry access for Cargo. `fib-netns` mounts the candidate's daemon test executable read-only in an offline container.
+
+The [VRF neighbor lab](../../docs/interop.md#bgp-neighbors-in-a-linux-vrf) needs Linux VRF support, three free internal Docker bridges and a BIRD 3 image. Use `VRF_FRR_IMAGE` to override its FRR image separately from `FRR_IMAGE`: the VRF lab runs Python in the FRR container. The networks lab picks a private `172.31.20.0/24` through `172.31.219.0/24` bridge. The recursive lab runs OSPF and BGP inside isolated namespaces.
 
 After loading the images, run preflight. An active containerlab network blocks Docker rows even if its subnet does not overlap. Wait for the other lab to finish or use a separate worker.
 
@@ -101,7 +103,12 @@ The [release checklist](../../docs/project/release-checklist.md) still governs t
 | srv6-vpn-edge-rr | Two PEs and a reflector | Minutes | Check full encapsulation and bidirectional IPv4 and IPv6 traffic. |
 | srv6-usid-frr | Classic and uSID peers | Minutes | Decode service SIDs and verify forwarding and recovery. |
 | srv6-packed | Two locator layouts | Minutes | Verify packed transit, wrong functions and removal of the transit action. |
-| srv6-netns | Four namespace tests | Minutes plus build | Require the inner tests for SRv6 forwarding, VRF route observation and VRF replacement to pass. |
+| srv6-netns | Four namespace selectors | Minutes plus build | Require the inner tests for SRv6 forwarding, VRF route observation, VRF replacement and locator changes to pass. |
+| feature-tests | Named tests outside the v1 table | <1 min plus build | Check VRF isolation, next-hop tracking and `rbgp nexthop`, main and recursive tables, live SRv6 and BMP changes, mixed rollback, FRR import, archive checks and OpenRC command arguments. |
+| fib-netns | Linux kernel tests | <1 min | Check VRF gateway and source selection, main-table protections, recursive resolution and tracking wakes after kernel changes. |
+| vrf-neighbors | FRR and BIRD, six sessions | 1–4 min | Check identical addresses across three tables, withdrawals, listener replacement and crash recovery. The candidate does not request live VRF creation or removal. |
+| networks-frr | eBGP and iBGP | 1–3 min | Check configured prefixes across reload, abort, competing routes and graceful restart, including ordering before End-of-RIB. |
+| fib-recursive-next-hops | Two OSPF links, 10,000 BGP routes | 1–2 min | Change the OSPF cost and check both kernel routes and the reported gateway. |
 | monitoring | Two instances, fault sequence and replay | 3–10 min | Query dashboards and check alert firing and recovery. Leave million-route timing to scale runs. |
 | host-and-network-trouble | All fault histories | 5–25 min | Check recovery from resource, link, storage and clock faults. |
 | stop-at-every-write | Default points in all cases | 1–5 min plus build | Interrupt file operations and boot the daemon without faults on each recovered image. Builds its own daemon in `target/write-recovery`, with file renames through libc. |
@@ -117,6 +124,8 @@ Sizes and times below describe a useful separate run, not extra candidate covera
 |---|---|---|---|
 | api-clients | Four generated clients | 10–25 min | Requires the Go, TypeScript, Java and C++ client toolchains. |
 | import-behavior | Three cases per source | 1–3 min | Records semantic differences for review; a successful import does not establish equivalent behavior. |
+| Static archives and live OpenRC | Both musl targets, Alpine guest | >10 min plus guest setup | The [release workflow](../../.github/workflows/release.yml) builds the archives and checks their contents and dynamic dependencies. A service-script test cannot establish that the packaged daemon starts and stops on Alpine. |
+| [Small-host sizing](../../docs/how-to/size-a-host.md) | One and two full feeds | Over an hour per churn run | A memory limit, feed replay, reconnect and sustained churn are required. The published measurements apply to their recorded builds, not this candidate. |
 | large-configuration | Eight peers per role | 2–10 min | Measures cost without a latency gate; histories cover small edits. |
 | large-histories | 20 clients, 50,000 routes | 5–20 min plus builds | Needs optimized daemon and scale driver for the delivery and memory thresholds. |
 | older-neighbors | Two versions, both roles | 5–15 min | Builds archived upstream packages; use for compatibility investigations. |

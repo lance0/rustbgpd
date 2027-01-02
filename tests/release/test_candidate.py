@@ -206,6 +206,47 @@ class CandidateTests(unittest.TestCase):
                 with self.subTest(inner=inner, row=row), self.assertRaisesRegex(ValueError, f"no completed {inner}$"):
                     lab(good | {inner: row})
 
+    def test_feature_row_rejects_renamed_or_ignored_test(self):
+        key = "rustbgpd:bin:rustbgpd"
+        for listing, result, reason in [(["other"], "ok other", "0 matches"),
+                                        (["wanted"], "ignored wanted", "no pass")]:
+            with self.subTest(listing=listing):
+                binary = self.fake_test_binary(listing, result + "\n", "test wanted ... ok\n")
+                with self.assertRaisesRegex(ValueError, reason):
+                    candidate.named_tests(self.root, {key: {"wanted"}}, {key: (binary, self.root)}, [])
+
+    def test_fib_netns_needs_each_child_not_just_the_parent_summary(self):
+        binaries = {"rustbgpd:bin:rustbgpd": (self.root / "tests", self.root)}
+        event = "fib_runtime::tests::recursive::netns_tracking_route_and_link_wakes"
+        lines = "".join(f"test {test} ... ok\n" for test in candidate.FIB_TESTS if test != event)
+        with mock.patch.object(candidate, "image"), mock.patch.object(
+                candidate, "run", return_value=lines + "test result: ok. 12 passed; 0 failed\n"):
+            with self.assertRaisesRegex(ValueError, event):
+                candidate.fib_netns(self.root, binaries, {})
+
+    def test_lab_summary_cannot_replace_a_lost_or_duplicate_check(self):
+        for name, count, suffix in (("vrf-neighbors", 25, ""), ("networks-frr", 8, "; artifacts in lab")):
+            passes = "".join(f"PASS: probe {i}\n" for i in range(count - 1))
+            for last in ("", "PASS: probe 0\n"):
+                text = f"{passes}{last}{count} checks passed{suffix}\n"
+                with self.subTest(name=name, last=last), mock.patch.object(candidate, "image"), \
+                        mock.patch.object(candidate, "run", return_value=text):
+                    with self.assertRaisesRegex(ValueError, f"incomplete {name}"):
+                        candidate.lab(self.root, name, self.root, {})
+
+    def test_recursive_lab_rejects_the_old_gateway_after_ospf_moves(self):
+        name = "fib-recursive-next-hops"
+        folder = self.root / name
+        folder.mkdir()
+        old = {"total_count": 10000, "routes": [{"state": "installed", "next_hops": ["10.99.1.2"]}]}
+        for stage in ("initial", "moved"):
+            (folder / f"{stage}.json").write_text(json.dumps(old))
+        text = ("initial: 10000 routes via 10.99.1.2, 52 ms since observing OSPF route\n"
+                "moved: 10000 routes via 10.99.2.2, 38 ms since observing OSPF route\n")
+        with mock.patch.object(candidate, "image"), mock.patch.object(candidate, "run", return_value=text):
+            with self.assertRaisesRegex(ValueError, "wrong moved FIB view"):
+                candidate.lab(self.root, name, self.root, {})
+
     def test_srv6_requires_final_summary_even_after_passing_probes(self):
         for name in candidate.SRV6_LABS:
             with self.subTest(name=name), mock.patch.object(candidate, "image"), \
