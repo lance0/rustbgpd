@@ -1356,7 +1356,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 
 | Field                  | Type     | Required | Default | Description                                      |
 |------------------------|----------|----------|---------|--------------------------------------------------|
-| `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). Neither `0.0.0.0` (reserved for local injection) nor `::` is a valid peer address. Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
+| `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). Neither `0.0.0.0` (reserved for locally originated routes) nor `::` is a valid peer address. Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
 | `interface`            | string   | IPv6 link-local only | -- | Interface name for `fe80::/10` / unnumbered peers |
 | `vrf`                  | string   | no       | --      | Alpha, Linux only: name of the `[[vrfs]]` entry the neighbor is in. Without it, the neighbor is in the global table. See [BGP neighbors in a VRF](#bgp-neighbors-in-a-vrf) |
 | `remote_asn`           | non-zero u32 or string | yes | --      | Peer's autonomous system number, or `"external"` (any ASN except `global.asn`, and also except `local_asn` when `local_asn` is set) or `"internal"` (`global.asn`). Both string forms check the peer's OPEN against the running local ASN. A change to `global.asn` takes effect only after restart, even for neighbors added on reload |
@@ -5129,7 +5129,7 @@ comparison design.
 
 ## `[[networks]]`
 
-The prefixes this daemon announces itself, for a network that runs its own AS.
+Outside v1. These are the prefixes the daemon originates for your AS.
 Without this section it announces only what it learns and what a controller
 injects, and [injected routes](api.md#unicast-injection-contract) are gone
 after a restart.
@@ -7632,6 +7632,8 @@ The 30-second periodic check remains independent of these updates.
 ### Kernel route records
 
 Keep `fib-owned.json` and `fib-owned.json.delta` together in `runtime_state_dir`.
+For a VRF table use `fib-owned-vrf-NAME.json` and `fib-owned-vrf-NAME.json.delta`.
+The same `.stale` suffixes apply to both sets of files.
 The first file records which routes rustbgpd owns. Small updates record
 only the affected routes in the delta, before and after the kernel write.
 That includes attempted replacements and confirmed removals. A full receipt
@@ -8325,12 +8327,13 @@ whose outgoing routes are computed again, and the token.
 When the candidate is the daemon's own config file, `config plan` says that
 `config apply` refuses it and names `rbgp reload` instead.
 Plan and apply responses also carry `update_group_impact` schema version 1.
-It projects each established peer and negotiated AFI/SAFI through the same
+It projects each established global peer and negotiated AFI/SAFI through the same
 groupability classifier used by live update-group registration, assigns
 deterministic plan-local group IDs, and distinguishes regroup, shared migration,
 private resync, and no-op transitions. Deleted peers have an explicit `absent`
 candidate state and do not count toward the projected topology or local resyncs.
-New, down, or session-reshaped peers are reported as
+The snapshot covers only the global RIB. A VRF neighbor has a `vrf=NAME/`
+prefix on its `peer` value. Like new, down or session-reshaped peers, it is reported as
 `indeterminate_session_negotiation`; the planner never guesses future
 capabilities. Each row's `peer` is the neighbor address, scoped to its
 interface for a link-local neighbor (`fe80::1%eth0`). `local_resync` describes local outbound
@@ -8342,7 +8345,7 @@ Only the exact published 1,000-peer uniform and 900-shared/100-private
 topologies receive measured capacity labels. `fully_shared` is a structural,
 explicitly unmeasured label for other one-group topologies; remaining shapes are
 `outside_measured`, not extrapolated. The optimistic transaction
-token is also bound to the live negotiated update-group snapshot, so a session
+token is also bound to the global RIB’s live update-group snapshot, so a global session
 flap, capability change, or membership change observed by Apply's mandatory
 re-plan makes Apply fail with `FAILED_PRECONDITION` and requires a fresh plan.
 The token is optimistic concurrency, not a session freeze after that re-plan.
@@ -8542,8 +8545,9 @@ neighbors only: [`[[networks]]`](#networks) and
 
 **Names.** Logs, events and the `peer` label of the metrics name such a neighbor
 `vrf=blue/192.0.2.2`. In the API its address stays bare and a `vrf` field names
-the VRF. A request without that field means the global table. In `rbgp`, use
-`--vrf blue` with `rbgp neighbor` and `rbgp rib`.
+the VRF. Without it, a single-neighbor operation or a route lookup uses the
+global table, but [neighbor lists](api.md#neighbors-in-a-vrf) include all
+tables. Use `--vrf blue` with `rbgp neighbor` and `rbgp rib`.
 
 **Listener.** Each VRF has its own listener on the BGP port, bound to the VRF
 device, on every address of the VRF. `[global].listen_addresses` does not apply
@@ -8564,8 +8568,10 @@ a VRF with neighbors.
 
 **Limits.** A neighbor in a VRF has the `ipv4_unicast` and `ipv6_unicast`
 families only. The daemon refuses these settings for it, also from its peer
-group: BFD, TCP-AO, outbound prefix maximums, conditional advertisement, an ORR
-vantage, and an interface without an address. Dynamic neighbors are always in
+group: TCP-AO, outbound prefix maximums, conditional advertisement, an ORR
+vantage, and an interface without an address.
+The daemon also refuses BFD on VRF neighbors, including inherited BFD.
+Dynamic neighbors are always in
 the global table. A VRF cannot have both neighbors and SRv6 settings. BMP, MRT
 dumps and gNMI leave these neighbors out, also for a BMP collector that you add
 with a reload. `AddNeighbor` cannot add one. The metrics of a VRF's route

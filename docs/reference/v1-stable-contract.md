@@ -67,6 +67,9 @@ In both unicast roles, selection compares RPKI and ASPA state before
 [`rank_by_validation`](configuration.md#validation-states) sets the default
 for both unicast families (off). Import and export policies can match either
 state in both modes.
+On a pure Linux reflector, optional [next-hop tracking](configuration.md#next-hop-tracking)
+ranks an unreachable next hop below a reachable or untracked one before
+validation. A sole path can still win. Tracking is alpha.
 
 ### Route-server attribute handling
 
@@ -107,6 +110,12 @@ are local to the process. Restore desired paths after a restart. A successful
 add does not prove selection or receipt by any peer. Before injecting a
 route whose next hop is an iBGP peer or route-server client, [exclude that
 client from export](known-issues.md#open-issues).
+
+`ListReceivedRoutes` for `0.0.0.0` includes **both** injected paths and
+[configured networks](configuration.md#networks) in the global table.
+Skip rows with `Route.configured = true` when reconciling injections.
+Path ID `4294967295` is reserved for configured unicast paths. Withdrawing
+an injection leaves any configured path in place.
 
 The [advertised view](api.md#list-advertised-routes-adj-rib-out) is not a
 wire capture. In particular, during a partial update-group move a single-best
@@ -673,16 +682,20 @@ and series. Metrics fall into three classes:
   effect, use a new RPC or an opt-in that older servers reject before acting.
   Never retry that write without the opt-in or through the old RPC.
   For example, `AddNeighbor` rejects unknown paths in `intent.override_mask`.
-- **Scope:** If a later routing instance is added, existing peer selectors
-  in config, API and CLI, lists, page tokens, policy statistics, history and
-  watches stay scoped to the default instance. Cross-instance reads would
-  need explicit scope and an instance identifier on each peer. `GetHealth`
-  and `Shutdown` remain process-wide. With both address and interface empty,
-  `SetGracefulShutdown` (`rbgp gshut --all`) still covers every managed peer.
-  Another instance would be selected by its own optional field or flag, never by
-  part of an address string. Metric series of the default instance would keep
-  their labels and `peer` values; a neighbor in another instance would get a
-  distinct `peer` value, not a new label.
+- **Scope:** Without `vrf`, a single-neighbor operation or a unicast route
+  query selects the global table. Keep the same table across pages. A
+  [VRF neighbor](api.md#neighbors-in-a-vrf) has a separate `vrf` field,
+  never a VRF in its address. VRF support is alpha.
+  - `ListNeighbors` lists **all** tables. Include `config.vrf` in the
+    neighbor key: the same address can appear more than once. Unfiltered
+    watches can include session, notification and policy events from VRFs.
+    An address filter on `WatchEvents` selects a global peer. Route events,
+    policy counters and injection export dispositions remain global.
+  - Global peers keep their metric labels and `peer` values. A VRF peer
+    uses a distinct value such as `vrf=blue/192.0.2.2`, not a new label.
+  - `GetHealth` and `Shutdown` are process-wide. With no `vrf` and both
+    address and interface empty, `SetGracefulShutdown` (`rbgp gshut --all`)
+    covers every managed peer.
 - **Config:** a stable field may gain optional siblings with documented safe
   defaults. Removing, renaming, changing the type, changing the effective
   default, changing required-field membership, or changing whether unknown
@@ -808,19 +821,21 @@ its parent pointing to the same directory so the daemon finds the locator.
 Before an [upgrade](../how-to/deployment.md#upgrade), confirm or abort first.
 The promise does not cover:
 
-- state of alpha features: `fib-owned.json`, `blackhole-owned.json` and
-  `evpn-core-isolation-owned.json`;
+- `fib-owned.json` and `fib-owned-vrf-NAME.json`, their deltas and stale
+  copies, `blackhole-owned.json`, `evpn-core-isolation-owned.json`,
+  `gr-loss-*.toml`, `srv6-v1-*` and `srv6-encap-v1-*`;
 - `config-history/`, because the history and rollback commands are outside v1.
   Current releases read every row format back to v2;
-- caches, reports and hints: `warm-bundle-v1/`, `config-last-persist` and
-  `crash/`;
+- caches, reports and hints: `warm-bundle-v1/`, `stream-plan-v1/`,
+  `config-last-persist` and `crash/`;
 - retired commit-confirm journals and other files that current releases no
   longer read.
 
 Going back to an older release is not promised. What the readers do today:
 
 - **Upgrade:** a reader accepts the older versions that page lists, such as
-  GR marker v1–v3. FIB owned state accepts v5 and v6. A format that has had one version
+  GR marker v1–v3. Global and per-VRF FIB readers accept v5 and v6.
+  A format that has had one version
   has nothing older to read. Retired commit-confirm journals refuse boot by
   design; the persistent-state table gives their recovery path.
 - **Newer state under an older binary:** a reader that meets a version it does
@@ -849,11 +864,13 @@ These meanings are part of the inventoried RPC contract:
 - `ListNeighbors` and `GetNeighborState` keep managed sessions when the RIB
   times out or is unavailable. Check [`rib_status`](api.md#partial-neighbor-listing)
   on each row and list page. A missing sent count is not zero. A partial
-  page excludes retention-only neighbors from its rows and total.
-- `GetHealth`: `healthy=true` means the core snapshot was obtained, not that
-  every session or the dataplane is healthy. `total_routes` counts selected
-  routes across all Loc-RIB families at the last complete view. `active_peers` counts
-  configured peers whose session reports `Established`, from the state each
+  page excludes retention-only neighbors from its rows and total. A complete
+  global RIB response does not guarantee sent counts for VRF rows.
+- `GetHealth`: `healthy=true` means the peer manager and global RIB answered,
+  not that every session, VRF or the dataplane is healthy. `total_routes`
+  counts selected routes across all families of the **global** Loc-RIB at
+  the last complete view. `active_peers` counts managed peers across tables,
+  including dynamic peers, whose session reports `Established`, from the state each
   session publishes on every FSM transition rather than a per-session query;
   a session that has ended is not counted. Core snapshot failure returns an
   RPC error:
@@ -942,6 +959,14 @@ small-candidate path and remains in the frozen inventory. Streaming Plan/Apply,
 `ListConfigHistory`, and `RollbackConfigTransaction` remain outside the initial
 v1 inventory; production use does not promote them implicitly. Each may be
 added deliberately in a later 1.x minor through the inventory review.
+
+A [mixed transaction](reload-matrix.md#neighbors-groups-and-policy-in-one-transaction)
+can add, change or delete static and interface-only neighbors together with
+groups, named policies, neighbor sets, global chains and `[[networks]]`.
+Check the plan for restrictions and session resets. One confirmation
+deadline covers the change. Sessions can exchange routes before the file
+is written. Rollback cannot undo traffic already sent. Accepting a field
+in a transaction does not bring it into the stable inventory.
 
 SIGHUP remains the file-driven compatibility/reconcile path. It uses the same
 planner for supported changes, but it is not a general atomic compound-mutation

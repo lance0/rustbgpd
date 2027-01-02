@@ -78,7 +78,7 @@ Use `page_size` to bound each reply in place of stream `batch_size`.
 | View | RPC | Peer selector |
 |---|---|---|
 | Selected routes from `GLOBAL` / `TABLE_TYPE_GLOBAL` | `ListBestRoutes` | Leave `neighbor_address` empty. |
-| Received candidates from `ADJ_IN` / `TABLE_TYPE_ADJ_IN` | `ListReceivedRoutes` | Set `neighbor_address` to the source peer. Use `0.0.0.0` for local injections. |
+| Received candidates from `ADJ_IN` / `TABLE_TYPE_ADJ_IN` | `ListReceivedRoutes` | Set `neighbor_address` to the source peer. Use `0.0.0.0` for local paths. Skip `configured = true` for injections only. |
 | Advertised routes from `ADJ_OUT` / `TABLE_TYPE_ADJ_OUT` | `ListAdvertisedRoutes` | Set `neighbor_address` to the destination peer. |
 | FlowSpec | `ListFlowSpecRoutes` | Omit both selectors for selected rules. Set `received_peer_address` or `advertised_peer_address` for a peer view. |
 
@@ -219,6 +219,7 @@ The loop it uses applies to any language:
    leases if the watch cannot open.
 3. **Apply only the difference.** Read the owner's leased keys and the local
    routes from `ListReceivedRoutes` with `neighbor_address: "0.0.0.0"`.
+   Leave `configured = true` rows to `[[networks]]`.
    Compare each desired `(prefix, prefix_length, path_id)` key and its
    attributes with what the daemon has. Add missing, changed or expired-
    generation keys, withdraw owned keys no longer desired, and leave identical
