@@ -8052,7 +8052,8 @@ preferred_sources = ["203.0.113.7", "2001:db8:7::7"]
 ```
 
 The address must be on the host, for example on `lo`, or for the table of a VRF
-on an interface in that VRF. If it is missing, no
+on an interface in that VRF. There Linux also takes an IPv4 address that is only
+outside the VRF, and rustbgpd does the same. If the address is missing, no
 route of its address family is in the table: `rbgp rib fib` shows
 `preferred_source_missing` with the address, and the log has one warning. Linux
 itself would refuse the routes. When the address goes later, Linux removes only

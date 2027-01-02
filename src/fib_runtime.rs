@@ -5581,46 +5581,156 @@ fn next_hop_unresolved_for_raw_errno(route: &FibRoute, raw_errno: i32) -> bool {
     }
 }
 
-/// Whether Linux takes the address as the source of a route. An IPv6 address
-/// must be on an interface, and not still be checked for duplicates.
+/// Whether Linux takes the address as the source of a route in this table. An
+/// IPv4 address must be local for Linux, in the global table or in the VRF of
+/// this table. An IPv6 address must be on an interface, in the table of a VRF on
+/// one in that VRF, and not still be checked for duplicates.
 #[cfg(target_os = "linux")]
-fn address_on_host(addr: IpAddr) -> bool {
-    use socket2::{Domain, Socket, Type};
-    let addr = match addr {
-        IpAddr::V4(addr) => addr,
-        IpAddr::V6(addr) => {
-            return std::fs::read_to_string("/proc/self/net/if_inet6")
-                .is_ok_and(|rows| ipv6_address_ready(&rows, addr));
-        }
+async fn address_on_host(
+    handle: &rtnetlink::Handle,
+    addr: IpAddr,
+    table_id: u32,
+) -> Result<bool, DumpError> {
+    use netlink_packet_route::route::RouteType;
+
+    let is_local = |asked| async move {
+        let found = lookup_route(handle, addr, asked).await?;
+        Ok::<_, DumpError>(found.is_some_and(|route| route.header.kind == RouteType::Local))
     };
-    // To its own address Linux answers from that address. This sends nothing.
-    let answers = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
-        .and_then(|socket| socket.connect((addr, 9)).and_then(|()| socket.local_addr()));
-    if answers.is_ok_and(|from| from.ip() == addr) {
-        return true;
+    if addr.is_ipv4() && is_local(None).await? {
+        return Ok(true);
     }
-    // An address in a VRF is local only there, and beside another address of
-    // its subnet Linux answers from that one.
-    let bind_on = |interface: &str| {
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
-        socket.bind_device(Some(interface.as_bytes()))?;
-        socket.bind(&std::net::SocketAddr::from((addr, 0)).into())
+    let vrf = vrf_of_table(handle, table_id).await?;
+    match (addr, vrf) {
+        (IpAddr::V4(_), Some((device, _))) => is_local(Some(device)).await,
+        (IpAddr::V4(_), None) => Ok(false),
+        (IpAddr::V6(addr), vrf) => {
+            let counts = |name: &str| (vrf.as_ref()).is_none_or(|(_, names)| names.contains(name));
+            Ok(std::fs::read_to_string("/proc/self/net/if_inet6")
+                .is_ok_and(|rows| ipv6_address_ready(&rows, addr, counts)))
+        }
+    }
+}
+
+/// Ask Linux for its route to `addr`, as the device `asked` asks. `None` when
+/// it has none, or one that refuses the address.
+#[cfg(target_os = "linux")]
+async fn lookup_route(
+    handle: &rtnetlink::Handle,
+    addr: IpAddr,
+    asked: Option<u32>,
+) -> Result<Option<netlink_packet_route::route::RouteMessage>, DumpError> {
+    use netlink_packet_route::RouteNetlinkMessage;
+    use netlink_packet_route::route::{RouteFlags, RouteProtocol, RouteType};
+    use rtnetlink::packet_core::{NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
+
+    let failed = |error: &dyn std::fmt::Display| format!("look up the route to {addr}: {error}");
+    let mut query = rtnetlink::RouteMessageBuilder::<IpAddr>::new()
+        .destination_prefix(addr, if addr.is_ipv4() { 32 } else { 128 })
+        .map_err(|error| DumpError::NotSent(failed(&error)))?;
+    if let Some(device) = asked {
+        query = query.output_interface(device);
+    }
+    let mut query = query.build();
+    // The request socket checks headers strictly: a lookup leaves these empty.
+    query.header.table = 0;
+    query.header.protocol = RouteProtocol::Unspec;
+    query.header.kind = RouteType::Unspec;
+    query.header.flags = RouteFlags::empty();
+    let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(query));
+    message.header.flags = NLM_F_REQUEST;
+    let mut replies =
+        (handle.clone().request(message)).map_err(|error| DumpError::NotSent(failed(&error)))?;
+    let answer = async {
+        while let Some(reply) = futures::StreamExt::next(&mut replies).await {
+            match reply.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(found)) => {
+                    return Ok(Some(found));
+                }
+                NetlinkPayload::Error(error)
+                    if [-libc::ENOMEM, -libc::ENOBUFS].contains(&error.raw_code()) =>
+                {
+                    return Err(DumpError::Kernel(failed(&error)));
+                }
+                NetlinkPayload::Error(error) if error.code.is_some() => return Ok(None),
+                _ => {}
+            }
+        }
+        Err(DumpError::Incomplete(failed(
+            &"the kernel reply ended early",
+        )))
     };
-    nix::ifaddrs::getifaddrs().is_ok_and(|mut interfaces| {
-        interfaces.any(|interface| {
-            let found = interface
-                .address
-                .and_then(|found| found.as_sockaddr_in().map(nix::sys::socket::SockaddrIn::ip));
-            found == Some(addr) && bind_on(&interface.interface_name).is_ok()
-        })
-    })
+    match tokio::time::timeout(NETLINK_DUMP_REQUEST_TIMEOUT, answer).await {
+        Ok(result) => result,
+        Err(_) => Err(DumpError::Incomplete(failed(&"no answer in time"))),
+    }
+}
+
+/// The VRF device of a table, and the names of the interfaces in that VRF with
+/// the device itself. `None` for a table without a VRF.
+#[cfg(target_os = "linux")]
+async fn vrf_of_table(
+    handle: &rtnetlink::Handle,
+    table_id: u32,
+) -> Result<Option<(u32, BTreeSet<String>)>, DumpError> {
+    use netlink_packet_route::RouteNetlinkMessage;
+    use netlink_packet_route::link::{InfoData, InfoVrf, LinkAttribute, LinkInfo, LinkMessage};
+
+    if table_id == MAIN_TABLE {
+        return Ok(None);
+    }
+    let mut links = Vec::new();
+    let dump = crate::netlink_request::collect_dump_message(
+        handle,
+        "link",
+        RouteNetlinkMessage::GetLink(LinkMessage::default()).into(),
+        |message| matches!(message, RouteNetlinkMessage::NewLink(_)),
+        None,
+        &mut links,
+        |message, links| {
+            let RouteNetlinkMessage::NewLink(link) = message else {
+                return;
+            };
+            let (mut name, mut controller, mut owns_table) = (String::new(), None, false);
+            for attribute in &link.attributes {
+                match attribute {
+                    LinkAttribute::IfName(own) => name.clone_from(own),
+                    LinkAttribute::Controller(index) => controller = Some(*index),
+                    LinkAttribute::LinkInfo(infos) => {
+                        owns_table = infos.iter().any(|info| {
+                            matches!(info, LinkInfo::Data(InfoData::Vrf(items))
+                                if items.contains(&InfoVrf::TableId(table_id)))
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            links.push((link.header.index, name, controller, owns_table));
+        },
+    );
+    match tokio::time::timeout(NETLINK_DUMP_REQUEST_TIMEOUT, dump).await {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(DumpError::Incomplete(format!(
+                "kernel link dump did not finish within {NETLINK_DUMP_REQUEST_TIMEOUT:?}"
+            )));
+        }
+    }
+    let Some(device) = (links.iter()).find_map(|link| link.3.then_some(link.0)) else {
+        return Ok(None);
+    };
+    let inside = (links.into_iter())
+        .filter(|(index, _, controller, _)| *index == device || *controller == Some(device))
+        .map(|(_, name, ..)| name)
+        .collect();
+    Ok(Some((device, inside)))
 }
 
 /// Look up an address in `/proc/net/if_inet6`. Each row has the address, the
 /// interface, the prefix length, the scope, the flags and the name.
 /// Linux takes an optimistic address as a source during that check.
 #[cfg(target_os = "linux")]
-fn ipv6_address_ready(rows: &str, addr: std::net::Ipv6Addr) -> bool {
+fn ipv6_address_ready(rows: &str, addr: std::net::Ipv6Addr, counts: impl Fn(&str) -> bool) -> bool {
     const OPTIMISTIC: u8 = 0x04;
     const TENTATIVE: u8 = 0x40;
     let addr = format!("{:032x}", u128::from(addr));
@@ -5630,6 +5740,7 @@ fn ipv6_address_ready(rows: &str, addr: std::net::Ipv6Addr) -> bool {
             && (fields.nth(3))
                 .and_then(|flags| u8::from_str_radix(flags, 16).ok())
                 .is_some_and(|flags| flags & TENTATIVE == 0 || flags & OPTIMISTIC != 0)
+            && fields.next().is_some_and(&counts)
     })
 }
 
@@ -5646,7 +5757,7 @@ async fn dump_configured_routes(
     if matches!(scope, DumpScope::Compare(..)) {
         for table in tables {
             for &addr in &table.preferred_sources {
-                if !address_on_host(addr) {
+                if !address_on_host(handle, addr, table.table_id).await? {
                     let key = FibTableKey {
                         table_id: table.table_id,
                         metric: table.metric,
@@ -24406,7 +24517,7 @@ metric = 200
         }
     }
 
-    /// Linux binds an address in a VRF only on its interface.
+    /// Linux itself decides which source address a route can have.
     #[cfg(target_os = "linux")]
     #[test]
     fn netns_general_unicast_fib_finds_a_source_in_a_vrf() {
@@ -24429,15 +24540,23 @@ metric = 200
             "addr add 203.0.113.7/32 dev red",
             "addr add 198.51.100.7/24 dev lan",
             "addr add 2001:db8:7::7/64 dev lan nodad",
+            "addr add 198.51.100.8/24 dev lan",
+            "addr add 198.51.100.9/24 dev lan label lan:1",
             "addr add 192.0.2.7/32 dev lo",
-            "addr add 192.0.2.17/24 dev lan",
-            "addr add 192.0.2.18/24 dev lan",
+            "addr add 2001:db8:10::7/128 dev lo nodad",
             "route add local 198.18.0.0/24 dev lo",
+            "route add local 198.18.1.0/24 dev lo src 192.0.2.7",
+            "route add local 198.18.2.0/24 dev red table 1000",
+            "route add local 2001:db8:11::/64 dev lo",
             "link add wan type veth peer name wan-peer",
             "link set wan up",
             "link set wan-peer up",
             "addr add 198.19.0.1/24 dev wan",
             "addr add 198.19.0.2/24 dev wan",
+            "addr add 192.0.2.99/32 dev red",
+            "addr add 192.0.2.99/32 dev lo",
+            "addr add 2001:db8:99::7/128 dev red nodad",
+            "addr add 2001:db8:99::7/128 dev lo nodad",
         ] {
             run("ip", &args.split(' ').collect::<Vec<_>>());
         }
@@ -24452,36 +24571,61 @@ metric = 200
         let _ = std::fs::write("/mnt/sys/net/ipv6/conf/wan/optimistic_dad", "1");
         let optimistic = "addr add 2001:db8:8::8/64 dev wan optimistic";
         run("ip", &optimistic.split(' ').collect::<Vec<_>>());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (requests, _) = runtime
+            .block_on(async { crate::netlink_request::RequestSocket::connect("test", true) })
+            .unwrap();
+        let handle = requests.handle();
         // With the sysctl Linux binds to any address.
         for nonlocal in ["0", "1"] {
             set("ipv4/ip_nonlocal_bind", nonlocal);
             set("ipv6/ip_nonlocal_bind", nonlocal);
-            for (addr, expected) in [
-                ("203.0.113.7", Some(true)),
-                ("198.51.100.7", Some(true)),
-                ("2001:db8:7::7", Some(true)),
-                ("192.0.2.7", Some(true)),
-                ("192.0.2.18", Some(true)),
-                ("198.19.0.2", Some(true)),
-                ("198.18.0.7", Some(true)),
-                ("203.0.113.8", Some(false)),
-                ("2001:db8:7::8", Some(false)),
-                ("2001:db8:8::7", Some(false)),
-                ("2001:db8:8::8", None),
+            // The expected answers for a table without a VRF and for that of
+            // the VRF. Kernels differ about the optimistic address.
+            for (addr, global, in_vrf) in [
+                ("203.0.113.7", Some(false), true),
+                ("198.51.100.7", Some(false), true),
+                ("198.51.100.8", Some(false), true),
+                ("198.51.100.9", Some(false), true),
+                ("198.18.2.7", Some(false), true),
+                ("192.0.2.7", Some(true), true),
+                ("192.0.2.99", Some(true), true),
+                ("198.19.0.2", Some(true), true),
+                ("198.18.0.7", Some(true), true),
+                ("198.18.1.7", Some(true), true),
+                ("127.0.0.2", Some(true), true),
+                ("203.0.113.8", Some(false), false),
+                ("198.51.100.255", Some(false), false),
+                ("2001:db8:7::7", Some(false), true),
+                ("2001:db8:10::7", Some(true), false),
+                ("2001:db8:99::7", Some(true), true),
+                ("2001:db8:11::7", Some(false), false),
+                ("2001:db8:7::8", Some(false), false),
+                ("2001:db8:8::7", Some(false), false),
+                ("2001:db8:8::8", None, false),
             ] {
-                // Linux itself, for a route in the table of the VRF, decides.
-                let (to, in_vrf) = if addr.contains(':') {
-                    ("2001:db8:9::/64", addr.starts_with("2001:db8:7:"))
+                let to = if addr.contains(':') {
+                    "2001:db8:9::/64"
                 } else {
-                    ("203.0.113.128/25", false)
+                    "203.0.113.128/25"
                 };
-                let dev = if in_vrf { "lan" } else { "wan" };
-                let mut row = vec!["route", "replace", to, "dev", dev, "src", addr];
-                row.extend(["table", "1000"]);
-                let taken = Command::new("ip").args(&row).status().unwrap().success();
-                let at = format!("{addr} {nonlocal}");
-                assert_eq!(address_on_host(ip(addr)), taken, "{at}");
-                assert!(expected.is_none_or(|expected| expected == taken), "{at}");
+                for (dev, table, expected) in [("wan", 1001, global), ("lan", 1000, Some(in_vrf))] {
+                    let id = table.to_string();
+                    let row = [
+                        "route", "replace", to, "dev", dev, "src", addr, "table", &id,
+                    ];
+                    let taken = Command::new("ip").args(row).status().unwrap().success();
+                    let at = format!("{addr} table {table} {nonlocal}");
+                    assert!(expected.is_none_or(|expected| expected == taken), "{at}");
+                    let found = runtime.block_on(address_on_host(handle, ip(addr), table));
+                    // Outside a VRF the route can also leave through an
+                    // interface in one, so that an IPv6 address there counts.
+                    let counts = taken || addr == "2001:db8:7::7";
+                    assert_eq!(found.unwrap(), counts, "{at}");
+                }
             }
         }
     }
@@ -24500,9 +24644,13 @@ metric = 200
                 "00000000000000000000000000000001 01 80 10 80       lo\n\
                  20010db8000700000000000000000007 02 40 00 {flags}     eth0\n"
             );
-            let ready_at = |addr: &str| ipv6_address_ready(&rows, addr.parse().unwrap());
+            let ready_at = |addr: &str| {
+                ipv6_address_ready(&rows, addr.parse().unwrap(), |name| name != "eth1")
+            };
             assert_eq!(ready_at("2001:db8:7::7"), ready, "{flags}");
             assert!(ready_at("::1") && !ready_at("2001:db8:7::8"));
+            let addr = "2001:db8:7::7".parse().unwrap();
+            assert!(!ipv6_address_ready(&rows, addr, |name| name == "lo"));
         }
     }
 
