@@ -524,6 +524,7 @@ impl BmpClient {
                 }
                 Ok(Err(_)) => {
                     self.record_control_drop("collector_bootstrap_complete", "channel_closed");
+                    self.record_error("BMP control channel closed");
                     if self
                         .close_generation_and_retry(
                             rx,
@@ -542,6 +543,8 @@ impl BmpClient {
                 }
                 Err(_) => {
                     self.record_control_drop("collector_bootstrap_complete", "channel_timeout");
+                    self.record_error("BMP control channel send timed out");
+                    warn!(collector = %addr, "BMP control channel send timed out");
                     if self
                         .close_generation_and_retry(
                             rx,
@@ -1844,6 +1847,7 @@ mod tests {
         let (control_tx, mut control_rx) = mpsc::channel(1);
         let control_fill_tx = control_tx.clone();
         let metrics = BgpMetrics::new();
+        let (status, guard) = status_handle_with_guard(&metrics, 7, addr);
         let client = BmpClient::new(
             BmpClientConfig {
                 collector_id: 7,
@@ -1855,7 +1859,8 @@ mod tests {
             "test".to_string(),
             control_tx,
             metrics.clone(),
-        );
+        )
+        .with_collector_status(guard);
         let handle = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -1895,6 +1900,10 @@ mod tests {
             tail.is_empty(),
             "live queue drained after completion timeout"
         );
+        assert_eq!(
+            status.snapshot()[0].last_error.as_deref(),
+            Some("BMP control channel send timed out")
+        );
         let drops = metrics
             .registry()
             .gather()
@@ -1913,6 +1922,62 @@ mod tests {
             .map(|metric| metric.get_counter().get_value())
             .sum::<f64>();
         assert!((drops - 1.0).abs() < f64::EPSILON);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn closed_control_channel_at_bootstrap_completion_shows_its_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+        let metrics = BgpMetrics::new();
+        let (status, guard) = status_handle_with_guard(&metrics, 7, addr);
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 7,
+                collector_addr: addr,
+                // The next attempt, which fails too, starts a second later.
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".to_string(),
+            "test".to_string(),
+            control_tx,
+            metrics.clone(),
+        )
+        .with_collector_status(guard);
+        let handle = tokio::spawn(client.run());
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let BmpControlEvent::CollectorConnected {
+            sender: _sender,
+            bootstrap,
+            ..
+        } = control_rx.recv().await.unwrap()
+        else {
+            panic!("expected connected");
+        };
+        drop(control_rx);
+        bootstrap
+            .send(crate::types::BmpCollectorBootstrap {
+                generation: 9,
+                messages: vec![],
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        let row = &status.snapshot()[0];
+        assert!(!row.connected);
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("BMP control channel closed")
+        );
+        assert!(
+            (control_drop_count(&metrics, "collector_bootstrap_complete", "channel_closed") - 1.0)
+                .abs()
+                < f64::EPSILON
+        );
         handle.abort();
     }
 
