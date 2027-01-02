@@ -495,6 +495,23 @@ class Driver(unittest.TestCase):
         del other["neighbors"][soak.SPARE]
         self.assertEqual(soak.restarted(m, other), {"127.0.0.32", soak.SPARE})
 
+    def test_rollback_keeps_the_closes_of_the_apply_before_it(self):
+        """With no row to roll back to, one operation removes a neighbor and then rolls something else back."""
+        driver = object.__new__(soak.Soak)
+        driver.model, driver.announced, driver.allowed = soak.base_model(), set(), {soak.SPARE, "127.0.0.31"}
+        del driver.model["neighbors"][soak.SPARE]
+        older = soak.copy.deepcopy(driver.model)
+        older["neighbors"]["127.0.0.31"]["hold_time"] = 60
+        rows = iter([[], [(1, older)]])
+        driver.older_rows = lambda: next(rows)
+        driver.op_apply = lambda r: driver.announced.add(soak.SPARE)
+        driver.plan = driver.adopt = lambda m: None
+        driver.note = lambda *rest: None
+        driver.remember_row = lambda: None
+        driver.daemon = SimpleNamespace(rbgp=lambda *args: (0, "", ""))
+        driver.op_rollback(soak.random.Random(1))
+        self.assertEqual(driver.announced, {soak.SPARE, "127.0.0.31"})
+
     def test_a_thread_that_ends_early_is_a_finding(self):
         driver, found = object.__new__(soak.Soak), []
         driver.find = lambda gate, text: found.append((gate, text))
