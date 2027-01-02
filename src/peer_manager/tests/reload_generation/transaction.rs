@@ -664,6 +664,41 @@ fn a_transaction_keeps_a_session_only_for_what_it_can_take_back() {
     );
 }
 
+/// The group gets another hold time, which one neighbor sets itself. That
+/// neighbor's new description does not cost it the session, in the transaction
+/// or in its undo, and the plan does not count it.
+#[tokio::test]
+async fn a_group_edit_that_a_neighbor_overrides_keeps_its_session() {
+    let own = "hold_time = 180";
+    let prior = config(10, 90, &[(KEPT, own), (OTHER, "")]);
+    let renamed = format!("{own}\ndescription = 'new'");
+    let next = config(10, 60, &[(KEPT, &renamed), (OTHER, ""), (ADDED, "")]);
+    for (from, to) in [(&prior, &next), (&next, &prior)] {
+        let mut diff = crate::config::diff_config(from, to);
+        diff.expect_transaction_resets();
+        assert_eq!(diff.session_reset_entries(), 1, "only the other member");
+    }
+    let mut harness = GenerationHarness::new(&prior);
+    let sessions = |harness: &GenerationHarness| {
+        [KEPT, OTHER].map(|address| harness.mgr.peers[&peer(address)].session_id())
+    };
+    let before = sessions(&harness);
+    on_trial(&mut harness, &next).await;
+    assert_eq!(state(&harness), fresh(&next));
+    let during = sessions(&harness);
+    assert_eq!(during[0], before[0]);
+    assert_ne!(during[1], before[1]);
+    begin(&mut harness).await;
+    let (outcome, _) = transact(&mut harness, &prior, true, File::Publish).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(state(&harness), fresh(&prior));
+    assert_eq!(sessions(&harness)[0], before[0]);
+    harness.shutdown().await;
+}
+
 /// Each neighbor takes its policy once, however many there are. The roster is
 /// published once, and exports are held and released together: once before the
 /// wait for the file, and once more, for none, at the end.
