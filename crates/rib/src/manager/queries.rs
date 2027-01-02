@@ -1498,6 +1498,85 @@ impl RibManager {
         let _ = reply.send((routes, next));
     }
 
+    /// Explain one RD+prefix VPN best-path decision in a single actor turn.
+    pub(super) fn handle_explain_vpn_best_path(
+        &mut self,
+        nlri_key: rustbgpd_wire::VpnRouteKey,
+        reply: tokio::sync::oneshot::Sender<Option<ExplainBestPath>>,
+    ) {
+        use crate::best_path::{BestPathReason, ranked_reason_detail};
+        use crate::loc_rib::{vpn_cmp_chain_with_reason as compare, vpn_explain_route as view};
+        let paths = || {
+            self.ribs
+                .values()
+                .flat_map(|rib| rib.iter_vpn_for_nlri(&nlri_key))
+        };
+        let winner = paths()
+            .filter(|r| crate::srv6::vpn_eligible(r))
+            .min_by(|a, b| compare(a, b, None).0);
+        let best = winner.map(view);
+        let mut candidates = Vec::new();
+        let mut second = None;
+        for path in paths() {
+            if winner.is_some_and(|w| (w.peer, w.path_id) == (path.peer, path.path_id)) {
+                continue;
+            }
+            let route = view(path);
+            let ((vs_best_ordering, vs_best_reason), vs_best_detail) =
+                match winner.zip(best.as_ref()) {
+                    Some((w, selected)) if crate::srv6::vpn_eligible(path) => {
+                        if second.is_none_or(|r| compare(path, r, None).0.is_lt()) {
+                            second = Some(path);
+                        }
+                        let d = compare(path, w, None);
+                        (d, ranked_reason_detail(d, &route, selected))
+                    }
+                    _ => (
+                        (std::cmp::Ordering::Greater, BestPathReason::Srv6SidInvalid),
+                        crate::srv6::INVALID_DETAIL.to_string(),
+                    ),
+                };
+            candidates.push(crate::update::BestPathCandidate {
+                route,
+                aspa_invalid_hop: None,
+                vs_best_reason,
+                vs_best_ordering,
+                advertised_path_id: 0,
+                vs_best_detail,
+                multipath: crate::best_path::MultipathEligibility::None,
+            });
+        }
+        let (best_reason, best_reason_detail) =
+            if let (Some(w), Some(selected), Some(other)) = (winner, best.as_ref(), second) {
+                let d = compare(w, other, None);
+                (Some(d.1), ranked_reason_detail(d, selected, &view(other)))
+            } else {
+                (None, String::new())
+            };
+        let Some(prefix) = best
+            .as_ref()
+            .or_else(|| candidates.first().map(|c| &c.route))
+            .map(|r| r.prefix)
+        else {
+            let _ = reply.send(None);
+            return;
+        };
+        let explanation = ExplainBestPath {
+            peer_scope: crate::PeerScope::capture(),
+            prefix,
+            best,
+            best_aspa_invalid_hop: None,
+            candidates,
+            peer: None,
+            orr_vantage: None,
+            add_path_send_max: 0,
+            best_reason,
+            best_reason_detail,
+            validation_ranking: crate::best_path::ValidationRanking::Off,
+        };
+        let _ = reply.send(Some(explanation));
+    }
+
     pub(super) fn handle_query_vpn_routes_page(
         &self,
         scope: RouteQueryScope,

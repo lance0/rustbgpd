@@ -2244,9 +2244,15 @@ impl Serialize for JsonExplainBestPathRef<'_> {
         if !resp.orr_vantage.is_empty() {
             len += 1;
         }
+        if !resp.route_distinguisher.is_empty() {
+            len += 1;
+        }
         len += usize::from(resp.rank_by_validation.is_some());
 
         let mut map = serializer.serialize_map(Some(len))?;
+        if !resp.route_distinguisher.is_empty() {
+            map.serialize_entry("route_distinguisher", &resp.route_distinguisher)?;
+        }
         map.serialize_entry("prefix", &JsonExplainPrefix(resp))?;
         if peer_scoped {
             map.serialize_entry("peer_address", &resp.peer_address)?;
@@ -2395,8 +2401,12 @@ fn print_explain_best_path(
         return Ok(());
     }
 
+    let rd = match resp.route_distinguisher.as_str() {
+        "" => String::new(),
+        id => format!("RD {id} "),
+    };
     outln!(
-        "Best-path explanation for {}/{}",
+        "Best-path explanation for {rd}{}/{}",
         resp.prefix,
         resp.prefix_length
     )?;
@@ -2542,6 +2552,7 @@ pub async fn explain_best_path(
     connection: Connection,
     prefix: &str,
     peer: Option<&str>,
+    rd: Option<&str>,
     json: bool,
 ) -> Result<(), CliError> {
     let (addr, len) = output::parse_prefix(prefix).map_err(CliError::Argument)?;
@@ -2552,10 +2563,16 @@ pub async fn explain_best_path(
             prefix: addr,
             prefix_length: len,
             peer_address: peer.unwrap_or_default().to_string(),
+            rd: rd.unwrap_or_default().to_string(),
         }),
     )
     .await?
     .into_inner();
+    if rd.is_some() && resp.route_distinguisher.is_empty() {
+        return Err(CliError::Rpc(
+            "daemon does not support VPN best-path explain".into(),
+        ));
+    }
     print_explain_best_path(resp, json)
 }
 
@@ -4522,7 +4539,7 @@ mod tests {
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
 
-        explain_best_path(connection, "203.0.113.0/24", None, true)
+        explain_best_path(connection, "203.0.113.0/24", None, None, true)
             .await
             .unwrap();
 
@@ -4547,6 +4564,7 @@ mod tests {
             connection,
             "203.0.113.0/24",
             Some("fe80:0:0:0:0:0:0:1%eth0"),
+            None,
             true,
         )
         .await
@@ -6526,6 +6544,7 @@ mod tests {
                     advertised_path_id: 0,
                 },
             ],
+            route_distinguisher: String::new(),
         };
 
         let direct = serde_json::to_string_pretty(&explain_best_path_to_json(&resp)).unwrap();
@@ -6618,6 +6637,7 @@ mod tests {
             orr_vantage: String::new(),
             best_reason: "higher_local_pref".to_string(),
             best_reason_detail: "local_pref 200 > 100".to_string(),
+            route_distinguisher: String::new(),
         };
         let out = explain_best_path_to_json(&resp);
         let v: serde_json::Value = serde_json::to_value(&out).unwrap();
@@ -6674,6 +6694,7 @@ mod tests {
             orr_vantage: String::new(),
             best_reason: "higher_local_pref".to_string(),
             best_reason_detail: "local_pref 200 > 100".to_string(),
+            route_distinguisher: String::new(),
         };
         let out = explain_best_path_to_json(&resp);
         let v: serde_json::Value = serde_json::to_value(&out).unwrap();
@@ -6721,6 +6742,7 @@ mod tests {
             orr_vantage: "10.0.1.99".to_string(),
             best_reason: "higher_local_pref".to_string(),
             best_reason_detail: "local_pref 200 > 100".to_string(),
+            route_distinguisher: String::new(),
         };
         let out = explain_best_path_to_json(&resp);
         let v: serde_json::Value = serde_json::to_value(&out).unwrap();
@@ -6757,6 +6779,7 @@ mod tests {
             orr_vantage: String::new(),
             best_reason: "higher_local_pref".to_string(),
             best_reason_detail: "local_pref 200 > 100".to_string(),
+            route_distinguisher: String::new(),
         };
         let out = explain_best_path_to_json(&resp);
         let v: serde_json::Value = serde_json::to_value(&out).unwrap();

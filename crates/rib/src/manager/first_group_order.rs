@@ -204,6 +204,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::QueryFlowSpecRoutesPage { .. }
         | RibUpdate::QueryReceivedFlowSpecRoutesPage { .. }
         | RibUpdate::ExplainEvpnRoute { .. }
+        | RibUpdate::ExplainVpnBestPath { .. }
         | RibUpdate::QueryEvpnRemoteMacs { .. }
         | RibUpdate::QueryEvpnRoutes { .. }
         | RibUpdate::QueryEvpnSessionsSynced { .. }

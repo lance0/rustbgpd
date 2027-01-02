@@ -2915,39 +2915,53 @@ pub(crate) fn vpn_cmp_chain(
     b: &VpnRibRoute,
     orr_costs: Option<(Option<u64>, Option<u64>)>,
 ) -> Ordering {
-    let rank = |r: &VpnRibRoute| r.status.rank(r.attributes.summary().llgr_rank);
-    let cmp = rank(a).cmp(&rank(b));
-    if cmp != Ordering::Equal {
-        return cmp;
-    }
+    vpn_cmp_chain_with_reason(a, b, orr_costs).0
+}
 
-    // The attribute steps read the sets' cached selection summaries, which
-    // hold the first matching attribute and the comparator's defaults.
+/// [`vpn_cmp_chain`] with the decisive step, in the unicast
+/// [`BestPathReason`](crate::best_path::BestPathReason) vocabulary.
+pub(crate) fn vpn_cmp_chain_with_reason(
+    a: &VpnRibRoute,
+    b: &VpnRibRoute,
+    orr_costs: Option<(Option<u64>, Option<u64>)>,
+) -> (Ordering, crate::best_path::BestPathReason) {
+    use crate::best_path::BestPathReason as R;
     let (sa, sb) = (a.attributes.summary(), b.attributes.summary());
+    let (rank_a, rank_b) = (a.status.rank(sa.llgr_rank), b.status.rank(sb.llgr_rank));
+    let cmp = rank_a.cmp(&rank_b);
+    if cmp != Ordering::Equal {
+        let reason = if (rank_a ^ rank_b) & crate::route::PathStatus::DOWN != 0 {
+            R::NextHopUnreachable
+        } else {
+            let loser = if cmp.is_lt() { b } else { a };
+            crate::best_path::stale_tier_reason(loser.status.is_llgr_stale())
+        };
+        return (cmp, reason);
+    }
 
     let cmp = sb.local_pref.cmp(&sa.local_pref);
     if cmp != Ordering::Equal {
-        return cmp;
+        return (cmp, R::HigherLocalPref);
     }
 
     let cmp = sa.as_path_len.cmp(&sb.as_path_len);
     if cmp != Ordering::Equal {
-        return cmp;
+        return (cmp, R::ShorterAsPath);
     }
 
     let cmp = sa.origin.cmp(&sb.origin);
     if cmp != Ordering::Equal {
-        return cmp;
+        return (cmp, R::LowerOrigin);
     }
 
     let cmp = sa.med.cmp(&sb.med);
     if cmp != Ordering::Equal {
-        return cmp;
+        return (cmp, R::LowerMed);
     }
 
     let cmp = b.is_ebgp().cmp(&a.is_ebgp());
     if cmp != Ordering::Equal {
-        return cmp;
+        return (cmp, R::EbgpOverIbgp);
     }
 
     // RFC 9107 ORR interior cost to NEXT_HOP — only when the caller
@@ -2962,20 +2976,20 @@ pub(crate) fn vpn_cmp_chain(
             (None, None) => Ordering::Equal,
         };
         if cmp != Ordering::Equal {
-            return cmp;
+            return (cmp, R::OrrInteriorCost);
         }
     }
 
-    if let Some((cmp, _)) = compare_bgp_identifier(
+    if let Some(decided) = compare_bgp_identifier(
         (a.origin_type, sa.originator_id, a.peer_router_id),
         (b.origin_type, sb.originator_id, b.peer_router_id),
     ) {
-        return cmp;
+        return decided;
     }
 
     let cmp = sa.cluster_list_len.cmp(&sb.cluster_list_len);
     if cmp != Ordering::Equal {
-        return cmp;
+        return (cmp, R::ShorterClusterList);
     }
 
     // Lowest peer address, then inbound Add-Path identifier, then the
@@ -2983,7 +2997,7 @@ pub(crate) fn vpn_cmp_chain(
     // can hold several otherwise-tied routes. The identifier has no
     // preference semantics (RFC 7911 §2); it only makes the order total,
     // independent of candidate order.
-    crate::best_path::peer_tiebreak((a.peer, a.path_id), (b.peer, b.path_id)).0
+    crate::best_path::peer_tiebreak((a.peer, a.path_id), (b.peer, b.path_id))
 }
 
 /// The chain as it read the attribute list on every comparison: the
@@ -3069,6 +3083,29 @@ pub(crate) fn vpn_stale_rank(route: &VpnRibRoute) -> u8 {
     crate::best_path::stale_tier(route.status.is_llgr_stale(), || {
         route.attributes.summary().llgr_stale()
     })
+}
+
+/// Unicast view of one VPN route, so existing best-path explanation output and
+/// reason wording serve VPNv4/VPNv6 without a second word table.
+pub(crate) fn vpn_explain_route(route: &VpnRibRoute) -> Route {
+    Route {
+        prefix: route.inner_prefix(),
+        next_hop: route.next_hop,
+        link_local_next_hop: route.link_local_next_hop,
+        next_hop_scope: route.next_hop_scope.clone(),
+        peer: route.peer,
+        attributes: std::sync::Arc::clone(&route.attributes),
+        received_at: crate::route::ReceivedAt::from_instant(route.received_at),
+        origin_type: route.origin_type,
+        peer_router_id: route.peer_router_id,
+        is_stale: route.is_stale,
+        status: route.status,
+        path_id: route.path_id,
+        validation_state: rustbgpd_wire::RpkiValidation::NotFound,
+        aspa_state: rustbgpd_wire::AspaValidation::Unknown,
+        received_as_path: None,
+        aspa_context: crate::route::AspaContextId::DEFAULT,
+    }
 }
 
 #[cfg(test)]

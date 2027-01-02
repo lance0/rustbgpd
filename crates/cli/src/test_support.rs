@@ -2657,6 +2657,7 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
             orr_vantage: String::new(),
             best_reason: "higher_local_pref".to_string(),
             best_reason_detail: "local_pref 200 > 100".to_string(),
+            route_distinguisher: String::new(),
         }))
     }
 
@@ -2710,6 +2711,7 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
                 orr_vantage: String::new(),
                 best_reason: "higher_local_pref".to_string(),
                 best_reason_detail: "local_pref 200 > 100".to_string(),
+                route_distinguisher: String::new(),
             });
         Ok(Response::new(response))
     }

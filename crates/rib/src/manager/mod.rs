@@ -5741,6 +5741,7 @@ impl RibManager {
             | RibUpdate::QueryVpnRoutesPage { .. }
             | RibUpdate::QueryVpnBest { .. }
             | RibUpdate::QueryVpnBestPage { .. }
+            | RibUpdate::ExplainVpnBestPath { .. }
             | RibUpdate::QueryLabeledRoutesPage { .. } => false,
             // Everything else reads primary state. The import-rollback
             // confirmation is handled at admission by `handle_update`: it is
@@ -8709,6 +8710,9 @@ impl RibManager {
             }
             RibUpdate::QueryVpnBestPage { after, reply } => {
                 self.handle_query_vpn_best_page(after, reply);
+            }
+            RibUpdate::ExplainVpnBestPath { nlri_key, reply } => {
+                self.handle_explain_vpn_best_path(nlri_key, reply);
             }
             RibUpdate::QueryLabeledRoutesPage {
                 scope,
