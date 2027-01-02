@@ -815,6 +815,44 @@ class ReleaseInstallContractTest(unittest.TestCase):
             contract.check_systemd_core_isolation(errors, unit, packaged=channel == "package")
             self.assertEqual(errors, [])
 
+    def test_openrc_service_runs_every_command_as_the_daemon(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            tool = Path(root, "start-stop-daemon")
+            tool.write_text('#!/bin/sh\necho "name=${RC_SVCNAME-none}"\nprintf "%s\\n" "$@"\n')
+            tool.chmod(0o755)
+            service = (
+                f". {shlex.quote(str(ROOT / contract.OPENRC_SERVICE))}\n"
+                "ebegin() { :; }; eend() { return $1; }; ewarn() { echo WARN; }\n"
+            )
+            env = {
+                "PATH": f"{root}:{os.environ['PATH']}",
+                "RC_SVCNAME": "rustbgpd",
+                "RUSTBGPD_BIN": "/opt/my bin/rustbgpd",
+                "RUSTBGPD_CAPABILITIES": "^cap_net_raw",
+            }
+
+            def sh(script: str, **extra: str) -> list[str]:
+                return subprocess.run(
+                    ["sh", "-c", service + script], env=env | extra,
+                    text=True, capture_output=True, check=True,
+                ).stdout.splitlines()
+
+            # No --pidfile: start-stop-daemon deletes the file that it names.
+            identity = [
+                "name=none", "--start", "--user", "rustbgpd:rustbgpd", "--capabilities", "^cap_net_raw",
+                "--no-new-privs", "--umask", "0077", "--exec", "/opt/my bin/rustbgpd", "--",
+            ]
+            release = ["--release-core-isolation", "--runtime-state-dir", "/var/lib/rustbgpd"]
+            self.assertEqual(sh("checkconfig"), [*identity, "--check", "/etc/rustbgpd/config.toml"])
+            self.assertEqual(sh("release"), [*identity, *release])
+            self.assertEqual(sh("stop_post"), [*identity, *release])
+            # supervise-daemon evaluates these as shell text, and logs to
+            # /dev/null without a logger or a file.
+            shown = 'eval "set -- $command"; echo "$#:$1"; echo "${output_logger-}"; echo "${error_logger-}"'
+            logger = "logger -t rustbgpd -p daemon.info"
+            self.assertEqual(sh(shown), ["1:/opt/my bin/rustbgpd", logger, logger])
+            self.assertEqual(sh(shown, output_log="/var/log/out")[1:], ["", logger])
+
     def test_restart_notice_checks_each_running_units_state_and_socket(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)
