@@ -39,6 +39,8 @@ class CandidateRunTests(unittest.TestCase):
             "output": mock.Mock(return_value="v0.90.4"),
             "build": mock.Mock(side_effect=self.fake_build),
             "contract": mock.Mock(return_value="0 promises, 0 named tests"),
+            "named_tests": mock.Mock(return_value="3 named tests"),
+            "fib_netns": mock.Mock(return_value="12 namespace tests"),
             "histories": mock.Mock(return_value="12 histories with gRPC edits"),
             "upgrade_history": mock.Mock(return_value="jump and staged"),
             "lab": mock.Mock(return_value="completed"),

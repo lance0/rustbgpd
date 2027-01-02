@@ -150,6 +150,61 @@ def promises():
     return tests, len(rows)
 
 
+# Release checks beyond the v1 promises. Keep the target with each test so
+# Cargo builds it once, even when a lab and a promise share an executable.
+FEATURE_TESTS = {
+    "rustbgpd:bin:rustbgpd": {
+        "a_vrf_remembers_its_own_forwarding_loss",
+        "a_neighbor_of_a_vrf_without_a_rib_reaches_no_table",
+        "a_full_vrf_rib_delays_no_other_table",
+        "loss_requires_two_hundred_ms_and_recovery_about_five_seconds",
+        "reader_failure_preserves_last_answer_without_renewing_its_age",
+        "qualified_underlay_needs_a_usable_non_bgp_cover_at_the_watched_length",
+        "main_table_names_all_missing_settings_at_once",
+        "fib_tables_resolve_via_table_change_is_hot_applied_and_transactional",
+        "reload_applies_srv6_enable_and_disable_without_sessions",
+        "reload_applies_srv6_live_bindings_without_restart",
+        "reload_pins_srv6_underlay_device_and_reports_it_on_a_second_reload",
+        "srv6_locator_layout_change_is_live_and_new_vrf_uses_new_prefix",
+        "srv6_locator_reassignment_is_live",
+        "an_abort_takes_back_a_mixed_edit",
+        "a_timeout_takes_back_a_mixed_edit",
+        "a_refused_save_takes_back_a_mixed_edit",
+    },
+    "rustbgpd-rib:lib": {
+        "next_hop_order_precedes_retention_and_validation",
+        "next_hop_vpn_rank_preserves_labels_and_sole_down_exports",
+        "next_hop_orr_add_path_limit_omits_the_closest_down_exit",
+        "post_live_unicast_and_policy_withdrawal_emit_post_policy_attributes",
+        "post_vpn_announce_and_withdraw_carry_path_id",
+    },
+    "rustbgpd-bmp:lib": {
+        "live_unchanged_collector_keeps_connection_and_sibling_gets_nothing",
+        "live_collector_connected_gauge_and_status_follow_live_changes",
+        "rib_in_post_route_monitoring_reaches_only_post_collectors_with_l_flag",
+    },
+    "rustbgpd-api:lib": {"next_hops_cross_empty_filtered_page"},
+    "rustbgpctl:test:nexthop": {
+        "nexthop_follows_pages_and_keeps_resolver_tables_in_json",
+        "nexthop_shows_disabled_tracking_and_lists_recursive_entries",
+        "nexthop_rejects_a_repeated_page_token",
+    },
+    "rustbgpctl:test:config_import": {
+        "frr_network_becomes_a_networks_entry",
+        "frr_bmp_targets_translate",
+        "frr_rpki_caches_translate",
+        "frr_bfd_follows_the_session_that_frr_starts",
+        "frr_mixed_transports_and_interface_overrides_do_not_inherit_the_wrong_bind",
+    },
+    "rustbgpd:test:config_import_emitted_check": {"new_import_mappings_pass_strict_check"},
+    "py:test_check_release_install_contract": {
+        "test_openrc_service_runs_every_command_as_the_daemon",
+        "test_destructive_mutations_fail",
+        "test_tarball_failure_branches_must_exit",
+    },
+}
+
+
 def build(root, tests, binaries):
     # Integration targets make Cargo emit both real executables alongside
     # the test harnesses. Use this invocation's artifacts, never a target glob.
@@ -189,7 +244,11 @@ def contract_review():
 
 
 def contract(root, tests, count, binaries):
-    errors = contract_review()
+    result = named_tests(root, tests, binaries, contract_review())
+    return f"{count} promises, {result}"
+
+
+def named_tests(root, tests, binaries, errors):
     for target, names in tests.items():
         log = root / (target.replace(":", "-") + ".log")
         try:
@@ -226,7 +285,7 @@ def contract(root, tests, count, binaries):
     (root / "contract.log").write_text("\n".join(errors))
     if errors:
         raise ValueError(f"{errors[0]} (see contract.log)")
-    return f"{count} promises, {sum(map(len, tests.values()))} named tests"
+    return f"{sum(map(len, tests.values()))} named tests"
 
 
 @contextmanager
@@ -367,8 +426,26 @@ SRV6_LABS = ("srv6-vpn-edge-frr", "srv6-vpn-edge-rr", "srv6-usid-frr", "srv6-pac
 NETNS_TESTS = {"srv6": ("srv6_inner", "forwarded_inner"), "vrf_routes": ("vrf_routes_inner",),
                "replaced_vrf": ("srv6_edge::tests::netns_replaced_vrf_inner",),
                "locator_change": ("srv6_edge::imports::tests::netns_locator_change_inner",)}
+FIB_TESTS = tuple("fib_runtime::tests::" + name for name in (
+    "netns_vrf_route_waits_for_a_gateway_inside_the_vrf",
+    "netns_general_unicast_fib_finds_a_source_in_a_vrf",
+    "netns_general_unicast_fib_preferred_source_follows_the_address",
+    "netns_general_unicast_fib_main_table_history_leaves_other_rows_alone",
+    "netns_general_unicast_fib_main_table_keeps_the_neighbor_reachable",
+    "netns_general_unicast_fib_main_table_has_one_writer",
+    "main_protection::netns_main_table_keeps_the_paths_of_neighbors_and_next_hops",
+    "recursive::netns_recursive_next_hops",
+    "recursive::netns_recursive_refused_edit_still_follows_the_kernel",
+    "recursive::netns_recursive_own_cover_and_exact_links",
+    "recursive::netns_recursive_main_table_gives_way_during_group_changes",
+    "recursive::netns_tracking_route_and_link_wakes",
+))
 NETNS_IMAGE = os.getenv("IMAGE_TAG") or "rustbgpd-netns-tests:latest"
 LABS = {
+    "vrf-neighbors": (["bash", INTEROP / "scripts/lab-vrf-neighbors.sh"], r"^(\d+) checks passed$"),
+    "networks-frr": (["bash", INTEROP / "scripts/lab-networks-frr.sh"], r"^(\d+) checks passed; artifacts in .+$"),
+    "fib-recursive-next-hops": (["bash", INTEROP / "scripts/lab-fib-recursive-next-hops.sh"],
+                                r"^(initial|moved): 10000 routes via (\S+), \d+ ms since observing OSPF route$"),
     "srv6-netns": (["bash", "crates/evpn-linux/tests/docker/run-netns-tests.sh"], r"^test {} \.\.\. ok$"),
     **{name: (["bash", INTEROP / f"scripts/lab-{name}.sh"], r"^ALL PASS \([1-9]\d* checks\); artifacts: .+$")
        for name in SRV6_LABS},
@@ -410,6 +487,11 @@ BIRD_LAB = ("python:3-slim", MONITORING["BIRD"])
 SRV6_FRR = (os.getenv("FRR_IMAGE") or
             "quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2")
 LAB_IMAGES = {
+    "fib-netns": (NETNS_IMAGE,),
+    "vrf-neighbors": (SRV6_RUNTIME, os.getenv("VRF_FRR_IMAGE") or "frr-run:trixie-10.7.1",
+                      os.getenv("BIRD_IMAGE") or "bird:v3.4.1-m101"),
+    "networks-frr": (SRV6_RUNTIME, SRV6_FRR),
+    "fib-recursive-next-hops": (SRV6_RUNTIME, SRV6_FRR),
     "srv6-netns": (NETNS_IMAGE,),
     **{name: (SRV6_RUNTIME, SRV6_FRR) if name.endswith("-frr") else (SRV6_RUNTIME,)
        for name in SRV6_LABS},
@@ -431,6 +513,23 @@ LAB_IMAGES = {
 }
 
 
+def fib_netns(root, binaries, images):
+    image(NETNS_IMAGE, images)
+    # Use the candidate test executable, not a second build of every daemon
+    # integration target. Only the child in the namespace uses pretty output:
+    # the parent can report success even when the namespace gate is closed.
+    binary = binaries["rustbgpd:bin:rustbgpd"][0]
+    text = run(root / "fib-netns.log", [
+        "docker", "run", "--rm", "--pull", "never", "--network", "none",
+        "--cap-add=NET_ADMIN", "--cap-add=SYS_ADMIN", "--security-opt", "apparmor=unconfined",
+        "-e", "EVPN_LINUX_NETNS=1", "-v", f"{binary}:/fib-tests:ro", NETNS_IMAGE,
+        "/fib-tests", "--nocapture", "--format", "terse", "--test-threads=1", "--exact", *FIB_TESTS,
+    ])
+    for test in FIB_TESTS:
+        require(text, rf"^test {re.escape(test)} \.\.\. ok$", test)
+    return f"{len(FIB_TESTS)} namespace tests"
+
+
 def lab(root, name, folder, images):
     for ref in LAB_IMAGES.get(name, ()):
         image(ref, images)
@@ -438,9 +537,12 @@ def lab(root, name, folder, images):
         env = tool_environment(tmp, "cargo", CARGO)
         env.update(BIN=str(folder), BIN_DIR=str(folder), PROFILE="debug",
                    RUSTBGPD_BIN=str(folder / "rustbgpd"), PYTHONDONTWRITEBYTECODE="1")
-        if name in SRV6_LABS:
+        if name in (*SRV6_LABS, "networks-frr", "fib-recursive-next-hops", "vrf-neighbors"):
             env.update(RBGP_BIN=str(folder / "rbgp"), RB_IMAGE=SRV6_RUNTIME, FRR_IMAGE=SRV6_FRR,
                        LAB_MODE="full", KEEP_LAB="0", ARTIFACT_DIR=str(root / name))
+        if name == "vrf-neighbors":
+            _, frr, bird = LAB_IMAGES[name]
+            env.update(FRR_IMAGE=frr, BIRD_IMAGE=bird, WITH_RELOADS="0")
         if name.startswith("exchange-"):
             run(root / f"{name}-build.log", ["cargo", "build", "--locked", "-p", "rs-config-render"])
         command, marker = LABS[name]
@@ -472,6 +574,21 @@ def lab(root, name, folder, images):
         require_count(text, marker, name, OBSERVER_QUIET_FLOOR)
     else:
         require(text, marker, name)
+    if name in ("vrf-neighbors", "networks-frr"):
+        minimum = 25 if name == "vrf-neighbors" else 8
+        require_count(text, marker, name, minimum)
+        passes = re.findall(r"^PASS: (.+)$", text, re.M)
+        if len(set(passes)) != len(passes) or re.findall(marker, text, re.M) != [str(len(passes))]:
+            raise ValueError(f"incomplete {name}")
+    if name == "fib-recursive-next-hops":
+        stages = [("initial", "10.99.1.2"), ("moved", "10.99.2.2")]
+        if re.findall(marker, text, re.M) != stages:
+            raise ValueError(f"incomplete {name}")
+        for stage, gateway in stages:
+            view = json.loads((root / name / f"{stage}.json").read_text())
+            route = view["routes"][0]
+            if view["total_count"] != 10000 or route["state"] != "installed" or route["next_hops"] != [gateway]:
+                raise ValueError(f"wrong {stage} FIB view")
     if name == "flowspec-histories":
         require_count(text, r"^PREFLIGHT invalid=(\d+) token=ok$", "FlowSpec input checks",
                       FLOW_SPEC_INVALID_FLOOR)
@@ -790,7 +907,7 @@ def dispatch(stack):
     groups = {"models": ["check-model-functions", *recipes], "manual": list(manual),
               "upgrades": [*upgrades, "upgrade-history"],
               **{mode: [key for key, (_, m) in comparisons.items() if m == mode] for mode in ("tables", "sessions")}}
-    groups["labs"] = ["histories", *groups["upgrades"], *comparisons, *LABS]
+    groups["labs"] = ["feature-tests", "fib-netns", "histories", *groups["upgrades"], *comparisons, *LABS]
     labs = ["contract", *groups["labs"]]
     names = ["build", *labs, *groups["models"], *manual]
     groups["soaks"] = list(SOAKS)
@@ -888,6 +1005,7 @@ def dispatch(stack):
     if not selected:
         return verdict(args.commit, scope, {out: rows})
     binaries = {}
+    targets = tests.keys() | FEATURE_TESTS.keys() if "feature-tests" in selected else tests.keys()
     root = Path(tempfile.mkdtemp(prefix="checks-", dir=out))
     for name in selected:
         old = rows[name]
@@ -947,7 +1065,7 @@ def dispatch(stack):
             # Discover artifacts again without counting a warm Cargo lookup
             # as a second qualification of the already passed build.
             try:
-                build(root, tests, binaries)
+                build(root, targets, binaries)
                 clean(args.commit)
             except Exception as exc:
                 old = rows["build"].copy()
@@ -955,7 +1073,7 @@ def dispatch(stack):
                 save("build", result="FAIL", reason=str(exc), seconds=0,
                      logs=root.name, previous=[*history, old])
         elif "build" in selected:
-            record("build", build, root, tests, binaries)
+            record("build", build, root, targets, binaries)
         for name in selected:
             if name in labs:
                 if rows["build"]["result"] != "PASS":
@@ -964,6 +1082,12 @@ def dispatch(stack):
                 binary = binaries["rustbgpd"][0]
                 if name == "contract":
                     record(name, contract, root, tests, count, binaries)
+                elif name == "feature-tests":
+                    folder = root / name
+                    folder.mkdir()
+                    record(name, named_tests, folder, FEATURE_TESTS, binaries, [])
+                elif name == "fib-netns":
+                    record(name, fib_netns, root, binaries, images)
                 elif name == "histories":
                     record(name, histories, root, binary.parent)
                 elif name == "upgrade-history":
