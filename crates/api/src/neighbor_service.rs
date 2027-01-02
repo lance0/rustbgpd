@@ -8395,6 +8395,7 @@ mod tests {
         let vrf_ribs = crate::rib_service::VrfRibs::default();
         for (name, summaries) in [("blue", blue_tx), ("red", red_tx)] {
             let lanes = crate::rib_service::VrfRibLanes {
+                fib: std::sync::Arc::default(),
                 queries: mpsc::channel(1).0,
                 summaries,
                 readiness: mpsc::channel(1).0,

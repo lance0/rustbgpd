@@ -3797,6 +3797,9 @@ message ListBlackholeDiscardsResponse {
 }
 
 message ListFibRoutesRequest {
+  // Named plain VRF. Absent selects global tables. Check the response scope:
+  // a daemon that predates this field ignores it and returns global routes.
+  optional string vrf = 9;
   // Optional exact table-name filter. Empty = all configured FIB tables.
   string table_name = 1;
   // Optional state filter. UNSPECIFIED = all states.
@@ -3896,6 +3899,8 @@ message FibRouteStatus {
 }
 
 message ListFibRoutesResponse {
+  // The VRF actually queried; absent for global tables and on older daemons.
+  optional string vrf = 4;
   repeated FibRouteStatus routes = 1;
   // Decimal offset for the next page when explicit pagination is active.
   string next_page_token = 2;
@@ -6580,7 +6585,7 @@ message HealthResponse {
   // state each session publishes on every FSM transition (no per-session
   // query). A session that has ended is not counted.
   uint32 active_peers = 3;
-  // Best routes across all families in the last completed Loc-RIB view.
+  // Best routes across all families in the last completed global Loc-RIB view.
   uint32 total_routes = 4;
   // Daemon package version (e.g. "0.50.0"). Empty when answered by a
   // daemon predating the field.
@@ -6590,6 +6595,14 @@ message HealthResponse {
   // and while no table is configured.
   // It does not change `healthy`, which is about BGP.
   string fib_tables_error = 6;
+  // Plain VRFs, sorted by name. Not part of total_routes or the health verdict.
+  repeated VrfRouteCount vrf_routes = 7;
+}
+
+message VrfRouteCount {
+  string name = 1;
+  // Best routes in this VRF's Loc-RIB. Absent if the RIB did not answer.
+  optional uint64 total_routes = 2;
 }
 
 message MetricsRequest {}
@@ -7327,4 +7340,7 @@ message VrfState {
   repeated uint32 functions = 18;
   // SID behavior: `dt46` or `per_family`.
   string sid_behavior = 19;
+  // Installed unicast rows in this plain VRF's `[[fib_tables]]` snapshot.
+  // Absent without a table writer, for SRv6 VRFs and on older daemons.
+  optional uint64 fib_installed_routes = 20;
 }

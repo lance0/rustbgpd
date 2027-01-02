@@ -1272,6 +1272,7 @@ mod tests {
                 active_peers: neighbors.len() as u32,
                 total_routes: 0,
                 daemon_version: String::new(),
+                vrf_routes: Vec::new(),
                 fib_tables_error: String::new(),
             }),
             health_fresh: true,

@@ -231,12 +231,25 @@ fn rpki_cache_values(
     Some(samples)
 }
 
+pub(super) fn vrf_routes(resp: &crate::proto::HealthResponse) -> BTreeMap<String, Option<u64>> {
+    resp.vrf_routes
+        .iter()
+        .map(|row| (row.name.clone(), row.total_routes))
+        .collect()
+}
+
+pub(super) fn vrf_count(row: &crate::proto::VrfRouteCount) -> String {
+    row.total_routes
+        .map_or_else(|| "unavailable".into(), |count| count.to_string())
+}
+
 fn json_health(resp: &crate::proto::HealthResponse) -> JsonHealth {
     JsonHealth {
         healthy: resp.healthy,
         uptime_seconds: resp.uptime_seconds,
         active_peers: resp.active_peers,
         total_routes: resp.total_routes,
+        vrf_routes: vrf_routes(resp),
         daemon_version: (!resp.daemon_version.is_empty()).then(|| resp.daemon_version.clone()),
         fib_tables_error: (!resp.fib_tables_error.is_empty())
             .then(|| resp.fib_tables_error.clone()),
@@ -279,7 +292,10 @@ pub async fn health(connection: Connection, json: bool, liveness: bool) -> Resul
             output::format_duration(resp.uptime_seconds)
         )?;
         outln!("Established peers: {}", resp.active_peers)?;
-        outln!("Routes:            {}", resp.total_routes)?;
+        outln!("Routes (global):   {}", resp.total_routes)?;
+        for row in &resp.vrf_routes {
+            outln!("Routes (VRF {}): {}", row.name, vrf_count(row))?;
+        }
         // The running process, which can differ from the binary on disk
         // after a package upgrade without a restart.
         if !resp.daemon_version.is_empty() {
@@ -509,6 +525,16 @@ mod tests {
             uptime_seconds: u64::MAX,
             active_peers: 17,
             total_routes: 19,
+            vrf_routes: vec![
+                crate::proto::VrfRouteCount {
+                    name: "blue".into(),
+                    total_routes: Some(0),
+                },
+                crate::proto::VrfRouteCount {
+                    name: "red".into(),
+                    total_routes: None,
+                },
+            ],
             daemon_version: "test-version".into(),
             fib_tables_error: "no CAP_NET_ADMIN".into(),
         };
@@ -516,6 +542,7 @@ mod tests {
             serde_json::to_value(json_health(&state)).unwrap(),
             serde_json::json!({
                 "healthy": false, "uptime_seconds": u64::MAX, "active_peers": 17, "total_routes": 19,
+                "vrf_routes": { "blue": 0, "red": null },
                 "daemon_version": "test-version", "fib_tables_error": "no CAP_NET_ADMIN"
             })
         );

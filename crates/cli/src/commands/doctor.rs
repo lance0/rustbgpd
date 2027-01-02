@@ -400,6 +400,8 @@ struct HealthSnapshot {
     uptime_seconds: u64,
     active_peers: u32,
     total_routes: u32,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    vrf_routes: BTreeMap<String, Option<u64>>,
     daemon_version: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     fib_tables_error: String,
@@ -5928,12 +5930,22 @@ fn daemon_healthy_check(
 ) -> Check {
     let (status, detail) = match outcome {
         Ok(health) => {
-            let summary = format!(
-                "(uptime {}, {} active peers, {} routes)",
+            use std::fmt::Write as _;
+            let mut summary = format!(
+                "(uptime {}, {} active peers, {} global routes",
                 output::format_duration(health.uptime_seconds),
                 health.active_peers,
                 health.total_routes
             );
+            for row in &health.vrf_routes {
+                let _ = write!(
+                    summary,
+                    ", VRF {}: {}",
+                    row.name,
+                    super::control::vrf_count(row)
+                );
+            }
+            summary.push(')');
             match (health.healthy, first_miss) {
                 (false, _) => (
                     CheckStatus::Fail,
@@ -6785,6 +6797,7 @@ async fn run_with_deadlines(
                             uptime_seconds: health.uptime_seconds,
                             active_peers: health.active_peers,
                             total_routes: health.total_routes,
+                            vrf_routes: super::control::vrf_routes(&health),
                             daemon_version: health.daemon_version,
                             fib_tables_error: health.fib_tables_error.clone(),
                         },
@@ -15291,6 +15304,16 @@ paths = ["x"]
             uptime_seconds: 60,
             active_peers: 3,
             total_routes: 9,
+            vrf_routes: vec![
+                crate::proto::VrfRouteCount {
+                    name: "blue".into(),
+                    total_routes: Some(4),
+                },
+                crate::proto::VrfRouteCount {
+                    name: "red".into(),
+                    total_routes: None,
+                },
+            ],
             daemon_version: String::new(),
             fib_tables_error: String::new(),
         };
@@ -15301,7 +15324,7 @@ paths = ["x"]
         assert_eq!(green.status, CheckStatus::Ok);
         assert_eq!(
             green.detail,
-            "running daemon healthy (uptime 00:01:00, 3 active peers, 9 routes)"
+            "running daemon healthy (uptime 00:01:00, 3 active peers, 9 global routes, VRF blue: 4, VRF red: unavailable)"
         );
 
         let yellow = daemon_healthy_check(Ok(&healthy), Some(&miss));

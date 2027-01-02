@@ -29,7 +29,7 @@ pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
 }
 
 fn vrf_to_json(vrf: &VrfState) -> serde_json::Value {
-    serde_json::json!({
+    let mut row = serde_json::json!({
         "name": vrf.name,
         "table_id": vrf.table_id,
         "rd": vrf.rd,
@@ -49,7 +49,11 @@ fn vrf_to_json(vrf: &VrfState) -> serde_json::Value {
         "rejected_routes": vrf.rejected_routes,
         "waiting_reasons": vrf.waiting_reasons,
         "rejected_reasons": vrf.rejected_reasons,
-    })
+    });
+    if let Some(count) = vrf.fib_installed_routes {
+        row["fib_installed_routes"] = count.into();
+    }
+    row
 }
 
 fn format_reason_counts(reasons: &BTreeMap<String, u64>) -> String {
@@ -105,6 +109,9 @@ fn format_vrf_human(vrf: &VrfState) -> String {
     parts.push(format!("announced-routes={}", vrf.announced_routes));
     parts.push(format!("imported-routes={}", vrf.imported_routes));
     parts.push(format!("installed-routes={}", vrf.installed_routes));
+    if let Some(count) = vrf.fib_installed_routes {
+        parts.push(format!("fib-installed-routes={count}"));
+    }
     parts.push(format!("waiting-routes={}", vrf.waiting_routes));
     parts.push(format!("rejected-routes={}", vrf.rejected_routes));
     if !vrf.waiting_reasons.is_empty() {
@@ -145,11 +152,27 @@ mod tests {
             announced_routes: 3,
             imported_routes: 4,
             installed_routes: 2,
+            fib_installed_routes: None,
             waiting_routes: 1,
             rejected_routes: 1,
             waiting_reasons: BTreeMap::from([("sid_unreachable".to_string(), 1)]),
             rejected_reasons: BTreeMap::from([("missing_prefix_sid".to_string(), 1)]),
         }
+    }
+
+    #[test]
+    fn plain_vrf_fib_installs_are_not_srv6_imports() {
+        for count in [0, 7] {
+            let row = VrfState {
+                fib_installed_routes: Some(count),
+                ..Default::default()
+            };
+            let json = vrf_to_json(&row);
+            assert_eq!(json["fib_installed_routes"], count);
+            assert_eq!(json["installed_routes"], 0);
+            assert!(format_vrf_human(&row).contains(&format!("fib-installed-routes={count}")));
+        }
+        assert!(!format_vrf_human(&ready_row()).contains("fib-installed-routes"));
     }
 
     #[test]
