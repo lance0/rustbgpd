@@ -91,9 +91,10 @@
     or omit it.
   - Remove `[[networks]]`. Inject with `rbgp rib add` after each start or
     announce elsewhere before stopping.
-  - Move the traffic of neighbors and `[[fib_tables]]` entries with `vrf`,
-    then remove them. A normal stop removes their kernel routes, so a VRF
-    without SRv6 settings needs no reload first.
+  - Stop clients sending `vrf`: 0.90.4 can act on the global peer instead.
+    Move traffic off VRF neighbors and `[[fib_tables]]` entries and remove
+    them from the rollback file. Without SRv6, an **unprepared** stop drains
+    the routes without a reload. Verify both families in each VRF table.
   - Remove `[srv6]`, `[[srv6_locators]]` and `[[vrfs]]`. After moving traffic
     remove them from the **running config** too. Reload, wait for empty `rbgp
     vrf` and [verify SID and import
@@ -152,8 +153,7 @@
   Require `systemctl is-active rustbgpd` to print `inactive` (exit 3). Repeat
   [offline checks](../docs/how-to/deployment.md#upgrade). Keep the daemon
   stopped even for migration dry runs. Input, output and normalized config
-  must each fit in 64
-  MiB.
+  must each fit in 64 MiB.
 - Keep the state directory without conversion. Install new keys only after
   stop. Rebuild derived images on the new container for the glibc fix. For
   source or tarball installs grant config directory write access only for
@@ -813,8 +813,7 @@
   `allow_own_as`, `as_override`, `remote_port`, `passive` and
   `connect_retry_time` in `NeighborConfig` and `PeerGroupDefinition` when editing existing peers.
 - Once you configure [neighbors in a VRF](../docs/reference/configuration.md#bgp-neighbors-in-a-vrf),
-  tell neighbors apart by address and `vrf` in API lists: two can have the
-  same address.
+  key API lists by address and `vrf`, not address alone.
 - Regenerate `SighupReloadRecord` clients. Replace `applied_count` and
   `unapplied_count` with `applied_total` and `unapplied_total` (JSON:
   `appliedCount` and `unappliedCount` become `appliedTotal` and `unappliedTotal`).

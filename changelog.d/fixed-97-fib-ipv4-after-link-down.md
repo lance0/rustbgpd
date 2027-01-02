@@ -1,6 +1,5 @@
 ### Fixed
 
-- IPv4 routes in `[[fib_tables]]` return to the kernel about 200 ms after
-  their interface comes back. They could be missing for up to 30 seconds after
-  a short link failure that no BGP session noticed, while status showed them
-  as installed, because Linux removes them without a notification.
+- After a short link failure, IPv4 `[[fib_tables]]` routes return about
+  200 ms after link recovery, even if BGP stayed up and Linux silently
+  removed the routes.

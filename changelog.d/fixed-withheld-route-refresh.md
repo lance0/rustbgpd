@@ -1,8 +1,6 @@
 ### Fixed
 
-- With `retain_pre_policy`, routes that `max_prefix_action = "block"` withheld
-  no longer stay missing after a reload to another action. If the neighbor
-  exceeded its received-prefix limit before rustbgpd had evaluated the
-  withheld routes again, it dropped them without asking for them. It now
-  requests a route refresh, or resets the session of a neighbor that cannot
-  do one.
+- With `retain_pre_policy`, changing `max_prefix_action` from `"block"`
+  no longer loses withheld routes if the peer exceeded its received-prefix
+  limit before re-evaluation. The daemon requests a refresh or resets a
+  peer without Route Refresh.
