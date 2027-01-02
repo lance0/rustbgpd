@@ -9,8 +9,8 @@ INTEROP_TEST_OPERATOR_AUTH=1
 export INTEROP_TEST_OPERATOR_AUTH
 source "$SCRIPT_DIR/test-lib.sh"
 
-FRR_IMAGE="quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2"
-FRR_VERSION="bgpd version 10.7.1_git"
+FRR_IMAGE="${FRR_IMAGE:-quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2}"
+FRR_VERSION_RE='^bgpd version (10\.7\.1(_git)?|10\.8(\.[0-9]+)?(_git|-dev|-rc[0-9]+)?)$'
 SINK_ADDR="10.89.4.2"
 V4_PREFIX="192.0.2.89/32"
 V6_PREFIX="2001:db8:89::/48"
@@ -57,10 +57,10 @@ assert_frr_identity() {
         else
             fail "$container image ID '$image_id' (want '$expected_image_id')"
         fi
-        if [ "$version" = "$FRR_VERSION" ]; then
-            ok "$container runtime is exactly FRR 10.7.1_git"
+        if grep -Eq "$FRR_VERSION_RE" <<< "$version"; then
+            ok "$container runtime version matches FRR 10.7.1 or 10.8 ($version)"
         else
-            fail "$container runtime version '$version' (want '$FRR_VERSION')"
+            fail "$container runtime version '$version' (want FRR 10.7.1 or 10.8)"
         fi
         if grep -Eqi 'unknown command|processing failure' <<< "$logs"; then
             fail "$container reported an FRR configuration-processing error"

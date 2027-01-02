@@ -23,8 +23,13 @@ CAPTURE="$(mktemp /tmp/m99-rfc9072.XXXXXX.pcap)"
 PAYLOADS="$(mktemp /tmp/m99-rfc9072.XXXXXX.tsv)"
 CAPTURE_LOG="$(mktemp /tmp/m99-rfc9072.XXXXXX.log)"
 CAPTURE_PID=""
+CAPTURE_MODE="host"
+CAPTURE_CONTAINER="m99-capture-$$"
 
 cleanup_m99() {
+    if [ "$CAPTURE_MODE" = "container" ]; then
+        docker rm -f "$CAPTURE_CONTAINER" >/dev/null 2>&1 || true
+    fi
     if [ -n "$CAPTURE_PID" ] && kill -0 "$CAPTURE_PID" 2>/dev/null; then
         kill -INT "$CAPTURE_PID" 2>/dev/null || true
         wait "$CAPTURE_PID" 2>/dev/null || true
@@ -44,14 +49,18 @@ trap m99_on_exit EXIT
 
 preflight_m99() {
     local errors=0
-    for binary in python3 tshark nsenter; do
+    for binary in python3 tshark; do
         if ! command -v "$binary" >/dev/null 2>&1; then
             echo "ERROR: M99 requires host $binary" >&2
             errors=$((errors + 1))
         fi
     done
-    if ! sudo -n true >/dev/null 2>&1; then
-        echo "ERROR: M99 requires passwordless sudo for host tshark namespace capture" >&2
+    if command -v nsenter >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+        CAPTURE_MODE="host"
+    elif docker image inspect nicolaka/netshoot:v0.14 >/dev/null 2>&1; then
+        CAPTURE_MODE="container"
+    else
+        echo "ERROR: M99 requires passwordless sudo+nsenter or local nicolaka/netshoot:v0.14" >&2
         errors=$((errors + 1))
     fi
     if ! docker inspect "$FRR" >/dev/null 2>&1; then
@@ -108,44 +117,58 @@ wait_frr_ready() {
 }
 
 start_capture() {
-    local rust_pid
-    rust_pid=$(docker inspect -f '{{.State.Pid}}' "$RUSTBGPD")
-    case "$rust_pid" in
-        ''|*[!0-9]*)
-            echo "ERROR: could not resolve the rustbgpd container PID" >&2
-            exit 1
-            ;;
-    esac
+    if [ "$CAPTURE_MODE" = "container" ]; then
+        log "Starting container tcpdump raw TCP capture in rustbgpd's network namespace"
+        docker rm -f "$CAPTURE_CONTAINER" >/dev/null 2>&1 || true
+        docker run --rm --name "$CAPTURE_CONTAINER" \
+            --network "container:$RUSTBGPD" \
+            --cap-add NET_RAW --cap-add NET_ADMIN \
+            nicolaka/netshoot:v0.14 \
+            tcpdump -i any -U -w - 'tcp port 179 and (net 10.99.0.0/24 or net 10.99.1.0/24)' \
+            >"$CAPTURE" 2>"$CAPTURE_LOG" &
+        CAPTURE_PID=$!
+    else
+        local rust_pid
+        rust_pid=$(docker inspect -f '{{.State.Pid}}' "$RUSTBGPD")
+        case "$rust_pid" in
+            ''|*[!0-9]*)
+                echo "ERROR: could not resolve the rustbgpd container PID" >&2
+                exit 1
+                ;;
+        esac
 
-    log "Starting host tshark raw TCP capture in rustbgpd's network namespace"
-    # shellcheck disable=SC2024 # the runner must own both redirected artifacts
-    sudo -n nsenter -t "$rust_pid" -n \
-        tshark -i any -f 'tcp port 179 and (net 10.99.0.0/24 or net 10.99.1.0/24)' \
-        -w - >"$CAPTURE" 2>"$CAPTURE_LOG" &
-    CAPTURE_PID=$!
+        log "Starting host tshark raw TCP capture in rustbgpd's network namespace"
+        # shellcheck disable=SC2024 # the runner must own both redirected artifacts
+        sudo -n nsenter -t "$rust_pid" -n \
+            tshark -i any -f 'tcp port 179 and (net 10.99.0.0/24 or net 10.99.1.0/24)' \
+            -w - >"$CAPTURE" 2>"$CAPTURE_LOG" &
+        CAPTURE_PID=$!
+    fi
 
-    # dumpcap writes the pcapng header to stdout only after it has opened the
-    # interface and installed the filter; tshark's "Capturing on" line comes
-    # earlier and is not a readiness signal.
-    for _ in $(seq 1 20); do
+    # dumpcap/tcpdump writes the pcap header to stdout only after it has opened
+    # the interface and installed the filter; stderr lines come earlier and are
+    # not a readiness signal.
+    for _ in $(seq 1 40); do
         if [ -s "$CAPTURE" ]; then
-            ok "host tshark capture armed before rustbgpd startup"
+            ok "raw TCP capture armed before rustbgpd startup ($CAPTURE_MODE)"
             return 0
         fi
         if ! kill -0 "$CAPTURE_PID" 2>/dev/null; then
-            echo "ERROR: host tshark exited before capture became ready" >&2
+            echo "ERROR: capture exited before becoming ready" >&2
             cat "$CAPTURE_LOG" >&2
             exit 1
         fi
         sleep 0.25
     done
-    echo "ERROR: host tshark did not report capture readiness" >&2
+    echo "ERROR: capture did not report readiness" >&2
     cat "$CAPTURE_LOG" >&2
     exit 1
 }
 
 stop_capture() {
-    if kill -0 "$CAPTURE_PID" 2>/dev/null; then
+    if [ "$CAPTURE_MODE" = "container" ]; then
+        docker kill --signal=INT "$CAPTURE_CONTAINER" >/dev/null 2>&1 || true
+    elif kill -0 "$CAPTURE_PID" 2>/dev/null; then
         # The capture may exit between the liveness probe and the signal.
         kill -INT "$CAPTURE_PID" 2>/dev/null || true
     fi
@@ -157,16 +180,16 @@ stop_capture() {
     case "$capture_rc" in
         0|130) ;;
         *)
-            echo "ERROR: host tshark exited with status $capture_rc" >&2
+            echo "ERROR: capture exited with status $capture_rc" >&2
             cat "$CAPTURE_LOG" >&2
             exit 1
             ;;
     esac
     if [ ! -s "$CAPTURE" ]; then
-        echo "ERROR: host tshark produced no capture bytes" >&2
+        echo "ERROR: capture produced no bytes" >&2
         exit 1
     fi
-    ok "raw OPEN exchange captured by host tshark"
+    ok "raw OPEN exchange captured ($CAPTURE_MODE)"
 }
 
 export_payloads() {

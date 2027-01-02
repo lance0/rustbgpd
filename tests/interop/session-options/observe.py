@@ -69,7 +69,9 @@ def reason(m, n):
         assert 'connection refused' in error, n
     elif m.key != m.l.password or m.gtsm != m.l.ttl:
         # Kernel filtering doesn't generate a BGP NOTIFICATION.
-        assert not n.get('negotiated_session') and 'notification' not in error, n
+        assert not n.get('negotiated_session') and (
+            'without notification' in error or 'notification' not in error
+        ), n
 
 
 def socket_id(rows, address):
@@ -106,10 +108,12 @@ def sample(m, op):
     assert guard['state'] == 'Established' and not guard.get('stale'), guard
     control = socket_id(sockets, l.guard)
     assert control, sockets
-    current = socket_id(sockets, l.peer)
-    # GTSM can leave a TCP child waiting for a filtered ACK before OPEN.
+    # GTSM can leave TCP sockets waiting for filtered ACKs before OPEN.
     if m.gtsm == l.ttl:
+        current = socket_id(sockets, l.peer)
         assert bool(current) == m.up, sockets
+    else:
+        current = None
     if present:
         assert (n['state'] == 'Established') == m.up and not n.get('stale'), n
         if m.up:

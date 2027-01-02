@@ -26,6 +26,7 @@ BASE = (ROOT / 'configs' / f'rustbgpd-{LAB}.toml').read_text()
 BIN = Path(os.getenv('CLIENT_BIN', ROOT.parents[1] / 'target/debug')).resolve()
 SRL = os.getenv('SRL_IMAGE', 'ghcr.io/nokia/srlinux@sha256:0096fe3ebcafabb7253492e2060425fe027a168e0e066766d1e85efbb0b48be8')
 EVO = os.getenv('EVO_IMAGE', 'cjunosevolved:25.2R1.8-EVO')
+FRR = os.getenv('FRR_IMAGE', 'quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2')
 TOOLS = 'nicolaka/netshoot:v0.14'
 
 
@@ -446,7 +447,7 @@ def cleanup():
 def main():
     global out
     run('docker', 'info', '--format', '{{.ServerVersion}}')
-    for image in (SRL, EVO, TOOLS, 'quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2', 'python:3.12-slim'):
+    for image in (SRL, EVO, TOOLS, FRR, 'python:3.12-slim'):
         if subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL).returncode:
             print('SKIP: missing local image:', image)
@@ -462,7 +463,7 @@ def main():
             (ROOT / ('clab-' + LAB)).exists()):
         sys.exit(f'refusing to replace existing {LAB} resources')
     os.environ.update(CLIENT_LAB=LAB, CLIENT_MGMT=f'172.30.{NET}.0/24', CLIENT_BIN=str(BIN),
-                      SRL_IMAGE=SRL, EVO_IMAGE=EVO, CLIENT_SRL=f'./configs/srl-{LAB}.cli',
+                      SRL_IMAGE=SRL, EVO_IMAGE=EVO, FRR_IMAGE=FRR, CLIENT_SRL=f'./configs/srl-{LAB}.cli',
                       CLIENT_EVO=f'./configs/evo-{LAB}.conf', CLIENT_FRR=f'./configs/frr-{LAB}.conf')
     out = Path(tempfile.mkdtemp(prefix=LAB + '-'))
     print('Evidence:', out, flush=True)

@@ -393,6 +393,24 @@ class RetryDockerImageTests(unittest.TestCase):
                                  if pulls else [])
                 self.assertEqual("pre-pull of quay.io" in result.stdout, fail == "3")
 
+    def test_lab_deploy_pre_pull_resolves_parameterized_images(self):
+        body = action_step("run-interop-test", "Run interop test with retry")["run"]
+        env = self.lab_env()
+        topology = self.path / "lab.clab.yml"
+        topology.write_text(
+            "topology:\n  nodes:\n"
+            "    a:\n      image: ${FRR_IMAGE:=quay.io/frrouting/frr:10.7.1}\n"
+            "    b:\n      image: ${ALT_IMAGE:-rustbgpd:dev}\n"
+        )
+        result = subprocess.run(
+            ["bash", "-c", body], cwd=ROOT,
+            env={**env, "FAIL_LEAF": "99", "ALT_IMAGE": "rustbgpd:custom"},
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pulled = [c[0][1] for c in self.calls() if c[0][0] == "pull"]
+        self.assertEqual(sorted(pulled), ["quay.io/frrouting/frr:10.7.1", "rustbgpd:custom"])
+
     def test_retry_removes_containers_left_after_deploy_timeout(self):
         body = action_step("run-interop-test", "Run interop test with retry")["run"]
         env = {**self.lab_env(), "INTEROP_MAX_ATTEMPTS": "2", "FAKE_LAB_FAIL_FIRST_DEPLOY": "1"}

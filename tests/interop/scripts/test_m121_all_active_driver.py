@@ -226,7 +226,7 @@ class HistoricalComparisonTests(unittest.TestCase):
 
 class FrrVersionTests(unittest.TestCase):
     def test_pinned_release_and_observed_container_banner(self):
-        for version in ('10.7.1', '10.7.1_git'):
+        for version in ('10.7.1', '10.7.1_git', '10.8.0', '10.8.0_git', '10.8.0-dev', '10.8.0-rc1'):
             driver.verify_frr_version(f'FRRouting {version} (a) on Linux(6.17.0-1022-azure).\n')
 
     def test_other_releases_and_unrecognized_suffixes_are_rejected(self):

@@ -591,7 +591,7 @@ fn m100_pins_released_receivers_and_exact_twenty_cell_contract() {
         ),
         (
             "frr",
-            "quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2",
+            "${FRR_IMAGE:=quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2}",
         ),
         ("raw", "bmpsink:m100"),
         ("switch", "bmpsink:m100"),
@@ -874,7 +874,10 @@ fn m83_pins_refreshed_incumbent_images_and_preflights_before_capture() {
         topology["topology"]["nodes"]["gobgp"]["image"],
         "gobgp:v4.13.0-m83"
     );
-    assert_eq!(topology["topology"]["nodes"]["frr"]["image"], FRR_IMAGE);
+    assert_eq!(
+        topology["topology"]["nodes"]["frr"]["image"],
+        format!("${{FRR_IMAGE:={FRR_IMAGE}}}")
+    );
 
     let frr_config =
         fs::read_to_string(interop_path("configs/frr-bgpd-m83.conf")).expect("read M83 FRR config");
@@ -916,7 +919,7 @@ fn m83_pins_refreshed_incumbent_images_and_preflights_before_capture() {
         "BIRD version 2.20.1",
         "gobgp version 4.13.0",
         "gobgpd version 4.13.0",
-        "bgpd version 10.7.1_git",
+        "FRR_VERSION_RE='^bgpd version (10\\.7\\.1(_git)?|10\\.8(\\.[0-9]+)?(_git|-dev|-rc[0-9]+)?)$'",
     ] {
         assert!(
             script.contains(exact_version),
@@ -924,7 +927,7 @@ fn m83_pins_refreshed_incumbent_images_and_preflights_before_capture() {
         );
     }
     for identity_seam in [
-        format!("FRR_IMAGE=\"{FRR_IMAGE}\""),
+        format!("FRR_IMAGE=\"${{FRR_IMAGE:-{FRR_IMAGE}}}\""),
         "frr_image_id=$(docker image inspect -f '{{.Id}}' \"$FRR_IMAGE\")".to_owned(),
         "frr_config_image=$(docker inspect -f '{{.Config.Image}}' \"$FRR\")".to_owned(),
         "frr_container_image_id=$(docker inspect -f '{{.Image}}' \"$FRR\")".to_owned(),
@@ -1075,7 +1078,10 @@ fn m101_pins_peer_identity_and_real_wire_attribute_discard_contract() {
 
     let topology = topology("m101-routeserver-bird332.clab.yml");
     assert_eq!(topology["topology"]["nodes"]["bird"]["image"], "bird:m101");
-    assert_eq!(topology["topology"]["nodes"]["frr"]["image"], FRR_IMAGE);
+    assert_eq!(
+        topology["topology"]["nodes"]["frr"]["image"],
+        format!("${{FRR_IMAGE:={FRR_IMAGE}}}")
+    );
     for node in ["bird", "frr"] {
         assert_eq!(
             topology["topology"]["nodes"][node]["cmd"], "sleep infinity",
@@ -1131,10 +1137,11 @@ fn m101_pins_peer_identity_and_real_wire_attribute_discard_contract() {
     let script = fs::read_to_string(&script_path)
         .unwrap_or_else(|error| panic!("read {}: {error}", script_path.display()));
     for required in [
-        format!("FRR_IMAGE=\"{FRR_IMAGE}\""),
+        format!("FRR_IMAGE=\"${{FRR_IMAGE:-{FRR_IMAGE}}}\""),
         "archive-pin.sh\" --bird3-version".to_owned(),
         "BIRD_VERSION=\"BIRD version ${BIRD_SOURCE_VERSION}\"".to_owned(),
-        "FRR_VERSION=\"bgpd version 10.7.1_git\"".to_owned(),
+        "FRR_VERSION_RE='^bgpd version (10\\.7\\.1(_git)?|10\\.8(\\.[0-9]+)?(_git|-dev|-rc[0-9]+)?)$'"
+            .to_owned(),
         "[ \"$command\" = '[\"sleep\",\"infinity\"]' ]".to_owned(),
         "type-40 tuple mismatch".to_owned(),
         "e0280100".to_owned(),
@@ -1369,7 +1376,10 @@ fn m102_pins_openbgpd92_route_server_member_contract() {
         topology["topology"]["nodes"]["openbgpd"]["image"],
         OPENBGPD_IMAGE
     );
-    assert_eq!(topology["topology"]["nodes"]["frr"]["image"], FRR_IMAGE);
+    assert_eq!(
+        topology["topology"]["nodes"]["frr"]["image"],
+        format!("${{FRR_IMAGE:={FRR_IMAGE}}}")
+    );
     for node in ["openbgpd", "frr"] {
         assert_eq!(topology["topology"]["nodes"][node]["cmd"], "sleep infinity");
     }

@@ -96,7 +96,7 @@ def verify_historical_flows(a, b, enabled):
 
 
 def verify_frr_version(version):
-    assert re.search(r'^FRRouting 10\.7\.1(?:_git)?(?:\s|\()', version, re.MULTILINE), version
+    assert re.search(r'^FRRouting (?:10\.7\.1(?:_git)?|10\.8(?:\.\d+)?(?:_git|-dev|-rc\d+)?)(?:\s|\()', version, re.MULTILINE), version
 
 
 def save(name, value):

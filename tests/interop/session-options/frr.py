@@ -1,9 +1,13 @@
 """FRR IPv4 active opens, local-as, MD5 and GTSM."""
 
 import json
+import os
 from shlex import quote
 
-IMAGE = 'quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2'
+IMAGE = os.getenv(
+    'FRR_IMAGE',
+    'quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2',
+)
 
 
 def router(l):

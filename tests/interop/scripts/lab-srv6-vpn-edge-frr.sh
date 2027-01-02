@@ -240,11 +240,10 @@ preflight() {
       /usr/local/bin/rbgp --version >/dev/null
     ' || fail "rustbgpd container image $RB_IMAGE cannot run the host binaries or lacks ip/tcpdump (needs glibc >= 2.38)"
 
-  # No grep -q: it closes the pipe early, and docker then fails now and then.
   timeout 20 docker run --rm --pull never --memory 2g --entrypoint /usr/lib/frr/bgpd "$FRR_IMAGE" --version 2>/dev/null \
-    | grep '^bgpd version 10\.7\.1' >/dev/null \
-    || fail "FRR image $FRR_IMAGE is not FRR 10.7.1"
-  pass "preflight binaries and images (rustbgpd=$(basename "$RUSTBGPD_BIN"), FRR 10.7.1, runtime $RB_IMAGE)"
+    | grep -E '^bgpd version (10\.7\.1(_git)?|10\.8(\.[0-9]+)?(_git|-dev|-rc[0-9]+)?)$' >/dev/null \
+    || fail "FRR image $FRR_IMAGE is not FRR 10.7.1 or 10.8"
+  pass "preflight binaries and images (rustbgpd=$(basename "$RUSTBGPD_BIN"), FRR 10.7.1/10.8, runtime $RB_IMAGE)"
 }
 
 create_lab() {
@@ -287,7 +286,7 @@ create_lab() {
     -v "$ARTIFACT_DIR:/artifacts:rw" \
     --entrypoint sleep "$RB_IMAGE" infinity >/dev/null
 
-  timeout 30 docker run -d --init --pull never --name "$FRR" --hostname srv6-frr --privileged \
+  timeout 30 docker run -d --pull never --name "$FRR" --hostname srv6-frr --privileged \
     --memory 2g --network "$NET" \
     --sysctl net.ipv6.conf.all.forwarding=1 \
     --sysctl net.ipv4.conf.all.forwarding=1 \
@@ -475,8 +474,8 @@ start_frr() {
   '
   frr vtysh -C -f /etc/frr/frr.conf || fail "FRR config rejected by vtysh -C"
   timeout 10 docker exec "$FRR" /usr/lib/frr/bgpd --version >"$ARTIFACT_DIR/frr-version.txt" 2>&1 || true
-  grep -q '^bgpd version 10\.7\.1' "$ARTIFACT_DIR/frr-version.txt" \
-    || fail "FRR bgpd version is not 10.7.1"
+  grep -Eq '^bgpd version (10\.7\.1(_git)?|10\.8(\.[0-9]+)?(_git|-dev|-rc[0-9]+)?)$' "$ARTIFACT_DIR/frr-version.txt" \
+    || fail "FRR bgpd version is not 10.7.1 or 10.8"
   frr /usr/lib/frr/frrinit.sh start || fail "FRR failed to start"
   wait_for 20 "FRR vtysh" frr_ready
   wait_for 25 "FRR per-VRF SIDs and End.DT46 routes" frr_sids_ready
