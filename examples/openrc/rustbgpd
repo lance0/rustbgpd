@@ -83,7 +83,7 @@ _rustbgpd_run() (
 
 checkconfig() {
 	ebegin "Checking ${RC_SVCNAME} configuration"
-	_rustbgpd_run --check "${RUSTBGPD_CONFIG}"
+	_rustbgpd_run --check --runtime-state-dir "${RUSTBGPD_STATE_DIR}" "${RUSTBGPD_CONFIG}"
 	eend $?
 }
 

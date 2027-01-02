@@ -843,7 +843,8 @@ class ReleaseInstallContractTest(unittest.TestCase):
                 "--no-new-privs", "--umask", "0077", "--exec", "/opt/my bin/rustbgpd", "--",
             ]
             release = ["--release-core-isolation", "--runtime-state-dir", "/var/lib/rustbgpd"]
-            self.assertEqual(sh("checkconfig"), [*identity, "--check", "/etc/rustbgpd/config.toml"])
+            check = ["--check", "--runtime-state-dir", "/var/lib/rustbgpd", "/etc/rustbgpd/config.toml"]
+            self.assertEqual(sh("checkconfig"), [*identity, *check])
             self.assertEqual(sh("release"), [*identity, *release])
             self.assertEqual(sh("stop_post"), [*identity, *release])
             # supervise-daemon evaluates these as shell text, and logs to
